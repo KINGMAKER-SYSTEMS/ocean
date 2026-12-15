@@ -4,7 +4,7 @@ use axum::{
     Json,
 };
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, serde::Deserialize)]
 pub(super) struct ModelSetRequest {
@@ -106,28 +106,6 @@ pub(super) async fn models_list(
     } else {
         None
     };
-    let peers = ocean_providers::mesh_peers(&env);
-    let local: std::collections::HashMap<_, _> = discovered
-        .iter()
-        .flat_map(|source| {
-            let peer = peers.iter().find(|peer| {
-                peer.base_url.trim_end_matches('/') == source.base_url.trim_end_matches('/')
-            });
-            source.local.iter().map(move |(model, state)| {
-                let id = if source.provider == "mesh" {
-                    format!(
-                        "{}/{}@{}",
-                        source.provider,
-                        model,
-                        peer.map_or("", |peer| peer.name.as_str())
-                    )
-                } else {
-                    format!("{}/{}", source.provider, model)
-                };
-                (id, state.clone())
-            })
-        })
-        .collect();
     let picker_env = env.clone();
     let picker_discovered = discovered.clone();
     let (local_models, local_routes) = discovered_local_entries(env, discovered).await;
@@ -180,8 +158,8 @@ pub(super) async fn models_list(
     }
     let current_route = format!("{provider}/{model}");
     let config_dir = state.runtime.config_dir().to_owned();
-    let picker_local = local.clone();
-    let (models, routes, picker) = tokio::task::spawn_blocking(move || {
+    let (models, routes, picker, local) = tokio::task::spawn_blocking(move || {
+        let mut local = catalog_local(&picker_env, &picker_discovered);
         // Apply observations after discovery and OAuth refresh have finalized the rows.
         let picker = catalog_picker(
             &config_dir,
@@ -190,12 +168,12 @@ pub(super) async fn models_list(
             &current_route,
             &mut models,
             &mut routes,
-            &picker_local,
+            &mut local,
         );
-        (models, routes, picker)
+        (models, routes, picker, local)
     })
     .await
-    .unwrap_or_else(|_| (Vec::new(), Vec::new(), json!([])));
+    .unwrap_or_else(|_| (Vec::new(), Vec::new(), json!([]), HashMap::new()));
     // Sandbox profile per native CLI route; a provider absent here runs
     // unrestricted. AgentsWorld routes grok work through Ocean only when this
     // says grok is sandboxed.
@@ -211,7 +189,14 @@ pub(super) async fn models_list(
         .collect();
     let routes: Vec<_> = routes
         .iter()
-        .map(|route| with_local(&route.provider, &route.model_id, json!(route), &local))
+        .map(|route| {
+            with_local(
+                &route.provider,
+                &route.model_id,
+                super::model_picker::route_entry(route),
+                &local,
+            )
+        })
         .collect();
     Json(json!({
         "ok": true,
@@ -230,12 +215,57 @@ pub(super) async fn models_list(
     }))
 }
 
+type CatalogLocal = HashMap<String, ocean_providers::LocalModelState>;
+
+fn catalog_local(
+    env: &ocean_providers::ProviderEnv,
+    discovered: &[ocean_providers::DiscoveredLocalModels],
+) -> CatalogLocal {
+    let peers = ocean_providers::mesh_peers(env);
+    discovered
+        .iter()
+        .flat_map(|source| {
+            let peer = peers.iter().find(|peer| {
+                peer.base_url.trim_end_matches('/') == source.base_url.trim_end_matches('/')
+            });
+            source.local.iter().map(move |(model, state)| {
+                let id = if source.provider == "mesh" {
+                    format!(
+                        "{}/{}@{}",
+                        source.provider,
+                        model,
+                        peer.map_or("", |peer| peer.name.as_str())
+                    )
+                } else {
+                    format!("{}/{}", source.provider, model)
+                };
+                (id, state.clone())
+            })
+        })
+        .collect()
+}
+
+fn merge_local(
+    direct: &mut ocean_providers::LocalModelState,
+    mesh: &ocean_providers::LocalModelState,
+) {
+    if mesh.loaded == Some(true) && direct.loaded != Some(true) {
+        direct.context_window = mesh.context_window.or(direct.context_window);
+        direct.expires_at = mesh.expires_at.clone().or(direct.expires_at.take());
+    }
+    direct.loaded = direct.loaded.max(mesh.loaded);
+    direct.context_window = direct.context_window.or(mesh.context_window);
+    direct.size_bytes = direct.size_bytes.or(mesh.size_bytes);
+    direct.expires_at = direct.expires_at.take().or_else(|| mesh.expires_at.clone());
+    direct.endpoint = direct.endpoint.take().or_else(|| mesh.endpoint.clone());
+}
+
 /// All catalog projections use the same provider/model key and endpoint identity.
 fn with_local(
     provider: &str,
     id: &str,
     mut entry: serde_json::Value,
-    local: &std::collections::HashMap<String, ocean_providers::LocalModelState>,
+    local: &CatalogLocal,
 ) -> serde_json::Value {
     if matches!(
         provider,
@@ -246,7 +276,7 @@ fn with_local(
         state.endpoint = if provider == "mesh" {
             id.rsplit_once('@').map(|(_, peer)| peer.to_owned())
         } else {
-            Some("local".to_owned())
+            state.endpoint.or_else(|| Some("local".to_owned()))
         };
         entry["local"] = json!(state);
     }
@@ -258,13 +288,47 @@ fn catalog_picker(
     env: &ocean_providers::ProviderEnv,
     discovered: &[ocean_providers::DiscoveredLocalModels],
     current_route: &str,
-    models: &mut [ocean_providers::ReadyModel],
-    routes: &mut [ocean_providers::ModelRoute],
-    local: &std::collections::HashMap<String, ocean_providers::LocalModelState>,
+    models: &mut Vec<ocean_providers::ReadyModel>,
+    routes: &mut Vec<ocean_providers::ModelRoute>,
+    local: &mut CatalogLocal,
 ) -> serde_json::Value {
     ocean_providers::RefusalStore::in_config_dir(config_dir)
         .projection()
         .apply_catalog(env, models, routes);
+    let twins = super::local_model_discovery::catalog_twins(
+        &ocean_providers::mesh_peers(env),
+        discovered,
+        routes,
+    );
+    if !twins.is_empty() {
+        // Legacy rows must still round-trip as bare IDs. If only the mesh ID
+        // resolves bare, keep that row and give it the same serving metadata.
+        let bare_direct: HashSet<_> = models
+            .iter()
+            .filter(|m| m.model.provider == "ollama")
+            .map(|m| format!("ollama/{}", m.model.id))
+            .collect();
+        models.retain(|m| {
+            m.model.provider != "mesh"
+                || !twins
+                    .get(&format!("mesh/{}", m.model.id))
+                    .is_some_and(|id| bare_direct.contains(id))
+        });
+        routes.retain(|route| !twins.contains_key(&route.id));
+        for (mesh, direct) in &twins {
+            if let Some(route) = routes.iter_mut().find(|r| r.id == *direct) {
+                route.aliases.push(mesh.clone());
+            }
+            let mesh_state = local.remove(mesh).unwrap_or_default();
+            let state = local.entry(direct.clone()).or_default();
+            merge_local(state, &mesh_state);
+            let merged = state.clone();
+            local.insert(mesh.clone(), merged);
+        }
+    }
+    let current_route = twins
+        .get(current_route)
+        .map_or(current_route, String::as_str);
     // Hide local routes missing from a fresh endpoint listing. Direct
     // selection by id remains available.
     let offered: Vec<_> = routes
@@ -359,19 +423,23 @@ fn collapse_antigravity_efforts(models: Vec<(String, String)>) -> Vec<ocean_prov
     let mut found: std::collections::HashMap<String, (String, Vec<&str>)> =
         std::collections::HashMap::new();
     for (model_id, label) in models {
+        let label = ocean_providers::model_display_label(&label);
         let (base, effort, label) = match split(&model_id) {
             Some((base, effort)) => {
                 let trimmed = label
                     .rsplit_once(" (")
                     .filter(|(_, tail)| tail.trim_end_matches(')').eq_ignore_ascii_case(effort))
-                    .map_or(label.clone(), |(head, _)| head.to_owned());
+                    .map_or(label, |(head, _)| head);
                 (base, Some(effort), trimmed)
             }
             None => (model_id.clone(), None, label),
         };
         let entry = found.entry(base.clone()).or_insert_with(|| {
             order.push(base.clone());
-            (label, Vec::new())
+            (
+                ocean_providers::model_display_label(label).to_owned(),
+                Vec::new(),
+            )
         });
         if let Some(effort) = effort {
             entry.1.push(effort);
@@ -400,7 +468,7 @@ fn collapse_antigravity_efforts(models: Vec<(String, String)>) -> Vec<ocean_prov
                 id: format!("antigravity/{model_id}"),
                 model_id,
                 provider: "antigravity".into(),
-                label: format!("{label} (Antigravity)"),
+                label,
                 ready: true,
                 unready: Default::default(),
                 effort_levels: efforts.into_iter().map(str::to_owned).collect(),
@@ -543,7 +611,8 @@ fn account_model_routes(models: &[OpenAiListedModel]) -> Vec<ocean_providers::Mo
             label: model
                 .display_name
                 .as_deref()
-                .filter(|name| !name.trim().is_empty())
+                .map(ocean_providers::model_display_label)
+                .filter(|name| !name.is_empty())
                 .unwrap_or(&model.slug)
                 .to_string(),
             ready: true,
@@ -571,6 +640,10 @@ mod tests {
             ("gemini-4-carbon-medium", "Gemini 4 Carbon (Medium)"),
             ("gemini-4-carbon-low", "Gemini 4 Carbon (Low)"),
             ("claude-opus-5-5", "Claude Opus 5.5"),
+            (
+                "gemini-pro-orchestrator-neon",
+                "Orchestrator (Neon) (Antigravity)",
+            ),
         ]
         .map(|(id, label)| (id.to_owned(), label.to_owned()))
         .to_vec();
@@ -584,17 +657,22 @@ mod tests {
             [
                 (
                     "antigravity/gemini-4-neon-high",
-                    "Gemini 4 Neon (Antigravity)",
+                    "Gemini 4 Neon",
                     "low,medium,high,xhigh".into()
                 ),
                 (
                     "antigravity/gemini-4-carbon-medium",
-                    "Gemini 4 Carbon (Antigravity)",
+                    "Gemini 4 Carbon",
                     "low,medium".into()
                 ),
                 (
                     "antigravity/claude-opus-5-5",
-                    "Claude Opus 5.5 (Antigravity)",
+                    "Claude Opus 5.5",
+                    String::new()
+                ),
+                (
+                    "antigravity/gemini-pro-orchestrator-neon",
+                    "Orchestrator Neon",
                     String::new()
                 ),
             ]
@@ -620,6 +698,58 @@ mod tests {
         assert!(listed.contains("gpt-6-astra"));
         assert!(!listed.contains("internal-preview"));
         assert!(!listed.contains("legacy-without-visibility"));
+    }
+
+    #[test]
+    fn account_routes_and_picker_add_only_tier_for_older_consumers() {
+        let cases = [
+            ("gpt-6.1-sol", "featured"),
+            ("gpt-next-preview", "standard"),
+            ("gpt-4o-mini", "legacy"),
+            ("gpt-reserve", "internal"),
+        ];
+        let listed = cases.map(|(slug, _)| OpenAiListedModel {
+            slug: slug.into(),
+            display_name: None,
+            visibility: None,
+        });
+        let routes = account_model_routes(&listed);
+        let picker = super::super::model_picker::build(&routes, "", &[], &[]);
+        let entries = picker[0]["models"].as_array().unwrap();
+        assert_eq!(entries.len(), cases.len());
+        for ((slug, tier), route) in cases.into_iter().zip(&routes) {
+            let entry = super::super::model_picker::route_entry(route);
+            assert_eq!(entry["tier"], tier);
+            assert_eq!(entry["id"], format!("openai-chatgpt/{slug}"));
+            assert_eq!(entry["model_id"], slug);
+            assert!(entries.contains(&entry));
+            // The pre-tier route type ignores the extra field. Re-encoding it
+            // must preserve every original field, including effort choices.
+            let old: ocean_providers::ModelRoute = serde_json::from_value(entry).unwrap();
+            assert_eq!(json!(old), json!(route));
+        }
+    }
+
+    #[test]
+    fn account_labels_keep_variants_and_fall_back_to_exact_slugs() {
+        let listed = [
+            ("gpt-preview", Some(" GPT Preview (Fast) (API) (ChatGPT) ")),
+            ("gpt-Blank", Some("  ")),
+            ("gpt-missing", None),
+        ]
+        .map(|(slug, name)| OpenAiListedModel {
+            slug: slug.into(),
+            display_name: name.map(str::to_owned),
+            visibility: Some("list".into()),
+        });
+        let routes = account_model_routes(&listed);
+        for (route, label) in routes
+            .iter()
+            .zip(["GPT Preview (Fast)", "gpt-Blank", "gpt-missing"])
+        {
+            assert_eq!(route.label, label);
+            assert_eq!(route.id, format!("openai-chatgpt/{}", route.model_id));
+        }
     }
 
     #[test]
@@ -668,21 +798,194 @@ mod tests {
         });
         let mut routes = account_model_routes(&listed);
         assert_eq!(routes[0].id, "openai-chatgpt/gpt-next-preview");
-        assert_eq!(routes[0].label, "gpt-next-preview (ChatGPT)");
+        assert_eq!(routes[0].label, "gpt-next-preview");
         let current = routes[0].id.clone();
         let picker = catalog_picker(
             dir.path(),
             &env,
             &[],
             &current,
-            &mut [],
+            &mut Vec::new(),
             &mut routes,
-            &Default::default(),
+            &mut Default::default(),
         );
         assert_eq!(json!(routes[0])["unready_reason"], "no_balance");
         assert!(!routes[0].ready);
-        assert_eq!(picker[0]["models"], json!([routes[1]]));
+        assert_eq!(picker[0]["models"][0]["tier"], "standard");
+        assert_eq!(
+            picker[0]["models"],
+            json!([super::super::model_picker::route_entry(&routes[1])])
+        );
         assert!(routes[1].ready);
+    }
+
+    fn twin_sources(
+        peer_url: &str,
+        mesh_name: &str,
+        digest: Option<&str>,
+    ) -> (
+        ocean_providers::ProviderEnv,
+        Vec<ocean_providers::DiscoveredLocalModels>,
+    ) {
+        let direct_url = "http://STUDIO:80/proxy/v1/";
+        let mut env = ocean_providers::ProviderEnv::default();
+        env.vars.insert("OCEAN_PROVIDER".into(), "ollama".into());
+        env.vars
+            .insert("OCEAN_OLLAMA_BASE_URL".into(), direct_url.into());
+        env.vars
+            .insert("OCEAN_MESH_PEERS".into(), format!("desk={peer_url}"));
+        let source = |provider: &str, url: &str, name: &str, digest: Option<&str>| {
+            ocean_providers::DiscoveredLocalModels {
+                provider: provider.into(),
+                base_url: url.into(),
+                reachable: true,
+                models: vec![name.into()],
+                ollama_tags: digest
+                    .into_iter()
+                    .map(|d| (name.into(), d.into()))
+                    .collect(),
+                ..Default::default()
+            }
+        };
+        // Mesh first to exercise direct preference independently of discovery order.
+        (
+            env,
+            vec![
+                source("mesh", peer_url, mesh_name, digest),
+                source("ollama", direct_url, "orca", Some("abc")),
+            ],
+        )
+    }
+
+    const PEER: &str = "http://studio/proxy/v1";
+
+    fn project(
+        env: &ocean_providers::ProviderEnv,
+        sources: &[ocean_providers::DiscoveredLocalModels],
+        current: &str,
+    ) -> serde_json::Value {
+        let dir = tempfile::tempdir().unwrap();
+        let mut models = ocean_providers::configured_discovered_models(env, sources);
+        let mut routes = ocean_providers::configured_discovered_routes(env, sources);
+        let mut local = catalog_local(env, sources);
+        let picker = catalog_picker(
+            dir.path(),
+            env,
+            sources,
+            current,
+            &mut models,
+            &mut routes,
+            &mut local,
+        );
+        let models: Vec<_> = models
+            .iter()
+            .map(|m| with_local(&m.model.provider, &m.model.id, json!(m), &local))
+            .collect();
+        let routes: Vec<_> = routes
+            .iter()
+            .map(|r| with_local(&r.provider, &r.model_id, json!(r), &local))
+            .collect();
+        json!({"models": models, "routes": routes, "picker": picker})
+    }
+
+    #[tokio::test]
+    async fn twins_prefer_direct_merge_state_and_keep_saved_mesh_selection() {
+        use ocean_providers::{LocalModelState, LocalSelectionCheck};
+        let (env, mut sources) = twin_sources(PEER, "orca-alias", Some("abc"));
+        sources[0].local.insert(
+            "orca-alias".into(),
+            LocalModelState {
+                loaded: Some(true),
+                context_window: Some(65536),
+                expires_at: Some("tomorrow".into()),
+                ..Default::default()
+            },
+        );
+        sources[1].local.insert(
+            "orca".into(),
+            LocalModelState {
+                loaded: Some(false),
+                size_bytes: Some(123),
+                context_window: Some(4096),
+                ..Default::default()
+            },
+        );
+        let old = "mesh/orca-alias@desk";
+        let catalog = project(&env, &sources, old);
+        let expected = json!({"loaded":true,"context_window":65536,"size_bytes":123,
+            "endpoint":"local","expires_at":"tomorrow"});
+        for rows in [
+            &catalog["models"],
+            &catalog["routes"],
+            &catalog["picker"][0]["models"],
+        ] {
+            assert_eq!(rows.as_array().unwrap().len(), 1);
+            assert_eq!(rows[0]["provider"], "ollama");
+            assert_eq!(rows[0]["local"], expected);
+            assert_eq!(rows[0]["ready"], true);
+            assert!(rows[0]["label"].is_string());
+        }
+        assert_eq!(catalog["models"][0]["id"], "orca");
+        assert!(catalog["models"][0].get("model_id").is_none());
+        assert_eq!(catalog["routes"][0]["id"], "ollama/orca");
+        assert_eq!(catalog["routes"][0]["model_id"], "orca");
+        assert_eq!(catalog["routes"][0]["aliases"], json!([old]));
+        let mut picker_route = catalog["picker"][0]["models"][0].clone();
+        assert_eq!(picker_route["tier"], "standard");
+        picker_route.as_object_mut().unwrap().remove("tier");
+        assert_eq!(picker_route, catalog["routes"][0]);
+        assert_eq!(
+            ocean_providers::check_local_selection(&env, old, &sources),
+            LocalSelectionCheck::Served
+        );
+        // discovered_route_ids reads this uncollapsed list.
+        let (_, routes) = discovered_local_entries(env, sources).await;
+        assert!(routes.iter().any(|r| r.id == old));
+        assert!(routes.iter().any(|r| r.id == "ollama/orca"));
+    }
+
+    #[test]
+    fn twins_fall_back_to_canonical_names_and_keep_the_only_routable_bare_id() {
+        let (mut env, sources) = twin_sources(
+            "http://studio/proxy",
+            "registry.ollama.ai/library/Orca:latest",
+            None,
+        );
+        let catalog = project(&env, &sources, "");
+        assert_eq!(catalog["routes"].as_array().unwrap().len(), 1);
+        assert_eq!(catalog["routes"][0]["id"], "ollama/orca");
+        env.vars.remove("OCEAN_PROVIDER");
+        let catalog = project(&env, &sources, "");
+        assert_eq!(catalog["models"].as_array().unwrap().len(), 1);
+        assert_eq!(catalog["models"][0]["provider"], "mesh");
+        assert_eq!(catalog["models"][0]["local"]["endpoint"], "desk");
+    }
+
+    #[test]
+    fn twins_require_the_same_endpoint_and_compatible_weights_and_variant() {
+        for (url, name, digest) in [
+            ("http://other/proxy/v1", "orca", Some("abc")),
+            ("http://studio:8080/proxy/v1", "orca", Some("abc")),
+            ("http://studio/other/v1", "orca", Some("abc")),
+            (PEER, "orca", Some("def")),
+            (PEER, "orca:8b", None),
+            (PEER, "owner/orca", None),
+            (PEER, "orca:long", Some("abc")),
+        ] {
+            let (env, mut sources) = twin_sources(url, name, digest);
+            if name == "orca:long" {
+                sources[0].configured_contexts.insert(name.into(), 65536);
+                sources[1].configured_contexts.insert("orca".into(), 4096);
+            }
+            let catalog = project(&env, &sources, "");
+            for rows in [
+                &catalog["models"],
+                &catalog["routes"],
+                &catalog["picker"][0]["models"],
+            ] {
+                assert_eq!(rows.as_array().unwrap().len(), 2, "{url} {name} {digest:?}");
+            }
+        }
     }
 
     #[test]
@@ -717,7 +1020,7 @@ mod tests {
             expires_at: Some("2026-12-14T12:00:00Z".into()),
             ..Default::default()
         };
-        let local = std::collections::HashMap::from([
+        let mut local = std::collections::HashMap::from([
             ("ollama/qwen:27b".into(), loaded.clone()),
             ("mesh/qwen:27b@studio".into(), loaded.clone()),
             (
@@ -733,9 +1036,9 @@ mod tests {
             &ProviderEnv::default(),
             &[],
             "",
-            &mut [],
+            &mut Vec::new(),
             &mut routes,
-            &local,
+            &mut local,
         );
         let entries: Vec<_> = picker
             .as_array()

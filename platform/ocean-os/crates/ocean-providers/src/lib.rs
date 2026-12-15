@@ -2208,6 +2208,32 @@ pub struct KnownModel {
     pub label: String,
 }
 
+/// Strip transport suffixes from discovered display names, never from wire IDs.
+/// Keep variant names intact unless a provider uses a known alternate spelling.
+pub fn model_display_label(name: &str) -> &str {
+    let mut label = name.trim();
+    while let Some((base, suffix)) = label.rsplit_once(" (") {
+        if !matches!(
+            suffix,
+            "coding plan)"
+                | "CLI)"
+                | "CLI default)"
+                | "API)"
+                | "Codex)"
+                | "ChatGPT)"
+                | "Antigravity)"
+                | "Claude Code)"
+        ) {
+            break;
+        }
+        label = base.trim_end();
+    }
+    match label {
+        "Orchestrator (Neon)" => "Orchestrator Neon",
+        _ => label,
+    }
+}
+
 /// The catalogue of models the daemon knows how to route, for clients that
 /// render a model picker. Kept in sync with the alias arms in
 /// `resolve_model_selection`. (Availability still depends on the relevant
@@ -2236,12 +2262,12 @@ pub fn known_models() -> Vec<KnownModel> {
     };
     let mut models = vec![
         // Safe local CLI discovery; no inference/entitlement claim.
-        m("grok-4.7", "grok", "Grok 4.7 (CLI)"),
-        m("grok-4.7-build-fast", "grok", "Grok 4.7 Build Fast (CLI)"),
-        m("grok-4.6", "grok", "Grok 4.6 (CLI)"),
-        m("grok-4.5", "grok", "Grok 4.5 (CLI)"),
-        m("auto", "cursor", "Cursor (CLI default)"),
-        m("auto", "antigravity", "Antigravity (CLI default)"),
+        m("grok-4.7", "grok", "Grok 4.7"),
+        m("grok-4.7-build-fast", "grok", "Grok 4.7 Build Fast"),
+        m("grok-4.6", "grok", "Grok 4.6"),
+        m("grok-4.5", "grok", "Grok 4.5"),
+        m("auto", "cursor", "Cursor"),
+        m("auto", "antigravity", "Antigravity"),
         // The live DeepSeek API serves exactly these two (verified against
         // GET /models 2026-07-12). `deepseek-chat` / `deepseek-reasoner` were
         // advertised here until DeepSeek scheduled them for hard retirement on
@@ -2251,23 +2277,19 @@ pub fn known_models() -> Vec<KnownModel> {
         m("deepseek-v4-pro", "deepseek", "DeepSeek V4 Pro"),
         // Legacy Flash ids resolve forward but are omitted from the picker.
         m(DEEPSEEK_FLASH_MODEL, "deepseek", "DeepSeek V4.1 Flash"),
-        m("gpt-6.3-astra", "openai-codex", "GPT-6.3 Astra (Codex)"),
-        m("gpt-6.2-sol", "openai-codex", "GPT-6.2 Sol (Codex)"),
-        m("gpt-6.2-astra", "openai-codex", "GPT-6.2 Astra (Codex)"),
-        m("gpt-6.1-sol", "openai-codex", "GPT-6.1 Sol (Codex)"),
-        m("gpt-6.1-terra", "openai-codex", "GPT-6.1 Terra (Codex)"),
-        m("gpt-6-sol", "openai-codex", "GPT-6 Sol (Codex)"),
-        m("gpt-6-luna", "openai-codex", "GPT-6 Luna (Codex)"),
-        m("gpt-6-astra", "openai-codex", "GPT-6 Astra (Codex)"),
-        m("gpt-5.6-sol", "openai-codex", "GPT-5.6 Sol (Codex)"),
-        m("gpt-5.6-terra", "openai-codex", "GPT-5.6 Terra (Codex)"),
-        m("gpt-5.6-luna", "openai-codex", "GPT-5.6 Luna (Codex)"),
-        m("gpt-reserve", "openai-codex", "GPT-Reserve (Codex)"),
-        m(
-            "codex-auto-review",
-            "openai-codex",
-            "Codex Auto Review (Codex)",
-        ),
+        m("gpt-6.3-astra", "openai-codex", "GPT-6.3 Astra"),
+        m("gpt-6.2-sol", "openai-codex", "GPT-6.2 Sol"),
+        m("gpt-6.2-astra", "openai-codex", "GPT-6.2 Astra"),
+        m("gpt-6.1-sol", "openai-codex", "GPT-6.1 Sol"),
+        m("gpt-6.1-terra", "openai-codex", "GPT-6.1 Terra"),
+        m("gpt-6-sol", "openai-codex", "GPT-6 Sol"),
+        m("gpt-6-luna", "openai-codex", "GPT-6 Luna"),
+        m("gpt-6-astra", "openai-codex", "GPT-6 Astra"),
+        m("gpt-5.6-sol", "openai-codex", "GPT-5.6 Sol"),
+        m("gpt-5.6-terra", "openai-codex", "GPT-5.6 Terra"),
+        m("gpt-5.6-luna", "openai-codex", "GPT-5.6 Luna"),
+        m("gpt-reserve", "openai-codex", "GPT-Reserve"),
+        m("codex-auto-review", "openai-codex", "Codex Auto Review"),
         // `gpt-5.5` left the menu 2026-11-13: the Codex catalog no longer lists
         // it and the backend answers 400 "not supported when using Codex with a
         // ChatGPT account" (verified live). It stays routable as a legacy arm.
@@ -2309,21 +2331,17 @@ pub fn known_models() -> Vec<KnownModel> {
         m("MiniMax-M3.1-Flash", "minimax", "MiniMax M3.1 Flash"),
         m("MiniMax-M2.7", "minimax", "MiniMax M2.7"),
         m("MiniMax-M2", "minimax", "MiniMax M2"),
-        m("k3.1-pro", "kimi-coding", "Kimi K3.1 Pro (coding plan)"),
+        m("k3.1-pro", "kimi-coding", "Kimi K3.1 Pro"),
         m(
             "k3.1-pro-highspeed",
             "kimi-coding",
-            "Kimi K3.1 Pro Highspeed (coding plan)",
+            "Kimi K3.1 Pro Highspeed",
         ),
-        m(
-            "kimi-for-coding",
-            "kimi-coding",
-            "Kimi K2.8 Preview (coding plan)",
-        ),
+        m("kimi-for-coding", "kimi-coding", "Kimi K2.8 Preview"),
         m(
             "kimi-for-coding-highspeed",
             "kimi-coding",
-            "Kimi K2.7 Code Highspeed (coding plan)",
+            "Kimi K2.7 Code Highspeed",
         ),
         // K3.1 Pro (+ highspeed): Moonshot's current flagship per its docs
         // (2026-11-13); the local Moonshot key was revoked, so docs-verified.
@@ -2364,7 +2382,7 @@ pub fn known_models() -> Vec<KnownModel> {
                 .is_ok_and(|sel| sel.provider == ProviderId::OpenAiCodex && sel.model == found.slug)
         })
         .map(|found| KnownModel {
-            label: format!("{} (Codex)", found.display_name),
+            label: model_display_label(&found.display_name).to_owned(),
             id: found.slug.clone(),
             provider: "openai-codex".to_string(),
         })
@@ -2768,21 +2786,64 @@ pub struct ModelRoute {
     pub unready: UnreadyDetails,
 }
 
+/// Presentation metadata only. Every tier remains selectable by exact route id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelTier {
+    Featured,
+    Standard,
+    Legacy,
+    Internal,
+}
+
+impl ModelRoute {
+    /// Use the provider and wire id so discovery, labels and auth readiness
+    /// cannot change a model's tier or classify a same-named local model.
+    pub fn tier(&self) -> ModelTier {
+        use ModelTier::*;
+        match (self.provider.as_str(), self.model_id.as_str()) {
+            ("openai-codex" | "openai" | "openai-chatgpt", "codex-auto-review" | "gpt-reserve") => {
+                Internal
+            }
+            ("openai-codex" | "openai" | "openai-chatgpt", id)
+                if id.starts_with("gpt-5.6-") || id.starts_with("gpt-4o") =>
+            {
+                Legacy
+            }
+            ("glm", id) if id.starts_with("glm-4.") || matches!(id, "glm-5" | "glm-5.2") => Legacy,
+            ("kimi" | "kimi-coding", id) if id.starts_with("kimi-k2") => Legacy,
+            ("kimi-coding", "kimi-for-coding" | "kimi-for-coding-highspeed") => Legacy,
+            ("kimi-coding", id) if id.starts_with("k2") => Legacy,
+
+            ("openai-codex" | "openai" | "openai-chatgpt", "gpt-6.3-astra" | "gpt-6.2-sol")
+            | ("openai" | "openai-chatgpt", "gpt-6.1-sol" | "gpt-6.1-terra")
+            | (
+                "claude-code" | "anthropic",
+                "claude-fable-5-2" | "claude-opus-5-5" | "claude-sonnet-5-5",
+            )
+            | ("google", "gemini-4-neon" | "gemini-4-hydrogen")
+            | ("glm", "glm-5.4")
+            | ("kimi", "kimi-k3.1-pro")
+            | ("kimi-coding", "k3.1-pro")
+            | ("minimax", "MiniMax-M3" | "MiniMax-M3.1-Flash")
+            | ("deepseek", "deepseek-v4-pro" | DEEPSEEK_FLASH_MODEL)
+            | ("grok" | "xai", "grok-4.7")
+            | ("cursor" | "antigravity", "auto") => Featured,
+            _ => Standard,
+        }
+    }
+}
+
 /// Pure catalog; readiness is resolved separately from the caller's environment.
 pub fn model_routes() -> Vec<ModelRoute> {
     let legacy = known_models();
     let mut routes = Vec::new();
     for model in &legacy {
-        let label = if model.provider == "claude-code" {
-            format!("{} (Claude Code)", model.label)
-        } else {
-            model.label.clone()
-        };
         routes.push(ModelRoute {
             id: format!("{}/{}", model.provider, model.id),
             model_id: model.id.clone(),
             provider: model.provider.clone(),
-            label,
+            label: model.label.clone(),
             ready: false,
             unready: Default::default(),
             effort_levels: model_effort_levels(&model.id)
@@ -2823,11 +2884,6 @@ pub fn model_routes() -> Vec<ModelRoute> {
         } else {
             continue;
         };
-        let label = if api_provider == "openai" {
-            model.label.replace("(Codex)", "(API)")
-        } else {
-            format!("{} (API)", model.label)
-        };
         routes.push(ModelRoute {
             id: format!("{api_provider}/{}", model.id),
             effort_levels: model_effort_levels(&model.id)
@@ -2836,7 +2892,7 @@ pub fn model_routes() -> Vec<ModelRoute> {
                 .collect(),
             model_id: model.id,
             provider: api_provider.into(),
-            label,
+            label: model.label,
             ready: false,
             unready: Default::default(),
             aliases: Vec::new(),
@@ -2862,11 +2918,11 @@ pub fn model_routes() -> Vec<ModelRoute> {
     // through Codex and the metered OpenAI API, so adding them to `known_models`
     // would make its bare-id contract ambiguous.
     for (model_id, label) in [
-        ("gpt-6.1-sol", "GPT-6.1 Sol (ChatGPT)"),
-        ("gpt-6.1-terra", "GPT-6.1 Terra (ChatGPT)"),
-        ("gpt-6-sol", "GPT-6 Sol (ChatGPT)"),
-        ("gpt-6-luna", "GPT-6 Luna (ChatGPT)"),
-        ("gpt-6-astra", "GPT-6 Astra (ChatGPT)"),
+        ("gpt-6.1-sol", "GPT-6.1 Sol"),
+        ("gpt-6.1-terra", "GPT-6.1 Terra"),
+        ("gpt-6-sol", "GPT-6 Sol"),
+        ("gpt-6-luna", "GPT-6 Luna"),
+        ("gpt-6-astra", "GPT-6 Astra"),
     ] {
         routes.push(ModelRoute {
             id: format!("openai-chatgpt/{model_id}"),
@@ -4455,6 +4511,68 @@ mod tests {
         let env_key = resolve_provider_config(&env).unwrap().credential.unwrap();
         assert!(matches!(env_key.source, CredentialSource::Env { .. }));
         assert!(env_key.secret.expose() == "synthetic-env-key");
+    }
+
+    #[test]
+    fn route_tiers_preserve_qualified_and_wire_ids() {
+        use ModelTier::*;
+        let routes = model_routes();
+        for (id, tier) in [
+            ("openai-codex/codex-auto-review", Internal),
+            ("openai-codex/gpt-reserve", Internal),
+            ("openai-codex/gpt-5.6-sol", Legacy),
+            ("openai/gpt-5.6-terra", Legacy),
+            ("openai/gpt-4o", Legacy),
+            ("openai/gpt-4o-mini", Legacy),
+            ("glm/glm-4.5-air", Legacy),
+            ("glm/glm-5", Legacy),
+            ("glm/glm-5.2", Legacy),
+            ("glm/glm-5-turbo", Standard),
+            ("glm/glm-5.1", Standard),
+            ("kimi/kimi-k2.6", Legacy),
+            ("kimi-coding/kimi-for-coding", Legacy),
+            ("kimi-coding/kimi-for-coding-highspeed", Legacy),
+            ("openai-codex/gpt-6.3-astra", Featured),
+            ("openai/gpt-6.1-sol", Featured),
+            ("openai-chatgpt/gpt-6.1-sol", Featured),
+            ("anthropic/claude-fable-5-2", Featured),
+            ("claude-code/claude-sonnet-5-5", Featured),
+            ("google/gemini-4-neon", Featured),
+            ("glm/glm-5.4", Featured),
+            ("kimi/kimi-k3.1-pro", Featured),
+            ("kimi-coding/k3.1-pro", Featured),
+            ("minimax/MiniMax-M3.1-Flash", Featured),
+            ("deepseek/deepseek-flash", Featured),
+            ("grok/grok-4.7", Featured),
+            ("xai/grok-4.7", Featured),
+            ("cursor/auto", Featured),
+            ("antigravity/auto", Featured),
+        ] {
+            let route = routes
+                .iter()
+                .find(|r| r.id == id)
+                .unwrap_or_else(|| panic!("{id}"));
+            assert_eq!(route.tier(), tier, "{id}");
+            assert_eq!(id, format!("{}/{}", route.provider, route.model_id));
+        }
+    }
+
+    #[test]
+    fn dynamic_tiers_are_scoped_to_the_provider_and_exact_wire_spelling() {
+        let mut route = model_routes().remove(0);
+        for (provider, wire, expected) in [
+            ("openai-chatgpt", "gpt-5.6-preview", ModelTier::Legacy),
+            ("kimi-coding", "k2.8", ModelTier::Legacy),
+            ("glm", "glm-5.20", ModelTier::Standard),
+            ("minimax", "minimax-m3", ModelTier::Standard),
+            ("ollama", "gpt-reserve", ModelTier::Standard),
+            ("openai-compatible", "gpt-4o", ModelTier::Standard),
+            ("mesh", "org/model:Q4@studio", ModelTier::Standard),
+        ] {
+            route.provider = provider.into();
+            route.model_id = wire.into();
+            assert_eq!(route.tier(), expected, "{provider}/{wire}");
+        }
     }
 
     #[test]
@@ -6181,8 +6299,51 @@ mod tests {
     }
 
     #[test]
+    fn catalog_labels_preserve_variants_and_qualified_routes() {
+        with_codex_cache(None, || {
+            let routes = model_routes();
+            for model in known_models() {
+                assert_eq!(model_display_label(&model.label), model.label);
+            }
+            for route in &routes {
+                assert_eq!(route.id, format!("{}/{}", route.provider, route.model_id));
+                assert_eq!(model_display_label(&route.label), route.label);
+            }
+            for (id, label) in [
+                ("grok/grok-4.7-build-fast", "Grok 4.7 Build Fast"),
+                ("xai/grok-4.7", "Grok 4.7"),
+                ("cursor/auto", "Cursor"),
+                ("antigravity/auto", "Antigravity"),
+                ("deepseek/deepseek-flash", "DeepSeek V4.1 Flash"),
+                ("openai-codex/codex-auto-review", "Codex Auto Review"),
+                ("openai-codex/gpt-6.1-sol", "GPT-6.1 Sol"),
+                ("openai/gpt-6.1-sol", "GPT-6.1 Sol"),
+                ("openai-chatgpt/gpt-6.1-sol", "GPT-6.1 Sol"),
+                ("claude-code/claude-opus-5-5", "Claude Opus 5.5"),
+                ("anthropic/claude-opus-5-5", "Claude Opus 5.5"),
+                ("minimax/MiniMax-M3.1-Flash", "MiniMax M3.1 Flash"),
+                ("kimi-coding/k3.1-pro-highspeed", "Kimi K3.1 Pro Highspeed"),
+                ("kimi-coding/kimi-for-coding", "Kimi K2.8 Preview"),
+                (
+                    "kimi-coding/kimi-for-coding-highspeed",
+                    "Kimi K2.7 Code Highspeed",
+                ),
+                ("kimi/kimi-k3.1-pro-highspeed", "Kimi K3.1 Pro Highspeed"),
+                ("glm/glm-5.3-flash", "GLM 5.3 Flash"),
+                ("google/gemini-4-neon", "Gemini 4 Neon"),
+            ] {
+                let route = routes
+                    .iter()
+                    .find(|r| r.id == id)
+                    .unwrap_or_else(|| panic!("missing {id}"));
+                assert_eq!(route.label, label, "{id}");
+            }
+        });
+    }
+
+    #[test]
     fn codex_cache_adds_unknown_model_with_limits_and_efforts() {
-        let cache = r#"{"models":[{"slug":"gpt-9-test","display_name":"GPT-9 Test",
+        let cache = r#"{"models":[{"slug":"gpt-9-test","display_name":"GPT-9 Test (Codex)",
             "visibility":"hide","context_window":300000,
             "supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},
             {"effort":"high"},{"effort":"ultra"}]}]}"#;
@@ -6192,7 +6353,7 @@ mod tests {
                 .find(|m| m.id == "gpt-9-test")
                 .expect("discovered model advertised");
             assert_eq!(added.provider, "openai-codex");
-            assert_eq!(added.label, "GPT-9 Test (Codex)");
+            assert_eq!(added.label, "GPT-9 Test");
             for spec in ["gpt-9-test", "openai-codex/gpt-9-test", "codex/gpt-9-test"] {
                 let sel = resolve_model_selection(&env(&[("OCEAN_MODEL", spec)])).unwrap();
                 assert_eq!(sel.provider, ProviderId::OpenAiCodex);
@@ -7356,7 +7517,7 @@ mod tests {
             let model = catalog_model(spec).unwrap();
             assert_eq!(model.provider, "antigravity");
             assert_eq!(model.id, "auto");
-            assert_eq!(model.label, "Antigravity (CLI default)");
+            assert_eq!(model.label, "Antigravity");
         }
         let models = known_models();
         assert!(models.iter().any(|m| m.provider == "grok"));
