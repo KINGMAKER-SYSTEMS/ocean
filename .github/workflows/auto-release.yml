@@ -1,0 +1,93 @@
+name: Auto release
+
+on:
+  schedule:
+    - cron: '0 */2 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Print the next tag without creating it
+        type: boolean
+        default: false
+
+concurrency:
+  group: ocean-auto-release
+  cancel-in-progress: false
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  patch-release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Decide the next patch release
+        id: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          api() {
+            gh api "$@" 2>/dev/null || { echo 'GitHub API read failed' >&2; return 1; }
+          }
+          repo="repos/$GITHUB_REPOSITORY"
+          run_file="$RUNNER_TEMP/ocean-ci-run.json"
+          jobs_file="$RUNNER_TEMP/ocean-ci-jobs.json"
+          api --method GET "$repo/actions/workflows/ci.yml/runs" \
+            -f branch=main -f event=push -f head_sha="$GITHUB_SHA" -F per_page=1 \
+            --jq '.workflow_runs[0] // {}' > "$run_file"
+          echo '[]' > "$jobs_file"
+          if jq -e '.status == "completed" and .conclusion == "success"' "$run_file" >/dev/null; then
+            run_id="$(jq -er '.id' "$run_file")"
+            attempt="$(jq -er '.run_attempt' "$run_file")"
+            # Failed-job reruns retain successful jobs from earlier attempts.
+            api --paginate "$repo/actions/runs/$run_id/jobs?filter=all&per_page=100" \
+              | jq -s --argjson attempt "$attempt" '
+                [.[].jobs[]]
+                | if any(.[]; .run_attempt == $attempt) and all(.[]; .run_attempt <= $attempt)
+                  then group_by(.name) | map(max_by(.run_attempt))
+                  else [] end
+              ' > "$jobs_file"
+          fi
+
+          tag="$(python3 platform/ocean-os/ops/auto_release.py "$GITHUB_SHA" "$run_file" "$jobs_file")"
+          if [[ -n "$tag" ]]; then
+            live_head="$(api "$repo/git/ref/heads/main" --jq '.object.sha')"
+            if [[ "$live_head" != "$GITHUB_SHA" ]]; then
+              echo 'Skipping release: main advanced during this run'
+              exit 0
+            fi
+            echo "Would tag $GITHUB_SHA as $tag"
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create tag and dispatch release
+        if: steps.candidate.outputs.tag != '' && !inputs.dry_run
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.candidate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if ! gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f ref="refs/tags/$RELEASE_TAG" -f sha="$GITHUB_SHA" >/dev/null 2>&1; then
+            echo "Failed to create $RELEASE_TAG; check for an existing tag and verify tag creation permissions." >&2
+            exit 1
+          fi
+          # The repository token's tag creation does not emit a workflow push event.
+          if ! gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Created $RELEASE_TAG, but dispatch was unconfirmed. Check release runs for that tag before dispatching it manually." >&2
+            exit 1
+          fi
+          echo "Dispatched release.yml for $RELEASE_TAG"

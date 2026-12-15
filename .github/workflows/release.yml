@@ -1,7 +1,7 @@
 name: Release
 
-# Manual dispatch validates a release candidate without publishing. A stable
-# vMAJOR.MINOR.PATCH tag on main validates and publishes the exact artifact.
+# Branch dispatch validates a release candidate. A stable vMAJOR.MINOR.PATCH
+# tag on main validates and publishes on tag push or plain tag dispatch.
 on:
   workflow_dispatch:
     inputs:
@@ -53,7 +53,7 @@ jobs:
           persist-credentials: false
 
       - name: Validate stable release tag is contained in main
-        if: github.event_name == 'push'
+        if: github.ref_type == 'tag'
         shell: bash
         run: |
           set -euo pipefail
@@ -96,7 +96,13 @@ jobs:
         run: cargo fetch --locked
 
       - name: Build release binaries
-        run: cargo build --locked --release -p ocean-tui -p ocean-daemon
+        run: |
+          export OCEAN_BUILD_REVISION="$GITHUB_SHA"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            export OCEAN_RELEASE_VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          cargo build --locked --release -p ocean-tui -p ocean-daemon
+          test "$(target/release/ocean-daemon --version)" = "ocean-daemon ${GITHUB_SHA:0:12}"
 
       - name: Stage and verify arm64 binaries
         run: |
@@ -143,13 +149,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
             version="${GITHUB_REF_NAME#v}"
             npm version --no-git-tag-version --allow-same-version "$version"
           else
             version="0.0.0-dev"
           fi
           test "$(node -p 'require("./package.json").version')" = "$version"
+          npm pkg set "oceanRevision=$GITHUB_SHA"
           echo "RELEASE_VERSION=$version" >> "$GITHUB_ENV"
 
       - name: Generate deterministic dependency-license inventory
@@ -175,7 +182,7 @@ jobs:
           set -euo pipefail
           legal_files=(LICENSE LICENSE-APACHE LICENSE-MIT NOTICE.md CREDITS.md TRADEMARKS.md)
           mkdir -p release-staging/npm/bin release-staging/binary
-          cp packaging/npm/package.json packaging/npm/README.md packaging/npm/ocean-update.sh release-staging/npm/
+          cp packaging/npm/package.json packaging/npm/README.md packaging/npm/ocean-update.sh packaging/npm/ocean-daemon-update-common.sh release-staging/npm/
           cp packaging/npm/bin/ocean packaging/npm/bin/ocean-daemon release-staging/npm/bin/
           cp packaging/npm/bin/ocean packaging/npm/bin/ocean-daemon release-staging/binary/
           for legal_file in "${legal_files[@]}"; do
@@ -223,10 +230,10 @@ jobs:
           (cd release-staging && shasum -a 256 -c ocean-macos-arm64.tar.gz.sha256)
           rm -rf release-staging/binary release-staging/generated
 
-      - name: Smoke-test twelve-file npm and Bun installs
+      - name: Smoke-test thirteen-file npm and Bun installs
         run: |
           SOURCE_ROOT="$GITHUB_WORKSPACE/platform/ocean-os" RUN_BUN_SMOKE=1 \
-            EXPECTED_VERSION="$RELEASE_VERSION" \
+            EXPECTED_VERSION="$RELEASE_VERSION" EXPECTED_REVISION="$GITHUB_SHA" \
             packaging/npm/test-package.sh release-staging/npm
 
       - name: Upload validated release artifact
@@ -395,7 +402,7 @@ jobs:
 
   publish:
     name: publish stable release
-    if: github.event_name == 'push'
+    if: github.ref_type == 'tag'
     needs: [validate, validate-linux]
     runs-on: ubuntu-latest
     timeout-minutes: 15
