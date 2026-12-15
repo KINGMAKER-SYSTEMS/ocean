@@ -107,6 +107,13 @@ fn hidden(route: &ModelRoute, hide: &[String]) -> bool {
     })
 }
 
+/// Shared wire shape for the full catalog and the grouped picker.
+pub(super) fn route_entry(route: &ModelRoute) -> Value {
+    let mut entry = json!(route);
+    entry["tier"] = json!(route.tier());
+    entry
+}
+
 /// The grouped picker. `current` is the daemon's default route, kept even when
 /// it would otherwise be hidden as older.
 pub(super) fn build(
@@ -160,6 +167,7 @@ pub(super) fn build(
             if name == LOCAL_GROUP {
                 models.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()));
             }
+            let models: Vec<_> = models.into_iter().map(route_entry).collect();
             json!({ "group": name, "models": models })
         })
         .collect();
@@ -277,6 +285,9 @@ mod tests {
         let show = vec!["glm/glm-5.2".to_owned()];
         let hide = vec!["kimi/*".to_owned(), "deepseek/deepseek-v4-pro".to_owned()];
         let picker = build(&routes, "glm/glm-5.3", &show, &hide);
+        assert_eq!(picker[0]["models"][0]["tier"], "featured");
+        assert_eq!(picker[0]["models"][1]["tier"], "standard");
+        assert_eq!(picker[0]["models"][2]["tier"], "legacy");
         assert_eq!(
             ids(&picker),
             vec![(
