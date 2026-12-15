@@ -80,6 +80,7 @@ async fn models_picker_add_polls_and_refreshes_the_local_group() {
         .unwrap()
         .unwrap();
     app.dispatch(catalog);
+    models_press(&mut app, 'a');
     let screen = render_app_to_string(&mut app, 100, 40);
     let add = screen.find("+ Add model…").unwrap();
     assert!(screen.find("Old model").unwrap() < add);
