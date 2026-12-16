@@ -350,6 +350,50 @@ pub(crate) async fn close(leases: Vec<ProjectConnection>) {
     }
 }
 
+#[cfg(test)]
+mod validation_tests {
+    use super::{literal, valid_credential};
+
+    #[test]
+    fn valid_credential_rejects_empty_and_reserved_names() {
+        for key in [
+            "",
+            "PATH",
+            "HOME",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "XDG_CONFIG_HOME",
+        ] {
+            assert!(!valid_credential(key), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn valid_credential_allows_only_ascii_uppercase_digits_and_underscores() {
+        for key in ["GITHUB_TOKEN", "2FA_KEY"] {
+            assert!(valid_credential(key), "{key:?}");
+        }
+        for key in ["KEYa", "A B", "A=B", "A-B", "KÉY"] {
+            assert!(!valid_credential(key), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn literal_rejects_nul_and_expansion_markers() {
+        for value in ["a\0b", "a$b", "a%b", "a{env:KEY}b"] {
+            assert!(!literal(value), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn literal_accepts_plain_text_paths_and_urls() {
+        for value in ["plain text", "/opt/mcp/server", "https://example.com/mcp"] {
+            assert!(literal(value), "{value:?}");
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
