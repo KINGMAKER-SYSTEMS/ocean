@@ -1357,4 +1357,77 @@ mod tests {
             Err(RoomStoreError::UnknownMailDraft { .. })
         ));
     }
+
+    #[test]
+    fn encode_kind_tags_reply_with_source_and_compose_without() {
+        let reply = RoomMailDraftKind::Reply {
+            source_thread_id: "t1".into(),
+        };
+        assert_eq!(
+            encode_kind(&reply).unwrap(),
+            ("reply", Some("t1".to_string()))
+        );
+        assert_eq!(
+            encode_kind(&RoomMailDraftKind::Compose).unwrap(),
+            ("compose", None)
+        );
+    }
+
+    #[test]
+    fn decode_kind_round_trips_both_encodings() {
+        let kinds = [
+            RoomMailDraftKind::Reply {
+                source_thread_id: "t1".into(),
+            },
+            RoomMailDraftKind::Compose,
+        ];
+        for kind in kinds {
+            let (tag, source) = encode_kind(&kind).unwrap();
+            assert_eq!(decode_kind(tag, source).unwrap(), kind);
+        }
+    }
+
+    #[test]
+    fn decode_kind_refuses_mismatched_tags_with_encode_error() {
+        for (tag, source) in [
+            ("reply", None),
+            ("compose", Some("t1".to_string())),
+            ("Reply", Some("t1".to_string())),
+            ("other", None),
+        ] {
+            let err = decode_kind(tag, source).unwrap_err();
+            assert!(
+                matches!(&err, RoomStoreError::Encode(msg) if msg.contains(tag)),
+                "expected an Encode error naming '{tag}', got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn encode_decision_maps_to_lowercase_tags() {
+        assert_eq!(encode_decision(RoomMailDraftDecision::Approve), "approve");
+        assert_eq!(encode_decision(RoomMailDraftDecision::Reject), "reject");
+    }
+
+    #[test]
+    fn decode_decision_round_trips_both_encodings() {
+        for decision in [
+            RoomMailDraftDecision::Approve,
+            RoomMailDraftDecision::Reject,
+        ] {
+            let raw = encode_decision(decision);
+            assert_eq!(decode_decision(raw).unwrap(), decision);
+        }
+    }
+
+    #[test]
+    fn decode_decision_refuses_unknown_values_with_encode_error() {
+        for raw in ["Approve", "", "maybe"] {
+            let err = decode_decision(raw).unwrap_err();
+            assert!(
+                matches!(&err, RoomStoreError::Encode(msg) if msg.contains(raw)),
+                "expected an Encode error naming '{raw}', got {err:?}"
+            );
+        }
+    }
 }
