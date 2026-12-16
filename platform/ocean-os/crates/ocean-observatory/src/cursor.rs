@@ -56,3 +56,59 @@ pub fn validate_monotonic(previous: Cursor, next: Cursor) -> Result<(), CursorEr
         Err(CursorError::NonMonotonic)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decimal_round_trip() {
+        for value in [0, 42, u64::MAX] {
+            let cursor = Cursor::new(value);
+            let decimal = cursor.as_string();
+            assert_eq!(decimal, value.to_string());
+            assert_eq!(Cursor::from_string(&decimal).unwrap(), cursor);
+        }
+    }
+
+    #[test]
+    fn parsing_accepts_a_leading_plus_like_u64() {
+        assert_eq!(Cursor::from_string("+5").unwrap(), Cursor::new(5));
+    }
+
+    #[test]
+    fn parsing_rejects_invalid_or_overflowing_decimals() {
+        for input in ["", "-1", " 5", "1.0", "18446744073709551616"] {
+            assert!(Cursor::from_string(input).is_err(), "accepted {input:?}");
+        }
+    }
+
+    #[test]
+    fn json_requires_a_decimal_string() {
+        let cursor = Cursor::new(42);
+        let json = serde_json::to_string(&cursor).unwrap();
+        assert_eq!(json, r#""42""#);
+        assert_eq!(serde_json::from_str::<Cursor>(&json).unwrap(), cursor);
+        assert!(serde_json::from_str::<Cursor>("42").is_err());
+    }
+
+    #[test]
+    fn next_and_consecutive_checks_saturate_at_max() {
+        let max = Cursor::new(u64::MAX);
+        assert_eq!(Cursor::new(u64::MAX - 1).next(), max);
+        assert_eq!(max.next(), max);
+        assert!(max.is_consecutive_after(max));
+        validate_monotonic(max, max).unwrap();
+    }
+
+    #[test]
+    fn monotonic_validation_requires_the_immediate_successor() {
+        validate_monotonic(Cursor::new(4), Cursor::new(5)).unwrap();
+        for (previous, next) in [(4, 4), (4, 6), (5, 4)] {
+            assert!(matches!(
+                validate_monotonic(Cursor::new(previous), Cursor::new(next)),
+                Err(CursorError::NonMonotonic)
+            ));
+        }
+    }
+}
