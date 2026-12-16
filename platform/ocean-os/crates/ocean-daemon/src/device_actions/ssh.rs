@@ -221,6 +221,51 @@ mod tests {
     use std::{os::unix::fs::PermissionsExt, path::PathBuf};
 
     #[test]
+    fn valid_alias_checks_length_and_ascii_characters() {
+        for alias in ["mesh-studio", "host.local", "a_b", "-host", "Node42"] {
+            assert!(valid_alias(alias), "{alias:?}");
+        }
+        assert!(valid_alias(&"a".repeat(255)));
+        assert!(!valid_alias(&"a".repeat(256)));
+
+        for alias in [
+            "",
+            "-oProxyCommand=x",
+            "a b",
+            "a\tb",
+            "a\nb",
+            "a@b",
+            "a/b",
+            "a;b",
+            "a$b",
+            "café",
+        ] {
+            assert!(!valid_alias(alias), "{alias:?}");
+        }
+    }
+
+    #[test]
+    fn diagnostic_trims_stderr_and_replaces_invalid_utf8() {
+        assert_eq!(diagnostic(b""), "remote command failed");
+        assert_eq!(diagnostic(b" \t\r\n"), "remote command failed");
+        assert_eq!(diagnostic(b"  access denied\n"), "access denied");
+        assert_eq!(diagnostic(b"a\xffb"), "a\u{fffd}b");
+    }
+
+    #[test]
+    fn diagnostic_keeps_first_2048_characters() {
+        let prefix = "é".repeat(2048);
+        assert_eq!(diagnostic(format!("{prefix}尾").as_bytes()), prefix);
+    }
+
+    #[test]
+    fn quote_remote_word_preserves_empty_words_quotes_and_spaces() {
+        assert_eq!(quote_remote_word(""), "''");
+        assert_eq!(quote_remote_word("a'b'c'd"), r"'a'\''b'\''c'\''d'");
+        assert_eq!(quote_remote_word(" a  b "), "' a  b '");
+    }
+
+    #[test]
     fn remote_argv_round_trips_shell_words() {
         let words = ["", "space here", "'quote'", "$HOME; *", "line\nbreak", "é"];
         let script = format!(
