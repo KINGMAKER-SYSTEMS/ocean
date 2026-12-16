@@ -1796,4 +1796,6 @@ The picker limits ready entries to council-supported Chat Completions providers
 and Responses, Anthropic, Gemini, coding-plan, and native CLI transports are excluded.
 Operators explicitly check a nonempty roster before submitting. Admission errors
 in HTTP 200 responses are displayed, and failed requests preserve the question.
-Verify with `cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui council::tests`.
+The council unit tests cover the roster and convene helpers as well as display
+label fallbacks, character-based truncation, percentage clamping, and state
+classes. Verify with `cargo test -p ocean-surface-ui council::`.
