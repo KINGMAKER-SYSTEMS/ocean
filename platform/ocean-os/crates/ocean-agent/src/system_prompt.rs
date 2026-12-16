@@ -242,7 +242,7 @@ fn compact_memory_text(text: &str) -> String {
     let mut previous_was_space = false;
     let mut char_count = 0;
     let mut clipped = false;
-    for ch in text.chars() {
+    for ch in text.trim_end().chars() {
         let ch = if ch.is_whitespace() { ' ' } else { ch };
         if ch == ' ' && (previous_was_space || compact.is_empty()) {
             continue;
@@ -256,6 +256,9 @@ fn compact_memory_text(text: &str) -> String {
         previous_was_space = ch == ' ';
     }
     if clipped {
+        if previous_was_space {
+            compact.pop();
+        }
         compact.push('…');
     }
     compact
@@ -1568,6 +1571,52 @@ mod tests {
             .contains("Tool definitions supplied with the turn are authoritative"));
         assert!(!super::BASE_SYSTEM_PROMPT.contains("## What ocean-os is"));
         assert!(!super::BASE_SYSTEM_PROMPT.contains("browser_navigate"));
+    }
+
+    #[test]
+    fn compact_memory_text_collapses_whitespace_and_skips_leading_spaces() {
+        assert_eq!(
+            super::compact_memory_text("  \t\nfirst\nsecond\tthird   fourth"),
+            "first second third fourth"
+        );
+    }
+
+    #[test]
+    fn compact_memory_text_trims_trailing_whitespace() {
+        assert_eq!(super::compact_memory_text("fact \t\n"), "fact");
+        let full = "a".repeat(200);
+        assert_eq!(super::compact_memory_text(&format!("{full}  ")), full);
+    }
+
+    #[test]
+    fn compact_memory_text_keeps_exactly_200_chars() {
+        let full = "a".repeat(200);
+        assert_eq!(super::compact_memory_text(&full), full);
+    }
+
+    #[test]
+    fn compact_memory_text_clips_201_chars() {
+        assert_eq!(
+            super::compact_memory_text(&"a".repeat(201)),
+            format!("{}…", "a".repeat(200))
+        );
+    }
+
+    #[test]
+    fn compact_memory_text_counts_unicode_chars_instead_of_bytes() {
+        assert_eq!(
+            super::compact_memory_text(&"海".repeat(201)),
+            format!("{}…", "海".repeat(200))
+        );
+    }
+
+    #[test]
+    fn compact_memory_text_removes_space_before_ellipsis() {
+        let prefix = "a".repeat(199);
+        assert_eq!(
+            super::compact_memory_text(&format!("{prefix} word")),
+            format!("{prefix}…")
+        );
     }
 
     #[test]
