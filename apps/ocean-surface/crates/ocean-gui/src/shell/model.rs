@@ -1459,6 +1459,141 @@ mod tests {
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    fn file_entry(path: &str) -> WorkspaceEntry {
+        WorkspaceEntry {
+            path: PathBuf::from(path),
+            name: path.rsplit('/').next().unwrap_or(path).to_string(),
+            kind: WorkspaceEntryKind::File,
+            children: Vec::new(),
+        }
+    }
+
+    fn dir_entry(path: &str, children: Vec<WorkspaceEntry>) -> WorkspaceEntry {
+        WorkspaceEntry {
+            path: PathBuf::from(path),
+            name: path.rsplit('/').next().unwrap_or(path).to_string(),
+            kind: WorkspaceEntryKind::Directory,
+            children,
+        }
+    }
+
+    #[test]
+    fn utf16_offset_maps_ascii_and_bounds() {
+        assert_eq!(utf16_offset_in_text_to_char_offset("abc", 0), 0);
+        assert_eq!(utf16_offset_in_text_to_char_offset("abc", 2), 2);
+        assert_eq!(utf16_offset_in_text_to_char_offset("abc", 3), 3);
+        assert_eq!(utf16_offset_in_text_to_char_offset("abc", 99), 3);
+        assert_eq!(utf16_offset_in_text_to_char_offset("", 5), 0);
+    }
+
+    #[test]
+    fn utf16_offset_handles_surrogate_pairs() {
+        assert_eq!(utf16_offset_in_text_to_char_offset("🙂", 0), 0);
+        assert_eq!(utf16_offset_in_text_to_char_offset("🙂", 1), 0);
+        assert_eq!(utf16_offset_in_text_to_char_offset("🙂", 2), 1);
+        assert_eq!(utf16_offset_in_text_to_char_offset("🙂", 3), 1);
+        assert_eq!(utf16_offset_in_text_to_char_offset("a🙂b", 2), 1);
+        assert_eq!(utf16_offset_in_text_to_char_offset("a🙂b", 3), 2);
+        assert_eq!(utf16_offset_in_text_to_char_offset("a🙂b", 4), 3);
+    }
+
+    #[test]
+    fn utf16_range_maps_mixed_text() {
+        assert_eq!(utf16_range_in_text_to_char_range("a🙂b", 1..3), 1..2);
+        assert_eq!(utf16_range_in_text_to_char_range("a🙂b", 0..4), 0..3);
+        assert_eq!(utf16_range_in_text_to_char_range("a🙂b", 3..99), 2..3);
+        assert_eq!(utf16_range_in_text_to_char_range("a🙂b", 2..2), 1..1);
+    }
+
+    #[test]
+    fn normalize_markdown_target_sets_markdown_extension() {
+        assert_eq!(
+            normalize_markdown_target(PathBuf::from("notes")),
+            PathBuf::from("notes.md")
+        );
+        assert_eq!(
+            normalize_markdown_target(PathBuf::from("a.MD")),
+            PathBuf::from("a.MD")
+        );
+        assert_eq!(
+            normalize_markdown_target(PathBuf::from("a.markdown")),
+            PathBuf::from("a.markdown")
+        );
+        assert_eq!(
+            normalize_markdown_target(PathBuf::from("dir/a.txt")),
+            PathBuf::from("dir/a.md")
+        );
+    }
+
+    #[test]
+    fn path_matches_active_covers_ancestors_and_descendants() {
+        let dir = Path::new("/root/docs");
+        let file = Path::new("/root/docs/a.md");
+        assert!(path_matches_active(file, file));
+        assert!(path_matches_active(dir, file));
+        assert!(path_matches_active(file, dir));
+        assert!(!path_matches_active(
+            Path::new("/root/docs/a.md"),
+            Path::new("/root/docs/b.md")
+        ));
+        assert!(!path_matches_active(
+            Path::new("/root/docs"),
+            Path::new("/root/docs2/a.md")
+        ));
+    }
+
+    #[test]
+    fn markdown_entry_helpers_walk_nested_tree() {
+        let nested = dir_entry(
+            "/root/a",
+            vec![dir_entry(
+                "/root/a/b",
+                vec![file_entry("/root/a/b/x.txt"), file_entry("/root/a/b/y.MD")],
+            )],
+        );
+        let plain = dir_entry("/root/c", vec![file_entry("/root/c/z.txt")]);
+        assert!(entry_has_markdown(&nested));
+        assert!(!entry_has_markdown(&plain));
+        assert!(!entry_has_markdown(&file_entry("/root/q.rs")));
+        assert!(entry_has_markdown(&file_entry("/root/q.markdown")));
+
+        let tree = WorkspaceTree {
+            root: PathBuf::from("/root"),
+            entries: vec![plain.clone(), nested],
+            max_depth: 4,
+            stats: WorkspaceStats::default(),
+        };
+        assert_eq!(
+            first_markdown_path(&tree),
+            Some(PathBuf::from("/root/a/b/y.MD"))
+        );
+
+        let empty = WorkspaceTree {
+            root: PathBuf::from("/root"),
+            entries: vec![plain],
+            max_depth: 4,
+            stats: WorkspaceStats::default(),
+        };
+        assert_eq!(first_markdown_path(&empty), None);
+    }
+
+    #[test]
+    fn non_empty_path_filters_missing_and_empty_values() {
+        assert_eq!(non_empty_path(None), None);
+        assert_eq!(non_empty_path(Some(OsString::new())), None);
+        assert_eq!(
+            non_empty_path(Some(OsString::from("/tmp/x"))),
+            Some(PathBuf::from("/tmp/x"))
+        );
+    }
+
+    #[test]
+    fn max_document_start_line_saturates_at_zero() {
+        assert_eq!(max_document_start_line(0), 0);
+        assert_eq!(max_document_start_line(1), 0);
+        assert_eq!(max_document_start_line(10), 9);
+    }
+
     #[test]
     fn derives_outline_from_markdown_headings() {
         let lines = vec![
