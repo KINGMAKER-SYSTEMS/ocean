@@ -69,3 +69,78 @@ pub fn read_operator_key(_path: &Path) -> std::io::Result<String> {
         "operator key security verification is unavailable on this platform",
     ))
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{read_operator_key, validate_operator_key_file, OPERATOR_KEY_FILE};
+    use std::fs::{self, File, Permissions};
+    use std::io::ErrorKind;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::path::{Path, PathBuf};
+
+    fn write_key(dir: &Path, contents: &str, mode: u32) -> PathBuf {
+        let path = dir.join(OPERATOR_KEY_FILE);
+        fs::write(&path, contents).unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(mode)).unwrap();
+        path
+    }
+
+    #[test]
+    fn trims_surrounding_whitespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_key(dir.path(), "  key\n", 0o600);
+        assert_eq!(read_operator_key(&path).unwrap(), "key");
+    }
+
+    #[test]
+    fn accepts_private_file_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_key(dir.path(), "key", 0o600);
+        let file = File::open(path).unwrap();
+        validate_operator_key_file(&file).unwrap();
+    }
+
+    #[test]
+    fn rejects_whitespace_only_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_key(dir.path(), " \t\n", 0o600);
+        let err = read_operator_key(&path).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn rejects_group_or_world_readable_key() {
+        let dir = tempfile::tempdir().unwrap();
+        for mode in [0o644, 0o640] {
+            let path = write_key(dir.path(), "key", mode);
+            let err = read_operator_key(&path).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::PermissionDenied, "mode {mode:04o}");
+        }
+    }
+
+    #[test]
+    fn refuses_to_follow_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_key(dir.path(), "key", 0o600);
+        let link = dir.path().join("link");
+        symlink(path, &link).unwrap();
+        let err = read_operator_key(&link).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
+    }
+
+    #[test]
+    fn rejects_key_with_second_hard_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_key(dir.path(), "key", 0o600);
+        fs::hard_link(&path, dir.path().join("link")).unwrap();
+        let err = read_operator_key(&path).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn rejects_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = read_operator_key(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+    }
+}
