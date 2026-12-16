@@ -83,7 +83,8 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   the artifact quota receive a full-output link. Walk failures and exhausted
   sorting/capture quotas report incomplete output; grep's original ignored,
   binary and oversized-file exclusions still define its search scope.
-  Validate `cargo test --locked -p ocean-runtime --lib tools::grep`,
+  Validate shared paging and capture with `cargo test -p ocean-runtime result_window`.
+  Validate callers with `cargo test --locked -p ocean-runtime --lib tools::grep`,
   `--lib tools::glob_tool`, `--lib tools::ls` and
   `--test artifact_spill_wiring filesystem_record_windows`.
 - Glob preserves process-cwd relative calls and bound dot/repeated-separator patterns. Normalize matching paths without canonicalizing symlinks, resolving parent components or rewriting wildcard syntax; retain relative outputs and literal-prefix dot spelling.
