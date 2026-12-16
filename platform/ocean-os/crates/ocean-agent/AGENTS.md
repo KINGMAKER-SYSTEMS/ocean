@@ -588,9 +588,10 @@ transcripts by session id.
 - `cargo test -p ocean-agent room_mail --locked` — sourced list/read/search
   data, the readable `latest_message_id` in thread listings, page overflow,
   empty versus unavailable, scope selection refusal and no write operation.
-- `cargo test -p ocean-agent room_resources --locked -- --nocapture` — includes
-  raw-name validator proof on every Unix and explicit `EILSEQ` accounting where
-  the filesystem refuses synthetic invalid filename creation.
+- `cargo test -p ocean-agent room_resources --locked -- --nocapture` — covers
+  resource ID shape, lexical path normalization, chunk-budget parsing and bounds,
+  raw-name validation on Unix, and explicit `EILSEQ` accounting where the
+  filesystem refuses synthetic invalid filename creation.
 - `cargo test -p ocean-agent memory_tools --locked`
 - `cargo test -p ocean-agent agentdir --locked`
 - `cargo test -p ocean-agent without_tools_suppresses_combined --locked`
