@@ -549,6 +549,9 @@ transcripts by session id.
 
 ## Verification
 
+- `cargo test -p ocean-agent session::` covers Recall hit ordering and phrase
+  normalization, plus the persisted workspace-folder slug format.
+
 - Production built-ins, both in `AgentRuntime::with_config_dir` and full
   `build_capability_registry` assembly, bind finalized artifact persistence to
   the owned config directory. Direct `BuiltinProvider::new()` remains ephemeral;
