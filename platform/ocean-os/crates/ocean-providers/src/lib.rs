@@ -5612,6 +5612,71 @@ mod tests {
     }
 
     #[test]
+    fn local_model_label_with_quant_overrides_the_variant_only() {
+        for (tag, quantization, label) in [
+            (
+                "qwen3.8:27b-nvfp4",
+                Some("oQ4e"),
+                "Qwen3.8 27B · oQ4e · Studio",
+            ),
+            ("qwen3.8:27b-nvfp4", None, "Qwen3.8 27B · NVFP4 · Studio"),
+            ("seatC", Some("Q8_0"), "SeatC · Q8_0 · Studio"),
+            ("qwen3.8:27b-nvfp4", Some(""), "Qwen3.8 27B · Studio"),
+            (
+                "hf.co/org/Qwen4-35B-GGUF:Q4_K_M",
+                Some("oQ4e"),
+                "Qwen4 35B · oQ4e · Studio",
+            ),
+            (
+                "hf.co/org/Qwen4-35B-GGUF:Q4_K_M",
+                None,
+                "Qwen4 35B · Q4_K_M · Studio",
+            ),
+        ] {
+            assert_eq!(
+                local_model_label_with_quant(tag, "studio", quantization),
+                label,
+                "{tag} {quantization:?}"
+            );
+        }
+        assert_eq!(
+            local_model_label_with_quant("hf.co/org/Qwen4-GGUF:Q4_K_M", "mesh", Some("oQ4e")),
+            "Qwen4 · oQ4e · Mesh"
+        );
+    }
+
+    #[test]
+    fn local_model_label_with_quant_hugging_face_branch_strips_gguf_and_maps_oq4e() {
+        for (tag, label) in [
+            ("hf.co/org/Qwen4-GGUF:oq4e", "Qwen4 · oQ4e · Studio"),
+            ("hf.co/org/Qwen4-GGUF:oq4e-mtp", "Qwen4 · oQ4e · Studio"),
+            ("hf.co/org/Qwen4-GGUF:OQ4E_MTP", "Qwen4 · oQ4e · Studio"),
+            (
+                "hf.co/org/My_Model_GGUF:Q4_K_M",
+                "My Model · Q4_K_M · Studio",
+            ),
+            ("hf.co/org/Plain-Repo:Q8_0", "Plain Repo · Q8_0 · Studio"),
+            // The Hugging Face branch keeps an unrecognised variant verbatim.
+            ("hf.co/org/Qwen4-GGUF:q4_k_m", "Qwen4 · q4_k_m · Studio"),
+            // A nested owner path is not a Hugging Face repo tag; the generic branch titles it.
+            (
+                "hf.co/org/sub/Repo-GGUF:Q4_K_M",
+                "Hf.co/org/sub/Repo GGUF · Q4_K_M · Studio",
+            ),
+        ] {
+            assert_eq!(
+                local_model_label_with_quant(tag, "studio", None),
+                label,
+                "{tag}"
+            );
+        }
+        assert_eq!(
+            local_model_label_with_quant("hf.co/org/Qwen4-GGUF:oq4e", "studio", Some("Q8_0")),
+            "Qwen4 · Q8_0 · Studio"
+        );
+    }
+
+    #[test]
     fn served_quant_replaces_only_the_variant_quant_keeping_size_parts() {
         for accepted in [
             "q4", "q4km", "q4_k_m", "q4-k-m", "q6-k", "q8-0", "q4-0-4-8", "iq4xs", "iq4-xs",
