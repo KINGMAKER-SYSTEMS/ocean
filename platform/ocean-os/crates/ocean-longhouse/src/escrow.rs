@@ -2325,4 +2325,55 @@ mod tests {
             .unwrap();
         assert!(matches!(action, BreachAction::Revoked(_)));
     }
+
+    #[test]
+    fn encode_role_maps_each_variant_to_its_lowercase_name() {
+        assert_eq!(encode_role(AgentRole::Courier), "courier");
+        assert_eq!(encode_role(AgentRole::Steward), "steward");
+        assert_eq!(encode_role(AgentRole::Firekeeper), "firekeeper");
+        assert_eq!(encode_role(AgentRole::Validator), "validator");
+    }
+
+    #[test]
+    fn decode_role_round_trips_encoded_names_and_rejects_unknown() {
+        for role in [
+            AgentRole::Courier,
+            AgentRole::Steward,
+            AgentRole::Firekeeper,
+            AgentRole::Validator,
+        ] {
+            assert_eq!(decode_role(encode_role(role)).unwrap(), role);
+        }
+
+        for bad in ["Courier", "", "admin"] {
+            match decode_role(bad) {
+                Err(EscrowError::Encode(msg)) => {
+                    assert!(msg.contains("unknown role"), "unexpected message: {msg}");
+                }
+                other => panic!("expected Encode error for {bad:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn parse_uuid_round_trips_and_quotes_bad_values() {
+        let text = "6f9619ff-8b86-d011-b42d-00cf4fc964ff";
+        let id = Uuid::parse_str(text).unwrap();
+        assert_eq!(parse_uuid(text).unwrap(), id);
+        assert_eq!(parse_uuid(text).unwrap().to_string(), text);
+        assert_eq!(
+            parse_uuid("6F9619FF-8B86-D011-B42D-00CF4FC964FF").unwrap(),
+            id
+        );
+
+        for bad in ["", "not-a-uuid", "6f9619ff-8b86-d011-b42d-00cf4fc964f"] {
+            match parse_uuid(bad) {
+                Err(EscrowError::Encode(msg)) => assert!(
+                    msg.contains(&format!("'{bad}'")),
+                    "message must quote the bad value: {msg}"
+                ),
+                other => panic!("expected Encode error for {bad:?}, got {other:?}"),
+            }
+        }
+    }
 }
