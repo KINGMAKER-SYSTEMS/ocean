@@ -2,8 +2,8 @@ use std::{collections::BTreeMap, time::Duration};
 
 use ocean_providers::{
     fallback_candidates, parse_login_hub_url, resolve_provider_config, turn_fallback_candidates,
-    ProviderEnv, ProviderId, UnreadyReason, ENV_PROVIDER_FALLBACK, LOGIN_HUB_KEY_ENV,
-    LOGIN_HUB_URL_ENV, OPERATOR_KEY_FILE,
+    valid_login_hub_key, ProviderEnv, ProviderId, UnreadyReason, ENV_PROVIDER_FALLBACK,
+    LOGIN_HUB_KEY_ENV, LOGIN_HUB_URL_ENV, OPERATOR_KEY_FILE,
 };
 
 fn env(url: &str) -> ProviderEnv {
@@ -33,8 +33,22 @@ fn hub_url_must_be_a_daemon_base() {
         "http://hub.test?query",
         "http://hub.test#fragment",
         "http://hub.test:99999",
+        "http://hub.test/a\\b",
+        "http://hub .test",
+        "https://hub.test/x y",
     ] {
-        assert!(parse_login_hub_url(invalid).is_err(), "{invalid}");
+        let error = parse_login_hub_url(invalid).unwrap_err();
+        assert!(!error.contains(invalid), "error echoed the input URL");
+    }
+}
+
+#[test]
+fn hub_key_may_be_blank_or_contain_only_visible_ascii() {
+    for valid in ["", "  ", "abc-123_XYZ"] {
+        assert!(valid_login_hub_key(valid), "{valid:?}");
+    }
+    for invalid in ["ab cd", "ab\tcd", "ab\ncd", "clé", "ab\x01cd"] {
+        assert!(!valid_login_hub_key(invalid), "{invalid:?}");
     }
 }
 
