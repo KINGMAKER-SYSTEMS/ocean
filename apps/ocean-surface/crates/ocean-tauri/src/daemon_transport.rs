@@ -642,6 +642,60 @@ mod tests {
         DaemonRequest::operator(Method::Put, "/v1/me".into(), Some("{}".into()))
     }
 
+    #[test]
+    fn header_safe_token_enforces_length_bounds() {
+        for (len, expected) in [(15, false), (16, true), (512, true), (513, false)] {
+            assert_eq!(header_safe_token(&"a".repeat(len)), expected, "{len} bytes");
+        }
+    }
+
+    #[test]
+    fn header_safe_token_enforces_alphabet() {
+        for symbol in ['-', '_', '=', '+', '/'] {
+            assert!(
+                header_safe_token(&format!("Ab01234567{symbol}89xyz")),
+                "{symbol:?}"
+            );
+        }
+        for symbol in [' ', '\r', '\n', ':', 'é'] {
+            assert!(
+                !header_safe_token(&format!("Ab01234567{symbol}89xyz")),
+                "{symbol:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn valid_path_requires_a_visible_ascii_v1_path_without_query_or_fragment() {
+        for (path, expected) in [
+            ("/v1/x", true),
+            ("/v2/", false),
+            ("v1/", false),
+            ("/v1/x y", false),
+            ("/v1/x\ry", false),
+            ("/v1/x\ny", false),
+            ("/v1/x\ty", false),
+            ("/v1/café", false),
+            ("/v1/x?y", false),
+            ("/v1/x#y", false),
+        ] {
+            let public = DaemonRequest::public(Method::Get, path.into(), None);
+            let operator = DaemonRequest::operator(Method::Put, path.into(), None);
+            assert_eq!(public.valid_path(), expected, "public path {path:?}");
+            assert_eq!(operator.valid_path(), expected, "operator path {path:?}");
+        }
+    }
+
+    #[test]
+    fn send_error_code_preserves_inner_codes_and_names_unknown() {
+        assert_eq!(
+            SendError::NotSent("invalid_request").code(),
+            "invalid_request"
+        );
+        assert_eq!(SendError::BadReply("invalid_reply").code(), "invalid_reply");
+        assert_eq!(SendError::Unknown.code(), "outcome_unknown");
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_native_profile_and_link_custody() {
