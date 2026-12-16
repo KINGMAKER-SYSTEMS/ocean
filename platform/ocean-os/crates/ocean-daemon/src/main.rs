@@ -2309,6 +2309,14 @@ async fn metrics(State(state): State<AppState>) -> impl axum::response::IntoResp
         sse_lag_events,
         sse_events_dropped,
     );
+    let rooms = state.rooms.clone();
+    let projection = tokio::task::spawn_blocking(move || {
+        with_rooms_handle(&rooms, |store| store.room_metrics_projection().ok())
+    })
+    .await
+    .ok()
+    .flatten();
+    state.metrics.render_rooms(&mut body, projection);
     body.push_str(&metrics::render_mesh_peers(
         &local_model_discovery::mesh_peer_health(),
     ));
@@ -30406,6 +30414,62 @@ esac
             Some(2),
             "render_prometheus must surface the gc_failures count verbatim\n{body}"
         );
+    }
+
+    #[tokio::test]
+    async fn room_metrics_endpoint_reports_access_and_outbox_depth() {
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let state = {
+            let _guard = process_env_guard_async().await;
+            permission_test_state()
+        };
+        with_rooms(&state, |store| {
+            let remote = RoomKey::new("remote");
+            for key in [RoomKey::new("local"), remote.clone()] {
+                store.create(key, "Room", None, Utc::now()).unwrap();
+            }
+            let mut access = store.room_access(&remote).unwrap();
+            access.state = ocean_core::RoomAccessState::Recovering;
+            store.replace_room_access(&remote, &access).unwrap();
+            for id in ["pending", "failed"] {
+                store
+                    .allocate_outbox_pending(&remote, "alice", id, "message", json!({}), vec![])
+                    .unwrap();
+            }
+            assert!(store.fail_outbox_pending(&remote, "failed").unwrap());
+        });
+
+        let app = Router::new()
+            .route("/metrics", get(metrics))
+            .with_state(state);
+        let request = axum::http::Request::get("/metrics")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body = std::str::from_utf8(&bytes).unwrap();
+        for expected in [
+            "# TYPE ocean_rooms_by_access_state gauge",
+            r#"ocean_rooms_by_access_state{state="local"} 1"#,
+            r#"ocean_rooms_by_access_state{state="recovering"} 1"#,
+            r#"ocean_rooms_by_access_state{state="connecting"} 0"#,
+            r#"ocean_rooms_by_access_state{state="live"} 0"#,
+            r#"ocean_rooms_by_access_state{state="revoked"} 0"#,
+            "# TYPE ocean_room_outbox_pending gauge",
+            r#"ocean_room_outbox_pending{room="remote"} 1"#,
+            r#"ocean_room_outbox_pending{room="local"} 0"#,
+            "# TYPE ocean_room_outbox_failed gauge",
+            r#"ocean_room_outbox_failed{room="remote"} 1"#,
+            "ocean_room_metrics_failures_total 0",
+        ] {
+            assert!(
+                body.lines().any(|line| line == expected),
+                "missing {expected}"
+            );
+        }
     }
 
     /// `/health` and `/metrics` through the REAL handlers + a real `AppState` both

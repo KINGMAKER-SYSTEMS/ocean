@@ -123,6 +123,10 @@ target.
 
 ## Local Contracts
 
+- `/metrics` samples open-room access states and pending/failed outbox depths
+  through `room_metrics_projection` on a blocking worker. Keep transcript reads
+  off this path and count failed samples without reporting false zeros.
+
 - `src/model_load.rs` owns authenticated local-only `POST /v1/models/load`:
   requires `X-Ocean-Operator` before provider I/O and rejects malformed listing IDs or running
   model entries with 502 (empty arrays remain valid). Listed `ollama/<id>`
