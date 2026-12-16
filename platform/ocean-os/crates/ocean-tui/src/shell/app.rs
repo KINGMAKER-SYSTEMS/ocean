@@ -8682,6 +8682,69 @@ mod tests {
     use super::*;
     use tokio::sync::mpsc::error::TryRecvError;
 
+    #[test]
+    fn app_helpers_rect_has_includes_edges_but_not_adjacent_cells() {
+        let rect = Rect::new(4, 7, 5, 4);
+        for pos in [(6, 8), (4, 8), (8, 8), (6, 7), (6, 10)] {
+            assert!(rect_has(rect, pos), "expected {pos:?} inside the pane");
+        }
+        for pos in [(3, 8), (9, 8), (6, 6), (6, 11)] {
+            assert!(!rect_has(rect, pos), "expected {pos:?} outside the pane");
+        }
+    }
+
+    #[test]
+    fn app_helpers_clamp_pos_uses_inclusive_pane_edges() {
+        let rect = Rect::new(4, 7, 5, 4);
+        assert_eq!(clamp_pos((6, 8), rect), (6, 8));
+        assert_eq!(clamp_pos((3, 6), rect), (4, 7));
+        assert_eq!(clamp_pos((9, 11), rect), (8, 10));
+        assert_eq!(clamp_pos((u16::MAX, u16::MAX), rect), (8, 10));
+    }
+
+    #[test]
+    fn app_helpers_bounded_span_rejects_zero_area() {
+        assert!(bounded_span((4, 7), (6, 8), Rect::new(4, 7, 0, 4)).is_none());
+        assert!(bounded_span((4, 7), (6, 8), Rect::new(4, 7, 5, 0)).is_none());
+    }
+
+    #[test]
+    fn app_helpers_bounded_span_orders_reversed_endpoints() {
+        let rect = Rect::new(4, 7, 5, 4);
+        let span = bounded_span((5, 9), (7, 8), rect).expect("span across two rows");
+        assert_eq!((span.y0, span.y1), (8, 9));
+        assert_eq!((span.first_x0, span.last_x1), (7, 5));
+
+        let span = bounded_span((7, 8), (5, 8), rect).expect("span within one row");
+        assert_eq!((span.y0, span.y1), (8, 8));
+        assert_eq!((span.first_x0, span.last_x1), (5, 7));
+    }
+
+    #[test]
+    fn app_helpers_bounded_span_clamps_rows_with_full_width_continuations() {
+        let rect = Rect::new(4, 7, 5, 4);
+        for (anchor, head, rows, cols) in [
+            ((6, 6), (7, 9), (7, 9), (4, 7)),
+            ((5, 8), (6, 11), (8, 10), (5, 8)),
+            ((6, 6), (6, 11), (7, 10), (4, 8)),
+        ] {
+            let span = bounded_span(anchor, head, rect).expect("span overlaps the pane");
+            assert_eq!((span.y0, span.y1), rows);
+            assert_eq!((span.first_x0, span.last_x1), cols);
+            assert_eq!((span.left, span.right), (4, 8));
+        }
+    }
+
+    #[test]
+    fn app_helpers_max_term_h_floors_small_heights_and_reserves_center_space() {
+        let reserved = MIN_CENTER_H + 2; // Breadcrumb and splitter each take one row.
+        assert_eq!(max_term_h(0), MIN_TERM_H);
+        assert_eq!(max_term_h(reserved + MIN_TERM_H - 1), MIN_TERM_H);
+        assert_eq!(max_term_h(reserved + MIN_TERM_H), MIN_TERM_H);
+        assert_eq!(max_term_h(reserved + MIN_TERM_H + 1), MIN_TERM_H + 1);
+        assert_eq!(max_term_h(reserved + 30), 30);
+    }
+
     fn helper_model_entry(provider: &str, id: &str) -> ModelEntry {
         ModelEntry {
             id: id.into(),

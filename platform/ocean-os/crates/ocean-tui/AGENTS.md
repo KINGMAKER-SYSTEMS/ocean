@@ -553,8 +553,8 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 - Status bar token formatting and display-cell clipping: `cargo test -p ocean-tui status`.
 - Session rail message filtering, title clipping, worktree labels and ages: `cargo test -p ocean-tui sessions`.
 - Markdown block helpers and rendering: `cargo test -p ocean-tui shell::markdown`.
-- Shell app helper regressions (truncation, memory badges, attachment MIME, and
-  model ranking and preload names): `cargo test --locked -p ocean-tui app_helpers_`.
+- Shell app helper regressions (pane geometry, truncation, memory badges,
+  attachment MIME, and model ranking and preload names): `cargo test --locked -p ocean-tui app_helpers_`.
 - SSE readers in `shell/client.rs` frame on raw bytes and decode only complete
   frames, preserving UTF-8 characters split across network chunks.
 - Daemon health/autostart policy: `cargo test --locked -p ocean-tui --bin ocean-tui shell::daemon_boot::tests`.
