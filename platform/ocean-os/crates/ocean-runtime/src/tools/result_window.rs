@@ -159,3 +159,133 @@ pub(super) fn number(args: &serde_json::Value, key: &str, default: usize) -> usi
         .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
         .unwrap_or(default)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unbounded_result_has_no_footer_or_recovery() {
+        let mut window = ResultWindow::new(0, usize::MAX, false);
+        window.push("one\n", "one\n");
+        window.push("two\n", "two\n");
+
+        let result = window.finish("ls", None, "", "empty");
+        assert!(result.output_meta().unwrap().complete);
+        assert_eq!(result.content[0].as_text().unwrap(), "one\ntwo\n");
+        let records = &result.details["records"];
+        assert_eq!(records["shown"], json!({"start": 1, "end": 3}));
+        assert_eq!(records["overflow"], false);
+        assert_eq!(records.get("recovery"), Some(&json!(null)));
+    }
+
+    #[test]
+    fn overflowing_page_resumes_at_exclusive_end() {
+        let mut window = ResultWindow::new(2, 2, false);
+        for row in ["one\n", "two\n", "three\n", "four\n"] {
+            window.push(row, row);
+        }
+
+        let result = window.finish("grep", None, "", "empty");
+        let records = &result.details["records"];
+        assert_eq!(records["shown"], json!({"start": 2, "end": 4}));
+        assert_eq!(records["total"], 4);
+        assert_eq!(records["overflow"], true);
+        assert_eq!(records["next_offset"], 4);
+        let text = result.content[0].as_text().unwrap();
+        assert!(text.starts_with("two\nthree\n\n[records 2..4 (1-based, end exclusive) of 4;"));
+        assert!(text.contains("repeat grep with offset=4"));
+    }
+
+    #[test]
+    fn zero_limit_retries_same_record_with_positive_limit() {
+        let mut window = ResultWindow::new(1, 0, false);
+        window.push("one", "one");
+
+        let result = window.finish("glob", None, "", "empty");
+        let records = &result.details["records"];
+        assert_eq!(records["shown"], json!({"start": 1, "end": 1}));
+        assert_eq!(records["next_offset"], 1);
+        assert!(result.content[0]
+            .as_text()
+            .unwrap()
+            .contains("repeat glob with offset=1 and a positive limit"));
+    }
+
+    #[test]
+    fn oversized_first_record_blocks_later_rows_and_cannot_resume() {
+        let mut window = ResultWindow::new(1, 2, false);
+        let row = "x".repeat(PREVIEW_BYTES + 1);
+        window.push(&row, &row);
+        assert!(window.blocked);
+        window.push("two", "two");
+
+        let result = window.finish("ls", None, "", "empty");
+        let records = &result.details["records"];
+        assert_eq!(records["shown"], json!({"start": 1, "end": 1}));
+        assert_eq!(records.get("next_offset"), Some(&json!(null)));
+        assert!(!result.content[0].as_text().unwrap().contains("repeat ls"));
+    }
+
+    #[test]
+    fn walk_failure_reports_observed_count_as_lower_bound() {
+        let mut window = ResultWindow::new(1, 1, true);
+        window.push("one", "one");
+        window.push("two", "two");
+        window.fail("walk_io");
+
+        let result = window.finish("ls", None, "", "empty");
+        let records = &result.details["records"];
+        assert_eq!(records.get("total"), Some(&json!(null)));
+        assert_eq!(records["observed"], 2);
+        assert_eq!(records.get("next_offset"), Some(&json!(null)));
+        assert!(result.content[0]
+            .as_text()
+            .unwrap()
+            .contains("of at least 2;"));
+    }
+
+    #[test]
+    fn bounded_result_explains_disabled_artifacts() {
+        let mut window = ResultWindow::new(2, 1, false);
+        window.push("one", "one");
+        window.push("two", "two");
+
+        let result = window.finish("ls", None, "", "empty");
+        assert!(!result.output_meta().unwrap().complete);
+        assert!(result.content[0]
+            .as_text()
+            .unwrap()
+            .contains("full output unavailable (artifacts disabled)"));
+    }
+
+    #[test]
+    fn capture_quota_discards_partial_capture_even_outside_page() {
+        let mut window = ResultWindow::new(1, 1, true);
+        window.push(&"x".repeat(MAX_DURABLE_ENTRY_BYTES), "x");
+        assert_eq!(
+            window.capture.as_ref().unwrap().len(),
+            MAX_DURABLE_ENTRY_BYTES
+        );
+        window.push("y", "y");
+        assert!(window.capture.is_none());
+
+        let result = window.finish("grep", None, "", "empty");
+        let failure = result
+            .output_meta()
+            .unwrap()
+            .capture_failure
+            .as_ref()
+            .unwrap();
+        assert_eq!(failure.reason, "capture_quota");
+        assert_eq!(result.details["records"]["total"], 2);
+    }
+
+    #[test]
+    fn number_defaults_invalid_values_and_clamps_to_usize() {
+        assert_eq!(number(&json!({}), "limit", 7), 7);
+        assert_eq!(number(&json!({"limit": -1}), "limit", 7), 7);
+        assert_eq!(number(&json!({"limit": 0}), "limit", 7), 0);
+        assert_eq!(number(&json!({"limit": u64::MAX}), "limit", 7), usize::MAX);
+    }
+}
