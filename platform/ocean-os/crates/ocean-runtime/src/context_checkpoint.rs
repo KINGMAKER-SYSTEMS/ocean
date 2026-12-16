@@ -380,4 +380,100 @@ mod tests {
             serde_json::to_vec(&rows).unwrap()
         );
     }
+
+    fn result_for(id: &str, tool_name: &str) -> Message {
+        Message::ToolResult(ToolResultMessage {
+            tool_call_id: id.into(),
+            tool_name: tool_name.into(),
+            content: vec![Content::text("ok")],
+            is_error: false,
+            timestamp: 0,
+        })
+    }
+
+    fn two_calls() -> Message {
+        let Message::Assistant(mut assistant) = request("first", json!({})) else {
+            unreachable!();
+        };
+        assistant.content.push(Content::ToolCall {
+            id: "call_2".into(),
+            name: "second".into(),
+            arguments: json!({}),
+            thought_signature: None,
+        });
+        Message::Assistant(assistant)
+    }
+
+    #[test]
+    fn checkpoint_id_accepts_only_a_uuid_string() {
+        let id = Uuid::new_v4();
+        assert_eq!(
+            checkpoint_id(&json!({"checkpoint_id": id.to_string()})),
+            Some(id)
+        );
+        assert_eq!(checkpoint_id(&json!({})), None);
+        assert_eq!(checkpoint_id(&json!({"checkpoint_id": 7})), None);
+        assert_eq!(checkpoint_id(&json!({"checkpoint_id": "not-a-uuid"})), None);
+    }
+
+    #[test]
+    fn report_trims_and_enforces_the_byte_cap() {
+        assert_eq!(report(&json!({"report": "  hi  "})), Some("hi"));
+        assert_eq!(report(&json!({"report": ""})), None);
+        assert_eq!(report(&json!({"report": "   "})), None);
+        let at_cap = "a".repeat(MAX_REPORT_BYTES);
+        assert_eq!(report(&json!({"report": at_cap})), Some(at_cap.as_str()));
+        let over = "a".repeat(MAX_REPORT_BYTES + 1);
+        assert_eq!(report(&json!({"report": over})), None);
+        assert_eq!(report(&json!({"report": 5})), None);
+        assert_eq!(report(&json!({})), None);
+    }
+
+    #[test]
+    fn complete_batches_requires_each_call_to_be_followed_by_its_result() {
+        assert!(complete_batches(&[]));
+        assert!(complete_batches(&[Message::user_text("hi")]));
+        assert!(complete_batches(&[
+            Message::user_text("hi"),
+            request("write", json!({})),
+            result("write", "done"),
+        ]));
+
+        assert!(!complete_batches(&[
+            request("write", json!({})),
+            result_for("call_other", "write"),
+        ]));
+        assert!(!complete_batches(&[
+            request("write", json!({})),
+            result("read", "done"),
+        ]));
+        assert!(!complete_batches(&[request("write", json!({}))]));
+        assert!(!complete_batches(&[
+            request("write", json!({})),
+            Message::user_text("steer"),
+        ]));
+        assert!(!complete_batches(&[result("write", "stray")]));
+        assert!(!complete_batches(&[
+            Message::user_text("hi"),
+            result("write", "stray"),
+        ]));
+    }
+
+    #[test]
+    fn complete_batches_needs_every_parallel_result_in_order() {
+        assert!(complete_batches(&[
+            two_calls(),
+            result_for("call_1", "first"),
+            result_for("call_2", "second"),
+        ]));
+        assert!(!complete_batches(&[
+            two_calls(),
+            result_for("call_2", "second"),
+            result_for("call_1", "first"),
+        ]));
+        assert!(!complete_batches(&[
+            two_calls(),
+            result_for("call_1", "first"),
+        ]));
+    }
 }
