@@ -61,6 +61,7 @@ impl AdvisorOutcome {
 /// as a valid (empty) metrics surface before the first turn.
 #[derive(Default)]
 pub(super) struct TurnMetrics {
+    room_metrics_failures: std::sync::atomic::AtomicU64,
     /// Turns currently executing (`runtime.prompt` in flight). Incremented when a
     /// turn starts and decremented when it finishes, via the RAII
     /// [`InFlightGuard`] so it is balanced even if the turn task panics or is
@@ -98,6 +99,81 @@ pub(super) struct TurnMetrics {
 }
 
 impl TurnMetrics {
+    pub(super) fn render_rooms(
+        &self,
+        out: &mut String,
+        projection: Option<ocean_store::RoomMetricsProjection>,
+    ) {
+        use ocean_core::RoomAccessState;
+        use std::collections::HashMap;
+        use std::fmt::Write as _;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        if projection.is_none() {
+            self.room_metrics_failures.fetch_add(1, Relaxed);
+        }
+        out.push_str("# HELP ocean_room_metrics_failures_total Failed room metrics scrapes.\n");
+        out.push_str("# TYPE ocean_room_metrics_failures_total counter\n");
+        let _ = writeln!(
+            out,
+            "ocean_room_metrics_failures_total {}",
+            self.room_metrics_failures.load(Relaxed)
+        );
+        // Missing data must not look like an empty store.
+        let Some(projection) = projection else { return };
+
+        out.push_str("# HELP ocean_rooms_by_access_state Open rooms by access state.\n");
+        out.push_str("# TYPE ocean_rooms_by_access_state gauge\n");
+        for (state, label) in [
+            (RoomAccessState::Local, "local"),
+            (RoomAccessState::Connecting, "connecting"),
+            (RoomAccessState::Live, "live"),
+            (RoomAccessState::Recovering, "recovering"),
+            (RoomAccessState::Revoked, "revoked"),
+        ] {
+            let count = projection
+                .access_states
+                .iter()
+                .filter(|(_, current)| *current == state)
+                .count();
+            let _ = writeln!(
+                out,
+                "ocean_rooms_by_access_state{{state=\"{label}\"}} {count}"
+            );
+        }
+
+        // The projection omits empty outboxes. Emit zeros for those open rooms.
+        let depths: HashMap<_, _> = projection
+            .outbox
+            .iter()
+            .map(|row| (&row.room, row))
+            .collect();
+        let mut failed = String::new();
+        out.push_str("# HELP ocean_room_outbox_pending Pending outbox rows per open room.\n");
+        out.push_str("# TYPE ocean_room_outbox_pending gauge\n");
+        for (room, _) in &projection.access_states {
+            let (pending, failures) = depths
+                .get(room)
+                .map_or((0, 0), |row| (row.pending, row.failed));
+            let label = room
+                .as_str()
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n");
+            let _ = writeln!(
+                out,
+                "ocean_room_outbox_pending{{room=\"{label}\"}} {pending}"
+            );
+            let _ = writeln!(
+                failed,
+                "ocean_room_outbox_failed{{room=\"{label}\"}} {failures}"
+            );
+        }
+        out.push_str("# HELP ocean_room_outbox_failed Failed outbox rows per open room.\n");
+        out.push_str("# TYPE ocean_room_outbox_failed gauge\n");
+        out.push_str(&failed);
+    }
+
     /// Record a finished turn: fold `wall_ms` into the latency histogram + sum and
     /// bump the ok/error counter. Pure relaxed `fetch_add`s — cheap enough to sit
     /// directly on the turn-finish path. Called once per turn, right where
@@ -444,6 +520,20 @@ pub(super) fn labelled_value(body: &str, name_with_labels: &str) -> Option<u64> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn room_metrics_failures_accumulate_without_emitting_gauges() {
+        let metrics = TurnMetrics::default();
+        for count in 1..=2 {
+            let mut body = String::new();
+            metrics.render_rooms(&mut body, None);
+            assert_eq!(
+                metric_value(&body, "ocean_room_metrics_failures_total"),
+                Some(count)
+            );
+            assert!(!body.contains("gauge"));
+        }
+    }
 
     #[test]
     fn mesh_peers_render_as_labelled_gauges() {
