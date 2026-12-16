@@ -939,6 +939,75 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn resource_id_shape_and_length() {
+        let max_length_id = "a".repeat(128);
+        for id in ["res-0a1b", "a_b.c", max_length_id.as_str()] {
+            assert!(valid_resource_id(id), "expected valid id: {id:?}");
+        }
+
+        let overlong_id = "a".repeat(129);
+        for id in [
+            "",
+            overlong_id.as_str(),
+            "res/../x",
+            "res id",
+            "res%2F",
+            "rés",
+        ] {
+            assert!(!valid_resource_id(id), "expected invalid id: {id:?}");
+        }
+    }
+
+    #[test]
+    fn relative_path_normalization_keeps_only_normal_components() {
+        for (input, expected) in [
+            ("a//b/", "a/b"),
+            ("./a/./b", "a/b"),
+            ("/a/b", "a/b"),
+            ("a/../b", "a/b"),
+            ("", ""),
+        ] {
+            assert_eq!(normalized_relative(input), expected, "input: {input:?}");
+        }
+    }
+
+    #[test]
+    fn parse_chunk_budget_defaults_and_checks_type_and_bounds() {
+        assert_eq!(parse_chunk_budget(None), Ok(DEFAULT_READ_CHUNK_BYTES));
+        for budget in [MIN_READ_CHUNK_BYTES, MAX_READ_CHUNK_BYTES] {
+            assert_eq!(parse_chunk_budget(Some(&json!(budget))), Ok(budget));
+        }
+        for budget in [
+            json!(MIN_READ_CHUNK_BYTES - 1),
+            json!(MAX_READ_CHUNK_BYTES + 1),
+            json!(-1),
+            json!(4.5),
+            json!("4"),
+            Value::Null,
+        ] {
+            assert_eq!(
+                parse_chunk_budget(Some(&budget)),
+                Err(("invalid_chunk_budget", None)),
+                "budget: {budget}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_chunk_budget_enforces_inclusive_bounds() {
+        for budget in [MIN_READ_CHUNK_BYTES, MAX_READ_CHUNK_BYTES] {
+            assert_eq!(validate_chunk_budget(budget), Ok(()), "budget: {budget}");
+        }
+        for budget in [MIN_READ_CHUNK_BYTES - 1, MAX_READ_CHUNK_BYTES + 1] {
+            assert_eq!(
+                validate_chunk_budget(budget),
+                Err(("invalid_chunk_budget", None)),
+                "budget: {budget}"
+            );
+        }
+    }
+
     struct TestAdmission;
     impl RoomResourceAdmission for TestAdmission {
         fn admitted_room_key(&self) -> &str {
