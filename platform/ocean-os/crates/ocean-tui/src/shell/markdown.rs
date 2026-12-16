@@ -790,6 +790,47 @@ mod tests {
     }
 
     #[test]
+    fn fence_marker_parts_requires_three_backticks_and_returns_info() {
+        assert_eq!(fence_marker_parts("``"), None);
+        assert_eq!(fence_marker_parts("```rust"), Some((3, "rust")));
+    }
+
+    #[test]
+    fn closing_fence_requires_empty_info_and_at_least_the_opening_width() {
+        assert!(!closes_fence("```x", 3));
+        assert!(!closes_fence("```", 4));
+        assert!(closes_fence("```", 3));
+        assert!(closes_fence("````", 3));
+    }
+
+    #[test]
+    fn horizontal_rules_require_three_matching_markers_ignoring_spaces() {
+        assert!(is_horizontal_rule("- - -"));
+        assert!(is_horizontal_rule("___ "));
+        assert!(!is_horizontal_rule("--"));
+        assert!(!is_horizontal_rule("-*-"));
+    }
+
+    #[test]
+    fn table_rows_require_outer_pipes() {
+        assert!(is_table_row("| a | b |"));
+        assert!(!is_table_row("a | b"));
+        assert!(!is_table_row("|"));
+    }
+
+    #[test]
+    fn table_separators_allow_alignment_colons_but_require_a_dash() {
+        assert!(is_table_separator("|:--:|---|"));
+        assert!(!is_table_separator("| a |"));
+        assert!(!is_table_separator("|::|"));
+    }
+
+    #[test]
+    fn table_cells_trims_whitespace_and_preserves_empty_cells() {
+        assert_eq!(table_cells("| a || b |"), ["a", "", "b"]);
+    }
+
+    #[test]
     fn links_expose_label_span_and_target_metadata() {
         let mut md = Markdown::new();
         let rendered = md.render("See [architecture](docs/ARCHITECTURE.md#runtime) now.");
