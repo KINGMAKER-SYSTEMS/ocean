@@ -130,3 +130,39 @@ where
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn banner_lines_start_with_the_ocean_gradient() {
+        let lines = banner_lines(0);
+        assert_eq!(lines.len(), BANNER.len());
+        assert_eq!(lines.len(), OCEAN_GRADIENT.len());
+        for ((line, &row), &color) in lines.iter().zip(BANNER).zip(OCEAN_GRADIENT) {
+            assert_eq!(line.to_string(), row);
+            assert_eq!(line.spans[0].style.fg, Some(color));
+        }
+    }
+
+    #[test]
+    fn banner_lines_use_the_first_fade_color_and_clamp_to_the_last() {
+        for (step, color) in [
+            (1, FADE_GRADIENT[0]),
+            (1000, *FADE_GRADIENT.last().unwrap()),
+        ] {
+            let lines = banner_lines(step);
+            assert_eq!(lines.len(), BANNER.len());
+            for line in lines {
+                assert_eq!(line.spans[0].style.fg, Some(color), "fade step {step}");
+            }
+        }
+    }
+
+    #[test]
+    fn banner_width_matches_the_longest_row() {
+        let longest = BANNER.iter().map(|row| row.len()).max().unwrap();
+        assert_eq!(usize::from(banner_width()), longest);
+    }
+}
