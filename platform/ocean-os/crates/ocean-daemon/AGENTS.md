@@ -1339,7 +1339,8 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
   `BusSink`, persistence retries, outbound and webhook handlers and
   characterization tests in `src/main.rs`.
 
-- `tests/model_load/local.rs` — local preload admission, background completion,
+- `tests/model_load/local.rs` — direct model-name and endpoint URL guard tests,
+  local preload admission, background completion,
   concurrent-load conflicts, slot release on success/failure, independent roots,
   failure tracing and redaction fixtures → `src/model_load.rs`.
 - `tests/model_load/mesh.rs` — mesh-peer routes, `/api/tags` probe and
