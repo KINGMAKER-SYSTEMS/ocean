@@ -351,6 +351,49 @@ mod tests {
     }
 
     #[test]
+    fn wire_time_accepts_wire_separators_and_preserves_offset() {
+        let utc = wire_time("2026-12-16T10:00:00Z").unwrap();
+        assert_eq!(wire_time("2026-12-16t10:00:00Z"), Some(utc));
+
+        let offset = wire_time("2026-12-16T10:00:00+05:30").unwrap();
+        assert_eq!(offset.offset().local_minus_utc(), 5 * 3600 + 30 * 60);
+        assert_eq!(offset.naive_local(), utc.naive_utc());
+    }
+
+    #[test]
+    fn wire_time_rejects_space_separator_short_input_and_garbage() {
+        assert_eq!(wire_time("2026-12-16 10:00:00Z"), None);
+        assert_eq!(wire_time("2026-12-16"), None);
+        assert_eq!(wire_time("2026-12-16Tgarbage"), None);
+        assert_eq!(wire_time("not a timestamp at all"), None);
+    }
+
+    #[test]
+    fn local_time_at_offset_shifts_utc_and_crosses_midnight() {
+        for (input, minutes, expected) in [
+            ("2026-12-16T10:00:00Z", 0, "2026-12-16T10:00:00"),
+            ("2026-12-16T10:00:00Z", 330, "2026-12-16T15:30:00"),
+            ("2026-12-16T10:00:00Z", -300, "2026-12-16T05:00:00"),
+            ("2026-12-16T02:00:00Z", -300, "2026-12-15T21:00:00"),
+            ("2026-12-16T22:00:00Z", 330, "2026-12-17T03:30:00"),
+            ("2026-12-16T10:00:00+02:00", 330, "2026-12-16T13:30:00"),
+        ] {
+            let instant = chrono::DateTime::parse_from_rfc3339(input).unwrap();
+            assert_eq!(
+                local_time_at_offset(instant, minutes),
+                Some(expected.parse::<chrono::NaiveDateTime>().unwrap()),
+                "{input} at {minutes} minutes east of UTC",
+            );
+        }
+    }
+
+    #[test]
+    fn local_time_at_offset_returns_none_on_overflow() {
+        let instant = chrono::NaiveDateTime::MAX.and_utc().fixed_offset();
+        assert_eq!(local_time_at_offset(instant, 1), None);
+    }
+
+    #[test]
     fn groups_same_author_within_five_minutes() {
         let a = m(1, "u1", "2026-07-29T12:00:00Z");
         let b = m(2, "u1", "2026-07-29T12:05:00Z"); // exactly 300s: inclusive
