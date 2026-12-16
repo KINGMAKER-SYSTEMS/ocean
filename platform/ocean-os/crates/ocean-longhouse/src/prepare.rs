@@ -3705,4 +3705,110 @@ mod tests {
         write(tmp.path(), "list.yaml", "- a\n- b\n");
         assert!(parse_skill_yaml(&tmp.path().join("list.yaml")).is_none());
     }
+
+    #[test]
+    fn parse_skill_md_prefers_frontmatter_name_over_heading() {
+        let tmp = TempDir::new().unwrap();
+        write(
+            tmp.path(),
+            "SKILL.md",
+            "---\nname: fm-name\ndescription: Does things\n---\n# Heading Name\n",
+        );
+        let brief = parse_skill_md(&tmp.path().join("SKILL.md")).unwrap();
+        assert_eq!(brief.name, "fm-name");
+        assert_eq!(brief.description, "Does things");
+        assert_eq!(brief.source_path, tmp.path().join("SKILL.md"));
+    }
+
+    #[test]
+    fn parse_skill_md_falls_back_to_heading_without_frontmatter() {
+        let tmp = TempDir::new().unwrap();
+        write(tmp.path(), "SKILL.md", "intro\n\n# Heading Name\n\nbody\n");
+        let brief = parse_skill_md(&tmp.path().join("SKILL.md")).unwrap();
+        assert_eq!(brief.name, "Heading Name");
+        assert_eq!(brief.description, "");
+    }
+
+    #[test]
+    fn parse_skill_md_empty_frontmatter_name_uses_heading() {
+        let tmp = TempDir::new().unwrap();
+        write(
+            tmp.path(),
+            "SKILL.md",
+            "---\nname: \"\"\ndescription: Has desc\n---\n# Heading Name\n",
+        );
+        let brief = parse_skill_md(&tmp.path().join("SKILL.md")).unwrap();
+        assert_eq!(brief.name, "Heading Name");
+        assert_eq!(brief.description, "Has desc");
+    }
+
+    #[test]
+    fn parse_skill_md_empty_name_without_heading_is_none() {
+        let tmp = TempDir::new().unwrap();
+        write(tmp.path(), "SKILL.md", "---\nname: \"\"\n---\nno heading\n");
+        assert!(parse_skill_md(&tmp.path().join("SKILL.md")).is_none());
+    }
+
+    #[test]
+    fn parse_skill_md_missing_description_defaults_to_empty() {
+        let tmp = TempDir::new().unwrap();
+        write(tmp.path(), "SKILL.md", "---\nname: only-name\n---\n");
+        let brief = parse_skill_md(&tmp.path().join("SKILL.md")).unwrap();
+        assert_eq!(brief.name, "only-name");
+        assert_eq!(brief.description, "");
+    }
+
+    #[test]
+    fn parse_skill_md_missing_file_is_none() {
+        let tmp = TempDir::new().unwrap();
+        assert!(parse_skill_md(&tmp.path().join("SKILL.md")).is_none());
+    }
+
+    #[test]
+    fn header_before_error_keeps_fields_above_broken_yaml() {
+        let block = "name: good\ndescription: fine\nbroken: [unclosed\nother: x\n";
+        assert!(serde_yaml_ng::from_str::<serde_json::Value>(block).is_err());
+        let fields = header_before_error(block, 3).unwrap();
+        assert_eq!(fields.string("name").as_deref(), Some("good"));
+        assert_eq!(fields.string("description").as_deref(), Some("fine"));
+        assert_eq!(fields.string("broken"), None);
+        assert_eq!(fields.string("other"), None);
+    }
+
+    #[test]
+    fn header_before_error_is_none_when_nothing_above_the_error_parses() {
+        assert!(header_before_error("broken: [unclosed\n", 1).is_none());
+        assert!(header_before_error("", 5).is_none());
+    }
+
+    #[test]
+    fn parse_skill_md_recovers_header_from_broken_frontmatter() {
+        let tmp = TempDir::new().unwrap();
+        write(
+            tmp.path(),
+            "SKILL.md",
+            "---\nname: partial\ndescription: kept\nbroken: [unclosed\n---\n# Heading\n",
+        );
+        let brief = parse_skill_md(&tmp.path().join("SKILL.md")).unwrap();
+        assert_eq!(brief.name, "partial");
+        assert_eq!(brief.description, "kept");
+    }
+
+    #[test]
+    fn is_relevance_term_keeps_short_domain_terms_case_insensitively() {
+        for word in SHORT_DOMAIN_TERMS {
+            assert!(is_relevance_term(word), "{word}");
+            assert!(is_relevance_term(&word.to_ascii_uppercase()), "{word}");
+        }
+        assert!(is_relevance_term("Ui"));
+    }
+
+    #[test]
+    fn is_relevance_term_drops_short_filler_and_keeps_three_char_words() {
+        for word in ["to", "in", "me", "it", "a", ""] {
+            assert!(!is_relevance_term(word), "{word}");
+        }
+        assert!(is_relevance_term("the"));
+        assert!(is_relevance_term("api"));
+    }
 }
