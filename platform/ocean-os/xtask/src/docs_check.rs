@@ -398,6 +398,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn quoted_values_collects_only_complete_pairs() {
+        assert!(quoted_values("members = []").is_empty());
+        assert_eq!(quoted_values(r#"name = "alpha""#), ["alpha"]);
+        assert_eq!(quoted_values(r#"["a", "b", "c"]"#), ["a", "b", "c"]);
+        assert_eq!(quoted_values(r#"["a", "unfinished"#), ["a"]);
+    }
+
+    #[test]
+    fn toml_section_stops_at_the_next_heading_or_end_of_input() {
+        let manifest = "[a]\nx = 1\n[b]\ny = 2\n  [c]\nz = 3";
+        assert_eq!(toml_section(manifest, "[missing]"), "");
+        assert_eq!(toml_section(manifest, "[a]"), "\nx = 1\n");
+        assert_eq!(toml_section(manifest, "[b]"), "\ny = 2\n");
+        assert_eq!(toml_section(manifest, "[c]"), "\nz = 3");
+    }
+
+    #[test]
+    fn link_destination_preserves_bracketed_spaces_and_skips_titles() {
+        assert_eq!(link_destination("path").as_deref(), Some("path"));
+        assert_eq!(link_destination("<a b.md>").as_deref(), Some("a b.md"));
+        assert_eq!(link_destination(r#"path "title""#).as_deref(), Some("path"));
+        assert_eq!(link_destination(" \t "), None);
+    }
+
+    #[test]
+    fn reference_destination_requires_a_nonempty_link_label() {
+        assert_eq!(reference_destination("[x]: path").as_deref(), Some("path"));
+        assert_eq!(reference_destination("[^1]: note"), None);
+        assert_eq!(reference_destination("[]: path"), None);
+        assert_eq!(reference_destination("text [x]: path"), None);
+    }
+
+    #[test]
+    fn is_external_target_distinguishes_schemes_and_anchors_from_paths() {
+        for target in [
+            "http://example.com",
+            "https://example.com",
+            "mailto:user@example.com",
+            "obsidian://open",
+            "#heading",
+        ] {
+            assert!(is_external_target(target), "{target}");
+        }
+        assert!(!is_external_target("guide.md"));
+        assert!(!is_external_target("../guide.md#heading"));
+    }
+
+    #[test]
+    fn normalize_collapses_dot_segments_and_ignores_excess_parents() {
+        assert_eq!(normalize(Path::new("a/./b/../c")), Path::new("a/c"));
+        assert_eq!(normalize(Path::new("a/../../c")), Path::new("c"));
+    }
+
+    #[test]
     fn parses_multiline_toml_arrays() {
         let input = r#"
 [workspace]
