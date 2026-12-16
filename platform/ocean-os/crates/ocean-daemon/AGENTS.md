@@ -1233,6 +1233,9 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
 
 ## Verification
 
+- `cargo test -p ocean-daemon filesystem` checks sandbox error messages and
+  endpoint statuses, the file error envelope, and capped reads.
+
 - Room skill-layer fixtures in `room_agent_authority.rs` capture and resolve
   packages from their own temporary agents root, never installed agents or
   process-wide configuration. Run the two `skills_layer_` tests individually
