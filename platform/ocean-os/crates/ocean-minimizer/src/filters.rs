@@ -175,6 +175,7 @@ fn generated_warning_count(line: &str) -> Option<u64> {
 }
 
 fn collect_cargo_summary(summary: &str, totals: &mut CargoTotals) {
+    let summary = summary.strip_prefix("ok. ").unwrap_or(summary);
     for part in summary.split(';') {
         let part = part.trim().trim_end_matches('.');
         let Some((count, label)) = part.split_once(' ') else {
@@ -813,6 +814,30 @@ fn is_pytest_summary(line: &str) -> bool {
 }
 
 fn is_pytest_duration(duration: &str) -> bool {
+    let duration = if let Some((seconds, clock)) = duration.split_once(" (") {
+        let Some(clock) = clock.strip_suffix(')') else {
+            return false;
+        };
+        let mut fields = clock.split(':');
+        let hours = fields.next().unwrap_or_default();
+        if hours.is_empty() || !hours.bytes().all(|byte| byte.is_ascii_digit()) {
+            return false;
+        }
+        for _ in 0..2 {
+            if !matches!(
+                fields.next().map(str::as_bytes),
+                Some([b'0'..=b'5', b'0'..=b'9'])
+            ) {
+                return false;
+            }
+        }
+        if fields.next().is_some() {
+            return false;
+        }
+        seconds
+    } else {
+        duration
+    };
     let Some(number) = duration.strip_suffix('s') else {
         return false;
     };
@@ -846,6 +871,8 @@ fn looks_like_pytest_summary_part(part: &str) -> bool {
                 | "warning"
                 | "xfailed"
                 | "xpassed"
+                | "deselected"
+                | "rerun"
         )
 }
 
@@ -949,6 +976,81 @@ fn ambiguous() -> FilterResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pytest_summaries_accept_counts_and_long_durations() {
+        for line in [
+            "==== 2 passed, 3 deselected in 0.10s ====",
+            "==== 3 passed in 75.32s (0:01:15) ====",
+            "= 2 passed, 3 deselected in 0.10s =",
+            "= 3 passed in 75.32s (0:01:15) =",
+            "1 passed, 2 rerun in 0.20s",
+            "1 passed in 0.01s",
+            "no tests ran in 0.01s",
+        ] {
+            assert!(is_pytest_summary(line), "{line}");
+        }
+        for line in [
+            "1 passed in 1.s",
+            "1 passed in .5s",
+            "1 passed in 5",
+            "1 banana in 0.1s",
+        ] {
+            assert!(!is_pytest_summary(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn pytest_duration_requires_a_well_formed_optional_clock() {
+        assert!(is_pytest_duration("36000s (10:00:00)"));
+        for duration in [
+            "75.32s (0:1:15)",
+            "75.32s (0:01:60)",
+            "75.32s (x:01:15)",
+            "75.32s (0:01:15",
+            "75.32s (0:01:15:00)",
+        ] {
+            assert!(!is_pytest_duration(duration), "{duration}");
+        }
+    }
+
+    #[test]
+    fn pytest_summary_parts_require_counts_for_statuses() {
+        assert!(looks_like_pytest_summary_part("3 deselected"));
+        assert!(looks_like_pytest_summary_part("1 rerun"));
+        assert!(!looks_like_pytest_summary_part("rerun"));
+    }
+
+    #[test]
+    fn pytest_progress_verbose_results_and_delimiters() {
+        assert!(is_pytest_progress("tests/test_a.py ..F.s"));
+        assert!(!is_pytest_progress("tests/test_a.txt ..."));
+        assert!(is_pytest_verbose_result("tests/test_a.py::test_a PASSED"));
+        assert!(!is_pytest_verbose_result("tests/test_a.py::test_a FAILED"));
+        assert!(!is_pytest_section_delimiter("====="));
+        assert!(is_pytest_section_delimiter("______"));
+    }
+
+    #[test]
+    fn git_trailers_are_case_sensitive() {
+        assert!(is_git_trailer("Signed-off-by: x"));
+        assert!(!is_git_trailer("signed-off-by: x"));
+    }
+
+    #[test]
+    fn cargo_summary_accumulates_counts_and_records_duration() {
+        let mut totals = CargoTotals::default();
+        collect_cargo_summary(
+            "ok. 3 passed; 1 failed; 2 ignored; 0 measured; 4 filtered out; finished in 0.12s",
+            &mut totals,
+        );
+        assert_eq!(totals.passed, 3);
+        assert_eq!(totals.failed, 1);
+        assert_eq!(totals.ignored, 2);
+        assert_eq!(totals.measured, 0);
+        assert_eq!(totals.filtered, 4);
+        assert_eq!(totals.duration.as_deref(), Some("0.12s"));
+    }
 
     #[test]
     fn cargo_progress_requires_a_trimmed_prefix_and_space() {

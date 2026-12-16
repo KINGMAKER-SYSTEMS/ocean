@@ -391,3 +391,108 @@ fn apply_edits(text: &str, edits: &[Edit]) -> Result<String, ApplyError> {
 
     Ok(file_lines.join("\n"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_counts_include_the_trailing_phantom() {
+        for (text, count, phantom) in [
+            ("", 1, 0),
+            ("a", 1, 0),
+            ("a\n", 2, 2),
+            ("a\nb", 2, 0),
+            ("a\nb\n", 3, 3),
+        ] {
+            let lines = split_lines(text);
+            assert_eq!(count_lines(text), lines.len(), "{text:?}");
+            assert_eq!(lines.len(), count, "{text:?}");
+            assert_eq!(trailing_phantom_line(&lines), phantom, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn start_insert_collapses_only_an_empty_file() {
+        let add = split_lines("x\ny");
+        for (text, expected) in [("", "x\ny"), ("a", "x\ny\na"), ("a\n", "x\ny\na\n")] {
+            let mut lines = split_lines(text);
+            insert_at_start(&mut lines, &add);
+            assert_eq!(lines, split_lines(expected), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn end_insert_precedes_the_phantom_and_reports_the_first_changed_line() {
+        let add = split_lines("x\ny");
+        for (text, expected, first) in [
+            ("", "x\ny", 1),
+            ("a\nb", "a\nb\nx\ny", 3),
+            ("a\nb\n", "a\nb\nx\ny\n", 3),
+        ] {
+            let mut lines = split_lines(text);
+            assert_eq!(insert_at_end(&mut lines, &add), Some(first), "{text:?}");
+            assert_eq!(lines, split_lines(expected), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn empty_inserts_leave_lines_unchanged() {
+        for text in ["", "a", "a\n"] {
+            let mut lines = split_lines(text);
+            insert_at_start(&mut lines, &[]);
+            assert_eq!(lines, split_lines(text));
+            assert_eq!(insert_at_end(&mut lines, &[]), None);
+            assert_eq!(lines, split_lines(text));
+        }
+    }
+
+    #[test]
+    fn swap_inserts_before_deleting_and_order_continues_across_ops() {
+        let edits = lower_ops(&[
+            Op::Swap {
+                start: 2,
+                end: 3,
+                body: split_lines("x\ny"),
+            },
+            Op::Del { start: 5, end: 6 },
+        ]);
+        assert!(
+            matches!(
+                edits.as_slice(),
+                [
+                    Edit::Insert { cursor: Cursor::Before(2), text: x, replacement: true, order: 0 },
+                    Edit::Insert { cursor: Cursor::Before(2), text: y, replacement: true, order: 1 },
+                    Edit::Delete { line: 2, order: 2 },
+                    Edit::Delete { line: 3, order: 3 },
+                    Edit::Delete { line: 5, order: 4 },
+                    Edit::Delete { line: 6, order: 5 },
+                ] if x == "x" && y == "y"
+            ),
+            "{edits:?}"
+        );
+    }
+
+    #[test]
+    fn insert_positions_lower_to_non_replacement_cursors() {
+        for (pos, expected) in [
+            (InsertPos::Head, Cursor::Bof),
+            (InsertPos::Tail, Cursor::Eof),
+            (InsertPos::Pre(3), Cursor::Before(3)),
+            (InsertPos::Post(4), Cursor::After(4)),
+        ] {
+            let edits = lower_ops(&[Op::Ins {
+                pos,
+                body: vec!["x".into()],
+            }]);
+            assert!(
+                matches!(
+                    edits.as_slice(),
+                    [Edit::Insert { cursor, text, replacement: false, order: 0 }]
+                        if *cursor == expected && text == "x"
+                ),
+                "{edits:?}"
+            );
+        }
+    }
+}
