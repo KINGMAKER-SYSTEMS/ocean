@@ -265,6 +265,14 @@ impl ProviderRow {
             "claude-code" | "openai-codex" | "openai-chatgpt"
         )
     }
+
+    /// Subscription-backed native CLI rows (`grok` / `antigravity` /
+    /// `cursor`): authentication is owned by the CLI's own login flow, not by
+    /// an Ocean auth block or env key. Enter shows a sign-in hint instead of
+    /// opening inline key entry; the row status is the CLI presence probe.
+    fn is_native_cli(&self) -> bool {
+        matches!(self.block_key, "grok" | "antigravity" | "cursor")
+    }
 }
 
 /// Static descriptors (no per-open status) for [`ProviderRow`]. Voice uses
@@ -321,6 +329,21 @@ const PROVIDER_TABLE: &[(ProviderSection, &str, &str, &[&str])] = &[
         "openai",
         &["OPENAI_API_KEY", "OCEAN_OPENAI_API_KEY"],
     ),
+    // xAI Grok over the public Chat Completions API (`xai/grok-*` models).
+    // Distinct from the Voice `xai` block below only by section — both read
+    // the same auth block, so a saved key lights up agent routing too.
+    (
+        ProviderSection::Agent,
+        "xAI (Grok API)",
+        "xai",
+        &["XAI_API_KEY"],
+    ),
+    // Subscription-backed native CLIs. Authentication stays CLI-owned
+    // (`grok` / `agy` login flows); Ocean never stores their credentials, so
+    // these rows carry no env vars and Enter explains how to sign in instead
+    // of opening inline key entry. Status comes from the CLI presence probe.
+    (ProviderSection::Agent, "Grok (CLI)", "grok", &[]),
+    (ProviderSection::Agent, "Antigravity (CLI)", "antigravity", &[]),
     (
         ProviderSection::Voice,
         "xAI Voice — STT / TTS",
@@ -359,6 +382,18 @@ fn provider_status(
             .is_some()
     }) {
         return format!("env:{var}");
+    }
+    // Native CLI rows have no Ocean-held credential at all — their status is
+    // whether the CLI is present and signed in (`grok models` / `agy login
+    // --status`), probed by ocean-providers with a short-lived cache.
+    if let Some(provider) = native_cli_provider(block_key) {
+        let status = ocean_providers::native_cli_status(&provider);
+        return match status {
+            ocean_providers::NativeCliStatus::Ready => "cli ready".into(),
+            ocean_providers::NativeCliStatus::Unauthenticated => "cli login required".into(),
+            ocean_providers::NativeCliStatus::OutOfCredit => "cli out of credit".into(),
+            ocean_providers::NativeCliStatus::Unavailable => "cli not installed".into(),
+        };
     }
     let Some(json) = auth_json else {
         return "not configured".into();
@@ -417,10 +452,21 @@ fn provider_status(
     }
 }
 
+/// Map a native-CLI popup row to its ocean-providers id for the presence
+/// probe. These providers hold no Ocean credential: readiness is the CLI's
+/// own login state, never a key in the auth file.
+fn native_cli_provider(block_key: &str) -> Option<ocean_providers::ProviderId> {
+    match block_key {
+        "grok" => Some(ocean_providers::ProviderId::Grok),
+        "antigravity" => Some(ocean_providers::ProviderId::Antigravity),
+        "cursor" => Some(ocean_providers::ProviderId::Cursor),
+        _ => None,
+    }
+}
+
 /// Current time in milliseconds since the Unix epoch (mirrors Ocean's auth-file
 /// `expires` convention).
-fn unix_epoch_ms() -> i64 {
-    std::time::SystemTime::now()
+fn unix_epoch_ms() -> i64 {    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
@@ -6606,6 +6652,16 @@ impl App {
                             };
                             self.providers_open = false;
                             self.dispatch(Action::Login(target));
+                        } else if row.is_native_cli() {
+                            // CLI-owned auth: no Ocean credential to enter.
+                            // Surface the sign-in hint and stay in the list.
+                            let (cli, hint) = match row.block_key {
+                                "grok" => ("grok", "run `grok` to sign in"),
+                                "antigravity" => ("agy", "run `agy login` to sign in"),
+                                _ => ("cursor-agent", "run `cursor-agent` to sign in"),
+                            };
+                            let _ = cli;
+                            self.set_notice(hint.to_string());
                         } else {
                             self.providers_mode = ProvidersMode::KeyEntry {
                                 block_key: row.block_key.to_string(),
