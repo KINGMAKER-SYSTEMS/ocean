@@ -3517,4 +3517,192 @@ mod tests {
         assert_eq!(first_md_heading("## sub\ntext\n# \n"), None);
         assert_eq!(first_md_heading(""), None);
     }
+
+    /// `n` skills with distinct names, the first `shared` of which mention `term`.
+    fn skills_sharing(term: &str, shared: usize, n: usize) -> Vec<SkillBrief> {
+        (0..n)
+            .map(|i| {
+                let description = if i < shared {
+                    format!("uniq{i} {term}")
+                } else {
+                    format!("uniq{i}")
+                };
+                brief(&format!("skill{i}"), &description)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn metadata_terms_splits_on_non_alphanumerics_and_drops_empty_pieces() {
+        let terms: Vec<&str> = metadata_terms("foo--bar, baz_qux  ..quux9").collect();
+        assert_eq!(terms, vec!["foo", "bar", "baz", "qux", "quux9"]);
+        assert_eq!(metadata_terms("").count(), 0);
+        assert_eq!(metadata_terms("-- ,, ").count(), 0);
+    }
+
+    #[test]
+    fn metadata_terms_drops_stop_words_case_insensitively() {
+        assert!(STOP_WORDS.contains(&"the"));
+        let terms: Vec<&str> = metadata_terms("The THE tHe widget").collect();
+        assert_eq!(terms, vec!["widget"]);
+        assert!(is_stop_word_ascii_case("ThE"));
+        assert!(!is_stop_word_ascii_case("widget"));
+    }
+
+    #[test]
+    fn metadata_contains_term_matches_whole_words_case_insensitively() {
+        assert!(metadata_contains_term("Deploy the Widget now", "widget"));
+        assert!(metadata_contains_term("deploy-widget.now", "WIDGET"));
+        assert!(!metadata_contains_term("widgets and gadgets", "widget"));
+        assert!(!metadata_contains_term("subwidget", "widget"));
+        assert!(!metadata_contains_term("", "widget"));
+    }
+
+    #[test]
+    fn generic_description_terms_returns_term_shared_by_enough_skills() {
+        let skills = skills_sharing("zebra", GENERIC_TERM_MIN_SKILLS, 20);
+        let generic = generic_description_terms(&skills);
+        assert!(generic.contains("zebra"));
+        assert!(!generic.contains("uniq0"));
+    }
+
+    #[test]
+    fn generic_description_terms_requires_min_skills_and_share() {
+        // One below the absolute floor is not generic even at a high share.
+        let below_floor = skills_sharing("zebra", GENERIC_TERM_MIN_SKILLS - 1, 10);
+        assert!(generic_description_terms(&below_floor).is_empty());
+
+        // At the floor but exactly GENERIC_TERM_SHARE-th of the library: not
+        // strictly more than one in GENERIC_TERM_SHARE.
+        let at_share = skills_sharing(
+            "zebra",
+            GENERIC_TERM_MIN_SKILLS,
+            GENERIC_TERM_MIN_SKILLS * GENERIC_TERM_SHARE,
+        );
+        assert!(generic_description_terms(&at_share).is_empty());
+    }
+
+    #[test]
+    fn generic_description_terms_counts_a_term_once_per_skill_and_lowercases() {
+        // Repetition inside one skill must not inflate its document frequency.
+        let repeated: Vec<SkillBrief> = (0..GENERIC_TERM_MIN_SKILLS - 1)
+            .map(|i| brief(&format!("skill{i}"), "zebra zebra ZEBRA zebra"))
+            .collect();
+        assert!(generic_description_terms(&repeated).is_empty());
+
+        // Mixed case across skills collapses to one lowercase term.
+        let mixed: Vec<SkillBrief> = (0..GENERIC_TERM_MIN_SKILLS)
+            .map(|i| {
+                let word = if i % 2 == 0 { "Zebra" } else { "ZEBRA" };
+                brief(&format!("skill{i}"), word)
+            })
+            .collect();
+        let generic = generic_description_terms(&mixed);
+        assert!(generic.contains("zebra"));
+        assert!(!generic.contains("Zebra"));
+        assert!(!generic.contains("ZEBRA"));
+    }
+
+    #[test]
+    fn generic_description_terms_counts_name_terms_too() {
+        let skills: Vec<SkillBrief> = (0..GENERIC_TERM_MIN_SKILLS)
+            .map(|i| brief(&format!("zebra uniq{i}"), ""))
+            .collect();
+        assert!(generic_description_terms(&skills).contains("zebra"));
+    }
+
+    #[test]
+    fn generic_description_terms_is_empty_for_empty_or_distinct_skills() {
+        assert!(generic_description_terms(&[]).is_empty());
+        let distinct: Vec<SkillBrief> = (0..12)
+            .map(|i| brief(&format!("name{i}"), &format!("desc{i}")))
+            .collect();
+        assert!(generic_description_terms(&distinct).is_empty());
+    }
+
+    #[test]
+    fn parse_workflow_md_reads_name_description_and_path() {
+        let tmp = TempDir::new().unwrap();
+        write(
+            tmp.path(),
+            "flow.md",
+            "---\nname: ship-it\ndescription: Ship the thing\n---\n# Body\n",
+        );
+        let path = tmp.path().join("flow.md");
+        let brief = parse_workflow_md(&path).expect("workflow parses");
+        assert_eq!(brief.name, "ship-it");
+        assert_eq!(brief.description, "Ship the thing");
+        assert_eq!(brief.source_path, path);
+    }
+
+    #[test]
+    fn parse_workflow_md_defaults_description_to_empty() {
+        let tmp = TempDir::new().unwrap();
+        write(tmp.path(), "flow.md", "---\nname: ship-it\n---\nbody\n");
+        let brief = parse_workflow_md(&tmp.path().join("flow.md")).unwrap();
+        assert_eq!(brief.name, "ship-it");
+        assert_eq!(brief.description, "");
+    }
+
+    #[test]
+    fn parse_workflow_md_is_none_for_unusable_files() {
+        let tmp = TempDir::new().unwrap();
+        assert!(parse_workflow_md(&tmp.path().join("missing.md")).is_none());
+
+        write(tmp.path(), "plain.md", "# Heading\nname: nope\n");
+        assert!(parse_workflow_md(&tmp.path().join("plain.md")).is_none());
+
+        write(
+            tmp.path(),
+            "empty.md",
+            "---\nname: \"\"\ndescription: d\n---\n",
+        );
+        assert!(parse_workflow_md(&tmp.path().join("empty.md")).is_none());
+
+        write(tmp.path(), "noname.md", "---\ndescription: d\n---\n");
+        assert!(parse_workflow_md(&tmp.path().join("noname.md")).is_none());
+    }
+
+    #[test]
+    fn parse_skill_yaml_reads_name_description_and_path() {
+        let tmp = TempDir::new().unwrap();
+        write(
+            tmp.path(),
+            "skill.yaml",
+            "name: deploy-thing\ndescription: Deploys the thing\n",
+        );
+        let path = tmp.path().join("skill.yaml");
+        let brief = parse_skill_yaml(&path).expect("yaml parses");
+        assert_eq!(brief.name, "deploy-thing");
+        assert_eq!(brief.description, "Deploys the thing");
+        assert_eq!(brief.source_path, path);
+    }
+
+    #[test]
+    fn parse_skill_yaml_defaults_description_to_empty() {
+        let tmp = TempDir::new().unwrap();
+        write(tmp.path(), "skill.yaml", "name: deploy-thing\n");
+        let brief = parse_skill_yaml(&tmp.path().join("skill.yaml")).unwrap();
+        assert_eq!(brief.name, "deploy-thing");
+        assert_eq!(brief.description, "");
+    }
+
+    #[test]
+    fn parse_skill_yaml_is_none_for_unusable_files() {
+        let tmp = TempDir::new().unwrap();
+        assert!(parse_skill_yaml(&tmp.path().join("missing.yaml")).is_none());
+
+        write(
+            tmp.path(),
+            "empty-name.yaml",
+            "name: \"\"\ndescription: d\n",
+        );
+        assert!(parse_skill_yaml(&tmp.path().join("empty-name.yaml")).is_none());
+
+        write(tmp.path(), "noname.yaml", "description: d\n");
+        assert!(parse_skill_yaml(&tmp.path().join("noname.yaml")).is_none());
+
+        write(tmp.path(), "list.yaml", "- a\n- b\n");
+        assert!(parse_skill_yaml(&tmp.path().join("list.yaml")).is_none());
+    }
 }
