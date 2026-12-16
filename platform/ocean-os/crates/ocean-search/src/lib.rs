@@ -1450,3 +1450,76 @@ where
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{mentions_node_modules, text_line, trim_line_ending, Truncation};
+
+    #[test]
+    fn trim_line_ending_removes_only_lf_and_crlf() {
+        assert_eq!(trim_line_ending(b"line\n"), b"line");
+        assert_eq!(trim_line_ending(b"line\r\n"), b"line");
+        assert_eq!(trim_line_ending(b"line\r"), b"line\r");
+        assert_eq!(trim_line_ending(b"line"), b"line");
+    }
+
+    #[test]
+    fn text_line_clips_at_utf8_boundaries() {
+        for (input, limit, expected, original_bytes, returned_bytes) in [
+            ("aéz\r\n", 2, "a", 4, 1),
+            ("é\u{1f600}z", 4, "é", 7, 2),
+            // Three bytes of the emoji leave room for the lossy replacement.
+            ("é\u{1f600}z", 5, "é\u{fffd}", 7, 5),
+        ] {
+            let line = text_line(1, input.as_bytes(), limit);
+            assert_eq!(line.text, expected);
+            assert_eq!(
+                line.truncation,
+                Some(Truncation {
+                    original_bytes,
+                    returned_bytes,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn text_line_exact_fit_needs_no_truncation() {
+        let line = text_line(1, "aé\n".as_bytes(), 3);
+        assert_eq!(line.text, "aé");
+        assert_eq!(line.truncation, None);
+    }
+
+    #[test]
+    fn text_line_zero_limit_returns_no_bytes() {
+        let line = text_line(1, b"abc", 0);
+        assert_eq!(line.text, "");
+        assert_eq!(
+            line.truncation,
+            Some(Truncation {
+                original_bytes: 3,
+                returned_bytes: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn text_line_counts_expanded_replacement_character_in_returned_bytes() {
+        let line = text_line(1, b"a\xffb", 4);
+        assert_eq!(line.text, "a\u{fffd}");
+        assert_eq!(
+            line.truncation,
+            Some(Truncation {
+                original_bytes: 3,
+                returned_bytes: 4,
+            })
+        );
+    }
+
+    #[test]
+    fn mentions_node_modules_requires_a_whole_path_component() {
+        assert!(mentions_node_modules(&["node_modules/**".into()]));
+        assert!(mentions_node_modules(&[r"a\node_modules\b".into()]));
+        assert!(!mentions_node_modules(&["my_node_modules/x".into()]));
+    }
+}
