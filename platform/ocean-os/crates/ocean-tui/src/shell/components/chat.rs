@@ -2707,6 +2707,18 @@ impl ChatComponent {
         }
     }
 
+    /// Subscription CLIs that own their own sign-in: `/login grok` cannot start
+    /// a browser flow, so answer with the CLI's command instead of a usage error.
+    fn cli_login_hint(args: &str) -> Option<&'static str> {
+        match args.trim().to_ascii_lowercase().as_str() {
+            "grok" | "xai" => Some("Grok signs in through its own CLI — run `grok login` in a terminal, then /providers"),
+            "antigravity" | "agy" | "gemini-cli" => {
+                Some("Antigravity signs in through its own CLI — run `agy login` in a terminal, then /providers")
+            }
+            _ => None,
+        }
+    }
+
     fn parse_thinking(args: &str) -> Result<Option<ThinkingLevel>, String> {
         let level = args.trim();
         if level.is_empty() {
@@ -2892,6 +2904,8 @@ impl ChatComponent {
                 // `/login claude|codex [label]` keeps the direct browser flow.
                 if args.trim().is_empty() {
                     Some(Action::OpenProviders)
+                } else if let Some(hint) = Self::cli_login_hint(args) {
+                    Some(Action::Status(hint.to_string()))
                 } else {
                     match Self::login_target(args) {
                         Ok(target) => Some(Action::Login(target)),
@@ -6090,6 +6104,23 @@ mod tests {
         let act = chat.run_slash("/login", "");
 
         assert!(matches!(act, Some(Action::OpenProviders)));
+    }
+
+    #[test]
+    fn slash_login_for_subscription_cli_points_at_its_own_command() {
+        // `/login grok` cannot start a browser flow; it answers with the CLI's
+        // own command instead of the generic usage string.
+        let mut chat = ChatComponent::default();
+
+        let act = chat.run_slash("/login", "grok");
+        assert!(matches!(act, Some(Action::Status(msg)) if msg.contains("grok login")));
+
+        let act = chat.run_slash("/login", "antigravity");
+        assert!(matches!(act, Some(Action::Status(msg)) if msg.contains("agy login")));
+
+        // Unknown targets still get the usage line.
+        let act = chat.run_slash("/login", "bogus");
+        assert!(matches!(act, Some(Action::Status(msg)) if msg.starts_with("usage:")));
     }
 
     #[test]
