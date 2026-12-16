@@ -410,3 +410,78 @@ pub fn SwipeDeckView(component_id: String, kind_props: Value, daemon: Daemon) ->
         </div>
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_action, parse_cards};
+    use serde_json::json;
+
+    #[test]
+    fn missing_or_non_array_cards_produce_an_empty_deck() {
+        assert!(parse_cards(&json!({})).is_empty());
+        assert!(parse_cards(&json!({"cards": {"id": "one"}})).is_empty());
+    }
+
+    #[test]
+    fn cards_preserve_ids_and_suggestions_and_use_the_index_for_missing_ids() {
+        let cards = parse_cards(&json!({"cards": [
+            {"id": "one", "suggested": "left"},
+            {"suggested": "right"}
+        ]}));
+
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[0].id, "one");
+        assert_eq!(cards[0].suggested, "left");
+        assert_eq!(cards[1].id, "card-1");
+        assert_eq!(cards[1].suggested, "right");
+    }
+
+    #[test]
+    fn non_string_card_fields_fall_back_to_empty_strings_or_generated_id() {
+        let cards = parse_cards(&json!({"cards": [{
+            "id": 42,
+            "badge": false,
+            "title": 12,
+            "summary": null,
+            "detail_md": [],
+            "suggested": {}
+        }]}));
+
+        let card = &cards[0];
+        assert_eq!(card.id, "card-0");
+        assert_eq!(card.badge, "");
+        assert_eq!(card.title, "");
+        assert_eq!(card.summary, "");
+        assert_eq!(card.detail_md, "");
+        assert_eq!(card.suggested, "");
+    }
+
+    #[test]
+    fn missing_actions_or_direction_use_both_defaults() {
+        let defaults = ("Accept".to_owned(), "success".to_owned());
+        assert_eq!(
+            parse_action(&json!({}), "right", "Accept", "success"),
+            defaults
+        );
+
+        let props = json!({"actions": {"left": {"label": "Skip", "variant": "danger"}}});
+        assert_eq!(parse_action(&props, "right", "Accept", "success"), defaults);
+    }
+
+    #[test]
+    fn action_overrides_apply_independently_per_direction() {
+        let props = json!({"actions": {
+            "left": {"label": "Skip", "variant": "neutral"},
+            "right": {"label": 42, "variant": "primary"}
+        }});
+
+        assert_eq!(
+            parse_action(&props, "left", "Dismiss", "danger"),
+            ("Skip".to_owned(), "neutral".to_owned())
+        );
+        assert_eq!(
+            parse_action(&props, "right", "Accept", "success"),
+            ("Accept".to_owned(), "primary".to_owned())
+        );
+    }
+}
