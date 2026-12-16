@@ -61,6 +61,8 @@ partitions, schema compatibility, and ingest adapters.
 ## Verification
 
 - `cargo test -p ocean-memory --locked`
+- Page bounds and claim status text conversion can be checked directly with
+  the `clamp_page_limit` and `trust_` test filters.
 - Fact text validation boundaries: `cargo test -p ocean-memory --locked validate_text`
 - `cargo clippy -p ocean-memory --all-targets --locked -- -D warnings`
 - `cargo check --workspace --tests --locked` for dependent consumers.
