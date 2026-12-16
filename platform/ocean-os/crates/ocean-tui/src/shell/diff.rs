@@ -398,4 +398,68 @@ mod tests {
         assert!(is_edit_tool("write"));
         assert!(!is_edit_tool("bash"));
     }
+
+    #[test]
+    fn push_seg_drops_empty_text() {
+        let mut segs: Vec<DiffSeg> = Vec::new();
+        push_seg(&mut segs, DiffSeg::plain(""));
+        assert!(segs.is_empty());
+        push_seg(&mut segs, DiffSeg::changed(""));
+        assert!(segs.is_empty());
+    }
+
+    #[test]
+    fn push_seg_coalesces_matching_changed_flags() {
+        let mut segs: Vec<DiffSeg> = Vec::new();
+        // Two plain segs coalesce into one.
+        push_seg(&mut segs, DiffSeg::plain("ab"));
+        push_seg(&mut segs, DiffSeg::plain("cd"));
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].text, "abcd");
+        assert!(!segs[0].changed);
+        // changed + changed coalesces too.
+        push_seg(&mut segs, DiffSeg::changed("ef"));
+        push_seg(&mut segs, DiffSeg::changed("gh"));
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[1].text, "efgh");
+        assert!(segs[1].changed);
+    }
+
+    #[test]
+    fn push_seg_keeps_plain_and_changed_separate() {
+        let mut segs: Vec<DiffSeg> = Vec::new();
+        // Plain then changed stays two segs.
+        push_seg(&mut segs, DiffSeg::plain("ab"));
+        push_seg(&mut segs, DiffSeg::changed("cd"));
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].text, "ab");
+        assert!(!segs[0].changed);
+        assert_eq!(segs[1].text, "cd");
+        assert!(segs[1].changed);
+    }
+
+    #[test]
+    fn hashline_header_requires_file_section_or_verb_boundary() {
+        // File-section lines.
+        assert!(is_hashline_header("[src/a.rs#1a2b]"));
+        // Verb lines: bare verbs or a non-alphanumeric boundary after the verb.
+        for t in ["SWAP", "DEL", "INS", "SWAP 3", "DEL:", "INS.after"] {
+            assert!(is_hashline_header(t), "{t:?} should be a header");
+        }
+        // Words that merely start with a verb, lowercase verbs, unrelated text.
+        for t in ["SWAPPED", "DELETE", "INSERT", "del", "foo"] {
+            assert!(!is_hashline_header(t), "{t:?} should not be a header");
+        }
+    }
+
+    #[test]
+    fn trim_eol_strips_a_single_terminator() {
+        assert_eq!(trim_eol("a\n"), "a");
+        assert_eq!(trim_eol("a\r\n"), "a");
+        assert_eq!(trim_eol("a"), "a");
+        // Only one terminator is stripped; a lone \r is left as-is.
+        assert_eq!(trim_eol("a\n\n"), "a\n");
+        assert_eq!(trim_eol("a\r"), "a\r");
+        assert_eq!(trim_eol(""), "");
+    }
 }
