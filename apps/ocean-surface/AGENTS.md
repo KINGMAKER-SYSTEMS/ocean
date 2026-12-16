@@ -282,6 +282,10 @@ The web proxy reads the daemon-minted private observer token immediately
 before each upstream request and injects it server-side. Never expose that
 token to browser code, bundle it, or cache it in client storage.
 
+Run `cargo test -p ocean-surface-ui observatory::scene::tests` to check
+station labels, phase classes, status colors, proxy positioning, and cubicle
+outlines without a browser or canvas.
+
 ## Windows proxy files
 
 - The Windows proxy uses `ocean_observatory::auth::windows_file` from the public
