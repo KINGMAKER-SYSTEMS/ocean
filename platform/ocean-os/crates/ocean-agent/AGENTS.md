@@ -572,6 +572,8 @@ transcripts by session id.
   successful recovery and runtime isolation without sleeps or provider calls.
 - `cargo test -p ocean-agent oauth_refresh --locked -- --test-threads=1`
 - `cargo test --locked -p ocean-agent --lib borrowed_claude_login_refresh` — expired CLI login, cancellation-safe rotation, unrelated-turn isolation and a scripted Claude turn without reroute.
+- `cargo test -p ocean-agent compact_memory_text` covers whitespace normalization,
+  the 200-character limit, and ellipsis placement for recalled facts.
 - `cargo test -p ocean-agent system_prompt`
 - `cargo test -p ocean-agent session`
 - `cargo test -p ocean-agent load_resumable --locked` — missing/storage-error
