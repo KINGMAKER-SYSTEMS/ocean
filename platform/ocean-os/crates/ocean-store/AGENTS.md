@@ -320,6 +320,8 @@ transaction; top-level scheduled output still enforces the daily post cap.
 ## Verification
 
 - `cargo test -p ocean-store`
+  includes direct unit tests for room-list cursor decoding, thread parent
+  sequence conversions, owner display names, and capability normalization.
 - `cargo test --locked -p ocean-store --lib room_latest_attention`
 - `cargo test --locked -p ocean-store --lib room_conversational_tail`
 - `cargo clippy -p ocean-store --all-targets -- -D warnings`
