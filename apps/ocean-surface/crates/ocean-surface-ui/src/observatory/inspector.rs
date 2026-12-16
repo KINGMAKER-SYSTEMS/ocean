@@ -224,4 +224,35 @@ mod tests {
             "in progress"
         );
     }
+
+    #[test]
+    fn truth_label_names_each_provenance() {
+        assert_eq!(truth_label(TruthProvenance::HostObserved), "host observed");
+        assert_eq!(
+            truth_label(TruthProvenance::ExtensionAttested),
+            "extension reported"
+        );
+        assert_eq!(truth_label(TruthProvenance::Derived), "derived");
+    }
+
+    #[test]
+    fn format_duration_renders_milliseconds_below_one_second() {
+        assert_eq!(format_duration(0), "0 ms");
+        assert_eq!(format_duration(999), "999 ms");
+    }
+
+    #[test]
+    fn format_duration_renders_seconds_at_or_above_one_second() {
+        assert_eq!(format_duration(1_000), "1.0 s");
+        assert_eq!(format_duration(1_049), "1.0 s");
+        // {:.1} rounds the exact 1.25 half-to-even, so it renders as "1.2 s".
+        assert_eq!(format_duration(1_250), "1.2 s");
+        assert_eq!(format_duration(61_000), "61.0 s");
+    }
+
+    #[test]
+    fn format_duration_does_not_panic_on_u64_max() {
+        let formatted = format_duration(u64::MAX);
+        assert!(formatted.ends_with(" s"));
+    }
 }
