@@ -2,6 +2,50 @@ use super::*;
 use crate::local_model_discovery::tests::{stub_endpoint, StubEndpoint};
 use std::sync::{atomic::Ordering, Arc, Mutex};
 
+#[test]
+fn valid_model_allows_tags_and_namespaces_but_rejects_malformed_names() {
+    for model in ["qwen3:8b", "library/qwen3:8b"] {
+        assert!(valid_model(model), "rejected {model:?}");
+    }
+    for model in [
+        "", " qwen3", "qwen3 ", "qwen3 8b", "/qwen3", "qwen3/", "a//b", "qwen3?x", "qwen3#x",
+    ] {
+        assert!(!valid_model(model), "accepted {model:?}");
+    }
+}
+
+#[test]
+fn endpoint_requires_an_http_or_https_v1_base_and_returns_its_root() {
+    let resolve = |base: &str| {
+        let source = LocalModelSource {
+            provider: ProviderId::Ollama,
+            base_url: base.into(),
+            bearer: None,
+        };
+        endpoint(source, "qwen3:8b", "ollama", false)
+    };
+    for (base, root) in [
+        ("http://127.0.0.1:11434/v1", "http://127.0.0.1:11434"),
+        ("https://host/v1/", "https://host"),
+    ] {
+        assert_eq!(resolve(base).unwrap().root, root);
+    }
+    for base in [
+        "http://h",
+        "ftp://h/v1",
+        "http://u:p@h/v1",
+        "http://u@h/v1",
+        "http://:p@h/v1",
+        "http://h/v1?x=1",
+        "http://h/v1#f",
+        // Exercise the parsed URL checks even when the raw suffix matches.
+        "http://h?x=1/v1",
+        "http://h#f/v1",
+    ] {
+        assert!(resolve(base).is_err(), "accepted {base:?}");
+    }
+}
+
 fn env(base: &str) -> ProviderEnv {
     let mut env = ProviderEnv::default();
     env.vars.insert("OCEAN_OLLAMA_BASE_URL".into(), base.into());

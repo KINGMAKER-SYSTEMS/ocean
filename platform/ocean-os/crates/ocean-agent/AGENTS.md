@@ -243,6 +243,7 @@ transcripts by session id.
   `ocean.toml`, add one `[[project_mcp]]` per server with `root`, `source`, `name`,
   absolute `command`, and matching `args`. Use an existing project/source grant.
   Optional `credential_env` lists exact names from Ocean's `tools.env`.
+  Check credential names and literal values with `cargo test -p ocean-agent project_mcp`.
   Verify with `cargo test --locked -p ocean-agent --lib project_compat_mcp`.
 - `src/project_command.rs` reuses exact canonical-root grants and confined
   reads for the read-only Claude/OpenCode command catalog; bounded top-level
