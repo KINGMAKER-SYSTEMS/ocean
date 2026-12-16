@@ -350,6 +350,69 @@ mod tests {
     }
 
     #[test]
+    fn scheme_allowed_requires_http_or_https_and_safe_url_text() {
+        for href in ["http://host", "https://host", "HtTp://host", "HTTPS://host"] {
+            assert!(scheme_allowed(href), "{href:?}");
+        }
+        for href in [
+            "javascript://host",
+            "data://host",
+            "https:host",
+            " https://host",
+            "https://host/path ",
+            "https://host/a\\b",
+            "https://host/a\0b",
+            "https://host/a\nb",
+            "https://host/a\x7fb",
+            "https://host/%00",
+            "https://host/%20",
+            "https://host/%7f",
+        ] {
+            assert!(!scheme_allowed(href), "{href:?}");
+        }
+    }
+
+    #[test]
+    fn authority_is_valid_checks_hosts_and_optional_ports() {
+        for authority in ["host", "host:8080", "[::1]", "[::1]:8080"] {
+            assert!(authority_is_valid(authority), "{authority:?}");
+        }
+        for authority in ["", "a@b", "host:", "host:abc", "[::1]x"] {
+            assert!(!authority_is_valid(authority), "{authority:?}");
+        }
+    }
+
+    #[test]
+    fn host_is_valid_requires_nonempty_labels_without_edge_hyphens() {
+        assert!(host_is_valid("a-b.example"));
+        for host in ["", ".a", "a.", "a..b", "a.-b", "a-.b", "[]"] {
+            assert!(!host_is_valid(host), "{host:?}");
+        }
+    }
+
+    #[test]
+    fn percent_encoded_ascii_controls_and_space_are_detected() {
+        for text in ["%00", "a%1Fb", "%20", "%7f", "%7F"] {
+            assert!(has_percent_encoded_ascii_control_or_space(text), "{text:?}");
+        }
+        for text in ["%21", "%7e", "%80", "%2", "%zz"] {
+            assert!(
+                !has_percent_encoded_ascii_control_or_space(text),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn autolink_boundary_accepts_start_whitespace_and_opening_delimiters() {
+        assert!(autolink_boundary(None));
+        for prev in [' ', '\t', '\n', '(', '[', '<', '{'] {
+            assert!(autolink_boundary(Some(prev)), "{prev:?}");
+        }
+        assert!(!autolink_boundary(Some('a')));
+    }
+
+    #[test]
     fn plain_text_passes_through_untokenized() {
         let spans = tokenize("hello world", &members(&[]));
         assert_eq!(spans, vec![MdSpan::Text("hello world".into())]);
