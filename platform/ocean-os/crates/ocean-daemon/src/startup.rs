@@ -713,6 +713,9 @@ mod tests {
         "ANTHROPIC_API_KEY",
         "OPENAI_API_KEY",
         "OCEAN_ALLOWED_HOSTS",
+        "OCEAN_MESH_PEERS",
+        "OCEAN_LOGIN_HUB_URL",
+        "OCEAN_LOGIN_HUB_KEY",
     ];
 
     fn clear_all() {
@@ -741,6 +744,111 @@ mod tests {
         env::set_var("OCEAN_ALLOWED_HOSTS", "user@mini.ts.net");
         let err = validate_startup_config().unwrap_err().to_string();
         assert!(err.contains("userinfo"), "got: {err}");
+        clear_all();
+    }
+
+    #[test]
+    fn redact_if_secret_masks_key_secret_token_names_in_any_case() {
+        for var in [
+            "XAI_API_KEY",
+            "xai_api_key",
+            "Livekit_Api_Secret",
+            "OCEAN_LIVEKIT_PUBLISH_TOKEN",
+            "my_Token_var",
+        ] {
+            assert_eq!(redact_if_secret(var, "hunter2"), "<redacted>", "{var}");
+        }
+        for var in ["OCEAN_BIND", "LIVEKIT_URL", "OCEAN_CALL_CALLER_NUMBER"] {
+            assert_eq!(redact_if_secret(var, "visible"), "visible", "{var}");
+        }
+    }
+
+    #[test]
+    fn mesh_peers_unset_and_valid_push_no_error() {
+        let _g = crate::tests::process_env_guard();
+        let _restore = crate::tests::TestEnvRestore::capture(ALL_VARS);
+        clear_all();
+        let mut errors = Vec::new();
+        validate_mesh_peers(&mut errors);
+        assert!(errors.is_empty());
+        env::set_var("OCEAN_MESH_PEERS", "studio=http://10.0.0.2:11434/v1");
+        validate_mesh_peers(&mut errors);
+        assert!(errors.is_empty());
+        clear_all();
+    }
+
+    #[test]
+    fn mesh_peers_push_one_error_per_bad_entry_naming_it() {
+        let _g = crate::tests::process_env_guard();
+        let _restore = crate::tests::TestEnvRestore::capture(ALL_VARS);
+        clear_all();
+        for bad in ["Studio=http://x", "a=ftp://x", "a=http://u:p@x"] {
+            env::set_var("OCEAN_MESH_PEERS", bad);
+            let mut errors = Vec::new();
+            validate_mesh_peers(&mut errors);
+            assert_eq!(errors.len(), 1, "{bad}");
+            assert_eq!(errors[0].var, "OCEAN_MESH_PEERS");
+            assert_eq!(errors[0].value, bad);
+        }
+        env::set_var("OCEAN_MESH_PEERS", "a=http://x, a=http://y");
+        let mut errors = Vec::new();
+        validate_mesh_peers(&mut errors);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].value, "a=http://y");
+        env::set_var("OCEAN_MESH_PEERS", "ok=http://x,Bad=http://y,a=ftp://z");
+        let mut errors = Vec::new();
+        validate_mesh_peers(&mut errors);
+        let values: Vec<&str> = errors.iter().map(|e| e.value.as_str()).collect();
+        assert_eq!(values, ["Bad=http://y", "a=ftp://z"]);
+        clear_all();
+    }
+
+    #[test]
+    fn login_hub_errors_redact_the_value() {
+        let _g = crate::tests::process_env_guard();
+        let _restore = crate::tests::TestEnvRestore::capture(ALL_VARS);
+        clear_all();
+        let mut errors = Vec::new();
+        validate_login_hub(&mut errors);
+        assert!(errors.is_empty());
+        env::set_var("OCEAN_LOGIN_HUB_URL", "https://hub.example.com");
+        env::set_var("OCEAN_LOGIN_HUB_KEY", "sk-validbearer");
+        validate_login_hub(&mut errors);
+        assert!(errors.is_empty());
+
+        env::set_var(
+            "OCEAN_LOGIN_HUB_URL",
+            "ftp://user:pw-secret@hub.example.com",
+        );
+        env::set_var("OCEAN_LOGIN_HUB_KEY", "super secret-key");
+        validate_login_hub(&mut errors);
+        assert_eq!(errors.len(), 2);
+        assert_eq!(errors[0].var, "OCEAN_LOGIN_HUB_URL");
+        assert_eq!(errors[1].var, "OCEAN_LOGIN_HUB_KEY");
+        for error in &errors {
+            assert_eq!(error.value, "<redacted>");
+            assert!(!error.reason.contains("pw-secret"));
+            assert!(!error.reason.contains("super secret-key"));
+        }
+        clear_all();
+    }
+
+    #[test]
+    fn caller_number_validator_accepts_e164_and_rejects_garbage() {
+        let _g = crate::tests::process_env_guard();
+        let _restore = crate::tests::TestEnvRestore::capture(ALL_VARS);
+        clear_all();
+        let mut errors = Vec::new();
+        validate_caller_number(&mut errors);
+        assert!(errors.is_empty());
+        env::set_var("OCEAN_CALL_CALLER_NUMBER", "+14155550123");
+        validate_caller_number(&mut errors);
+        assert!(errors.is_empty());
+        env::set_var("OCEAN_CALL_CALLER_NUMBER", "abc");
+        validate_caller_number(&mut errors);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].var, "OCEAN_CALL_CALLER_NUMBER");
+        assert_eq!(errors[0].value, "abc");
         clear_all();
     }
 
