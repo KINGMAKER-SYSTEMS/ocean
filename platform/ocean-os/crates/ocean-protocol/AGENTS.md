@@ -68,6 +68,8 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   `cargo test --locked -p ocean-protocol --lib local_context`.
 - `local_context` probes native routes and shares canonical Ollama names, context parsing and
   llama.cpp no-autoload request construction with daemon discovery.
+  Direct JSON tests cover listing precedence, token bounds, llama.cpp settings,
+  Ollama runner validation and context precedence, and model name normalization.
   Requests are bounded, follow no redirects and never autoload a model.
   Ollama fixed context comes from `serving_context_length` or a valid
   `num_ctx` parameter bounded by the native limit. The served quantization
