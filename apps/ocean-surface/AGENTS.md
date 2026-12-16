@@ -620,6 +620,10 @@ Web surface session UI:
 
 ## Rooms Contract
 
+Room clocks, grouping and day separators use the viewer’s local calendar at
+each message instant. Keep the complete wire timestamp in the time element’s
+attributes. Verify with the UI `rooms_workspace::format` and `room_messages` tests.
+
 Design direction for the Rooms workspace (identity rule, transcript vs
 activity, the room details drawer, agent authoring, the S0-S8 slice plan):
 `docs/OCEAN_ROOMS_DESIGN_DIRECTION.md`. It supersedes the rendering bullets of

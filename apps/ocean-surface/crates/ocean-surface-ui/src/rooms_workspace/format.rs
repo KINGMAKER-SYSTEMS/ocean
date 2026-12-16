@@ -1,54 +1,26 @@
-//! Pure presentation helpers: wire clock labels, avatar hues, kind labels,
+//! Pure presentation helpers: local clock labels, avatar hues, kind labels,
 //! day keys, and agent descriptor lines.
 
 use crate::rooms::{RoomAccessProjection, RoomParticipantKind};
 
-/// The client's current UTC day key (`YYYY-MM-DD`), matching the daemon's
-/// ISO-8601 UTC timestamps, for humanizing day separators.
+/// Use the browser's local calendar for Today and Yesterday.
 pub(super) fn today_day_key() -> String {
-    js_sys::Date::new_0()
-        .to_iso_string()
-        .as_string()
-        .unwrap_or_default()
-        .chars()
-        .take(10)
-        .collect()
+    let now = js_sys::Date::new_0();
+    format!(
+        "{:04}-{:02}-{:02}",
+        now.get_full_year(),
+        now.get_month() + 1,
+        now.get_date()
+    )
 }
 
-/// Row timestamp: show only the canonical wire clock (HH:MM) for RFC3339
-/// timestamps while preserving the full wire value for machine-readable and
-/// accessible render paths. Accepts only ASCII canonical structure at the
-/// byte positions we actually rely on, never panics on Unicode/invalid input,
-/// and returns the original string unchanged when the wire value is not the
-/// expected RFC3339 shape.
+/// Only the visible clock changes. Keep the wire value for accessible markup.
 pub(super) fn canonical_wire_clock_time(full: &str) -> String {
-    let bytes = full.as_bytes();
-    let is_digit = |idx: usize| bytes.get(idx).is_some_and(|b| b.is_ascii_digit());
-
-    if bytes.len() < 16
-        || !full.is_ascii()
-        || !is_digit(0)
-        || !is_digit(1)
-        || !is_digit(2)
-        || !is_digit(3)
-        || bytes[4] != b'-'
-        || !is_digit(5)
-        || !is_digit(6)
-        || bytes[7] != b'-'
-        || !is_digit(8)
-        || !is_digit(9)
-        || bytes[10] != b'T'
-        || !is_digit(11)
-        || !is_digit(12)
-        || bytes[13] != b':'
-        || !is_digit(14)
-        || !is_digit(15)
-    {
-        return full.to_string();
-    }
-
-    full[11..16].to_string()
+    crate::room_messages::viewer_time(full)
+        .map(|local| local.format("%H:%M").to_string())
+        .unwrap_or_else(|| full.to_owned())
 }
+
 pub(super) fn avatar_identity_class(author_id: &str) -> &'static str {
     const HUES: [&str; 5] = [
         "rooms-workspace__msg-avatar--hue0",
@@ -117,6 +89,26 @@ mod tests {
     };
 
     #[test]
+    fn local_clock_and_day_roll_back_together() {
+        use crate::room_messages::{local_time_at_offset, wire_time};
+        let instant = wire_time("2026-01-02T03:30:00Z").unwrap();
+        let local = local_time_at_offset(instant, -300).unwrap();
+        assert_eq!(local.format("%H:%M").to_string(), "22:30");
+        assert_eq!(local.date().to_string(), "2026-01-01");
+    }
+
+    #[test]
+    fn invalid_wire_times_pass_through() {
+        for ts in [
+            "2026-02-30T03:30:00Z",
+            "2026-01-02T03:30:00",
+            "2026-01-02T03:30:0éZ",
+        ] {
+            assert_eq!(canonical_wire_clock_time(ts), ts);
+        }
+    }
+
+    #[test]
     fn canonical_wire_clock_time_extracts_hhmm_from_rfc3339_z() {
         assert_eq!(canonical_wire_clock_time("2026-07-25T03:43:12Z"), "03:43");
     }
@@ -133,7 +125,7 @@ mod tests {
     fn canonical_wire_clock_time_extracts_hhmm_from_rfc3339_offset() {
         assert_eq!(
             canonical_wire_clock_time("2026-07-25T03:43:12+07:00"),
-            "03:43"
+            "20:43"
         );
     }
 
@@ -169,7 +161,7 @@ mod tests {
         assert!(markup.contains("datetime=\"2026-07-25T03:43:12.987+07:00\""));
         assert!(markup.contains("aria-label=\"2026-07-25T03:43:12.987+07:00\""));
         assert!(markup.contains("title=\"2026-07-25T03:43:12.987+07:00\""));
-        assert!(markup.ends_with(">03:43</time>"));
+        assert!(markup.ends_with(">20:43</time>"));
     }
 
     #[test]

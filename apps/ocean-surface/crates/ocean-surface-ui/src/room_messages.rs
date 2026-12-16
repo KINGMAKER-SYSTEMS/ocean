@@ -17,46 +17,43 @@ const GROUP_WINDOW_SECS: i64 = 300;
 /// next message: 15 minutes.
 const GAP_HEADER_SECS: i64 = 900;
 
-// ── Time parsing (no chrono; timestamps are daemon ISO-8601 UTC) ───────────
-
-/// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm).
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+pub(crate) fn wire_time(ts: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    // Chrono also accepts a space here, outside the room wire format.
+    if !matches!(ts.as_bytes().get(10), Some(b'T' | b't')) {
+        return None;
+    }
+    chrono::DateTime::parse_from_rfc3339(ts).ok()
 }
 
-/// Parse `"YYYY-MM-DDTHH:MM:SS[.frac]Z"` to epoch seconds. `None` for
-/// anything malformed — callers must degrade to un-grouped full rendering,
-/// never guess.
 fn parse_iso_epoch(ts: &str) -> Option<i64> {
-    let b = ts.as_bytes();
-    if b.len() < 19
-        || b[4] != b'-'
-        || b[7] != b'-'
-        || b[10] != b'T'
-        || b[13] != b':'
-        || b[16] != b':'
-    {
-        return None;
-    }
-    let num = |s: &str| s.parse::<i64>().ok();
-    let (y, mo, d) = (num(&ts[0..4])?, num(&ts[5..7])?, num(&ts[8..10])?);
-    let (h, mi, s) = (num(&ts[11..13])?, num(&ts[14..16])?, num(&ts[17..19])?);
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 {
-        return None;
-    }
-    Some(days_from_civil(y, mo, d) * 86_400 + h * 3_600 + mi * 60 + s)
+    Some(wire_time(ts)?.timestamp())
 }
 
-/// The `YYYY-MM-DD` day key of a message, `None` when unparseable.
-fn day_key(msg: &RoomMessage) -> Option<&str> {
-    let ts = msg.created_at.as_str();
-    (parse_iso_epoch(ts).is_some()).then(|| &ts[0..10])
+fn day_key(msg: &RoomMessage) -> Option<chrono::NaiveDate> {
+    Some(viewer_time(&msg.created_at)?.date())
+}
+
+/// Offset in minutes east of UTC.
+pub(crate) fn local_time_at_offset(
+    instant: chrono::DateTime<chrono::FixedOffset>,
+    minutes: i32,
+) -> Option<chrono::NaiveDateTime> {
+    instant
+        .naive_utc()
+        .checked_add_signed(chrono::TimeDelta::minutes(minutes.into()))
+}
+
+pub(crate) fn viewer_time(ts: &str) -> Option<chrono::NaiveDateTime> {
+    let instant = wire_time(ts)?;
+    // JS reports UTC minus local time. Ask at the message instant for DST.
+    #[cfg(target_arch = "wasm32")]
+    let minutes = -js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(
+        instant.timestamp_millis() as f64
+    ))
+    .get_timezone_offset() as i32;
+    #[cfg(not(target_arch = "wasm32"))]
+    let minutes = 0;
+    local_time_at_offset(instant, minutes)
 }
 
 // ── Density decisions ──────────────────────────────────────────────────────
