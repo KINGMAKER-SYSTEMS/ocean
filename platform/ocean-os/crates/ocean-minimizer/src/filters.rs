@@ -978,6 +978,83 @@ mod tests {
     use super::*;
 
     #[test]
+    fn npm_noise_predicates_recognize_install_output() {
+        let resolved = "resolved 42 packages in 1.2s";
+        let reused = "reused 40, downloaded 2, added 42";
+        let funding = "3 packages are looking for funding";
+        assert!(is_npm_resolved_line(resolved));
+        assert!(is_npm_reused_line(reused));
+        assert!(is_npm_funding_line(funding));
+        assert!(is_npm_funding_line("1 package is looking for funding"));
+
+        for line in [
+            resolved,
+            reused,
+            funding,
+            "npm notice New version available",
+        ] {
+            assert!(is_npm_noise_line(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn npm_noise_predicates_preserve_diagnostics_and_script_output() {
+        for line in [
+            "npm ERR! code ERESOLVE",
+            "npm warn deprecated example@1.0.0: use example@2",
+            "Built 12 modules in 0.5s",
+            "resolved 42 packages in production",
+            "reused 40, downloaded 2",
+            "3 packages are looking for funding today",
+        ] {
+            assert!(!is_npm_noise_line(line), "{line}");
+            assert!(!is_npm_resolved_line(line), "{line}");
+            assert!(!is_npm_reused_line(line), "{line}");
+            assert!(!is_npm_funding_line(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn git_log_keeps_each_hash_and_subject_and_limits_body_lines() {
+        let input = "commit abcdef0123456789 (HEAD -> main)
+Author: Alex <alex@example.com>
+Date:   Mon Dec 14 12:00:00 2026 +0000
+
+    Update docs
+
+    Explain installation.
+    Show configuration.
+    Document upgrades.
+    Add examples.
+    Signed-off-by: Alex <alex@example.com>
+
+commit 123456789abcdef0
+Merge: 7654321 fedcba9
+
+    Merge fixes
+
+commit fedcba9876543210
+
+    Fix parser
+";
+        let expected = "abcdef0 (HEAD -> main)
+  Update docs
+  Explain installation.
+  Show configuration.
+  Document upgrades.
+  […1 body lines elided…]
+1234567 Merge fixes
+fedcba9 Fix parser
+";
+        assert_eq!(condense_git_log(input).as_deref(), Some(expected));
+    }
+
+    #[test]
+    fn git_log_preserves_empty_input() {
+        assert_eq!(condense_git_log("").as_deref(), Some(""));
+    }
+
+    #[test]
     fn pytest_summaries_accept_counts_and_long_durations() {
         for line in [
             "==== 2 passed, 3 deselected in 0.10s ====",
