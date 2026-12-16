@@ -142,6 +142,12 @@ fn exact_gh_npx_and_pytest_goldens() {
         "pytest/failure.min",
         1,
     );
+    assert_golden(
+        Invocation::new(Program::Pytest, ["tests/test_x.py"]),
+        "pytest/collection-error.raw",
+        "pytest/collection-error.min",
+        2,
+    );
 }
 
 #[test]
