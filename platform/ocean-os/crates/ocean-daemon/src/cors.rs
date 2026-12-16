@@ -245,6 +245,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn origin_of_normalizes_scheme_host_and_strips_userinfo() {
+        assert_eq!(
+            origin_of("  HTTP://LocalHost:8080/path?q#f "),
+            "http://localhost:8080"
+        );
+        assert_eq!(
+            origin_of("http://localhost@evil.example/"),
+            "http://evil.example"
+        );
+        assert_eq!(origin_of("http://a:b@Host.test:9"), "http://host.test:9");
+        assert_eq!(origin_of("Null"), "null");
+    }
+
+    #[test]
+    fn is_loopback_origin_matches_exact_loopback_hosts() {
+        for o in [
+            "http://localhost",
+            "http://localhost:5173",
+            "https://127.0.0.1:4780",
+            "http://[::1]",
+            "http://[::1]:8080",
+        ] {
+            assert!(is_loopback_origin(o), "loopback origin {o} must match");
+        }
+        for o in [
+            "ws://localhost",
+            "http://localhost.evil.test",
+            "http://127.0.0.2",
+            "http://[::1]evil",
+            "http://evil.test",
+            "",
+        ] {
+            assert!(!is_loopback_origin(o), "origin {o} must not be loopback");
+        }
+    }
+
     /// The router serves PUT (`/v1/me`, room agent settings), PATCH
     /// (`/v1/projects/{id}`) and DELETE (`/v1/projects/{id}`, room participants).
     /// Each MUST be in the preflight allow-list or the browser's OPTIONS check
