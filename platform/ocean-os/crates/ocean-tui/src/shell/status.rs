@@ -232,6 +232,34 @@ fn git_segment(g: &git::Status) -> Option<Segment> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn compact_token_count_formats_unit_boundaries_and_rounds_millions() {
+        assert_eq!(compact_token_count(0), "0");
+        assert_eq!(compact_token_count(999), "999");
+        assert_eq!(compact_token_count(1_000), "1k");
+        assert_eq!(compact_token_count(999_999), "999k");
+        assert_eq!(compact_token_count(1_000_000), "1.0m");
+        assert_eq!(compact_token_count(1_250_000), "1.2m");
+        assert_eq!(compact_token_count(12_345_678), "12.3m");
+    }
+
+    #[test]
+    fn truncate_cells_keeps_whole_characters_within_the_display_budget() {
+        for (input, max, expected) in [
+            ("hello", 10, "hello"),
+            ("hello", 3, "hel"),
+            ("anything", 0, ""),
+            ("日本語", 3, "日"),
+            ("a日", 2, "a"),
+            ("a🦀", 2, "a"),
+            ("a🦀", 3, "a🦀"),
+        ] {
+            let clipped = truncate_cells(input, max);
+            assert_eq!(clipped, expected, "input={input:?}, max={max}");
+            assert!(clipped.width() <= max, "input={input:?}, max={max}");
+        }
+    }
+
     fn base() -> StatusData<'static> {
         StatusData {
             model: None,
