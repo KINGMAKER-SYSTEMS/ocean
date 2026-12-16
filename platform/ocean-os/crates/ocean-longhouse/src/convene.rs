@@ -2735,6 +2735,56 @@ mod tests {
 
     // ---- TASK-8: structured ANSWER contract + validity filter ---------------
 
+    #[test]
+    fn negation_signature_counts_contractions_and_distinguishes_double_negation() {
+        assert_eq!(
+            negation_signature("Don't, don’t, never, avoid"),
+            std::collections::BTreeMap::from([("not", 2), ("never", 1), ("avoid", 1)])
+        );
+        assert_ne!(
+            negation_signature("avoid X"),
+            negation_signature("do not avoid X")
+        );
+    }
+
+    #[test]
+    fn content_tokens_drop_stopwords_and_single_characters_but_keep_negation() {
+        assert_eq!(
+            content_tokens("We should use X and Y, not IndexedDB"),
+            std::collections::HashSet::from(["not".to_owned(), "indexeddb".to_owned()])
+        );
+    }
+
+    #[test]
+    fn normalize_text_collapses_punctuation_and_keeps_aside_words() {
+        assert_eq!(
+            normalize_text("Use...?! IndexedDB (for transcripts)"),
+            "use indexeddb for transcripts"
+        );
+    }
+
+    #[test]
+    fn normalize_answer_key_preserves_negation_and_drops_the_aside() {
+        assert_eq!(
+            normalize_answer_key("Don't use IndexedDB (for transcripts)"),
+            "do not use indexeddb"
+        );
+        assert_ne!(
+            normalize_answer_key("not IndexedDB"),
+            normalize_answer_key("IndexedDB")
+        );
+    }
+
+    #[test]
+    fn strip_trailing_aside_removes_only_one_balanced_group() {
+        assert_eq!(strip_trailing_aside("X (a) (b)"), "X (a) ");
+        assert_eq!(strip_trailing_aside("X (a (b))"), "X ");
+        assert_eq!(strip_trailing_aside("(x) y"), "(x) y");
+        assert_eq!(strip_trailing_aside("X (a))"), "X (a))");
+        assert_eq!(strip_trailing_aside("東京 café"), "東京 café");
+        assert_eq!(strip_trailing_aside("東京 (café)"), "東京 ");
+    }
+
     /// Parser and equivalence units: keying is case/punct-insensitive, strips
     /// parenthetical asides, bounds the key, and never keys prose or blank.
     #[test]
