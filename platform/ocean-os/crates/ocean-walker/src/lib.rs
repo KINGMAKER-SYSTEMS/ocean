@@ -4511,6 +4511,101 @@ mod tests {
         .collect()
     }
 
+    fn write_tree_file(root: &Path, relative: &str, contents: &str) {
+        let path = root.join(relative);
+        fs::create_dir_all(path.parent().expect("test path should have a parent"))
+            .expect("parent directories should be created");
+        fs::write(path, contents).expect("test file should be written");
+    }
+
+    #[test]
+    fn ignore_file_whitelist_overrides_gitignore() {
+        let tree = temp_tree("ignore-over-gitignore");
+        write_tree_file(tree.path(), ".gitignore", "*.log\n");
+        write_tree_file(tree.path(), ".ignore", "!keep.log\n");
+        write_tree_file(tree.path(), "keep.log", "keep");
+        write_tree_file(tree.path(), "drop.log", "drop");
+        write_tree_file(tree.path(), "main.rs", "fn main() {}");
+
+        let paths = collect_file_paths(tree.path(), true);
+
+        assert!(
+            paths.iter().any(|path| path == "keep.log"),
+            ".ignore whitelist should re-include keep.log, got: {paths:?}"
+        );
+        assert!(
+            paths.iter().any(|path| path == "main.rs"),
+            "unrelated files should be listed, got: {paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|path| path == "drop.log"),
+            ".gitignore should still hide other .log files, got: {paths:?}"
+        );
+    }
+
+    #[test]
+    fn nested_gitignore_whitelist_reincludes_only_named_file() {
+        let tree = temp_tree("nested-gitignore-whitelist");
+        write_tree_file(tree.path(), ".gitignore", "*.gen.ts\n");
+        write_tree_file(tree.path(), "src/api/.gitignore", "!api.gen.ts\n");
+        write_tree_file(tree.path(), "src/api/api.gen.ts", "api");
+        write_tree_file(tree.path(), "src/api/other.gen.ts", "other");
+        write_tree_file(tree.path(), "src/root.gen.ts", "root");
+        write_tree_file(tree.path(), "src/api/handwritten.ts", "hand");
+
+        let paths = collect_file_paths(tree.path(), true);
+
+        assert!(
+            paths.iter().any(|path| path == "src/api/api.gen.ts"),
+            "nested whitelist should re-include api.gen.ts, got: {paths:?}"
+        );
+        assert!(
+            paths.iter().any(|path| path == "src/api/handwritten.ts"),
+            "non-matching files should be listed, got: {paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|path| path == "src/api/other.gen.ts"),
+            "nested whitelist must not re-include other generated files, got: {paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|path| path == "src/root.gen.ts"),
+            "nested whitelist must not affect sibling directories, got: {paths:?}"
+        );
+    }
+
+    #[test]
+    fn git_info_exclude_applies_only_inside_a_repo() {
+        let repo = temp_tree("info-exclude-repo");
+        fs::create_dir_all(repo.path().join(".git").join("info"))
+            .expect(".git/info should be created");
+        write_tree_file(repo.path(), ".git/info/exclude", "secret.txt\n");
+        write_tree_file(repo.path(), "secret.txt", "secret");
+        write_tree_file(repo.path(), "public.txt", "public");
+
+        let repo_paths = collect_file_paths(repo.path(), true);
+
+        assert!(
+            repo_paths.iter().any(|path| path == "public.txt"),
+            "unexcluded files should be listed in a repo, got: {repo_paths:?}"
+        );
+        assert!(
+            !repo_paths.iter().any(|path| path == "secret.txt"),
+            ".git/info/exclude should hide secret.txt inside a repo, got: {repo_paths:?}"
+        );
+
+        let plain = temp_tree("info-exclude-no-repo");
+        write_tree_file(plain.path(), "info/exclude", "secret.txt\n");
+        write_tree_file(plain.path(), "secret.txt", "secret");
+        write_tree_file(plain.path(), "public.txt", "public");
+
+        let plain_paths = collect_file_paths(plain.path(), true);
+
+        assert!(
+            plain_paths.iter().any(|path| path == "secret.txt"),
+            "without .git, secret.txt must be listed, got: {plain_paths:?}"
+        );
+    }
+
     #[test]
     fn parent_ignore_outside_repo_does_not_filter_explicit_root() {
         let tree = temp_tree("parent-ignore-outside-repo");
