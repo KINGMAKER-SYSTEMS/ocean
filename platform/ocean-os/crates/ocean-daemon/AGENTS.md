@@ -1327,6 +1327,8 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
 - `cargo test -p ocean-daemon observatory_auth -- --nocapture`
 - `cargo test -p ocean-daemon observatory:: -- --nocapture`
 - `cargo test -p ocean-daemon persistent_rooms -- --test-threads=1`
+  The G3 thread-reply and sovereign P2C dispatch fixtures wait for observable
+  background-turn progress with a CI-tolerant deadline, not a fixed sleep.
 - `cargo test -p ocean-daemon room_wire_fixtures` (`OCEAN_UPDATE_WIRE_FIXTURES=1` regenerates `tests/fixtures/room-wire/`; then `cargo test -p ocean-surface-ui wire_fixtures` from `apps/ocean-surface`)
 - `cargo test -p ocean-daemon room_create_holds_unwired_flags --locked -- --test-threads=1`
 - `cargo test -p ocean-daemon`

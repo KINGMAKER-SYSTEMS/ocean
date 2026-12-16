@@ -8758,22 +8758,18 @@ mod tests {
 
         let expected_session =
             authorized_room_agent_session_id(&key, "helper", generation).to_string();
-        let mut generated_reply = None;
-        for _ in 0..100 {
-            generated_reply = with_rooms(&state, |store| store.transcript(&key, None))
+        let generated_reply = wait_for_room_dispatch(|| {
+            with_rooms(&state, |store| store.transcript(&key, None))
                 .unwrap()
                 .into_iter()
                 .find(|message| {
                     message.seq > trigger_seq
                         && message.author_id == "helper"
                         && message.session_id.as_deref() == Some(expected_session.as_str())
-                });
-            if generated_reply.is_some() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        let generated_reply = generated_reply.expect("convened agent reply must persist");
+                })
+        })
+        .await
+        .expect("convened agent reply must persist");
         // The convened answer hangs under the thread ROOT — not the reply row
         // that mentioned the agent, which one-level threading would reject.
         assert_eq!(generated_reply.thread_parent_seq, Some(root.seq));
@@ -9421,7 +9417,7 @@ mod tests {
         })
         .unwrap();
 
-        let capture = wait_for_turn_capture("bound-agent")
+        let capture = wait_for_room_dispatch(|| room_turn_capture("bound-agent"))
             .await
             .expect("federated dispatch must run the bound local agent");
         assert_eq!(capture.extra_tools, grants);
@@ -9430,19 +9426,14 @@ mod tests {
         assert!(capture.prompt.starts_with(
             "[folder-agent instructions]\nFEDERATED_AGENT_INSTRUCTIONS\n[end folder-agent instructions]\n\n"
         ));
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            loop {
-                let outbox = with_rooms(&state, |store| store.pending_outbox(&key)).unwrap();
-                if !outbox.is_empty() {
-                    assert_eq!(outbox.len(), 1);
-                    assert_eq!(outbox[0].author_member_id, member);
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
+        let outbox = wait_for_room_dispatch(|| {
+            let outbox = with_rooms(&state, |store| store.pending_outbox(&key)).unwrap();
+            (!outbox.is_empty()).then_some(outbox)
         })
         .await
         .expect("agent reply must become a Pending outbox item");
+        assert_eq!(outbox.len(), 1);
+        assert_eq!(outbox[0].author_member_id, member);
         assert!(with_rooms(&state, |store| store.transcript(&key, None))
             .unwrap()
             .iter()
@@ -9723,20 +9714,38 @@ mod tests {
             .clear();
     }
 
+    fn room_turn_capture(agent_id: &str) -> Option<RoomTurnCapture> {
+        ROOM_TURN_CAPTURES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .find(|capture| capture.agent_id == agent_id)
+            .cloned()
+    }
+
     async fn wait_for_turn_capture(agent_id: &str) -> Option<RoomTurnCapture> {
         for _ in 0..200 {
-            let capture = ROOM_TURN_CAPTURES
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .iter()
-                .find(|capture| capture.agent_id == agent_id)
-                .cloned();
-            if capture.is_some() {
-                return capture;
+            if let Some(capture) = room_turn_capture(agent_id) {
+                return Some(capture);
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         None
+    }
+
+    async fn wait_for_room_dispatch<T>(mut check: impl FnMut() -> Option<T>) -> Option<T> {
+        // Full daemon CI runs these real background turns alongside other tests.
+        // Allow for scheduler and disk contention without sleeping after success.
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                if let Some(value) = check() {
+                    return value;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .ok()
     }
 
     fn create_mention_room(state: &AppState, key: &RoomKey) {
