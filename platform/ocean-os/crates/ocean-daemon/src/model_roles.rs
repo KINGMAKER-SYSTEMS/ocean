@@ -163,3 +163,146 @@ pub(super) fn resolve_turn_model(
         role_unresolved: false,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn roles() -> HashMap<String, String> {
+        HashMap::from([("review".into(), "review-alias".into())])
+    }
+
+    fn global() -> TurnModelResolution {
+        TurnModelResolution {
+            model_id: None,
+            agent_model: None,
+            announced_model: "global".into(),
+            role_unresolved: false,
+        }
+    }
+
+    fn hard_override(model: &str) -> TurnModelResolution {
+        TurnModelResolution {
+            model_id: Some(model.into()),
+            announced_model: model.into(),
+            ..global()
+        }
+    }
+
+    #[test]
+    fn effective_model_prefers_explicit_id_and_reports_only_unresolved_roles() {
+        let roles = roles();
+        for role in ["review", "unknown"] {
+            assert_eq!(
+                resolve_effective_model_id(Some("explicit"), Some(role), &roles),
+                (Some("explicit".into()), false)
+            );
+        }
+        assert_eq!(
+            resolve_effective_model_id(None, Some("review"), &roles),
+            (Some("review-alias".into()), false)
+        );
+        assert_eq!(
+            resolve_effective_model_id(None, Some("unknown"), &roles),
+            (None, true)
+        );
+        assert_eq!(
+            resolve_effective_model_id(None, None, &roles),
+            (None, false)
+        );
+    }
+
+    fn turn_with_agent(model: Option<&str>, role: Option<&str>) -> TurnModelResolution {
+        resolve_turn_model(
+            model,
+            role,
+            &roles(),
+            Some("agent"),
+            Some("session"),
+            "global",
+        )
+    }
+
+    #[test]
+    fn explicit_model_wins_over_role_agent_and_session() {
+        assert_eq!(
+            turn_with_agent(Some("explicit"), Some("review")),
+            hard_override("explicit")
+        );
+    }
+
+    #[test]
+    fn known_role_wins_over_agent_and_session() {
+        assert_eq!(
+            turn_with_agent(None, Some("review")),
+            hard_override("review-alias")
+        );
+    }
+
+    #[test]
+    fn unknown_role_skips_agent_and_session() {
+        assert_eq!(
+            turn_with_agent(None, Some("unknown")),
+            TurnModelResolution {
+                role_unresolved: true,
+                ..global()
+            }
+        );
+    }
+
+    #[test]
+    fn blank_explicit_model_skips_role_agent_and_session() {
+        assert_eq!(turn_with_agent(Some(" \t "), Some("review")), global());
+    }
+
+    #[test]
+    fn agent_model_wins_over_session_without_a_hard_override() {
+        assert_eq!(
+            turn_with_agent(None, None),
+            TurnModelResolution {
+                agent_model: Some("agent".into()),
+                announced_model: "agent".into(),
+                ..global()
+            }
+        );
+    }
+
+    #[test]
+    fn blank_agent_model_skips_session() {
+        assert_eq!(
+            resolve_turn_model(
+                None,
+                None,
+                &roles(),
+                Some(" \t "),
+                Some("session"),
+                "global"
+            ),
+            global()
+        );
+    }
+
+    #[test]
+    fn session_pin_wins_over_global() {
+        assert_eq!(
+            resolve_turn_model(None, None, &roles(), None, Some("session"), "global"),
+            hard_override("session")
+        );
+    }
+
+    #[test]
+    fn empty_session_pin_is_currently_passed_through_and_announced_verbatim() {
+        assert_eq!(
+            resolve_turn_model(None, None, &roles(), None, Some(""), "global"),
+            hard_override("")
+        );
+    }
+
+    #[test]
+    fn no_selection_uses_global() {
+        assert_eq!(
+            resolve_turn_model(None, None, &roles(), None, None, "global"),
+            global()
+        );
+    }
+}
