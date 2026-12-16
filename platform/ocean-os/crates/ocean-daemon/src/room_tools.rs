@@ -1028,6 +1028,62 @@ mod tests {
         assert!(post_text(&json!({"question": "why?"}), "question").is_ok());
     }
 
+    #[test]
+    fn bounded_text_requires_nonblank_string() {
+        for args in [json!({}), json!({"title": 42}), json!({"title": " \t\n"})] {
+            assert_eq!(
+                bounded_text(&args, "title", 10).unwrap_err(),
+                "`title` is required",
+                "args: {args}"
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_text_trims_and_counts_characters() {
+        const MAX: usize = 3;
+        assert_eq!(
+            bounded_text(&json!({"title": "  é界🦀 \n"}), "title", MAX).unwrap(),
+            "é界🦀"
+        );
+        assert_eq!(
+            bounded_text(&json!({"title": "é界🦀a"}), "title", MAX).unwrap_err(),
+            "`title` is longer than 3 characters"
+        );
+    }
+
+    #[test]
+    fn url_ip_host_extracts_only_ip_literals() {
+        let cases: [(_, Option<std::net::IpAddr>); 3] = [
+            ("http://127.0.0.1:1/", Some("127.0.0.1".parse().unwrap())),
+            ("http://[::1]:8/", Some("::1".parse().unwrap())),
+            ("http://localhost/", None),
+        ];
+        for (raw, expected) in cases {
+            let url = reqwest::Url::parse(raw).unwrap();
+            assert_eq!(url_ip_host(&url), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn is_loopback_host_classifies_names_and_ip_literals() {
+        for (host, expected) in [
+            ("localhost", true),
+            ("foo.localhost", true),
+            ("127.0.0.1", true),
+            ("127.5.5.5", true),
+            ("[::1]", true),
+            ("localhost.evil.com", false),
+            ("evillocalhost", false),
+            ("10.0.0.1", false),
+            ("[::2]", false),
+            ("example.com", false),
+        ] {
+            let url = reqwest::Url::parse(&format!("http://{host}/")).unwrap();
+            assert_eq!(is_loopback_host(&url), expected, "{host}");
+        }
+    }
+
     /// Pure argument/URL policy for the outbound tools (#504): no room, no
     /// grant, no network.
     #[test]
