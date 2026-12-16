@@ -786,6 +786,57 @@ mod tests {
         assert!(Parser::parse(&"1".repeat(MAX_EXPRESSION_LEN + 1)).is_err());
     }
 
+    #[test]
+    fn valid_identifier_requires_an_ascii_identifier() {
+        for value in ["x", "_a", "a1_b"] {
+            assert!(valid_identifier(value), "should accept {value:?}");
+        }
+        for value in ["", "1a", "a-b", "a b", "é", "a.b"] {
+            assert!(!valid_identifier(value), "should reject {value:?}");
+        }
+    }
+
+    #[test]
+    fn identifier_characters_allow_digits_only_after_the_start() {
+        for ch in ['a', 'Z', '_'] {
+            assert!(is_identifier_start(ch), "should start with {ch:?}");
+            assert!(is_identifier_continue(ch), "should continue with {ch:?}");
+        }
+        for ch in '0'..='9' {
+            assert!(!is_identifier_start(ch), "should not start with {ch:?}");
+            assert!(is_identifier_continue(ch), "should continue with {ch:?}");
+        }
+        for ch in ['-', ' ', 'é', '.'] {
+            assert!(!is_identifier_start(ch), "should not start with {ch:?}");
+            assert!(
+                !is_identifier_continue(ch),
+                "should not continue with {ch:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_returns_only_string_props() {
+        let props = json!({"label": "Rate", "number": 2, "null": null});
+        assert_eq!(text(&props, "label").as_deref(), Some("Rate"));
+        for key in ["missing", "number", "null"] {
+            assert_eq!(text(&props, key), None, "should reject {key}");
+        }
+    }
+
+    #[test]
+    fn finite_number_returns_numbers_and_reports_invalid_props() {
+        let props = json!({"integer": 2, "float": 0.5, "string": "2", "null": null, "bool": true});
+        assert_eq!(finite_number(&props, "integer"), Ok(2.0));
+        assert_eq!(finite_number(&props, "float"), Ok(0.5));
+        for key in ["missing", "string", "null", "bool"] {
+            assert_eq!(
+                finite_number(&props, key),
+                Err(format!("{key} must be a finite number"))
+            );
+        }
+    }
+
     fn valid_props() -> Value {
         json!({
             "title": "Decay",
