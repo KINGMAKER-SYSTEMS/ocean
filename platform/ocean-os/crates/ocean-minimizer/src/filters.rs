@@ -945,3 +945,47 @@ fn machine() -> FilterResult {
 fn ambiguous() -> FilterResult {
     FilterResult::Passthrough(PassthroughReason::AmbiguousOutput)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cargo_progress_requires_a_trimmed_prefix_and_space() {
+        let line = "   Compiling x";
+        assert!(!is_cargo_progress(line));
+        assert!(is_cargo_progress(line.trim_start()));
+        assert!(!is_cargo_progress("Compiling"));
+    }
+
+    #[test]
+    fn passing_cargo_test_requires_a_final_ok() {
+        assert!(is_passing_cargo_test("test a ... ok"));
+        assert!(!is_passing_cargo_test("test a ... FAILED"));
+        assert!(!is_passing_cargo_test("test a ... ok (ignored)"));
+    }
+
+    #[test]
+    fn generated_warning_rollups_and_counts() {
+        let plural = "warning: `x` (lib) generated 3 warnings";
+        let singular = "warning: `x` (lib) generated 1 warning";
+        let diagnostic = "warning: unused";
+
+        assert!(is_generated_warning_rollup(plural));
+        assert!(is_generated_warning_rollup(singular));
+        assert!(!is_generated_warning_rollup(diagnostic));
+        assert_eq!(generated_warning_count(plural), Some(3));
+        assert_eq!(generated_warning_count(singular), Some(1));
+        assert_eq!(generated_warning_count(diagnostic), None);
+    }
+
+    #[test]
+    fn git_machine_status_recognizes_bundled_short_flags() {
+        for arg in ["--porcelain=v2", "-z", "-sz", "--null"] {
+            assert!(is_git_machine_status(&[arg.to_owned()]), "{arg}");
+        }
+        for arg in ["--zap", "status"] {
+            assert!(!is_git_machine_status(&[arg.to_owned()]), "{arg}");
+        }
+    }
+}
