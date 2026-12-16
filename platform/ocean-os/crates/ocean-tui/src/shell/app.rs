@@ -231,6 +231,9 @@ enum SelectionSpace {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ProviderSection {
     Agent,
+    /// Subscription CLIs that own their own login (Grok, Antigravity). Ocean
+    /// only probes their sign-in state; there is no key to enter.
+    Cli,
     Voice,
 }
 
@@ -238,6 +241,7 @@ impl ProviderSection {
     fn label(self) -> &'static str {
         match self {
             Self::Agent => "AGENT MODELS",
+            Self::Cli => "CLI LOGINS",
             Self::Voice => "VOICE MODELS",
         }
     }
@@ -264,6 +268,21 @@ impl ProviderRow {
             self.block_key,
             "claude-code" | "openai-codex" | "openai-chatgpt"
         )
+    }
+
+    /// Subscription CLI rows (Grok, Antigravity): the CLI owns its login, so
+    /// Enter can only point the user at the CLI's own `login` command.
+    fn is_cli(&self) -> bool {
+        self.section == ProviderSection::Cli
+    }
+
+    /// The command the user runs in a terminal to sign in, for CLI rows.
+    fn cli_login_command(&self) -> Option<&'static str> {
+        match self.block_key {
+            "grok" => Some("grok login"),
+            "antigravity" => Some("agy login"),
+            _ => None,
+        }
     }
 }
 
@@ -321,6 +340,11 @@ const PROVIDER_TABLE: &[(ProviderSection, &str, &str, &[&str])] = &[
         "openai",
         &["OPENAI_API_KEY", "OCEAN_OPENAI_API_KEY"],
     ),
+    // Subscription CLIs: status comes from probing the CLI itself
+    // (`grok models`, `agy login --status`), not from an auth-file block.
+    // `XAI_API_KEY` is accepted by the Grok CLI route as an override.
+    (ProviderSection::Cli, "Grok CLI", "grok", &["XAI_API_KEY"]),
+    (ProviderSection::Cli, "Antigravity", "antigravity", &[]),
     (
         ProviderSection::Voice,
         "xAI Voice — STT / TTS",
@@ -343,10 +367,29 @@ enum ProvidersMode {
     KeyEntry { block_key: String, buffer: String },
 }
 
+/// Render a probed subscription-CLI sign-in state as a `/providers` status.
+fn native_cli_status_label(status: ocean_providers::NativeCliStatus) -> String {
+    use ocean_providers::NativeCliStatus as S;
+    match status {
+        S::Ready => "cli signed in",
+        S::Unauthenticated => "cli not signed in",
+        S::OutOfCredit => "cli out of credit",
+        S::Unavailable => "cli not installed",
+    }
+    .into()
+}
+
+/// Whether a `/providers` row status should render green: an env override, a
+/// valid OAuth/API-key block, or a signed-in subscription CLI.
+fn provider_status_is_ok(status: &str) -> bool {
+    status.starts_with("env:") || matches!(status, "oauth ok" | "auth file" | "cli signed in")
+}
+
 /// Derive a `/providers` row status: env var (first hit) > auth-file block >
 /// "not configured". OAuth blocks report
 /// `oauth ok` / `oauth expired` based on the block's `expires` field; API-key
-/// blocks report `auth file` when a non-empty key is present.
+/// blocks report `auth file` when a non-empty key is present. Subscription CLI
+/// rows (Grok, Antigravity) report the probed sign-in state of the CLI itself.
 fn provider_status(
     block_key: &str,
     env_vars: &[&str],
@@ -359,6 +402,14 @@ fn provider_status(
             .is_some()
     }) {
         return format!("env:{var}");
+    }
+    let cli_provider = match block_key {
+        "grok" => Some(ocean_providers::ProviderId::Grok),
+        "antigravity" => Some(ocean_providers::ProviderId::Antigravity),
+        _ => None,
+    };
+    if let Some(provider) = cli_provider {
+        return native_cli_status_label(ocean_providers::native_cli_status(&provider));
     }
     let Some(json) = auth_json else {
         return "not configured".into();
@@ -6595,7 +6646,16 @@ impl App {
                         let Some(row) = self.providers_rows.get(self.providers_sel).cloned() else {
                             return;
                         };
-                        if row.is_oauth() {
+                        if let Some(command) =
+                            row.is_cli().then(|| row.cli_login_command()).flatten()
+                        {
+                            // The CLI owns this login; Ocean can only probe it.
+                            self.providers_open = false;
+                            self.set_notice(format!(
+                                "{label} signs in through its own CLI — run `{command}` in a terminal, then reopen /providers",
+                                label = row.label
+                            ));
+                        } else if row.is_oauth() {
                             // Dispatch the existing OAuth flow and close the
                             // popup so the in-flight guard + status wiring runs
                             // exactly as a `/login <target>` would.
@@ -6733,13 +6793,12 @@ impl App {
                             let bed = if selected { theme::BG_HL } else { theme::SLATE };
                             let marker = if selected { g("▎", "|") } else { " " };
                             let left = format!(" {marker} {}", row.label);
-                            let status_fg = if row.status.starts_with("env:")
-                                || row.status == "oauth ok"
-                                || row.status == "auth file"
-                            {
+                            let status_fg = if provider_status_is_ok(&row.status) {
                                 theme::GREEN
                             } else if row.status == "oauth expired" {
                                 theme::CYAN
+                            } else if row.status == "cli out of credit" {
+                                theme::YELLOW
                             } else {
                                 theme::COMMENT
                             };
@@ -12383,6 +12442,127 @@ mod tests {
         assert_eq!(row.0, ProviderSection::Agent);
         assert_eq!(row.1, "Kimi");
         assert_eq!(row.3, &["KIMI_CODING_API_KEY", "OCEAN_KIMI_CODING_KEY"]);
+    }
+
+    #[test]
+    fn login_popup_lists_subscription_cli_logins_under_their_own_section() {
+        // Grok + Antigravity own their sign-in; the popup must still show them,
+        // under a dedicated heading, never as key-entry or OAuth rows.
+        let table: Vec<_> = PROVIDER_TABLE
+            .iter()
+            .map(|(section, label, key, _)| (*section, *label, *key))
+            .collect();
+        for (key, label, command) in [
+            ("grok", "Grok CLI", "grok login"),
+            ("antigravity", "Antigravity", "agy login"),
+        ] {
+            let row = table
+                .iter()
+                .find(|(_, _, k)| *k == key)
+                .unwrap_or_else(|| panic!("{key} row"));
+            assert_eq!(row.0, ProviderSection::Cli);
+            assert_eq!(row.1, label);
+            let probe = ProviderRow {
+                section: row.0,
+                label: row.1,
+                block_key: row.2,
+                env_vars: &[],
+                status: String::new(),
+            };
+            assert!(probe.is_cli());
+            assert!(!probe.is_oauth());
+            assert_eq!(probe.cli_login_command(), Some(command));
+        }
+        // A row is never both a CLI login and an OAuth login.
+        for (section, label, key, _) in PROVIDER_TABLE {
+            let probe = ProviderRow {
+                section: *section,
+                label,
+                block_key: key,
+                env_vars: &[],
+                status: String::new(),
+            };
+            assert!(!(probe.is_cli() && probe.is_oauth()), "{key}");
+        }
+        // Rendering: the heading appears and the rows land under it.
+        let mut app = offline_app();
+        app.providers_rows = PROVIDER_TABLE
+            .iter()
+            .map(|(section, label, block_key, env_vars)| ProviderRow {
+                section: *section,
+                label,
+                block_key,
+                env_vars,
+                status: if *section == ProviderSection::Cli {
+                    "cli signed in".into()
+                } else {
+                    "not configured".into()
+                },
+            })
+            .collect();
+        app.providers_open = true;
+        let screen = render_app_to_string(&mut app, 100, 30);
+        assert!(screen.contains("CLI LOGINS"));
+        assert!(screen.contains("Grok CLI"));
+        assert!(screen.contains("Antigravity"));
+        assert!(screen.contains("cli signed in"));
+        let cli_at = screen.find("CLI LOGINS").unwrap();
+        let agent_at = screen.find("AGENT MODELS").unwrap();
+        let voice_at = screen.find("VOICE MODELS").unwrap();
+        assert!(agent_at < cli_at && cli_at < voice_at, "section order");
+    }
+
+    #[test]
+    fn native_cli_status_labels_are_distinct_per_state() {
+        use ocean_providers::NativeCliStatus;
+        assert_eq!(
+            native_cli_status_label(NativeCliStatus::Ready),
+            "cli signed in"
+        );
+        assert_eq!(
+            native_cli_status_label(NativeCliStatus::Unauthenticated),
+            "cli not signed in"
+        );
+        assert_eq!(
+            native_cli_status_label(NativeCliStatus::OutOfCredit),
+            "cli out of credit"
+        );
+        assert_eq!(
+            native_cli_status_label(NativeCliStatus::Unavailable),
+            "cli not installed"
+        );
+        assert!(provider_status_is_ok("cli signed in"));
+        assert!(!provider_status_is_ok("cli not signed in"));
+        assert!(provider_status_is_ok("oauth ok"));
+    }
+
+    #[test]
+    fn cli_login_row_enter_points_at_the_cli_instead_of_key_entry() {
+        // Enter on a CLI row must not open the masked API-key prompt.
+        let mut app = offline_app();
+        app.providers_rows = PROVIDER_TABLE
+            .iter()
+            .map(|(section, label, block_key, env_vars)| ProviderRow {
+                section: *section,
+                label,
+                block_key,
+                env_vars,
+                status: "cli signed in".into(),
+            })
+            .collect();
+        app.providers_open = true;
+        app.providers_sel = app
+            .providers_rows
+            .iter()
+            .position(|row| row.block_key == "grok")
+            .unwrap();
+        app.providers_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(matches!(app.providers_mode, ProvidersMode::List));
+        assert!(!app.providers_open);
+        assert!(app.status.contains("grok login"), "{}", app.status);
     }
 
     #[test]
