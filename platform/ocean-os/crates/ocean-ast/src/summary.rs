@@ -933,4 +933,200 @@ mod tests {
             "carriage returns preserved"
         );
     }
+
+    // ---- fold helpers ---------------------------------------------------
+
+    fn span(start: usize, end: usize, label: Option<&str>) -> FoldSpan {
+        FoldSpan {
+            start,
+            end,
+            label: label.map(str::to_string),
+        }
+    }
+
+    fn bounds(spans: &[FoldSpan]) -> Vec<(usize, usize)> {
+        spans.iter().map(|s| (s.start, s.end)).collect()
+    }
+
+    #[test]
+    fn split_lines_empty_string_is_empty() {
+        assert!(split_lines("").is_empty());
+    }
+
+    #[test]
+    fn split_lines_drops_single_trailing_newline() {
+        assert_eq!(split_lines("a\nb\n"), vec!["a", "b"]);
+        assert_eq!(split_lines("a\n"), vec!["a"]);
+    }
+
+    #[test]
+    fn split_lines_without_trailing_newline_keeps_last_line() {
+        assert_eq!(split_lines("a\nb"), vec!["a", "b"]);
+        assert_eq!(split_lines("only"), vec!["only"]);
+    }
+
+    #[test]
+    fn split_lines_keeps_blank_lines() {
+        assert_eq!(split_lines("a\n\nb\n"), vec!["a", "", "b"]);
+        assert_eq!(split_lines("\n"), vec![""]);
+        // Only one trailing newline is dropped; a second one is a blank line.
+        assert_eq!(split_lines("a\n\n"), vec!["a", ""]);
+    }
+
+    #[test]
+    fn normalize_spans_zero_total_lines_is_empty() {
+        assert!(normalize_spans(vec![span(1, 3, None)], 0).is_empty());
+    }
+
+    #[test]
+    fn normalize_spans_drops_start_after_end() {
+        assert!(normalize_spans(vec![span(4, 2, None)], 10).is_empty());
+    }
+
+    #[test]
+    fn normalize_spans_drops_start_past_end_of_file() {
+        let out = normalize_spans(vec![span(6, 9, None), span(2, 3, None)], 5);
+        assert_eq!(bounds(&out), vec![(2, 3)]);
+        // Start exactly on the last line is kept.
+        let out = normalize_spans(vec![span(5, 9, None)], 5);
+        assert_eq!(bounds(&out), vec![(5, 5)]);
+    }
+
+    #[test]
+    fn normalize_spans_clamps_end_to_total_lines() {
+        let out = normalize_spans(vec![span(2, 99, Some("body"))], 5);
+        assert_eq!(bounds(&out), vec![(2, 5)]);
+        assert_eq!(out[0].label.as_deref(), Some("body"));
+    }
+
+    #[test]
+    fn normalize_spans_sorts_unsorted_input() {
+        let out = normalize_spans(
+            vec![
+                span(8, 9, Some("c")),
+                span(1, 2, Some("a")),
+                span(4, 5, Some("b")),
+            ],
+            10,
+        );
+        assert_eq!(bounds(&out), vec![(1, 2), (4, 5), (8, 9)]);
+        let labels: Vec<_> = out.iter().map(|s| s.label.as_deref()).collect();
+        assert_eq!(labels, vec![Some("a"), Some("b"), Some("c")]);
+    }
+
+    #[test]
+    fn normalize_spans_merges_overlapping_and_drops_label() {
+        let out = normalize_spans(vec![span(2, 6, Some("a")), span(4, 8, Some("b"))], 10);
+        assert_eq!(bounds(&out), vec![(2, 8)]);
+        assert_eq!(out[0].label, None);
+    }
+
+    #[test]
+    fn normalize_spans_merges_adjacent_but_not_gapped() {
+        let out = normalize_spans(vec![span(1, 3, None), span(4, 6, None)], 10);
+        assert_eq!(bounds(&out), vec![(1, 6)]);
+        let out = normalize_spans(vec![span(1, 3, None), span(5, 6, None)], 10);
+        assert_eq!(bounds(&out), vec![(1, 3), (5, 6)]);
+    }
+
+    #[test]
+    fn normalize_spans_nested_span_keeps_outer_end() {
+        let out = normalize_spans(vec![span(2, 9, None), span(3, 4, None)], 10);
+        assert_eq!(bounds(&out), vec![(2, 9)]);
+    }
+
+    #[test]
+    fn build_segments_zero_total_lines_is_empty() {
+        assert!(build_segments(&[], 0, &[]).is_empty());
+    }
+
+    #[test]
+    fn build_segments_no_spans_is_one_kept_segment() {
+        let lines = ["a", "b", "c"];
+        let segs = build_segments(&lines, 3, &[]);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].kind, SegmentKind::Kept);
+        assert_eq!((segs[0].start_line, segs[0].end_line), (1, 3));
+        assert_eq!(segs[0].text, "a\nb\nc");
+    }
+
+    #[test]
+    fn build_segments_span_at_start() {
+        let lines = ["a", "b", "c", "d"];
+        let segs = build_segments(&lines, 4, &[span(1, 2, None)]);
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].kind, SegmentKind::Elided);
+        assert_eq!((segs[0].start_line, segs[0].end_line), (1, 2));
+        assert_eq!(segs[0].text, "… 2 lines elided …");
+        assert_eq!(segs[1].kind, SegmentKind::Kept);
+        assert_eq!((segs[1].start_line, segs[1].end_line), (3, 4));
+        assert_eq!(segs[1].text, "c\nd");
+    }
+
+    #[test]
+    fn build_segments_span_in_middle() {
+        let lines = ["a", "b", "c", "d", "e"];
+        let segs = build_segments(&lines, 5, &[span(2, 4, Some("body"))]);
+        assert_eq!(
+            segs.iter().map(|s| s.kind).collect::<Vec<_>>(),
+            vec![SegmentKind::Kept, SegmentKind::Elided, SegmentKind::Kept]
+        );
+        assert_eq!((segs[0].start_line, segs[0].end_line), (1, 1));
+        assert_eq!(segs[0].text, "a");
+        assert_eq!((segs[1].start_line, segs[1].end_line), (2, 4));
+        assert_eq!(segs[1].text, "… 3 lines elided (body) …");
+        assert_eq!((segs[2].start_line, segs[2].end_line), (5, 5));
+        assert_eq!(segs[2].text, "e");
+    }
+
+    #[test]
+    fn build_segments_span_at_end() {
+        let lines = ["a", "b", "c", "d"];
+        let segs = build_segments(&lines, 4, &[span(3, 4, None)]);
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].kind, SegmentKind::Kept);
+        assert_eq!((segs[0].start_line, segs[0].end_line), (1, 2));
+        assert_eq!(segs[1].kind, SegmentKind::Elided);
+        assert_eq!((segs[1].start_line, segs[1].end_line), (3, 4));
+        assert_eq!(segs[1].text, "… 2 lines elided …");
+    }
+
+    #[test]
+    fn build_segments_span_covering_everything_has_no_kept() {
+        let lines = ["a", "b", "c"];
+        let segs = build_segments(&lines, 3, &[span(1, 3, None)]);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].kind, SegmentKind::Elided);
+        assert_eq!(segs[0].text, "… 3 lines elided …");
+    }
+
+    #[test]
+    fn build_segments_single_line_span_counts_one_line() {
+        let lines = ["a", "b", "c"];
+        let segs = build_segments(&lines, 3, &[span(2, 2, None)]);
+        assert_eq!(segs[1].text, "… 1 lines elided …");
+    }
+
+    #[test]
+    fn build_segments_multiple_spans_cover_every_line_once() {
+        let lines = ["a", "b", "c", "d", "e", "f", "g"];
+        let spans = [span(2, 3, None), span(5, 5, Some("x"))];
+        let segs = build_segments(&lines, 7, &spans);
+        let ranges: Vec<_> = segs.iter().map(|s| (s.start_line, s.end_line)).collect();
+        assert_eq!(ranges, vec![(1, 1), (2, 3), (4, 4), (5, 5), (6, 7)]);
+        assert_eq!(segs[3].text, "… 1 lines elided (x) …");
+    }
+
+    #[test]
+    fn placeholder_without_label() {
+        assert_eq!(placeholder(7, None), "… 7 lines elided …");
+    }
+
+    #[test]
+    fn placeholder_with_label() {
+        assert_eq!(
+            placeholder(12, Some("fn body")),
+            "… 12 lines elided (fn body) …"
+        );
+    }
 }
