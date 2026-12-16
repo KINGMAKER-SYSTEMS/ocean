@@ -800,6 +800,128 @@ mod tests {
         }
     }
 
+    #[test]
+    fn floor_char_boundary_handles_ascii_and_multibyte_text() {
+        assert_eq!(floor_char_boundary("abc", 2), 2);
+        assert_eq!(floor_char_boundary("abc", 3), 3);
+        assert_eq!(floor_char_boundary("", 0), 0);
+        // "é" is two bytes (1..3).
+        assert_eq!(floor_char_boundary("aéb", 1), 1);
+        assert_eq!(floor_char_boundary("aéb", 2), 1);
+        assert_eq!(floor_char_boundary("aéb", 3), 3);
+        // "🙂" is four bytes (1..5).
+        assert_eq!(floor_char_boundary("a🙂b", 2), 1);
+        assert_eq!(floor_char_boundary("a🙂b", 4), 1);
+        assert_eq!(floor_char_boundary("a🙂b", 5), 5);
+        let text = "a🙂";
+        assert_eq!(floor_char_boundary(text, text.len()), text.len());
+        // Indexes past the end clamp to the length.
+        assert_eq!(floor_char_boundary(text, text.len() + 3), text.len());
+    }
+
+    #[test]
+    fn splits_editor_word_at_detects_mid_word_boundaries() {
+        let text = "hello world";
+        assert!(!splits_editor_word_at(text, 0));
+        assert!(!splits_editor_word_at(text, text.len()));
+        assert!(!splits_editor_word_at(text, text.len() + 1));
+        assert!(splits_editor_word_at(text, 2));
+        // Between "o" and " " and between " " and "w".
+        assert!(!splits_editor_word_at(text, 5));
+        assert!(!splits_editor_word_at(text, 6));
+        assert!(!splits_editor_word_at("", 0));
+    }
+
+    #[test]
+    fn splits_editor_word_at_is_safe_on_multibyte_text() {
+        let text = "café au";
+        // "é" occupies bytes 3..5; boundary 5 sits between "é" and " ".
+        assert!(splits_editor_word_at(text, 3));
+        assert!(!splits_editor_word_at(text, 5));
+        let emoji = "a🙂b";
+        // Emoji is not a word character, so neither side forms a split.
+        assert!(!splits_editor_word_at(emoji, 1));
+        assert!(!splits_editor_word_at(emoji, 5));
+    }
+
+    #[test]
+    fn is_editor_word_character_classifies_text() {
+        for character in ['a', 'Z', '0', '9'] {
+            assert!(is_editor_word_character(character), "{character}");
+        }
+        for character in ['é', 'À', 'ñ', 'ÿ', 'ǿ', 'Ж', 'я'] {
+            assert!(is_editor_word_character(character), "{character}");
+        }
+        for character in [
+            '-', '_', '.', '\'', '$', '%', '@', '#', '^', '~', ',', '=', ':', '⋯',
+        ] {
+            assert!(is_editor_word_character(character), "{character}");
+        }
+        for character in [' ', '\t', '\n', '!', '(', ')', '/', '"', ';', '🙂', '中'] {
+            assert!(!is_editor_word_character(character), "{character:?}");
+        }
+    }
+
+    #[test]
+    fn intersect_ranges_covers_overlap_touching_and_disjoint() {
+        assert_eq!(intersect_ranges(0..5, 3..8), Some(3..5));
+        assert_eq!(intersect_ranges(3..8, 0..5), Some(3..5));
+        assert_eq!(intersect_ranges(0..10, 2..4), Some(2..4));
+        assert_eq!(intersect_ranges(2..4, 2..4), Some(2..4));
+        assert_eq!(intersect_ranges(0..3, 3..6), None);
+        assert_eq!(intersect_ranges(0..2, 5..7), None);
+        assert_eq!(intersect_ranges(4..4, 0..8), None);
+    }
+
+    #[test]
+    fn apply_row_delta_handles_positive_negative_and_underflow() {
+        assert_eq!(apply_row_delta(5, 3), Some(8));
+        assert_eq!(apply_row_delta(5, 0), Some(5));
+        assert_eq!(apply_row_delta(5, -2), Some(3));
+        assert_eq!(apply_row_delta(5, -5), Some(0));
+        assert_eq!(apply_row_delta(5, -6), None);
+        assert_eq!(apply_row_delta(0, -1), None);
+        assert_eq!(apply_row_delta(usize::MAX, 1), Some(usize::MAX));
+        assert_eq!(apply_row_delta(0, isize::MIN), None);
+    }
+
+    #[test]
+    fn snap_wrap_boundary_moves_mid_word_boundary_to_word_start() {
+        let text = "hello world";
+        assert_eq!(snap_wrap_boundary_to_word_start(text, 0, 8), 6);
+        // Boundary already between words is untouched.
+        assert_eq!(snap_wrap_boundary_to_word_start(text, 0, 6), 6);
+        assert_eq!(snap_wrap_boundary_to_word_start(text, 0, 5), 5);
+        // Boundary at or before the segment start is returned as is.
+        assert_eq!(snap_wrap_boundary_to_word_start(text, 6, 6), 6);
+        assert_eq!(snap_wrap_boundary_to_word_start(text, 6, 3), 3);
+    }
+
+    #[test]
+    fn snap_wrap_boundary_leaves_long_single_word_alone() {
+        let text = "abcdefghij";
+        assert_eq!(snap_wrap_boundary_to_word_start(text, 0, 4), 4);
+        assert_eq!(snap_wrap_boundary_to_word_start(text, 2, 6), 6);
+        // A word that starts before the segment cannot be moved back past it.
+        let text = "xx abcdefghij";
+        assert_eq!(snap_wrap_boundary_to_word_start(text, 3, 8), 8);
+    }
+
+    #[test]
+    fn snap_wrap_boundary_respects_utf8_boundaries() {
+        let text = "café olé";
+        // Byte 4 is inside "é" (3..5); it floors to 3, and the word "café"
+        // starts at the segment start, so the boundary stays put.
+        assert_eq!(snap_wrap_boundary_to_word_start(text, 0, 4), 3);
+        // Byte 7 is inside "ñ" (6..8) of "ñandú"; the boundary snaps to 5.
+        let text = "añb ñandú";
+        let snapped = snap_wrap_boundary_to_word_start(text, 0, 7);
+        assert!(text.is_char_boundary(snapped));
+        assert_eq!(snapped, 5);
+        // Out-of-range indexes clamp to the text length.
+        assert_eq!(snap_wrap_boundary_to_word_start(text, 0, 999), text.len());
+    }
+
     fn test_layout(
         render_lines: &[EditorRenderLine],
         boundaries_by_line: Vec<Vec<usize>>,
