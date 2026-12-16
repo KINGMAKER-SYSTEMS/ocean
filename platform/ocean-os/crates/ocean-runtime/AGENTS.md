@@ -136,6 +136,7 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   Validate with `cargo test --locked -p ocean-runtime --lib tools::web_fetch::tests`
   and `cargo test --locked -p ocean-runtime --test artifact_spill_wiring web_fetch_ -- --test-threads=1`.
 - Built-in filesystem/process tools must resolve relative paths and shell commands against the turn's `SessionContext.cwd`, not the daemon process cwd.
+  Verify absolute, relative and unnormalized path handling with `cargo test -p ocean-runtime tools::path`.
 - Bash drains stdout and stderr independently, retaining exact bytes up to
   the artifact entry quota (or the legacy cap when unbound); login-PATH
   probes keep their own cap. Bounded results describe each stream's byte
