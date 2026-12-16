@@ -200,6 +200,9 @@ fn short_id(id: Uuid) -> String {
 }
 
 fn truncate(s: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
     if s.chars().count() <= max {
         return s.to_string();
     }
@@ -279,5 +282,61 @@ fn demo_recording() -> Recording {
                 kind: RecordedMarkKind::Inhibit { proposal: pb },
             },
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_preserves_strings_that_fit() {
+        assert_eq!(truncate("abc", 4), "abc");
+        assert_eq!(truncate("abc", 3), "abc");
+    }
+
+    #[test]
+    fn truncate_fits_ellipsis_within_character_limit() {
+        assert_eq!(truncate("abcd", 3), "ab…");
+        assert_eq!(truncate("é猫🙂", 3), "é猫🙂");
+        assert_eq!(truncate("é猫🙂", 2), "é…");
+    }
+
+    #[test]
+    fn truncate_handles_zero_and_one_character_limits() {
+        assert_eq!(truncate("abc", 0), "");
+        assert_eq!(truncate("", 0), "");
+        assert_eq!(truncate("abc", 1), "…");
+        assert_eq!(truncate("a", 1), "a");
+    }
+
+    #[test]
+    fn short_id_returns_last_eight_hex_digits() {
+        let id = Uuid::parse_str("12345678-1234-5678-9abc-def0deadbeef").unwrap();
+        assert_eq!(short_id(id), "deadbeef");
+    }
+
+    #[test]
+    fn describe_config_formats_net_weight() {
+        let cfg = QuorumConfig {
+            rule: QuorumRule::NetWeight {
+                cutoff: 2.5,
+                margin: 1.0,
+            },
+            mark_ttl_ms: 60_000,
+            tie_break_seed: 0,
+        };
+        assert_eq!(describe_config(&cfg), "net c=2.5 m=1.0 ttl=60s");
+    }
+
+    #[test]
+    fn describe_config_formats_sequential_evidence() {
+        let evidence = SequentialEvidenceConfig::new(0.1, 0.75, 0.8, 0.02, 1.0).unwrap();
+        let cfg = QuorumConfig {
+            rule: QuorumRule::SequentialEvidence(evidence),
+            mark_ttl_ms: 30_000,
+            tie_break_seed: 0,
+        };
+        assert_eq!(describe_config(&cfg), "seq e=0.10 cap=0.80 c=0.02 ttl=30s");
     }
 }
