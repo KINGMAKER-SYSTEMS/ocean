@@ -9811,6 +9811,69 @@ mod tests {
     use super::*;
     use ocean_core::{evaluate_trigger_policy, RoomTriggerEvent};
 
+    #[test]
+    fn decode_room_list_cursor_round_trips_escaped_and_unicode_fields() {
+        let updated_at = r#"2026-12-15,"時"\刻"#;
+        let id = r#"room,"café"\東京"#;
+        let cursor = encode_room_list_cursor(updated_at, id);
+        assert_eq!(
+            decode_room_list_cursor(&cursor),
+            Some((updated_at.into(), id.into()))
+        );
+    }
+
+    #[test]
+    fn decode_room_list_cursor_rejects_legacy_and_invalid_inputs() {
+        assert_eq!(decode_room_list_cursor("legacy-room-id"), None);
+        assert_eq!(decode_room_list_cursor(r#"["time","id"]"#), None);
+        for payload in [
+            "[",
+            r#"["time"]"#,
+            r#"["time","id","extra"]"#,
+            r#"[1,"id"]"#,
+            r#"["time",null]"#,
+            r#"["","id"]"#,
+            r#"["time",""]"#,
+        ] {
+            let cursor = format!("{ROOM_LIST_CURSOR_PREFIX}{payload}");
+            assert_eq!(decode_room_list_cursor(&cursor), None, "{payload}");
+        }
+    }
+
+    #[test]
+    fn encode_thread_parent_seq_checks_signed_storage_limit() {
+        let max = i64::MAX as u64;
+        assert_eq!(encode_thread_parent_seq(max).unwrap(), i64::MAX);
+        assert!(encode_thread_parent_seq(max + 1).is_err());
+        assert!(encode_thread_parent_seq(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn decode_thread_parent_seq_preserves_none_and_zero_and_rejects_negatives() {
+        assert_eq!(decode_thread_parent_seq(None).unwrap(), None);
+        assert_eq!(decode_thread_parent_seq(Some(0)).unwrap(), Some(0));
+        assert!(decode_thread_parent_seq(Some(-1)).is_err());
+    }
+
+    #[test]
+    fn normalize_owner_display_name_trims_and_counts_unicode_characters() {
+        assert_eq!(
+            normalize_owner_display_name("  Eric  ").as_deref(),
+            Some("Eric")
+        );
+        assert_eq!(normalize_owner_display_name(""), None);
+        assert_eq!(normalize_owner_display_name("   "), None);
+        let name = "é".repeat(64);
+        assert_eq!(normalize_owner_display_name(&name), Some(name));
+        assert_eq!(normalize_owner_display_name(&"é".repeat(65)), None);
+    }
+
+    #[test]
+    fn canonical_caps_trims_drops_empty_entries_deduplicates_and_sorts() {
+        let caps = ["b", " a ", "b", "", "  ", "a"].map(String::from);
+        assert_eq!(canonical_caps(&caps), ["a", "b"]);
+    }
+
     fn now() -> DateTime<Utc> {
         Utc::now()
     }
