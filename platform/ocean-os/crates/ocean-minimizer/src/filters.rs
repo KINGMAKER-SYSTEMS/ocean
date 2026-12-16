@@ -1015,6 +1015,88 @@ mod tests {
     }
 
     #[test]
+    fn condense_git_status_counts_and_preserves_changed_paths() {
+        let input = concat!(
+            "On branch main\n",
+            "Changes to be committed:\n",
+            "\trenamed:    old name.rs -> new name.rs\n",
+            "Changes not staged for commit:\n",
+            "\tmodified:   src/lib.rs\n",
+            "Untracked files:\n",
+            "\tworking tree clean\n",
+            "Unmerged paths:\n",
+            "\tboth modified:   Cargo.toml\n",
+        );
+        let expected = concat!(
+            "branch main\n",
+            "staged 1, unstaged 1, untracked 1, conflicts 1\n",
+            "R old name.rs -> new name.rs\n",
+            "M src/lib.rs\n",
+            "?? working tree clean\n",
+            "UU Cargo.toml\n",
+        );
+        assert_eq!(condense_git_status(input).as_deref(), Some(expected));
+    }
+
+    #[test]
+    fn condense_git_status_rejects_unrecognised_output() {
+        assert_eq!(condense_git_status("fatal: not a git repository\n"), None);
+        assert_eq!(
+            condense_git_status(
+                "On branch main\nChanges to be committed:\n\tunknown: src/lib.rs\n"
+            ),
+            None,
+        );
+    }
+
+    #[test]
+    fn parse_long_status_entry_classifies_paths_and_counts() {
+        for (line, section, path, counts) in [
+            (
+                "\tmodified:   src/lib.rs",
+                StatusSection::Unstaged,
+                "M src/lib.rs",
+                (0, 1, 0, 0),
+            ),
+            (
+                "\trenamed:    old name.rs -> new name.rs",
+                StatusSection::Staged,
+                "R old name.rs -> new name.rs",
+                (1, 0, 0, 0),
+            ),
+            (
+                "\tnew files/",
+                StatusSection::Untracked,
+                "?? new files/",
+                (0, 0, 1, 0),
+            ),
+            (
+                "\tboth modified:   Cargo.toml",
+                StatusSection::Conflicts,
+                "UU Cargo.toml",
+                (0, 0, 0, 1),
+            ),
+        ] {
+            let mut summary = StatusSummary::default();
+            assert!(
+                parse_long_status_entry(line, section, &mut summary),
+                "{line}"
+            );
+            assert_eq!(summary.paths, [path], "{line}");
+            assert_eq!(
+                (
+                    summary.staged,
+                    summary.unstaged,
+                    summary.untracked,
+                    summary.conflicts
+                ),
+                counts,
+                "{line}",
+            );
+        }
+    }
+
+    #[test]
     fn git_log_keeps_each_hash_and_subject_and_limits_body_lines() {
         let input = "commit abcdef0123456789 (HEAD -> main)
 Author: Alex <alex@example.com>
@@ -1109,9 +1191,83 @@ fedcba9 Fix parser
     }
 
     #[test]
+    fn pytest_failure_banner_accepts_test_names_and_rejects_lookalikes() {
+        assert!(is_pytest_failure_banner(
+            "________ TestMath.test_sum[0] ________"
+        ));
+        for line in [
+            "________ test_sum",
+            "test_sum ________",
+            "________ some output ________",
+            "________ ERROR collecting tests/test_math.py ________",
+        ] {
+            assert!(!is_pytest_failure_banner(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn pytest_error_banner_accepts_collection_and_setup_errors() {
+        for line in [
+            "________ ERROR collecting tests/test_math.py ________",
+            "________ ERROR at setup of test_sum ________",
+        ] {
+            assert!(is_pytest_error_banner(line), "{line}");
+        }
+        for line in [
+            "________ ERROR collecting tests/test_math.py",
+            "ERROR collecting tests/test_math.py ________",
+            "________ ERRORISH output ________",
+            "________ test_sum ________",
+        ] {
+            assert!(!is_pytest_error_banner(line), "{line}");
+        }
+    }
+
+    #[test]
     fn git_trailers_are_case_sensitive() {
         assert!(is_git_trailer("Signed-off-by: x"));
         assert!(!is_git_trailer("signed-off-by: x"));
+    }
+
+    #[test]
+    fn strip_cargo_progress_keeps_warnings_and_errors() {
+        let input = concat!(
+            " Downloading crates ...\n",
+            "   Compiling example v0.1.0\n",
+            "warning: unused variable: `value`\n",
+            "warning: `example` (lib) generated 1 warning\n",
+            "error[E0308]: mismatched types\n",
+            "  --> src/lib.rs:3:5\n",
+        );
+        let expected = concat!(
+            "warning: unused variable: `value`\n",
+            "error[E0308]: mismatched types\n",
+            "  --> src/lib.rs:3:5\n",
+        );
+        assert_eq!(strip_cargo_progress(input), expected);
+    }
+
+    #[test]
+    fn filter_cargo_test_keeps_failure_sections_on_nonzero_exit() {
+        let failures = concat!(
+            "test tests::fails ... FAILED\n",
+            "\nfailures:\n\n",
+            "---- tests::fails stdout ----\n",
+            "thread 'tests::fails' panicked at src/lib.rs:3:5:\n",
+            "assertion `left == right` failed\n",
+            "\nfailures:\n",
+            "    tests::fails\n",
+            "\ntest result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n",
+            "error: test failed, to rerun pass `--lib`\n",
+        );
+        let input = format!(
+            "   Compiling example v0.1.0\n     Running unittests src/lib.rs\n\n\
+             running 2 tests\ntest tests::passes ... ok\n{failures}"
+        );
+        assert_eq!(
+            filter_cargo_test(&input, 101),
+            format!("\nrunning 2 tests\n{failures}"),
+        );
     }
 
     #[test]
