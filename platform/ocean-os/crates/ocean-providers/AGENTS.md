@@ -214,6 +214,8 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 
 ## Verification
 
+- Run `cargo test -p ocean-providers operator_key` for Unix operator key reads and file validation.
+- Run `cargo test -p ocean-providers --test login_hub` for bearer key validation and URL rejection without echoing input.
 - Local model tags and endpoint matching: `cargo test --locked -p ocean-providers --lib local_model_tag_tests`.
 - `cargo test -p ocean-providers auth_file --locked -- --test-threads=1`
 - `cargo test -p ocean-providers --locked`
