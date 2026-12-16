@@ -601,6 +601,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn trim_line_trims_and_truncates_by_character() {
+        assert_eq!(trim_line("  hi \n", 3), "hi");
+        assert_eq!(trim_line("  é界🙂  ", 3), "é界🙂");
+        assert_eq!(trim_line("é界🙂x", 3), "é界🙂…");
+        assert_eq!(trim_line("  hello   world  ", 7), "hello…");
+    }
+
+    #[test]
+    fn short8_takes_up_to_eight_characters() {
+        assert_eq!(short8("aé界🙂bcdef"), "aé界🙂bcde");
+        assert_eq!(short8("short"), "short");
+    }
+
+    #[test]
+    fn member_label_resolves_nonblank_labels_or_uses_short_id() {
+        let members: Vec<Member> = serde_json::from_value(serde_json::json!([
+            {"agent_id": "known-member", "label": "Council Chair"},
+            {"agent_id": "blank-member", "label": " \t "}
+        ]))
+        .unwrap();
+
+        assert_eq!(member_label(&members, "known-member"), "Council Chair");
+        assert_eq!(member_label(&members, "blank-member"), "blank-me");
+        assert_eq!(member_label(&members, "unknown-member"), "unknown-");
+    }
+
+    #[test]
+    fn proposal_label_truncates_only_matching_proposal_summaries() {
+        let prefix = "é".repeat(48);
+        let marks: Vec<MarkView> = serde_json::from_value(serde_json::json!([
+            {"mark_id": "proposal-long", "kind": "evidence", "summary": "Not a proposal"},
+            {"mark_id": "proposal-long", "kind": "proposal", "summary": format!("{prefix}x")},
+            {"mark_id": "proposal-short", "kind": "proposal", "summary": "  Keep this  "},
+            {"mark_id": "evidence-only", "kind": "evidence", "summary": "Also not a proposal"}
+        ]))
+        .unwrap();
+
+        assert_eq!(
+            proposal_label(&marks, "proposal-long"),
+            format!("{prefix}…")
+        );
+        assert_eq!(proposal_label(&marks, "proposal-short"), "Keep this");
+        assert_eq!(proposal_label(&marks, "evidence-only"), "evidence");
+        assert_eq!(proposal_label(&marks, "missing-proposal"), "missing-");
+    }
+
+    #[test]
+    fn pct_clamps_and_formats_whole_percentages() {
+        assert_eq!(pct(-0.25), "0%");
+        assert_eq!(pct(0.0), "0%");
+        assert_eq!(pct(0.5), "50%");
+        assert_eq!(pct(1.0), "100%");
+        assert_eq!(pct(1.25), "100%");
+    }
+
+    #[test]
+    fn state_class_distinguishes_terminal_states() {
+        assert_eq!(state_class("converged"), "is-done");
+        assert_eq!(state_class("aborted"), "is-error");
+        assert_eq!(state_class("running"), "is-running");
+        assert_eq!(state_class("unknown"), "is-running");
+    }
+
+    #[test]
     fn council_roster_uses_only_ready_model_ids() {
         let response = serde_json::from_value(serde_json::json!({
             "models": [
