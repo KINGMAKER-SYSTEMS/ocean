@@ -2733,4 +2733,125 @@ mod tests {
         assert!(got_started, "no TurnStarted arrived on the session stream");
         assert!(!text.is_empty(), "no assistant text streamed");
     }
+
+    #[test]
+    fn parse_sse_id_reads_id_field() {
+        assert_eq!(parse_sse_id("id: 42\ndata: {}"), Some("42".into()));
+        assert_eq!(parse_sse_id("id:42\ndata: {}"), Some("42".into()));
+        assert_eq!(parse_sse_id("event: x\r\nid: 7\r\n"), Some("7".into()));
+        assert_eq!(parse_sse_id("data: {}\nid: 9"), Some("9".into()));
+    }
+
+    #[test]
+    fn parse_sse_id_ignores_comments_and_missing_ids() {
+        assert_eq!(parse_sse_id(": id: 5\ndata: {}"), None);
+        assert_eq!(parse_sse_id(": keep-alive"), None);
+        assert_eq!(parse_sse_id("data: {}"), None);
+        assert_eq!(parse_sse_id("id:\ndata: {}"), None);
+        assert_eq!(parse_sse_id("id:   \n"), None);
+        assert_eq!(parse_sse_id(""), None);
+        // An empty id does not hide a later non-empty one.
+        assert_eq!(parse_sse_id("id:\nid: 3"), Some("3".into()));
+    }
+
+    #[test]
+    fn parse_sse_data_decodes_single_and_multi_line_payloads() {
+        use serde_json::{json, Value};
+        assert_eq!(
+            parse_sse_data::<Value>("id: 1\ndata: {\"a\":1}"),
+            Some(json!({"a": 1}))
+        );
+        assert_eq!(
+            parse_sse_data::<Value>("data:{\"a\":1}"),
+            Some(json!({"a": 1}))
+        );
+        // Multiple data fields are concatenated (leading space trimmed).
+        assert_eq!(
+            parse_sse_data::<Value>("data: {\"a\":\ndata: 1,\ndata: \"b\":true}"),
+            Some(json!({"a": 1, "b": true}))
+        );
+        // Comment, id and event lines are ignored.
+        assert_eq!(
+            parse_sse_data::<Value>(": ping\nevent: msg\nid: 2\ndata: [1,2]"),
+            Some(json!([1, 2]))
+        );
+    }
+
+    #[test]
+    fn parse_sse_data_tolerates_crlf() {
+        use serde_json::{json, Value};
+        assert_eq!(
+            parse_sse_data::<Value>("id: 1\r\ndata: {\"a\":\r\ndata: 1}\r\n"),
+            Some(json!({"a": 1}))
+        );
+    }
+
+    #[test]
+    fn parse_sse_data_rejects_invalid_or_missing_data() {
+        use serde_json::Value;
+        assert_eq!(parse_sse_data::<Value>("data: {not json"), None);
+        assert_eq!(parse_sse_data::<Value>("data: "), None);
+        assert_eq!(parse_sse_data::<Value>("data:"), None);
+        assert_eq!(parse_sse_data::<Value>("id: 1\nevent: x"), None);
+        assert_eq!(parse_sse_data::<Value>(": comment only"), None);
+        assert_eq!(parse_sse_data::<Value>(""), None);
+        // Valid JSON of the wrong shape does not decode.
+        assert_eq!(parse_sse_data::<Vec<u32>>("data: {\"a\":1}"), None);
+    }
+
+    #[test]
+    fn bare_id_names_local_route_matches_only_local_routes_of_the_same_id() {
+        assert!(bare_id_names_local_route(
+            "qwen3.8:27b-nvfp4",
+            "openai-compatible/qwen3.8:27b-nvfp4"
+        ));
+        assert!(bare_id_names_local_route(
+            "qwen3.8:27b-nvfp4",
+            "ollama/qwen3.8:27b-nvfp4"
+        ));
+        assert!(bare_id_names_local_route(
+            "qwen3.8:27b-nvfp4@studio",
+            "mesh/qwen3.8:27b-nvfp4@studio"
+        ));
+        // Different model id behind the route.
+        assert!(!bare_id_names_local_route(
+            "qwen3.8:27b-nvfp4",
+            "openai-compatible/mimo-v2.6:9b-nvfp4"
+        ));
+        // Mesh routes keep their peer in the id.
+        assert!(!bare_id_names_local_route(
+            "qwen3.8:27b-nvfp4",
+            "mesh/qwen3.8:27b-nvfp4@studio"
+        ));
+        // A hosted catalog id is never a bare local id.
+        assert!(!bare_id_names_local_route(
+            "gpt-6-astra",
+            "openai-codex/gpt-6-astra"
+        ));
+        // The route itself is not a bare id for another route, and unknown
+        // routes never match.
+        assert!(!bare_id_names_local_route(
+            "ollama/qwen3.8:27b-nvfp4",
+            "ollama/qwen3.8:27b-nvfp4"
+        ));
+        assert!(!bare_id_names_local_route("custom-model", "custom-model"));
+    }
+
+    #[test]
+    fn catalog_thinking_level_maps_known_names_and_skips_unknown() {
+        for (name, level) in [
+            ("off", ThinkingLevel::Off),
+            ("minimal", ThinkingLevel::Minimal),
+            ("low", ThinkingLevel::Low),
+            ("medium", ThinkingLevel::Medium),
+            ("high", ThinkingLevel::High),
+            ("xhigh", ThinkingLevel::Xhigh),
+            ("max", ThinkingLevel::Max),
+        ] {
+            assert_eq!(catalog_thinking_level(name), Some(level), "{name}");
+        }
+        for unknown in ["", "ultra", "HIGH", "High", " high", "x-high", "none"] {
+            assert_eq!(catalog_thinking_level(unknown), None, "{unknown:?}");
+        }
+    }
 }
