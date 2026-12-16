@@ -4262,6 +4262,75 @@ mod tests {
         assert!(first_component_after_voice_start.docked);
     }
     #[test]
+    fn deep_link_token_length_and_alphabet() {
+        use super::is_valid_deep_link_token;
+
+        for max in [128, 512] {
+            assert!(!is_valid_deep_link_token("", max));
+            assert!(is_valid_deep_link_token(&"a".repeat(max), max));
+            assert!(!is_valid_deep_link_token(&"a".repeat(max + 1), max));
+        }
+        assert!(is_valid_deep_link_token("Abc-123_def", 128));
+        for invalid in ["a.b", "a%b", "a/b", "café"] {
+            assert!(!is_valid_deep_link_token(invalid, 128), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn room_key_length_and_alphabet() {
+        use super::is_valid_room_key;
+
+        assert!(!is_valid_room_key(""));
+        assert!(is_valid_room_key(&"a".repeat(128)));
+        assert!(!is_valid_room_key(&"a".repeat(129)));
+        assert!(is_valid_room_key("Team-1.ops_review"));
+        for invalid in ["a/b", "a%b", "a b"] {
+            assert!(!is_valid_room_key(invalid), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn query_param_returns_first_exact_key_with_equals() {
+        use super::query_param;
+
+        assert_eq!(query_param("code=first&code=second", "code"), Some("first"));
+        assert_eq!(query_param("other=value", "code"), None);
+        assert_eq!(query_param("code&code=valid", "code"), Some("valid"));
+        assert_eq!(query_param("code=", "code"), Some(""));
+        assert_eq!(query_param("code_suffix=value", "code"), None);
+    }
+
+    #[test]
+    fn utf16_index_to_byte_checks_character_boundaries() {
+        use super::utf16_index_to_byte;
+
+        assert_eq!(utf16_index_to_byte("abc", 0), Some(0));
+        assert_eq!(utf16_index_to_byte("abc", 1), Some(1));
+        let text = "aé😀z";
+        assert_eq!(utf16_index_to_byte(text, 1), Some(1));
+        assert_eq!(utf16_index_to_byte(text, 2), Some(3));
+        assert_eq!(utf16_index_to_byte(text, 3), None);
+        assert_eq!(utf16_index_to_byte(text, 4), Some(7));
+        assert_eq!(utf16_index_to_byte(text, 5), Some(8));
+        assert_eq!(utf16_index_to_byte(text, 6), None);
+    }
+
+    #[test]
+    fn fmt_tokens_formats_thresholds_and_rounds() {
+        use super::fmt_tokens;
+
+        for (count, expected) in [
+            (999, "999"),
+            (1_000, "1.0k"),
+            (12_345, "12.3k"),
+            (999_999, "1000.0k"),
+            (1_580_000, "1.6M"),
+        ] {
+            assert_eq!(fmt_tokens(count), expected, "count: {count}");
+        }
+    }
+
+    #[test]
     fn deep_link_selects_session() {
         assert_eq!(
             parse_deep_link("ocean://session/abc-123"),
