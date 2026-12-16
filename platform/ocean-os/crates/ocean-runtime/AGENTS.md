@@ -48,6 +48,8 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   optional UTF-8 view. `put` and text pins delegate to byte insertion, charging
   body lengths once. Recovery uses the unchanged `OCEANART1` frame for text and
   binary; resolvers return valid UTF-8 as text and other bodies as exact bytes.
+  Direct tests in `artifacts::tests` cover ID boundaries, empty and binary
+  record round trips, and rejection of malformed frames (#1206).
   `read` retains bounded reversible byte paging and refuses binary line reads.
   Regressions: `cargo test --locked -p ocean-runtime --test artifact_spill_wiring`,
   and `--lib` filters `artifacts::tests`, `tools::artifact_resource::tests`,
