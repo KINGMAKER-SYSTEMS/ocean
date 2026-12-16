@@ -221,6 +221,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn connect_patterns() {
+        for input in [
+            "tcp: Connection Refused by peer",
+            "dns error",
+            "failed to connect",
+            "daemon unreachable after 3 attempts",
+        ] {
+            assert!(is_connect_pattern(input), "{input}");
+        }
+        assert!(!is_connect_pattern("connection closed"));
+    }
+
+    #[test]
+    fn timeout_patterns() {
+        for input in ["request Timed Out", "timeout", "deadline has elapsed"] {
+            assert!(is_timeout_pattern(input), "{input}");
+        }
+        assert!(!is_timeout_pattern("deadline approaching"));
+    }
+
+    #[test]
+    fn uncertain_transport_patterns() {
+        for input in [
+            "error sending request for url",
+            "Connection Closed by peer",
+            "incomplete message",
+        ] {
+            assert!(is_uncertain_transport_pattern(input), "{input}");
+        }
+        assert!(!is_uncertain_transport_pattern("connection refused"));
+    }
+
+    #[test]
+    fn json_error_messages() {
+        for (body, expected) in [
+            (
+                r#"{"error":{"message":" nested "},"message":"outer"}"#,
+                Some("nested"),
+            ),
+            (r#"{"message":"outer"}"#, Some("outer")),
+            (r#"{"message":"   "}"#, None),
+            (
+                r#"HTTP 400: {"error":{"message":"invalid"}}"#,
+                Some("invalid"),
+            ),
+            (r#"{"message":"invalid"} trailing text"#, None),
+            ("plain text", None),
+        ] {
+            assert_eq!(extract_json_error(body).as_deref(), expected, "{body}");
+        }
+    }
+
+    #[test]
+    fn url_hosts() {
+        for (input, expected) in [
+            ("(http://localhost)", Some("localhost")),
+            ("https://example.com, retrying", Some("example.com")),
+            ("http://localhost timed out", Some("localhost")),
+            (
+                "https://example.com:8443/v1/turns",
+                Some("example.com:8443"),
+            ),
+            ("no URL here", None),
+        ] {
+            assert_eq!(extract_url_host(input).as_deref(), expected, "{input}");
+        }
+    }
+
+    #[test]
     fn reqwest_url_error_has_unknown_outcome() {
         let got = humanize("error sending request for url (http://127.0.0.1:4780/v1/agent/turns): connection closed before message completed");
         assert_eq!(
