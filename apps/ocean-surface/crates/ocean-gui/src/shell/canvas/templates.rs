@@ -986,4 +986,80 @@ mod tests {
         let back: TemplateContent = serde_json::from_str(&s).unwrap();
         assert_eq!(back, c);
     }
+
+    // ---- JSON display helpers ----------------------------------------------
+
+    fn row(label: &str, count: u64) -> TallyRow {
+        TallyRow {
+            label: label.to_string(),
+            count,
+        }
+    }
+
+    fn sorted(mut rows: Vec<TallyRow>) -> Vec<TallyRow> {
+        rows.sort_by(|a, b| a.label.cmp(&b.label));
+        rows
+    }
+
+    #[test]
+    fn value_to_short_string_renders_scalars() {
+        assert_eq!(value_to_short_string(&json!("x")), Some("x".to_string()));
+        assert_eq!(value_to_short_string(&json!(3)), Some("3".to_string()));
+        assert_eq!(value_to_short_string(&json!(2.5)), Some("2.5".to_string()));
+        assert_eq!(
+            value_to_short_string(&json!(true)),
+            Some("true".to_string())
+        );
+    }
+
+    #[test]
+    fn value_to_short_string_drops_empty_and_non_scalars() {
+        assert_eq!(value_to_short_string(&json!("")), None);
+        assert_eq!(value_to_short_string(&Value::Null), None);
+        assert_eq!(value_to_short_string(&json!([1, 2])), None);
+        assert_eq!(value_to_short_string(&json!({ "a": 1 })), None);
+    }
+
+    #[test]
+    fn port_names_reads_string_ports() {
+        let c = json!({ "inputs": ["a", "b"] });
+        assert_eq!(port_names(&c, "inputs"), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn port_names_reads_object_ports_and_skips_others() {
+        let c = json!({ "inputs": [{ "name": "in" }, { "other": 1 }, 5, "c"] });
+        assert_eq!(port_names(&c, "inputs"), vec!["in", "c"]);
+    }
+
+    #[test]
+    fn port_names_empty_for_missing_key_or_non_array() {
+        assert!(port_names(&json!({ "outputs": ["a"] }), "inputs").is_empty());
+        assert!(port_names(&json!({ "inputs": "a" }), "inputs").is_empty());
+        assert!(port_names(&json!({ "inputs": { "name": "a" } }), "inputs").is_empty());
+    }
+
+    #[test]
+    fn tally_slots_reads_object_form_and_skips_non_u64() {
+        let c = json!({ "tally": { "yes": 3, "no": 1, "bad": "x" } });
+        assert_eq!(sorted(tally_slots(&c)), vec![row("no", 1), row("yes", 3)]);
+    }
+
+    #[test]
+    fn tally_slots_reads_array_form_defaulting_count_and_dropping_unlabelled() {
+        let c = json!({
+            "tally": [
+                { "label": "yes", "count": 2 },
+                { "label": "no" },
+                { "count": 4 }
+            ]
+        });
+        assert_eq!(tally_slots(&c), vec![row("yes", 2), row("no", 0)]);
+    }
+
+    #[test]
+    fn tally_slots_empty_for_non_container_or_missing() {
+        assert!(tally_slots(&json!({ "tally": "x" })).is_empty());
+        assert!(tally_slots(&json!({})).is_empty());
+    }
 }
