@@ -2707,6 +2707,18 @@ impl ChatComponent {
         }
     }
 
+    /// Subscription CLIs that own their own sign-in: `/login grok` cannot start
+    /// a browser flow, so answer with the CLI's command instead of a usage error.
+    fn cli_login_hint(args: &str) -> Option<&'static str> {
+        match args.trim().to_ascii_lowercase().as_str() {
+            "grok" | "xai" => Some("Grok signs in through its own CLI — run `grok login` in a terminal, then /providers"),
+            "antigravity" | "agy" | "gemini-cli" => {
+                Some("Antigravity signs in through its own CLI — run `agy login` in a terminal, then /providers")
+            }
+            _ => None,
+        }
+    }
+
     fn parse_thinking(args: &str) -> Result<Option<ThinkingLevel>, String> {
         let level = args.trim();
         if level.is_empty() {
@@ -2892,6 +2904,8 @@ impl ChatComponent {
                 // `/login claude|codex [label]` keeps the direct browser flow.
                 if args.trim().is_empty() {
                     Some(Action::OpenProviders)
+                } else if let Some(hint) = Self::cli_login_hint(args) {
+                    Some(Action::Status(hint.to_string()))
                 } else {
                     match Self::login_target(args) {
                         Ok(target) => Some(Action::Login(target)),
@@ -5712,13 +5726,81 @@ mod tests {
     }
 
     #[test]
+    fn truncate_to_width_preserves_fitting_text_and_bounds_clipped_text() {
+        let ellipsis = g("…", "...");
+        let ellipsis_width = UnicodeWidthStr::width(ellipsis);
+        for input in ["abcdefghij", "漢字漢字漢字", "🙂🙂🙂🙂🙂"] {
+            let width = UnicodeWidthStr::width(input);
+            assert_eq!(truncate_to_width(input, 0), "");
+            assert_eq!(truncate_to_width(input, width), input);
+            assert_eq!(truncate_to_width(input, width + 1), input);
+
+            for max_width in ellipsis_width..width {
+                let clipped = truncate_to_width(input, max_width);
+                assert!(
+                    UnicodeWidthStr::width(clipped.as_str()) <= max_width,
+                    "{input:?} clipped to {clipped:?} exceeds {max_width} cells"
+                );
+                assert!(
+                    clipped.ends_with(ellipsis),
+                    "{clipped:?} lacks {ellipsis:?}"
+                );
+            }
+            assert_eq!(truncate_to_width(input, ellipsis_width), ellipsis);
+        }
+    }
+
+    #[test]
+    fn truncate_to_width_hard_cuts_when_ellipsis_does_not_fit() {
+        let ellipsis_width = UnicodeWidthStr::width(g("…", "..."));
+        let input = "abcdefghij";
+        for max_width in 0..ellipsis_width {
+            assert_eq!(truncate_to_width(input, max_width), &input[..max_width]);
+        }
+    }
+
+    #[test]
+    fn pad_to_width_expands_tabs_and_pads_to_exact_cell_width() {
+        let ellipsis = g("…", "...");
+        let clipped_width = UnicodeWidthStr::width(ellipsis) + 1;
+        let clipped_and_padded = format!("{ellipsis} ");
+        for (input, width, expected) in [
+            ("a\t漢🙂", 11, "a    漢🙂  "),
+            ("漢字漢字", clipped_width, clipped_and_padded.as_str()),
+            ("漢", 0, ""),
+        ] {
+            let padded = pad_to_width(input, width);
+            assert_eq!(UnicodeWidthStr::width(padded.as_str()), width);
+            assert_eq!(padded, expected);
+        }
+    }
+
+    #[test]
+    fn flatten_oneline_collapses_whitespace_and_drops_controls() {
+        assert_eq!(
+            flatten_oneline("  first\t\r\n  sec\x1bond\u{2003}third\x07  "),
+            "first second third"
+        );
+    }
+
+    #[test]
+    fn dictation_level_glyph_clamps_to_lowest_and_highest_glyphs() {
+        for level in [0.0, -1.0] {
+            assert_eq!(dictation_level_glyph(level), g("▁", "."));
+        }
+        for level in [1.0, 2.0] {
+            assert_eq!(dictation_level_glyph(level), g("█", "@"));
+        }
+    }
+
+    #[test]
     fn sanitize_line_expands_tabs_and_drops_controls() {
         // Raw tabs make the terminal jump to ITS tab stops while ratatui
         // paints at its own cell math — the smeared-bleed bug John hit with
         // the read tool's `<lineno>\t<code>` output lines.
         assert_eq!(sanitize_line("1108\t}"), "1108    }");
         // ESC/CR and friends drop; plain text passes through untouched.
-        assert_eq!(sanitize_line("a\x1b[31mred\rb"), "a[31mredb");
+        assert_eq!(sanitize_line("a\x1b[31mred\r\tb"), "a[31mred    b");
         assert_eq!(sanitize_line("plain text"), "plain text");
     }
 
@@ -6090,6 +6172,23 @@ mod tests {
         let act = chat.run_slash("/login", "");
 
         assert!(matches!(act, Some(Action::OpenProviders)));
+    }
+
+    #[test]
+    fn slash_login_for_subscription_cli_points_at_its_own_command() {
+        // `/login grok` cannot start a browser flow; it answers with the CLI's
+        // own command instead of the generic usage string.
+        let mut chat = ChatComponent::default();
+
+        let act = chat.run_slash("/login", "grok");
+        assert!(matches!(act, Some(Action::Status(msg)) if msg.contains("grok login")));
+
+        let act = chat.run_slash("/login", "antigravity");
+        assert!(matches!(act, Some(Action::Status(msg)) if msg.contains("agy login")));
+
+        // Unknown targets still get the usage line.
+        let act = chat.run_slash("/login", "bogus");
+        assert!(matches!(act, Some(Action::Status(msg)) if msg.starts_with("usage:")));
     }
 
     #[test]

@@ -1191,6 +1191,36 @@ fedcba9 Fix parser
     }
 
     #[test]
+    fn pytest_named_sections_require_failure_or_error_names_and_both_delimiters() {
+        assert!(is_pytest_named_section("===== FAILURES ====="));
+        assert!(is_pytest_named_section("==== ERRORS ===="));
+        for line in [
+            "===== warnings summary =====",
+            "===== FAILURES section",
+            "pytest ERRORS ====",
+        ] {
+            assert!(!is_pytest_named_section(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn pytest_noise_drops_chatter_but_preserves_failure_details() {
+        for line in [
+            "",
+            "collected 12 items",
+            "rootdir: /x",
+            "platform linux -- Python",
+            "..F.s",
+            "tests/test_a.py::test_a PASSED [100%]",
+        ] {
+            assert!(is_pytest_noise(line), "{line:?}");
+        }
+        for line in ["tests/test_a.py::test_a FAILED [100%]", "E assert 1 == 2"] {
+            assert!(!is_pytest_noise(line), "{line}");
+        }
+    }
+
+    #[test]
     fn pytest_failure_banner_accepts_test_names_and_rejects_lookalikes() {
         assert!(is_pytest_failure_banner(
             "________ TestMath.test_sum[0] ________"
@@ -1312,6 +1342,26 @@ fedcba9 Fix parser
         assert_eq!(generated_warning_count(plural), Some(3));
         assert_eq!(generated_warning_count(singular), Some(1));
         assert_eq!(generated_warning_count(diagnostic), None);
+    }
+
+    #[test]
+    fn has_any_flag_matches_bare_flags_and_equals_values_only() {
+        for arg in ["--json", "--json=x"] {
+            assert!(has_any_flag(&[arg.to_owned()], &["--json"]), "{arg}");
+        }
+        for arg in ["--jsonl", "-j"] {
+            assert!(!has_any_flag(&[arg.to_owned()], &["--json"]), "{arg}");
+        }
+    }
+
+    #[test]
+    fn command_path_matches_the_first_two_arguments_in_order() {
+        let args = ["pr", "view", "123"].map(str::to_owned);
+        assert!(command_path(&args, "pr", "view"));
+        assert!(!command_path(&args[..1], "pr", "view"));
+
+        let swapped = ["view", "pr"].map(str::to_owned);
+        assert!(!command_path(&swapped, "pr", "view"));
     }
 
     #[test]
