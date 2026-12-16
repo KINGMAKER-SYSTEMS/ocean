@@ -1292,3 +1292,155 @@ fn prefers_reduced_motion() -> bool {
         .map(|query| query.matches())
         .unwrap_or(false)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::observatory::domain::{ActivityState, TruthProvenance};
+
+    fn node() -> ExecutionState {
+        ExecutionState {
+            execution_id: "exec".into(),
+            root_execution_id: "exec".into(),
+            parent_execution_id: None,
+            session_id: String::new(),
+            turn_id: String::new(),
+            phase: ExecutionPhase::Running,
+            truth: TruthProvenance::HostObserved,
+            labels: vec!["Scout".into()],
+            tools: Default::default(),
+            permission_waiting: false,
+            permission_reason: None,
+            model_alias: None,
+            floor_slot: 0,
+            started_at: String::new(),
+            last_cursor: 1,
+            duration_millis: None,
+        }
+    }
+
+    #[test]
+    fn centered_axis_scales_both_span_and_offset_from_minimum() {
+        assert_eq!(
+            centered_axis(200.0, 15.0, -10.0, 1.5),
+            "calc(50% - 150.0px + 37.5px)"
+        );
+    }
+
+    #[test]
+    fn station_aria_label_numbers_from_one_and_prioritizes_permission() {
+        let mut node = node();
+        assert_eq!(station_aria_label(&node, 0), "cubicle 1; Scout; running");
+
+        for tool in ["read", "search"] {
+            node.tools.insert(
+                tool.into(),
+                ActivityState {
+                    tool_name: tool.into(),
+                    started_cursor: 1,
+                },
+            );
+        }
+        assert_eq!(
+            station_aria_label(&node, 3),
+            "cubicle 4; Scout; running; 2 tools running"
+        );
+
+        node.permission_waiting = true;
+        assert_eq!(
+            station_aria_label(&node, 3),
+            "cubicle 4; Scout; permission waiting"
+        );
+    }
+
+    #[test]
+    fn phase_class_maps_every_execution_phase() {
+        use ExecutionPhase::*;
+        assert_eq!(phase_class(Admitted), "admitted");
+        assert_eq!(phase_class(Running), "running");
+        assert_eq!(phase_class(Finished), "complete");
+        assert_eq!(phase_class(Error), "error");
+        assert_eq!(phase_class(Canceled), "interrupted");
+        assert_eq!(phase_class(TimedOut), "timed-out");
+    }
+
+    #[test]
+    fn node_status_color_uses_phase_unless_permission_is_waiting() {
+        use ExecutionPhase::*;
+        let palette = Palette {
+            water: "water".into(),
+            water_dither: "water_dither".into(),
+            rock_side: "rock_side".into(),
+            rock_top: "rock_top".into(),
+            deck_a: "deck_a".into(),
+            deck_b: "deck_b".into(),
+            deck_lit_a: "deck_lit_a".into(),
+            deck_lit_b: "deck_lit_b".into(),
+            corridor: "corridor".into(),
+            corridor_mark: "corridor_mark".into(),
+            wall_top: "wall_top".into(),
+            wall_face: "wall_face".into(),
+            wall_dark: "wall_dark".into(),
+            desk_top: "desk_top".into(),
+            desk_side: "desk_side".into(),
+            wood: "wood".into(),
+            plant: "plant".into(),
+            metal: "metal".into(),
+            metal_hi: "metal_hi".into(),
+            screen_off: "screen_off".into(),
+            screen_on: "screen_on".into(),
+            green: "green".into(),
+            red: "red".into(),
+            amber: "amber".into(),
+            tether: "tether".into(),
+            packet: "packet".into(),
+            skin: "skin".into(),
+            outfit: "outfit".into(),
+            ink: "ink".into(),
+        };
+        let mut node = node();
+        for (phase, color) in [
+            (Admitted, "amber"),
+            (Running, "amber"),
+            (Finished, "green"),
+            (Error, "red"),
+            (Canceled, "tether"),
+            (TimedOut, "red"),
+        ] {
+            node.phase = phase;
+            node.permission_waiting = false;
+            assert_eq!(node_status_color(&node, &palette), color, "{phase:?}");
+            node.permission_waiting = true;
+            assert_eq!(node_status_color(&node, &palette), "amber", "{phase:?}");
+        }
+    }
+
+    #[test]
+    fn cubicle_outline_orders_points_top_right_bottom_left() {
+        let mut cubicle = CubicleLayout {
+            execution_id: "exec".into(),
+            root_execution_id: "exec".into(),
+            slot: 0,
+            grid_x: 2,
+            grid_y: 1,
+            tiles_w: 1,
+            tiles_h: 1,
+            accent_index: 0,
+            neighbor_left: false,
+            neighbor_up: false,
+            neighbor_right: false,
+            neighbor_down: false,
+        };
+        assert_eq!(
+            cubicle_outline(&cubicle),
+            [(32.0, 32.0), (64.0, 48.0), (32.0, 64.0), (0.0, 48.0)]
+        );
+
+        cubicle.tiles_w = 2;
+        cubicle.tiles_h = 3;
+        assert_eq!(
+            cubicle_outline(&cubicle),
+            [(32.0, 32.0), (96.0, 64.0), (0.0, 112.0), (-64.0, 80.0)]
+        );
+    }
+}
