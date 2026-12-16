@@ -474,6 +474,80 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn is_real_message_rejects_blank_and_injected_context() {
+        for message in [
+            "",
+            "   \n\t",
+            "<environment_context>details",
+            "<user_instructions>details",
+            "<cwd>/repo",
+            "# AGENTS.md instructions",
+            "<system>details",
+            "Caveat: generated output",
+            "  \n\t<cwd>/repo",
+        ] {
+            assert!(!is_real_message(message), "{message:?}");
+        }
+        assert!(is_real_message("Please summarize # AGENTS.md"));
+    }
+
+    #[test]
+    fn trim_title_folds_newlines_and_clips_by_character_count() {
+        assert_eq!(trim_title("  first\nsecond\nthird  "), "first second third");
+        for character in ["a", "界"] {
+            let title = character.repeat(60);
+            assert_eq!(trim_title(&title), title);
+            assert_eq!(
+                trim_title(&character.repeat(61)),
+                format!("{}…", character.repeat(59))
+            );
+        }
+    }
+
+    #[test]
+    fn worktree_label_only_labels_the_root_and_its_descendants() {
+        let root = Path::new("/repo");
+        assert_eq!(worktree_label(root, root).as_deref(), Some("main"));
+        assert_eq!(
+            worktree_label(root, Path::new("/repo/trees/feature")).as_deref(),
+            Some("trees/feature")
+        );
+        assert_eq!(worktree_label(root, Path::new("/elsewhere")), None);
+        assert_eq!(worktree_label(root, Path::new("/repo-other")), None);
+    }
+
+    #[test]
+    fn ago_formats_bucket_boundaries_and_future_times() {
+        let now = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
+        for (age, expected) in [
+            (59, "now"),
+            (60, "1m"),
+            (3_599, "59m"),
+            (3_600, "1h"),
+            (86_399, "23h"),
+            (86_400, "1d"),
+            (7 * 86_400 - 1, "6d"),
+            (7 * 86_400, "1w"),
+        ] {
+            // Retry if the clock ticked between sampling the time and calling ago.
+            loop {
+                let start = now();
+                let label = ago(start - age);
+                if now() == start {
+                    assert_eq!(label, expected, "age {age}s");
+                    break;
+                }
+            }
+        }
+        assert_eq!(ago(now() + 60), "now");
+    }
+
     fn resolver_fixture(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "ocean-tui-resolver-{name}-{}-{}",
