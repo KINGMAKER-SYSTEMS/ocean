@@ -17168,6 +17168,38 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn model_catalog_reports_grok_out_of_credit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if run_isolated_model_catalog_fixture("tests::model_catalog_reports_grok_out_of_credit") {
+            return;
+        }
+        let bin = tempfile::tempdir().unwrap();
+        let grok = bin.path().join("grok");
+        std::fs::write(
+            &grok,
+            r#"#!/bin/sh
+[ "$*" = models ] || exit 9
+echo 'API error (status 402 Payment Required): Grok Build usage balance exhausted' >&2
+exit 1
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&grok, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::env::set_var("PATH", bin.path());
+
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), false)
+            .with_state(permission_test_state());
+        let (status, _, body) =
+            persistent_room_http_request(app, axum::http::Method::GET, "/v1/models", None, false)
+                .await;
+        assert_eq!(status, StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["native_cli_status"]["grok"], "out of credit");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn model_catalog_discovers_antigravity_models_only_when_signed_in() {
         use std::os::unix::fs::PermissionsExt;
 

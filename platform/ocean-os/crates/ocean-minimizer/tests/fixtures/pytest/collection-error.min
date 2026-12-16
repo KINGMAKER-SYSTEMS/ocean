@@ -1,0 +1,12 @@
+_______________________ ERROR collecting tests/test_x.py _______________________
+ImportError while importing test module '/app/tests/test_x.py'.
+Hint: make sure your test modules/packages have valid Python names.
+Traceback:
+/usr/local/lib/python3.14/importlib/__init__.py:88: in import_module
+    return _bootstrap._gcd_import(name[level:], package, level)
+tests/test_x.py:1: in <module>
+    from helpers import missing
+E   ImportError: cannot import name 'missing' from 'helpers' (/app/helpers.py)
+ERROR tests/test_x.py
+!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!
+pytest: 1 error in 0.12s
