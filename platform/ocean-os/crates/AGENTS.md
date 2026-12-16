@@ -177,6 +177,7 @@ The workspace currently contains 32 Rust packages.
 - `ocean-heartbeat` subscribes with `replay=1` after admission so fast terminal events are not lost; it still filters replayed history by turn id and ignores running statuses. Its unit tests pin character-counted model suggestions, home expansion, config round trips, and use a local HTTP fixture to verify completed/failed wake exit codes without provider access. Generated launchd plists XML-escape every interpolated string value.
 - Prefer small, explicit package boundaries.
 - Hashline overlap validation runs when each pending operation is flushed and reports the offending hunk source line. Insertions remain exempt. Validate with `cargo test --locked -p ocean-hashline`.
+- Handoff store helper tests cover fence sizing, claims-block parsing, and safe file names. Verify with `cargo test -p ocean-context store`.
 - Hashline header and range scanner tests cover tag syntax, separators, and the inclusive span limit. Validate with `cargo test -p ocean-hashline tokenizer::tests`.
 - Hashline stale-edit recovery helper tests cover exact matching, anchor shifts, and line remapping. Validate with `cargo test -p ocean-hashline recovery::`.
 - Hashline patcher tests cover phantom lines, boundary insertions, and edit ordering. Validate with `cargo test -p ocean-hashline patcher::tests`.

@@ -1315,6 +1315,36 @@ mod tests {
     }
 
     #[test]
+    fn clamp_page_limit_defaults_and_bounds() {
+        assert_eq!(clamp_page_limit(None), DEFAULT_PAGE_LIMIT);
+        assert_eq!(clamp_page_limit(Some(0)), 1);
+        assert_eq!(clamp_page_limit(Some(1)), 1);
+        assert_eq!(clamp_page_limit(Some(MAX_PAGE_LIMIT)), MAX_PAGE_LIMIT);
+        assert_eq!(clamp_page_limit(Some(MAX_PAGE_LIMIT + 1)), MAX_PAGE_LIMIT);
+        assert_eq!(clamp_page_limit(Some(usize::MAX)), MAX_PAGE_LIMIT);
+    }
+
+    #[test]
+    fn trust_round_trips_all_claim_statuses() {
+        for status in [
+            ClaimStatus::Verified,
+            ClaimStatus::Reverify,
+            ClaimStatus::Stale,
+            ClaimStatus::Dead,
+            ClaimStatus::Asserted,
+        ] {
+            assert_eq!(trust_parse(trust_to_str(status)), Some(status));
+        }
+    }
+
+    #[test]
+    fn trust_parse_rejects_invalid_strings() {
+        for input in ["Verified", "", "unknown"] {
+            assert_eq!(trust_parse(input), None, "input {input:?}");
+        }
+    }
+
+    #[test]
     fn put_then_get_round_trips() {
         let mut store = SqliteMemoryStore::open_in_memory().unwrap();
         let m = sample_memory("coworker-a", "prefers dark mode");
