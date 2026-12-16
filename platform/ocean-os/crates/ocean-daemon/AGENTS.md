@@ -58,6 +58,8 @@ argv fixture also pins no-agent/no-multiplexing and normal host verification.
 The shell stub emits JSON through a constant `printf` format so the fixture is
 portable across `/bin/sh` implementations while retaining the complete argv
 assertion.
+The Unix SSH tests cover alias syntax and length, lossy stderr decoding and
+its 2048-character limit, and shell quoting of individual remote words.
 Validate transport changes with `cargo test --locked -p ocean-daemon --bin ocean-daemon device_actions::ssh`.
 Focused checks: `cargo test --locked -p ocean-daemon device_actions::registry::tests`
 and `cargo test --locked -p ocean-daemon device_grants_require_registry_and_exact_package_request`.
