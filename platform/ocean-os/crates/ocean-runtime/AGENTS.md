@@ -255,6 +255,9 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 
 ## Verification
 
+- Run `cargo test -p ocean-runtime resource_uri` for scheme parsing, kind lookup,
+  token validation errors and per-kind path limits.
+
 - Issue #518: disk reads stream the opened file to EOF with bounded preview and
   capture memory, so 1-based line windows can advance beyond the old byte
   prefix. Bounded windows report their actual half-open line range and clipped
