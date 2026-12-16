@@ -1986,4 +1986,109 @@ mod tests {
             222.0,
         );
     }
+
+    // ---- edge kind mapping + card content helpers ----
+
+    fn comp(content: Value) -> LedgerComponent {
+        LedgerComponent {
+            id: "c1".to_string(),
+            kind: "brief_card".to_string(),
+            rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+            z_index: 0,
+            content,
+        }
+    }
+
+    #[test]
+    fn edge_kind_from_opt_maps_none_known_and_unknown() {
+        assert_eq!(edge_kind_from_opt(None), EdgeKind::Reference);
+        assert_eq!(edge_kind_from_opt(Some("flow")), EdgeKind::Flow);
+        assert_eq!(edge_kind_from_opt(Some("dependency")), EdgeKind::Dependency);
+        assert_eq!(edge_kind_from_opt(Some("reference")), EdgeKind::Reference);
+        assert_eq!(
+            edge_kind_from_opt(Some("mystery")),
+            EdgeKind::Other("mystery".to_string())
+        );
+        // Matching is exact: case differences are carried through as unknown.
+        assert_eq!(
+            edge_kind_from_opt(Some("Flow")),
+            EdgeKind::Other("Flow".to_string())
+        );
+    }
+
+    #[test]
+    fn edge_kind_name_round_trips_every_kind() {
+        let kinds = [
+            EdgeKind::Flow,
+            EdgeKind::Dependency,
+            EdgeKind::Reference,
+            EdgeKind::Other("custom".to_string()),
+        ];
+        for kind in kinds {
+            assert_eq!(edge_kind_from_opt(Some(edge_kind_name(&kind))), kind);
+        }
+        assert_eq!(edge_kind_name(&EdgeKind::Flow), "flow");
+        assert_eq!(edge_kind_name(&EdgeKind::Dependency), "dependency");
+        assert_eq!(edge_kind_name(&EdgeKind::Reference), "reference");
+        assert_eq!(edge_kind_name(&EdgeKind::Other("x".to_string())), "x");
+    }
+
+    #[test]
+    fn edge_kind_class_covers_every_kind() {
+        assert_eq!(edge_kind_class(&EdgeKind::Flow), "flow");
+        assert_eq!(edge_kind_class(&EdgeKind::Dependency), "dependency");
+        assert_eq!(edge_kind_class(&EdgeKind::Reference), "reference");
+        // Unknown kinds fall back to the reference style.
+        assert_eq!(
+            edge_kind_class(&EdgeKind::Other("custom".to_string())),
+            "reference"
+        );
+        // Every known wire name round-trips through its class.
+        for name in ["flow", "dependency", "reference"] {
+            assert_eq!(edge_kind_class(&edge_kind_from_opt(Some(name))), name);
+        }
+    }
+
+    #[test]
+    fn str_slot_ignores_non_strings_missing_keys_and_empty() {
+        let content = json!({"s": "hi", "n": 3, "b": true, "null": null, "empty": "", "o": {}});
+        assert_eq!(str_slot(&content, "s"), Some("hi".to_string()));
+        assert_eq!(str_slot(&content, "n"), None);
+        assert_eq!(str_slot(&content, "b"), None);
+        assert_eq!(str_slot(&content, "null"), None);
+        assert_eq!(str_slot(&content, "empty"), None);
+        assert_eq!(str_slot(&content, "o"), None);
+        assert_eq!(str_slot(&content, "missing"), None);
+        assert_eq!(str_slot(&Value::Null, "s"), None);
+    }
+
+    #[test]
+    fn card_body_prefers_body_over_text_and_keeps_first_line() {
+        let both = comp(json!({"body": "from body", "text": "from text"}));
+        assert_eq!(card_body(&both), Some("from body".to_string()));
+
+        let text_only = comp(json!({"text": "from text"}));
+        assert_eq!(card_body(&text_only), Some("from text".to_string()));
+
+        // An empty body falls through to text.
+        let empty_body = comp(json!({"body": "", "text": "fallback"}));
+        assert_eq!(card_body(&empty_body), Some("fallback".to_string()));
+
+        let multi = comp(json!({"body": "first\nsecond\nthird"}));
+        assert_eq!(card_body(&multi), Some("first".to_string()));
+
+        assert_eq!(card_body(&comp(json!({}))), None);
+        assert_eq!(card_body(&comp(json!({"body": 5, "text": null}))), None);
+    }
+
+    #[test]
+    fn stat_value_handles_string_number_empty_and_missing() {
+        assert_eq!(stat_value(&comp(json!({"value": "42%"}))), "42%");
+        assert_eq!(stat_value(&comp(json!({"value": 7}))), "7");
+        assert_eq!(stat_value(&comp(json!({"value": 1.5}))), "1.5");
+        assert_eq!(stat_value(&comp(json!({"value": ""}))), "—");
+        assert_eq!(stat_value(&comp(json!({}))), "—");
+        assert_eq!(stat_value(&comp(json!({"value": null}))), "—");
+        assert_eq!(stat_value(&comp(json!({"value": true}))), "—");
+    }
 }
