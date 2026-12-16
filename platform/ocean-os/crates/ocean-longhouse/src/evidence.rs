@@ -602,6 +602,64 @@ mod tests {
     }
 
     #[test]
+    fn log_odds_matches_known_values_and_complement_symmetry() {
+        assert_eq!(log_odds(0.5), 0.0);
+        assert!((log_odds(0.75) - 3.0_f64.ln()).abs() < 1e-12);
+
+        for p in [0.1, 0.25, 0.8] {
+            assert!((log_odds(p) + log_odds(1.0 - p)).abs() < 1e-12, "p={p}");
+        }
+    }
+
+    #[test]
+    fn log_odds_returns_signed_infinities_at_probability_endpoints() {
+        // The helper does not clamp probabilities before taking the logarithm.
+        assert_eq!(log_odds(0.0), f64::NEG_INFINITY);
+        assert_eq!(log_odds(1.0), f64::INFINITY);
+    }
+
+    #[test]
+    fn validate_range_accepts_only_values_inside_the_open_interval() {
+        const NAME: &str = "test_range";
+        const LO: f64 = 0.25;
+        const HI: f64 = 0.75;
+
+        assert!(validate_range(NAME, 0.5, LO, HI).is_ok());
+        for invalid in [LO, HI, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let EvidenceConfigError::InvalidParameter { name, value, .. } =
+                validate_range(NAME, invalid, LO, HI).unwrap_err()
+            else {
+                panic!("expected InvalidParameter for {invalid:?}");
+            };
+            assert_eq!(name, NAME);
+            // Compare the carried bits so this also checks the NaN payload.
+            assert_eq!(value.to_bits(), invalid.to_bits());
+        }
+    }
+
+    #[test]
+    fn validate_positive_accepts_only_finite_strictly_positive_values() {
+        const NAME: &str = "test_positive";
+
+        for valid in [1e-9, 5.0] {
+            assert!(validate_positive(NAME, valid).is_ok());
+        }
+        for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let EvidenceConfigError::InvalidParameter {
+                name,
+                requirement,
+                value,
+            } = validate_positive(NAME, invalid).unwrap_err()
+            else {
+                panic!("expected InvalidParameter for {invalid:?}");
+            };
+            assert_eq!(name, NAME);
+            assert_eq!(requirement, "finite and > 0");
+            assert_eq!(value.to_bits(), invalid.to_bits());
+        }
+    }
+
+    #[test]
     fn duplicate_reviewers_share_one_group_budget() {
         let config = SequentialEvidenceConfig::default();
         let mut reviewers = HashMap::new();
