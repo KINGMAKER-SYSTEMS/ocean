@@ -1739,8 +1739,89 @@ mod config_revision_tests {
 }
 
 #[cfg(test)]
+mod workspace_slug_tests {
+    use super::*;
+
+    #[test]
+    fn workspace_slug_replaces_path_separators_and_spaces() {
+        assert_eq!(
+            workspace_slug(Path::new("/Users/a/my proj")),
+            "-Users-a-my-proj"
+        );
+        assert_eq!(workspace_slug(Path::new(r"C:\Users\a")), "-C--Users-a");
+        assert_eq!(workspace_slug(Path::new("")), "-");
+    }
+}
+
+#[cfg(test)]
 mod history_search_tests {
     use super::*;
+
+    #[test]
+    fn match_rank_prefers_exact_over_lexical_over_fuzzy() {
+        assert_eq!(match_rank(HistoryMatchKind::Exact), 3);
+        assert_eq!(match_rank(HistoryMatchKind::Lexical), 2);
+        assert_eq!(match_rank(HistoryMatchKind::Fuzzy), 1);
+    }
+
+    #[test]
+    fn compare_history_hits_orders_by_kind_score_timestamp_then_id() {
+        use HistoryMatchKind::{Exact, Fuzzy, Lexical};
+
+        let session_id = SessionId::new_v4();
+        let mut hits: Vec<_> = [
+            ("z-zero", Exact, 1.0, Some(0)),
+            ("fuzzy", Fuzzy, 4.0, Some(400)),
+            ("a-zero", Exact, 1.0, Some(0)),
+            ("lexical", Lexical, 3.0, Some(300)),
+            ("older", Exact, 1.0, Some(100)),
+            ("b-missing", Exact, 1.0, None),
+            ("higher-score", Exact, 2.0, Some(1)),
+            ("newer", Exact, 1.0, Some(200)),
+        ]
+        .into_iter()
+        .map(
+            |(hit_id, match_kind, score, timestamp_ms)| HistorySearchHit {
+                hit_id: hit_id.into(),
+                session_id,
+                session_title: "Recall fixture".into(),
+                role: "user".into(),
+                excerpt: "remember this".into(),
+                timestamp_ms,
+                workspace_root: None,
+                score,
+                match_kind,
+            },
+        )
+        .collect();
+
+        hits.sort_by(compare_history_hits);
+
+        assert_eq!(
+            hits.iter()
+                .map(|hit| hit.hit_id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "higher-score",
+                "newer",
+                "older",
+                "a-zero",
+                "b-missing",
+                "z-zero",
+                "lexical",
+                "fuzzy",
+            ]
+        );
+    }
+
+    #[test]
+    fn normalized_phrase_trims_collapses_whitespace_and_lowercases() {
+        assert_eq!(
+            normalized_phrase(" \tReCALL  \tThis\n\nPHRASE\t "),
+            "recall this phrase"
+        );
+        assert_eq!(normalized_phrase(" \t\n "), "");
+    }
 
     fn stored_session(messages: Vec<Message>) -> Session {
         Session {
