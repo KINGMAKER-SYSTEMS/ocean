@@ -1,4 +1,5 @@
 mod agent;
+mod agent_thread;
 mod assets;
 mod canvas;
 mod canvas_sync;
