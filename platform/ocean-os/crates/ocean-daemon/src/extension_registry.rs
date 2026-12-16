@@ -2657,6 +2657,63 @@ mod tests {
     const ID: &str = "example.phase-one";
     const VERSION: &str = "0.1.0";
 
+    #[test]
+    fn child_environment_name_validation() {
+        for name in ["API_KEY", "_X", "A1", &"A".repeat(128)] {
+            assert!(valid_child_environment_name(name), "{name}");
+        }
+        for name in ["", "1A", "api_key", "A-B", &"A".repeat(129)] {
+            assert!(!valid_child_environment_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn reserved_child_environment_names() {
+        for name in [
+            "PATH",
+            "PWD",
+            "HOME",
+            "XDG_STATE_HOME",
+            "XDG_CACHE_HOME",
+            "TMPDIR",
+            "OCEAN_EXTENSION_FOO",
+        ] {
+            assert!(reserved_child_environment_name(name), "{name}");
+        }
+        assert!(!reserved_child_environment_name("API_KEY"));
+    }
+
+    #[test]
+    fn env_secret_source_parsing() {
+        assert_eq!(env_secret_source("env:API_KEY"), Some("API_KEY"));
+        assert_eq!(env_secret_source("env:bad-name"), None);
+        assert_eq!(env_secret_source("API_KEY"), None);
+    }
+
+    #[test]
+    fn git_locator_validation() {
+        for locator in [
+            "https://github.com/o/r",
+            "ssh://git@github.com/o/r",
+            "git@github.com:o/r",
+        ] {
+            assert!(valid_git_locator(locator), "{locator}");
+        }
+        for locator in [
+            "https://u@github.com/o/r",
+            "https://github.com",
+            "https://github.com/o/r?x",
+            "https://github.com/o/r#frag",
+            "https://github.com/o /r",
+            "git@a@b:o/r",
+            "git@github.com",
+            "http://github.com/o/r",
+            "file:///tmp/r",
+        ] {
+            assert!(!valid_git_locator(locator), "{locator}");
+        }
+    }
+
     struct Fixture {
         config: tempfile::TempDir,
         digest: String,
