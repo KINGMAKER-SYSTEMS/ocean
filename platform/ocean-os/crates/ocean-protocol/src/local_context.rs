@@ -506,6 +506,69 @@ mod tests {
     }
 
     #[test]
+    fn listed_context_uses_the_first_valid_window_in_priority_order() {
+        let mut entry = json!({
+            "context_window": 32768,
+            "context_length": 16384,
+            "max_model_len": 8192,
+            "num_ctx": 4096
+        });
+        assert_eq!(listed_context(&entry), Some(32_768));
+        entry["context_window"] = json!(0);
+        assert_eq!(listed_context(&entry), Some(16_384));
+        entry["context_length"] = json!("16384");
+        assert_eq!(listed_context(&entry), Some(8192));
+        entry["max_model_len"] = json!(0);
+        assert_eq!(listed_context(&entry), Some(4096));
+    }
+
+    #[test]
+    fn token_count_accepts_only_positive_u32_integers() {
+        assert_eq!(token_count(&json!(0)), None);
+        assert_eq!(token_count(&json!(-1)), None);
+        assert_eq!(token_count(&json!(1.5)), None);
+        assert_eq!(token_count(&json!(4_294_967_296u64)), None);
+        assert_eq!(token_count(&json!(u32::MAX)), Some(u32::MAX));
+        assert_eq!(token_count(&json!(8192)), Some(8192));
+    }
+
+    #[test]
+    fn llama_cpp_context_reads_n_ctx_from_default_generation_settings() {
+        let props = json!({"default_generation_settings": {"n_ctx": 8192}});
+        assert_eq!(llama_cpp_context(&props), Some(8192));
+        assert_eq!(llama_cpp_context(&json!({"n_ctx": 8192})), None);
+    }
+
+    #[test]
+    fn ollama_running_models_requires_a_name_or_model_for_every_entry() {
+        let valid = json!({"models": [{"name": "a"}, {"model": "b"}]});
+        assert_eq!(
+            ollama_running_models(&valid),
+            Some(&[json!({"name": "a"}), json!({"model": "b"})][..])
+        );
+        let invalid = json!({"models": [{"name": "a"}, {"size": 1}]});
+        assert_eq!(ollama_running_models(&invalid), None);
+        assert_eq!(ollama_running_models(&json!({"models": {}})), None);
+    }
+
+    #[test]
+    fn ollama_runner_context_prefers_context_length_over_num_ctx() {
+        let runner = json!({"context_length": 8192, "num_ctx": 4096});
+        assert_eq!(ollama_runner_context(&runner), Some(8192));
+        assert_eq!(ollama_runner_context(&json!({"num_ctx": 4096})), Some(4096));
+    }
+
+    #[test]
+    fn canonical_ollama_name_normalizes_defaults_and_preserves_custom_namespaces() {
+        let qwen = canonical_ollama_name("qwen");
+        assert_eq!(
+            canonical_ollama_name("registry.ollama.ai/library/Qwen:latest"),
+            qwen
+        );
+        assert_ne!(canonical_ollama_name("acme/qwen"), qwen);
+    }
+
+    #[test]
     fn serving_context_takes_priority_and_legacy_overrides_respect_the_model_limit() {
         let mut info = json!({
             "serving_context_length": 32768,
