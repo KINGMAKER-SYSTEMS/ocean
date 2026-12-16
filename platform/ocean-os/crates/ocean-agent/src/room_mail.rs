@@ -570,6 +570,47 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn clamp_limit_defaults_and_bounds_page_size() {
+        assert_eq!(clamp_limit(None), DEFAULT_PAGE_LIMIT);
+        assert_eq!(clamp_limit(Some(0)), 1);
+        assert_eq!(clamp_limit(Some(MAX_PAGE_LIMIT + 1)), MAX_PAGE_LIMIT);
+        assert_eq!(clamp_limit(Some(7)), 7);
+    }
+
+    #[test]
+    fn truncate_chars_preserves_short_and_exact_values_and_cuts_long_ascii() {
+        assert_eq!(truncate_chars("ab", 3), "ab");
+        assert_eq!(truncate_chars("abc", 3), "abc");
+        assert_eq!(truncate_chars("abcd", 3), "abc");
+    }
+
+    #[test]
+    fn truncate_chars_cuts_on_a_unicode_char_boundary() {
+        let max_chars = 2;
+        let truncated = truncate_chars("é🙂界", max_chars);
+        assert_eq!(truncated, "é🙂");
+        assert_eq!(truncated.chars().count(), max_chars);
+    }
+
+    #[test]
+    fn bounded_id_trims_whitespace_and_rejects_blank_ids() {
+        assert_eq!(
+            bounded_id(" \tmessage-123\n ").as_deref(),
+            Ok("message-123")
+        );
+        assert_eq!(bounded_id(""), Err("invalid message_id".into()));
+        assert_eq!(bounded_id(" \t\n"), Err("invalid message_id".into()));
+    }
+
+    #[test]
+    fn bounded_id_enforces_the_character_limit() {
+        let at_limit = "é".repeat(MAX_HEADER_CHARS);
+        let over_limit = format!("{at_limit}é");
+        assert_eq!(bounded_id(&at_limit), Ok(at_limit));
+        assert_eq!(bounded_id(&over_limit), Err("invalid message_id".into()));
+    }
+
     struct TestAdmission;
 
     impl RoomMailAdmission for TestAdmission {
