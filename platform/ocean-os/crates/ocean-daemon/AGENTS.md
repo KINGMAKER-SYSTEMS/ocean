@@ -1385,6 +1385,9 @@ loopback and link-local checks. The existing private IPv4 allowance remains.
 HTML tag removal retains word separation, matching the builtin fetch tool.
 Verify with `cargo test --locked -p ocean-daemon room_tools::tests::outbound_url_and_argument_policy`.
 
+Issue #1238 adds direct, network-free tests for `bounded_text`, `url_ip_host`,
+and `is_loopback_host`. Verify with `cargo test -p ocean-daemon room_tools`.
+
 Issue #692: outbound Room tool fixtures must persist the Human owner, bootstrap
 the package-derived Agent and its attribution, then authorize the explicit
 capability grants against the package declarations. Memory and bootstrap-route
