@@ -565,6 +565,75 @@ mod tests {
 
     const PATH: &str = "src/main.rs";
 
+    #[test]
+    fn header_requires_a_path_and_four_hex_digits() {
+        assert_eq!(
+            parse_header("[src/a.rs#ab12]"),
+            Some(("src/a.rs".into(), "AB12".into()))
+        );
+        for input in [
+            "[#AB12]",
+            "[a#b#AB12]",
+            "[a#AB1]",
+            "[a#AB123]",
+            "[a#AB1G]",
+            "a#AB12]",
+            "[a#AB12",
+            "[]",
+        ] {
+            assert_eq!(parse_header(input), None, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn range_separators_leave_the_end_number_unconsumed() {
+        for input in [".=7:", "..7:", "-7:", " 7:"] {
+            assert_eq!(scan_range_sep(input), Some("7:"), "{input:?}");
+        }
+        assert_eq!(scan_range_sep("x"), None);
+        assert_eq!(scan_range_sep(" x"), None);
+    }
+
+    #[test]
+    fn range_requires_positive_lines_and_respects_allow_single() {
+        assert_eq!(scan_range("5..7:", false), Some((5, 7, ":")));
+        assert_eq!(scan_range("5:", true), Some((5, 5, ":")));
+        assert_eq!(scan_range("5:", false), None);
+        assert_eq!(scan_range("0", true), None);
+        assert_eq!(scan_range("5..0", true), None);
+    }
+
+    #[test]
+    fn optional_colon_consumes_surrounding_whitespace() {
+        assert_eq!(consume_optional_colon(" : rest"), "rest");
+        assert_eq!(consume_optional_colon("rest"), "rest");
+    }
+
+    #[test]
+    fn verb_boundaries_accept_end_whitespace_colon_and_dot() {
+        for rest in ["", " ", ":", "."] {
+            assert!(starts_boundary(rest), "{rest:?}");
+        }
+        assert!(!starts_boundary("x"));
+    }
+
+    #[test]
+    fn range_span_limit_counts_both_endpoints() {
+        assert!(validate_range(1, MAX_RANGE_SPAN, 3).is_ok());
+        assert!(validate_range(1, MAX_RANGE_SPAN + 1, 3).is_err());
+        assert!(validate_range(5, 4, 3).is_err());
+    }
+
+    #[test]
+    fn header_and_hunk_detection_ignore_indentation() {
+        let header = "  [src/a.rs#AB12]";
+        let hunk = "\tSWAP 5..7:";
+        assert!(looks_like_header(header));
+        assert!(!looks_like_header(hunk));
+        assert!(looks_like_hunk(hunk));
+        assert!(!looks_like_hunk(header));
+    }
+
     fn single_op(input: &str) -> Op {
         let mut sections = Patch::parse(input).unwrap().sections;
         assert_eq!(sections.len(), 1, "expected exactly one section");
