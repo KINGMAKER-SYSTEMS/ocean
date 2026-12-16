@@ -445,4 +445,58 @@ mod tests {
         assert!(position_at(&mut store, &agent, now).unwrap().is_none());
         assert!(store.scheduled_room_agents().unwrap()[0].state.is_none());
     }
+
+    #[test]
+    fn cadence_matches_every_minutes() {
+        let schedule = RoomAgentSchedule {
+            every_minutes: 15,
+            daily_cap: 24,
+            quiet_hours: None,
+        };
+        assert_eq!(cadence(&schedule), chrono::Duration::minutes(15));
+    }
+
+    #[test]
+    fn utc_day_formats_the_utc_calendar_day() {
+        let at = "2026-03-01T23:59:59Z".parse::<DateTime<Utc>>().unwrap();
+        assert_eq!(utc_day(at), "2026-03-01");
+    }
+
+    #[test]
+    fn position_after_wake_advances_a_same_day_position() {
+        let schedule = RoomAgentSchedule {
+            every_minutes: 15,
+            daily_cap: 24,
+            quiet_hours: None,
+        };
+        let now = "2026-03-02T00:00:05Z".parse::<DateTime<Utc>>().unwrap();
+        let previous = SchedulePosition {
+            next_due_at: now - chrono::Duration::minutes(1),
+            day: "2026-03-02".into(),
+            fired_today: 2,
+        };
+        let after = position_after_wake(&schedule, now, &previous);
+        assert_eq!(after.fired_today, 3);
+        assert_eq!(after.day, "2026-03-02");
+        assert_eq!(after.next_due_at, now + cadence(&schedule));
+    }
+
+    #[test]
+    fn position_after_wake_rolls_over_to_a_new_utc_day() {
+        let schedule = RoomAgentSchedule {
+            every_minutes: 15,
+            daily_cap: 24,
+            quiet_hours: None,
+        };
+        let now = "2026-03-02T00:00:05Z".parse::<DateTime<Utc>>().unwrap();
+        let previous = SchedulePosition {
+            next_due_at: now - chrono::Duration::hours(1),
+            day: "2026-03-01".into(),
+            fired_today: 9,
+        };
+        let after = position_after_wake(&schedule, now, &previous);
+        assert_eq!(after.fired_today, 1);
+        assert_eq!(after.day, "2026-03-02");
+        assert_eq!(after.next_due_at, now + cadence(&schedule));
+    }
 }
