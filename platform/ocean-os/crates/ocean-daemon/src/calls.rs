@@ -952,3 +952,75 @@ fn call_voice_muted() -> bool {
         Some("1") | Some("true") | Some("TRUE")
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{call_room_token_allowed, webhook_action_to_event};
+    use chrono::Utc;
+    use ocean_call::WebhookAction;
+    use ocean_core::{OceanEvent, RoomKey};
+    use ocean_store::{RoomStore, SqliteRoomStore};
+
+    #[test]
+    fn webhook_join_call_starts_call_for_room() {
+        let room = "call:example";
+        let event = webhook_action_to_event(WebhookAction::JoinCall { room: room.into() });
+        let Some(OceanEvent::CallStarted {
+            call_id,
+            room_id,
+            participants,
+        }) = event
+        else {
+            panic!("expected CallStarted for JoinCall");
+        };
+        assert_eq!(call_id, room);
+        assert_eq!(room_id, room);
+        assert!(participants.is_empty());
+    }
+
+    #[test]
+    fn webhook_end_call_ends_call_with_zero_duration() {
+        let room = "call:example";
+        let event = webhook_action_to_event(WebhookAction::EndCall { room: room.into() });
+        let Some(OceanEvent::CallEnded {
+            call_id,
+            duration_ms,
+        }) = event
+        else {
+            panic!("expected CallEnded for EndCall");
+        };
+        assert_eq!(call_id, room);
+        assert_eq!(duration_ms, 0);
+    }
+
+    #[test]
+    fn webhook_ignore_emits_no_event() {
+        assert!(webhook_action_to_event(WebhookAction::Ignore).is_none());
+    }
+
+    #[test]
+    fn token_gate_allows_non_call_room_without_store_record() {
+        let store = SqliteRoomStore::open_in_memory()
+            .unwrap_or_else(|_| panic!("failed to open in-memory room store"));
+        assert!(call_room_token_allowed(&store, "project:example"));
+    }
+
+    #[test]
+    fn token_gate_allows_call_room_only_while_open() {
+        let mut store = SqliteRoomStore::open_in_memory()
+            .unwrap_or_else(|_| panic!("failed to open in-memory room store"));
+        let room = "call:example";
+        let key = RoomKey::new(room);
+        assert!(!call_room_token_allowed(&store, room), "missing call room");
+
+        store
+            .create(key.clone(), "Example call", None, Utc::now())
+            .unwrap_or_else(|_| panic!("failed to create call room fixture"));
+        assert!(call_room_token_allowed(&store, room), "open call room");
+
+        store
+            .close(&key)
+            .unwrap_or_else(|_| panic!("failed to close call room fixture"));
+        assert!(!call_room_token_allowed(&store, room), "closed call room");
+    }
+}

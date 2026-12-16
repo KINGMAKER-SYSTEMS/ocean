@@ -340,16 +340,34 @@ fn herdr_release_timeout() -> Duration {
     Duration::from_secs(3)
 }
 
+/// Spawn the report command, retrying briefly on ETXTBSY. When another thread
+/// forks while a freshly written executable is still open for writing, exec of
+/// that file fails with "Text file busy" until the fork's copy of the
+/// descriptor closes; that is transient, so a missed report is not accepted.
+fn spawn_retrying_busy(program: &OsString, args: &[String]) -> Option<std::process::Child> {
+    const ETXTBSY: i32 = 26;
+    for attempt in 0..50 {
+        match Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => return Some(child),
+            Err(err) if err.raw_os_error() == Some(ETXTBSY) && attempt < 49 => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 /// Deliver lifecycle release before the TUI process exits, but cap the shutdown
 /// cost so a missing or wedged Herdr binary cannot trap the terminal.
 fn run_bounded(program: OsString, args: Vec<String>, timeout: Duration) {
-    let Ok(mut child) = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
+    let Some(mut child) = spawn_retrying_busy(&program, &args) else {
         return;
     };
     let deadline = std::time::Instant::now() + timeout;
