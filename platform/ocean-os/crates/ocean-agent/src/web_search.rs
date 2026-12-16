@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use ocean_mcp::provider::{BraveSearchError, BraveSearchHit, McpProvider};
+use ocean_mcp::provider::{BraveSearchError, McpProvider};
 use ocean_runtime::capability::{CapabilityProvider, SessionContext, SharedTool};
 use ocean_runtime::types::{AgentTool, AgentToolResult};
 use serde::{Deserialize, Serialize};
@@ -81,9 +81,9 @@ struct SearchArgs {
 }
 
 #[derive(Serialize)]
-struct SearchOutput<'a> {
+struct SearchOutput<'a, Hit> {
     provider: &'a str,
-    results: Vec<BraveSearchHit>,
+    results: Vec<Hit>,
 }
 
 #[async_trait]
@@ -166,7 +166,7 @@ impl AgentTool for WebSearchTool {
     }
 }
 
-fn bounded_output(mut output: SearchOutput<'_>) -> Result<AgentToolResult, String> {
+fn bounded_output(mut output: SearchOutput<'_, impl Serialize>) -> Result<AgentToolResult, String> {
     loop {
         let text =
             serde_json::to_string(&output).map_err(|_| "could not encode web_search results")?;
@@ -176,5 +176,65 @@ fn bounded_output(mut output: SearchOutput<'_>) -> Result<AgentToolResult, Strin
         if output.results.pop().is_none() {
             return Err("web_search result exceeds the output limit".into());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ocean_protocol::Content;
+
+    fn result_text(result: &AgentToolResult) -> &str {
+        let [Content::Text { text, .. }] = result.content.as_slice() else {
+            panic!("expected a single text block");
+        };
+        text
+    }
+
+    #[test]
+    fn bounded_output_returns_under_cap_json_unchanged() {
+        let output = SearchOutput {
+            provider: "fixture",
+            results: vec!["first", "second"],
+        };
+        let expected = serde_json::to_string(&output).unwrap();
+        assert!(expected.len() < MAX_OUTPUT_BYTES);
+
+        let result = bounded_output(output).unwrap();
+
+        assert_eq!(result_text(&result), expected);
+    }
+
+    #[test]
+    fn bounded_output_drops_trailing_results_until_json_fits() {
+        // Each trailing hit exceeds the byte cap even though its character count does not.
+        let oversized = "é".repeat(MAX_OUTPUT_BYTES / 2);
+        let output = SearchOutput {
+            provider: "fixture",
+            results: vec!["first", "second", &oversized, &oversized],
+        };
+        let result = bounded_output(output).unwrap();
+        let text = result_text(&result);
+
+        assert!(text.len() <= MAX_OUTPUT_BYTES);
+        assert_eq!(
+            serde_json::from_str::<Value>(text).unwrap(),
+            json!({"provider": "fixture", "results": ["first", "second"]})
+        );
+    }
+
+    #[test]
+    fn bounded_output_errors_when_empty_results_still_exceed_cap() {
+        // The output contains the provider name, not the original query.
+        let provider = "p".repeat(MAX_OUTPUT_BYTES);
+        let output = SearchOutput::<&str> {
+            provider: &provider,
+            results: vec![],
+        };
+
+        assert_eq!(
+            bounded_output(output).unwrap_err(),
+            "web_search result exceeds the output limit"
+        );
     }
 }
