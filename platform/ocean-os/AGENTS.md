@@ -77,6 +77,7 @@ Use `crates/AGENTS.md` for all current workspace packages, ownership exclusions,
 
 ### Fast edit loop
 
+- For docs-check parser and path handling changes, run `cargo test -p xtask docs_check`.
 - Run the nearest owning crate's narrow command from `crates/AGENTS.md` or its local contract.
 - QA01 evaluator changes: `python3 -B -m unittest discover -s ops -p test_ocean_eval.py`. The [Ops evaluator guide](ops/README.md#offline-coding-agent-evaluation) gives the disposable real-daemon smoke command. The runner uses a private repository and daemon profile, normal permission decisions, and a zero-cost provider allowlist.
 - Daemon installer changes: `bash -n ops/install-ocean-daemon.sh` and `PYTHONDONTWRITEBYTECODE=1 python3 ops/test_install_ocean_daemon.py`. Fixtures redirect only the copied script's home-path token, preserve process `HOME`, and substitute build/network/service commands inside a temporary tree; they never install, read auth, or operate live launchd. A real locked production-feature build and merged-revision runtime readback remain separate release checks. The same file's `OpsDocContract` cases pin `ops/README.md` and the uninstall script to steps the code accepts: the tracked plist is an installer-rendered `__OCEAN_HOME__` template that is never copied into `~/Library/LaunchAgents` directly, and a hand-launch hint always leaves the repo first (`cd ~ && …`), because the daemon refuses to start inside a git working tree. Run them with `bash -n ops/uninstall-ocean-daemon.sh` after editing either file.
