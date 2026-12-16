@@ -548,6 +548,92 @@ mod tests {
         assert_eq!(ago(now() + 60), "now");
     }
 
+    #[test]
+    fn strip_client_tag_removes_known_tags_and_rejects_the_rest() {
+        // Known tags match case-insensitively and the text after them is
+        // returned with leading whitespace trimmed.
+        assert_eq!(strip_client_tag("[tui] hello"), Some("hello"));
+        assert_eq!(strip_client_tag("[TUI] hello"), Some("hello"));
+        assert_eq!(strip_client_tag("[ACP]   spaced body"), Some("spaced body"));
+        assert_eq!(
+            strip_client_tag("[?] unknown surface"),
+            Some("unknown surface")
+        );
+        // Unknown tags, a missing leading "[" or a missing closing "]" are not
+        // client tags.
+        assert_eq!(strip_client_tag("[foo] x"), None);
+        assert_eq!(strip_client_tag("tui] hello"), None);
+        assert_eq!(strip_client_tag("hello"), None);
+        assert_eq!(strip_client_tag("[tui hello"), None);
+        // Only leading whitespace after the tag is trimmed.
+        assert_eq!(
+            strip_client_tag("[TUI]  keep trailing  "),
+            Some("keep trailing  ")
+        );
+    }
+
+    #[test]
+    fn ocean_title_needs_a_messages_array_and_a_real_user_message() {
+        // No "messages" key, or one that is not an array.
+        assert_eq!(ocean_title(&json!({})), None);
+        assert_eq!(ocean_title(&json!({"messages": "not an array"})), None);
+        // Assistant turns are skipped; empty and injected-context user turns
+        // clean to nothing, so the first real user message wins.
+        let v = json!({"messages": [
+            {"role": "assistant", "content": "[TUI] not a title"},
+            {"role": "user", "content": ""},
+            {"role": "user", "content": "<environment_context>injected"},
+            {"role": "user", "content": "[TUI] fix the bug"}
+        ]});
+        assert_eq!(ocean_title(&v).as_deref(), Some("fix the bug"));
+    }
+
+    #[test]
+    fn ocean_title_reads_string_and_block_array_content() {
+        let stringy = json!({"messages": [{"role": "user", "content": "hello world"}]});
+        assert_eq!(ocean_title(&stringy).as_deref(), Some("hello world"));
+
+        let blocks = json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "[TUI] check this"},
+            {"type": "image"}
+        ]}]});
+        assert_eq!(ocean_title(&blocks).as_deref(), Some("check this"));
+
+        // All-empty user messages leave no title.
+        let empty = json!({"messages": [
+            {"role": "user", "content": ""},
+            {"role": "assistant", "content": "answer"}
+        ]});
+        assert_eq!(ocean_title(&empty), None);
+    }
+
+    #[test]
+    fn message_text_cleans_strings_and_joins_only_text_blocks() {
+        // No content at all.
+        assert_eq!(message_text(&json!({"role": "user"})), "");
+        // String content is cleaned like clean_history_text: the client tag is
+        // stripped and a notice line before a blank line is discarded.
+        assert_eq!(
+            message_text(&json!({"role": "user", "content": "[TUI] hello there"})),
+            "hello there"
+        );
+        assert_eq!(
+            message_text(&json!({
+                "role": "user",
+                "content": "[ACP] one-line notice\n\nreal body"
+            })),
+            "real body"
+        );
+        // Array content joins only text blocks; tool_use/image blocks are skipped.
+        let m = json!({"role": "assistant", "content": [
+            {"type": "text", "text": "first line"},
+            {"type": "tool_use", "id": "t1", "name": "bash"},
+            {"type": "image", "source": {}},
+            {"type": "text", "text": "second line"}
+        ]});
+        assert_eq!(message_text(&m), "first line\nsecond line");
+    }
+
     fn resolver_fixture(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "ocean-tui-resolver-{name}-{}-{}",
