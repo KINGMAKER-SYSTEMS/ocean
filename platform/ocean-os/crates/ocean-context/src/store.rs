@@ -235,6 +235,91 @@ mod tests {
     use crate::claim::tests::sample_handoff;
 
     #[test]
+    fn fence_for_exceeds_the_longest_leading_backtick_run() {
+        assert_eq!(fence_for("plain text"), "```");
+        assert_eq!(fence_for("before\n```\nafter"), "````");
+        assert_eq!(fence_for("```\n`````toml\n````"), "``````");
+        assert_eq!(fence_for("inline `````` backticks"), "```");
+    }
+
+    #[test]
+    fn split_claims_block_ignores_unrecognized_openers() {
+        for body in [
+            "\n```toml ocean-context-claims\nclaims = []\n```\n",
+            "\n\n``toml ocean-context-claims\nclaims = []\n``\n",
+            "\n\n```toml ordinary-code\nclaims = []\n```\n",
+        ] {
+            assert!(split_claims_block(body).unwrap().is_none(), "{body:?}");
+        }
+    }
+
+    #[test]
+    fn split_claims_block_errors_without_a_closing_fence() {
+        let body = "\n\n```toml ocean-context-claims\nclaims = []\n";
+        let err = split_claims_block(body).unwrap_err();
+        assert_eq!(err.to_string(), "missing closing claims fence");
+    }
+
+    #[test]
+    fn split_claims_block_keeps_shorter_fence_in_claim_text() {
+        let body = r#"
+
+````toml ocean-context-claims
+[[claims]]
+id = "c1"
+text = """
+before
+```
+after"""
+status = "Verified"
+knowledge_tier = "Individual"
+confidence = 0.9
+history = []
+
+[claims.provenance]
+anchors = []
+commit_sha = "d9a9bc9"
+````
+
+
+The narrative.
+"#;
+        let (claims, narrative) = split_claims_block(body).unwrap().unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].text, "before\n```\nafter");
+        assert_eq!(narrative, "\nThe narrative.\n");
+    }
+
+    #[test]
+    fn sanitize_replaces_disallowed_characters_and_preserves_allowed_ones() {
+        assert_eq!(sanitize("a/b\\c d:eéf"), "a-b-c-d-e-f");
+        assert_eq!(sanitize("AZaz09-_."), "AZaz09-_.");
+        assert_eq!(sanitize("../x"), "..-x");
+    }
+
+    #[test]
+    fn file_name_sanitizes_components_and_pads_timestamp() {
+        let mut h = sample_handoff();
+        h.repo = "../x".into();
+        h.branch = "topic/sub".into();
+        h.session_id = "sess:1".into();
+        h.written_at = 42;
+        let name = file_name(&h);
+        assert!(!name.contains(['/', '\\']));
+        assert_eq!(name, "..-x__topic-sub__000000000042-sess-1.handoff.md");
+    }
+
+    #[test]
+    fn file_name_clamps_negative_timestamp_to_zero() {
+        let mut h = sample_handoff();
+        h.written_at = -42;
+        assert_eq!(
+            file_name(&h),
+            "ocean-os__main__000000000000-sess-1.handoff.md"
+        );
+    }
+
+    #[test]
     fn markdown_round_trip_is_lossless() {
         let h = sample_handoff();
         let md = to_markdown(&h).unwrap();
