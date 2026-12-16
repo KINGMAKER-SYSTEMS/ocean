@@ -555,6 +555,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn split_scheme_requires_a_letter_and_allows_scheme_punctuation() {
+        for raw in ["1abc://x", "://x", "artifact:x"] {
+            assert_eq!(split_scheme(raw), None, "{raw}");
+        }
+        for scheme in ["a+b", "a-b", "a.b"] {
+            assert_eq!(split_scheme(&format!("{scheme}://x")), Some((scheme, "x")));
+        }
+    }
+
+    #[test]
+    fn kind_for_scheme_matches_known_names_case_insensitively() {
+        assert_eq!(kind_for_scheme("ARTIFACT"), Some(ResourceKind::Artifact));
+        assert_eq!(kind_for_scheme("unknown"), None);
+    }
+
+    #[test]
+    fn validate_token_checks_byte_limits_and_reports_invalid_characters() {
+        for is_id in [true, false] {
+            assert_eq!(validate_token(&"a".repeat(MAX_ID_BYTES), is_id), Ok(()));
+            assert_eq!(
+                validate_token(&"a".repeat(MAX_ID_BYTES + 1), is_id),
+                Err(UriError::IdTooLong)
+            );
+            for (token, error) in [
+                ("", UriError::EmptySegment),
+                (".", UriError::Traversal),
+                ("..", UriError::Traversal),
+                ("a/b", UriError::InvalidCharacter('/')),
+                ("a b", UriError::InvalidCharacter(' ')),
+                ("café", UriError::InvalidCharacter('é')),
+            ] {
+                assert_eq!(validate_token(token, is_id), Err(error), "{token:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn max_path_segments_limits_each_resource_kind() {
+        assert_eq!(max_path_segments(ResourceKind::Artifact), 0);
+        assert_eq!(max_path_segments(ResourceKind::Session), 0);
+        assert_eq!(max_path_segments(ResourceKind::Worker), 0);
+        assert_eq!(max_path_segments(ResourceKind::Skill), 2);
+        assert_eq!(max_path_segments(ResourceKind::PullRequest), 2);
+    }
+
+    #[test]
     fn plain_paths_are_not_resources() {
         assert_eq!(classify("src/lib.rs"), Reference::Path);
         assert_eq!(classify("/etc/passwd"), Reference::Path);
