@@ -25,6 +25,7 @@ Own schema-v1 `ocean-extension.toml` parsing, filesystem-independent metadata va
 
 ## Verification
 
+- `cargo test -p ocean-extension --lib` covers manifest validators directly.
 - `cargo test -p ocean-extension`
 - `cargo clippy -p ocean-extension --all-targets -- -D warnings`
 

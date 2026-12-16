@@ -887,3 +887,73 @@ fn valid_named_reference(value: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
         && !value.contains("://")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn label_cases() {
+        for (input, expected) in [
+            ("a", true),
+            ("a-1", true),
+            ("", false),
+            ("-a", false),
+            ("a-", false),
+            ("a_b", false),
+            ("é", false),
+        ] {
+            assert_eq!(valid_label(input), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn secret_scheme_cases() {
+        for (input, expected) in [("env", true), ("Env", false)] {
+            assert_eq!(valid_secret_scheme(input), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn secret_key_cases() {
+        for (input, expected) in [
+            ("api/key.v1", true),
+            ("", false),
+            ("/abs", false),
+            ("../x", false),
+            ("a/../b", false),
+            ("a b", false),
+            (r"a\b", false),
+        ] {
+            assert_eq!(valid_secret_key(input), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn named_reference_cases() {
+        for (input, expected) in [
+            ("_x", true),
+            ("a.b:c", true),
+            ("", false),
+            ("-x", false),
+            ("http://x", false),
+            ("a b", false),
+        ] {
+            assert_eq!(valid_named_reference(input), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn parse_version_preserves_field_on_error() {
+        for field in ["version", "min_ocean_version"] {
+            assert_eq!(
+                parse_version(field, "1.2.3").unwrap(),
+                Version::new(1, 2, 3)
+            );
+            assert!(matches!(
+                parse_version(field, "1.2"),
+                Err(ExtensionManifestError::InvalidVersion { field: actual, .. }) if actual == field
+            ));
+        }
+    }
+}
