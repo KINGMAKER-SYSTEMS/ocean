@@ -5449,6 +5449,43 @@ mod tests {
     }
 
     #[test]
+    fn mesh_peer_name_accepts_lowercase_slugs_up_to_64_bytes() {
+        for name in ["studio", "m4_max-2", &"a".repeat(64)] {
+            assert!(mesh_peer_name(name), "{name}");
+        }
+        for name in [
+            "",
+            &"a".repeat(65),
+            "Studio",
+            "stu dio",
+            "stu.dio",
+            "stud\u{e9}o",
+        ] {
+            assert!(!mesh_peer_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn mesh_peer_url_accepts_plain_http_urls_and_rejects_the_rest() {
+        for url in ["http://10.0.0.2:11434/v1", "https://host"] {
+            assert!(mesh_peer_url(url), "{url}");
+        }
+        for url in [
+            "ftp://host",
+            "http://",
+            "http:///path",
+            "http://user:pw@host",
+            "http://host/a@b",
+            "http://ho st",
+            "http://host\t/v1",
+            "http://host\n",
+            "HTTP://host",
+        ] {
+            assert!(!mesh_peer_url(url), "{url:?}");
+        }
+    }
+
+    #[test]
     fn a_mesh_selection_keeps_its_peer_and_sends_the_bare_model() {
         let env = mesh_env(&[]);
         for spec in [
