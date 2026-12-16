@@ -72,6 +72,8 @@ a schema change must not change them.
 
 ## Verification
 
+- `cargo test -p ocean-observatory cursor` covers decimal parsing, JSON strings,
+  saturating successors, and monotonic validation.
 - `cargo test -p ocean-observatory`
 - `cargo clippy -p ocean-observatory --all-targets -- -D warnings`
 - `cargo test --locked -p ocean-observatory auth` on native Windows exercises
