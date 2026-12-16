@@ -36,9 +36,9 @@ filter work.
 ## Verification
 
 - `cargo test -p ocean-minimizer filters::tests` checks Cargo progress,
-  test results, warning rollups and counts, Git machine-output flags, trailers,
-  log condensation, npm noise predicates,
-  and pytest line classifiers including long-run summaries.
+  test results, warning rollups and counts, Git status parsing and condensation,
+  Git machine-output flags, trailers, log condensation, npm noise predicates,
+  and pytest line classifiers including failure/error banners and long-run summaries.
 - `cargo test -p ocean-minimizer --test goldens` checks pytest success,
   assertion failure, and collection errors (exit 2) with import tracebacks.
 - `cargo test -p ocean-minimizer`
