@@ -5712,13 +5712,81 @@ mod tests {
     }
 
     #[test]
+    fn truncate_to_width_preserves_fitting_text_and_bounds_clipped_text() {
+        let ellipsis = g("…", "...");
+        let ellipsis_width = UnicodeWidthStr::width(ellipsis);
+        for input in ["abcdefghij", "漢字漢字漢字", "🙂🙂🙂🙂🙂"] {
+            let width = UnicodeWidthStr::width(input);
+            assert_eq!(truncate_to_width(input, 0), "");
+            assert_eq!(truncate_to_width(input, width), input);
+            assert_eq!(truncate_to_width(input, width + 1), input);
+
+            for max_width in ellipsis_width..width {
+                let clipped = truncate_to_width(input, max_width);
+                assert!(
+                    UnicodeWidthStr::width(clipped.as_str()) <= max_width,
+                    "{input:?} clipped to {clipped:?} exceeds {max_width} cells"
+                );
+                assert!(
+                    clipped.ends_with(ellipsis),
+                    "{clipped:?} lacks {ellipsis:?}"
+                );
+            }
+            assert_eq!(truncate_to_width(input, ellipsis_width), ellipsis);
+        }
+    }
+
+    #[test]
+    fn truncate_to_width_hard_cuts_when_ellipsis_does_not_fit() {
+        let ellipsis_width = UnicodeWidthStr::width(g("…", "..."));
+        let input = "abcdefghij";
+        for max_width in 0..ellipsis_width {
+            assert_eq!(truncate_to_width(input, max_width), &input[..max_width]);
+        }
+    }
+
+    #[test]
+    fn pad_to_width_expands_tabs_and_pads_to_exact_cell_width() {
+        let ellipsis = g("…", "...");
+        let clipped_width = UnicodeWidthStr::width(ellipsis) + 1;
+        let clipped_and_padded = format!("{ellipsis} ");
+        for (input, width, expected) in [
+            ("a\t漢🙂", 11, "a    漢🙂  "),
+            ("漢字漢字", clipped_width, clipped_and_padded.as_str()),
+            ("漢", 0, ""),
+        ] {
+            let padded = pad_to_width(input, width);
+            assert_eq!(UnicodeWidthStr::width(padded.as_str()), width);
+            assert_eq!(padded, expected);
+        }
+    }
+
+    #[test]
+    fn flatten_oneline_collapses_whitespace_and_drops_controls() {
+        assert_eq!(
+            flatten_oneline("  first\t\r\n  sec\x1bond\u{2003}third\x07  "),
+            "first second third"
+        );
+    }
+
+    #[test]
+    fn dictation_level_glyph_clamps_to_lowest_and_highest_glyphs() {
+        for level in [0.0, -1.0] {
+            assert_eq!(dictation_level_glyph(level), g("▁", "."));
+        }
+        for level in [1.0, 2.0] {
+            assert_eq!(dictation_level_glyph(level), g("█", "@"));
+        }
+    }
+
+    #[test]
     fn sanitize_line_expands_tabs_and_drops_controls() {
         // Raw tabs make the terminal jump to ITS tab stops while ratatui
         // paints at its own cell math — the smeared-bleed bug John hit with
         // the read tool's `<lineno>\t<code>` output lines.
         assert_eq!(sanitize_line("1108\t}"), "1108    }");
         // ESC/CR and friends drop; plain text passes through untouched.
-        assert_eq!(sanitize_line("a\x1b[31mred\rb"), "a[31mredb");
+        assert_eq!(sanitize_line("a\x1b[31mred\r\tb"), "a[31mred    b");
         assert_eq!(sanitize_line("plain text"), "plain text");
     }
 
