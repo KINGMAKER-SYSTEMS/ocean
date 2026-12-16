@@ -3438,4 +3438,83 @@ mod tests {
             ["release", "notes"]
         );
     }
+
+    #[test]
+    fn extract_frontmatter_returns_body_between_fences() {
+        assert_eq!(
+            extract_frontmatter("---\nname: a\ndescription: b\n---\n# Body\n"),
+            Some("name: a\ndescription: b\n".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_frontmatter_tolerates_bom_and_trailing_space_fences() {
+        assert_eq!(
+            extract_frontmatter("\u{feff}---\nname: a\n---\nbody"),
+            Some("name: a\n".to_string())
+        );
+        assert_eq!(
+            extract_frontmatter("---  \nname: a\n---\t \nbody"),
+            Some("name: a\n".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_frontmatter_empty_block_is_some_empty() {
+        assert_eq!(extract_frontmatter("---\n---"), Some(String::new()));
+    }
+
+    #[test]
+    fn extract_frontmatter_requires_opening_fence_on_first_line() {
+        assert_eq!(extract_frontmatter("# Title\n---\na: b\n---\n"), None);
+        assert_eq!(extract_frontmatter("\n---\na: b\n---\n"), None);
+    }
+
+    #[test]
+    fn extract_frontmatter_without_closing_fence_is_none() {
+        assert_eq!(extract_frontmatter("---\nname: a\nbody\n"), None);
+    }
+
+    #[test]
+    fn line_start_zero_and_one_are_the_document_start() {
+        let block = "first\nsecond\nthird";
+        assert_eq!(line_start(block, 0), 0);
+        assert_eq!(line_start(block, 1), 0);
+    }
+
+    #[test]
+    fn line_start_is_the_byte_after_the_preceding_newline() {
+        let block = "first\nsecond\nthird";
+        assert_eq!(line_start(block, 2), "first\n".len());
+        assert_eq!(line_start(block, 3), "first\nsecond\n".len());
+    }
+
+    #[test]
+    fn line_start_past_the_end_is_block_len() {
+        let block = "first\nsecond\nthird";
+        assert_eq!(line_start(block, 4), block.len());
+        assert_eq!(line_start(block, 99), block.len());
+    }
+
+    #[test]
+    fn first_md_heading_returns_first_trimmed_h1() {
+        assert_eq!(
+            first_md_heading("intro\n   #   Release Notes  \n# Later\n"),
+            Some("Release Notes".to_string())
+        );
+    }
+
+    #[test]
+    fn first_md_heading_skips_subheadings_and_empty_h1() {
+        assert_eq!(
+            first_md_heading("## sub\n# \n#\n# Real\n"),
+            Some("Real".to_string())
+        );
+    }
+
+    #[test]
+    fn first_md_heading_is_none_without_a_heading() {
+        assert_eq!(first_md_heading("## sub\ntext\n# \n"), None);
+        assert_eq!(first_md_heading(""), None);
+    }
 }
