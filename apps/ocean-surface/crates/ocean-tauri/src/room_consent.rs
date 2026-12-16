@@ -462,6 +462,9 @@ fn dialog_unsafe(c: char) -> bool {
 /// A label for a native dialog: unsafe characters removed, whitespace
 /// trimmed, at most `max` characters (an ellipsis marks truncation).
 fn dialog_label(raw: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
     let clean: String = raw.chars().filter(|c| !dialog_unsafe(*c)).collect();
     let clean = clean.trim();
     if clean.chars().count() <= max {
@@ -1259,6 +1262,78 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    const UNSAFE_DIALOG_CHARS: [char; 17] = [
+        '\u{00AD}', '\u{061C}', '\u{180E}', '\u{200B}', '\u{200F}', '\u{2028}', '\u{202E}',
+        '\u{2060}', '\u{206F}', '\u{FEFF}', '\u{FFF9}', '\u{FFFB}', '\0', '\t', '\n', '\u{007F}',
+        '\u{0085}',
+    ];
+
+    #[test]
+    fn dialog_unsafe_rejects_invisible_range_edges_and_controls() {
+        for c in UNSAFE_DIALOG_CHARS {
+            assert!(dialog_unsafe(c), "U+{:04X} should be unsafe", u32::from(c));
+        }
+        for c in ['A', 'é', '🦀', '\u{2010}'] {
+            assert!(!dialog_unsafe(c), "{c:?} should be safe");
+        }
+    }
+
+    #[test]
+    fn dialog_label_removes_unsafe_characters_and_trims_before_counting() {
+        let unsafe_chars: String = UNSAFE_DIALOG_CHARS.into_iter().collect();
+        let raw = format!("{unsafe_chars}  A{unsafe_chars} 🦀\u{2010}  {unsafe_chars}");
+        assert_eq!(dialog_label(&raw, 4), "A 🦀\u{2010}");
+    }
+
+    #[test]
+    fn dialog_label_truncates_by_character_and_respects_small_limits() {
+        assert_eq!(dialog_label("abc", 3), "abc");
+        assert_eq!(dialog_label("abcd", 3), "ab…");
+        assert_eq!(dialog_label("é🦀界", 3), "é🦀界");
+        assert_eq!(dialog_label("é🦀界a", 3), "é🦀…");
+        assert_eq!(dialog_label("🦀", 1), "🦀");
+        assert_eq!(dialog_label("🦀a", 1), "…");
+        assert_eq!(dialog_label("🦀", 0), "");
+    }
+
+    #[test]
+    fn valid_digest_requires_sha256_prefix_and_64_lowercase_hex_digits() {
+        assert!(valid_digest(DIGEST));
+        let hex = DIGEST.strip_prefix("sha256:").unwrap();
+        for invalid in [
+            format!("sha256:{}", hex.to_ascii_uppercase()),
+            format!("sha256:{}", &hex[..63]),
+            format!("{DIGEST}0"),
+            hex.to_owned(),
+            format!("sha512:{hex}"),
+            format!("sha256:{}g", &hex[..63]),
+        ] {
+            assert!(!valid_digest(&invalid), "accepted {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn policy_falls_back_for_missing_invalid_and_overlong_values() {
+        let field = "run_policy";
+        let default = "manual";
+        assert_eq!(policy(None, field, default), default);
+        assert_eq!(policy(Some(&Map::new()), field, default), default);
+
+        for invalid in [
+            json!(42),
+            json!(""),
+            json!("a".repeat(65)),
+            json!("é".repeat(33)),
+        ] {
+            let binding = Map::from_iter([(field.to_owned(), invalid)]);
+            assert_eq!(policy(Some(&binding), field, default), default);
+        }
+        for valid in ["automatic".to_owned(), "é".repeat(32)] {
+            let binding = Map::from_iter([(field.to_owned(), json!(valid))]);
+            assert_eq!(policy(Some(&binding), field, default), valid);
+        }
+    }
 
     fn preview_body(eligible: bool, binding: Option<Value>) -> String {
         json!({
