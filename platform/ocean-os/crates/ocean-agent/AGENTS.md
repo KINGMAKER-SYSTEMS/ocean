@@ -585,9 +585,10 @@ transcripts by session id.
   mutations, complete reader snapshots, and temp-file failure cleanup.
 - `cargo test --locked -p ocean-agent --lib project_instruction`
 - `cargo test -p ocean-agent room_history --locked`
-- `cargo test -p ocean-agent room_mail --locked` — sourced list/read/search
-  data, the readable `latest_message_id` in thread listings, page overflow,
-  empty versus unavailable, scope selection refusal and no write operation.
+- `cargo test -p ocean-agent room_mail::tests` — page-limit clamping, Unicode
+  truncation and message ID bounds; sourced list/read/search data, readable
+  `latest_message_id` in thread listings, page overflow, empty versus
+  unavailable, scope selection refusal and no write operation.
 - `cargo test -p ocean-agent room_resources --locked -- --nocapture` — covers
   resource ID shape, lexical path normalization, chunk-budget parsing and bounds,
   raw-name validation on Unix, and explicit `EILSEQ` accounting where the
