@@ -4299,6 +4299,57 @@ fn base_url_host(base_url: &str) -> String {
 }
 
 #[cfg(test)]
+mod local_model_tag_tests {
+    use super::*;
+
+    #[test]
+    fn hugging_face_repo_requires_a_tagged_owner_and_repo() {
+        assert_eq!(
+            hugging_face_repo("hf.co/org/Repo-GGUF:Q4_K_M"),
+            Some("Repo-GGUF")
+        );
+        for tag in [
+            "org/Repo-GGUF:Q4_K_M",
+            "hf.co/org/Repo-GGUF",
+            "hf.co/org/sub/Repo-GGUF:Q4_K_M",
+        ] {
+            assert_eq!(hugging_face_repo(tag), None, "{tag}");
+        }
+    }
+
+    #[test]
+    fn registry_tag_distinguishes_hosts_from_namespaces() {
+        for tag in ["ghcr.io/x", "localhost/x", "host:5000/x"] {
+            assert!(registry_tag(tag), "{tag}");
+        }
+        assert!(!registry_tag("library/x"));
+    }
+
+    #[test]
+    fn tag_name_strips_quantization_and_preserves_revisions() {
+        assert_eq!(tag_name("qwen3:8b-q4_K_M"), "qwen3:8b");
+        assert_eq!(tag_name("qwen3-8b:q4km"), "qwen3-8b");
+        assert_eq!(tag_name("qwen3-8b-q4_k_m"), "qwen3-8b");
+        assert_eq!(tag_name("qwen3-8b:instruct"), "qwen3-8b:instruct");
+    }
+
+    #[test]
+    fn looks_like_quant_recognizes_mixed_case_quantizations() {
+        assert!(looks_like_quant("q4_k_m"));
+        assert!(looks_like_quant("Q8_0"));
+        assert!(!looks_like_quant("instruct"));
+    }
+
+    #[test]
+    fn same_base_url_ignores_whitespace_and_trailing_slashes() {
+        let base = "http://localhost/v1";
+        assert!(same_base_url(" http://localhost/v1/// ", base));
+        assert!(!same_base_url(base, "https://localhost/v1"));
+        assert!(!same_base_url(base, "http://other/v1"));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;

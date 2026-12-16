@@ -214,6 +214,7 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 
 ## Verification
 
+- Local model tags and endpoint matching: `cargo test --locked -p ocean-providers --lib local_model_tag_tests`.
 - `cargo test -p ocean-providers auth_file --locked -- --test-threads=1`
 - `cargo test -p ocean-providers --locked`
 - Credential consumer changes also require OAuth store and Agent refresh tests.
