@@ -958,6 +958,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn id_component_enforces_length_and_character_boundaries() {
+        let id = "Az9-_.b";
+        assert!(valid_id_component("x", id.len()));
+        assert!(valid_id_component(id, id.len()));
+        assert!(!valid_id_component(id, id.len() - 1));
+
+        for invalid in ["", ".a", "a.", "/", "a/b", "..", "a b", "é"] {
+            assert!(!valid_id_component(invalid, id.len()), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn durable_record_round_trips_metadata_and_exact_bytes() {
+        for bytes in [vec![], vec![0, 0xff, 0x80, 10]] {
+            let artifact = Artifact {
+                id: "test-1".into(),
+                tool: "read".into(),
+                created_seq: 42,
+                bytes,
+            };
+            let decoded = decode_record(&encode_record(&artifact)).unwrap();
+            assert_eq!(decoded.id, artifact.id);
+            assert_eq!(decoded.tool, artifact.tool);
+            assert_eq!(decoded.created_seq, artifact.created_seq);
+            assert_eq!(decoded.bytes, artifact.bytes);
+        }
+    }
+
+    #[test]
+    fn durable_record_rejects_malformed_frames() {
+        fn frame(header_len: usize, header: &[u8]) -> Vec<u8> {
+            let mut bytes = RECORD_MAGIC.to_vec();
+            bytes.extend_from_slice(&(header_len as u32).to_le_bytes());
+            bytes.extend_from_slice(header);
+            bytes
+        }
+
+        let header = br#"{"id":"test-1","tool":"read","created_seq":42}"#;
+        let mut wrong_magic = frame(header.len(), header);
+        wrong_magic[0] ^= 1;
+        assert!(decode_record(&wrong_magic).is_none());
+        let short = &frame(0, &[])[..RECORD_MAGIC.len() + 3];
+        assert!(decode_record(short).is_none());
+        assert!(decode_record(&frame(0, header)).is_none());
+        assert!(decode_record(&frame(header.len() + 1, header)).is_none());
+        assert!(decode_record(&frame(1, b"{")).is_none());
+
+        // Keep the JSON valid so only the size limit rejects the padded header.
+        let mut padded = header.to_vec();
+        padded.resize(MAX_RECORD_HEADER_BYTES, b' ');
+        assert!(decode_record(&frame(padded.len(), &padded)).is_some());
+        padded.push(b' ');
+        assert!(decode_record(&frame(padded.len(), &padded)).is_none());
+    }
+
+    #[test]
     fn mixed_bytes_recover_and_evict_with_exact_accounting() {
         let state = tempfile::tempdir().unwrap();
         let mut store = ArtifactStore::new(8, 4).with_durable(state.path(), "binary");
