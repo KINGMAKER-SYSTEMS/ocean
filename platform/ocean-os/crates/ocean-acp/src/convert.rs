@@ -391,6 +391,41 @@ mod tests {
     }
 
     #[test]
+    fn escape_table_text_escapes_backslashes_before_pipes() {
+        assert_eq!(escape_table_text(r"a\b|c\|d"), r"a\\b\|c\\\|d");
+    }
+
+    #[test]
+    fn escape_table_text_flattens_each_line_ending_to_one_space() {
+        assert_eq!(escape_table_text("a\r\nb\rc\nd"), "a b c d");
+    }
+
+    #[test]
+    fn cell_to_string_formats_and_escapes_json_values() {
+        assert_eq!(cell_to_string(&json!(null)), "");
+        assert_eq!(cell_to_string(&json!(-12.5)), "-12.5");
+        assert_eq!(cell_to_string(&json!(true)), "true");
+        assert_eq!(cell_to_string(&json!(false)), "false");
+        assert_eq!(cell_to_string(&json!("a|b\nc")), r"a\|b c");
+        assert_eq!(
+            cell_to_string(&json!({"nested": {"text": r"a\b|c"}})),
+            r#"{"nested":{"text":"a\\\\b\|c"}}"#
+        );
+    }
+
+    #[test]
+    fn fenced_json_labels_and_pretty_prints_objects() {
+        assert_eq!(
+            fenced_json("chart", &json!({"count": 2})),
+            "\n**[component: chart]**\n```json\n{\n  \"count\": 2\n}\n```\n"
+        );
+        assert_eq!(
+            fenced_json("empty", &json!({})),
+            "\n**[component: empty]**\n```json\n{}\n```\n"
+        );
+    }
+
+    #[test]
     fn unknown_component_uses_labeled_json_block() {
         let props = json!({"value": 1});
         assert_eq!(
