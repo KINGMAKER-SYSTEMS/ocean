@@ -8682,6 +8682,113 @@ mod tests {
     use super::*;
     use tokio::sync::mpsc::error::TryRecvError;
 
+    fn helper_model_entry(provider: &str, id: &str) -> ModelEntry {
+        ModelEntry {
+            id: id.into(),
+            provider: provider.into(),
+            label: id.into(),
+            ready: true,
+            tier: None,
+            group: String::new(),
+            local: None,
+            effort_levels: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn app_helpers_truncate_str_counts_characters() {
+        assert_eq!(truncate_str("héllo", 6), "héllo");
+        assert_eq!(truncate_str("héllo", 5), "héllo");
+        assert_eq!(truncate_str("héllo", 0), "");
+        assert_eq!(truncate_str("héllo", 1), "…");
+        assert_eq!(truncate_str("héllo", 3), "hé…");
+    }
+
+    #[test]
+    fn app_helpers_short_kind_abbreviates_only_known_kinds() {
+        assert_eq!(short_kind("preference"), "pref");
+        assert_eq!(short_kind("relationship"), "rel");
+        assert_eq!(short_kind("fact"), "fact");
+    }
+
+    #[test]
+    fn app_helpers_image_mime_recognizes_supported_extensions() {
+        for (filename, expected) in [
+            ("image.png", Some("image/png")),
+            ("image.PNG", Some("image/png")),
+            ("image.jpg", Some("image/jpeg")),
+            ("image.jpeg", Some("image/jpeg")),
+            ("image.gif", Some("image/gif")),
+            ("image.webp", Some("image/webp")),
+            ("image.txt", None),
+            ("image", None),
+        ] {
+            assert_eq!(
+                image_mime(std::path::Path::new(filename)),
+                expected,
+                "{filename}",
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn app_helpers_image_mime_rejects_non_utf8_extension() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::path::Path;
+
+        assert_eq!(
+            image_mime(Path::new(OsStr::from_bytes(b"image.\xff"))),
+            None
+        );
+    }
+
+    #[test]
+    fn app_helpers_local_model_rank_prioritizes_context_before_load_state() {
+        let mut entry = helper_model_entry("ollama", "qwen");
+        assert_eq!(local_model_rank(&entry), 1);
+
+        for (loaded, context_window, expected) in [
+            (Some(true), Some(32_767), 2),
+            (Some(false), Some(32_767), 2),
+            (Some(true), Some(32_768), 0),
+            (Some(true), Some(65_536), 0),
+            (Some(true), None, 0),
+            (Some(false), Some(65_536), 1),
+            (None, None, 1),
+        ] {
+            entry.local = Some(LocalState {
+                loaded,
+                context_window,
+                size_bytes: None,
+                expires_at: None,
+                endpoint: None,
+            });
+            assert_eq!(
+                local_model_rank(&entry),
+                expected,
+                "loaded={loaded:?}, context_window={context_window:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn app_helpers_model_preload_name_strips_matching_provider_and_mesh_host() {
+        for (provider, id, expected) in [
+            ("ollama", "ollama/qwen", "qwen"),
+            ("ollama", "other/qwen", "other/qwen"),
+            ("ollama", "qwen", "qwen"),
+            ("ollama", "ollama/qwen@studio", "qwen@studio"),
+            ("mesh", "mesh/qwen@studio", "qwen"),
+            ("mesh", "mesh/qwen", "qwen"),
+            ("mesh", "mesh/qwen@variant@studio", "qwen@variant"),
+        ] {
+            let entry = helper_model_entry(provider, id);
+            assert_eq!(model_preload_name(&entry), expected, "{provider}: {id}");
+        }
+    }
+
     fn grid(rows: &[&str]) -> Vec<Vec<String>> {
         rows.iter()
             .map(|r| r.chars().map(|c| c.to_string()).collect())
