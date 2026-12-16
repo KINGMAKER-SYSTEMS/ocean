@@ -339,3 +339,73 @@ fn fs_file_error_body(message: &str) -> serde_json::Value {
         "error": message,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_errors_preserve_messages_and_endpoint_statuses() {
+        let cases = [
+            (
+                FsResolveError::OutsideHome {
+                    raw: "/other".into(),
+                },
+                "access denied: /other is outside home directory",
+                403,
+                403,
+            ),
+            (
+                FsResolveError::NotFound("missing".into()),
+                "path does not exist: missing",
+                400,
+                404,
+            ),
+            (FsResolveError::HomeUnset, "HOME not set", 500, 500),
+            (
+                FsResolveError::HomeUnresolved("denied".into()),
+                "cannot resolve HOME: denied",
+                500,
+                500,
+            ),
+        ];
+
+        for (error, message, dirs, file) in cases {
+            assert_eq!(error.message(), message);
+            assert_eq!(error.dirs_status().as_u16(), dirs, "{message}");
+            assert_eq!(error.file_status().as_u16(), file, "{message}");
+        }
+    }
+
+    #[test]
+    fn file_error_body_has_exact_fields_and_defaults() {
+        assert_eq!(
+            fs_file_error_body("read failed"),
+            json!({
+                "path": "",
+                "content": "",
+                "truncated": false,
+                "binary": false,
+                "size": 0,
+                "error": "read failed",
+            })
+        );
+    }
+
+    #[test]
+    fn read_capped_keeps_one_extra_byte_only_when_over_cap() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"abcd").unwrap();
+
+        assert_eq!(read_capped(file.path(), 5).unwrap(), b"abcd");
+        assert_eq!(read_capped(file.path(), 4).unwrap(), b"abcd");
+        assert_eq!(read_capped(file.path(), 2).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn read_capped_reports_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = read_capped(&dir.path().join("missing"), 4).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
+}
