@@ -9812,6 +9812,39 @@ mod tests {
     use ocean_core::{evaluate_trigger_policy, RoomTriggerEvent};
 
     #[test]
+    fn split_top_level_preserves_commas_inside_strings() {
+        assert_eq!(
+            split_top_level(r#""a":1,"b":"x,y""#),
+            [r#""a":1"#, r#""b":"x,y""#]
+        );
+        assert_eq!(
+            split_top_level(r#""a":"x\",y","b":1"#),
+            [r#""a":"x\",y""#, r#""b":1"#]
+        );
+    }
+
+    #[test]
+    fn split_top_level_drops_blank_tail_and_handles_empty_input() {
+        assert_eq!(split_top_level("\"a\":1, \t\n"), [r#""a":1"#]);
+        assert!(split_top_level("").is_empty());
+    }
+
+    #[test]
+    fn unquote_trims_and_decodes_escapes() {
+        assert_eq!(unquote(r#""abc""#).unwrap(), "abc");
+        assert_eq!(unquote(r#"  "a\"b"  "#).unwrap(), "a\"b");
+        assert_eq!(unquote(r#""a\nb""#).unwrap(), "a\nb");
+        assert_eq!(unquote(r#""a\\b""#).unwrap(), "a\\b");
+        assert!(unquote("abc").is_err());
+    }
+
+    #[test]
+    fn unquote_round_trips_json_string_escapes() {
+        let value = "quote: \"; backslash: \\; newline: \n";
+        assert_eq!(unquote(&json_string(value)).unwrap(), value);
+    }
+
+    #[test]
     fn decode_room_list_cursor_round_trips_escaped_and_unicode_fields() {
         let updated_at = r#"2026-12-15,"時"\刻"#;
         let id = r#"room,"café"\東京"#;
