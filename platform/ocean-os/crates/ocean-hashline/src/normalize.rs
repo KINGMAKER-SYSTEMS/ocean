@@ -142,4 +142,48 @@ mod tests {
         let (text, _) = normalize_to_lf("café\r\nnaïve\n");
         assert_eq!(text, "café\nnaïve\n");
     }
+
+    #[test]
+    fn utf8_char_len_known_lead_bytes() {
+        assert_eq!(utf8_char_len(b'a'), 1);
+        assert_eq!(utf8_char_len(0x7F), 1);
+        assert_eq!(utf8_char_len("é".as_bytes()[0]), 2);
+        assert_eq!(utf8_char_len("€".as_bytes()[0]), 3);
+        assert_eq!(utf8_char_len("😀".as_bytes()[0]), 4);
+    }
+
+    #[test]
+    fn utf8_char_len_matches_len_utf8() {
+        for ch in [
+            'a',
+            'Z',
+            '\n',
+            '\u{7F}',
+            'é',
+            'ñ',
+            '\u{7FF}',
+            '€',
+            '日',
+            '\u{FEFF}',
+            '😀',
+            '\u{10FFFF}',
+        ] {
+            let mut buf = [0u8; 4];
+            let first = ch.encode_utf8(&mut buf).as_bytes()[0];
+            assert_eq!(utf8_char_len(first), ch.len_utf8(), "char {ch:?}");
+        }
+    }
+
+    #[test]
+    fn has_bom_true_at_start() {
+        assert!(has_bom("\u{FEFF}text"));
+        assert!(has_bom("\u{FEFF}"));
+    }
+
+    #[test]
+    fn has_bom_false_without_leading_bom() {
+        assert!(!has_bom(""));
+        assert!(!has_bom("text"));
+        assert!(!has_bom("a\u{FEFF}"));
+    }
 }
