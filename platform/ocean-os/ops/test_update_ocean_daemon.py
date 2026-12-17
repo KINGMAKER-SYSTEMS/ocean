@@ -759,6 +759,25 @@ class PortableTimeout(unittest.TestCase):
             result.stderr,
         )
 
+    def test_fallback_timeout_runs_a_command_under_a_clean_environment(self):
+        result = self.run_block(
+            "timeout 5 env -i PATH=\"$PATH\" sh -c 'echo probe-ok'\n",
+            tools=("perl", "env", "sh"),
+        )
+        self.assertEqual(result.stdout.strip(), "probe-ok", result.stderr)
+
+    def test_no_updater_reaches_timeout_through_env(self):
+        # `timeout` may be a shell function (the fallback above), which `env` cannot run: on a Mac without
+        # coreutils every version probe written as `env ... timeout` printed nothing.
+        for script in sorted(HELPER.parents[2].glob("**/*.sh")):
+            text = script.read_text(errors="replace")
+            if "ocean-daemon-update-common.sh" not in text:
+                continue
+            joined = re.sub(r"\\\n", " ", text)
+            for line in joined.splitlines():
+                code = line.split("#", 1)[0]
+                self.assertNotRegex(code, r"\benv\b[^|;&]*\btimeout\b", f"{script}: {line.strip()}")
+
     def test_without_timeout_or_perl_the_updater_refuses_to_run(self):
         result = self.run_block("echo reached\n", tools=())
         self.assertEqual(result.returncode, 69)
