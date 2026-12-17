@@ -512,4 +512,53 @@ mod tests {
         let bad = "---\nname: [unterminated\n  : : :\n---\nbody";
         assert!(parse(Source::Yaml, bad).is_err());
     }
+
+    fn devlog(text: &str) -> Fields {
+        parse(Source::Devlog, text).unwrap()
+    }
+
+    #[test]
+    fn devlog_colon_in_value_keeps_full_value() {
+        // Split on the first colon only, so a time value's own colon survives.
+        let f = devlog("time: [12:34pm]\nagent: x");
+        assert_eq!(f.get("time"), Some(&json!("[12:34pm]")));
+        assert_eq!(f.get("agent"), Some(&json!("x")));
+    }
+
+    #[test]
+    fn devlog_stops_at_first_blank_line() {
+        let f = devlog("type: fix\n\narea: body-only");
+        assert_eq!(f.len(), 1);
+        assert_eq!(f.get("type"), Some(&json!("fix")));
+        assert!(!f.contains_key("area"));
+    }
+
+    #[test]
+    fn devlog_stops_at_prose_line_with_whitespace_key() {
+        let f = devlog("type: fix\nThis is: prose\narea: ignored");
+        assert_eq!(f.len(), 1);
+        assert_eq!(f.get("type"), Some(&json!("fix")));
+        assert!(!f.contains_key("area"));
+    }
+
+    #[test]
+    fn devlog_skips_empty_value() {
+        let f = devlog("area:\ntype:   \nagent: x");
+        assert!(!f.contains_key("area"));
+        assert!(!f.contains_key("type"));
+        assert_eq!(f.get("agent"), Some(&json!("x")));
+    }
+
+    #[test]
+    fn devlog_stops_at_line_without_colon() {
+        let f = devlog("type: fix\nno colon here\narea: ignored");
+        assert_eq!(f.len(), 1);
+        assert_eq!(f.get("type"), Some(&json!("fix")));
+        assert!(!f.contains_key("area"));
+    }
+
+    #[test]
+    fn devlog_empty_input_yields_empty_fields() {
+        assert!(devlog("").is_empty());
+    }
 }
