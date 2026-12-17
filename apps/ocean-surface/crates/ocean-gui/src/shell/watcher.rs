@@ -105,4 +105,53 @@ mod tests {
 
         assert_eq!(VaultWatchEvent::from_notify(event), None);
     }
+
+    #[test]
+    fn ignored_path_matches_hidden_and_artifact_components() {
+        for path in [
+            "/vault/.git/HEAD",
+            "/vault/.obsidian/x.md",
+            "/vault/target/a.md",
+            "/vault/sub/node_modules/b.md",
+            ".hidden/c.md",
+        ] {
+            assert!(ignored_path(Path::new(path)), "{path} should be ignored");
+        }
+    }
+
+    #[test]
+    fn ignored_path_requires_exact_component_name() {
+        for path in ["/vault/notes/a.md", "/vault/targets/a.md"] {
+            assert!(
+                !ignored_path(Path::new(path)),
+                "{path} should not be ignored"
+            );
+        }
+    }
+
+    #[test]
+    fn is_markdown_path_accepts_md_and_markdown_case_insensitively() {
+        for path in ["a.md", "A.MD", "b.markdown", "c.Markdown"] {
+            assert!(
+                is_markdown_path(Path::new(path)),
+                "{path} should be markdown"
+            );
+        }
+    }
+
+    #[test]
+    fn is_markdown_path_rejects_other_extensions() {
+        for path in ["d.txt", "README", "e.md.bak"] {
+            assert!(
+                !is_markdown_path(Path::new(path)),
+                "{path} should not be markdown"
+            );
+        }
+    }
+
+    #[test]
+    fn is_markdown_path_ignores_trailing_separator() {
+        // Path::new normalizes the trailing slash, so the final component is "dir.md".
+        assert!(is_markdown_path(Path::new("/vault/dir.md/")));
+    }
 }
