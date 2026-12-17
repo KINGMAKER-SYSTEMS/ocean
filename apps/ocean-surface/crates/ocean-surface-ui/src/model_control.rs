@@ -371,6 +371,29 @@ mod tests {
     }
 
     #[test]
+    fn matches_model_accepts_exact_id_and_aliases_only() {
+        let model: ModelInfo = serde_json::from_value(serde_json::json!({
+            "id": "claude-code/claude-opus-5-5",
+            "aliases": ["claude-opus-5-5", "opus"]
+        }))
+        .unwrap();
+        assert!(matches_model(&model, "claude-code/claude-opus-5-5"));
+        assert!(matches_model(&model, "claude-opus-5-5"));
+        assert!(matches_model(&model, "opus"));
+        assert!(!matches_model(&model, "claude-code/claude-sonnet-5-5"));
+        assert!(!matches_model(&model, "CLAUDE-CODE/CLAUDE-OPUS-5-5"));
+        assert!(!matches_model(&model, "Opus"));
+
+        let bare: ModelInfo = serde_json::from_value(serde_json::json!({
+            "id": "gpt-6-luna"
+        }))
+        .unwrap();
+        assert!(bare.aliases.is_empty());
+        assert!(matches_model(&bare, "gpt-6-luna"));
+        assert!(!matches_model(&bare, "gpt-6.1-luna"));
+    }
+
+    #[test]
     fn daemon_picker_order_and_headings_are_kept() {
         let models: Vec<ModelInfo> = serde_json::from_value(serde_json::json!([
             {"id":"ollama/qwen4", "provider":"ollama", "label":"qwen4", "ready":true, "group":"Local"},
