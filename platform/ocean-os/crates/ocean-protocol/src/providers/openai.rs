@@ -1900,6 +1900,99 @@ mod tests {
         assert_eq!(calls[1].1["n"], serde_json::json!(2));
     }
 
+    // Direct coverage for the invoke-level parser, one level below
+    // salvage_dsml_tool_calls. The fixed prefix pair below is one entry of
+    // the caller's MARKS table: `open` prefixes each start tag, `close`
+    // each end tag, so `body` is a tool_calls block's inner markup.
+    fn parse_invokes(body: &str) -> Option<Vec<(String, Value)>> {
+        parse_dsml_invokes(body, "<|DSML|", "</|DSML|")
+    }
+
+    #[test]
+    fn parse_dsml_invokes_keeps_two_invokes_with_params_in_order() {
+        let body = concat!(
+            "<|DSML|invoke name=\"read\">",
+            "<|DSML|parameter name=\"path\" string=\"true\">a.rs</|DSML|parameter>",
+            "</|DSML|invoke>",
+            "<|DSML|invoke name=\"bash\">",
+            "<|DSML|parameter name=\"command\">ls -la</|DSML|parameter>",
+            "</|DSML|invoke>",
+        );
+        let calls = parse_invokes(body).expect("parses");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "read");
+        assert_eq!(calls[0].1["path"], json!("a.rs"));
+        assert_eq!(calls[1].0, "bash");
+        assert_eq!(calls[1].1["command"], json!("ls -la"));
+    }
+
+    #[test]
+    fn parse_dsml_invokes_string_false_decodes_json_or_falls_back() {
+        let body = concat!(
+            "<|DSML|invoke name=\"edit\">",
+            "<|DSML|parameter name=\"count\" string=\"false\"> 42 </|DSML|parameter>",
+            "<|DSML|parameter name=\"obj\" string=\"false\">{bad</|DSML|parameter>",
+            "</|DSML|invoke>",
+        );
+        let calls = parse_invokes(body).expect("parses");
+        assert_eq!(calls.len(), 1);
+        // Valid JSON (after trim) stays typed; invalid JSON falls back to the
+        // trimmed raw string.
+        assert!(calls[0].1["count"].is_number());
+        assert_eq!(calls[0].1["count"], json!(42));
+        assert_eq!(calls[0].1["obj"], json!("{bad"));
+    }
+
+    #[test]
+    fn parse_dsml_invokes_string_param_keeps_surrounding_whitespace() {
+        let body = concat!(
+            "<|DSML|invoke name=\"grep\">",
+            "<|DSML|parameter name=\"q\">  padded  </|DSML|parameter>",
+            "</|DSML|invoke>",
+        );
+        let calls = parse_invokes(body).expect("parses");
+        // Without string="false" the raw value is kept verbatim, untrimmed.
+        assert_eq!(calls[0].1["q"], json!("  padded  "));
+    }
+
+    #[test]
+    fn parse_dsml_invokes_skips_invoke_with_empty_name() {
+        let body = concat!(
+            "<|DSML|invoke name=\"\">",
+            "<|DSML|parameter name=\"x\">1</|DSML|parameter>",
+            "</|DSML|invoke>",
+            "<|DSML|invoke name=\"real\"></|DSML|invoke>",
+        );
+        let calls = parse_invokes(body).expect("parses");
+        // The nameless invoke is dropped, not emitted as an empty-name call.
+        assert_eq!(calls, vec![("real".to_string(), json!({}))]);
+    }
+
+    #[test]
+    fn parse_dsml_invokes_unclosed_invoke_still_yields_its_call() {
+        // A missing </|DSML|invoke> makes the body run to end-of-text; the
+        // call is still lifted out with its closed parameters.
+        let body = concat!(
+            "<|DSML|invoke name=\"read\">",
+            "<|DSML|parameter name=\"path\">a.rs</|DSML|parameter>",
+        );
+        let calls = parse_invokes(body).expect("parses");
+        assert_eq!(calls, vec![("read".to_string(), json!({"path": "a.rs"}))]);
+    }
+
+    #[test]
+    fn parse_dsml_invokes_name_without_closing_quote_is_none() {
+        // No closing quote after the name...
+        assert!(parse_invokes("<|DSML|invoke name=\"read").is_none());
+        // ...and a closed name whose header never sees its `>`.
+        assert!(parse_invokes("<|DSML|invoke name=\"read\"").is_none());
+    }
+
+    #[test]
+    fn parse_dsml_invokes_body_without_invokes_is_some_empty() {
+        assert_eq!(parse_invokes("just prose, no markup"), Some(Vec::new()));
+    }
+
     // ── TASK-53: mixed-turn DSML salvage (structured calls + leaked text) ──
 
     // A leaker turn that made a structured call AND leaked a DIFFERENT call as
