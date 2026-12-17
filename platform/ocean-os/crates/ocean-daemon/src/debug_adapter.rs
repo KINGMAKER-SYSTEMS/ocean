@@ -626,4 +626,114 @@ respond(disconnect)
         assert_eq!(state.debug_adapters.slot.available_permits(), 1);
         assert!(stalled.path().join("disconnected").exists());
     }
+
+    fn profile_json(name: &str) -> String {
+        format!(
+            r#"{{"name":"{name}","adapter_id":"fixture","executable":"/usr/bin/python3","cwd":"/tmp","operation":"launch","target":{{"k":"v"}}}}"#
+        )
+    }
+
+    fn parse_with(edit: impl Fn(&str) -> String) -> Option<Adapters> {
+        Adapters::parse(&format!("[{}]", edit(&profile_json("one"))))
+    }
+
+    #[test]
+    fn valid_name_enforces_length_and_charset_boundaries() {
+        assert!(valid_name("a"));
+        assert!(valid_name("Az09_-"));
+        assert!(valid_name(&"a".repeat(64)));
+        assert!(!valid_name(""));
+        assert!(!valid_name(&"a".repeat(65)));
+        for bad in ["a b", "a.b", "a/b", "a\\b", "é", "a\u{e9}", "日本", "a\n"] {
+            assert!(!valid_name(bad), "{bad:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn parse_accepts_valid_lists_and_empty_array() {
+        assert_eq!(Adapters::parse("[]").unwrap().profiles.len(), 0);
+        let raw = format!("[{},{}]", profile_json("one"), profile_json("two"));
+        let adapters = Adapters::parse(&raw).unwrap();
+        assert_eq!(adapters.profiles.len(), 2);
+        assert!(adapters.profiles.contains_key("one"));
+        assert!(adapters.profiles.contains_key("two"));
+        let max = (0..MAX_PROFILES)
+            .map(|i| profile_json(&format!("p{i}")))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(
+            Adapters::parse(&format!("[{max}]")).unwrap().profiles.len(),
+            MAX_PROFILES
+        );
+    }
+
+    #[test]
+    fn parse_rejects_invalid_json_and_oversize_config() {
+        assert!(Adapters::parse("").is_none());
+        assert!(Adapters::parse("not json").is_none());
+        assert!(Adapters::parse("{}").is_none());
+        assert!(Adapters::parse("[{").is_none());
+        // Unknown fields are denied.
+        assert!(parse_with(|p| p.replace(r#""operation""#, r#""extra":1,"operation""#)).is_none());
+        // Valid JSON, but longer than MAX_CONFIG.
+        let padded = format!("[]{}", " ".repeat(MAX_CONFIG));
+        assert!(padded.len() > MAX_CONFIG);
+        assert!(Adapters::parse(&padded).is_none());
+        // Exactly MAX_CONFIG bytes is still accepted.
+        let exact = format!("[]{}", " ".repeat(MAX_CONFIG - 2));
+        assert_eq!(exact.len(), MAX_CONFIG);
+        assert!(Adapters::parse(&exact).is_some());
+    }
+
+    #[test]
+    fn parse_rejects_too_many_profiles() {
+        let many = (0..=MAX_PROFILES)
+            .map(|i| profile_json(&format!("p{i}")))
+            .collect::<Vec<_>>()
+            .join(",");
+        let raw = format!("[{many}]");
+        assert!(raw.len() <= MAX_CONFIG);
+        assert!(Adapters::parse(&raw).is_none());
+    }
+
+    #[test]
+    fn parse_rejects_bad_names_and_adapter_ids() {
+        let long = "a".repeat(65);
+        for bad in [
+            "",
+            "has space",
+            "dot.name",
+            "slash/name",
+            "é",
+            long.as_str(),
+        ] {
+            assert!(
+                Adapters::parse(&format!("[{}]", profile_json(bad))).is_none(),
+                "name {bad:?} must be rejected"
+            );
+            assert!(
+                parse_with(|p| p.replace(
+                    r#""adapter_id":"fixture""#,
+                    &format!(r#""adapter_id":"{bad}""#)
+                ))
+                .is_none(),
+                "adapter_id {bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_rejects_relative_paths_and_empty_target() {
+        assert!(parse_with(|p| p.replace("/usr/bin/python3", "python3")).is_none());
+        assert!(parse_with(|p| p.replace("/usr/bin/python3", "./bin/python3")).is_none());
+        assert!(parse_with(|p| p.replace(r#""cwd":"/tmp""#, r#""cwd":"tmp""#)).is_none());
+        assert!(parse_with(|p| p.replace(r#""cwd":"/tmp""#, r#""cwd":"""#)).is_none());
+        assert!(parse_with(|p| p.replace(r#"{"k":"v"}"#, "{}")).is_none());
+    }
+
+    #[test]
+    fn parse_rejects_duplicate_profile_names() {
+        let raw = format!("[{},{}]", profile_json("dup"), profile_json("dup"));
+        assert!(Adapters::parse(&raw).is_none());
+    }
 }
