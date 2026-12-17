@@ -1411,4 +1411,59 @@ export enum Mode { Open, Closed }
         assert_eq!(base_type_name("Foo"), "Foo");
         assert_eq!(base_type_name(" a::B<C<D>> "), "B");
     }
+
+    /// One scope level: every name it answers to (an impl: implementor AND trait).
+    fn lv(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn scope_matches_empty_qual_matches_empty_and_nested_scopes() {
+        // An unqualified anchor matches anywhere — including an empty scope.
+        let empty: Vec<Vec<String>> = vec![];
+        assert!(scope_matches(&empty, &[]));
+        let nested = vec![lv(&["m"]), lv(&["Foo"])];
+        assert!(scope_matches(&nested, &[]));
+    }
+
+    #[test]
+    fn scope_matches_anchors_on_the_innermost_suffix_not_prefix() {
+        // `Foo` is the innermost level → matches.
+        let scope = vec![lv(&["m"]), lv(&["Foo"])];
+        assert!(scope_matches(&scope, &["Foo"]));
+        // Same names, but `Foo` is now the outermost level: a prefix match
+        // would wrongly accept; the rule is suffix-only.
+        let reversed = vec![lv(&["Foo"]), lv(&["m"])];
+        assert!(!scope_matches(&reversed, &["Foo"]));
+    }
+
+    #[test]
+    fn scope_matches_rejects_qual_longer_than_scope() {
+        let scope = vec![lv(&["Foo"])];
+        assert!(!scope_matches(&scope, &["m", "Foo"]));
+    }
+
+    #[test]
+    fn scope_matches_impl_level_matches_either_of_its_names() {
+        // An impl scope level carries implementor AND trait; either anchors.
+        let scope = vec![lv(&["m"]), lv(&["Impl", "Trait"])];
+        assert!(scope_matches(&scope, &["Impl"]));
+        assert!(scope_matches(&scope, &["Trait"]));
+        assert!(!scope_matches(&scope, &["Unrelated"]));
+    }
+
+    #[test]
+    fn scope_matches_multi_part_qual_needs_every_level_in_order() {
+        let scope = vec![lv(&["m"]), lv(&["Foo"])];
+        assert!(scope_matches(&scope, &["m", "Foo"]));
+        // Both names present but reversed: not the innermost suffix.
+        let reversed = vec![lv(&["Foo"]), lv(&["m"])];
+        assert!(!scope_matches(&reversed, &["m", "Foo"]));
+        // Inner level matches but the outer one does not.
+        let outer_gap = vec![lv(&["x"]), lv(&["Foo"])];
+        assert!(!scope_matches(&outer_gap, &["m", "Foo"]));
+        // Deeper scope: the qual still matches as the innermost suffix.
+        let deep = vec![lv(&["outer"]), lv(&["m"]), lv(&["Foo"])];
+        assert!(scope_matches(&deep, &["m", "Foo"]));
+    }
 }
