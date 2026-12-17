@@ -254,6 +254,17 @@ mod tests {
     }
 
     #[test]
+    fn first_non_empty_picks_first_trimmed_candidate_else_fallback() {
+        // Ordered by preference: the first candidate with non-blank content wins.
+        assert_eq!(first_non_empty(&["alice", "bob"]), "alice");
+        // Blank candidates are skipped, and the winner is returned trimmed.
+        assert_eq!(first_non_empty(&["", "  ", " bob "]), "bob");
+        // All blank (or no candidates at all) falls back to the surface default.
+        assert_eq!(first_non_empty(&["", "  "]), "web-surface");
+        assert_eq!(first_non_empty(&[]), "web-surface");
+    }
+
+    #[test]
     fn minted_token_is_verifiable_and_room_scoped() {
         let cfg = config();
         let req = LiveKitTokenRequest {
