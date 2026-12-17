@@ -330,6 +330,40 @@ mod tests {
     }
 
     #[test]
+    fn thread_root_for_returns_only_the_selected_top_level_message() {
+        let root = test_msg(2, "selected root", None);
+        let msgs = [
+            test_msg(1, "other root", None),
+            root.clone(),
+            test_msg(3, "reply", Some(2)),
+        ];
+
+        assert_eq!(thread_root_for(&msgs, None), None);
+        assert_eq!(thread_root_for(&msgs, Some(2)), Some(root));
+        assert_eq!(thread_root_for(&msgs, Some(3)), None);
+        assert_eq!(thread_root_for(&msgs, Some(4)), None);
+        assert_eq!(thread_root_for(&[], Some(2)), None);
+    }
+
+    #[test]
+    fn should_show_thread_button_only_for_top_level_messages() {
+        let root = test_msg(1, "root", None);
+        let reply = test_msg(2, "reply", Some(1));
+        assert!(should_show_thread_button(&root));
+        assert!(!should_show_thread_button(&reply));
+
+        let mut entry = test_msg(3, "not a message", None);
+        for kind in [
+            RoomMessageKind::ParticipantJoined,
+            RoomMessageKind::ParticipantLeft,
+            RoomMessageKind::System,
+        ] {
+            entry.kind = kind;
+            assert!(!should_show_thread_button(&entry), "kind: {:?}", entry.kind);
+        }
+    }
+
+    #[test]
     fn sync_thread_selection_clears_on_room_close_or_missing_root() {
         let transcript = vec![test_msg(1, "root 1", None), test_msg(2, "reply", Some(1))];
         assert_eq!(
