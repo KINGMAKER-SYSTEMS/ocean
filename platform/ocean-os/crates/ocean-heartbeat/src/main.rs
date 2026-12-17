@@ -920,6 +920,20 @@ mod tests {
     }
 
     #[test]
+    fn xml_escape_escapes_all_five_entities_ampersand_first() {
+        assert_eq!(xml_escape("plain/path"), "plain/path");
+        assert_eq!(xml_escape("a&b"), "a&amp;b");
+        assert_eq!(xml_escape("<x>"), "&lt;x&gt;");
+        assert_eq!(xml_escape("\"q\""), "&quot;q&quot;");
+        assert_eq!(xml_escape("it's"), "it&apos;s");
+        // `&` must be replaced before the entities whose names it introduces,
+        // so pre-escaped text is never double-decoded.
+        assert_eq!(xml_escape("&lt;"), "&amp;lt;");
+        assert_eq!(xml_escape("http://h:1/?a=1&b=2"), "http://h:1/?a=1&amp;b=2");
+        assert_eq!(xml_escape("ü&"), "ü&amp;");
+    }
+
+    #[test]
     fn launchd_plist_escapes_xml_values() {
         let plist = launchd_plist(
             "dev.ocean.r&d<heartbeat>",
