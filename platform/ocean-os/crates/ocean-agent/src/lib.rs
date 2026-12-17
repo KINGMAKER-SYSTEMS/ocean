@@ -16207,6 +16207,33 @@ done
             "same-workspace bind must refresh cwd to the latest launch directory"
         );
     }
+
+    #[test]
+    fn strip_data_url_prefix_returns_body_of_base64_data_url() {
+        assert_eq!(strip_data_url_prefix("data:image/png;base64,AAAA"), "AAAA");
+        assert_eq!(strip_data_url_prefix("data:;base64,"), "");
+    }
+
+    #[test]
+    fn strip_data_url_prefix_leaves_plain_base64_unchanged() {
+        assert_eq!(strip_data_url_prefix("AAAA"), "AAAA");
+    }
+
+    #[test]
+    fn strip_data_url_prefix_leaves_non_base64_data_url_unchanged() {
+        assert_eq!(
+            strip_data_url_prefix("data:text/plain,hello"),
+            "data:text/plain,hello"
+        );
+    }
+
+    #[test]
+    fn strip_data_url_prefix_leaves_non_data_string_containing_base64_unchanged() {
+        assert_eq!(
+            strip_data_url_prefix("image/png;base64,AAAA"),
+            "image/png;base64,AAAA"
+        );
+    }
 }
 
 pub mod project_command;

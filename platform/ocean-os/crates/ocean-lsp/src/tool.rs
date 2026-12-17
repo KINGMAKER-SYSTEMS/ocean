@@ -647,6 +647,108 @@ mod tests {
     }
 
     #[test]
+    fn render_hover_extracts_contents_from_all_shapes() {
+        // MarkedString: bare string.
+        assert_eq!(render_hover(&json!({ "contents": "plain" })), "plain");
+        // HoverContents object: only `value` is kept.
+        assert_eq!(
+            render_hover(&json!({ "contents": { "kind": "markdown", "value": "md" } })),
+            "md"
+        );
+        // MarkedString array: strings and objects join line-wise.
+        assert_eq!(
+            render_hover(&json!({ "contents": ["a", { "value": "b" }] })),
+            "a\nb"
+        );
+    }
+
+    #[test]
+    fn render_hover_reports_blank_or_missing_contents() {
+        assert_eq!(render_hover(&json!({})), "(no hover info)");
+        assert_eq!(
+            render_hover(&json!({ "contents": null })),
+            "(no hover info)"
+        );
+        assert_eq!(
+            render_hover(&json!({ "contents": " \n\t" })),
+            "(no hover info)"
+        );
+    }
+
+    #[test]
+    fn render_hover_truncates_long_text_on_a_char_boundary() {
+        // Plain ASCII is cut at exactly 4000 bytes.
+        let ascii = "a".repeat(5000);
+        let expected = format!("{}…", "a".repeat(4000));
+        assert_eq!(render_hover(&json!({ "contents": ascii })), expected);
+
+        // Byte 4000 falls inside the two-byte 'é'; the cut must back up to
+        // the previous char boundary instead of slicing mid-char.
+        let multibyte = format!("{}é…", "a".repeat(3999));
+        assert_eq!(multibyte.len(), 4004);
+        assert!(!multibyte.is_char_boundary(4000));
+        let expected = format!("{}…", "a".repeat(3999));
+        assert_eq!(render_hover(&json!({ "contents": multibyte })), expected);
+    }
+
+    #[test]
+    fn render_symbols_renders_kind_name_and_location() {
+        // Non-array results and an empty array report no results.
+        assert_eq!(render_symbols(&Value::Null), "(no results)");
+        assert_eq!(render_symbols(&json!({ "foo": "bar" })), "(no results)");
+        assert_eq!(render_symbols(&json!([])), "(no results)");
+
+        assert_eq!(
+            render_symbols(&json!([{
+                "name": "foo",
+                "kind": 12,
+                "location": {
+                    "uri": "file:///w/a.rs",
+                    "range": { "start": { "line": 4, "character": 0 } }
+                }
+            }])),
+            "function\tfoo\t/w/a.rs:5\n"
+        );
+
+        // kind 0, an unknown kind and a missing kind all render "?"; so does
+        // a missing name, and a missing location leaves the column empty.
+        let loc = || json!({ "uri": "file:///w/a.rs", "range": { "start": { "line": 0, "character": 0 } } });
+        assert_eq!(
+            render_symbols(&json!([
+                { "name": "a", "kind": 0, "location": loc() },
+                { "name": "b", "kind": 99, "location": loc() },
+                { "name": "c", "location": loc() },
+                { "kind": 12, "location": loc() },
+                { "name": "d", "kind": 12 }
+            ])),
+            concat!(
+                "?\ta\t/w/a.rs:1\n",
+                "?\tb\t/w/a.rs:1\n",
+                "?\tc\t/w/a.rs:1\n",
+                "function\t?\t/w/a.rs:1\n",
+                "function\td\t\n"
+            )
+        );
+    }
+
+    #[test]
+    fn render_symbols_caps_rows_at_fifty() {
+        let sym = |name: String| {
+            json!({
+                "name": name,
+                "kind": 12,
+                "location": { "uri": "file:///w/a.rs", "range": { "start": { "line": 0 } } }
+            })
+        };
+        let many: Vec<Value> = (0..51).map(|i| sym(format!("s{}", i))).collect();
+        let expected = (0..50)
+            .map(|i| format!("function\ts{}\t/w/a.rs:1\n", i))
+            .chain(std::iter::once("[+1 more]\n".to_string()))
+            .collect::<String>();
+        assert_eq!(render_symbols(&Value::Array(many)), expected);
+    }
+
+    #[test]
     fn workspace_edit_shapes_are_collected() {
         let changes = json!({ "changes": { "file:///w/a.rs": [
             { "range": { "start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 6} }, "newText": "bar" }

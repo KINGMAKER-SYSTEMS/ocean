@@ -750,4 +750,21 @@ mod tests {
         );
         daemon.request(Method::POST, &format!("/v1/requests/{request_id}/cancel"));
     }
+
+    #[test]
+    fn parse_session_id_accepts_uuid_and_rejects_garbage() {
+        // ACP session ids ARE daemon UUIDs; a parse failure must say so in the
+        // error message rather than surfacing uuid's bare "invalid character".
+        let raw = "11111111-1111-4111-8111-111111111111";
+        assert_eq!(
+            parse_session_id(raw).unwrap(),
+            uuid::Uuid::parse_str(raw).unwrap()
+        );
+
+        let error = parse_session_id("not-a-uuid").unwrap_err();
+        assert!(
+            error.to_string().contains("invalid session id"),
+            "unexpected error: {error}"
+        );
+    }
 }

@@ -161,4 +161,62 @@ mod tests {
         let task = detect(&fin("I'll call them back. Then we grab lunch.")).unwrap();
         assert_eq!(task.title, "I'll call them back.");
     }
+
+    #[test]
+    fn summarize_cuts_at_first_period() {
+        assert_eq!(
+            summarize_title("Send the deck. Then call."),
+            "Send the deck."
+        );
+    }
+
+    #[test]
+    fn summarize_cuts_at_question_mark() {
+        assert_eq!(summarize_title("Ready? yes"), "Ready?");
+    }
+
+    #[test]
+    fn summarize_cuts_at_exclamation() {
+        assert_eq!(summarize_title("Send it now! Later."), "Send it now!");
+    }
+
+    #[test]
+    fn summarize_without_terminator_keeps_trimmed_text() {
+        assert_eq!(
+            summarize_title("  no terminator here  "),
+            "no terminator here"
+        );
+    }
+
+    #[test]
+    fn summarize_trims_whitespace_around_first_sentence() {
+        assert_eq!(
+            summarize_title("  Send the deck.  Then call.  "),
+            "Send the deck."
+        );
+    }
+
+    #[test]
+    fn summarize_keeps_exactly_80_chars() {
+        let exact = "a".repeat(80);
+        assert_eq!(summarize_title(&exact), exact);
+    }
+
+    #[test]
+    fn summarize_truncates_81_chars_to_79_plus_ellipsis() {
+        let out = summarize_title(&"b".repeat(81));
+        assert_eq!(out.chars().count(), 80);
+        assert_eq!(out, "b".repeat(79) + "…");
+    }
+
+    #[test]
+    fn summarize_truncates_multibyte_without_panic() {
+        let out = summarize_title(&"é".repeat(100));
+        assert_eq!(out.chars().count(), 80);
+        assert!(out.ends_with('…'));
+
+        let emoji = summarize_title(&"😀".repeat(100));
+        assert_eq!(emoji.chars().count(), 80);
+        assert!(emoji.ends_with('…'));
+    }
 }
