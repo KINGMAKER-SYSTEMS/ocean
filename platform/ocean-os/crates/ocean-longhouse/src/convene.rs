@@ -3719,4 +3719,42 @@ mod tests {
             "Debug must never print the real token"
         );
     }
+
+    fn workers_in_groups(groups: &[&str]) -> Vec<Worker<ScriptedHandle>> {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        groups
+            .iter()
+            .enumerate()
+            .map(|(i, group)| Worker {
+                agent_id: uid(i as u8 + 1),
+                handle: ScriptedHandle::new(&format!("w{i}"), group, [], &calls),
+                role: AgentRole::Courier,
+                label: format!("w{i}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn independence_first_order_all_distinct_keeps_input_order() {
+        let workers = workers_in_groups(&["a", "b", "c"]);
+        assert_eq!(independence_first_order(&workers), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn independence_first_order_moves_replicas_after_every_group() {
+        let workers = workers_in_groups(&["a", "a", "b", "a", "c"]);
+        assert_eq!(independence_first_order(&workers), vec![0, 2, 4, 1, 3]);
+    }
+
+    #[test]
+    fn independence_first_order_all_replicas_keeps_input_order() {
+        let workers = workers_in_groups(&["a", "a", "a"]);
+        assert_eq!(independence_first_order(&workers), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn independence_first_order_empty_is_empty() {
+        let workers = workers_in_groups(&[]);
+        assert_eq!(independence_first_order(&workers), Vec::<usize>::new());
+    }
 }
