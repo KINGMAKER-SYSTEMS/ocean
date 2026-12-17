@@ -198,7 +198,16 @@ pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
 
 #[cfg(test)]
 mod paste_tests {
-    use super::{paste_bytes, resolve_shell};
+    use super::{key_to_bytes, paste_bytes, resolve_shell};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn key(code: KeyCode, mods: KeyModifiers) -> Vec<u8> {
+        key_to_bytes(KeyEvent::new(code, mods))
+    }
+
+    fn plain(code: KeyCode) -> Vec<u8> {
+        key(code, KeyModifiers::NONE)
+    }
 
     #[test]
     fn shell_falls_back_to_bin_sh_when_env_unset() {
@@ -219,5 +228,60 @@ mod paste_tests {
     fn bracketed_paste_wraps_text_verbatim() {
         let got = paste_bytes("x\ny", true);
         assert_eq!(got, b"\x1b[200~x\ny\x1b[201~".to_vec());
+    }
+
+    #[test]
+    fn plain_char_is_its_byte() {
+        assert_eq!(plain(KeyCode::Char('a')), b"a".to_vec());
+    }
+
+    #[test]
+    fn multibyte_char_is_utf8() {
+        assert_eq!(plain(KeyCode::Char('é')), "é".as_bytes().to_vec());
+        assert_eq!(plain(KeyCode::Char('é')), vec![0xc3, 0xa9]);
+    }
+
+    #[test]
+    fn ctrl_letters_map_to_control_codes() {
+        assert_eq!(key(KeyCode::Char('c'), KeyModifiers::CONTROL), vec![0x03]);
+        assert_eq!(key(KeyCode::Char('C'), KeyModifiers::CONTROL), vec![0x03]);
+        assert_eq!(key(KeyCode::Char('['), KeyModifiers::CONTROL), vec![0x1b]);
+    }
+
+    #[test]
+    fn alt_char_is_esc_prefixed() {
+        assert_eq!(key(KeyCode::Char('x'), KeyModifiers::ALT), vec![0x1b, b'x']);
+    }
+
+    #[test]
+    fn control_keys_encode_as_single_bytes() {
+        assert_eq!(plain(KeyCode::Enter), b"\r".to_vec());
+        assert_eq!(plain(KeyCode::Backspace), vec![0x7f]);
+        assert_eq!(plain(KeyCode::Tab), b"\t".to_vec());
+        assert_eq!(plain(KeyCode::Esc), vec![0x1b]);
+    }
+
+    #[test]
+    fn named_keys_encode_as_escape_sequences() {
+        let cases: [(KeyCode, &[u8]); 10] = [
+            (KeyCode::BackTab, b"\x1b[Z"),
+            (KeyCode::Up, b"\x1b[A"),
+            (KeyCode::Down, b"\x1b[B"),
+            (KeyCode::Right, b"\x1b[C"),
+            (KeyCode::Left, b"\x1b[D"),
+            (KeyCode::Home, b"\x1b[H"),
+            (KeyCode::End, b"\x1b[F"),
+            (KeyCode::PageUp, b"\x1b[5~"),
+            (KeyCode::PageDown, b"\x1b[6~"),
+            (KeyCode::Delete, b"\x1b[3~"),
+        ];
+        for (code, want) in cases {
+            assert_eq!(plain(code), want.to_vec(), "{code:?}");
+        }
+    }
+
+    #[test]
+    fn unmapped_key_is_empty() {
+        assert!(plain(KeyCode::F(1)).is_empty());
     }
 }
