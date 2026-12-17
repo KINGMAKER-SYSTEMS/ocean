@@ -102,6 +102,29 @@ fn retention_prunes_old_events_but_keeps_a_live_executions_history() {
     assert_eq!(left, ["live-1", "old-3", "fresh"]);
 }
 
+/// Readers answer 410/reset from `earliest_available_cursor`: 0 on an empty
+/// log, the first cursor once appended, and the first survivor after pruning.
+#[test]
+fn earliest_available_cursor_tracks_the_durable_log() {
+    let d = tempdir().unwrap();
+    let s = ObservatoryStore::open(&d.path().join("obs.db"), RetentionPolicy::default()).unwrap();
+    assert_eq!(s.earliest_available_cursor().unwrap(), Cursor::new(0));
+
+    s.append_event(event_for("old-1", "a", 30, true)).unwrap(); // 1
+    s.append_event(event_for("old-2", "b", 30, true)).unwrap(); // 2
+    s.append_event(event_for("fresh-1", "c", 0, true)).unwrap(); // 3
+    s.append_event(event_for("fresh-2", "d", 0, true)).unwrap(); // 4
+    assert_eq!(s.earliest_available_cursor().unwrap(), Cursor::new(1));
+    assert_eq!(s.retention_boundary().unwrap(), None);
+
+    assert_eq!(s.apply_retention().unwrap(), 2);
+    let boundary = s.retention_boundary().unwrap().expect("pruned boundary");
+    let earliest = s.earliest_available_cursor().unwrap();
+    assert_eq!(boundary, Cursor::new(2));
+    assert_eq!(earliest, Cursor::new(3));
+    assert!(earliest > boundary);
+}
+
 /// Age retention uses the scalar timestamp, not the replay envelope, and
 /// prunes only the contiguous old prefix even when timestamps are out of order.
 #[test]
