@@ -1455,6 +1455,58 @@ exit 17
     }
 
     #[test]
+    fn out_of_credit_detection_is_case_insensitive_and_specific() {
+        assert!(is_out_of_credit("Usage Balance Exhausted"));
+        assert!(is_out_of_credit("HTTP status 402 Payment Required"));
+        assert!(is_out_of_credit(
+            "request failed for run 7: usage balance exhausted, top up"
+        ));
+        assert!(!is_out_of_credit("HTTP status 401 Unauthorized"));
+        assert!(!is_out_of_credit(""));
+        assert!(!is_out_of_credit("usage balance is low"));
+    }
+
+    #[test]
+    fn turn_failure_distinguishes_a_spent_balance_and_never_echoes_the_cli() {
+        let e = turn_failure(
+            "HTTP status 402: Usage Balance Exhausted, secret-run-id",
+            TURN_FAILED,
+        );
+        assert!(matches!(&e, Error::Other(text) if text.as_str() == OUT_OF_CREDIT));
+        assert!(!e.to_string().contains("secret-run-id"));
+
+        let e = turn_failure(
+            "CLI exited: socket timeout, secret-run-id",
+            "native CLI exited unsuccessfully (check CLI login/status)",
+        );
+        assert!(
+            matches!(&e, Error::Other(text) if text == "native CLI exited unsuccessfully (check CLI login/status)")
+        );
+        assert!(!e.to_string().contains("secret-run-id"));
+    }
+
+    #[test]
+    fn permission_args_pin_sandbox_shape_and_always_echo_provider_and_cwd() {
+        let grok = native_cli_permission_args("grok", "/work/dir");
+        assert_eq!(grok["provider"], "grok");
+        assert_eq!(grok["cwd"], "/work/dir");
+        assert_eq!(grok["sandbox"], GROK_SANDBOX);
+        assert_eq!(
+            grok["scope"],
+            "native tools including shell, inside a kernel sandbox that writes only the working directory, temp dirs and ~/.grok"
+        );
+
+        let cursor = native_cli_permission_args("cursor", "/work/dir");
+        assert_eq!(cursor["provider"], "cursor");
+        assert_eq!(cursor["cwd"], "/work/dir");
+        assert!(cursor.get("sandbox").is_none());
+        assert_eq!(
+            cursor["scope"],
+            "native tools including shell, writes and configured MCP servers"
+        );
+    }
+
+    #[test]
     fn cursor_snapshot_after_deltas_prefers_terminal_result() {
         let mut p = Parser {
             cursor: true,
