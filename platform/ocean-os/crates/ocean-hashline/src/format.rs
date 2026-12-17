@@ -169,3 +169,166 @@ impl fmt::Display for Patch {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(l: &[&str]) -> Vec<String> {
+        l.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn format_header_plain_path() {
+        assert_eq!(format_header("src/foo.rs", "1A2B"), "[src/foo.rs#1A2B]");
+    }
+
+    #[test]
+    fn format_header_path_with_spaces_is_not_quoted_or_escaped() {
+        assert_eq!(
+            format_header("my dir/some file.rs", "FFFF"),
+            "[my dir/some file.rs#FFFF]"
+        );
+    }
+
+    #[test]
+    fn anchor_span_for_anchored_ops() {
+        let swap = Op::Swap {
+            start: 5,
+            end: 7,
+            body: vec![],
+        };
+        assert_eq!(swap.anchor_span(), Some((5, 7)));
+        let del = Op::Del { start: 3, end: 3 };
+        assert_eq!(del.anchor_span(), Some((3, 3)));
+        let pre = Op::Ins {
+            pos: InsertPos::Pre(9),
+            body: vec![],
+        };
+        assert_eq!(pre.anchor_span(), Some((9, 9)));
+        let post = Op::Ins {
+            pos: InsertPos::Post(12),
+            body: vec![],
+        };
+        assert_eq!(post.anchor_span(), Some((12, 12)));
+    }
+
+    #[test]
+    fn anchor_span_is_none_without_anchor() {
+        for pos in [InsertPos::Head, InsertPos::Tail] {
+            let op = Op::Ins {
+                pos,
+                body: lines(&["x"]),
+            };
+            assert_eq!(op.anchor_span(), None);
+        }
+    }
+
+    #[test]
+    fn display_op_swap_single_line_and_range() {
+        let single = Op::Swap {
+            start: 4,
+            end: 4,
+            body: lines(&["a", "b"]),
+        };
+        assert_eq!(single.to_string(), "SWAP 4:\n+a\n+b\n");
+        let range = Op::Swap {
+            start: 5,
+            end: 7,
+            body: lines(&["new"]),
+        };
+        assert_eq!(range.to_string(), "SWAP 5.=7:\n+new\n");
+    }
+
+    #[test]
+    fn display_op_del_single_line_and_range() {
+        assert_eq!(Op::Del { start: 10, end: 10 }.to_string(), "DEL 10\n");
+        assert_eq!(Op::Del { start: 2, end: 6 }.to_string(), "DEL 2.=6\n");
+    }
+
+    #[test]
+    fn display_op_ins_each_position() {
+        let ins = |pos| Op::Ins {
+            pos,
+            body: lines(&["l1", "l2"]),
+        };
+        assert_eq!(ins(InsertPos::Pre(3)).to_string(), "INS.PRE 3:\n+l1\n+l2\n");
+        assert_eq!(
+            ins(InsertPos::Post(12)).to_string(),
+            "INS.POST 12:\n+l1\n+l2\n"
+        );
+        assert_eq!(ins(InsertPos::Head).to_string(), "INS.HEAD:\n+l1\n+l2\n");
+        assert_eq!(ins(InsertPos::Tail).to_string(), "INS.TAIL:\n+l1\n+l2\n");
+    }
+
+    #[test]
+    fn display_op_preserves_empty_and_sigil_prefixed_body_lines() {
+        let op = Op::Ins {
+            pos: InsertPos::Head,
+            body: lines(&["", "+x"]),
+        };
+        assert_eq!(op.to_string(), "INS.HEAD:\n+\n++x\n");
+        let empty = Op::Swap {
+            start: 1,
+            end: 1,
+            body: vec![],
+        };
+        assert_eq!(empty.to_string(), "SWAP 1:\n");
+    }
+
+    #[test]
+    fn display_section_header_then_ops() {
+        let section = Section {
+            path: "a b.rs".to_string(),
+            expected_hash: "1A2B".to_string(),
+            ops: vec![
+                Op::Swap {
+                    start: 5,
+                    end: 7,
+                    body: lines(&["r1", "r2"]),
+                },
+                Op::Del { start: 10, end: 10 },
+                Op::Ins {
+                    pos: InsertPos::Post(12),
+                    body: lines(&["tail"]),
+                },
+            ],
+        };
+        assert_eq!(
+            section.to_string(),
+            "[a b.rs#1A2B]\nSWAP 5.=7:\n+r1\n+r2\nDEL 10\nINS.POST 12:\n+tail\n"
+        );
+        let no_ops = Section {
+            path: "x.rs".to_string(),
+            expected_hash: "0000".to_string(),
+            ops: vec![],
+        };
+        assert_eq!(no_ops.to_string(), "[x.rs#0000]\n");
+    }
+
+    #[test]
+    fn display_patch_concatenates_sections_and_empty_is_blank() {
+        let patch = Patch {
+            sections: vec![
+                Section {
+                    path: "a.rs".to_string(),
+                    expected_hash: "AAAA".to_string(),
+                    ops: vec![Op::Del { start: 1, end: 2 }],
+                },
+                Section {
+                    path: "b.rs".to_string(),
+                    expected_hash: "BBBB".to_string(),
+                    ops: vec![Op::Ins {
+                        pos: InsertPos::Tail,
+                        body: lines(&["z"]),
+                    }],
+                },
+            ],
+        };
+        assert_eq!(
+            patch.to_string(),
+            "[a.rs#AAAA]\nDEL 1.=2\n[b.rs#BBBB]\nINS.TAIL:\n+z\n"
+        );
+        assert_eq!(Patch { sections: vec![] }.to_string(), "");
+    }
+}

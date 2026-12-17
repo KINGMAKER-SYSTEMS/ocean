@@ -478,7 +478,7 @@ fn hugging_face_repo(tag: &str) -> Option<&str> {
 fn looks_like_quant(variant: &str) -> bool {
     let compact = variant.to_ascii_lowercase().replace(['-', '_'], "");
     let compact = compact.strip_suffix("mtp").unwrap_or(&compact);
-    let quant = compact.strip_prefix('o').unwrap_or(&compact);
+    let quant = compact.strip_prefix('o').unwrap_or(compact);
     let digits_then = |prefix: &str, suffixes: &[&str]| {
         quant.strip_prefix(prefix).is_some_and(|rest| {
             let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
@@ -3204,7 +3204,7 @@ fn resolve_model_selection_inner(env: &ProviderEnv) -> Result<ModelSelection, Pr
         // Codex catalog (live 2026-11-13) serves the 6.1 generation at 500k.
         "gpt-6.1-sol" | "gpt-6.1-terra" | "gpt-6-1-sol" | "gpt-6-1-terra" => Ok(model_selection(
             ProviderId::OpenAiCodex,
-            &model.replace("gpt-6-1-", "gpt-6.1-"),
+            model.replace("gpt-6-1-", "gpt-6.1-"),
             CODEX_BASE_URL,
             500_000,
             128_000,
@@ -3496,7 +3496,7 @@ fn resolve_model_selection_inner(env: &ProviderEnv) -> Result<ModelSelection, Pr
         | "kimi-k3.1-pro-highspeed"
         | "kimi-k3-1-pro-highspeed" => Ok(model_selection(
             ProviderId::Kimi,
-            &model.replace("kimi-k3-1-", "kimi-k3.1-"),
+            model.replace("kimi-k3-1-", "kimi-k3.1-"),
             MOONSHOT_BASE_URL,
             KIMI_K3_CONTEXT_WINDOW,
             KIMI_MAX_OUTPUT_TOKENS,
@@ -3554,7 +3554,7 @@ fn resolve_model_selection_inner(env: &ProviderEnv) -> Result<ModelSelection, Pr
         "glm-5.1" | "glm-5-1" | "glm-5" | "glm-5-turbo" | "glm-4.5-air" | "glm-4-5-air" => {
             Ok(model_selection(
                 ProviderId::Glm,
-                &model
+                model
                     .replace("glm-5-1", "glm-5.1")
                     .replace("glm-4-5-air", "glm-4.5-air"),
                 glm_base_url(env),
