@@ -3782,4 +3782,67 @@ mod tests {
         assert!(chunk.usage.is_none());
         assert!(chunk.error.is_none());
     }
+
+    // Issue #1421: pin the ThinkingLevel -> reasoning_effort ladders and the
+    // reasoning-family detector, so a silent edit cannot send a provider the
+    // wrong effort or route reasoning parameters to a non-reasoning model.
+    #[test]
+    fn openai_reasoning_effort_maps_every_thinking_level() {
+        // OpenAI only understands minimal|low|medium|high; Xhigh and Max fold
+        // into "high", and Off sends no effort at all.
+        for (level, effort) in [
+            (ThinkingLevel::Off, None),
+            (ThinkingLevel::Minimal, Some("minimal")),
+            (ThinkingLevel::Low, Some("low")),
+            (ThinkingLevel::Medium, Some("medium")),
+            (ThinkingLevel::High, Some("high")),
+            (ThinkingLevel::Xhigh, Some("high")),
+            (ThinkingLevel::Max, Some("high")),
+        ] {
+            assert_eq!(
+                openai_reasoning_effort(level),
+                effort,
+                "{level:?} must map to {effort:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn deepseek_reasoning_effort_maps_every_thinking_level() {
+        // DeepSeek accepts only high|max: Minimal..High map up to "high" and
+        // Xhigh/Max map to "max"; Off sends no effort.
+        for (level, effort) in [
+            (ThinkingLevel::Off, None),
+            (ThinkingLevel::Minimal, Some("high")),
+            (ThinkingLevel::Low, Some("high")),
+            (ThinkingLevel::Medium, Some("high")),
+            (ThinkingLevel::High, Some("high")),
+            (ThinkingLevel::Xhigh, Some("max")),
+            (ThinkingLevel::Max, Some("max")),
+        ] {
+            assert_eq!(
+                deepseek_reasoning_effort(level),
+                effort,
+                "{level:?} must map to {effort:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn openai_chat_model_reasons_detects_reasoning_families() {
+        // o-series (o followed by a digit) and gpt-5/gpt-6 and later.
+        for id in ["o1", "o3", "o4-mini", "gpt-5", "gpt-5.1", "gpt-6"] {
+            assert!(
+                openai_chat_model_reasons(id),
+                "{id} is a reasoning model and must be detected"
+            );
+        }
+        // "omni" and bare "o" are not o-series; gpt-4* predates reasoning.
+        for id in ["omni", "o", "gpt-4o", "gpt-4.1", ""] {
+            assert!(
+                !openai_chat_model_reasons(id),
+                "{id:?} is not a reasoning model and must not be detected"
+            );
+        }
+    }
 }
