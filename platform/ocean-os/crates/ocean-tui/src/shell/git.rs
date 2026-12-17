@@ -118,7 +118,12 @@ pub fn parse_hunks(diff: &str) -> HashMap<usize, Mark> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use std::fs;
+
+    fn expect_marks(pairs: &[(usize, Mark)]) -> HashMap<usize, Mark> {
+        pairs.iter().copied().collect()
+    }
 
     #[test]
     fn git_status_poll_does_not_refresh_the_index() {
@@ -172,5 +177,115 @@ mod tests {
         assert_eq!(git_status.dirty, 1);
         assert_eq!(index_before, index_after_poll);
         assert_ne!(index_before, index_after_plain_status);
+    }
+
+    #[test]
+    fn parse_hunks_marks_added_lines() {
+        let diff = r#"diff --git a/notes.txt b/notes.txt
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/notes.txt
+@@ -0,0 +1,3 @@
++alpha
++beta
++gamma
+"#;
+        assert_eq!(
+            parse_hunks(diff),
+            expect_marks(&[(0, Mark::Added), (1, Mark::Added), (2, Mark::Added)])
+        );
+    }
+
+    #[test]
+    fn parse_hunks_marks_modified_lines() {
+        let diff = r#"diff --git a/src/app.rs b/src/app.rs
+index 1a2b3c4..5d6e7f8 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -5,2 +5,2 @@
+-old line one
+-old line two
++new line one
++new line two
+"#;
+        assert_eq!(
+            parse_hunks(diff),
+            expect_marks(&[(4, Mark::Modified), (5, Mark::Modified)])
+        );
+    }
+
+    #[test]
+    fn parse_hunks_marks_countless_hunk_as_one_modified_line() {
+        let diff = "@@ -7 +7 @@\n+only line\n";
+        assert_eq!(parse_hunks(diff), expect_marks(&[(6, Mark::Modified)]));
+    }
+
+    #[test]
+    fn parse_hunks_marks_the_line_before_a_deleted_hunk() {
+        let diff = r#"diff --git a/src/app.rs b/src/app.rs
+index 1a2b3c4..5d6e7f8 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -10,3 +9,0 @@
+-removed one
+-removed two
+-removed three
+"#;
+        assert_eq!(parse_hunks(diff), expect_marks(&[(8, Mark::Deleted)]));
+    }
+
+    #[test]
+    fn parse_hunks_deletion_with_new_start_zero_does_not_underflow() {
+        // A whole-file deletion reports `+0,0`; the row clamps to 0 instead of
+        // underflowing usize.
+        assert_eq!(
+            parse_hunks("@@ -1,3 +0,0 @@\n-gone"),
+            expect_marks(&[(0, Mark::Deleted)])
+        );
+        assert_eq!(
+            parse_hunks("@@ -1,0 +0,0 @@"),
+            expect_marks(&[(0, Mark::Deleted)])
+        );
+    }
+
+    #[test]
+    fn parse_hunks_ignores_non_hunk_lines() {
+        let diff = r#"diff --git a/a.txt b/a.txt
+index 1234567..89abcde 100644
+--- a/a.txt
++++ b/a.txt
+ unchanged
++added body
+-removed body
+"#;
+        assert_eq!(parse_hunks(diff), expect_marks(&[]));
+    }
+
+    #[test]
+    fn parse_hunks_combines_marks_across_multiple_hunks() {
+        let diff = r#"diff --git a/src/lib.rs b/src/lib.rs
+index 0a1b2c3..4d5e6f7 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -0,0 +1,1 @@
++new line
+@@ -10,2 +10,2 @@
+-old ten
++new ten
+@@ -20,3 +19,0 @@
+-gone one
+-gone two
+-gone three
+"#;
+        assert_eq!(
+            parse_hunks(diff),
+            expect_marks(&[
+                (0, Mark::Added),
+                (9, Mark::Modified),
+                (10, Mark::Modified),
+                (18, Mark::Deleted)
+            ])
+        );
     }
 }
