@@ -1953,6 +1953,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn room_url_rejects_empty_whitespace_and_dot_segments() {
+        let client = DaemonClient::new("http://127.0.0.1:1").expect("client");
+        for key in ["", "  ", ".", "..", "  ..  "] {
+            assert_eq!(
+                client.room_url(key, "snapshot").expect_err("invalid key"),
+                "invalid room key",
+                "room key {key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn room_url_builds_snapshot_path_with_trailing_slash_base() {
+        let client = DaemonClient::new("http://127.0.0.1:1/").expect("client");
+        let url = client.room_url("ops", "snapshot").expect("room URL");
+        assert_eq!(url.path(), "/v1/rooms/persistent/ops/snapshot");
+    }
+
+    #[test]
+    fn room_url_encodes_reserved_characters_in_room_key() {
+        let client = DaemonClient::new("http://127.0.0.1:1").expect("client");
+        let events = client.room_url("a/b", "events").expect("room URL");
+        assert_eq!(events.path(), "/v1/rooms/persistent/a%2Fb/events");
+
+        let messages = client.room_url("a?b#c", "messages").expect("room URL");
+        assert_eq!(messages.path(), "/v1/rooms/persistent/a%3Fb%23c/messages");
+        assert_eq!(messages.query(), None);
+        assert_eq!(messages.fragment(), None);
+    }
+
+    #[test]
     fn global_permission_stream_resumes_from_last_frame_id() {
         let client = DaemonClient::new("http://127.0.0.1:4780").expect("client");
         let initial = client
