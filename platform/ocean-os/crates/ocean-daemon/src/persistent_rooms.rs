@@ -615,6 +615,7 @@ fn room_history_row(message: RoomMessage) -> ocean_agent::RoomHistoryRow {
         RoomParticipantKind::System => ocean_agent::RoomHistoryAuthorKind::System,
         RoomParticipantKind::Bot => ocean_agent::RoomHistoryAuthorKind::Bot,
         RoomParticipantKind::Tool => ocean_agent::RoomHistoryAuthorKind::Tool,
+        RoomParticipantKind::Service => ocean_agent::RoomHistoryAuthorKind::Service,
     };
     ocean_agent::RoomHistoryRow {
         seq: message.seq,
@@ -933,7 +934,11 @@ pub(super) fn room_store_error_response(
         Db(_) | Encode(_) | FederationCorruption(_) | Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
         // The binding's daily cap of agent-authored top-level posts is a rate
         // limit on the agent, not a fault: nothing was written (#502).
-        ScheduledPostCapReached { .. } => StatusCode::TOO_MANY_REQUESTS, // A mail draft field was empty, too long, or carried control
+        ScheduledPostCapReached { .. } => StatusCode::TOO_MANY_REQUESTS,
+        // A human may own at most 8 services in a room (#1366). Nothing was
+        // written; the owner retires one before registering another.
+        ServiceCapReached { .. } => StatusCode::CONFLICT,
+        // A mail draft field was empty, too long, or carried control
         // characters. The store refused it having written nothing, and no
         // version the caller could re-read would make it well formed (#554).
         InvalidMailDraft { .. } => StatusCode::BAD_REQUEST,
@@ -3027,7 +3032,10 @@ pub(super) async fn room_post_message(
     let mut convened = std::collections::HashSet::new();
     // Agents whose turn this row actually admitted (a subset of `convened`).
     let mut admitted = std::collections::HashSet::new();
-    if !matches!(req.author_kind, RoomParticipantKind::Agent) {
+    if !matches!(
+        req.author_kind,
+        RoomParticipantKind::Agent | RoomParticipantKind::Service
+    ) {
         // Every trigger source for THIS row, in a fixed order: each @-mention in
         // body order, then (G3) the thread-root author when this post is a reply.
         // A single evaluation loop keeps one convene footprint per agent.
@@ -10976,6 +10984,101 @@ mod tests {
         assert!(!transcript
             .iter()
             .any(|message| message.body.starts_with("auto-convene:")));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn service_member_posts_as_itself_wakes_nobody_and_is_capped_per_owner() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = fake_convene_state(&tmp);
+        clear_turn_captures();
+        let (_replay, mut trigger_rx) = state.agent_events.subscribe_with_replay(None);
+        let key = RoomKey::new("service-member");
+        create_mention_room(&state, &key);
+        join_human(&state, &key);
+
+        async fn join_service(
+            state: &AppState,
+            key: &RoomKey,
+            id: &str,
+            owner: Option<&str>,
+        ) -> StatusCode {
+            room_join(
+                State(state.clone()),
+                Path(key.as_str().to_string()),
+                Json(RoomJoinRequest {
+                    id: id.into(),
+                    display_name: format!("Service {id}"),
+                    kind: RoomParticipantKind::Service,
+                    owner_id: owner.map(str::to_owned),
+                }),
+            )
+            .await
+            .0
+        }
+
+        // An unowned service is refused and writes nothing.
+        assert_eq!(
+            join_service(&state, &key, "factory", None).await,
+            StatusCode::BAD_REQUEST
+        );
+        // A service owned by a human registers.
+        assert_eq!(
+            join_service(&state, &key, "factory", Some("human")).await,
+            StatusCode::OK
+        );
+
+        // It posts as itself, mentioning a roster member; nobody is woken.
+        let (status, body) = room_post_message(
+            State(state.clone()),
+            Path(key.as_str().to_string()),
+            Json(RoomMessageRequest {
+                author_id: "factory".into(),
+                author_kind: RoomParticipantKind::Service,
+                body: "@human build finished".into(),
+                thread_parent_seq: None,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(body.0["triggers_fired"], json!([]));
+        assert!(matches!(
+            trigger_rx.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        assert!(state.requests.read().await.is_empty());
+        assert!(state.runtime.list_sessions(None).unwrap().is_empty());
+        let transcript =
+            with_rooms(&state, |store| store.transcript(&key, None)).expect("transcript");
+        let row = transcript
+            .iter()
+            .find(|m| m.body == "@human build finished")
+            .expect("service row");
+        assert_eq!(row.author_id, "factory");
+        assert_eq!(row.author_kind, RoomParticipantKind::Service);
+        assert!(!transcript
+            .iter()
+            .any(|m| m.body.starts_with("auto-convene:")));
+
+        // Seven more fill the cap of 8; the ninth is refused.
+        for n in 2..=8 {
+            assert_eq!(
+                join_service(&state, &key, &format!("svc{n}"), Some("human")).await,
+                StatusCode::OK
+            );
+        }
+        assert_eq!(
+            join_service(&state, &key, "svc9", Some("human")).await,
+            StatusCode::CONFLICT
+        );
+        let roster = with_rooms(&state, |store| store.room_participants(&key)).expect("roster");
+        assert_eq!(
+            roster
+                .iter()
+                .filter(|p| p.kind == RoomParticipantKind::Service)
+                .count(),
+            8
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
