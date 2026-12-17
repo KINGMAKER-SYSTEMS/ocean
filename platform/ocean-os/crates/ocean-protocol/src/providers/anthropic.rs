@@ -1174,6 +1174,34 @@ mod tests {
         Model::anthropic_claude_sonnet_4_6()
     }
 
+    #[test]
+    fn transient_sse_status_maps_retryable_kinds_and_leaves_others_terminal() {
+        for (kind, expected) in [
+            ("rate_limit_error", Some(429)),
+            ("api_error", Some(500)),
+            ("timeout_error", Some(504)),
+            ("overloaded_error", Some(529)),
+            ("invalid_request_error", None),
+            ("authentication_error", None),
+            ("", None),
+        ] {
+            assert_eq!(transient_sse_status(kind), expected, "kind {kind:?}");
+        }
+    }
+
+    #[test]
+    fn is_anthropic_family_matches_api_or_provider() {
+        let mut model = non_anthropic_model();
+        assert!(!is_anthropic_family(&model));
+
+        model.api = "anthropic-messages".into();
+        assert!(is_anthropic_family(&model));
+
+        model.api = "openai-completions".into();
+        model.provider = "anthropic".into();
+        assert!(is_anthropic_family(&model));
+    }
+
     #[tokio::test]
     async fn transient_sse_errors_keep_their_availability_class() {
         use std::io::{Read, Write};

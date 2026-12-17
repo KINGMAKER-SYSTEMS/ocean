@@ -607,4 +607,82 @@ mod tests {
         // as noise.
         assert!(wav_to_call_pcm(b"<html>error</html>").is_err());
     }
+
+    #[test]
+    fn read_u16_le_decodes_little_endian() {
+        let b = [0xAA, 0x34, 0x12, 0xBB];
+        assert_eq!(read_u16_le(&b, 1).unwrap(), 0x1234);
+    }
+
+    #[test]
+    fn read_u16_le_at_exact_end_of_buffer() {
+        let b = [0x00, 0x01, 0x02];
+        // Last two bytes: offset len - 2.
+        assert_eq!(read_u16_le(&b, 1).unwrap(), 0x0201);
+    }
+
+    #[test]
+    fn read_u16_le_one_byte_short_names_offset() {
+        let b = [0x00, 0x01, 0x02];
+        let err = read_u16_le(&b, 2).unwrap_err().to_string();
+        assert_eq!(err, "wav: truncated u16 at 2");
+    }
+
+    #[test]
+    fn read_u16_le_offset_past_end_errors() {
+        let b = [0x00, 0x01];
+        let err = read_u16_le(&b, 10).unwrap_err().to_string();
+        assert_eq!(err, "wav: truncated u16 at 10");
+    }
+
+    #[test]
+    fn read_u32_le_decodes_little_endian() {
+        let b = [0xFF, 0x78, 0x56, 0x34, 0x12, 0xFF];
+        assert_eq!(read_u32_le(&b, 1).unwrap(), 0x1234_5678);
+    }
+
+    #[test]
+    fn read_u32_le_at_exact_end_of_buffer() {
+        let b = [0x00, 0x01, 0x02, 0x03, 0x04];
+        assert_eq!(read_u32_le(&b, 1).unwrap(), 0x0403_0201);
+    }
+
+    #[test]
+    fn read_u32_le_one_byte_short_names_offset() {
+        let b = [0x00, 0x01, 0x02, 0x03, 0x04];
+        let err = read_u32_le(&b, 2).unwrap_err().to_string();
+        assert_eq!(err, "wav: truncated u32 at 2");
+    }
+
+    #[test]
+    fn read_u32_le_offset_past_end_errors() {
+        let b = [0x00, 0x01, 0x02, 0x03];
+        let err = read_u32_le(&b, 20).unwrap_err().to_string();
+        assert_eq!(err, "wav: truncated u32 at 20");
+    }
+
+    #[test]
+    fn float_to_i16_zero_and_full_scale() {
+        assert_eq!(float_to_i16(0.0), 0);
+        assert_eq!(float_to_i16(1.0), i16::MAX);
+        assert_eq!(float_to_i16(-1.0), -i16::MAX);
+    }
+
+    #[test]
+    fn float_to_i16_clamps_beyond_unit_range() {
+        assert_eq!(float_to_i16(1.5), i16::MAX);
+        assert_eq!(float_to_i16(-1.5), -i16::MAX);
+        assert_eq!(float_to_i16(1000.0), i16::MAX);
+        assert_eq!(float_to_i16(f32::NEG_INFINITY), -i16::MAX);
+    }
+
+    #[test]
+    fn float_to_i16_mid_value_rounds() {
+        // 0.25 * 32767 = 8191.75 -> rounds up to 8192 (truncation would give 8191).
+        assert_eq!(float_to_i16(0.25), 8192);
+        assert_eq!(float_to_i16(-0.25), -8192);
+        // 0.5 * 32767 = 16383.5 -> rounds half away from zero.
+        assert_eq!(float_to_i16(0.5), 16384);
+        assert_eq!(float_to_i16(-0.5), -16384);
+    }
 }
