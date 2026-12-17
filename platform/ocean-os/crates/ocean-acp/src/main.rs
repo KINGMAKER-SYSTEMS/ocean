@@ -1498,6 +1498,35 @@ mod tests {
     }
 
     #[test]
+    fn flatten_prompt_concatenates_text_and_placeholders_for_non_text_blocks() {
+        use agent_client_protocol::schema::{
+            AudioContent, ContentBlock, ImageContent, ResourceLink, TextContent,
+        };
+        // The daemon's turn API takes one prompt string, so an editor's mixed
+        // prompt must flatten deterministically: text verbatim, resource links
+        // inline as "[resource: uri]", other blocks as named placeholders.
+        let req = PromptRequest::new(
+            "editor",
+            vec![
+                ContentBlock::Text(TextContent::new("a")),
+                ContentBlock::ResourceLink(ResourceLink::new("x", "file:///x")),
+                ContentBlock::Image(ImageContent::new("aW1hZ2U=", "image/png")),
+                ContentBlock::Audio(AudioContent::new("YXVkaW8=", "audio/wav")),
+                ContentBlock::Text(TextContent::new("b")),
+            ],
+        );
+        assert_eq!(
+            flatten_prompt(&req),
+            "a\n[resource: file:///x]\n\n[image]\n\n[audio]\nb"
+        );
+    }
+
+    #[test]
+    fn flatten_prompt_empty_prompt_yields_empty_string() {
+        assert_eq!(flatten_prompt(&PromptRequest::new("editor", vec![])), "");
+    }
+
+    #[test]
     fn thinking_level_meta_extracts_ocean_namespace() {
         let mut ocean = serde_json::Map::new();
         ocean.insert("thinking_level".into(), Value::String("high".into()));
