@@ -15908,4 +15908,41 @@ mod tests {
             "retired Aborted must not clear abort handle"
         );
     }
+
+    #[test]
+    fn is_session_id_accepts_uuids_and_rejects_look_alikes() {
+        let uuid = "0194f6a3-9d6b-71d0-9236-b56c5f59b7e6";
+        // Hex digits are case-insensitive at every position.
+        assert!(is_session_id(uuid));
+        assert!(is_session_id(&uuid.to_uppercase()));
+
+        // One character too short, one too long.
+        assert!(!is_session_id(&uuid[..35]));
+        assert!(!is_session_id(&format!("{uuid}0")));
+
+        // A hyphen moved off the 8/13/18/23 grid (to 7) breaks the shape.
+        let moved: Vec<char> = {
+            let mut chars = uuid.chars().collect::<Vec<_>>();
+            chars.swap(7, 8);
+            chars
+        };
+        assert!(!is_session_id(&moved.into_iter().collect::<String>()));
+
+        // A non-hex character where a digit belongs.
+        let non_hex = format!("{}g{}", &uuid[..9], &uuid[10..]);
+        assert!(!is_session_id(&non_hex));
+
+        // Every hyphen replaced by a hex digit: right length, wrong shape.
+        let no_hyphens: String = uuid
+            .chars()
+            .map(|c| if c == '-' { '0' } else { c })
+            .collect();
+        assert!(!is_session_id(&no_hyphens));
+
+        // 36 bytes but 35 chars: byte length alone must not admit it.
+        let multibyte = format!("é{}", &uuid[1..35]);
+        assert_eq!(multibyte.len(), 36);
+        assert_eq!(multibyte.chars().count(), 35);
+        assert!(!is_session_id(&multibyte));
+    }
 }
