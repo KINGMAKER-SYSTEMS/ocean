@@ -483,4 +483,146 @@ mod tests {
         tab.save().unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
     }
+
+    fn open_tab(dir: &TestDir, name: &str, text: &str) -> EditorTab {
+        let path = dir.0.join(name);
+        fs::write(&path, text).unwrap();
+        EditorTab::open(path, &Highlighter::new()).unwrap()
+    }
+
+    fn cursor(tab: &EditorTab) -> (usize, usize, usize) {
+        (tab.cursor_row, tab.cursor_col, tab.scroll)
+    }
+
+    #[test]
+    fn move_cursor_clamps_column_when_crossing_lines() {
+        let dir = TestDir::new();
+        let mut tab = open_tab(&dir, "cursor.txt", "long line\nab\n\nxyz");
+        assert_eq!(tab.lines, ["long line", "ab", "", "xyz"]);
+
+        // Right stops at the end of the line instead of running past it.
+        tab.move_cursor(0, 20, 4);
+        assert_eq!(cursor(&tab), (0, 9, 0));
+
+        // Down onto the shorter "ab" clamps the column to its length.
+        tab.move_cursor(1, 0, 4);
+        assert_eq!(cursor(&tab), (1, 2, 0));
+
+        // Down onto the empty line clamps the column to 0.
+        tab.move_cursor(1, 0, 4);
+        assert_eq!(cursor(&tab), (2, 0, 0));
+
+        // A combined row move and far-right move stops at the end of "xyz".
+        tab.move_cursor(1, 5, 4);
+        assert_eq!(cursor(&tab), (3, 3, 0));
+    }
+
+    #[test]
+    fn move_cursor_left_wraps_to_previous_line_end() {
+        let dir = TestDir::new();
+        let mut tab = open_tab(&dir, "wrap.txt", "long line\nab\n\nxyz");
+
+        tab.move_cursor(3, 0, 4);
+        assert_eq!(cursor(&tab), (3, 0, 0));
+
+        // Left from column 0 wraps to the end of the previous line.
+        tab.move_cursor(0, -1, 4);
+        assert_eq!(cursor(&tab), (2, 0, 0)); // end of the empty line
+        tab.move_cursor(0, -1, 4);
+        assert_eq!(cursor(&tab), (1, 2, 0)); // end of "ab"
+        tab.move_cursor(0, -3, 4);
+        assert_eq!(cursor(&tab), (0, 9, 0)); // end of "long line"
+
+        // ...but on row 0 it stays put instead of wrapping.
+        tab.move_cursor(0, -9, 4);
+        assert_eq!(cursor(&tab), (0, 0, 0));
+        tab.move_cursor(0, -1, 4);
+        assert_eq!(cursor(&tab), (0, 0, 0));
+    }
+
+    #[test]
+    fn move_cursor_clamps_row_to_buffer_bounds() {
+        let dir = TestDir::new();
+        let mut tab = open_tab(&dir, "rows.txt", "long line\nab\n\nxyz");
+
+        // Up past the first row clamps to row 0.
+        tab.move_cursor(-3, 0, 4);
+        assert_eq!(cursor(&tab), (0, 0, 0));
+
+        // Down past the last row clamps to row 3, and the column with it.
+        tab.move_cursor(0, 9, 4);
+        tab.move_cursor(99, 0, 4);
+        assert_eq!(cursor(&tab), (3, 3, 0));
+    }
+
+    #[test]
+    fn move_cursor_scrolls_to_keep_cursor_in_viewport() {
+        let dir = TestDir::new();
+        let mut tab = open_tab(&dir, "scroll.txt", "long line\nab\n\nxyz");
+
+        // Leaving the viewport downward drags the scroll offset along.
+        tab.move_cursor(1, 0, 2);
+        assert_eq!(cursor(&tab), (1, 0, 0));
+        tab.move_cursor(1, 0, 2);
+        assert_eq!(cursor(&tab), (2, 0, 1));
+        tab.move_cursor(1, 0, 2);
+        assert_eq!(cursor(&tab), (3, 0, 2));
+
+        // Moving back up pulls the viewport up once the cursor leaves it.
+        tab.move_cursor(-2, 0, 2);
+        assert_eq!(cursor(&tab), (1, 0, 1));
+        tab.move_cursor(-1, 0, 2);
+        assert_eq!(cursor(&tab), (0, 0, 0));
+
+        // A zero-height viewport never scrolls.
+        let mut tab = open_tab(&dir, "zero-height.txt", "long line\nab\n\nxyz");
+        tab.move_cursor(2, 0, 0);
+        assert_eq!(cursor(&tab), (2, 0, 0));
+    }
+
+    #[test]
+    fn scroll_lines_clamps_to_buffer_and_viewport() {
+        let dir = TestDir::new();
+        let mut tab = open_tab(&dir, "wheel.txt", "long line\nab\n\nxyz");
+
+        // Never below 0.
+        tab.scroll_lines(-5, 2);
+        assert_eq!(tab.scroll, 0);
+
+        // Never past lines.len() - viewport_h.
+        tab.scroll_lines(10, 2);
+        assert_eq!(tab.scroll, 2);
+        tab.scroll_lines(1, 2);
+        assert_eq!(tab.scroll, 2);
+        tab.scroll_lines(-1, 2);
+        assert_eq!(tab.scroll, 1);
+
+        // A viewport taller than the file leaves only offset 0 valid.
+        tab.scroll_lines(-1, 10);
+        assert_eq!(tab.scroll, 0);
+        tab.scroll_lines(3, 10);
+        assert_eq!(tab.scroll, 0);
+
+        // Scrolling the viewport never moves the cursor.
+        assert_eq!((tab.cursor_row, tab.cursor_col), (0, 0));
+    }
+
+    #[test]
+    fn move_cursor_clamps_columns_by_characters_not_bytes() {
+        let dir = TestDir::new();
+        // "αααα" is 4 characters but 8 bytes.
+        let mut tab = open_tab(&dir, "multibyte.txt", "αααα\nabcdef");
+        assert_eq!(tab.lines, ["αααα", "abcdef"]);
+
+        tab.move_cursor(1, 20, 4);
+        assert_eq!(cursor(&tab), (1, 6, 0));
+
+        // Up onto "αααα" clamps the column to its 4 characters, not 8 bytes.
+        tab.move_cursor(-1, 0, 4);
+        assert_eq!(cursor(&tab), (0, 4, 0));
+
+        // Left from the start of "abcdef" wraps after the 4th character.
+        tab.move_cursor(1, -6, 4);
+        assert_eq!(cursor(&tab), (0, 4, 0));
+    }
 }
