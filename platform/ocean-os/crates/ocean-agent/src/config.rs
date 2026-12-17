@@ -359,6 +359,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn valid_search_name_enforces_length_and_charset() {
+        assert!(!valid_search_name(""));
+        assert!(valid_search_name("brave"));
+        assert!(valid_search_name("my-search-2"));
+        assert!(valid_search_name(&"a".repeat(64)));
+        assert!(!valid_search_name(&"a".repeat(65)));
+        for bad in ["a_b", "a b", "a.b", "é"] {
+            assert!(!valid_search_name(bad), "{bad:?} must be rejected");
+        }
+    }
+
+    #[test]
     fn provider_round_timeout_config_requires_positive_seconds() {
         let cfg: DaemonConfig =
             toml::from_str("[provider_round_timeout_secs]\nglm = 900\n'glm/glm-5.4' = 2400")
