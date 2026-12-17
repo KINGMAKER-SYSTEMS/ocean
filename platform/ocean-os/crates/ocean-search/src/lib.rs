@@ -1453,7 +1453,11 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{mentions_node_modules, text_line, trim_line_ending, Truncation};
+    use super::{
+        compile_globs, mentions_node_modules, path_output_saturated, text_line, trim_line_ending,
+        OutputMode, PathOptions, SearchError, SearchLimits, SearchOptions, SearchSummary,
+        Truncation,
+    };
 
     #[test]
     fn trim_line_ending_removes_only_lf_and_crlf() {
@@ -1521,5 +1525,131 @@ mod tests {
         assert!(mentions_node_modules(&["node_modules/**".into()]));
         assert!(mentions_node_modules(&[r"a\node_modules\b".into()]));
         assert!(!mentions_node_modules(&["my_node_modules/x".into()]));
+    }
+
+    fn glob_limit_options(globs: &[&str], max_globs: usize, max_glob_bytes: usize) -> PathOptions {
+        let search = SearchOptions {
+            limits: SearchLimits {
+                max_globs,
+                max_glob_bytes,
+                ..SearchLimits::default()
+            },
+            ..SearchOptions::default()
+        };
+        PathOptions {
+            globs: globs.iter().map(|glob| (*glob).to_string()).collect(),
+            ..PathOptions::new("root", search)
+        }
+    }
+
+    #[test]
+    fn compile_globs_accepts_exactly_max_globs() {
+        let options = glob_limit_options(&["*.rs", "*.md"], 2, 1024);
+        assert!(compile_globs(&options).unwrap().is_some());
+    }
+
+    #[test]
+    fn compile_globs_rejects_more_than_max_globs() {
+        let options = glob_limit_options(&["*.rs", "*.md", "*.toml"], 2, 1024);
+        assert!(matches!(
+            compile_globs(&options),
+            Err(SearchError::InvalidRequest(message)) if message == "glob count limit exceeded"
+        ));
+    }
+
+    #[test]
+    fn compile_globs_rejects_total_bytes_over_max_glob_bytes() {
+        let mut options = glob_limit_options(&["aaaa", "bbbb"], 16, 8);
+        // Exactly `max_glob_bytes` total bytes is still accepted.
+        assert!(compile_globs(&options).unwrap().is_some());
+        options.globs.push("c".to_string());
+        assert!(matches!(
+            compile_globs(&options),
+            Err(SearchError::InvalidRequest(message)) if message == "glob byte limit exceeded"
+        ));
+    }
+
+    #[test]
+    fn compile_globs_without_globs_returns_none() {
+        let options = glob_limit_options(&[], 16, 1024);
+        assert!(compile_globs(&options).unwrap().is_none());
+    }
+
+    #[test]
+    fn path_output_saturated_fires_at_unit_limit_boundary() {
+        let options = SearchOptions::default();
+        let below = SearchSummary {
+            units_returned: options.limit - 1,
+            ..SearchSummary::default()
+        };
+        assert!(!path_output_saturated(&options, &below));
+        let at = SearchSummary {
+            units_returned: options.limit,
+            ..SearchSummary::default()
+        };
+        assert!(path_output_saturated(&options, &at));
+    }
+
+    #[test]
+    fn path_output_saturated_fires_at_reported_files_boundary() {
+        let options = SearchOptions {
+            limits: SearchLimits {
+                max_reported_files: 2,
+                ..SearchLimits::default()
+            },
+            ..SearchOptions::default()
+        };
+        let below = SearchSummary {
+            reported_files: 1,
+            ..SearchSummary::default()
+        };
+        assert!(!path_output_saturated(&options, &below));
+        let at = SearchSummary {
+            reported_files: 2,
+            ..SearchSummary::default()
+        };
+        assert!(path_output_saturated(&options, &at));
+    }
+
+    #[test]
+    fn path_output_saturated_fires_at_result_text_bytes_boundary_in_content_mode() {
+        let options = SearchOptions {
+            output_mode: OutputMode::Content,
+            limits: SearchLimits {
+                max_result_text_bytes: 16,
+                ..SearchLimits::default()
+            },
+            ..SearchOptions::default()
+        };
+        let below = SearchSummary {
+            result_text_bytes: 15,
+            ..SearchSummary::default()
+        };
+        assert!(!path_output_saturated(&options, &below));
+        let at = SearchSummary {
+            result_text_bytes: 16,
+            ..SearchSummary::default()
+        };
+        assert!(path_output_saturated(&options, &at));
+    }
+
+    #[test]
+    fn path_output_saturated_ignores_result_text_bytes_in_count_and_files_modes() {
+        let saturated_text = SearchSummary {
+            result_text_bytes: u64::MAX,
+            ..SearchSummary::default()
+        };
+        let count = SearchOptions {
+            output_mode: OutputMode::Count,
+            ..SearchOptions::default()
+        };
+        assert!(!path_output_saturated(&count, &saturated_text));
+        let files = SearchOptions {
+            output_mode: OutputMode::FilesWithMatches,
+            ..SearchOptions::default()
+        };
+        assert!(!path_output_saturated(&files, &saturated_text));
+        let content = SearchOptions::default();
+        assert!(path_output_saturated(&content, &saturated_text));
     }
 }
