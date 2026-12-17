@@ -207,3 +207,33 @@ pub(super) async fn longhouse_convene(
     }
     Json(resp)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_federation_maps_each_named_federation() {
+        assert_eq!(parse_federation(Some("dev")), Federation::Dev);
+        assert_eq!(parse_federation(Some("sales")), Federation::Sales);
+        assert_eq!(parse_federation(Some("content")), Federation::Content);
+        assert_eq!(parse_federation(Some("campaign")), Federation::Campaign);
+        assert_eq!(parse_federation(Some("commons")), Federation::Commons);
+    }
+
+    #[test]
+    fn parse_federation_is_case_insensitive_and_trims_whitespace() {
+        assert_eq!(parse_federation(Some("DEV")), Federation::Dev);
+        assert_eq!(parse_federation(Some("Sales")), Federation::Sales);
+        assert_eq!(parse_federation(Some("  content  ")), Federation::Content);
+        assert_eq!(parse_federation(Some("\tCaMpAiGn\n")), Federation::Campaign);
+    }
+
+    #[test]
+    fn parse_federation_falls_back_to_commons() {
+        assert_eq!(parse_federation(Some("engineering")), Federation::Commons);
+        assert_eq!(parse_federation(Some("")), Federation::Commons);
+        assert_eq!(parse_federation(Some("   ")), Federation::Commons);
+        assert_eq!(parse_federation(None), Federation::Commons);
+    }
+}
