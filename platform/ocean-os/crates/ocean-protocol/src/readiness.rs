@@ -14,7 +14,15 @@ pub enum ReadinessReason {
     NoBalance,
     NoSubscription,
     QuotaExhausted,
+    /// A rate limit that outlasted the whole retry loop. Short cooling only:
+    /// per-minute limits clear on their own, so this must not hide the model
+    /// for long — but the next turn should route around it instead of burning
+    /// another full retry loop on a provider that just refused eight times.
+    RateLimited,
 }
+
+/// How long a [`ReadinessReason::RateLimited`] observation cools the account.
+pub const RATE_LIMIT_COOLING_SECS: i64 = 90;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadinessObservation {
@@ -50,7 +58,26 @@ impl fmt::Debug for ReadinessObserver {
 fn classify(error: &Error, model: &str) -> Option<ReadinessObservation> {
     let (status, body) = match error {
         Error::ProviderError { status, body } => (*status, body),
-        Error::RetryExhausted { source, .. } => return classify(source, model),
+        Error::RetryExhausted { source, attempts } => {
+            // A 429 that survived the full retry loop is no longer a
+            // per-minute blip: the account is being refused right now.
+            // Cool it briefly so the next turn reroutes at selection time
+            // (and the picker shows why) instead of repeating the wait.
+            if let Error::ProviderError { status: 429, body } = source.as_ref() {
+                if crate::error::quota_exhausted_body(body) {
+                    return classify(source, model);
+                }
+                let _ = attempts;
+                return Some(ReadinessObservation {
+                    reason: ReadinessReason::RateLimited,
+                    model_scoped: false,
+                    ready_again_at: Some(
+                        (crate::now_ms() / 1_000).saturating_add(RATE_LIMIT_COOLING_SECS),
+                    ),
+                });
+            }
+            return classify(source, model);
+        }
         _ => return None,
     };
     let body = body.to_ascii_lowercase();
@@ -186,6 +213,7 @@ mod tests {
                 Some(ReadinessReason::Unauthenticated),
             ),
             (403, "content_filter", None),
+            // A single 429 is a per-minute blip; never durable on its own.
             (429, "rate_limit_error", None),
             (500, "billing", None),
         ] {
@@ -203,6 +231,44 @@ mod tests {
             }),
         };
         assert!(classify(&wrapped, "model-a").unwrap().model_scoped);
+    }
+
+    #[test]
+    fn rate_limit_that_outlasts_the_retry_loop_cools_briefly() {
+        // Anthropic's subscription-off 429 carries no reset time and no
+        // quota marker. After the full retry loop it must still be recorded,
+        // provider-wide, with a short horizon — so the next turn reroutes at
+        // selection instead of spending another minute on the same wall.
+        let before = crate::now_ms() / 1_000;
+        let exhausted = Error::RetryExhausted {
+            attempts: 8,
+            source: Box::new(Error::ProviderError {
+                status: 429,
+                body: r#"{"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account's rate limit. Please try again later."}}"#.into(),
+            }),
+        };
+        let observation = classify(&exhausted, "claude-opus-5-5").expect("recorded");
+        assert_eq!(observation.reason, ReadinessReason::RateLimited);
+        assert!(
+            !observation.model_scoped,
+            "cools the account, not one model"
+        );
+        let ready_again_at = observation.ready_again_at.expect("short horizon");
+        assert!(
+            (before + RATE_LIMIT_COOLING_SECS..=before + RATE_LIMIT_COOLING_SECS + 5)
+                .contains(&ready_again_at)
+        );
+        // A quota 429 with a reset time keeps its longer, provider-supplied horizon.
+        let quota = Error::RetryExhausted {
+            attempts: 8,
+            source: Box::new(Error::ProviderError {
+                status: 429,
+                body: r#"{"error":{"type":"usage_limit_reached","resets_in_seconds":3600}}"#.into(),
+            }),
+        };
+        let observation = classify(&quota, "gpt-6-astra").expect("recorded");
+        assert_eq!(observation.reason, ReadinessReason::QuotaExhausted);
+        assert!(observation.ready_again_at.unwrap() > ready_again_at);
     }
 
     #[tokio::test]
