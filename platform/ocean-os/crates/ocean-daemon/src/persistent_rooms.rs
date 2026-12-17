@@ -933,8 +933,7 @@ pub(super) fn room_store_error_response(
         Db(_) | Encode(_) | FederationCorruption(_) | Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
         // The binding's daily cap of agent-authored top-level posts is a rate
         // limit on the agent, not a fault: nothing was written (#502).
-        ScheduledPostCapReached { .. } => StatusCode::TOO_MANY_REQUESTS,
-        // A mail draft field was empty, too long, or carried control
+        ScheduledPostCapReached { .. } => StatusCode::TOO_MANY_REQUESTS, // A mail draft field was empty, too long, or carried control
         // characters. The store refused it having written nothing, and no
         // version the caller could re-read would make it well formed (#554).
         InvalidMailDraft { .. } => StatusCode::BAD_REQUEST,
@@ -2148,10 +2147,13 @@ pub(super) struct RoomJoinRequest {
     /// What kind of actor is joining. Defaults to `human`.
     #[serde(default = "default_participant_kind")]
     pub(super) kind: RoomParticipantKind,
-    /// The WORKER who owns this agent. Only meaningful for `kind: Agent`, and
-    /// the owner must already be a Human on this room's roster. This is the
-    /// local half of "a worker persists alongside their agents": it makes
-    /// "my agent" a real relationship in a room with no federation.
+    /// The WORKER who owns this agent, or (#1366) the HUMAN who owns this
+    /// service. Only meaningful for `kind: Agent` (required, roster-checked)
+    /// and `kind: Service` (required by #1366: an unowned service is the
+    /// shape the issue refuses). The owner must already be a Human on this
+    /// room's roster. This is the local half of "a worker persists alongside
+    /// their agents": it makes "my agent" a real relationship in a room with
+    /// no federation.
     #[serde(default)]
     pub(super) owner_id: Option<String>,
 }
@@ -2244,13 +2246,33 @@ pub(super) async fn room_join(
     // An owner is only meaningful for an Agent. Refuse it elsewhere rather than
     // silently dropping it — a caller that believed it recorded ownership and
     // did not is the false-success class this work exists to remove.
-    if req.owner_id.is_some() && !matches!(req.kind, RoomParticipantKind::Agent) {
+    //
+    // Issue #1366 makes one exception: a Service participant is defined BY its
+    // owning human, so a service join without `owner_id` is the unowned shape
+    // the issue refuses. Everything else (Human/Bot/Tool/System) stays
+    // owner-less; the store rejects a non-Agent/non-Service owner row.
+    if req.owner_id.is_none() && matches!(req.kind, RoomParticipantKind::Service) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "code": "service_requires_owner",
+                "error": "a service member is owned by a human; owner_id is required",
+            })),
+        );
+    }
+    if req.owner_id.is_some()
+        && !matches!(
+            req.kind,
+            RoomParticipantKind::Agent | RoomParticipantKind::Service
+        )
+    {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({
                 "ok": false,
                 "code": "owner_requires_agent",
-                "error": "owner_id is only valid for a participant of kind 'agent'",
+                "error": "owner_id is only valid for a participant of kind 'agent' or 'service'",
             })),
         );
     }
@@ -2260,12 +2282,22 @@ pub(super) async fn room_join(
         kind: req.kind,
         display_name: req.display_name,
     };
-    let result = with_rooms(&state, |reg| match owner_id.as_deref() {
-        // The store validates the owner against the live roster INSIDE the same
-        // transaction as the insert, so a concurrent leave cannot strand an
-        // agent owned by someone who is gone.
-        Some(owner) => reg.add_agent_participant_with_owner(&key, participant, owner, Utc::now()),
-        None => reg.add_participant_with_message(&key, participant, Utc::now()),
+    let result = with_rooms(&state, |reg| {
+        match (owner_id.as_deref(), participant.kind) {
+            // The store validates the owner against the live roster INSIDE the same
+            // transaction as the insert, so a concurrent leave cannot strand an
+            // agent owned by someone who is gone.
+            (Some(owner), RoomParticipantKind::Agent) => {
+                reg.add_agent_participant_with_owner(&key, participant, owner, Utc::now())
+            }
+            // Issue #1366: a service registers through its own store path, which
+            // proves the human owner, enforces the 8-per-owner cap and writes the
+            // attribution row inside one IMMEDIATE transaction.
+            (Some(owner), RoomParticipantKind::Service) => {
+                reg.add_service_participant_with_owner(&key, participant, owner, Utc::now())
+            }
+            _ => reg.add_participant_with_message(&key, participant, Utc::now()),
+        }
     });
     match result {
         Ok((rec, message)) => {
