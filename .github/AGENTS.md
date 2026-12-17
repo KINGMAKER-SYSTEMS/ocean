@@ -73,12 +73,14 @@ Root GitHub Actions builds for the public Ocean monorepo.
 ## Local Contracts
 
 - Keep root CI simple: one inexpensive scope job and two conditional build jobs, without separate test, lint, dependency
-  audit, MSRV, feature matrix or aggregate jobs. `Build Ocean` also runs the
-  `ocean-tui` and `ocean-daemon` test suites as steps after its build, so a
-  green build is never the only proof of a runtime or TUI change (added
-  2026-12-11). The daemon step skips, by exact name, only tests that already
-  failed on main when the step was added (issue #687); a name leaves the list
-  when its test is fixed and is never added to make a pull request pass.
+  audit, MSRV, feature matrix or aggregate jobs. Root CI stays build-only: the
+  automatic Build workflow runs the scope selection plus the `Build Ocean` and
+  `Build Surface` build jobs, and no broad automatic test suites run in it.
+  Substantive test suites run locally and through targeted, manual probes
+  instead (boundary reconfirmed 2026-12-17 on issue #712). Automatic workflow
+  triggers are allowlisted in `.github/automatic-triggers.json`
+  (checked by `test-automatic-triggers.py`); any workflow wired to an
+  automatic trigger outside that allowlist must fail validation.
 - Build with the repository's Rust pin and locked dependencies from explicit
   component working directories; genuine compilation failures must remain visible.
 - Routine CI uses development profiles and builds Ocean daemon, TUI, CLI, ACP and MCP with their transitive dependencies; release packaging retains its own release profiles.
@@ -98,6 +100,8 @@ Root GitHub Actions builds for the public Ocean monorepo.
 - `actionlint .github/workflows/ci.yml`
 - `actionlint .github/workflows/release.yml`
 - `PYTHONDONTWRITEBYTECODE=1 python3 .github/test-build-scope.py`
+- `PYTHONDONTWRITEBYTECODE=1 python3 .github/test-build-only-ci.py`
+- `PYTHONDONTWRITEBYTECODE=1 python3 .github/test-automatic-triggers.py`
 - `PYTHONDONTWRITEBYTECODE=1 python3 .github/test-release-workflow.py`
 - The release contract fixtures use local Node/npm and a loopback-only npm
   registry to exercise first publication without credentials or an existing tag.

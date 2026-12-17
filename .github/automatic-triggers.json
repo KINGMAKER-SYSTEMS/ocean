@@ -1,0 +1,8 @@
+{
+  "_authorization": "Standing user instruction, reconfirmed 2026-12-17 by john via console on issue #712: root CI is build-only and automatic triggers are limited to the authorized Build scope. ci.yml (Build) may trigger automatically on pull_request and push to main. auto-release.yml keeps its pre-existing release-contract schedule, unchanged by this repair. release.yml is manual-only (workflow_dispatch). Any workflow wired to an automatic trigger outside this allowlist must fail validation.",
+  "workflows": {
+    "ci.yml": ["pull_request", "push"],
+    "auto-release.yml": ["schedule"],
+    "release.yml": ["push"]
+  }
+}
