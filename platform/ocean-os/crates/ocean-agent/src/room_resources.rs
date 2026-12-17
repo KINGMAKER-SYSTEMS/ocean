@@ -1059,10 +1059,40 @@ mod tests {
         }
     }
 
+    /// Scratch directory for fixtures that may bind a Unix socket under it.
+    ///
+    /// macOS caps AF_UNIX addresses at 104 bytes including the NUL terminator,
+    /// and these fixtures bind `<root>/socket` inside the scratch tree. Deep
+    /// TMPDIR values (CI sandboxes, nested worktrees) can push that path past
+    /// the cap, so fall back to a short base directory when needed; the budget
+    /// leaves room for canonicalization growth plus `/root/socket` within the
+    /// 103-byte limit.
+    #[cfg(unix)]
+    fn fixture_tempdir() -> tempfile::TempDir {
+        const MAX_SCRATCH_PATH_LEN: usize = 64;
+        let tmp = tempfile::TempDir::new().unwrap();
+        if tmp.path().as_os_str().len() <= MAX_SCRATCH_PATH_LEN {
+            return tmp;
+        }
+        drop(tmp);
+        for base in ["/tmp", "/var/tmp"] {
+            match tempfile::TempDir::new_in(base) {
+                Ok(short) => return short,
+                Err(_) => continue,
+            }
+        }
+        tempfile::TempDir::new().unwrap()
+    }
+
+    #[cfg(not(unix))]
+    fn fixture_tempdir() -> tempfile::TempDir {
+        tempfile::TempDir::new().unwrap()
+    }
+
     fn fixture(
         refuse: Option<RoomResourceError>,
     ) -> (tempfile::TempDir, Arc<FakeAuthority>, AdmittedRoomResources) {
-        let tmp = tempfile::TempDir::new().unwrap();
+        let tmp = fixture_tempdir();
         let root = std::fs::canonicalize(tmp.path()).unwrap().join("root");
         std::fs::create_dir_all(root.join("sub")).unwrap();
         std::fs::write(root.join("hello.txt"), "hello, room\nline two\n").unwrap();
@@ -1277,6 +1307,18 @@ mod tests {
         assert_eq!(
             list_dir(&authority.root, "").unwrap_err().0,
             "path_escapes_root"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fixture_scratch_root_leaves_room_for_socket_addresses() {
+        let tmp = fixture_tempdir();
+        let root = std::fs::canonicalize(tmp.path()).unwrap().join("root");
+        assert!(
+            root.join("socket").as_os_str().len() <= 103,
+            "scratch root too long for sun_path: {}",
+            root.display()
         );
     }
 
