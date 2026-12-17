@@ -149,4 +149,23 @@ mod tests {
         }
         fs::remove_dir_all(root).expect("remove test capture");
     }
+
+    #[test]
+    fn safe_filename_component_keeps_safe_chars_and_replaces_the_rest() {
+        // Alphanumerics and '-', '_', '.' pass through unchanged.
+        assert_eq!(safe_filename_component("gpt-5.1_mini"), "gpt-5.1_mini");
+        // '/' and ':' become '_' while dots stay.
+        assert_eq!(
+            safe_filename_component("hf.co/org/model:Q4"),
+            "hf.co_org_model_Q4"
+        );
+        let traversal = safe_filename_component("../etc/passwd");
+        assert_eq!(traversal, ".._etc_passwd");
+        assert!(!traversal.contains('/'));
+        // Spaces and backslashes are replaced too.
+        assert_eq!(safe_filename_component("a b\\c"), "a_b_c");
+        // Each non-ASCII char maps to exactly one '_'.
+        assert_eq!(safe_filename_component("é"), "_");
+        assert_eq!(safe_filename_component(""), "");
+    }
 }
