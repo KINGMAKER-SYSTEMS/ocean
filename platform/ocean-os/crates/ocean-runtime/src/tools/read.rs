@@ -847,6 +847,81 @@ mod tests {
         let _ = fs::remove_dir_all(&dir).await;
     }
 
+    // ---- clip_line direct pinning -----------------------------------------
+
+    /// A short line without overflow comes back unchanged and unclipped.
+    #[test]
+    fn clip_line_short_line_without_overflow_is_unchanged() {
+        let shown = clip_line(b"hello world", false);
+        assert_eq!(shown.text, "hello world");
+        assert!(!shown.clipped);
+    }
+
+    /// A short line with overflow keeps its text and ends with the byte-range
+    /// marker; N is the input's byte length (6 bytes for 5 characters here).
+    #[test]
+    fn clip_line_short_line_with_overflow_marks_byte_range() {
+        let bytes = "héllo".as_bytes();
+        assert_eq!(bytes.len(), 6);
+        let shown = clip_line(bytes, true);
+        assert!(shown.clipped);
+        assert_eq!(
+            shown.text,
+            format!("héllo… [line clipped] [bytes 0..{}]", bytes.len())
+        );
+    }
+
+    /// A line longer than MAX_LINE_CHARS is cut at exactly MAX_LINE_CHARS chars
+    /// and ends with the char-range marker.
+    #[test]
+    fn clip_line_long_line_cuts_at_max_chars() {
+        let shown = clip_line("x".repeat(MAX_LINE_CHARS + 500).as_bytes(), false);
+        assert!(shown.clipped);
+        let marker = format!("… [line clipped] [chars 1..{}]", MAX_LINE_CHARS + 1);
+        assert!(shown.text.ends_with(&marker));
+        let prefix = shown.text.strip_suffix(&marker).unwrap();
+        assert_eq!(prefix.chars().count(), MAX_LINE_CHARS);
+    }
+
+    /// Multibyte chars count as chars, not bytes: the cut lands on a char
+    /// boundary at MAX_LINE_CHARS chars (4 bytes each for 🌊), and the overflow
+    /// marker reports byte length.
+    #[test]
+    fn clip_line_counts_multibyte_as_chars_not_bytes() {
+        let line = "🌊".repeat(MAX_LINE_CHARS + 5);
+        let shown = clip_line(line.as_bytes(), false);
+        assert!(shown.clipped);
+        let marker = format!("… [line clipped] [chars 1..{}]", MAX_LINE_CHARS + 1);
+        assert!(shown.text.ends_with(&marker));
+        let prefix = shown.text.strip_suffix(&marker).unwrap();
+        assert_eq!(prefix.chars().count(), MAX_LINE_CHARS);
+        assert_eq!(
+            prefix.len(),
+            MAX_LINE_CHARS * 4,
+            "cut lands on a char boundary"
+        );
+
+        let short = clip_line("🌊🌊".as_bytes(), true);
+        assert!(short.clipped);
+        assert_eq!(short.text, "🌊🌊… [line clipped] [bytes 0..8]");
+    }
+
+    /// Invalid UTF-8 decodes lossily without panic: each invalid byte becomes
+    /// U+FFFD, and a long line still clips at the char boundary.
+    #[test]
+    fn clip_line_invalid_utf8_decodes_lossily_without_panic() {
+        let shown = clip_line(b"a\xffb", false);
+        assert!(!shown.clipped);
+        assert_eq!(shown.text, "a\u{FFFD}b");
+
+        let long = (b"ab\xff").repeat(MAX_LINE_CHARS + 5);
+        let shown = clip_line(&long, true);
+        assert!(shown.clipped);
+        let marker = format!("… [line clipped] [chars 1..{}]", MAX_LINE_CHARS + 1);
+        assert!(shown.text.ends_with(&marker));
+        assert!(shown.text.contains('\u{FFFD}'));
+    }
+
     // ---- RS01: typed resource routing -------------------------------------
 
     fn artifact_tool(body: &str) -> (ReadTool, String) {
