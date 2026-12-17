@@ -217,6 +217,40 @@ mod tests {
     }
 
     #[test]
+    fn logical_lines_counts_splits_and_trailing_newline() {
+        for (text, lines) in [("", 0), ("a", 1), ("a\n", 1), ("a\nb", 2), ("a\n\n", 2)] {
+            assert_eq!(logical_lines(text), lines, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn cap_lines_returns_text_at_or_below_cap_byte_identical() {
+        assert_eq!(cap_lines("", 0), "");
+        assert_eq!(cap_lines("a\nb", 5), "a\nb");
+        assert_eq!(cap_lines("a\nb\n", 5), "a\nb\n");
+        assert_eq!(cap_lines("a\nb\nc", 3), "a\nb\nc");
+        assert_eq!(cap_lines("no trailing newline", 4), "no trailing newline");
+    }
+
+    #[test]
+    fn cap_lines_keeps_three_fifths_head_and_remaining_tail() {
+        let text = (1..=100)
+            .map(|index| index.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        // head = cap * 3 / 5 = 6, tail = cap - head - 1 = 3, omitted = 100 - 6 - 3 = 91.
+        let expected = "1\n2\n3\n4\n5\n6\n[…91 lines elided…]\n98\n99\n100\n";
+        assert_eq!(cap_lines(&text, 10), expected);
+    }
+
+    #[test]
+    fn cap_lines_zero_and_one_caps_report_elided_without_panicking() {
+        let text = "a\nb\nc";
+        assert_eq!(cap_lines(text, 0), "[…3 lines elided…]\n");
+        assert_eq!(cap_lines(text, 1), "[…3 lines elided…]\n");
+    }
+
+    #[test]
     fn oversized_capture_fails_open_at_strictly_more_than_four_mib() {
         let capture = "x".repeat(MAX_CAPTURE_BYTES + 1);
         let output = minimize(&Invocation::new(Program::Cargo, ["check"]), &capture, 0);
