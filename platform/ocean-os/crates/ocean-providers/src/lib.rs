@@ -7025,6 +7025,45 @@ mod tests {
         let alt = resolve_fallback_config(&e, &ProviderId::Google).unwrap();
         assert_eq!(alt.selection.provider, ProviderId::ClaudeCode);
     }
+
+    #[test]
+    fn fallback_order_treats_unset_empty_and_blank_as_default() {
+        // Unset, empty and all-comma overrides must yield the default order:
+        // an exported-but-blank var can never silently disable failover.
+        let default: Vec<String> = DEFAULT_FALLBACK_ORDER
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(fallback_order(&env(&[])), default, "unset");
+        assert_eq!(
+            fallback_order(&env(&[("OCEAN_PROVIDER_FALLBACK", "")])),
+            default,
+            "empty"
+        );
+        assert_eq!(
+            fallback_order(&env(&[("OCEAN_PROVIDER_FALLBACK", " , ,")])),
+            default,
+            "all commas"
+        );
+        // Set and non-blank: entries are trimmed and empties dropped.
+        let e = env(&[
+            ("OCEAN_MODEL", "deepseek-v4-pro"),
+            ("OCEAN_PROVIDER_FALLBACK", " a , ,b "),
+        ]);
+        assert_eq!(fallback_order(&e), vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn is_local_provider_covers_only_ollama_llamacpp_and_mesh() {
+        // Local engines keep their session history on the operator's machines,
+        // so a failed local route never fails over to a hosted model.
+        for local in [ProviderId::Ollama, ProviderId::LlamaCpp, ProviderId::Mesh] {
+            assert!(is_local_provider(&local), "{local:?}");
+        }
+        for hosted in [ProviderId::ClaudeCode, ProviderId::DeepSeek] {
+            assert!(!is_local_provider(&hosted), "{hosted:?}");
+        }
+    }
     // ---- GLM provider (Zhipu AI) -----------------------------------------
 
     #[test]
