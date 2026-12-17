@@ -970,4 +970,63 @@ mod tests {
             PlannerState::Gathering { proposal: None, .. }
         ));
     }
+
+    #[test]
+    fn validate_required_accepts_within_limit_counting_chars() {
+        assert_eq!(validate_required("title", "x", 1), Ok(()));
+        assert_eq!(validate_required("title", "éé", 2), Ok(()));
+    }
+
+    #[test]
+    fn validate_required_rejects_blank_and_overlong() {
+        assert_eq!(
+            validate_required("title", "", 3),
+            Err("title must not be blank".to_string())
+        );
+        assert_eq!(
+            validate_required("title", "  \t", 3),
+            Err("title must not be blank".to_string())
+        );
+        assert_eq!(
+            validate_required("title", "abcd", 3),
+            Err("title exceeds 3 characters".to_string())
+        );
+        assert_eq!(
+            validate_required("title", "ééé", 2),
+            Err("title exceeds 2 characters".to_string())
+        );
+    }
+
+    #[test]
+    fn escape_markdown_text_escapes_list_delimiters_and_headings() {
+        assert_eq!(escape_markdown_text("1) a"), "1\\) a");
+        assert_eq!(escape_markdown_text("1. a"), "1\\. a");
+        assert_eq!(escape_markdown_text("# h"), "\\# h");
+    }
+
+    #[test]
+    fn escape_markdown_text_escapes_each_structural_punctuation() {
+        for ch in "*_`[]<>|~-+!.=".chars() {
+            let input = format!("a{ch}b");
+            assert_eq!(escape_markdown_text(&input), format!("a\\{ch}b"), "{ch}");
+        }
+    }
+
+    #[test]
+    fn escape_markdown_text_drops_carriage_returns() {
+        assert_eq!(escape_markdown_text("a\r\nb"), "a\nb");
+    }
+
+    #[test]
+    fn escape_markdown_text_escapes_leading_whitespace_per_line_only() {
+        assert_eq!(escape_markdown_text("  x"), "\\ \\ x");
+        assert_eq!(escape_markdown_text("\tx"), "\\\tx");
+        assert_eq!(escape_markdown_text("a\n  b"), "a\n\\ \\ b");
+        assert_eq!(escape_markdown_text("a b"), "a b");
+    }
+
+    #[test]
+    fn escape_markdown_text_passes_plain_letters_through() {
+        assert_eq!(escape_markdown_text("plain Text 123"), "plain Text 123");
+    }
 }
