@@ -11343,4 +11343,100 @@ mod tests {
             assert!((ada.s - 0.62).abs() < f32::EPSILON);
         }
     }
+
+    /// The inline-markdown tokenizer must return the byte offset just past
+    /// each construct's closer, paired with the matching run kind.
+    #[test]
+    fn markdown_token_at_matches_each_construct_with_its_kind() {
+        // `code` ends after the closing backtick.
+        assert_eq!(
+            markdown_token_at("`code` tail", 0),
+            Some((6, MarkdownRunKind::Code))
+        );
+        // Multi-byte body: the end is still one past the closing backtick.
+        assert_eq!(
+            markdown_token_at("`café`", 0),
+            Some((7, MarkdownRunKind::Code))
+        );
+        // [[wiki]] ends after "]]".
+        assert_eq!(
+            markdown_token_at("[[wiki]]", 0),
+            Some((8, MarkdownRunKind::WikiLink))
+        );
+        // [label](url) ends just after ')'.
+        assert_eq!(
+            markdown_token_at("[a](b)", 0),
+            Some((6, MarkdownRunKind::Link))
+        );
+        let mid = "go [ocean](https://ocean.dev) here";
+        assert_eq!(
+            markdown_token_at(mid, mid.find('[').unwrap()),
+            Some((mid.find(')').unwrap() + 1, MarkdownRunKind::Link))
+        );
+        // **bold** ends after the closing "**".
+        assert_eq!(
+            markdown_token_at("**b**", 0),
+            Some((5, MarkdownRunKind::Bold))
+        );
+        // *italic* ends after the closing "*".
+        assert_eq!(
+            markdown_token_at("*em*", 0),
+            Some((4, MarkdownRunKind::Italic))
+        );
+    }
+
+    #[test]
+    fn markdown_token_at_rejects_empty_bodies_unclosed_openers_and_plain_text() {
+        // Empty bodies are not tokens.
+        assert_eq!(markdown_token_at("``", 0), None);
+        assert_eq!(markdown_token_at("[[]]", 0), None);
+        assert_eq!(markdown_token_at("****", 0), None);
+        assert_eq!(markdown_token_at("**", 0), None);
+        // Unclosed openers.
+        assert_eq!(markdown_token_at("`no close", 0), None);
+        assert_eq!(markdown_token_at("[[no close", 0), None);
+        assert_eq!(markdown_token_at("**no close", 0), None);
+        assert_eq!(markdown_token_at("[a](no-close", 0), None);
+        // Plain text.
+        assert_eq!(markdown_token_at("just text", 0), None);
+        assert_eq!(markdown_token_at("a * b", 0), None);
+    }
+
+    #[test]
+    fn delimited_token_ends_after_the_closer_and_skips_empty_bodies() {
+        // End lands one past the closer, from a mid-string start.
+        assert_eq!(
+            delimited_token("pre **bold** post", 4, "**", "**", MarkdownRunKind::Bold),
+            Some((12, MarkdownRunKind::Bold))
+        );
+        // Multi-byte bodies count bytes, not chars: "é" is two bytes.
+        assert_eq!(
+            delimited_token("x [[café]] y", 2, "[[", "]]", MarkdownRunKind::WikiLink),
+            Some((11, MarkdownRunKind::WikiLink))
+        );
+        // An empty body (closer immediately after the opener) is not a token.
+        assert_eq!(
+            delimited_token("[[]]", 0, "[[", "]]", MarkdownRunKind::WikiLink),
+            None
+        );
+        // A missing closer is not a token.
+        assert_eq!(
+            delimited_token("`code", 0, "`", "`", MarkdownRunKind::Code),
+            None
+        );
+    }
+
+    #[test]
+    fn next_char_boundary_steps_over_multibyte_chars_and_stops_at_len() {
+        // ASCII advances one byte.
+        assert_eq!(next_char_boundary("héllo", 0), 1);
+        // "é" is two bytes: the next boundary is start + 2.
+        assert_eq!(next_char_boundary("héllo", 1), 3);
+        // A four-byte emoji advances four bytes.
+        assert_eq!(next_char_boundary("a😀b", 1), 5);
+        assert_eq!(next_char_boundary("a😀b", 5), 6);
+        // At the end (or in empty text) there is no next char: text.len().
+        assert_eq!(next_char_boundary("héllo", 6), 6);
+        assert_eq!(next_char_boundary("", 0), 0);
+    }
 }
