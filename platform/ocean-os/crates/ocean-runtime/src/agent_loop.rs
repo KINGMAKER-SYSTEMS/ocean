@@ -4497,4 +4497,16 @@ mod tests {
         let pushed = with_output_footer(Vec::new(), Some(&meta));
         assert_eq!(pushed, vec![Content::Text { text: footer }]);
     }
+
+    /// The always-kept core set is exactly the six lowercase names; a case
+    /// variant, other real tools, and the empty string all fall outside it.
+    #[test]
+    fn essential_tool_covers_exactly_the_six_core_names() {
+        for name in ["read", "bash", "edit", "write", "glob", "grep"] {
+            assert!(essential_tool(name), "{name} is essential");
+        }
+        for name in ["Read", "web_fetch", "todo", "hashline_edit", ""] {
+            assert!(!essential_tool(name), "{name:?} is not essential");
+        }
+    }
 }
