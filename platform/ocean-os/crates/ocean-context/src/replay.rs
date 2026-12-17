@@ -239,3 +239,87 @@ fn rev_list(repo_root: &Path, from: &str) -> Result<Vec<String>> {
         .map(str::to_string)
         .collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git_available() -> bool {
+        Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    fn git(repo: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args([
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// Temp repo with three commits; returns their SHAs oldest first.
+    fn three_commit_repo() -> (tempfile::TempDir, Vec<String>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path();
+        git(repo, &["init", "-q"]);
+        let mut shas = Vec::new();
+        for i in 1..=3 {
+            std::fs::write(repo.join("f.txt"), format!("v{i}\n")).expect("write");
+            git(repo, &["add", "f.txt"]);
+            git(repo, &["commit", "-q", "-m", &format!("c{i}")]);
+            shas.push(git(repo, &["rev-parse", "HEAD"]));
+        }
+        (dir, shas)
+    }
+
+    #[test]
+    fn rev_list_returns_commits_after_from_oldest_first() {
+        if !git_available() {
+            eprintln!("skipping: git not available");
+            return;
+        }
+        let (dir, shas) = three_commit_repo();
+        let got = rev_list(dir.path(), &shas[0]).expect("rev_list");
+        assert_eq!(got, vec![shas[1].clone(), shas[2].clone()]);
+    }
+
+    #[test]
+    fn rev_list_from_head_is_empty() {
+        if !git_available() {
+            eprintln!("skipping: git not available");
+            return;
+        }
+        let (dir, shas) = three_commit_repo();
+        let got = rev_list(dir.path(), &shas[2]).expect("rev_list");
+        assert!(got.is_empty(), "expected no commits, got {got:?}");
+    }
+
+    #[test]
+    fn rev_list_unknown_ref_is_error() {
+        if !git_available() {
+            eprintln!("skipping: git not available");
+            return;
+        }
+        let (dir, _shas) = three_commit_repo();
+        let err = rev_list(dir.path(), "no-such-ref").expect_err("unknown ref must fail");
+        assert!(!err.to_string().is_empty());
+    }
+}
