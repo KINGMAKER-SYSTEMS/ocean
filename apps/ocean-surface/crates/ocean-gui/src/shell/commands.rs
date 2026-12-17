@@ -152,4 +152,53 @@ mod tests {
 
         assert_eq!(commands[0].kind, ShellCommand::SaveNote);
     }
+
+    #[test]
+    fn normalize_query_strips_whitespace_and_lowercases() {
+        assert_eq!(normalize_query("  Save  Note "), "savenote");
+        assert_eq!(normalize_query("ÄB"), "äb");
+    }
+
+    #[test]
+    fn command_rank_prefix_of_compact_label() {
+        assert_eq!(command_rank("Rename Note", "renamen"), Some((0, 0)));
+    }
+
+    #[test]
+    fn command_rank_acronym_when_not_prefix() {
+        assert_eq!(command_rank("Rename Note", "rn"), Some((1, 0)));
+    }
+
+    #[test]
+    fn command_rank_mid_label_substring() {
+        // compact label "savenote": "venot" starts at index 2.
+        assert_eq!(command_rank("Save note", "venot"), Some((2, 2)));
+    }
+
+    #[test]
+    fn command_rank_scattered_subsequence() {
+        // compact label "savenote": v at 2, n at 4, t at 6 -> start 2, span 4.
+        assert_eq!(command_rank("Save note", "vnt"), Some((3, 2 * 100 + 4)));
+    }
+
+    #[test]
+    fn command_rank_no_match_is_none() {
+        assert_eq!(command_rank("Save note", "xyz"), None);
+    }
+
+    #[test]
+    fn subsequence_score_in_order_chars() {
+        assert_eq!(subsequence_score("savenote", "vnt"), Some((2, 4)));
+    }
+
+    #[test]
+    fn subsequence_score_out_of_order_or_missing_is_none() {
+        assert_eq!(subsequence_score("savenote", "tv"), None);
+        assert_eq!(subsequence_score("savenote", "sz"), None);
+    }
+
+    #[test]
+    fn subsequence_score_empty_query_is_zero() {
+        assert_eq!(subsequence_score("savenote", ""), Some((0, 0)));
+    }
 }
