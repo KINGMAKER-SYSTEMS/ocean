@@ -504,6 +504,16 @@ pub enum RoomStoreError {
         owner: String,
         reason: String,
     },
+    /// A service join would exceed the per-owner-per-room service cap
+    /// (`MAX_SERVICES_PER_OWNER_PER_ROOM`, issue #1366). Fail-closed: nothing
+    /// is written when this is returned. A rate-limit-shaped refusal on the
+    /// owner, not a fault, so callers map it beside
+    /// [`RoomStoreError::ScheduledPostCapReached`].
+    ServiceCapReached {
+        room: RoomKey,
+        owner: String,
+        cap: u32,
+    },
     /// A room-agent binding was asked for and does not exist. Absence is
     /// refusal, never a permissive fallback (Rooms Phase 1 §9).
     UnknownAgentBinding { room: RoomKey, agent: String },
@@ -675,6 +685,10 @@ impl std::fmt::Display for RoomStoreError {
                 owner,
                 reason,
             } => write!(f, "agent '{agent}' cannot be owned by '{owner}': {reason}"),
+            Self::ServiceCapReached { room, owner, cap } => write!(
+                f,
+                "room '{room}': owner '{owner}' already has the maximum of {cap} services"
+            ),
             Self::ResourceRootAlreadyGranted { room, resource_id } => write!(
                 f,
                 "room '{room}': that folder already has live grant '{resource_id}'"
@@ -4395,6 +4409,161 @@ impl SqliteRoomStore {
         Ok((record, message))
     }
 
+    /// The most services one Human owner may register in one room (#1366).
+    pub const MAX_SERVICES_PER_OWNER_PER_ROOM: u32 = 8;
+
+    /// Add a `Service` participant owned by a Human member (#1366).
+    ///
+    /// A service is a named, non-runnable contributor: it may author
+    /// transcript rows under its own id, but it is never woken and nothing
+    /// reads a row it writes as a command. The binding goes into the same
+    /// `room_agent_owners` attribution table as agents — it is attribution,
+    /// never execution admission — and the same fail-closed rules apply:
+    /// the owner must be a Human already in this room's roster, an existing
+    /// identical re-join stays idempotent, and the per-owner cap
+    /// [`Self::MAX_SERVICES_PER_OWNER_PER_ROOM`] is enforced inside the same
+    /// IMMEDIATE transaction as the insert, so a concurrent join cannot push
+    /// an owner past eight. Nothing is written on any refusal.
+    pub fn add_service_participant_with_owner(
+        &mut self,
+        key: &RoomKey,
+        participant: RoomParticipant,
+        owner_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(RoomRecord, RoomMessage)> {
+        if !self.room_is_open(key)? {
+            return Err(RoomStoreError::UnknownRoom(key.clone()));
+        }
+        if participant.kind != RoomParticipantKind::Service {
+            return Err(RoomStoreError::InvalidAgentOwner {
+                agent: participant.id.clone(),
+                owner: owner_id.to_string(),
+                reason: "only a Service participant can join through this path".into(),
+            });
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !Self::room_is_open_on(&tx, key)? {
+            return Err(RoomStoreError::UnknownRoom(key.clone()));
+        }
+
+        Self::guard_retired_participant_on(&tx, key, &participant)?;
+        Self::guard_participant_kind_on(&tx, key, &participant)?;
+        // Same immutability rule as agents: re-pointing a service to a new
+        // owner through the unauthenticated join route is ownership theft.
+        let prior_owner: Option<String> = tx
+            .query_row(
+                "SELECT owner_id FROM room_agent_owners WHERE room_id = ?1 AND agent_id = ?2",
+                params![key.as_str(), participant.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(prior) = prior_owner.as_deref() {
+            if prior != owner_id {
+                return Err(RoomStoreError::ParticipantRecordImmutable {
+                    room: key.clone(),
+                    participant: participant.id.clone(),
+                    field: "owner_id",
+                });
+            }
+        }
+        // Positive proof, inside the write lock: the owner must be a Human
+        // that is in this room right now. Same rule as
+        // `add_agent_participant_with_owner`; we do not trust the caller's
+        // roster read.
+        let owner_kind: Option<String> = tx
+            .query_row(
+                "SELECT kind FROM participants WHERE room_id = ?1 AND id = ?2",
+                params![key.as_str(), owner_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match owner_kind.as_deref() {
+            Some("human") => {}
+            Some(other) => {
+                return Err(RoomStoreError::InvalidAgentOwner {
+                    agent: participant.id,
+                    owner: owner_id.to_string(),
+                    reason: format!("owner is a '{other}', not a human"),
+                })
+            }
+            None => {
+                return Err(RoomStoreError::InvalidAgentOwner {
+                    agent: participant.id,
+                    owner: owner_id.to_string(),
+                    reason: "owner is not in this room's roster".into(),
+                })
+            }
+        }
+        // The per-owner cap, inside the same transaction as the insert: an
+        // already-recorded service re-joining does not consume a new slot
+        // (its binding row is the one the cap already counted), so the count
+        // excludes this service's own row.
+        let owned: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM room_agent_owners o
+              WHERE o.room_id = ?1 AND o.owner_id = ?2
+                AND o.agent_id != ?3
+                AND EXISTS (
+                    SELECT 1 FROM participants p
+                     WHERE p.room_id = o.room_id AND p.id = o.agent_id
+                       AND p.kind IN ('agent', 'service')
+                )",
+            params![key.as_str(), owner_id, participant.id],
+            |r| r.get(0),
+        )?;
+        if owned >= i64::from(Self::MAX_SERVICES_PER_OWNER_PER_ROOM) {
+            return Err(RoomStoreError::ServiceCapReached {
+                room: key.clone(),
+                owner: owner_id.to_string(),
+                cap: Self::MAX_SERVICES_PER_OWNER_PER_ROOM,
+            });
+        }
+
+        tx.execute(
+            "DELETE FROM participants WHERE room_id = ?1 AND id = ?2",
+            params![key.as_str(), participant.id],
+        )?;
+        let next_pos: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(position) + 1, 0) FROM participants WHERE room_id = ?1",
+            params![key.as_str()],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO participants (room_id, id, kind, display_name, position)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                key.as_str(),
+                participant.id,
+                encode_participant_kind(participant.kind),
+                participant.display_name,
+                next_pos,
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO room_agent_owners (room_id, agent_id, owner_id, created_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(room_id, agent_id) DO UPDATE SET owner_id = excluded.owner_id,
+                                                          created_at = excluded.created_at",
+            params![key.as_str(), participant.id, owner_id, now.to_rfc3339()],
+        )?;
+        let message = Self::insert_message_on(
+            &tx,
+            key,
+            MessageDraft::marker(
+                &participant.id,
+                participant.kind,
+                RoomMessageKind::ParticipantJoined,
+                &format!("{} joined", marker_prose(&participant.display_name)),
+            ),
+            now,
+        )?;
+        Self::touch_on(&tx, key, now)?;
+        tx.commit()?;
+        let record = self.load_record(key, false)?.expect("room exists");
+        Ok((record, message))
+    }
+
     /// Every agent->owner binding in this room, as
     /// `(agent_id, owner_id, owner_present)`, ordered by roster position.
     ///
@@ -4421,7 +4590,7 @@ impl SqliteRoomStore {
                FROM room_agent_owners o
                JOIN participants p
                  ON p.room_id = o.room_id AND p.id = o.agent_id
-              WHERE o.room_id = ?1 AND p.kind = 'agent'
+              WHERE o.room_id = ?1 AND p.kind IN ('agent', 'service')
               ORDER BY p.position",
         )?;
         let rows = stmt.query_map(params![key.as_str()], |row| {
@@ -9704,6 +9873,7 @@ fn encode_participant_kind(k: RoomParticipantKind) -> &'static str {
         RoomParticipantKind::Bot => "bot",
         RoomParticipantKind::Tool => "tool",
         RoomParticipantKind::System => "system",
+        RoomParticipantKind::Service => "service",
     }
 }
 
@@ -9714,6 +9884,7 @@ fn decode_participant_kind(s: &str) -> Result<RoomParticipantKind> {
         "bot" => RoomParticipantKind::Bot,
         "tool" => RoomParticipantKind::Tool,
         "system" => RoomParticipantKind::System,
+        "service" => RoomParticipantKind::Service,
         other => {
             return Err(RoomStoreError::Encode(format!(
                 "unknown participant kind: {other}"
@@ -13370,6 +13541,126 @@ mod tests {
             kind: RoomParticipantKind::Agent,
             display_name: name.into(),
         }
+    }
+
+    fn owned_service(id: &str, name: &str) -> RoomParticipant {
+        RoomParticipant {
+            id: id.into(),
+            kind: RoomParticipantKind::Service,
+            display_name: name.into(),
+        }
+    }
+
+    /// An owner's ninth service is refused: the per-owner-per-room cap is 8.
+    /// Mutation: delete the cap query -> RED.
+    #[test]
+    fn ninth_service_for_one_owner_is_refused() {
+        let mut s = store();
+        let key = RoomKey::new("service-cap");
+        s.create(key.clone(), "Service Cap", None, now()).unwrap();
+        s.add_participant(&key, human("alice", "Alice"), now())
+            .unwrap();
+        for n in 0..8 {
+            s.add_service_participant_with_owner(
+                &key,
+                owned_service(&format!("svc-{n}"), &format!("Service {n}")),
+                "alice",
+                now(),
+            )
+            .expect("first eight services are admitted");
+        }
+        let ninth = s.add_service_participant_with_owner(
+            &key,
+            owned_service("svc-8", "Service 8"),
+            "alice",
+            now(),
+        );
+        assert!(
+            matches!(ninth, Err(RoomStoreError::ServiceCapReached { .. })),
+            "the ninth service for one owner must be refused"
+        );
+        let room = s.get(&key).unwrap().unwrap();
+        assert_eq!(
+            room.room
+                .participants
+                .iter()
+                .filter(|p| p.kind == RoomParticipantKind::Service)
+                .count(),
+            8,
+            "the refused ninth must leave no roster row"
+        );
+        // Another owner's ninth-of-their-own is unaffected by alice's cap.
+        s.add_participant(&key, human("bob", "Bob"), now()).unwrap();
+        s.add_service_participant_with_owner(
+            &key,
+            owned_service("bob-svc", "Bob Service"),
+            "bob",
+            now(),
+        )
+        .expect("a second owner keeps their own budget of eight");
+        // Re-joining an already-registered service stays idempotent, even at
+        // the cap: the owner row already exists and is not double-counted.
+        s.add_service_participant_with_owner(
+            &key,
+            owned_service("svc-0", "Service 0"),
+            "alice",
+            now(),
+        )
+        .expect("an identical re-join at the cap is idempotent");
+    }
+
+    /// A service with no owner, or an owner that is absent or not a human, is
+    /// refused with nothing written.
+    #[test]
+    fn service_without_a_human_owner_is_refused() {
+        let mut s = store();
+        let key = RoomKey::new("service-owner");
+        s.create(key.clone(), "Service Owner", None, now()).unwrap();
+        s.add_participant(&key, human("alice", "Alice"), now())
+            .unwrap();
+
+        let no_owner = s.add_service_participant_with_owner(
+            &key,
+            owned_service("svc", "Service"),
+            "ghost",
+            now(),
+        );
+        assert!(matches!(
+            no_owner,
+            Err(RoomStoreError::InvalidAgentOwner { .. })
+        ));
+
+        let non_human = s.add_service_participant_with_owner(
+            &key,
+            owned_service("svc", "Service"),
+            "alice-bot",
+            now(),
+        );
+        assert!(matches!(
+            non_human,
+            Err(RoomStoreError::InvalidAgentOwner { .. })
+        ));
+        s.add_participant(&key, owned_agent("alice-bot", "Bot"), now())
+            .unwrap();
+        let bot_owner = s.add_service_participant_with_owner(
+            &key,
+            owned_service("svc", "Service"),
+            "alice-bot",
+            now(),
+        );
+        assert!(matches!(
+            bot_owner,
+            Err(RoomStoreError::InvalidAgentOwner { .. })
+        ));
+
+        let room = s.get(&key).unwrap().unwrap();
+        assert!(
+            room.room
+                .participants
+                .iter()
+                .all(|p| p.kind != RoomParticipantKind::Service),
+            "every refused service must leave no roster row"
+        );
     }
 
     /// THE persistence gate for "a worker persists alongside their agents".

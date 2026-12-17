@@ -848,6 +848,10 @@ pub enum RoomParticipantKind {
     Bot,
     Tool,
     System,
+    /// A named non-runnable contributor owned by a human member (issue #1366).
+    /// It may author transcript rows under its own id and is never woken; a
+    /// row it writes is never read as a command.
+    Service,
 }
 
 /// A **persistent room entity** (OCEAN-39).

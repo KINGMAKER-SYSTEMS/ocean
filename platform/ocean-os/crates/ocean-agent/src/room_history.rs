@@ -87,6 +87,7 @@ pub enum RoomHistoryAuthorKind {
     System,
     Bot,
     Tool,
+    Service,
 }
 
 impl RoomHistoryAuthorKind {
@@ -97,6 +98,7 @@ impl RoomHistoryAuthorKind {
             Self::System => "system",
             Self::Bot => "bot",
             Self::Tool => "tool",
+            Self::Service => "service",
         }
     }
 }
@@ -504,6 +506,7 @@ mod tests {
         assert_eq!(RoomHistoryAuthorKind::System.as_str(), "system");
         assert_eq!(RoomHistoryAuthorKind::Bot.as_str(), "bot");
         assert_eq!(RoomHistoryAuthorKind::Tool.as_str(), "tool");
+        assert_eq!(RoomHistoryAuthorKind::Service.as_str(), "service");
         assert_eq!(parse_canonical_seq("0").unwrap(), 0);
         let max = u64::MAX.to_string();
         assert_eq!(parse_canonical_seq(&max).unwrap(), u64::MAX);

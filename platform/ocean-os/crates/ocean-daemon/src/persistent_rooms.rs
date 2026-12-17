@@ -615,6 +615,7 @@ fn room_history_row(message: RoomMessage) -> ocean_agent::RoomHistoryRow {
         RoomParticipantKind::System => ocean_agent::RoomHistoryAuthorKind::System,
         RoomParticipantKind::Bot => ocean_agent::RoomHistoryAuthorKind::Bot,
         RoomParticipantKind::Tool => ocean_agent::RoomHistoryAuthorKind::Tool,
+        RoomParticipantKind::Service => ocean_agent::RoomHistoryAuthorKind::Service,
     };
     ocean_agent::RoomHistoryRow {
         seq: message.seq,
@@ -934,6 +935,9 @@ pub(super) fn room_store_error_response(
         // The binding's daily cap of agent-authored top-level posts is a rate
         // limit on the agent, not a fault: nothing was written (#502).
         ScheduledPostCapReached { .. } => StatusCode::TOO_MANY_REQUESTS,
+        // A human may own at most 8 services in a room (#1366). Nothing was
+        // written; the owner retires one before registering another.
+        ServiceCapReached { .. } => StatusCode::CONFLICT,
         // A mail draft field was empty, too long, or carried control
         // characters. The store refused it having written nothing, and no
         // version the caller could re-read would make it well formed (#554).
@@ -2148,10 +2152,13 @@ pub(super) struct RoomJoinRequest {
     /// What kind of actor is joining. Defaults to `human`.
     #[serde(default = "default_participant_kind")]
     pub(super) kind: RoomParticipantKind,
-    /// The WORKER who owns this agent. Only meaningful for `kind: Agent`, and
-    /// the owner must already be a Human on this room's roster. This is the
-    /// local half of "a worker persists alongside their agents": it makes
-    /// "my agent" a real relationship in a room with no federation.
+    /// The WORKER who owns this agent, or (#1366) the HUMAN who owns this
+    /// service. Only meaningful for `kind: Agent` (required, roster-checked)
+    /// and `kind: Service` (required by #1366: an unowned service is the
+    /// shape the issue refuses). The owner must already be a Human on this
+    /// room's roster. This is the local half of "a worker persists alongside
+    /// their agents": it makes "my agent" a real relationship in a room with
+    /// no federation.
     #[serde(default)]
     pub(super) owner_id: Option<String>,
 }
@@ -2244,13 +2251,33 @@ pub(super) async fn room_join(
     // An owner is only meaningful for an Agent. Refuse it elsewhere rather than
     // silently dropping it — a caller that believed it recorded ownership and
     // did not is the false-success class this work exists to remove.
-    if req.owner_id.is_some() && !matches!(req.kind, RoomParticipantKind::Agent) {
+    //
+    // Issue #1366 makes one exception: a Service participant is defined BY its
+    // owning human, so a service join without `owner_id` is the unowned shape
+    // the issue refuses. Everything else (Human/Bot/Tool/System) stays
+    // owner-less; the store rejects a non-Agent/non-Service owner row.
+    if req.owner_id.is_none() && matches!(req.kind, RoomParticipantKind::Service) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "code": "service_requires_owner",
+                "error": "a service member is owned by a human; owner_id is required",
+            })),
+        );
+    }
+    if req.owner_id.is_some()
+        && !matches!(
+            req.kind,
+            RoomParticipantKind::Agent | RoomParticipantKind::Service
+        )
+    {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({
                 "ok": false,
                 "code": "owner_requires_agent",
-                "error": "owner_id is only valid for a participant of kind 'agent'",
+                "error": "owner_id is only valid for a participant of kind 'agent' or 'service'",
             })),
         );
     }
@@ -2260,12 +2287,22 @@ pub(super) async fn room_join(
         kind: req.kind,
         display_name: req.display_name,
     };
-    let result = with_rooms(&state, |reg| match owner_id.as_deref() {
-        // The store validates the owner against the live roster INSIDE the same
-        // transaction as the insert, so a concurrent leave cannot strand an
-        // agent owned by someone who is gone.
-        Some(owner) => reg.add_agent_participant_with_owner(&key, participant, owner, Utc::now()),
-        None => reg.add_participant_with_message(&key, participant, Utc::now()),
+    let result = with_rooms(&state, |reg| {
+        match (owner_id.as_deref(), participant.kind) {
+            // The store validates the owner against the live roster INSIDE the same
+            // transaction as the insert, so a concurrent leave cannot strand an
+            // agent owned by someone who is gone.
+            (Some(owner), RoomParticipantKind::Agent) => {
+                reg.add_agent_participant_with_owner(&key, participant, owner, Utc::now())
+            }
+            // Issue #1366: a service registers through its own store path, which
+            // proves the human owner, enforces the 8-per-owner cap and writes the
+            // attribution row inside one IMMEDIATE transaction.
+            (Some(owner), RoomParticipantKind::Service) => {
+                reg.add_service_participant_with_owner(&key, participant, owner, Utc::now())
+            }
+            _ => reg.add_participant_with_message(&key, participant, Utc::now()),
+        }
     });
     match result {
         Ok((rec, message)) => {
@@ -2995,7 +3032,10 @@ pub(super) async fn room_post_message(
     let mut convened = std::collections::HashSet::new();
     // Agents whose turn this row actually admitted (a subset of `convened`).
     let mut admitted = std::collections::HashSet::new();
-    if !matches!(req.author_kind, RoomParticipantKind::Agent) {
+    if !matches!(
+        req.author_kind,
+        RoomParticipantKind::Agent | RoomParticipantKind::Service
+    ) {
         // Every trigger source for THIS row, in a fixed order: each @-mention in
         // body order, then (G3) the thread-root author when this post is a reply.
         // A single evaluation loop keeps one convene footprint per agent.
@@ -10944,6 +10984,101 @@ mod tests {
         assert!(!transcript
             .iter()
             .any(|message| message.body.starts_with("auto-convene:")));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn service_member_posts_as_itself_wakes_nobody_and_is_capped_per_owner() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = fake_convene_state(&tmp);
+        clear_turn_captures();
+        let (_replay, mut trigger_rx) = state.agent_events.subscribe_with_replay(None);
+        let key = RoomKey::new("service-member");
+        create_mention_room(&state, &key);
+        join_human(&state, &key);
+
+        async fn join_service(
+            state: &AppState,
+            key: &RoomKey,
+            id: &str,
+            owner: Option<&str>,
+        ) -> StatusCode {
+            room_join(
+                State(state.clone()),
+                Path(key.as_str().to_string()),
+                Json(RoomJoinRequest {
+                    id: id.into(),
+                    display_name: format!("Service {id}"),
+                    kind: RoomParticipantKind::Service,
+                    owner_id: owner.map(str::to_owned),
+                }),
+            )
+            .await
+            .0
+        }
+
+        // An unowned service is refused and writes nothing.
+        assert_eq!(
+            join_service(&state, &key, "factory", None).await,
+            StatusCode::BAD_REQUEST
+        );
+        // A service owned by a human registers.
+        assert_eq!(
+            join_service(&state, &key, "factory", Some("human")).await,
+            StatusCode::OK
+        );
+
+        // It posts as itself, mentioning a roster member; nobody is woken.
+        let (status, body) = room_post_message(
+            State(state.clone()),
+            Path(key.as_str().to_string()),
+            Json(RoomMessageRequest {
+                author_id: "factory".into(),
+                author_kind: RoomParticipantKind::Service,
+                body: "@human build finished".into(),
+                thread_parent_seq: None,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(body.0["triggers_fired"], json!([]));
+        assert!(matches!(
+            trigger_rx.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        assert!(state.requests.read().await.is_empty());
+        assert!(state.runtime.list_sessions(None).unwrap().is_empty());
+        let transcript =
+            with_rooms(&state, |store| store.transcript(&key, None)).expect("transcript");
+        let row = transcript
+            .iter()
+            .find(|m| m.body == "@human build finished")
+            .expect("service row");
+        assert_eq!(row.author_id, "factory");
+        assert_eq!(row.author_kind, RoomParticipantKind::Service);
+        assert!(!transcript
+            .iter()
+            .any(|m| m.body.starts_with("auto-convene:")));
+
+        // Seven more fill the cap of 8; the ninth is refused.
+        for n in 2..=8 {
+            assert_eq!(
+                join_service(&state, &key, &format!("svc{n}"), Some("human")).await,
+                StatusCode::OK
+            );
+        }
+        assert_eq!(
+            join_service(&state, &key, "svc9", Some("human")).await,
+            StatusCode::CONFLICT
+        );
+        let roster = with_rooms(&state, |store| store.room_participants(&key)).expect("roster");
+        assert_eq!(
+            roster
+                .iter()
+                .filter(|p| p.kind == RoomParticipantKind::Service)
+                .count(),
+            8
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
