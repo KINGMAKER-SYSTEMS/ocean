@@ -14488,4 +14488,43 @@ mod tests {
             "LoginDone must refresh the welcome provider line"
         );
     }
+
+    #[test]
+    fn applescript_string_wraps_plain_path_in_quotes() {
+        assert_eq!(applescript_string("/tmp/a b"), "\"/tmp/a b\"");
+    }
+
+    #[test]
+    fn applescript_string_escapes_double_quote() {
+        assert_eq!(applescript_string("a\"b"), "\"a\\\"b\"");
+    }
+
+    #[test]
+    fn applescript_string_escapes_backslash() {
+        assert_eq!(applescript_string("a\\b"), "\"a\\\\b\"");
+    }
+
+    #[test]
+    fn applescript_string_escapes_backslash_before_quote() {
+        // Input `a\"b` must become `"a\\\"b"`: the backslash is doubled first,
+        // so the quote's own escape backslash is not re-escaped.
+        assert_eq!(applescript_string("a\\\"b"), "\"a\\\\\\\"b\"");
+    }
+
+    #[test]
+    fn permission_mode_label_matches_permission_options_for_every_mode() {
+        for (mode, expected) in [
+            (PermissionMode::Manual, "Manually approve"),
+            (PermissionMode::Automatic, "Automatically approve"),
+            (PermissionMode::SkipAll, "Skip all approvals"),
+        ] {
+            assert_eq!(permission_mode_label(mode), expected);
+            let option = PERMISSION_OPTIONS
+                .iter()
+                .find(|(candidate, _, _)| *candidate == mode)
+                .expect("mode listed in PERMISSION_OPTIONS");
+            assert_eq!(permission_mode_label(mode), option.1);
+            assert_eq!(PERMISSION_OPTIONS[permission_mode_index(mode)].0, mode);
+        }
+    }
 }
