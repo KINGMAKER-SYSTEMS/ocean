@@ -645,11 +645,23 @@ pub(crate) fn origin_icon(tag: &str) -> Option<AnyView> {
 /// Uses `js_sys::Date` for the browser's local time. Falls back to the raw
 /// date text when parsing fails.
 pub(crate) fn fmt_relative_time(updated_at: &str) -> String {
-    let ts = js_sys::Date::parse(updated_at);
-    if ts.is_nan() {
-        return updated_at[..updated_at.len().min(10)].to_string();
+    relative_time_label(
+        updated_at,
+        js_sys::Date::parse(updated_at),
+        js_sys::Date::now(),
+    )
+}
+
+/// Pure bucketing behind `fmt_relative_time`. `ts_ms` is the parsed timestamp
+/// and `now_ms` the current time, both in epoch milliseconds. A NaN `ts_ms`
+/// or a timestamp older than a week yields the first 10 characters of
+/// `updated_at` (char-safe, never panics).
+pub(crate) fn relative_time_label(updated_at: &str, ts_ms: f64, now_ms: f64) -> String {
+    let prefix = || updated_at.chars().take(10).collect::<String>();
+    if ts_ms.is_nan() {
+        return prefix();
     }
-    let diff_s = (js_sys::Date::now() - ts) / 1000.0;
+    let diff_s = (now_ms - ts_ms) / 1000.0;
     if diff_s < 60.0 {
         "just now".into()
     } else if diff_s < 3600.0 {
@@ -659,7 +671,7 @@ pub(crate) fn fmt_relative_time(updated_at: &str) -> String {
     } else if diff_s < 604800.0 {
         format!("{}d ago", (diff_s / 86400.0) as u32)
     } else {
-        updated_at[..10].to_string()
+        prefix()
     }
 }
 
@@ -1544,6 +1556,66 @@ fn session_row(
 
 #[cfg(test)]
 mod tests {
+    use super::relative_time_label;
+
+    const NOW: f64 = 1_800_000_000_000.0;
+    const TS: &str = "2025-01-02T03:04:05Z";
+
+    fn label(age_s: f64) -> String {
+        relative_time_label(TS, NOW - age_s * 1000.0, NOW)
+    }
+
+    #[test]
+    fn relative_time_second_and_minute_boundary() {
+        assert_eq!(label(59.0), "just now");
+        assert_eq!(label(60.0), "1m ago");
+    }
+
+    #[test]
+    fn relative_time_minute_and_hour_boundary() {
+        assert_eq!(label(59.0 * 60.0), "59m ago");
+        assert_eq!(label(60.0 * 60.0), "1h ago");
+    }
+
+    #[test]
+    fn relative_time_hour_and_day_boundary() {
+        assert_eq!(label(23.0 * 3600.0), "23h ago");
+        assert_eq!(label(24.0 * 3600.0), "1d ago");
+    }
+
+    #[test]
+    fn relative_time_day_and_week_boundary() {
+        assert_eq!(label(6.0 * 86400.0), "6d ago");
+        assert_eq!(label(7.0 * 86400.0), "2025-01-02");
+    }
+
+    #[test]
+    fn relative_time_nan_returns_prefix() {
+        assert_eq!(relative_time_label(TS, f64::NAN, NOW), "2025-01-02");
+        assert_eq!(relative_time_label("bad", f64::NAN, NOW), "bad");
+    }
+
+    #[test]
+    fn relative_time_short_old_input_does_not_panic() {
+        assert_eq!(
+            relative_time_label("2025", NOW - 30.0 * 86400.0 * 1000.0, NOW),
+            "2025"
+        );
+    }
+
+    #[test]
+    fn relative_time_non_ascii_does_not_panic() {
+        let s = "日本語日本語日本語日本語日本語";
+        assert_eq!(
+            relative_time_label(s, f64::NAN, NOW),
+            "日本語日本語日本語日"
+        );
+        assert_eq!(
+            relative_time_label(s, NOW - 30.0 * 86400.0 * 1000.0, NOW),
+            "日本語日本語日本語日"
+        );
+    }
+
     #[test]
     fn split_origin_parses_web_prefix() {
         let (badge, title) = super::split_origin("[WEB] hi there");
