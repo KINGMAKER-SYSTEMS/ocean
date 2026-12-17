@@ -4727,6 +4727,73 @@ mod tests {
     }
 
     #[test]
+    fn is_relative_ancestor_pins_empty_root_and_segment_boundaries() {
+        assert!(
+            is_relative_ancestor("", "a"),
+            "the empty root path should be an ancestor of every non-root entry"
+        );
+        assert!(
+            !is_relative_ancestor("", ""),
+            "the empty root path should not be an ancestor of itself"
+        );
+        assert!(
+            !is_relative_ancestor("a", "a"),
+            "a path should never be an ancestor of itself"
+        );
+        assert!(
+            is_relative_ancestor("a", "a/b"),
+            "a segment prefix followed by a separator should be an ancestor"
+        );
+        assert!(
+            !is_relative_ancestor("a", "ab"),
+            "a partial-segment prefix should not be treated as an ancestor"
+        );
+        assert!(
+            !is_relative_ancestor("a/b", "a"),
+            "a descendant path should not be an ancestor of its parent"
+        );
+    }
+
+    #[test]
+    fn compare_depth_first_paths_orders_relative_children_before_parent_and_lexically() {
+        assert_eq!(
+            compare_depth_first_paths("a/b", "a"),
+            Ordering::Less,
+            "descendant paths should sort before their ancestors"
+        );
+
+        let mut paths = vec!["b/c", "a", "b/a", "b"];
+        paths.sort_unstable_by(|left, right| compare_depth_first_paths(left, right));
+
+        assert_eq!(
+            paths,
+            vec!["a", "b/a", "b/c", "b"],
+            "siblings should stay in lexical order while descendants precede parents"
+        );
+    }
+
+    #[test]
+    fn is_under_pruned_relative_dir_pins_ancestor_and_prefix_boundaries() {
+        let pruned = vec![String::from("x")];
+        assert!(
+            is_under_pruned_relative_dir("x/y", &pruned),
+            "entries below a pruned directory should be reported as under it"
+        );
+        assert!(
+            !is_under_pruned_relative_dir("x", &pruned),
+            "the pruned directory itself should not count as under it"
+        );
+        assert!(
+            !is_under_pruned_relative_dir("xy/z", &pruned),
+            "a partial-segment prefix of a pruned directory should not match"
+        );
+        assert!(
+            !is_under_pruned_relative_dir("x/y", &[]),
+            "an empty pruned list should never report an entry as under it"
+        );
+    }
+
+    #[test]
     fn walk_request_collect_contents_first_uses_collected_fallback() {
         let tree = temp_tree("request-contents-first");
         fs::create_dir_all(tree.path().join("nested")).expect("nested dir should be created");

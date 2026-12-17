@@ -2799,4 +2799,37 @@ mod tests {
             "recent"
         );
     }
+
+    #[test]
+    fn project_slug_lowercases_and_joins_with_single_dashes() {
+        assert_eq!(super::project_slug("My Project"), "my-project");
+        assert_eq!(super::project_slug("  a--b  "), "a-b");
+        // Only ASCII alphanumerics survive; other characters act as separators.
+        assert_eq!(super::project_slug("Ünïcode Name!"), "n-code-name");
+    }
+
+    #[test]
+    fn project_slug_falls_back_when_no_ascii_alphanumerics() {
+        assert_eq!(super::project_slug("!!!"), "project-name");
+        assert_eq!(super::project_slug(""), "project-name");
+    }
+
+    #[test]
+    fn project_slug_has_no_trailing_dash() {
+        assert_eq!(super::project_slug("My Project!!"), "my-project");
+    }
+
+    #[test]
+    fn dot_label_maps_data_state_to_aria_label() {
+        assert_eq!(super::dot_label("permission"), "Waiting for permission");
+        assert_eq!(super::dot_label("cancelling"), "Cancelling");
+        assert_eq!(super::dot_label("running"), "Running");
+        assert_eq!(super::dot_label("recent"), "Recent activity");
+    }
+
+    #[test]
+    fn dot_label_unknown_state_is_idle() {
+        assert_eq!(super::dot_label("idle"), "Idle");
+        assert_eq!(super::dot_label("paused"), "Idle");
+    }
 }
