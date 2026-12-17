@@ -605,6 +605,61 @@ fn wall_secs() -> f64 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn internal_browser_urls_are_filtered() {
+        for url in [
+            "devtools://devtools/bundled/inspector.html",
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnop/popup.html",
+            "chrome://settings/",
+            "chrome-untrusted://new-tab-page/",
+        ] {
+            assert!(is_devtools_or_internal(url), "expected to filter {url:?}");
+        }
+    }
+
+    #[test]
+    fn other_browser_urls_are_not_filtered() {
+        for url in [
+            "https://example.com",
+            "about:blank",
+            "",
+            "https://chrome.com",
+            "https://x/devtools://",
+            "chrome-untrusted-lookalike://new-tab-page/",
+        ] {
+            assert!(
+                !is_devtools_or_internal(url),
+                "unexpectedly filtered {url:?}"
+            );
+        }
+    }
+
+    fn frame_metadata(timestamp: Option<f64>) -> ScreencastFrameMetadata {
+        let mut metadata = serde_json::json!({
+            "offsetTop": 0,
+            "pageScaleFactor": 1,
+            "deviceWidth": 800,
+            "deviceHeight": 600,
+            "scrollOffsetX": 0,
+            "scrollOffsetY": 0,
+        });
+        if let Some(timestamp) = timestamp {
+            metadata["timestamp"] = serde_json::json!(timestamp);
+        }
+        serde_json::from_value(metadata).expect("valid screencast frame metadata")
+    }
+
+    #[test]
+    fn ts_of_prefers_the_frame_timestamp() {
+        let timestamp = 1234.5;
+        assert_eq!(ts_of(&frame_metadata(Some(timestamp))), timestamp);
+    }
+
+    #[test]
+    fn ts_of_falls_back_to_positive_wall_clock_time() {
+        assert!(ts_of(&frame_metadata(None)) > 0.0);
+    }
+
     // ── named-key code table ────────────────────────────────────────────────
 
     #[test]
