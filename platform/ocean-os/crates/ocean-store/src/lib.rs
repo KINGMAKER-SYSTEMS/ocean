@@ -10016,6 +10016,116 @@ mod tests {
     }
 
     #[test]
+    fn encode_and_decode_policy_none_is_none() {
+        assert!(encode_policy(None).unwrap().is_none());
+        assert!(decode_policy(None).unwrap().is_none());
+    }
+
+    #[test]
+    fn policy_round_trips_each_flag_and_schedule() {
+        // Each boolean in both states: all off (the default), each flag alone,
+        // then all on together with no schedule.
+        let mut policies = vec![
+            RoomTriggerPolicy::default(),
+            RoomTriggerPolicy {
+                on_mention: true,
+                ..Default::default()
+            },
+            RoomTriggerPolicy {
+                on_thread_reply: true,
+                ..Default::default()
+            },
+            RoomTriggerPolicy {
+                on_component_event: true,
+                ..Default::default()
+            },
+            RoomTriggerPolicy {
+                on_build_failure: true,
+                ..Default::default()
+            },
+            RoomTriggerPolicy {
+                on_ci_failure: true,
+                ..Default::default()
+            },
+            RoomTriggerPolicy {
+                on_mention: true,
+                on_thread_reply: true,
+                on_component_event: true,
+                on_build_failure: true,
+                on_ci_failure: true,
+                on_schedule: None,
+            },
+        ];
+        // on_schedule round-trips for a plain cron string and for one holding
+        // a quote, a comma and a backslash: the characters the hand-rolled
+        // writer escapes and the parser must split and unescape back.
+        for cron in ["0 9 * * 1", r#"0 9 * * 1",\FRI"#] {
+            policies.push(RoomTriggerPolicy {
+                on_mention: true,
+                on_ci_failure: true,
+                on_schedule: Some(cron.to_string()),
+                ..Default::default()
+            });
+        }
+        for policy in policies {
+            let encoded = encode_policy(Some(&policy))
+                .unwrap()
+                .expect("Some policy encodes to Some JSON");
+            assert_eq!(decode_policy(Some(&encoded)).unwrap(), Some(policy));
+        }
+        // A policy without a schedule omits the on_schedule key entirely,
+        // mirroring the serde skip_serializing_if contract in ocean-core.
+        assert_eq!(
+            serialize_policy(&RoomTriggerPolicy::default()).unwrap(),
+            "{\"on_mention\":false,\"on_thread_reply\":false,\
+             \"on_component_event\":false,\"on_build_failure\":false,\
+             \"on_ci_failure\":false}"
+        );
+    }
+
+    #[test]
+    fn parse_policy_ignores_unknown_fields_and_defaults_missing_ones() {
+        assert_eq!(parse_policy("{}").unwrap(), RoomTriggerPolicy::default());
+        assert_eq!(parse_policy("{ }").unwrap(), RoomTriggerPolicy::default());
+        // Fields absent from the JSON (older rows, or ones the writer omits)
+        // keep their defaults; only what is present is read back.
+        assert_eq!(
+            parse_policy(r#"{"on_mention":true,"on_schedule":"0 9 * * 1"}"#).unwrap(),
+            RoomTriggerPolicy {
+                on_mention: true,
+                on_schedule: Some("0 9 * * 1".to_string()),
+                ..Default::default()
+            }
+        );
+        // Unknown fields are ignored, for forward compatibility.
+        assert_eq!(
+            parse_policy(r#"{"on_ci_failure":true,"future_field":123}"#).unwrap(),
+            RoomTriggerPolicy {
+                on_ci_failure: true,
+                ..Default::default()
+            }
+        );
+        // Boolean fields other than the literal `true` read as false.
+        assert_eq!(
+            parse_policy(r#"{"on_mention":false,"on_thread_reply":true}"#).unwrap(),
+            RoomTriggerPolicy {
+                on_thread_reply: true,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn parse_policy_rejects_non_objects_and_fields_without_colons() {
+        for bad in ["", "   ", "[1,2]", "\"policy\"", "null", "42", "{"] {
+            assert!(parse_policy(bad).is_err(), "expected error for {bad:?}");
+        }
+        for bad in [r#"{"on_mention"}"#, r#"{"on_mention":true,"garbage"}"#] {
+            assert!(parse_policy(bad).is_err(), "expected error for {bad:?}");
+        }
+    }
+
+    #[test]
     fn decode_room_list_cursor_round_trips_escaped_and_unicode_fields() {
         let updated_at = r#"2026-12-15,"時"\刻"#;
         let id = r#"room,"café"\東京"#;
