@@ -27,6 +27,12 @@ pub struct TermPane {
     scrollback: usize,
 }
 
+/// `$SHELL` when set; otherwise `/bin/sh`, which exists on every POSIX system
+/// (the previous `/bin/zsh` fallback is missing on Linux runners).
+fn resolve_shell(shell_env: Option<String>) -> String {
+    shell_env.unwrap_or_else(|| "/bin/sh".into())
+}
+
 impl TermPane {
     pub fn new(cwd: &std::path::Path, rows: u16, cols: u16) -> Result<Self> {
         let rows = rows.max(MIN_ROWS);
@@ -39,7 +45,7 @@ impl TermPane {
             pixel_height: 0,
         })?;
 
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+        let shell = resolve_shell(std::env::var("SHELL").ok());
         let mut cmd = CommandBuilder::new(shell);
         cmd.cwd(cwd);
         cmd.env("TERM", "xterm-256color");
@@ -192,7 +198,17 @@ pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
 
 #[cfg(test)]
 mod paste_tests {
-    use super::paste_bytes;
+    use super::{paste_bytes, resolve_shell};
+
+    #[test]
+    fn shell_falls_back_to_bin_sh_when_env_unset() {
+        assert_eq!(resolve_shell(None), "/bin/sh");
+    }
+
+    #[test]
+    fn shell_uses_env_when_set() {
+        assert_eq!(resolve_shell(Some("/usr/bin/fish".into())), "/usr/bin/fish");
+    }
 
     #[test]
     fn raw_paste_converts_newlines_to_carriage_returns() {
