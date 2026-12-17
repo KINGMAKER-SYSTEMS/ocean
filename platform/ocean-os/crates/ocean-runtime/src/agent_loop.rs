@@ -4416,4 +4416,85 @@ mod tests {
             serde_json::to_value(&legacy).unwrap()
         );
     }
+
+    /// A stream retry is offered only for provider statuses that can clear
+    /// themselves — 429 and the 5xx server range — never for other client
+    /// errors, a status above 5xx, or a non-provider failure.
+    #[test]
+    fn transient_stream_errors_are_rate_limit_and_server_statuses() {
+        for status in [429, 500, 503, 599] {
+            let err = AgentError::Provider(ocean_protocol::Error::ProviderError {
+                status,
+                body: "overloaded".into(),
+            });
+            assert!(is_transient_stream_error(&err), "status {status} retries");
+        }
+        for status in [400, 401, 404, 499, 600] {
+            let err = AgentError::Provider(ocean_protocol::Error::ProviderError {
+                status,
+                body: "no retry".into(),
+            });
+            assert!(
+                !is_transient_stream_error(&err),
+                "status {status} does not retry"
+            );
+        }
+        let other = AgentError::Other("stream broke".into());
+        assert!(!is_transient_stream_error(&other));
+    }
+
+    /// The footer lands where the model will read it: appended to the last
+    /// text block after a blank line when there is one, pushed as its own new
+    /// text block when the last block is not text or the content is empty,
+    /// and skipped entirely when there is no meta or nothing to say.
+    #[test]
+    fn output_footer_appends_to_the_last_text_or_pushes_a_new_block() {
+        let original = vec![Content::text("result body")];
+
+        let untouched = with_output_footer(original.clone(), None);
+        assert_eq!(untouched, original, "no meta leaves the content unchanged");
+
+        let complete = OutputMeta::complete();
+        let untouched = with_output_footer(original.clone(), Some(&complete));
+        assert_eq!(
+            untouched, original,
+            "a complete result has no footer to add"
+        );
+
+        let meta = OutputMeta::capture_failed("disk full");
+        let footer = meta.footer().expect("a capture failure carries a footer");
+
+        let appended = with_output_footer(original.clone(), Some(&meta));
+        assert_eq!(
+            appended.len(),
+            1,
+            "the footer joins the existing text block"
+        );
+        assert_eq!(
+            appended[0],
+            Content::Text {
+                text: format!("result body\n\n{footer}")
+            }
+        );
+
+        let mut mixed = original.clone();
+        mixed.push(Content::ToolCall {
+            id: "c1".into(),
+            name: "bash".into(),
+            arguments: Value::Null,
+            thought_signature: None,
+        });
+        let pushed = with_output_footer(mixed.clone(), Some(&meta));
+        assert_eq!(pushed.len(), 3, "the tool call block is left alone");
+        assert_eq!(&pushed[..2], &mixed[..]);
+        assert_eq!(
+            pushed[2],
+            Content::Text {
+                text: footer.clone()
+            }
+        );
+
+        let pushed = with_output_footer(Vec::new(), Some(&meta));
+        assert_eq!(pushed, vec![Content::Text { text: footer }]);
+    }
 }
