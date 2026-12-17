@@ -164,3 +164,107 @@ fn pair_symbols(line: &str, anchors: &mut [Anchor], anchor_spans: &[(usize, usiz
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Hand-built anchor as it leaves pass 1's file scan: file set, symbol
+    /// still `None`, no line pins.
+    fn anchor(file: &str) -> Anchor {
+        Anchor {
+            file: Some(file.to_string()),
+            symbol: None,
+            lines: Vec::new(),
+            sig_hash: None,
+        }
+    }
+
+    /// Half-open byte span of `needle` in `line`, matching what anchor_re
+    /// reports for the same text.
+    fn span_of(line: &str, needle: &str) -> (usize, usize) {
+        let start = line
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle:?} not on line"));
+        (start, start + needle.len())
+    }
+
+    #[test]
+    fn pair_symbols_attaches_symbol_right_after_one_anchor() {
+        let line = "routing now lives in src/nav.rs `resolve_route` per the handoff";
+        let mut anchors = vec![anchor("src/nav.rs")];
+        let spans = vec![span_of(line, "src/nav.rs")];
+        pair_symbols(line, &mut anchors, &spans);
+        assert_eq!(anchors[0].symbol.as_deref(), Some("resolve_route"));
+    }
+
+    #[test]
+    fn pair_symbols_pairs_each_symbol_with_its_nearest_anchor_not_by_index() {
+        // `a` trails nav.rs on the left, `b` trails input.rs on the right;
+        // each must land on the anchor it sits beside.
+        let line = "`a` src/nav.rs handles entry while src/input.rs `b` normalizes";
+        let mut anchors = vec![anchor("src/nav.rs"), anchor("src/input.rs")];
+        let spans = vec![span_of(line, "src/nav.rs"), span_of(line, "src/input.rs")];
+        pair_symbols(line, &mut anchors, &spans);
+        assert_eq!(anchors[0].symbol.as_deref(), Some("a"));
+        assert_eq!(anchors[1].symbol.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn pair_symbols_closer_symbol_wins_farther_does_not_overwrite() {
+        // Far symbol attaches first; the closer one seen later displaces it.
+        let line = "`far` `close` src/a.rs keeps one symbol";
+        let mut anchors = vec![anchor("src/a.rs")];
+        let spans = vec![span_of(line, "src/a.rs")];
+        pair_symbols(line, &mut anchors, &spans);
+        assert_eq!(anchors[0].symbol.as_deref(), Some("close"));
+
+        // Close symbol attaches first; a farther one seen later must not
+        // overwrite it.
+        let line = "`close` src/a.rs then a long tail `far`";
+        let mut anchors = vec![anchor("src/a.rs")];
+        let spans = vec![span_of(line, "src/a.rs")];
+        pair_symbols(line, &mut anchors, &spans);
+        assert_eq!(anchors[0].symbol.as_deref(), Some("close"));
+    }
+
+    #[test]
+    fn pair_symbols_anchor_with_no_symbols_stays_none() {
+        let line = "src/a.rs owns the routing table and nothing symbol-shaped";
+        let mut anchors = vec![anchor("src/a.rs")];
+        let spans = vec![span_of(line, "src/a.rs")];
+        pair_symbols(line, &mut anchors, &spans);
+        assert_eq!(anchors[0].symbol, None);
+    }
+
+    #[test]
+    fn pair_symbols_caps_at_six_symbols_per_line() {
+        // Seven symbols, each strictly nearest its own anchor (gap 1 vs the
+        // comma-space gap 2 to the next): the 6-symbol cap drops `s7`, so
+        // f7.rs keeps symbol None even though `s7` sits right beside it.
+        let line =
+            "f1.rs `s1`, f2.rs `s2`, f3.rs `s3`, f4.rs `s4`, f5.rs `s5`, f6.rs `s6`, f7.rs `s7`";
+        let mut anchors: Vec<Anchor> = (1..=7).map(|i| anchor(&format!("f{i}.rs"))).collect();
+        let spans: Vec<(usize, usize)> = (1..=7)
+            .map(|i| span_of(line, &format!("f{i}.rs")))
+            .collect();
+        pair_symbols(line, &mut anchors, &spans);
+        for (i, expected) in ["s1", "s2", "s3", "s4", "s5", "s6"].into_iter().enumerate() {
+            assert_eq!(anchors[i].symbol.as_deref(), Some(expected));
+        }
+        assert_eq!(anchors[6].symbol, None);
+    }
+
+    #[test]
+    fn pair_symbols_captures_call_and_path_forms_ignores_unbackticked() {
+        // `foo()` captures "foo" (parens stripped by the regex), `a::b` keeps
+        // its path form. plainword is CLOSER to src/b.rs than `a::b` is, so
+        // b holding "a::b" proves un-backticked words never enter the race.
+        let line = "src/a.rs `foo()` then src/b.rs plainword `a::b` last";
+        let mut anchors = vec![anchor("src/a.rs"), anchor("src/b.rs")];
+        let spans = vec![span_of(line, "src/a.rs"), span_of(line, "src/b.rs")];
+        pair_symbols(line, &mut anchors, &spans);
+        assert_eq!(anchors[0].symbol.as_deref(), Some("foo"));
+        assert_eq!(anchors[1].symbol.as_deref(), Some("a::b"));
+    }
+}
