@@ -297,6 +297,8 @@ target.
   unknown/nested file fields fall back without rewriting the file; never infer
   identity from the process user. The projection is local configuration, not
   caller authentication or permission to bypass Room/operator authority.
+  `cargo test -p ocean-daemon identity::` covers the resolver and directly
+  checks the member ID character set and display-name character limit and controls.
 - `host.rs` owns credential-free `GET /v1/host`: one sample of the daemon's own machine for the TUI FLOW rail, `{ok, available, hostname, cores, load1, load5, load15, mem_total_kb, mem_available_kb, swap_total_kb, swap_free_kb}`, read from `/proc/loadavg`, `/proc/meminfo` and `/proc/sys/kernel/hostname` at request time. Without `/proc` it answers `available: false` with every number `null` and never estimates. It holds no state and reports nothing about a session or process. Narrow test: `cargo test -p ocean-daemon host::tests`.
 - `GET /v1/models` adds lowercase `tier` to every `routes[]` and
   `picker[].models[]` entry, including account and discovery rows.

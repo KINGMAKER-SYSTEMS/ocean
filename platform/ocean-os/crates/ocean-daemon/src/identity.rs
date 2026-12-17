@@ -135,6 +135,29 @@ fn parse_member_text(raw: &str) -> Option<Identity> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn member_id_requires_nonempty_ascii_with_only_allowed_punctuation() {
+        for value in ["smaths", "a-b_c.d@e", "A1"] {
+            assert!(valid_member_id(value), "rejected member ID {value:?}");
+        }
+        for value in ["", "has space", "slash/x", "colon:x", "é"] {
+            assert!(!valid_member_id(value), "accepted member ID {value:?}");
+        }
+    }
+
+    #[test]
+    fn display_name_requires_one_to_eighty_chars_and_no_controls() {
+        for value in ["John", "Zoë Ā", "é".repeat(80).as_str()] {
+            assert!(valid_display_name(value), "rejected display name {value:?}");
+        }
+        for value in ["", "é".repeat(81).as_str(), "a\nb", "tab\there", "\u{7f}"] {
+            assert!(
+                !valid_display_name(value),
+                "accepted display name {value:?}"
+            );
+        }
+    }
+
     fn dir_with(contents: Option<&str>) -> tempfile::TempDir {
         let tmp = tempfile::tempdir().unwrap();
         if let Some(contents) = contents {
