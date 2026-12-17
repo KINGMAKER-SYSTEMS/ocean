@@ -1383,4 +1383,32 @@ export enum Mode { Open, Closed }
         std::fs::write(&path, "rewritten\n").unwrap();
         assert_eq!(r.resolve(&pinned, WORKTREE), Resolution::Stale);
     }
+
+    #[test]
+    fn language_of_maps_checkable_extensions_to_grammars() {
+        assert!(matches!(language_of("a.rs"), Some(Lang::Rust)));
+        assert!(matches!(language_of("Cargo.toml"), Some(Lang::Toml)));
+        assert!(matches!(language_of("x.ts"), Some(Lang::TypeScript)));
+        assert!(matches!(language_of("x.mts"), Some(Lang::TypeScript)));
+        assert!(matches!(language_of("x.cts"), Some(Lang::TypeScript)));
+        assert!(matches!(language_of("x.tsx"), Some(Lang::Tsx)));
+        assert!(language_of("x.js").is_none());
+        assert!(language_of("x.jsx").is_none());
+        assert!(language_of("Makefile").is_none());
+        assert!(language_of("").is_none());
+    }
+
+    #[test]
+    fn base_type_name_reduces_to_the_bare_identifier() {
+        assert_eq!(
+            base_type_name("FileExistsResolver<'a, T>"),
+            "FileExistsResolver"
+        );
+        assert_eq!(
+            base_type_name("crate::seams::FileExistsResolver"),
+            "FileExistsResolver"
+        );
+        assert_eq!(base_type_name("Foo"), "Foo");
+        assert_eq!(base_type_name(" a::B<C<D>> "), "B");
+    }
 }
