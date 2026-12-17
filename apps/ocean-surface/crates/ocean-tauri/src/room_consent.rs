@@ -1314,6 +1314,23 @@ mod tests {
     }
 
     #[test]
+    fn valid_key_accepts_room_and_package_ids_up_to_128_bytes() {
+        let long = format!("{}abc", "ab-_.".repeat(25));
+        assert_eq!(long.len(), 128);
+        for raw in ["room-1", "a_b.c", long.as_str()] {
+            assert!(valid_key(raw), "rejected {raw:?}");
+        }
+    }
+
+    #[test]
+    fn valid_key_rejects_empty_overlong_dot_and_off_alphabet_keys() {
+        let overlong = "a".repeat(129);
+        for raw in ["", ".", "..", "a/b", "a\\b", "a b", "é", overlong.as_str()] {
+            assert!(!valid_key(raw), "accepted {raw:?}");
+        }
+    }
+
+    #[test]
     fn policy_falls_back_for_missing_invalid_and_overlong_values() {
         let field = "run_policy";
         let default = "manual";
