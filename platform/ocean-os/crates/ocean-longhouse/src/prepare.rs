@@ -3811,4 +3811,72 @@ mod tests {
         assert!(is_relevance_term("the"));
         assert!(is_relevance_term("api"));
     }
+
+    #[test]
+    fn name_without_aliases_drops_parenthesised_text() {
+        assert_eq!(
+            name_without_aliases("Deploy (ship, release) Door"),
+            "Deploy  Door"
+        );
+        assert_eq!(name_without_aliases("Plain Name"), "Plain Name");
+        assert_eq!(name_without_aliases("(only alias)"), "");
+        assert_eq!(name_without_aliases("A (x) B (y)"), "A  B ");
+    }
+
+    #[test]
+    fn name_without_aliases_handles_nested_and_unbalanced_parens() {
+        // Nested aliases are removed through the matching outer paren.
+        assert_eq!(
+            name_without_aliases("Deploy (ship (fast), release) Door"),
+            "Deploy  Door"
+        );
+        // An unclosed paren swallows the rest of the name.
+        assert_eq!(name_without_aliases("Deploy (ship Door"), "Deploy ");
+        // A stray close paren is dropped without underflow.
+        assert_eq!(name_without_aliases("Deploy) Door"), "Deploy Door");
+        assert_eq!(name_without_aliases(")))((("), "");
+        assert_eq!(name_without_aliases(""), "");
+    }
+
+    #[test]
+    fn names_candidate_requires_more_than_half_of_name_words() {
+        let name = "Alpha Beta Gamma Delta";
+        let hit = |prompt: &str, name: &str| {
+            let terms = PromptTerms::from_text(prompt);
+            names_candidate(&terms, name)
+        };
+        // 3 of 4 is a strict majority.
+        assert!(hit("alpha beta gamma", name));
+        // Case-insensitive on both sides.
+        assert!(hit("ALPHA Beta gAmMa", "alpha BETA Gamma delta"));
+        // Exactly half (2 of 4) does not name the candidate.
+        assert!(!hit("alpha beta", name));
+        // Two-word names need both words; one-word names need the word.
+        assert!(!hit("alpha", "Alpha Beta"));
+        assert!(hit("alpha beta", "Alpha Beta"));
+        assert!(hit("alpha", "Alpha"));
+        assert!(!hit("beta", "Alpha"));
+        // No overlap at all.
+        assert!(!hit("unrelated words", name));
+    }
+
+    #[test]
+    fn names_candidate_ignores_aliases_stop_words_and_one_char_words() {
+        let hit = |prompt: &str, name: &str| {
+            let terms = PromptTerms::from_text(prompt);
+            names_candidate(&terms, name)
+        };
+        // Alias text is optional and does not count toward the majority.
+        assert!(hit("deploy door", "Deploy (ship, release) Door"));
+        assert!(!hit("ship release", "Deploy (ship, release) Door"));
+        // Stop words in the name are not counted: "the" is ignored, so
+        // "firebase" alone names "The Firebase".
+        assert!(hit("firebase", "The Firebase"));
+        // Names made only of stop words or 1-char words never match.
+        assert!(!hit("the and for with", "The And For"));
+        assert!(!hit("a b c x y", "A B"));
+        assert!(!hit("x y", "X Y (alias)"));
+        assert!(!hit("anything", ""));
+        assert!(!hit("alias", "(alias)"));
+    }
 }
