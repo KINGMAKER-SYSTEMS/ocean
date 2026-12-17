@@ -1237,6 +1237,10 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
 
 ## Verification
 
+- Legacy Chromium URL filtering and frame timestamp tests live in
+  `browser_stream.rs`. Run `cargo test --locked -p ocean-daemon --bin ocean-daemon --features legacy-chromium browser_stream`;
+  without the feature, the filter runs against `browser_stream_stub.rs` instead.
+
 - `cargo test -p ocean-daemon filesystem` checks sandbox error messages and
   endpoint statuses, the file error envelope, and capped reads.
 
