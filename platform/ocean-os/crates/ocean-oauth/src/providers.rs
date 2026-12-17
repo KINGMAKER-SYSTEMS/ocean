@@ -611,8 +611,9 @@ pub(crate) fn build_block(provider: OAuthProvider, token: &ExchangedToken) -> se
 mod tests {
     use super::{
         build_authorize_url, build_block, build_chatgpt_authorize_url, check_exchange_status,
-        consts, decode_jwt_payload, extract_account_id, verify_chatgpt_id_token_with_jwks,
-        ChatGptIdClaims, ExchangedToken, Result, CHATGPT_PLAN, CODEX,
+        consts, decode_jwt_payload, extract_account_id, split_code_fragment,
+        verify_chatgpt_id_token_with_jwks, ChatGptIdClaims, ExchangedToken, Result, CHATGPT_PLAN,
+        CODEX,
     };
     use crate::util::query_get;
     use crate::OAuthProvider;
@@ -641,6 +642,43 @@ mod tests {
             }
             assert!(check_exchange_status(provider, reqwest::StatusCode::OK).is_ok());
         }
+    }
+
+    // ---- manual-paste `code#state` splitting --------------------------------
+
+    #[test]
+    fn split_code_fragment_with_fragment_splits_code_and_state() {
+        let (code, state) = split_code_fragment("abc#xyz", "original-state");
+        assert_eq!(code, "abc");
+        assert_eq!(state, "xyz");
+    }
+
+    #[test]
+    fn split_code_fragment_without_fragment_keeps_code_and_original_state() {
+        let (code, state) = split_code_fragment("abc", "original-state");
+        assert_eq!(code, "abc");
+        assert_eq!(state, "original-state");
+    }
+
+    #[test]
+    fn split_code_fragment_with_empty_fragment_keeps_original_state() {
+        let (code, state) = split_code_fragment("abc#", "original-state");
+        assert_eq!(code, "abc");
+        assert_eq!(state, "original-state");
+    }
+
+    #[test]
+    fn split_code_fragment_with_leading_hash_empties_code_and_uses_fragment() {
+        let (code, state) = split_code_fragment("#xyz", "original-state");
+        assert_eq!(code, "");
+        assert_eq!(state, "xyz");
+    }
+
+    #[test]
+    fn split_code_fragment_splits_only_at_the_first_hash() {
+        let (code, state) = split_code_fragment("a#b#c", "original-state");
+        assert_eq!(code, "a");
+        assert_eq!(state, "b#c");
     }
 
     // ---- #2 authorize URLs -------------------------------------------------
