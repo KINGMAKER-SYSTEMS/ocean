@@ -759,6 +759,25 @@ mod tests {
     }
 
     #[test]
+    fn is_image_path_allowlist_and_case_folding() {
+        for ext in [
+            "png", "jpg", "jpeg", "gif", "webp", "tif", "tiff", "bmp", "heic", "heif", "svg",
+            "ico", "avif",
+        ] {
+            assert!(is_image_path(Path::new(&format!("a.{ext}"))), "{ext}");
+            assert!(
+                is_image_path(Path::new(&format!("a.{}", ext.to_ascii_uppercase()))),
+                "{ext} uppercase"
+            );
+        }
+        assert!(is_image_path(Path::new("PHOTO.JPG")));
+        assert!(is_image_path(Path::new("a.WebP")));
+        for path in ["notes.txt", "archive.png.zip", "Makefile", ".png", "dir/"] {
+            assert!(!is_image_path(Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
     fn is_png_matches_signature_only() {
         let _guard = kitty_test_lock();
         let png = tmp_png();

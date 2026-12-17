@@ -605,6 +605,25 @@ mod tests {
     }
 
     #[test]
+    fn classify_reroute_covers_codes_and_precedence() {
+        let cases = [
+            ("Provider DEGRADED", "provider_degraded"),
+            ("request timeout", "provider_timeout"),
+            ("Timed Out", "provider_timeout"),
+            ("upstream failed", "provider_failure"),
+            ("HTTP error 500", "provider_failure"),
+            ("operator choice", "rerouted"),
+            ("", "rerouted"),
+            ("degraded after timeout", "provider_degraded"),
+            ("timeout error", "provider_timeout"),
+        ];
+
+        for (reason, expected) in cases {
+            assert_eq!(classify_reroute(reason), expected, "reason: {reason:?}");
+        }
+    }
+
+    #[test]
     fn reroute_reason_is_classified_never_free_text() {
         let adapter = adapter();
         let event = AgentTurnEvent::ModelRerouted {
