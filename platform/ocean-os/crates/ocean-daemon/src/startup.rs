@@ -1104,6 +1104,68 @@ mod tests {
         clear_all();
     }
 
+    /// `OCEAN_ASSISTANTS_DIR` pointing at an existing *file*: every profile
+    /// read silently misses and surfaces fall back to the compiled-in seed
+    /// — a confusing, silent misconfig. Boot must refuse it naming the
+    /// variable, like every other set-but-malformed value.
+    #[test]
+    fn assistants_dir_pointing_at_a_file_is_fatal() {
+        let _g = crate::tests::process_env_guard();
+        let _restore = crate::tests::TestEnvRestore::capture(ALL_VARS);
+        clear_all();
+        let file = tempfile::NamedTempFile::new().expect("temp file");
+        env::set_var("OCEAN_ASSISTANTS_DIR", file.path());
+        let err = validate_startup_config().unwrap_err().to_string();
+        assert!(err.contains("OCEAN_ASSISTANTS_DIR"), "got: {err}");
+        assert!(err.contains("not a directory"), "got: {err}");
+        clear_all();
+    }
+
+    /// An existing directory boots, and so does a path that does not exist
+    /// yet: the profile tree is optional and created on demand, so only
+    /// exists-but-not-a-directory is a typo worth naming.
+    #[test]
+    fn assistants_dir_directory_or_missing_path_boots() {
+        let _g = crate::tests::process_env_guard();
+        let _restore = crate::tests::TestEnvRestore::capture(ALL_VARS);
+        clear_all();
+        let dir = tempfile::tempdir().expect("temp dir");
+        env::set_var("OCEAN_ASSISTANTS_DIR", dir.path());
+        assert!(validate_startup_config().is_ok());
+        env::set_var("OCEAN_ASSISTANTS_DIR", dir.path().join("not-created"));
+        assert!(validate_startup_config().is_ok());
+        clear_all();
+    }
+
+    /// `OCEAN_LONGHOUSE_URL` is never contacted by this daemon (issue #313),
+    /// so the check is purely about shape — but a scheme typo is still a
+    /// typo worth refusing at boot with the variable named.
+    #[test]
+    fn bad_longhouse_url_is_fatal() {
+        let _g = crate::tests::process_env_guard();
+        let _restore = crate::tests::TestEnvRestore::capture(ALL_VARS);
+        clear_all();
+        env::set_var("OCEAN_LONGHOUSE_URL", "ftp://lh.example");
+        let err = validate_startup_config().unwrap_err().to_string();
+        assert!(err.contains("OCEAN_LONGHOUSE_URL"), "got: {err}");
+        clear_all();
+    }
+
+    /// Both schemes a set-but-uncontacted URL may legitimately carry boot:
+    /// `https` (the web origin) and `wss` (the same origin over websocket).
+    #[test]
+    fn http_and_wss_longhouse_urls_boot() {
+        let _g = crate::tests::process_env_guard();
+        let _restore = crate::tests::TestEnvRestore::capture(ALL_VARS);
+        clear_all();
+        for url in ["https://lh.example", "wss://lh.example"] {
+            env::set_var("OCEAN_LONGHOUSE_URL", url);
+            validate_startup_config()
+                .unwrap_or_else(|err| panic!("OCEAN_LONGHOUSE_URL={url:?} must boot: {err}"));
+        }
+        clear_all();
+    }
+
     #[test]
     fn partial_livekit_is_warn_not_fatal() {
         let _g = crate::tests::process_env_guard();
