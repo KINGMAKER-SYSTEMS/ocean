@@ -333,10 +333,13 @@ fn bind_and_unbind_are_the_only_patch_callers_and_send_string_or_explicit_null()
     assert!(binding.contains(r#"class="rooms-workspace__workspace-bind""#));
     assert!(binding.contains(r#"class="rooms-workspace__workspace-unbind""#));
     assert!(binding.contains("\"Bind\"") && binding.contains("\"Unbind\""));
-    // Design §5.2: the row shows the root (or "none") in mono with a ghost
-    // Edit; the controls are revealed, not permanent.
+    // Design §5.2: the row shows the root (or "No workspace bound") in mono
+    // with a ghost Edit; the controls are revealed, not permanent. The squash
+    // strips spaces inside literals too, hence Noworkspacebound below.
     assert!(binding.contains(r#"class="rooms-workspace__workspace-root""#));
-    assert!(binding.contains("Some(root)=>root.to_string(),None=>\"none\".to_string(),"));
+    assert!(
+        binding.contains("Some(root)=>root.to_string(),None=>\"Noworkspacebound\".to_string(),")
+    );
     assert!(binding.contains(r#"class="rooms-workspace__workspace-edit""#));
     assert!(binding.contains("<Showwhen=move||editing.get()&&can_edit()>"));
     // Absent, not disabled, when this host may not write the room's local store.
