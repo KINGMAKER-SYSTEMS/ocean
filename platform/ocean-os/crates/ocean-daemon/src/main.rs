@@ -33060,6 +33060,110 @@ esac
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fs_endpoints_refuse_dotdot_traversal_out_of_home() {
+        let home = std::fs::canonicalize(std::env::var("HOME").unwrap()).unwrap();
+        let home_str = home.to_string_lossy().into_owned();
+        let parent = home
+            .parent()
+            .expect("HOME has a parent directory")
+            .to_path_buf();
+        assert!(
+            !path_is_under(&parent.to_string_lossy(), &home_str),
+            "parent of $HOME must sit outside $HOME for this test to mean anything"
+        );
+
+        // `~/..` expands to `$HOME/..` — lexically it starts with `$HOME`, but
+        // canonicalization resolves it to the parent, outside the sandbox. A
+        // check performed before canonicalizing would let it through.
+        let (status, Json(resp)) = fs_file(Query(FsFileQuery {
+            path: "~/..".into(),
+        }))
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            resp["error"],
+            "access denied: ~/.. is outside home directory"
+        );
+
+        let (status, Json(resp)) = fs_dirs(Query(FsDirsQuery {
+            path: Some("~/..".into()),
+            files: None,
+        }))
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            resp,
+            json!({
+                "ok": false,
+                "error": "access denied: ~/.. is outside home directory",
+            })
+        );
+
+        // Same shape against a real sibling of `$HOME` when one exists: the
+        // expanded path still *looks* like it lives under `$HOME`. Only pick a
+        // sibling that truly canonicalizes outside `$HOME` (an entry that is
+        // itself a symlink back into `$HOME` would be legitimately served).
+        let home_name = home.file_name().unwrap().to_string_lossy().into_owned();
+        let sibling = std::fs::read_dir(&parent)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name != &home_name)
+            .find(|name| {
+                std::fs::canonicalize(parent.join(name))
+                    .map(|c| !path_is_under(&c.to_string_lossy(), &home_str))
+                    .unwrap_or(false)
+            });
+        if let Some(sibling) = sibling {
+            let raw = format!("~/../{sibling}");
+            let (status, Json(resp)) = fs_file(Query(FsFileQuery { path: raw.clone() })).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "for path {raw}");
+            assert_eq!(
+                resp["error"],
+                format!("access denied: {raw} is outside home directory")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fs_endpoints_serve_symlinks_that_stay_inside_home() {
+        use std::os::unix::fs::symlink;
+
+        let dir = home_tempdir();
+        let real = dir.path().join("real.txt");
+        std::fs::write(&real, "still inside\n").unwrap();
+        let link = dir.path().join("link.txt");
+        symlink(&real, &link).unwrap();
+
+        let (status, Json(resp)) = fs_file(Query(FsFileQuery {
+            path: link.to_string_lossy().to_string(),
+        }))
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(resp["error"].is_null());
+        assert_eq!(resp["content"].as_str().unwrap(), "still inside\n");
+        // The canonical target is reported, not the symlink path.
+        assert!(resp["path"].as_str().unwrap().ends_with("real.txt"));
+
+        // A symlinked directory that resolves inside `$HOME` stays listable.
+        let real_dir = dir.path().join("realdir");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let dir_link = dir.path().join("linkdir");
+        symlink(&real_dir, &dir_link).unwrap();
+        let (status, Json(resp)) = fs_dirs(Query(FsDirsQuery {
+            path: Some(dir_link.to_string_lossy().to_string()),
+            files: None,
+        }))
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(resp["ok"], true);
+        assert!(resp["path"].as_str().unwrap().ends_with("realdir"));
+        assert!(resp["dirs"].is_array());
+    }
+
     // ---- Project registry handlers -----------------------------------------
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
