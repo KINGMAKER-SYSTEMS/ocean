@@ -142,6 +142,54 @@ mod tests {
     }
 
     #[test]
+    fn is_revision_accepts_12_to_64_hex_chars() {
+        assert!(is_revision(&"a".repeat(12)));
+        assert!(is_revision("0123456789ab"));
+        assert!(is_revision(RUNNING));
+        assert!(is_revision(&"f".repeat(64)));
+        assert!(is_revision("AbCdEf0123456789aBcDeF0123456789AbCdEf01"));
+    }
+
+    #[test]
+    fn is_revision_rejects_bad_length_or_characters() {
+        assert!(!is_revision(&"a".repeat(11)));
+        assert!(!is_revision(&"a".repeat(65)));
+        assert!(!is_revision(""));
+        assert!(!is_revision(&format!("{}g", "a".repeat(39))));
+        assert!(!is_revision(&format!("{} ", "a".repeat(39))));
+    }
+
+    fn marker_with(contents: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("package.json");
+        fs::write(&marker, contents).unwrap();
+        (dir, marker)
+    }
+
+    #[test]
+    fn package_version_reads_the_ocean_package_marker() {
+        let (_dir, marker) =
+            marker_with(r#"{"name": "@kingmaker-systems/ocean", "version": "1.2.3"}"#);
+        assert_eq!(package_version(&marker), Some(Version::new(1, 2, 3)));
+    }
+
+    #[test]
+    fn package_version_rejects_other_packages_and_bad_markers() {
+        let (_dir, marker) = marker_with(r#"{"name": "left-pad", "version": "1.2.3"}"#);
+        assert_eq!(package_version(&marker), None);
+
+        let (_dir, marker) =
+            marker_with(r#"{"name": "@kingmaker-systems/ocean", "version": "not-semver"}"#);
+        assert_eq!(package_version(&marker), None);
+
+        let (_dir, marker) = marker_with("{ not json");
+        assert_eq!(package_version(&marker), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(package_version(&dir.path().join("package.json")), None);
+    }
+
+    #[test]
     fn rechecks_package_at_start_and_hourly() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("package.json");
