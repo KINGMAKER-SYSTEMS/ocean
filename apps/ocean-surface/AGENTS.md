@@ -1359,7 +1359,9 @@ ships today and are updated slice by slice.
   federated rosters project member ids) and keeps unresolved ones disabled; on federated rooms it is mounted only on
   native consent hosts in Live/Recovering access.
 - Verification: `cd crates/ocean-tauri && cargo test room_consent` (disposable
-  loopback daemons and key fixtures), `cargo test -p ocean-surface-ui`,
+  loopback daemons and key fixtures; the module's direct `valid_key` unit
+  tests cover room/package ids, the 128-byte limit, and empty, overlong,
+  dot, traversal and off-alphabet rejects), `cargo test -p ocean-surface-ui`,
   WASM check/Clippy. Remaining: served native acceptance.
 
 ### Shared native daemon transport
