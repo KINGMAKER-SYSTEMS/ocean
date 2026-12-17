@@ -9980,6 +9980,7 @@ fn write_u64_text(v: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeZone;
     use ocean_core::{evaluate_trigger_policy, RoomTriggerEvent};
 
     #[test]
@@ -21929,5 +21930,139 @@ mod tests {
         drop(store);
         let reopened = SqliteRoomStore::open(&path).unwrap();
         assert_eq!(reopened.trigger_policy(&key).unwrap(), Some(policy));
+    }
+
+    /// Assert `result` is an [`RoomStoreError::Encode`] whose message names
+    /// `bad`, so a rejected stored value is reported with its own text.
+    fn assert_encode_error_names<T: std::fmt::Debug>(result: Result<T>, bad: &str) {
+        match result {
+            Ok(value) => panic!("expected Encode error naming {bad:?}, got {value:?}"),
+            Err(RoomStoreError::Encode(message)) => assert!(
+                message.contains(bad),
+                "Encode message {message:?} does not name {bad:?}"
+            ),
+            Err(other) => panic!("expected Encode error naming {bad:?}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn artifact_kind_round_trips_every_variant() {
+        for kind in [
+            RoomArtifactKind::Task,
+            RoomArtifactKind::Decision,
+            RoomArtifactKind::Note,
+        ] {
+            assert_eq!(
+                decode_artifact_kind(encode_artifact_kind(kind)).unwrap(),
+                kind
+            );
+        }
+    }
+
+    #[test]
+    fn participant_kind_round_trips_every_variant() {
+        for kind in [
+            RoomParticipantKind::Human,
+            RoomParticipantKind::Agent,
+            RoomParticipantKind::Bot,
+            RoomParticipantKind::Tool,
+            RoomParticipantKind::System,
+            RoomParticipantKind::Service,
+        ] {
+            assert_eq!(
+                decode_participant_kind(encode_participant_kind(kind)).unwrap(),
+                kind
+            );
+        }
+    }
+
+    #[test]
+    fn message_kind_round_trips_every_variant() {
+        for kind in [
+            RoomMessageKind::Message,
+            RoomMessageKind::ParticipantJoined,
+            RoomMessageKind::ParticipantLeft,
+            RoomMessageKind::System,
+        ] {
+            assert_eq!(
+                decode_message_kind(encode_message_kind(kind)).unwrap(),
+                kind
+            );
+        }
+    }
+
+    #[test]
+    fn artifact_state_accepts_open_done_dropped_and_round_trips() {
+        assert_eq!(
+            decode_artifact_state("open").unwrap(),
+            RoomArtifactState::Open
+        );
+        assert_eq!(
+            decode_artifact_state("done").unwrap(),
+            RoomArtifactState::Done
+        );
+        assert_eq!(
+            decode_artifact_state("dropped").unwrap(),
+            RoomArtifactState::Dropped
+        );
+        for state in [
+            RoomArtifactState::Open,
+            RoomArtifactState::Done,
+            RoomArtifactState::Dropped,
+        ] {
+            assert_eq!(
+                decode_artifact_state(encode_artifact_state(state)).unwrap(),
+                state
+            );
+        }
+    }
+
+    #[test]
+    fn room_codecs_reject_unknown_and_empty_strings() {
+        // An unknown or empty stored string is an Encode error naming the bad
+        // value, never a silent default — a renamed variant string surfaces on
+        // read instead of corrupting the room.
+        for bad in ["bogus", ""] {
+            assert_encode_error_names(decode_artifact_kind(bad), bad);
+            assert_encode_error_names(decode_artifact_state(bad), bad);
+            assert_encode_error_names(decode_participant_kind(bad), bad);
+            assert_encode_error_names(decode_message_kind(bad), bad);
+        }
+        // Plausible-but-unstored labels are rejected too.
+        assert_encode_error_names(decode_artifact_kind("issue"), "issue");
+        assert_encode_error_names(decode_artifact_state("closed"), "closed");
+        assert_encode_error_names(decode_participant_kind("cyborg"), "cyborg");
+        assert_encode_error_names(decode_message_kind("tool_call"), "tool_call");
+    }
+
+    #[test]
+    fn parse_ts_normalises_non_utc_offsets_and_rejects_garbage() {
+        // +05:30 input: 10:00 at that offset is 04:30 UTC.
+        assert_eq!(
+            parse_ts("2026-12-17T10:00:00+05:30").unwrap(),
+            Utc.with_ymd_and_hms(2026, 12, 17, 4, 30, 0).unwrap()
+        );
+        // Negative offset: 06:00 at -08:00 is 14:00 UTC the same day.
+        assert_eq!(
+            parse_ts("2026-12-17T06:00:00-08:00").unwrap(),
+            Utc.with_ymd_and_hms(2026, 12, 17, 14, 0, 0).unwrap()
+        );
+        // UTC 'Z' form still parses to the same instant.
+        assert_eq!(
+            parse_ts("2026-12-17T04:30:00Z").unwrap(),
+            parse_ts("2026-12-17T10:00:00+05:30").unwrap()
+        );
+        assert_encode_error_names(parse_ts("not-a-date"), "not-a-date");
+    }
+
+    #[test]
+    fn synchronous_label_names_known_levels_and_numbers_the_rest() {
+        assert_eq!(synchronous_label(0), "off");
+        assert_eq!(synchronous_label(1), "normal");
+        assert_eq!(synchronous_label(2), "full");
+        assert_eq!(synchronous_label(3), "extra");
+        // A level SQLite grows later renders as its number, not a wrong name.
+        assert_eq!(synchronous_label(4), "4");
+        assert_eq!(synchronous_label(-1), "-1");
     }
 }
