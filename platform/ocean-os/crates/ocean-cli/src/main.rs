@@ -836,6 +836,20 @@ mod tests {
     }
 
     #[test]
+    fn urlencoding_keeps_unreserved_and_percent_encodes_the_rest() {
+        // The RFC 3986 unreserved set (alnum plus -_.~) passes through.
+        assert_eq!(urlencoding("AZaz09-_.~"), "AZaz09-_.~");
+        // Path separators and spaces are encoded in cwd queries and paths.
+        assert_eq!(urlencoding("/Users/me/my dir"), "%2FUsers%2Fme%2Fmy%20dir");
+        // Reserved characters must not leak into the query string.
+        assert_eq!(urlencoding("a&b=c?d#e"), "a%26b%3Dc%3Fd%23e");
+        // Multi-byte UTF-8 encodes every byte with uppercase hex.
+        assert_eq!(urlencoding("é"), "%C3%A9");
+        // Empty input stays empty.
+        assert_eq!(urlencoding(""), "");
+    }
+
+    #[test]
     fn onboard_summary_reports_principal_and_exports() {
         let info = serde_json::json!({
             "instance": "ocean-bedrock",
