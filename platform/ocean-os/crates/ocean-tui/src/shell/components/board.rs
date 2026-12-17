@@ -678,6 +678,162 @@ mod tests {
         project(rows.iter().map(BoardRow::as_event))
     }
 
+    const TODO_CARD: &str = "11111111-1111-4111-8111-111111111111";
+    const DONE_CARD: &str = "22222222-2222-4222-8222-222222222222";
+    const ARCHIVED_CARD: &str = "33333333-3333-4333-8333-333333333333";
+
+    fn selection_rows() -> Vec<BoardRow> {
+        [
+            (1, TODO_CARD, "todo"),
+            (2, DONE_CARD, "done"),
+            (3, ARCHIVED_CARD, "doing"),
+        ]
+        .into_iter()
+        .map(|(clock, id, column)| {
+            row(
+                clock,
+                "ec",
+                CardEnvelope::new(
+                    id,
+                    CardOp::Create {
+                        title: format!("{column} card"),
+                        column: column.into(),
+                    },
+                ),
+            )
+        })
+        .collect()
+    }
+
+    fn selection_board(rows: &[BoardRow]) -> Board {
+        let mut board = fold(rows);
+        // Use three adjacent columns rather than the projector's defaults.
+        board.columns = ["todo", "doing", "done"].map(String::from).to_vec();
+        board
+    }
+
+    #[test]
+    fn display_columns_adds_closed_only_for_archived_cards() {
+        let mut rows = selection_rows();
+        let mut component = BoardComponent {
+            board: selection_board(&rows),
+            ..BoardComponent::default()
+        };
+        assert_eq!(component.display_columns(), ["todo", "doing", "done"]);
+
+        rows.push(row(
+            4,
+            "ec",
+            CardEnvelope::new(ARCHIVED_CARD, CardOp::Close),
+        ));
+        component.board = selection_board(&rows);
+        assert_eq!(
+            component.display_columns(),
+            ["todo", "doing", "done", "closed"]
+        );
+    }
+
+    #[test]
+    fn move_selected_refuses_to_move_a_closed_card() {
+        let mut rows = selection_rows();
+        rows.push(row(
+            4,
+            "ec",
+            CardEnvelope::new(ARCHIVED_CARD, CardOp::Close),
+        ));
+        let mut component = BoardComponent {
+            board: selection_board(&rows),
+            col: 3,
+            ..BoardComponent::default()
+        };
+        assert_eq!(
+            component.selected_card().map(|card| card.id.as_str()),
+            Some(ARCHIVED_CARD)
+        );
+        assert!(matches!(
+            component.move_selected(1),
+            Some(Action::Status(message)) if message == "reopen the card before moving it (u)"
+        ));
+    }
+
+    #[test]
+    fn move_selected_clamps_at_both_edges_and_skips_same_column() {
+        let mut rows = selection_rows();
+        rows.push(row(
+            4,
+            "ec",
+            CardEnvelope::new(ARCHIVED_CARD, CardOp::Close),
+        ));
+        let mut component = BoardComponent {
+            board: selection_board(&rows),
+            ..BoardComponent::default()
+        };
+        assert_eq!(
+            component.selected_card().map(|card| card.id.as_str()),
+            Some(TODO_CARD)
+        );
+        assert!(component.move_selected(-1).is_none());
+        assert!(component.move_selected(0).is_none());
+
+        component.col = 2;
+        assert_eq!(
+            component.selected_card().map(|card| card.id.as_str()),
+            Some(DONE_CARD)
+        );
+        // The trailing closed column is not a move target.
+        assert!(component.move_selected(1).is_none());
+    }
+
+    #[test]
+    fn move_selected_posts_a_one_column_move_for_the_selected_card() {
+        let mut component = BoardComponent {
+            board: selection_board(&selection_rows()),
+            ..BoardComponent::default()
+        };
+        let Some(Action::BoardPostCard { body }) = component.move_selected(1) else {
+            panic!("expected a board post for moving from todo to doing");
+        };
+        let ocean_board::Decoded::Card(envelope) = ocean_board::decode(&body) else {
+            panic!("expected a valid card envelope");
+        };
+        assert_eq!(envelope.card_id, TODO_CARD);
+        assert_eq!(
+            envelope.op,
+            CardOp::Move {
+                column: "doing".into()
+            }
+        );
+    }
+
+    #[test]
+    fn clamp_selection_after_the_closed_column_disappears() {
+        let mut rows = selection_rows();
+        rows.extend([
+            row(4, "ec", CardEnvelope::new(ARCHIVED_CARD, CardOp::Close)),
+            row(5, "ec", CardEnvelope::new(TODO_CARD, CardOp::Close)),
+        ]);
+        let mut component = BoardComponent {
+            board: selection_board(&rows),
+            col: 3,
+            card: 1,
+            ..BoardComponent::default()
+        };
+        assert!(component.selected_card().is_some());
+
+        rows.extend([
+            row(6, "ec", CardEnvelope::new(ARCHIVED_CARD, CardOp::Reopen)),
+            row(7, "ec", CardEnvelope::new(TODO_CARD, CardOp::Reopen)),
+        ]);
+        component.board = selection_board(&rows);
+        component.clamp_selection();
+
+        assert_eq!((component.col, component.card), (2, 0));
+        assert_eq!(
+            component.selected_card().map(|card| card.id.as_str()),
+            Some(DONE_CARD)
+        );
+    }
+
     /// The phase-2 contract: folding a hydrate prefix and then the live tail
     /// through `project` — the component's exact update path — must equal a
     /// full replay, including when arrival order is scrambled.
