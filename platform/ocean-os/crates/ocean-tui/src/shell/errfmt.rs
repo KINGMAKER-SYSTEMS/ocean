@@ -564,4 +564,57 @@ mod tests {
         assert!(!is_connect_shaped("turn: failed to decode JSON response"));
         assert!(!is_connect_shaped("turn: HTTP 500: internal error"));
     }
+
+    #[test]
+    fn classify_credential_expired_keywords() {
+        for input in [
+            "HTTP 401",
+            "Unauthorized",
+            "token_invalidated",
+            "invalid_grant",
+            "session EXPIRED",
+            "oauth failure",
+            "Authentication failed",
+        ] {
+            assert_eq!(
+                classify_credential(input).as_deref(),
+                Some("credentials look expired or revoked — run /login to reconnect"),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_credential_missing_keywords() {
+        for input in [
+            "no credential for openai",
+            "provider not configured",
+            "missing API key",
+            "No API key",
+        ] {
+            assert_eq!(
+                classify_credential(input).as_deref(),
+                Some("no credentials for this model — /login to add one, or /model to switch"),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_credential_unrelated_is_none() {
+        assert_eq!(classify_credential("connection reset"), None);
+    }
+
+    #[test]
+    fn daemon_reason_strips_prefixes() {
+        assert_eq!(daemon_reason("daemon refused: busy"), Some("busy"));
+        assert_eq!(daemon_reason("turn: daemon refused: busy"), Some("busy"));
+        assert_eq!(daemon_reason("session: daemon refused: x"), Some("x"));
+    }
+
+    #[test]
+    fn daemon_reason_without_marker_is_none() {
+        assert_eq!(daemon_reason("turn: something else"), None);
+        assert_eq!(daemon_reason("busy"), None);
+    }
 }
