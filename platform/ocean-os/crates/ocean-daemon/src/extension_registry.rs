@@ -2775,24 +2775,51 @@ env = ["EXAMPLE_ENV"]
         }
     }
 
-    /// Unix socket paths are capped by SUN_LEN (104 bytes on macOS), and a
-    /// long TMPDIR can push fixture sockets past it, so Unix fixtures use /tmp.
-    fn short_tempdir() -> tempfile::TempDir {
-        #[cfg(unix)]
-        {
-            tempfile::Builder::new()
-                .prefix("ocr")
-                .tempdir_in("/tmp")
-                .unwrap()
+    /// Scratch directory for fixtures that may bind a Unix socket under it.
+    ///
+    /// macOS caps AF_UNIX addresses at 104 bytes including the NUL terminator,
+    /// and these tests bind paths under the scratch root. Deep TMPDIR values
+    /// (CI sandboxes, nested worktrees) can push those paths past the cap, so
+    /// fall back to a short base directory when needed; the budget leaves room
+    /// for canonicalization growth within the 103-byte limit.
+    #[cfg(unix)]
+    fn fixture_tempdir() -> tempfile::TempDir {
+        const MAX_SCRATCH_PATH_LEN: usize = 64;
+        let tmp = tempfile::TempDir::new().unwrap();
+        if tmp.path().as_os_str().len() <= MAX_SCRATCH_PATH_LEN {
+            return tmp;
         }
-        #[cfg(not(unix))]
-        {
-            tempfile::tempdir().unwrap()
+        drop(tmp);
+        for base in ["/tmp", "/var/tmp"] {
+            match tempfile::TempDir::new_in(base) {
+                Ok(short) => return short,
+                Err(_) => continue,
+            }
         }
+        tempfile::TempDir::new().unwrap()
+    }
+
+    #[cfg(not(unix))]
+    fn fixture_tempdir() -> tempfile::TempDir {
+        tempfile::TempDir::new().unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fixture_scratch_root_leaves_room_for_socket_addresses() {
+        let tmp = fixture_tempdir();
+        let root = std::fs::canonicalize(tmp.path())
+            .unwrap()
+            .join("extensions");
+        assert!(
+            root.join(PUBLICATION_MARKER).as_os_str().len() <= 103,
+            "scratch root too long for sun_path: {}",
+            root.display()
+        );
     }
 
     fn fixture(trusted: bool, enabled: bool) -> Fixture {
-        let config = short_tempdir();
+        let config = fixture_tempdir();
         let root = config.path().join("extensions");
         let id_root = root.join("store").join(ID);
         let staging = id_root.join("staging");
@@ -3951,7 +3978,7 @@ env = ["EXAMPLE_ENV"]
     fn registry_entry_precheck_refuses_symlink_fifo_and_socket() {
         use std::os::unix::{fs::symlink, net::UnixListener};
 
-        let temp = short_tempdir();
+        let temp = fixture_tempdir();
         fs::write(temp.path().join("preserved"), "unchanged").unwrap();
         symlink("preserved", temp.path().join("link")).unwrap();
         let fifo = CString::new(temp.path().join("fifo").as_os_str().as_bytes()).unwrap();
