@@ -2687,6 +2687,11 @@ mod tests {
     // many open slices on this module do not collide with it.
     mod room_close_route;
 
+    // The request-header helpers behind the session cookie and its Secure
+    // flag (`cookie_value`, `first_forwarded_value`, `request_is_https`):
+    // direct unit tests over built HeaderMaps, no router.
+    mod session_cookie_headers;
+
     fn write_private_fixture(path: &std::path::Path, value: &str) {
         use std::io::Write;
         let mut file = super::create_session_secret_file(path).unwrap();

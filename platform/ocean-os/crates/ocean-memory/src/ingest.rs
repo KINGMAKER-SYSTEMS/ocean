@@ -725,6 +725,21 @@ mod tests {
         assert_eq!(report.written, 3);
     }
 
+    #[test]
+    fn frontmatter_memory_kind_maps_concept_types() {
+        // Only the exact lowercase `event` concept is an Event row; every other
+        // artifact (memory/handoff/note/unknown, or merely differently cased)
+        // is recorded as a Fact about that artifact.
+        assert_eq!(frontmatter_memory_kind("event"), MemoryKind::Event);
+        for other in ["fact", "", "Event", "preference", "unknown"] {
+            assert_eq!(
+                frontmatter_memory_kind(other),
+                MemoryKind::Fact,
+                "{other:?} must be recorded as a Fact"
+            );
+        }
+    }
+
     /// Helper used by the fake-model test: build a [`Provenance`] from a ctx.
     struct ProvenContext;
     impl ProvenContext {
