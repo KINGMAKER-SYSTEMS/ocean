@@ -4773,6 +4773,100 @@ mod tests {
     }
 
     #[test]
+    fn compare_mtime_desc_path_asc_orders_newest_first_then_missing_then_paths() {
+        fn entry(
+            display_path: &str,
+            native_relative_path: &str,
+            mtime: Option<f64>,
+        ) -> CollectedEntry {
+            CollectedEntry {
+                native_relative_path: PathBuf::from(native_relative_path),
+                display_path: display_path.to_string(),
+                file_type: FileType::File,
+                mtime,
+                size: None,
+            }
+        }
+
+        assert_eq!(
+            WalkRequest::compare_mtime_desc_path_asc(
+                &entry("new.txt", "new.txt", Some(20.0)),
+                &entry("old.txt", "old.txt", Some(10.0)),
+            ),
+            Ordering::Less,
+            "a newer mtime should order before an older one"
+        );
+        assert_eq!(
+            WalkRequest::compare_mtime_desc_path_asc(
+                &entry("old.txt", "old.txt", Some(10.0)),
+                &entry("new.txt", "new.txt", Some(20.0)),
+            ),
+            Ordering::Greater,
+            "an older mtime should order after a newer one"
+        );
+        assert_eq!(
+            WalkRequest::compare_mtime_desc_path_asc(
+                &entry("timed.txt", "timed.txt", Some(0.0)),
+                &entry("missing.txt", "missing.txt", None),
+            ),
+            Ordering::Less,
+            "an entry with an mtime should order before an entry without one"
+        );
+        assert_eq!(
+            WalkRequest::compare_mtime_desc_path_asc(
+                &entry("zzz.txt", "zzz.txt", Some(5.0)),
+                &entry("aaa.txt", "aaa.txt", Some(5.0)),
+            ),
+            Ordering::Greater,
+            "equal mtimes should fall back to display_path ascending"
+        );
+        assert_eq!(
+            WalkRequest::compare_mtime_desc_path_asc(
+                &entry("same.txt", "native/b.txt", Some(5.0)),
+                &entry("same.txt", "native/a.txt", Some(5.0)),
+            ),
+            Ordering::Greater,
+            "equal mtimes and display paths should fall back to native_relative_path ascending"
+        );
+
+        let mut entries = [
+            entry("older.txt", "older.txt", Some(1_000.0)),
+            entry("missing-2.txt", "missing-2.txt", None),
+            entry("zebra.txt", "zebra.txt", Some(2_000.0)),
+            entry("missing-1.txt", "missing-1.txt", None),
+            entry("beta.txt", "beta.txt", Some(2_000.0)),
+            entry("alpha.txt", "native/alt.txt", Some(2_000.0)),
+            entry("alpha.txt", "native/alpha.txt", Some(2_000.0)),
+        ];
+
+        entries.sort_unstable_by(WalkRequest::compare_mtime_desc_path_asc);
+
+        let ordered: Vec<(&str, String)> = entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.display_path.as_str(),
+                    entry.native_relative_path.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            ordered,
+            [
+                ("alpha.txt", String::from("native/alpha.txt")),
+                ("alpha.txt", String::from("native/alt.txt")),
+                ("beta.txt", String::from("beta.txt")),
+                ("zebra.txt", String::from("zebra.txt")),
+                ("older.txt", String::from("older.txt")),
+                ("missing-1.txt", String::from("missing-1.txt")),
+                ("missing-2.txt", String::from("missing-2.txt")),
+            ],
+            "sorted entries should run newest mtime first, then missing mtimes last, with \
+             display_path and native_relative_path breaking ties in that order"
+        );
+    }
+
+    #[test]
     fn is_under_pruned_relative_dir_pins_ancestor_and_prefix_boundaries() {
         let pruned = vec![String::from("x")];
         assert!(
