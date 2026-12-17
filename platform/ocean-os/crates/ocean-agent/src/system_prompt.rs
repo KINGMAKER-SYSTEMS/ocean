@@ -1503,15 +1503,29 @@ mod tests {
     }
 
     /// (c) Outside any git repo, no git line appears — but the working
-    /// directory line still does. (`tempfile` places the dir under the
-    /// system temp root, never inside a repo.)
+    /// directory line still does. `TMPDIR` can point inside a checkout
+    /// (agent scratch dirs), so the fixture is isolated from its enclosing
+    /// worktree by setting `GIT_CEILING_DIRECTORIES` to its parent while the
+    /// prompt is built; git then cannot discover the surrounding repo.
     #[test]
     fn environment_block_omits_git_lines_outside_repo() {
         let root = empty_assistants_root();
         let outside = TempDir::new().expect("non-repo tempdir");
         let cwd_str = outside.path().to_string_lossy().into_owned();
+        let ceiling = outside
+            .path()
+            .parent()
+            .expect("tempdir has a parent")
+            .to_string_lossy()
+            .into_owned();
 
+        let previous_ceiling = std::env::var_os("GIT_CEILING_DIRECTORIES");
+        std::env::set_var("GIT_CEILING_DIRECTORIES", &ceiling);
         let prompt = build_system_prompt_from(Some(&cwd_str), Some("tui"), Some(root.path()), None);
+        match previous_ceiling {
+            Some(value) => std::env::set_var("GIT_CEILING_DIRECTORIES", value),
+            None => std::env::remove_var("GIT_CEILING_DIRECTORIES"),
+        }
 
         assert!(prompt.contains("Working directory:"));
         assert!(

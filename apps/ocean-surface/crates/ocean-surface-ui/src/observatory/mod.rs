@@ -251,6 +251,7 @@ fn forced_colors_active() -> bool {
 #[cfg(test)]
 mod tests {
     use super::domain::{ExecutionPhase, ExecutionState, ObservatoryState, TruthProvenance};
+    use super::next_zoom;
 
     #[test]
     fn active_counts_are_truthful_and_terminal_aware() {
@@ -283,5 +284,33 @@ mod tests {
         }
         assert_eq!(state.active_count(), 1);
         assert_eq!(state.running_count(), 1);
+    }
+
+    #[test]
+    fn next_zoom_increases_through_every_level() {
+        assert_eq!(next_zoom(0.5, true), 0.75);
+        assert_eq!(next_zoom(0.75, true), 1.0);
+        assert_eq!(next_zoom(1.0, true), 1.5);
+        assert_eq!(next_zoom(1.5, true), 2.0);
+    }
+
+    #[test]
+    fn next_zoom_decreases_through_every_level() {
+        assert_eq!(next_zoom(2.0, false), 1.5);
+        assert_eq!(next_zoom(1.5, false), 1.0);
+        assert_eq!(next_zoom(1.0, false), 0.75);
+        assert_eq!(next_zoom(0.75, false), 0.5);
+    }
+
+    #[test]
+    fn next_zoom_clamps_at_both_ends() {
+        assert_eq!(next_zoom(2.0, true), 2.0);
+        assert_eq!(next_zoom(0.5, false), 0.5);
+    }
+
+    #[test]
+    fn next_zoom_snaps_off_grid_values_to_neighbouring_levels() {
+        assert_eq!(next_zoom(1.2, true), 1.5);
+        assert_eq!(next_zoom(1.2, false), 1.0);
     }
 }
