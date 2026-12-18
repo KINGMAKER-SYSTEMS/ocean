@@ -871,6 +871,36 @@ mod tests {
     }
 
     #[test]
+    fn is_disallowed_shell_char_rejects_shell_syntax_and_allows_safe_chars() {
+        let disallowed = [
+            '|', '&', ';', '>', '<', '$', '`', '(', ')', '\n', '\r', '*', '?', '[', ']', '~', '{',
+            '}', '\\', '#',
+        ];
+        for ch in disallowed {
+            assert!(
+                is_disallowed_shell_char(ch),
+                "shell metacharacter {ch:?} must be disallowed"
+            );
+        }
+
+        let control_chars = ['\u{0}', '\u{7}', '\u{1b}'];
+        for ch in control_chars {
+            assert!(
+                is_disallowed_shell_char(ch),
+                "control character {ch:?} must be disallowed"
+            );
+        }
+
+        let allowed = ['\t', ' ', 'a', 'Z', '0', '9', '-', '_', '.', '/', '=', ':'];
+        for ch in allowed {
+            assert!(
+                !is_disallowed_shell_char(ch),
+                "safe character {ch:?} must be allowed"
+            );
+        }
+    }
+
+    #[test]
     fn minimizer_argv_supports_argv_and_simple_command_and_rejects_both() {
         assert_eq!(
             minimizer_argv(&json!({"argv": ["git", "status"]})),
