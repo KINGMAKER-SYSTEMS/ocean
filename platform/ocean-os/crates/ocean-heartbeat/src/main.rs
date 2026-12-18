@@ -118,6 +118,13 @@ enum Command {
         /// Ocean seats on different models without flipping the daemon default.
         #[arg(long)]
         model: Option<String>,
+        /// Named folder-as-agent to run this turn under (e.g. `czar`). Absent =
+        /// the daemon's default surface-profile behavior.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Per-turn cap on provider model rounds. Absent = the daemon default.
+        #[arg(long)]
+        max_turns: Option<u32>,
     },
 }
 
@@ -141,6 +148,12 @@ struct RoutineConfig {
     /// Request timeout in seconds.
     #[serde(default = "default_timeout_seconds")]
     timeout_seconds: u64,
+    /// Optional named folder-agent to run the turn under (e.g. `czar`).
+    /// Absent = the daemon's default surface-profile behavior.
+    agent: Option<String>,
+    /// Optional per-turn cap on provider model rounds. Absent = the daemon
+    /// default (`OCEAN_AGENT_MAX_TURNS` / built-in 200).
+    max_turns: Option<u32>,
 }
 
 fn default_client_type() -> String {
@@ -178,6 +191,8 @@ async fn main() -> Result<()> {
             no_wait,
             allow_new_session,
             model,
+            agent,
+            max_turns,
         } => {
             let code = wake_once(
                 &cli.daemon_url,
@@ -192,6 +207,8 @@ async fn main() -> Result<()> {
                     no_wait,
                     allow_new_session,
                     model,
+                    agent,
+                    max_turns,
                 },
             )
             .await
@@ -229,6 +246,42 @@ struct WakeArgs {
     no_wait: bool,
     allow_new_session: bool,
     model: Option<String>,
+    agent: Option<String>,
+    max_turns: Option<u32>,
+}
+
+/// Shared `POST /v1/agent/turns` payload for `run` and `wake`. Optional fields
+/// are omitted (never null) when unset, so older daemons ignore them.
+fn turn_payload(
+    prompt: &str,
+    cwd: &Path,
+    client_type: &str,
+    project_id: Option<&str>,
+    session_id: Option<&str>,
+    agent: Option<&str>,
+    max_turns: Option<u32>,
+) -> serde_json::Value {
+    let mut body = json!({
+        "prompt": prompt,
+        "cwd": cwd,
+        "client_type": client_type,
+    });
+    if let Some(project_id) = project_id {
+        body["project_id"] = json!(project_id);
+    }
+    if let Some(session_id) = session_id {
+        body["session_id"] = json!(session_id);
+    }
+    // Named folder-as-agent: the daemon resolves `<agents_root>/<agent>/` and
+    // composes that agent's instructions as the system prompt. Omission keeps
+    // the daemon's bare default model.
+    if let Some(agent) = agent {
+        body["agent"] = json!(agent);
+    }
+    if let Some(max_turns) = max_turns {
+        body["max_turns"] = json!(max_turns);
+    }
+    body
 }
 
 async fn wake_once(daemon_url: &str, args: WakeArgs) -> Result<i32> {
@@ -284,17 +337,15 @@ async fn wake_once(daemon_url: &str, args: WakeArgs) -> Result<i32> {
         return Ok(WAKE_FAILED);
     }
 
-    let mut body = json!({
-        "prompt": prompt,
-        "cwd": args.cwd,
-        "client_type": args.client_type,
-    });
-    if let Some(project_id) = args.project_id.as_ref() {
-        body["project_id"] = json!(project_id);
-    }
-    if let Some(sid) = session_id.as_ref() {
-        body["session_id"] = json!(sid);
-    }
+    let mut body = turn_payload(
+        &prompt,
+        &args.cwd,
+        &args.client_type,
+        args.project_id.as_deref(),
+        session_id.as_deref(),
+        args.agent.as_deref(),
+        args.max_turns,
+    );
     // Per-seat model: the daemon treats an explicit model_id as a hard pin for
     // this turn (a bad alias fails cleanly rather than silently substituting).
     if let Some(model) = args.model.as_deref() {
@@ -577,14 +628,15 @@ async fn run_once(daemon_url: &str, path: &Path) -> Result<()> {
         .error_for_status()
         .with_context(|| format!("daemon not healthy at {health}"))?;
 
-    let mut body = json!({
-        "prompt": cfg.prompt,
-        "cwd": cfg.cwd,
-        "client_type": cfg.client_type,
-    });
-    if let Some(project_id) = cfg.project_id {
-        body["project_id"] = json!(project_id);
-    }
+    let mut body = turn_payload(
+        &cfg.prompt,
+        &cfg.cwd,
+        &cfg.client_type,
+        cfg.project_id.as_deref(),
+        None,
+        cfg.agent.as_deref(),
+        cfg.max_turns,
+    );
     if let Some(session_file) = cfg
         .session_file
         .as_ref()
@@ -732,6 +784,8 @@ fn init_config(path: &Path, cwd: &Path, id: &str) -> Result<()> {
         prompt: "Heartbeat: resume work on the Ocean OS documentation website in docs/ocean-os-site.\n\nRules:\n- Work in ONE small slice only.\n- Inspect the current site and repo state first.\n- Prefer the next incomplete docs page in order.\n- Ground claims in current repo files.\n- After edits, launch or leave a clear file:// URL.".into(),
         project_id: None,
         timeout_seconds: default_timeout_seconds(),
+        agent: None,
+        max_turns: None,
     };
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -851,6 +905,155 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ))
+    }
+
+    fn routine_with_session_file(session_file: Option<PathBuf>) -> RoutineConfig {
+        RoutineConfig {
+            id: "unit".into(),
+            description: None,
+            cwd: PathBuf::from("/"),
+            client_type: default_client_type(),
+            session_file,
+            prompt: "unit".into(),
+            project_id: None,
+            timeout_seconds: default_timeout_seconds(),
+            agent: None,
+            max_turns: None,
+        }
+    }
+
+    #[test]
+    fn default_client_type_is_heartbeat() {
+        assert_eq!(default_client_type(), "heartbeat");
+    }
+
+    #[test]
+    fn routine_config_parses_optional_agent_and_max_turns() {
+        let cfg: RoutineConfig = toml::from_str(
+            "id = \"unit\"\ncwd = \"/\"\nprompt = \"hi\"\nagent = \"czar-antigravity\"\nmax_turns = 12\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.agent.as_deref(), Some("czar-antigravity"));
+        assert_eq!(cfg.max_turns, Some(12));
+
+        // Back-compat: configs without the fields still parse.
+        let cfg: RoutineConfig =
+            toml::from_str("id = \"unit\"\ncwd = \"/\"\nprompt = \"hi\"\n").unwrap();
+        assert_eq!(cfg.agent, None);
+        assert_eq!(cfg.max_turns, None);
+    }
+
+    #[test]
+    fn run_payload_includes_agent_and_max_turns_from_config() {
+        let cfg: RoutineConfig = toml::from_str(
+            "id = \"unit\"\ncwd = \"/\"\nprompt = \"hi\"\nagent = \"czar\"\nmax_turns = 3\n",
+        )
+        .unwrap();
+        let body = turn_payload(
+            &cfg.prompt,
+            &cfg.cwd,
+            &cfg.client_type,
+            cfg.project_id.as_deref(),
+            None,
+            cfg.agent.as_deref(),
+            cfg.max_turns,
+        );
+        assert_eq!(body["agent"], "czar");
+        assert_eq!(body["max_turns"], 3);
+    }
+
+    #[test]
+    fn wake_payload_includes_agent_and_max_turns_from_args() {
+        let args = WakeArgs {
+            session_id: Some("s-9".into()),
+            session_file: None,
+            prompt: "hi".into(),
+            cwd: PathBuf::from("/"),
+            client_type: "wake".into(),
+            project_id: None,
+            timeout_seconds: 60,
+            no_wait: true,
+            allow_new_session: false,
+            model: None,
+            agent: Some("czar-antigravity".into()),
+            max_turns: Some(5),
+        };
+        let body = turn_payload(
+            &args.prompt,
+            &args.cwd,
+            &args.client_type,
+            args.project_id.as_deref(),
+            args.session_id.as_deref(),
+            args.agent.as_deref(),
+            args.max_turns,
+        );
+        assert_eq!(body["agent"], "czar-antigravity");
+        assert_eq!(body["max_turns"], 5);
+        assert_eq!(body["session_id"], "s-9");
+    }
+
+    #[test]
+    fn wake_payload_omits_agent_and_max_turns_when_unset() {
+        let args = WakeArgs {
+            session_id: None,
+            session_file: None,
+            prompt: "hi".into(),
+            cwd: PathBuf::from("/"),
+            client_type: "wake".into(),
+            project_id: None,
+            timeout_seconds: 60,
+            no_wait: true,
+            allow_new_session: true,
+            model: None,
+            agent: None,
+            max_turns: None,
+        };
+        let body = turn_payload(
+            &args.prompt,
+            &args.cwd,
+            &args.client_type,
+            args.project_id.as_deref(),
+            None,
+            args.agent.as_deref(),
+            args.max_turns,
+        );
+        assert!(body.get("agent").is_none());
+        assert!(body.get("max_turns").is_none());
+    }
+
+    #[test]
+    fn routine_state_without_session_file_is_new() {
+        let state = routine_state(&routine_with_session_file(None));
+        assert_eq!(state.session_file, None);
+        assert_eq!(state.last_session_id, None);
+        assert_eq!(state.session_status, "new");
+    }
+
+    #[test]
+    fn routine_state_missing_or_empty_session_file_is_new() {
+        let missing = temporary_path("routine-state-missing");
+        let state = routine_state(&routine_with_session_file(Some(missing.clone())));
+        assert_eq!(state.session_file, Some(missing.display().to_string()));
+        assert_eq!(state.last_session_id, None);
+        assert_eq!(state.session_status, "new");
+
+        let empty = temporary_path("routine-state-empty");
+        fs::write(&empty, "  \n").unwrap();
+        let state = routine_state(&routine_with_session_file(Some(empty.clone())));
+        let _ = fs::remove_file(&empty);
+        assert_eq!(state.last_session_id, None);
+        assert_eq!(state.session_status, "new");
+    }
+
+    #[test]
+    fn routine_state_populated_session_file_is_linked_and_trimmed() {
+        let path = temporary_path("routine-state-linked");
+        fs::write(&path, "  session-123\n").unwrap();
+        let state = routine_state(&routine_with_session_file(Some(path.clone())));
+        let _ = fs::remove_file(&path);
+        assert_eq!(state.session_file, Some(path.display().to_string()));
+        assert_eq!(state.last_session_id.as_deref(), Some("session-123"));
+        assert_eq!(state.session_status, "linked");
     }
 
     #[test]
@@ -1067,6 +1270,8 @@ mod tests {
                         no_wait: false,
                         allow_new_session: false,
                         model: None,
+                        agent: None,
+                        max_turns: None,
                     },
                 ),
             )
