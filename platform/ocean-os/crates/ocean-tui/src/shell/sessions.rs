@@ -245,7 +245,6 @@ pub fn discover(root: &Path) -> Vec<Session> {
     out
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct ResumeDiscovery {
     pub sessions: Vec<Session>,
@@ -254,12 +253,10 @@ pub struct ResumeDiscovery {
 
 /// Discover resumable UUID sessions for `root`, falling back to matching
 /// sessions from other workspaces when `root` has none.
-#[allow(dead_code)]
 pub fn discover_for_resume(root: &Path, include_all: bool) -> ResumeDiscovery {
     discover_for_resume_in(root, &sessions_dir(), include_all)
 }
 
-#[allow(dead_code)]
 pub(crate) fn discover_for_resume_in(
     root: &Path,
     base: &Path,
@@ -631,7 +628,6 @@ fn clean_history_text(s: &str) -> String {
 /// Abbreviate `cwd` against an injected `home` directory (`~` or `~/...` with
 /// `/` separators). Pure helper: takes `home` explicitly and never reads or
 /// writes process `HOME`.
-#[allow(dead_code)]
 pub fn short_cwd(cwd: &Path, home: Option<&Path>) -> String {
     let Some(home) = home.filter(|h| !h.as_os_str().is_empty()) else {
         return cwd.display().to_string();
