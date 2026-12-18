@@ -330,4 +330,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(empty_root);
         let _ = std::fs::remove_dir_all(unicode_root);
     }
+
+    #[test]
+    fn depth_prefix_repeats_the_guide_once_per_level() {
+        let guide = g("│ ", "| ");
+        assert_eq!(depth_prefix(0), "");
+        assert_eq!(depth_prefix(1), guide);
+        assert_eq!(depth_prefix(3), guide.repeat(3));
+        assert_eq!(depth_prefix(5).matches(guide).count(), 5);
+    }
 }

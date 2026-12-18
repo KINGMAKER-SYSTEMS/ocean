@@ -282,6 +282,8 @@ impl SnapshotStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::path::Component;
 
     #[test]
     fn merge_ranges_coalesces_inclusive_neighbors_and_sorts_disjoint_ranges() {
@@ -370,5 +372,56 @@ mod tests {
         assert!(store.head("b.rs").is_none());
         assert_eq!(store.tracked_paths(), 0);
         assert_eq!(store.total_bytes(), 0);
+    }
+
+    /// Unique scratch directory under the system temp dir, mirroring the
+    /// ocean-oauth store test fixture pattern. `tag` keeps parallel tests
+    /// from colliding; the process id keeps concurrent runs apart.
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ocean-hashline-snapshot-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_key_fuses_symlink_spelling_with_real_file() {
+        let dir = scratch_dir("symlink");
+        let real = dir.join("real.rs");
+        fs::write(&real, "text").expect("write real file");
+        let link = dir.join("link.rs");
+        std::os::unix::fs::symlink(&real, &link).expect("create symlink");
+        assert_eq!(
+            canonical_key(link.to_str().unwrap()),
+            canonical_key(real.to_str().unwrap())
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canonical_key_fuses_dir_dotdot_spelling_with_direct_path() {
+        let dir = scratch_dir("dotdot");
+        fs::create_dir_all(dir.join("sub")).expect("create subdirectory");
+        let direct = dir.join("file.rs");
+        fs::write(&direct, "text").expect("write file");
+        let dotted = dir.join("sub").join("..").join("file.rs");
+        assert!(dotted.components().any(|c| c == Component::ParentDir));
+        let key = canonical_key(dotted.to_str().unwrap());
+        assert_eq!(key, canonical_key(direct.to_str().unwrap()));
+        assert!(!key.components().any(|c| c == Component::ParentDir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canonical_key_missing_path_falls_back_to_raw_path() {
+        let dir = scratch_dir("missing");
+        let missing = dir.join("never-created.rs");
+        let raw = missing.to_str().unwrap();
+        assert_eq!(canonical_key(raw), PathBuf::from(raw));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
