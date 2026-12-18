@@ -4375,4 +4375,71 @@ env = ["EXAMPLE_ENV"]
         );
         assert_eq!(body["checks"]["package_code_executed"], false);
     }
+
+    #[test]
+    fn validate_resource_id_checks_charset_and_leading_character() {
+        for valid in ["a", "0", "service-1", "db_primary_02", "9lives", "a-b_c-0"] {
+            assert_eq!(validate_resource_id(valid), Ok(()), "{valid:?}");
+        }
+        for invalid in [
+            "",
+            "-leading-dash",
+            "_leading_underscore",
+            "Uppercase",
+            "mixedCase",
+            "with.dot",
+            "with/slash",
+            "with:colon",
+            "with space",
+            "with\nnewline",
+            "café",
+        ] {
+            assert_eq!(
+                validate_resource_id(invalid),
+                Err(StateError::InvalidRecord("service-grant")),
+                "{invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_bounded_string_checks_length_bounds_and_control_chars() {
+        let exact_ascii = "a".repeat(MAX_STRING_BYTES);
+        let over_ascii = "a".repeat(MAX_STRING_BYTES + 1);
+        let exact_utf8 = "é".repeat(MAX_STRING_BYTES / 2);
+        let over_utf8 = format!("{exact_utf8}a");
+
+        for valid in [
+            "a",
+            "hello world",
+            "café 🚀",
+            exact_ascii.as_str(),
+            exact_utf8.as_str(),
+        ] {
+            assert_eq!(
+                validate_bounded_string(valid),
+                Ok(()),
+                "len={}",
+                valid.len()
+            );
+        }
+        for invalid in [
+            "",
+            over_ascii.as_str(),
+            over_utf8.as_str(),
+            "\0",
+            "line1\nline2",
+            "tab\there",
+            "cr\r",
+            "del\x7f",
+            "nel\u{0085}",
+        ] {
+            assert_eq!(
+                validate_bounded_string(invalid),
+                Err(StateError::InvalidRecord("string")),
+                "invalid input len={}",
+                invalid.len()
+            );
+        }
+    }
 }
