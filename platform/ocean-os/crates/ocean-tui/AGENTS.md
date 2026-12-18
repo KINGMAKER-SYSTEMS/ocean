@@ -131,7 +131,13 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   `is_interactive_client`, keeping that interactive `surface_flag` client set
   (`tui`, `surface-web`, `surface-tauri`, `surface-extension`, `surface-mobile`,
   `surface-canvas`, `surface-slack`, `cli`, `leo-voice`, `acp-zed`) plus legacy
-  `None` records, and hiding every other client.
+  `None` records, and hiding every other client. `discover_for_resume` (and its
+  injected-store twin `discover_for_resume_in`) shares the same
+  `<base>/<bucket>/*.json` walk and parser, requires a UUID `session.id`,
+  applies `is_interactive_client` unless `include_all` is set, returns
+  in-root matches newest-first with `fell_back_global: false`, and falls back
+  to matching sessions from other workspaces newest-first with
+  `fell_back_global: true` when the current root has no matching sessions.
 - No test in this crate mutates `OCEAN_CONFIG_DIR`, `XDG_CONFIG_HOME`, `HOME`
   or `USERPROFILE` in the process environment — not even behind a mutex.
   `HOME` has unlocked ambient readers (`app::tests::cd_expands_a_leading_tilde_against_home`,
