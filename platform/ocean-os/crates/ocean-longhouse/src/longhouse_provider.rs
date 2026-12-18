@@ -515,4 +515,53 @@ mod tests {
         );
         assert_eq!(reg.lock().unwrap().len(), 1, "exactly one topic recorded");
     }
+
+    #[test]
+    fn parse_federation_maps_each_known_label() {
+        for (label, expected) in [
+            ("dev", Federation::Dev),
+            ("sales", Federation::Sales),
+            ("content", Federation::Content),
+            ("campaign", Federation::Campaign),
+            ("commons", Federation::Commons),
+        ] {
+            assert_eq!(parse_federation(Some(label)), expected, "label {label:?}");
+        }
+    }
+
+    #[test]
+    fn parse_federation_ignores_case_and_surrounding_whitespace() {
+        assert_eq!(parse_federation(Some("DEV")), Federation::Dev);
+        assert_eq!(parse_federation(Some("Sales")), Federation::Sales);
+        assert_eq!(parse_federation(Some("  content  ")), Federation::Content);
+        assert_eq!(parse_federation(Some("\tCAMPAIGN\n")), Federation::Campaign);
+        // Interior whitespace is not trimmed away.
+        assert_eq!(parse_federation(Some("de v")), Federation::Commons);
+    }
+
+    #[test]
+    fn parse_federation_defaults_to_commons_for_none_empty_and_unknown() {
+        assert_eq!(parse_federation(None), Federation::Commons);
+        assert_eq!(parse_federation(Some("")), Federation::Commons);
+        assert_eq!(parse_federation(Some("   ")), Federation::Commons);
+        assert_eq!(parse_federation(Some("marketing")), Federation::Commons);
+        assert_eq!(parse_federation(Some("devs")), Federation::Commons);
+    }
+
+    #[test]
+    fn pretty_renders_indented_json_that_round_trips() {
+        let value = json!({"topic": "t", "tallies": [1, 2]});
+        let text = pretty(&value);
+        assert!(text.contains('\n'), "expected multi-line output: {text}");
+        assert!(text.contains("  \"topic\": \"t\""));
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), value);
+    }
+
+    #[test]
+    fn pretty_renders_scalars_and_empty_containers() {
+        assert_eq!(pretty(&Value::Null), "null");
+        assert_eq!(pretty(&json!("hi")), "\"hi\"");
+        assert_eq!(pretty(&json!({})), "{}");
+        assert_eq!(pretty(&json!([])), "[]");
+    }
 }
