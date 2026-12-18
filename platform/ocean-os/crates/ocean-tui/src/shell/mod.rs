@@ -66,16 +66,31 @@ pub fn run(
     url: &str,
     workspace_root: String,
     requested_session: Option<&str>,
+    continue_latest: bool,
 ) -> anyhow::Result<()> {
     let requested_session = requested_session
         .map(sessions::resolve)
         .transpose()
         .map_err(anyhow::Error::msg)?;
+    let mut startup_notice: Option<String> = None;
+    let initial_session = if let Some(session) = requested_session {
+        Some(session)
+    } else if continue_latest {
+        match sessions::latest_interactive(std::path::Path::new(&workspace_root)) {
+            Some(session) => Some(session),
+            None => {
+                startup_notice = Some("no previous interactive session found".into());
+                None
+            }
+        }
+    } else {
+        None
+    };
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
         let client = DaemonClient::new(url)?;
         let mut app = App::new(client, workspace_root);
-        if let Some(session) = requested_session {
+        if let Some(session) = initial_session {
             app.resume_initial_session(session)?;
         }
         let mut terminal = tui::init()?;
@@ -85,6 +100,9 @@ pub fn run(
         // The OCEAN splash: hold, then slide-and-fade. Runs before the event
         // pump spawns, so its direct crossterm polling can't race the app loop.
         crate::splash::play(&mut terminal)?;
+        if let Some(notice) = startup_notice {
+            app.set_notice(notice);
+        }
         let exit = app.run(&mut terminal).await?;
         // `Guard` restores the primary screen on drop. A line written before
         // that drop lands on the alternate screen and vanishes with it.
