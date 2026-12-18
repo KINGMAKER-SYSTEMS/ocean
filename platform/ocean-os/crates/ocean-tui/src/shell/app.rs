@@ -10896,6 +10896,7 @@ mod tests {
             branch: Some("main".into()),
             mtime: index as u64,
             path: root.join("session.json"),
+            client_type: None,
         }
     }
 

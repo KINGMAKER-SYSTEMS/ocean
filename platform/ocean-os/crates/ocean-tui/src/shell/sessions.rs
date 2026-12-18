@@ -26,6 +26,9 @@ pub struct Session {
     pub branch: Option<String>,
     pub mtime: u64, // unix seconds
     pub path: PathBuf,
+    /// Client that wrote the record (`tui`, `factory`, …). `None` on files
+    /// persisted before `client_type` existed.
+    pub client_type: Option<String>,
 }
 
 fn mtime_secs(p: &Path) -> u64 {
@@ -71,9 +74,48 @@ fn discover_ocean(root: &Path, out: &mut Vec<Session>) {
     discover_in(root, &sessions_dir(), out);
 }
 
+/// Human-facing `client_type` values. Mirrors the known arms of
+/// `ocean_agent::system_prompt::surface_flag`. Anything else is an automated
+/// worker (`factory`, `factory-console`, `agentsworld/*`, `ocean-subagent`,
+/// `ocean-daemon-restart`, or a future unknown client) and stays hidden.
+const INTERACTIVE_CLIENTS: [&str; 10] = [
+    "tui",
+    "surface-web",
+    "surface-tauri",
+    "surface-extension",
+    "surface-mobile",
+    "surface-canvas",
+    "surface-slack",
+    "cli",
+    "leo-voice",
+    "acp-zed",
+];
+
+/// Operator-facing clients, plus legacy records written before `client_type`
+/// existed (`None`). Unknown and worker clients return false.
+pub fn is_interactive_client(client_type: Option<&str>) -> bool {
+    match client_type {
+        None => true,
+        Some(client) => INTERACTIVE_CLIENTS.contains(&client),
+    }
+}
+
 fn discover_in(root: &Path, base: &Path, out: &mut Vec<Session>) {
+    for session in read_sessions(base) {
+        let Some(session) = session_under_root(root, session) else {
+            continue;
+        };
+        if is_interactive_client(session.client_type.as_deref()) {
+            out.push(session);
+        }
+    }
+}
+
+/// Every persisted session under `base`, without a workspace filter.
+fn read_sessions(base: &Path) -> Vec<Session> {
+    let mut out = Vec::new();
     let Ok(dirs) = fs::read_dir(base) else {
-        return;
+        return out;
     };
     for d in dirs.flatten() {
         let dir = d.path();
@@ -94,42 +136,72 @@ fn discover_in(root: &Path, base: &Path, out: &mut Vec<Session>) {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
                 continue;
             };
-            if let Some(session) = ocean_session_from_value(root, &p, &v) {
+            if let Some(session) = session_from_value(&p, &v) {
                 out.push(session);
             }
         }
     }
+    out
 }
 
-fn ocean_session_from_value(root: &Path, path: &Path, v: &serde_json::Value) -> Option<Session> {
+/// Workspace-unscoped parse of one session file. `worktree` is relative to the
+/// record's own workspace; callers that have a project root overwrite it.
+fn session_from_value(path: &Path, v: &serde_json::Value) -> Option<Session> {
     let id = json_str(v, "id")?.to_string();
     let cwd = json_str(v, "cwd").map(PathBuf::from);
     let workspace = json_str(v, "workspace_root").map(PathBuf::from);
-    let match_path = workspace.as_ref().or(cwd.as_ref())?;
-    let worktree = worktree_label(root, match_path)?;
-    let run_cwd = workspace
-        .clone()
-        .or(cwd)
-        .unwrap_or_else(|| root.to_path_buf());
-    let mtime = v
-        .get("updated_ms")
-        .and_then(|x| x.as_u64())
-        .map(|ms| ms / 1000)
-        .unwrap_or_else(|| mtime_secs(path));
-    let title = ocean_title(v).unwrap_or_else(|| {
-        let model = json_str(v, "model").unwrap_or("model");
-        let provider = json_str(v, "provider").unwrap_or("ocean");
-        format!("{provider}/{model}")
-    });
+    let run_cwd = workspace.clone().or(cwd)?;
+    let worktree = workspace
+        .as_deref()
+        .and_then(|workspace| worktree_label(Path::new(workspace), &run_cwd))
+        .unwrap_or_else(|| "main".to_string());
     Some(Session {
         id,
-        title,
+        title: session_title(v),
         cwd: run_cwd,
         worktree,
         branch: json_str(v, "git_branch").map(str::to_string),
-        mtime,
+        mtime: session_mtime(path, v),
         path: path.to_path_buf(),
+        client_type: json_str(v, "client_type").map(str::to_string),
     })
+}
+
+fn ocean_session_from_value(root: &Path, path: &Path, v: &serde_json::Value) -> Option<Session> {
+    session_under_root(root, session_from_value(path, v)?)
+}
+
+fn session_under_root(root: &Path, mut session: Session) -> Option<Session> {
+    session.worktree = worktree_label(root, &session.cwd)?;
+    Some(session)
+}
+
+fn session_mtime(path: &Path, v: &serde_json::Value) -> u64 {
+    v.get("updated_ms")
+        .and_then(|x| x.as_u64())
+        .map(|ms| ms / 1000)
+        .unwrap_or_else(|| mtime_secs(path))
+}
+
+/// Prefer a non-empty real top-level `title`, then the first user message,
+/// then `{provider}/{model}`.
+fn session_title(v: &serde_json::Value) -> String {
+    persisted_title(v)
+        .or_else(|| ocean_title(v))
+        .unwrap_or_else(|| {
+            let model = json_str(v, "model").unwrap_or("model");
+            let provider = json_str(v, "provider").unwrap_or("ocean");
+            format!("{provider}/{model}")
+        })
+}
+
+fn persisted_title(v: &serde_json::Value) -> Option<String> {
+    let raw = json_str(v, "title")?;
+    let trimmed = raw.trim();
+    if !is_real_message(trimmed) {
+        return None;
+    }
+    Some(trim_title(trimmed))
 }
 
 fn ocean_title(v: &serde_json::Value) -> Option<String> {
@@ -297,6 +369,111 @@ pub fn sessions_dir_from(
 
 pub fn sort_sessions(v: &mut [Session]) {
     v.sort_by_key(|session| std::cmp::Reverse(session.mtime));
+}
+
+/// Resume-picker result. `fell_back_global` is set when `root` had no matching
+/// session and the list is recent matches from every workspace.
+///
+/// The picker still reads [`discover`](fn@discover). These fields are for the
+/// follow-up that switches it over, so the non-test build does not read them yet.
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct ResumeDiscovery {
+    pub sessions: Vec<Session>,
+    pub fell_back_global: bool,
+}
+
+/// Sessions the resume picker can offer for `root`.
+#[allow(dead_code)]
+pub fn discover_for_resume(root: &Path, include_all: bool) -> ResumeDiscovery {
+    discover_for_resume_in(root, &sessions_dir(), include_all)
+}
+
+/// [`discover_for_resume`](fn@discover_for_resume) against an explicit store
+/// directory, so tests never read the operator's config dir.
+#[allow(dead_code)]
+pub(crate) fn discover_for_resume_in(
+    root: &Path,
+    base: &Path,
+    include_all: bool,
+) -> ResumeDiscovery {
+    let mut scoped = Vec::new();
+    let mut rest = Vec::new();
+    for session in read_sessions(base) {
+        if uuid::Uuid::parse_str(&session.id).is_err() {
+            continue;
+        }
+        if !(include_all || is_interactive_client(session.client_type.as_deref())) {
+            continue;
+        }
+        if let Some(worktree) = worktree_label(root, &session.cwd) {
+            scoped.push(Session {
+                worktree,
+                ..session
+            });
+        } else {
+            rest.push(session);
+        }
+    }
+    if !scoped.is_empty() {
+        sort_sessions(&mut scoped);
+        return ResumeDiscovery {
+            sessions: scoped,
+            fell_back_global: false,
+        };
+    }
+    sort_sessions(&mut rest);
+    ResumeDiscovery {
+        sessions: rest,
+        fell_back_global: true,
+    }
+}
+
+/// Resume-picker label for `cwd`. A path under the injected `home` renders as
+/// `~` or `~/relative`. This never reads process `HOME`.
+#[allow(dead_code)]
+pub fn short_cwd(cwd: &Path, home: Option<&Path>) -> String {
+    let Some(home) = home.filter(|home| !home.as_os_str().is_empty()) else {
+        return cwd.display().to_string();
+    };
+    let Ok(rest) = cwd.strip_prefix(home) else {
+        return cwd.display().to_string();
+    };
+    if rest.as_os_str().is_empty() {
+        return "~".to_string();
+    }
+    let relative = rest
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(part) => Some(part.to_string_lossy()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    if relative.is_empty() {
+        "~".to_string()
+    } else {
+        format!("~/{relative}")
+    }
+}
+
+/// Empty or whitespace queries match every session. Otherwise the query is a
+/// case-insensitive substring of the title or cwd, or a case-insensitive
+/// prefix of the session id.
+#[allow(dead_code)]
+pub fn matches_resume_query(session: &Session, query: &str) -> bool {
+    let query = query.trim();
+    if query.is_empty() {
+        return true;
+    }
+    let query = query.to_lowercase();
+    session.title.to_lowercase().contains(&query)
+        || session
+            .cwd
+            .to_string_lossy()
+            .to_lowercase()
+            .contains(&query)
+        || session.id.to_lowercase().starts_with(&query)
 }
 
 /// A single display-ready user/assistant transcript message.
@@ -729,6 +906,428 @@ mod tests {
         assert_eq!(s.branch.as_deref(), Some("feat/sessions"));
         assert_eq!(s.title, "make sessions visible");
         assert_eq!(s.mtime, 1_781_151_304);
+        assert_eq!(s.client_type, None);
+    }
+
+    #[test]
+    fn is_interactive_client_allows_human_surfaces_and_legacy_records() {
+        for client in [
+            "tui",
+            "surface-web",
+            "surface-tauri",
+            "surface-extension",
+            "surface-mobile",
+            "surface-canvas",
+            "surface-slack",
+            "cli",
+            "leo-voice",
+            "acp-zed",
+        ] {
+            assert!(is_interactive_client(Some(client)), "{client}");
+        }
+        assert!(is_interactive_client(None));
+        for client in [
+            "factory",
+            "factory-console",
+            "agentsworld/worker",
+            "ocean-subagent",
+            "ocean-daemon-restart",
+            "who-knows",
+            "",
+        ] {
+            assert!(!is_interactive_client(Some(client)), "{client}");
+        }
+    }
+
+    #[test]
+    fn persisted_title_wins_when_real_and_falls_back_to_the_first_user_message() {
+        let root = PathBuf::from("/tmp/ocean-tui-root");
+        let path = Path::new("/tmp/s.json");
+        let preferred = json!({
+            "id": "t",
+            "title": "  operator label  ",
+            "client_type": "tui",
+            "workspace_root": "/tmp/ocean-tui-root",
+            "model": "m",
+            "provider": "p",
+            "messages": [{"role": "user", "content": "first user message"}]
+        });
+        let session = ocean_session_from_value(&root, path, &preferred).expect("parse");
+        assert_eq!(session.title, "operator label");
+        assert_eq!(session.client_type.as_deref(), Some("tui"));
+
+        let noise = json!({
+            "id": "t",
+            "title": "<environment_context> injected",
+            "workspace_root": "/tmp/ocean-tui-root",
+            "messages": [{"role": "user", "content": "[TUI] real prompt"}]
+        });
+        assert_eq!(
+            ocean_session_from_value(&root, path, &noise)
+                .expect("parse")
+                .title,
+            "real prompt"
+        );
+
+        let blank = json!({
+            "id": "t",
+            "title": "   ",
+            "workspace_root": "/tmp/ocean-tui-root",
+            "provider": "deepseek",
+            "model": "flash",
+            "messages": []
+        });
+        assert_eq!(
+            ocean_session_from_value(&root, path, &blank)
+                .expect("parse")
+                .title,
+            "deepseek/flash"
+        );
+    }
+
+    fn resume_store(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ocean-tui-resume-{name}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("bucket")).expect("create resume fixture");
+        dir
+    }
+
+    fn write_typed_session(
+        base: &Path,
+        file: &str,
+        id: &str,
+        updated_ms: u64,
+        workspace: &Path,
+        client_type: Option<&str>,
+        title: &str,
+    ) {
+        let mut value = json!({
+            "id": id,
+            "updated_ms": updated_ms,
+            "model": "fake-ok",
+            "provider": "fake",
+            "workspace_root": workspace,
+            "cwd": workspace,
+            "title": title,
+            "messages": [{
+                "role": "user",
+                "content": format!("message for {title}")
+            }]
+        });
+        if let Some(kind) = client_type {
+            value["client_type"] = json!(kind);
+        }
+        fs::write(
+            base.join("bucket").join(file),
+            serde_json::to_vec(&value).expect("encode session"),
+        )
+        .expect("write session");
+    }
+
+    #[test]
+    fn session_mtime_falls_back_to_the_file_mtime() {
+        let base = resume_store("mtime");
+        let root = base.join("workspace");
+        fs::create_dir_all(&root).expect("workspace");
+        let path = base.join("bucket").join("session.json");
+        let value = json!({
+            "id": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+            "workspace_root": &root,
+            "cwd": &root,
+            "messages": [{"role": "user", "content": "hello"}]
+        });
+        fs::write(&path, serde_json::to_vec(&value).expect("encode")).expect("write");
+        let session = ocean_session_from_value(&root, &path, &value).expect("parse");
+        assert_eq!(session.mtime, mtime_secs(&path));
+        assert!(session.mtime > 0);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn discover_in_hides_worker_sessions_and_keeps_legacy_records() {
+        let base = resume_store("rail");
+        let root = base.join("workspace");
+        fs::create_dir_all(&root).expect("workspace");
+        write_typed_session(
+            &base,
+            "legacy.json",
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            2_000,
+            &root,
+            None,
+            "legacy",
+        );
+        write_typed_session(
+            &base,
+            "tui.json",
+            "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            3_000,
+            &root,
+            Some("tui"),
+            "tui",
+        );
+        write_typed_session(
+            &base,
+            "factory.json",
+            "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+            4_000,
+            &root,
+            Some("factory"),
+            "factory",
+        );
+        let mut found = Vec::new();
+        discover_in(&root, &base, &mut found);
+        sort_sessions(&mut found);
+        assert_eq!(
+            found
+                .iter()
+                .map(|session| session.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["tui", "legacy"]
+        );
+        assert_eq!(found[0].client_type.as_deref(), Some("tui"));
+        assert_eq!(found[1].client_type, None);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn discover_for_resume_in_filters_workers_unless_include_all() {
+        let base = resume_store("mix");
+        let root = base.join("workspace");
+        let other = base.join("other");
+        fs::create_dir_all(&root).expect("workspace");
+        let tui_new = "11111111-1111-4111-8111-111111111111";
+        let tui_old = "22222222-2222-4222-8222-222222222222";
+        let factory = "33333333-3333-4333-8333-333333333333";
+        let factory_console = "44444444-4444-4444-8444-444444444444";
+        let worker = "55555555-5555-4555-8555-555555555555";
+        let subagent = "66666666-6666-4666-8666-666666666666";
+        let restart = "77777777-7777-4777-8777-777777777777";
+        let elsewhere = "88888888-8888-4888-8888-888888888888";
+        write_typed_session(
+            &base,
+            "tui-new.json",
+            tui_new,
+            9_000,
+            &root,
+            Some("tui"),
+            "newer tui",
+        );
+        write_typed_session(
+            &base,
+            "tui-old.json",
+            tui_old,
+            8_000,
+            &root,
+            Some("tui"),
+            "older tui",
+        );
+        write_typed_session(
+            &base,
+            "factory.json",
+            factory,
+            10_000,
+            &root,
+            Some("factory"),
+            "factory",
+        );
+        write_typed_session(
+            &base,
+            "console.json",
+            factory_console,
+            7_000,
+            &root,
+            Some("factory-console"),
+            "console",
+        );
+        write_typed_session(
+            &base,
+            "worker.json",
+            worker,
+            6_000,
+            &root,
+            Some("agentsworld/worker"),
+            "worker",
+        );
+        write_typed_session(
+            &base,
+            "sub.json",
+            subagent,
+            5_000,
+            &root,
+            Some("ocean-subagent"),
+            "subagent",
+        );
+        write_typed_session(
+            &base,
+            "restart.json",
+            restart,
+            4_000,
+            &root,
+            Some("ocean-daemon-restart"),
+            "restart",
+        );
+        write_typed_session(
+            &base,
+            "other.json",
+            elsewhere,
+            11_000,
+            &other,
+            Some("tui"),
+            "other workspace",
+        );
+        write_typed_session(
+            &base,
+            "bad-id.json",
+            "not-a-uuid",
+            12_000,
+            &root,
+            Some("tui"),
+            "bad id",
+        );
+
+        let interactive = discover_for_resume_in(&root, &base, false);
+        assert!(!interactive.fell_back_global);
+        assert_eq!(
+            interactive
+                .sessions
+                .iter()
+                .map(|session| session.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![tui_new, tui_old]
+        );
+
+        let all = discover_for_resume_in(&root, &base, true);
+        assert!(!all.fell_back_global);
+        assert_eq!(
+            all.sessions
+                .iter()
+                .map(|session| session.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                factory,
+                tui_new,
+                tui_old,
+                factory_console,
+                worker,
+                subagent,
+                restart
+            ]
+        );
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn discover_for_resume_in_falls_back_when_the_workspace_has_no_interactive_sessions() {
+        let base = resume_store("fallback");
+        let root = base.join("workspace");
+        let other = base.join("other");
+        fs::create_dir_all(&root).expect("workspace");
+        write_typed_session(
+            &base,
+            "local-factory.json",
+            "33333333-3333-4333-8333-333333333333",
+            9_000,
+            &root,
+            Some("factory"),
+            "local factory",
+        );
+        write_typed_session(
+            &base,
+            "other-new.json",
+            "88888888-8888-4888-8888-888888888888",
+            8_000,
+            &other,
+            Some("tui"),
+            "other new",
+        );
+        write_typed_session(
+            &base,
+            "other-old.json",
+            "22222222-2222-4222-8222-222222222222",
+            7_000,
+            &other,
+            Some("surface-web"),
+            "other old",
+        );
+        write_typed_session(
+            &base,
+            "other-factory.json",
+            "66666666-6666-4666-8666-666666666666",
+            10_000,
+            &other,
+            Some("factory"),
+            "other factory",
+        );
+
+        let only_workers = discover_for_resume_in(&root, &base, false);
+        assert!(only_workers.fell_back_global);
+        assert_eq!(
+            only_workers
+                .sessions
+                .iter()
+                .map(|session| session.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["other new", "other old"]
+        );
+
+        let empty = discover_for_resume_in(&base.join("empty"), &base, false);
+        assert!(empty.fell_back_global);
+        assert_eq!(
+            empty
+                .sessions
+                .iter()
+                .map(|session| session.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["other new", "other old"]
+        );
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn short_cwd_abbreviates_an_injected_home_prefix() {
+        let home = Path::new("/Users/ada");
+        assert_eq!(short_cwd(home, Some(home)), "~");
+        assert_eq!(
+            short_cwd(Path::new("/Users/ada/src/ocean"), Some(home)),
+            "~/src/ocean"
+        );
+        assert_eq!(
+            short_cwd(Path::new("/Users/ada2/src"), Some(home)),
+            "/Users/ada2/src"
+        );
+        assert_eq!(short_cwd(Path::new("/tmp/ocean"), None), "/tmp/ocean");
+        assert_eq!(
+            short_cwd(Path::new("/tmp/ocean"), Some(Path::new(""))),
+            "/tmp/ocean"
+        );
+    }
+
+    #[test]
+    fn matches_resume_query_checks_title_cwd_and_id_prefix() {
+        let session = Session {
+            id: "AbCd1111-1111-4111-8111-111111111111".into(),
+            title: "Fix the Resume Picker".into(),
+            cwd: PathBuf::from("/tmp/Ocean-Repo"),
+            worktree: "main".into(),
+            branch: None,
+            mtime: 1,
+            path: PathBuf::from("/tmp/s.json"),
+            client_type: Some("tui".into()),
+        };
+        assert!(matches_resume_query(&session, ""));
+        assert!(matches_resume_query(&session, "   "));
+        assert!(matches_resume_query(&session, "resume"));
+        assert!(matches_resume_query(&session, "OCEAN-repo"));
+        assert!(matches_resume_query(&session, "abcd1111"));
+        assert!(!matches_resume_query(&session, "1111-4111"));
+        assert!(!matches_resume_query(&session, "missing"));
     }
 
     #[test]

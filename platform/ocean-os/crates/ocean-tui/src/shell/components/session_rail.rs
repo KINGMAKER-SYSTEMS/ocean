@@ -584,6 +584,7 @@ mod tests {
             branch: branch.map(str::to_string),
             mtime,
             path: PathBuf::from(format!("/tmp/{id}.json")),
+            client_type: None,
         }
     }
 

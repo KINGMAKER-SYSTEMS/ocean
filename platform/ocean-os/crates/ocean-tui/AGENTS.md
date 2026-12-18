@@ -127,7 +127,18 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   with no `HOME` it fell back to a relative path. `CLIENT_TAGS` mirrors every
   flag `ocean-agent`'s `surface_flag` emits (including `TAURI` for
   desktop-app turns); add a tag there when the taxonomy grows, or rail titles
-  and resumed history leak the raw tag.
+  and resumed history leak the raw tag. `discover` keeps interactive clients
+  only: that same human-facing set (`tui`, `surface-web`, `surface-tauri`,
+  `surface-extension`, `surface-mobile`, `surface-canvas`, `surface-slack`,
+  `cli`, `leo-voice`, `acp-zed`) plus legacy records with no `client_type`.
+  Worker clients (`factory`, `factory-console`, `agentsworld/*`,
+  `ocean-subagent`, `ocean-daemon-restart`, and any other unknown client)
+  stay out of the rail. `discover_for_resume` applies the same filter unless
+  `include_all` is set, drops ids that are not UUIDs, and when the workspace
+  has no match returns recent interactive sessions from every workspace
+  (`fell_back_global`). A non-empty real top-level `title` wins over the
+  first user message. `short_cwd` takes an injected home and never reads
+  process `HOME`.
 - No test in this crate mutates `OCEAN_CONFIG_DIR`, `XDG_CONFIG_HOME`, `HOME`
   or `USERPROFILE` in the process environment — not even behind a mutex.
   `HOME` has unlocked ambient readers (`app::tests::cd_expands_a_leading_tilde_against_home`,
