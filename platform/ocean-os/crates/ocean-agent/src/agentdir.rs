@@ -1129,4 +1129,74 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn snapshot_stems_filters_directory_extension_and_nested_paths() {
+        let mut files = BTreeMap::new();
+        for key in [
+            "top.md",
+            "skills/beta.md",
+            "skills/alpha.md",
+            "skills/notes.txt",
+            "skills/alpha.txt",
+            "skills/README",
+            "skills/nested/deep.md",
+            "other/gamma.md",
+            "a/b/one.toml",
+            "a/b/two.md",
+            "a/b/c/three.toml",
+        ] {
+            files.insert(key.to_string(), Vec::new());
+        }
+
+        assert_eq!(
+            snapshot_stems(&files, "skills", Some("md")),
+            vec!["alpha".to_string(), "beta".to_string()]
+        );
+        assert_eq!(
+            snapshot_stems(&files, "skills", None),
+            vec![
+                "README".to_string(),
+                "alpha".to_string(),
+                "beta".to_string(),
+                "notes".to_string(),
+            ]
+        );
+        assert_eq!(
+            snapshot_stems(&files, "a/b", Some("toml")),
+            vec!["one".to_string()]
+        );
+        assert_eq!(
+            snapshot_stems(&files, "skills/nested", Some("md")),
+            vec!["deep".to_string()]
+        );
+        assert!(snapshot_stems(&files, "missing", Some("md")).is_empty());
+    }
+
+    #[test]
+    fn builtin_tool_names_contains_expected_set() {
+        let names = builtin_tool_names();
+        let expected = [
+            "read",
+            "write",
+            "edit",
+            "bash",
+            "ls",
+            "grep",
+            "glob",
+            "web_fetch",
+            "web_extract",
+            "todo",
+            "component_render",
+            "component_unmount",
+            "surface_patch",
+            "slack_canvas",
+            "component_wait",
+        ];
+        assert_eq!(names.len(), expected.len());
+        for tool in expected {
+            assert!(names.contains(tool), "missing builtin tool {tool}");
+        }
+        assert!(!names.contains("not_a_builtin_tool"));
+    }
 }
