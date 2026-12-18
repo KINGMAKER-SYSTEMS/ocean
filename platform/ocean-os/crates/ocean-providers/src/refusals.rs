@@ -25,6 +25,8 @@ pub enum UnreadyReason {
     NoBalance,
     NoSubscription,
     QuotaExhausted,
+    /// A rate limit that survived the whole retry loop; cools briefly.
+    RateLimited,
     CliUnavailable,
     LoginHubUnavailable,
 }
