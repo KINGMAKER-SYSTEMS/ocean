@@ -3757,4 +3757,66 @@ mod tests {
         let workers = workers_in_groups(&[]);
         assert_eq!(independence_first_order(&workers), Vec::<usize>::new());
     }
+
+    #[test]
+    fn round1_user_embeds_the_question_and_ends_with_the_answer_cue() {
+        let prompt = round1_user("Which database?");
+        assert_eq!(
+            prompt,
+            "Question for the council:\n\nWhich database?\n\nYour proposed answer:"
+        );
+        assert!(round1_user("").starts_with("Question for the council:\n\n\n\n"));
+    }
+
+    #[test]
+    fn rival_user_embeds_question_and_projection_and_offers_pass() {
+        let prompt = rival_user("Which database?", "1. Use Postgres");
+        assert!(prompt.contains("Question for the council:\n\nWhich database?\n\n"));
+        assert!(prompt.contains("The only proposal so far:\n1. Use Postgres\n\n"));
+        assert!(prompt.ends_with("Your genuinely different alternative (or PASS):"));
+    }
+
+    #[test]
+    fn evidence_user_embeds_question_and_own_proposal() {
+        let prompt = evidence_user("Which database?", "Use Postgres");
+        assert_eq!(
+            prompt,
+            "Question:\nWhich database?\n\nYour proposal on the board:\nUse Postgres\n\n\
+             Your strongest concrete evidence for it:"
+        );
+    }
+
+    #[test]
+    fn round2_user_embeds_round_and_projection_and_ignores_unused_identity_args() {
+        let projection = "1. alpha\n2. beta";
+        let bare = round2_user("Q?", projection, &[], None, 3);
+        assert!(bare.starts_with("Question:\nQ?\n\nDeliberation round: 3\n\n"));
+        assert!(bare.contains("Proposals on the blackboard:\n1. alpha\n2. beta\n\n"));
+        assert!(bare.contains("ENDORSE it;"));
+        assert!(bare.contains("INHIBIT it."));
+        assert!(bare.ends_with("OR  INHIBIT <n>: reason):"));
+
+        // The proposal ids and own-proposal hint are reserved parameters: the
+        // rendered prompt must not depend on them.
+        let ids = [Uuid::from_u128(1), Uuid::from_u128(2)];
+        let with_ids = round2_user("Q?", projection, &ids, Some(ids[0]), 3);
+        assert_eq!(bare, with_ids);
+
+        // The round number is the only varying input here.
+        assert!(round2_user("Q?", projection, &[], None, 0).contains("Deliberation round: 0"));
+    }
+
+    #[test]
+    fn federation_label_names_every_federation() {
+        let expected = [
+            (Federation::Dev, "Dev"),
+            (Federation::Sales, "Sales"),
+            (Federation::Content, "Content"),
+            (Federation::Campaign, "Campaign"),
+            (Federation::Commons, "Commons"),
+        ];
+        for (federation, label) in expected {
+            assert_eq!(federation_label(federation), label);
+        }
+    }
 }
