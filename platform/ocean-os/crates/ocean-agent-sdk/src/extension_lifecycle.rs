@@ -1033,4 +1033,49 @@ mod tests {
         let invalid = DaemonVersion("not-semver".to_owned());
         assert_eq!(encode_frame(&invalid), Err(FrameError::InvalidFrame));
     }
+
+    #[test]
+    fn reject_duplicate_keys_accepts_distinct_top_level_keys() {
+        assert_eq!(reject_duplicate_keys(b"{\"a\":1,\"b\":2}"), Ok(()));
+    }
+
+    #[test]
+    fn reject_duplicate_keys_rejects_duplicate_top_level_keys() {
+        assert_eq!(
+            reject_duplicate_keys(b"{\"a\":1,\"a\":2}"),
+            Err(FrameError::InvalidFrame)
+        );
+    }
+
+    #[test]
+    fn reject_duplicate_keys_rejects_duplicates_in_nested_objects() {
+        assert_eq!(
+            reject_duplicate_keys(b"{\"x\":{\"k\":1,\"k\":2}}"),
+            Err(FrameError::InvalidFrame)
+        );
+    }
+
+    #[test]
+    fn reject_duplicate_keys_rejects_duplicates_inside_array_elements() {
+        assert_eq!(
+            reject_duplicate_keys(b"{\"x\":[{\"k\":1,\"k\":2}]}"),
+            Err(FrameError::InvalidFrame)
+        );
+    }
+
+    #[test]
+    fn reject_duplicate_keys_accepts_same_key_in_sibling_objects() {
+        assert_eq!(
+            reject_duplicate_keys(b"{\"x\":{\"k\":1},\"y\":{\"k\":2}}"),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn reject_duplicate_keys_rejects_trailing_bytes_after_value() {
+        assert_eq!(
+            reject_duplicate_keys(b"{\"a\":1}{\"b\":2}"),
+            Err(FrameError::InvalidFrame)
+        );
+    }
 }
