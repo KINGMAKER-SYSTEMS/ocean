@@ -162,6 +162,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn is_audio_content_type_accepts_audio_media_types() {
+        assert!(is_audio_content_type(Some("audio/mpeg")));
+        assert!(is_audio_content_type(Some("Audio/WAV")));
+        assert!(is_audio_content_type(Some(" audio/ogg; codecs=opus")));
+    }
+
+    #[test]
+    fn is_audio_content_type_rejects_non_audio() {
+        assert!(!is_audio_content_type(None));
+        assert!(!is_audio_content_type(Some("")));
+        assert!(!is_audio_content_type(Some("application/json")));
+        assert!(!is_audio_content_type(Some("text/audio")));
+        assert!(!is_audio_content_type(Some("video/mp4")));
+    }
+
+    #[test]
     fn web_relative_transport_url_shape() {
         // Empty daemon base = same-origin proxy adapter (web/PWA).
         assert_eq!(voice_transport_url("", VoiceRoute::Stt), "/api/stt");
