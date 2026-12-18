@@ -1998,7 +1998,7 @@ impl App {
 
     /// Record an ephemeral status notice and stamp it for expiry. Every writer
     /// of `status` goes through here so the TTL clock always restarts.
-    fn set_notice(&mut self, s: String) {
+    pub(super) fn set_notice(&mut self, s: String) {
         self.status = s;
         self.status_at = Instant::now();
     }
@@ -11089,6 +11089,18 @@ mod tests {
             Some(want_str),
         );
         assert!(app.herdr.is_ever_bound());
+    }
+
+    #[test]
+    fn startup_notice_keeps_launch_chooser_open_and_unbound() {
+        let mut app = launch_app();
+        let notice = "no previous interactive session found";
+
+        app.set_notice(notice.into());
+
+        assert!(app.launch_open);
+        assert!(app.session_id.is_none());
+        assert_eq!(app.status_data().error, Some(notice));
     }
 
     #[tokio::test]

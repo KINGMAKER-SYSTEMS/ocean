@@ -373,12 +373,10 @@ fn resolve_in(base: &Path, query: &str) -> Result<Session, String> {
 /// none do, the newest `tui` session anywhere in the store is returned.
 /// Order is `updated_ms` (file mtime in milliseconds when that field is
 /// absent), then session id, then path.
-#[allow(dead_code)] // Follow-up `--continue` task removes this once the CLI calls it.
 pub fn latest_interactive(root: &Path) -> Option<Session> {
     latest_interactive_in(&sessions_dir(), root)
 }
 
-#[allow(dead_code)] // Follow-up `--continue` task removes this once the CLI calls it.
 fn latest_interactive_in(base: &Path, root: &Path) -> Option<Session> {
     fn consider(best: &mut Option<(u64, Session)>, updated_ms: u64, session: Session) {
         let replace = match best {
