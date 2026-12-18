@@ -613,6 +613,62 @@ mod tests {
         assert!(pool.pool.is_none());
     }
 
+    #[test]
+    fn should_parallelize_requires_threshold_and_multiple_workers() {
+        assert!(!super::should_parallelize(0));
+        assert!(!super::should_parallelize(super::PARALLEL_MIN_FILES - 1));
+        assert_eq!(
+            super::should_parallelize(super::PARALLEL_MIN_FILES),
+            super::walk_workers() > 1
+        );
+        assert_eq!(
+            super::should_parallelize(super::PARALLEL_MIN_FILES * 4),
+            super::walk_workers() > 1
+        );
+    }
+
+    #[test]
+    fn parallel_for_each_visits_every_item_exactly_once() {
+        for len in [
+            3usize,
+            super::PARALLEL_MIN_FILES,
+            super::PARALLEL_MIN_FILES + 7,
+        ] {
+            let items: Vec<usize> = (0..len).collect();
+            let visits = Arc::new(super::Mutex::new(vec![0usize; len]));
+            let recorder = Arc::clone(&visits);
+            let result: Result<(), String> = super::parallel_for_each(&items, |item| {
+                recorder.lock()[*item] += 1;
+                Ok(())
+            });
+            result.expect("visiting every item should succeed");
+            let counts = visits.lock().clone();
+            assert!(
+                counts.iter().all(|count| *count == 1),
+                "expected each of the {len} items to be visited exactly once, got {counts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parallel_for_each_propagates_operation_errors() {
+        for len in [3usize, super::PARALLEL_MIN_FILES] {
+            let items: Vec<usize> = (0..len).collect();
+            let result: Result<(), String> = super::parallel_for_each(&items, |item| {
+                if *item == 1 {
+                    Err(format!("failed at {item}"))
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(
+                result,
+                Err("failed at 1".to_string()),
+                "len {len} should propagate the operation error"
+            );
+        }
+    }
+
     fn scan_options(
         include_hidden: bool,
         use_gitignore: bool,
