@@ -582,6 +582,7 @@ mod tests {
             cwd: PathBuf::from(cwd),
             worktree: worktree.into(),
             branch: branch.map(str::to_string),
+            client_type: None,
             mtime,
             path: PathBuf::from(format!("/tmp/{id}.json")),
         }

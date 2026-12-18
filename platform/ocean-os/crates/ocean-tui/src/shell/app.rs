@@ -10894,6 +10894,7 @@ mod tests {
             cwd: root.clone(),
             worktree: "main".into(),
             branch: Some("main".into()),
+            client_type: None,
             mtime: index as u64,
             path: root.join("session.json"),
         }
