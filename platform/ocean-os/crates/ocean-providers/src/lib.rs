@@ -7715,6 +7715,280 @@ mod tests {
         assert!(models.iter().any(|m| m.provider == "grok"));
         assert!(models.iter().any(|m| m.provider == "cursor"));
     }
+
+    #[test]
+    fn is_local_model_name_accepts_opaque_ids_and_rejects_blank_ones() {
+        for name in [
+            "qwen3.8:27b-nvfp4",
+            "hf.co/Org/Model_GGUF:Q4_K_M",
+            "Mixed-Case",
+            "a@peer",
+        ] {
+            assert!(is_local_model_name(name), "{name}");
+        }
+        for name in [
+            "",
+            " ",
+            "has space",
+            " lead",
+            "trail ",
+            "tab\tname",
+            "nl\nname",
+            "nul\0",
+        ] {
+            assert!(!is_local_model_name(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn mesh_peers_reads_only_the_mesh_env_var() {
+        assert!(mesh_peers(&ProviderEnv::default()).is_empty());
+        assert!(mesh_peers(&env(&[(MESH_PEERS_ENV, "")])).is_empty());
+        assert!(mesh_peers(&env(&[("OCEAN_OLLAMA_BASE_URL", STUDIO_PEER)])).is_empty());
+
+        let peers = mesh_peers(&env(&[(
+            MESH_PEERS_ENV,
+            " studio = http://100.64.0.7:11434/v1/ ,bad name=http://x/v1, nourl,studio=http://dup/v1,box=https://box.example/v1",
+        )]));
+        assert_eq!(
+            peers,
+            vec![
+                MeshPeer {
+                    name: "studio".into(),
+                    base_url: STUDIO_PEER.into(),
+                },
+                MeshPeer {
+                    name: "box".into(),
+                    base_url: "https://box.example/v1".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn resolves_to_requires_provider_model_and_base_url_to_match() {
+        let env = mesh_env(&[]);
+        let spec = "mesh/qwen@studio";
+        let selection = resolve_model_selection(&{
+            let mut probe = env.clone();
+            probe.vars.insert("OCEAN_MODEL".into(), spec.into());
+            probe
+        })
+        .unwrap();
+        assert_eq!(selection.provider, ProviderId::Mesh);
+
+        let (model, base) = (selection.model.as_str(), selection.base_url.as_str());
+        assert!(resolves_to(&env, spec, "mesh", base, model));
+        // Trailing slashes on the expected base URL do not matter.
+        assert!(resolves_to(&env, spec, "mesh", &format!("{base}/"), model));
+        assert!(!resolves_to(&env, spec, "ollama", base, model));
+        assert!(!resolves_to(&env, spec, "mesh", base, "other-model"));
+        assert!(!resolves_to(
+            &env,
+            spec,
+            "mesh",
+            "http://other-host/v1",
+            model
+        ));
+        // An unresolvable spec never matches.
+        assert!(!resolves_to(
+            &env,
+            "mesh/qwen@unknown-peer",
+            "mesh",
+            base,
+            model
+        ));
+        assert!(!resolves_to(&env, "", "mesh", base, model));
+    }
+
+    #[test]
+    fn resolves_to_does_not_mutate_the_caller_env() {
+        let env = mesh_env(&[("OCEAN_MODEL", "keep-me")]);
+        let before = env.clone();
+        let _ = resolves_to(&env, "mesh/qwen@studio", "mesh", STUDIO_PEER, "qwen@studio");
+        assert_eq!(env, before);
+    }
+
+    #[test]
+    fn openai_env_key_belongs_to_compatible_endpoint_needs_env_key_and_foreign_host() {
+        let env_key = Some(CredentialSource::Env {
+            name: "OPENAI_API_KEY".into(),
+        });
+        let foreign = env(&[("OCEAN_OPENAI_BASE_URL", "http://127.0.0.1:11434/v1")]);
+        assert!(openai_env_key_belongs_to_compatible_endpoint(
+            &foreign,
+            env_key.as_ref()
+        ));
+
+        // The base URL naming api.openai.com itself, with any path or slash.
+        for url in ["https://api.openai.com/v1", "https://api.openai.com/other/"] {
+            let same_host = env(&[("OCEAN_OPENAI_BASE_URL", url)]);
+            assert!(
+                !openai_env_key_belongs_to_compatible_endpoint(&same_host, env_key.as_ref()),
+                "{url}"
+            );
+        }
+        // Unset, blank and whitespace-only base URLs name no other endpoint.
+        for base in [None, Some(""), Some("   ")] {
+            let vars: Vec<(&str, &str)> = base
+                .map(|url| ("OCEAN_OPENAI_BASE_URL", url))
+                .into_iter()
+                .collect();
+            assert!(
+                !openai_env_key_belongs_to_compatible_endpoint(&env(&vars), env_key.as_ref()),
+                "{base:?}"
+            );
+        }
+        // Surrounding whitespace is trimmed before the host comparison.
+        let padded = env(&[("OCEAN_OPENAI_BASE_URL", "  http://localhost:8080/v1  ")]);
+        assert!(openai_env_key_belongs_to_compatible_endpoint(
+            &padded,
+            env_key.as_ref()
+        ));
+
+        // Only an env-sourced key is the endpoint's key.
+        for source in [
+            None,
+            Some(CredentialSource::OceanAuthFile {
+                path: "/tmp/auth.json".into(),
+            }),
+            Some(CredentialSource::LoginHub),
+            Some(CredentialSource::NotRequired),
+        ] {
+            assert!(
+                !openai_env_key_belongs_to_compatible_endpoint(&foreign, source.as_ref()),
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn account_block_names_oauth_blocks_and_falls_back_to_the_provider_id() {
+        assert_eq!(account_block(&ProviderId::OpenAiCodex), "openai-codex");
+        assert_eq!(account_block(&ProviderId::ClaudeCode), "claude-code");
+        assert_eq!(account_block(&ProviderId::OpenAiChatGpt), "openai-chatgpt");
+        for provider in [
+            ProviderId::DeepSeek,
+            ProviderId::OpenAi,
+            ProviderId::Anthropic,
+            ProviderId::KimiCoding,
+            ProviderId::OpenAiCompatible,
+            ProviderId::Mesh,
+            ProviderId::Fake,
+        ] {
+            assert_eq!(account_block(&provider), provider.as_str());
+        }
+    }
+
+    #[test]
+    fn provider_uses_oauth_blocks_only_for_the_three_oauth_providers() {
+        for provider in [
+            ProviderId::OpenAiCodex,
+            ProviderId::ClaudeCode,
+            ProviderId::OpenAiChatGpt,
+        ] {
+            assert!(provider_uses_oauth_blocks(&provider), "{provider:?}");
+        }
+        for provider in [
+            ProviderId::DeepSeek,
+            ProviderId::OpenAi,
+            ProviderId::Anthropic,
+            ProviderId::MiniMax,
+            ProviderId::Kimi,
+            ProviderId::KimiCoding,
+            ProviderId::Glm,
+            ProviderId::Google,
+            ProviderId::Xai,
+            ProviderId::Grok,
+            ProviderId::Cursor,
+            ProviderId::Antigravity,
+            ProviderId::OpenAiCompatible,
+            ProviderId::Ollama,
+            ProviderId::LlamaCpp,
+            ProviderId::Mesh,
+            ProviderId::Fake,
+        ] {
+            assert!(!provider_uses_oauth_blocks(&provider), "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn resolve_codex_account_id_follows_the_credential_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let ocean_auth = dir.path().join("auth.json");
+        let cli_auth = dir.path().join("codex-auth.json");
+        let write_ocean = |body: &str| fs::write(&ocean_auth, body).unwrap();
+        let env_with = |auth: bool, cli: bool| ProviderEnv {
+            auth_file: auth.then(|| ocean_auth.clone()),
+            codex_auth_file: cli.then(|| cli_auth.clone()),
+            ..ProviderEnv::default()
+        };
+
+        // No configured source, or configured paths that do not exist.
+        assert_eq!(resolve_codex_account_id(&env_with(false, false)), None);
+        assert_eq!(resolve_codex_account_id(&env_with(true, true)), None);
+
+        // Codex CLI auth JSON supplies the id, trimmed.
+        fs::write(
+            &cli_auth,
+            r#"{"tokens":{"access_token":" cli-token ","account_id":"  acct-cli  "}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_codex_account_id(&env_with(false, true)).as_deref(),
+            Some("acct-cli")
+        );
+
+        // A blank id, or a missing one, is None.
+        fs::write(
+            &cli_auth,
+            r#"{"tokens":{"access_token":"cli-token","account_id":"   "}}"#,
+        )
+        .unwrap();
+        assert_eq!(resolve_codex_account_id(&env_with(false, true)), None);
+        fs::write(&cli_auth, r#"{"tokens":{"access_token":"cli-token"}}"#).unwrap();
+        assert_eq!(resolve_codex_account_id(&env_with(false, true)), None);
+
+        // A CLI file with no access token is not a source.
+        fs::write(&cli_auth, r#"{"tokens":{"account_id":"acct-cli"}}"#).unwrap();
+        assert_eq!(resolve_codex_account_id(&env_with(false, true)), None);
+
+        // A malformed CLI file is skipped rather than failing.
+        fs::write(&cli_auth, "not json").unwrap();
+        assert_eq!(resolve_codex_account_id(&env_with(false, true)), None);
+
+        // A valid Ocean OAuth block wins over the CLI file, with its own id.
+        fs::write(
+            &cli_auth,
+            r#"{"tokens":{"access_token":"cli-token","account_id":"acct-cli"}}"#,
+        )
+        .unwrap();
+        write_ocean(
+            r#"{"openai-codex":{"type":"oauth","access":"ocean-token","accountId":" acct-ocean "}}"#,
+        );
+        assert_eq!(
+            resolve_codex_account_id(&env_with(true, true)).as_deref(),
+            Some("acct-ocean")
+        );
+
+        // The id never mixes sources: an Ocean block without an id does not
+        // borrow the CLI file's id.
+        write_ocean(r#"{"openai-codex":{"type":"oauth","access":"ocean-token"}}"#);
+        assert_eq!(resolve_codex_account_id(&env_with(true, true)), None);
+
+        // An expired Ocean block falls back to the CLI file's id.
+        write_ocean(
+            r#"{"openai-codex":{"type":"oauth","access":"ocean-token","expires":1,"accountId":"acct-ocean"}}"#,
+        );
+        assert_eq!(
+            resolve_codex_account_id(&env_with(true, true)).as_deref(),
+            Some("acct-cli")
+        );
+
+        // A malformed Ocean auth file is an error, which reads as no id.
+        write_ocean("not json");
+        assert_eq!(resolve_codex_account_id(&env_with(true, true)), None);
+    }
 }
 
 #[cfg(test)]
