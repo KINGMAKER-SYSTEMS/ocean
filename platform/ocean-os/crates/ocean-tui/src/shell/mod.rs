@@ -68,26 +68,47 @@ pub fn run(
     url: &str,
     workspace_root: String,
     requested_session: Option<&str>,
+    continue_latest: bool,
 ) -> anyhow::Result<()> {
     let requested_session = requested_session
         .map(sessions::resolve)
         .transpose()
         .map_err(anyhow::Error::msg)?;
+    let mut startup_notice: Option<String> = None;
+    let initial_session = if let Some(session) = requested_session {
+        Some(session)
+    } else if continue_latest {
+        match sessions::latest_interactive(std::path::Path::new(&workspace_root)) {
+            Some(session) => Some(session),
+            None => {
+                startup_notice = Some("no previous interactive session found".into());
+                None
+            }
+        }
+    } else {
+        None
+    };
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(run_workbench(url, workspace_root, requested_session))
+    rt.block_on(run_workbench(
+        url,
+        workspace_root,
+        initial_session,
+        startup_notice,
+    ))
 }
 
 async fn run_workbench(
     url: &str,
     workspace_root: String,
-    requested_session: Option<sessions::Session>,
+    initial_session: Option<sessions::Session>,
+    mut startup_notice: Option<String>,
 ) -> anyhow::Result<()> {
     let mut allow_exec = true;
     let mut reinit_argv: Option<Vec<String>> = None;
     loop {
         let client = DaemonClient::new(url)?;
         let mut app = App::new(client, workspace_root.clone());
-        if let Some(session) = requested_session.clone() {
+        if let Some(session) = initial_session.clone() {
             app.resume_initial_session(session)?;
         }
         let mut terminal = match tui::init() {
@@ -105,6 +126,9 @@ async fn run_workbench(
         // The OCEAN splash: hold, then slide-and-fade. Runs before the event
         // pump spawns, so its direct crossterm polling can't race the app loop.
         crate::splash::play(&mut terminal)?;
+        if let Some(notice) = startup_notice.take() {
+            app.set_notice(notice);
+        }
         let outcome = app.run(&mut terminal).await?;
         // `Guard` restores the primary screen on drop, before any `exec`.
         // A line written before that drop lands on the alternate screen and

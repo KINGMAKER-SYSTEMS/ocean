@@ -245,7 +245,6 @@ pub fn discover(root: &Path) -> Vec<Session> {
     out
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct ResumeDiscovery {
     pub sessions: Vec<Session>,
@@ -254,12 +253,10 @@ pub struct ResumeDiscovery {
 
 /// Discover resumable UUID sessions for `root`, falling back to matching
 /// sessions from other workspaces when `root` has none.
-#[allow(dead_code)]
 pub fn discover_for_resume(root: &Path, include_all: bool) -> ResumeDiscovery {
     discover_for_resume_in(root, &sessions_dir(), include_all)
 }
 
-#[allow(dead_code)]
 pub(crate) fn discover_for_resume_in(
     root: &Path,
     base: &Path,
@@ -376,12 +373,10 @@ fn resolve_in(base: &Path, query: &str) -> Result<Session, String> {
 /// none do, the newest `tui` session anywhere in the store is returned.
 /// Order is `updated_ms` (file mtime in milliseconds when that field is
 /// absent), then session id, then path.
-#[allow(dead_code)] // Follow-up `--continue` task removes this once the CLI calls it.
 pub fn latest_interactive(root: &Path) -> Option<Session> {
     latest_interactive_in(&sessions_dir(), root)
 }
 
-#[allow(dead_code)] // Follow-up `--continue` task removes this once the CLI calls it.
 fn latest_interactive_in(base: &Path, root: &Path) -> Option<Session> {
     fn consider(best: &mut Option<(u64, Session)>, updated_ms: u64, session: Session) {
         let replace = match best {
@@ -633,7 +628,6 @@ fn clean_history_text(s: &str) -> String {
 /// Abbreviate `cwd` against an injected `home` directory (`~` or `~/...` with
 /// `/` separators). Pure helper: takes `home` explicitly and never reads or
 /// writes process `HOME`.
-#[allow(dead_code)]
 pub fn short_cwd(cwd: &Path, home: Option<&Path>) -> String {
     let Some(home) = home.filter(|h| !h.as_os_str().is_empty()) else {
         return cwd.display().to_string();

@@ -847,9 +847,15 @@ pub struct App {
     launch_open: bool,
     launch_sel: usize,
     launch_hit: Vec<(Rect, usize)>,
-    /// Flat, current-workspace session list opened from the launch chooser.
+    /// Flat session list opened from the launch chooser.
     resume_open: bool,
     resume_loading: bool,
+    /// `include_all` of the discovery request currently in flight.
+    resume_inflight_include_all: bool,
+    /// When false, discovery keeps interactive clients only.
+    resume_show_all: bool,
+    /// Last applied discovery searched outside this workspace.
+    resume_fallback_global: bool,
     resume_sel: usize,
     resume_sessions: Vec<crate::shell::sessions::Session>,
     resume_hit: Vec<(Rect, usize)>,
@@ -1072,6 +1078,9 @@ impl App {
             launch_hit: Vec::new(),
             resume_open: false,
             resume_loading: false,
+            resume_inflight_include_all: false,
+            resume_show_all: false,
+            resume_fallback_global: false,
             resume_sel: 0,
             resume_sessions: Vec::new(),
             resume_hit: Vec::new(),
@@ -2121,7 +2130,7 @@ impl App {
 
     /// Record an ephemeral status notice and stamp it for expiry. Every writer
     /// of `status` goes through here so the TTL clock always restarts.
-    fn set_notice(&mut self, s: String) {
+    pub(super) fn set_notice(&mut self, s: String) {
         self.status = s;
         self.status_at = Instant::now();
     }
@@ -3546,10 +3555,13 @@ impl App {
             }
             Action::ResumeSessionsLoaded {
                 workspace_root,
+                include_all,
+                fell_back_global,
                 sessions,
             } => {
-                if *workspace_root == self.workspace_root {
+                if *workspace_root == self.workspace_root && *include_all == self.resume_show_all {
                     self.resume_loading = false;
+                    self.resume_fallback_global = *fell_back_global;
                     if self.resume_open {
                         self.resume_sessions = sessions.clone();
                         self.resume_sel = self
@@ -5268,12 +5280,7 @@ impl App {
                 self.launch_open = false;
                 self.dispatch(Action::NewSession);
             }
-            1 => {
-                self.resume_sel = 0;
-                self.resume_sessions.clear();
-                self.resume_open = true;
-                self.request_resume_sessions();
-            }
+            1 => self.open_resume_picker(),
             2 => {
                 self.launch_open = false;
                 self.set_tree_visible_by_operator(true);
@@ -5290,22 +5297,35 @@ impl App {
         }
     }
 
+    fn open_resume_picker(&mut self) {
+        self.resume_sel = 0;
+        self.resume_show_all = false;
+        self.resume_fallback_global = false;
+        self.resume_sessions.clear();
+        self.resume_open = true;
+        self.request_resume_sessions();
+    }
+
     fn request_resume_sessions(&mut self) {
-        if self.resume_loading {
+        let show_all = self.resume_show_all;
+        // A same-mode refresh waits. A show-all toggle must start a new load
+        // even while the previous mode's discovery is still in flight; the
+        // completion fence drops the stale `include_all`.
+        if self.resume_loading && show_all == self.resume_inflight_include_all {
             return;
         }
         self.resume_loading = true;
+        self.resume_inflight_include_all = show_all;
         let workspace_root = self.workspace_root.clone();
         let root = PathBuf::from(&workspace_root);
         let tx = self.actions_tx.clone();
         tokio::task::spawn_blocking(move || {
-            let sessions = crate::shell::sessions::discover(&root)
-                .into_iter()
-                .filter(|session| uuid::Uuid::parse_str(&session.id).is_ok())
-                .collect();
+            let found = crate::shell::sessions::discover_for_resume(&root, show_all);
             let _ = tx.send(Action::ResumeSessionsLoaded {
                 workspace_root,
-                sessions,
+                include_all: show_all,
+                fell_back_global: found.fell_back_global,
+                sessions: found.sessions,
             });
         });
     }
@@ -5320,7 +5340,17 @@ impl App {
                 }
             }
             KeyCode::Enter | KeyCode::Char(' ') => self.resume_apply(),
-            KeyCode::Char('r') => self.request_resume_sessions(),
+            // Unmodified `a` stays free for a later type-to-filter.
+            KeyCode::Char('a') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.resume_show_all = !self.resume_show_all;
+                self.resume_sel = 0;
+                self.request_resume_sessions();
+            }
+            KeyCode::Char('r')
+                if k.modifiers.is_empty() || k.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.request_resume_sessions();
+            }
             _ => {}
         }
     }
@@ -7096,12 +7126,24 @@ impl App {
         );
     }
 
+    fn resume_overlay_title(&self) -> String {
+        let mut title = String::from(" RESUME SESSION");
+        if self.resume_show_all {
+            title.push_str(" / all");
+        }
+        if self.resume_fallback_global {
+            title.push_str(" / recent");
+        }
+        title.push(' ');
+        title
+    }
+
     fn draw_resume(&mut self, frame: &mut ratatui::Frame) {
         use ratatui::widgets::{Block, Borders, Clear};
         self.resume_hit.clear();
         let full = frame.area();
-        let width = 56u16.min(full.width.saturating_sub(4));
-        let height = 14u16.min(full.height.saturating_sub(2));
+        let width = 76u16.min(full.width.saturating_sub(4));
+        let height = 18u16.min(full.height.saturating_sub(2));
         let area = Rect::new(
             full.x + (full.width.saturating_sub(width)) / 2,
             full.y + (full.height.saturating_sub(height)) / 2,
@@ -7114,7 +7156,7 @@ impl App {
             .border_style(Style::default().fg(theme::EDGE).bg(theme::SLATE))
             .style(Style::default().bg(theme::SLATE))
             .title(Span::styled(
-                " RESUME SESSION ",
+                self.resume_overlay_title(),
                 Style::default()
                     .fg(theme::CYAN)
                     .add_modifier(Modifier::BOLD),
@@ -7128,6 +7170,8 @@ impl App {
         if self.resume_sessions.is_empty() {
             let message = if self.resume_loading {
                 " loading sessions… "
+            } else if self.resume_fallback_global {
+                " no resumable Ocean sessions "
             } else {
                 " no resumable Ocean sessions in this workspace "
             };
@@ -7143,6 +7187,7 @@ impl App {
             let visible = inner.height.saturating_sub(1) as usize;
             let start =
                 selection_window_start(self.resume_sel, self.resume_sessions.len(), visible);
+            let home = Self::home_dir();
             for (slot, (index, session)) in self
                 .resume_sessions
                 .iter()
@@ -7154,9 +7199,16 @@ impl App {
                 let selected = index == self.resume_sel;
                 let marker = if selected { g("▎", ">") } else { " " };
                 let title = sanitize_line(&session.title);
+                let cwd = sanitize_line(&crate::shell::sessions::short_cwd(
+                    &session.cwd,
+                    Some(home.as_path()),
+                ));
                 let age = sanitize_line(&crate::shell::sessions::ago(session.mtime));
-                let label =
-                    truncate_cells(&format!("{marker} {title}  {age}"), inner.width as usize);
+                // Title stays first so a narrow terminal still shows it after truncation.
+                let label = truncate_cells(
+                    &format!("{marker} {title}  {cwd}  {age}"),
+                    inner.width as usize,
+                );
                 let rect = Rect::new(inner.x, inner.y + slot as u16, inner.width, 1);
                 frame.render_widget(
                     Paragraph::new(Span::styled(
@@ -7180,12 +7232,14 @@ impl App {
             }
         }
         let footer_y = inner.y + inner.height.saturating_sub(1);
+        let hint = if self.resume_show_all {
+            " ↑↓ select · enter resume · r refresh · ^a interactive · esc back "
+        } else {
+            " ↑↓ select · enter resume · r refresh · ^a all · esc back "
+        };
         frame.render_widget(
-            Paragraph::new(Span::styled(
-                " ↑↓ select · enter resume · r refresh · esc back ",
-                Style::default().fg(theme::COMMENT),
-            ))
-            .style(Style::default().bg(theme::SLATE)),
+            Paragraph::new(Span::styled(hint, Style::default().fg(theme::COMMENT)))
+                .style(Style::default().bg(theme::SLATE)),
             Rect::new(inner.x, footer_y, inner.width, 1),
         );
     }
@@ -11177,6 +11231,18 @@ mod tests {
         assert!(app.herdr.is_ever_bound());
     }
 
+    #[test]
+    fn startup_notice_keeps_launch_chooser_open_and_unbound() {
+        let mut app = launch_app();
+        let notice = "no previous interactive session found";
+
+        app.set_notice(notice.into());
+
+        assert!(app.launch_open);
+        assert!(app.session_id.is_none());
+        assert_eq!(app.status_data().error, Some(notice));
+    }
+
     #[tokio::test]
     async fn osc_7577_tracks_resume_bind_cd_new_and_clean_quit() {
         use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
@@ -11444,9 +11510,165 @@ mod tests {
             .await
             .expect("bounded discovery")
             .expect("discovery action");
-        assert!(matches!(action, Action::ResumeSessionsLoaded { .. }));
+        assert!(matches!(
+            &action,
+            Action::ResumeSessionsLoaded {
+                include_all: false,
+                workspace_root,
+                ..
+            } if workspace_root == &app.workspace_root
+        ));
         app.dispatch(action);
         assert!(!app.resume_loading);
+    }
+
+    #[test]
+    fn resume_rows_show_title_age_and_short_cwd_sanitized() {
+        let mut app = launch_app();
+        app.launch_open = false;
+        app.resume_open = true;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut session = resumable_session(4, "alpha\t\u{1b}beta");
+        session.cwd = App::home_dir().join("ocean-resume-row\t\u{1b}name");
+        session.mtime = now;
+        app.resume_sessions = vec![session];
+
+        let screen = render_app_to_string(&mut app, 96, 24);
+        let row = screen
+            .lines()
+            .find(|line| line.contains("alpha"))
+            .expect("title stays visible");
+        let title_at = row.find("alpha").unwrap();
+        let cwd_at = row.find("ocean-resume-row").expect("short cwd");
+        let age_at = row.rfind("now").expect("relative age");
+        assert!(title_at < cwd_at && cwd_at < age_at, "{row}");
+        assert!(row.contains("beta"), "{row}");
+        assert!(row.contains("name"), "{row}");
+        assert!(!screen.contains('\t') && !screen.contains('\u{1b}'));
+        assert!(screen.contains("^a all"), "{screen}");
+    }
+
+    #[tokio::test]
+    async fn resume_ctrl_a_toggles_show_all_and_drops_stale_discovery() {
+        let mut app = launch_app();
+        app.launch_open = false;
+        app.resume_open = true;
+        let filtered = render_app_to_string(&mut app, 96, 24);
+        assert!(filtered.contains("^a all"), "{filtered}");
+        assert!(!filtered.contains("RESUME SESSION / all"), "{filtered}");
+
+        app.resume_key(crossterm::event::KeyEvent::new(
+            KeyCode::Char('a'),
+            KeyModifiers::NONE,
+        ));
+        assert!(
+            !app.resume_show_all,
+            "plain a stays free for type-to-filter"
+        );
+
+        while app.actions_rx.try_recv().is_ok() {}
+        app.resume_loading = true;
+        app.resume_sel = 4;
+        app.resume_key(crossterm::event::KeyEvent::new(
+            KeyCode::Char('a'),
+            KeyModifiers::CONTROL,
+        ));
+        assert!(app.resume_show_all);
+        assert_eq!(app.resume_sel, 0);
+        assert!(app.resume_loading);
+
+        app.dispatch(Action::ResumeSessionsLoaded {
+            workspace_root: app.workspace_root.clone(),
+            include_all: false,
+            fell_back_global: false,
+            sessions: vec![resumable_session(7, "stale-hidden")],
+        });
+        app.dispatch(Action::ResumeSessionsLoaded {
+            workspace_root: "not-the-open-workspace".into(),
+            include_all: true,
+            fell_back_global: true,
+            sessions: vec![resumable_session(8, "wrong-root")],
+        });
+        assert!(
+            app.resume_sessions
+                .iter()
+                .all(|session| session.title != "stale-hidden" && session.title != "wrong-root"),
+            "stale include_all and workspace results must be ignored"
+        );
+        assert!(app.resume_loading);
+        assert!(!app.resume_fallback_global);
+
+        let action = tokio::time::timeout(Duration::from_secs(60), app.actions_rx.recv())
+            .await
+            .expect("show-all toggle requests discovery while a load is in flight")
+            .expect("discovery action");
+        assert!(matches!(
+            &action,
+            Action::ResumeSessionsLoaded {
+                include_all: true,
+                workspace_root,
+                ..
+            } if workspace_root == &app.workspace_root
+        ));
+
+        app.dispatch(Action::ResumeSessionsLoaded {
+            workspace_root: app.workspace_root.clone(),
+            include_all: true,
+            fell_back_global: false,
+            sessions: vec![resumable_session(9, "shown-all")],
+        });
+        assert_eq!(app.resume_sessions[0].title, "shown-all");
+        assert!(!app.resume_loading);
+
+        let showing_all = render_app_to_string(&mut app, 96, 24);
+        assert!(showing_all.contains("^a interactive"), "{showing_all}");
+        assert!(
+            showing_all.contains("RESUME SESSION / all"),
+            "{showing_all}"
+        );
+        assert!(showing_all.contains("shown-all"), "{showing_all}");
+
+        app.resume_loading = true;
+        app.resume_key(crossterm::event::KeyEvent::new(
+            KeyCode::Char('r'),
+            KeyModifiers::CONTROL,
+        ));
+        app.resume_key(crossterm::event::KeyEvent::new(
+            KeyCode::Char('r'),
+            KeyModifiers::NONE,
+        ));
+        assert!(app.resume_show_all);
+        assert_eq!(app.resume_sessions[0].title, "shown-all");
+    }
+
+    #[test]
+    fn resume_global_fallback_lists_sessions_without_workspace_empty_notice() {
+        let mut app = launch_app();
+        app.launch_open = false;
+        app.resume_open = true;
+        app.resume_show_all = false;
+        app.resume_loading = true;
+        app.dispatch(Action::ResumeSessionsLoaded {
+            workspace_root: app.workspace_root.clone(),
+            include_all: false,
+            fell_back_global: true,
+            sessions: vec![resumable_session(5, "from-elsewhere")],
+        });
+        assert!(app.resume_fallback_global);
+        assert!(!app.resume_loading);
+
+        let screen = render_app_to_string(&mut app, 96, 24);
+        assert!(screen.contains("from-elsewhere"), "{screen}");
+        assert!(screen.contains("RESUME SESSION / recent"), "{screen}");
+        assert!(!screen.contains("in this workspace"), "{screen}");
+
+        app.resume_sessions.clear();
+        let empty = render_app_to_string(&mut app, 96, 24);
+        assert!(empty.contains("no resumable Ocean sessions"), "{empty}");
+        assert!(!empty.contains("in this workspace"), "{empty}");
     }
 
     #[test]
