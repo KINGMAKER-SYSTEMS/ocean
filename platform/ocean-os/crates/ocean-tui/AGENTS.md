@@ -124,23 +124,36 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   and its injected-value twin `config_dir_from`) plus `sessions`. Never join
   `$HOME/.config/ocean-rs` directly — with a config-dir override set the TUI
   would report "session not found" or list another profile's sessions, and
-  with no `HOME` it fell back to a relative path. `CLIENT_TAGS` mirrors every
+  with no `HOME` it fell back to a relative path. `latest_interactive`
+  returns the newest record whose `client_type` is exactly `tui` and whose
+  `workspace_root` (or `cwd`) falls under the project root, otherwise the
+  newest TUI session in the store. Any other `client_type`, including a
+  missing field, stays out of that selection. The resolver stays
+  `#[allow(dead_code)]` until the `--continue` flag calls it. `CLIENT_TAGS` mirrors every
   flag `ocean-agent`'s `surface_flag` emits (including `TAURI` for
   desktop-app turns); add a tag there when the taxonomy grows, or rail titles
   and resumed history leak the raw tag. `discover` filters through
   `is_interactive_client`, keeping that interactive `surface_flag` client set
   (`tui`, `surface-web`, `surface-tauri`, `surface-extension`, `surface-mobile`,
   `surface-canvas`, `surface-slack`, `cli`, `leo-voice`, `acp-zed`) plus legacy
-  `None` records, and hiding every other client.
+  `None` records, and hiding every other client. `discover_for_resume` (and its
+  injected-store twin `discover_for_resume_in`) shares the same
+  `<base>/<bucket>/*.json` walk and parser, requires a UUID `session.id`,
+  applies `is_interactive_client` unless `include_all` is set, returns
+  in-root matches newest-first with `fell_back_global: false`, and falls back
+  to matching sessions from other workspaces newest-first with
+  `fell_back_global: true` when the current root has no matching sessions.
 - No test in this crate mutates `OCEAN_CONFIG_DIR`, `XDG_CONFIG_HOME`, `HOME`
   or `USERPROFILE` in the process environment — not even behind a mutex.
   `HOME` has unlocked ambient readers (`app::tests::cd_expands_a_leading_tilde_against_home`,
   `daemon_boot`, `offshore`) that a set/restore on another thread races under
   the default multi-threaded runner; a module-local lock cannot exclude them.
   Config-dir precedence is proved by injecting values instead:
-  `shell/sessions.rs` uses `sessions_dir_from` / `config_dir_from` and the
-  `_in(base, …)` store readers, and `shell/history.rs` passes overrides to
-  `history_path_with` and builds `PromptHistory` with an explicit path. Keep
+  `shell/sessions.rs` uses `sessions_dir_from` / `config_dir_from`, the
+  `_in(base, …)` store readers, and `short_cwd` (which takes an injected
+  `home: Option<&Path>` and never reads process `HOME`), and `shell/history.rs`
+  passes overrides to `history_path_with` and builds `PromptHistory` with an
+  explicit path. Keep
   it that way — add a `*_with`/`*_from` seam rather than a `set_var`. HOME
   fixtures must be native absolute paths (`std::env::temp_dir()`), because on
   Windows the shared resolver rejects a rooted-but-not-absolute HOME in
@@ -564,6 +577,18 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 
 ## Verification
 
+- `/restart` decision helpers (`shell/restart.rs`) are pure: no slash command,
+  process spawn, or `App::run` change. The module is `#[cfg(test)]`-gated in
+  `shell/mod.rs` until the command wiring gives it a production caller, so the
+  non-test binary carries no dead code and no `allow(dead_code)`. They decide
+  refusal while a turn is
+  active, daemon currency (running `GET /health` `revision` against the last
+  field of `ocean-daemon --version`; both hex, neither `unknown`, either a
+  prefix of the other; never `HealthResponse.version`), the launcher path (first
+  file `ocean` on `PATH`, else `~/.local/bin/ocean`, returned unchanged so the
+  installer symlink chain is not canonicalized to the old binary), and
+  `resume::build_argv` for the restart command. Verify: `cargo test --locked
+  -p ocean-tui --bin ocean-tui shell::restart`.
 - Run `cargo test -p ocean-tui errfmt` for transport patterns, JSON messages, URL hosts and error copy.
 - Splash banner palette and width: `cargo test -p ocean-tui splash::tests`.
 - Status bar token formatting and display-cell clipping: `cargo test -p ocean-tui status`.

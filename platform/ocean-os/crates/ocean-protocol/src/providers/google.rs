@@ -832,6 +832,78 @@ mod tests {
     use crate::types::now_ms;
     use std::sync::{Arc, Mutex};
 
+    #[test]
+    fn gemini_thinking_level_maps_each_level_for_supported_models() {
+        let cases = [
+            (ThinkingLevel::Off, None),
+            (ThinkingLevel::Minimal, Some("low")),
+            (ThinkingLevel::Low, Some("low")),
+            (ThinkingLevel::Medium, Some("medium")),
+            (ThinkingLevel::High, Some("high")),
+            (ThinkingLevel::Xhigh, Some("high")),
+            (ThinkingLevel::Max, Some("high")),
+        ];
+
+        for (level, expected) in cases {
+            for model_id in ["gemini-3-pro", "models/gemini-4-x"] {
+                assert_eq!(
+                    gemini_thinking_level(model_id, level),
+                    expected,
+                    "{model_id} at {level:?}"
+                );
+            }
+            assert_eq!(
+                gemini_thinking_level("gemini-2.5-pro", level),
+                None,
+                "gemini-2.5-pro at {level:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gemini_schema_projects_supported_fields_recursively() {
+        let schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["tags"],
+            "properties": {
+                "tags": {
+                    "type": "array",
+                    "minItems": 1,
+                    "uniqueItems": true,
+                    "items": {
+                        "anyOf": [
+                            {"type": "string", "minLength": 1, "const": "tag"},
+                            {"type": "integer", "minimum": 0, "multipleOf": 2}
+                        ],
+                        "not": {"type": "null"}
+                    }
+                }
+            }
+        });
+
+        assert_eq!(
+            gemini_schema(&schema),
+            json!({
+                "type": "object",
+                "required": ["tags"],
+                "properties": {
+                    "tags": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "anyOf": [
+                                {"type": "string", "minLength": 1},
+                                {"type": "integer", "minimum": 0}
+                            ]
+                        }
+                    }
+                }
+            })
+        );
+    }
+
     #[tokio::test]
     async fn structured_daily_quota_controls_retry_attempts() {
         let requests_per_day = "GenerateRequestsPerDayPerProjectPerModel-FreeTier";
