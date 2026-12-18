@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 use crate::room_operator::{OperatorAuthError, OPERATOR_HEADER};
 use crate::AppState;
 
+#[cfg(test)]
 pub(crate) const HUB_STREAM_PATH: &str = "/v1/hub/model-stream";
 
 /// Every `ProviderId` a hub request may name, by wire name.
@@ -336,7 +337,7 @@ mod tests {
             provider_logins: Arc::new(crate::provider_auth::ProviderLogins::with_auth_file(
                 auth_file,
             )),
-            ..crate::tests::fake_convene_state(&dir)
+            ..crate::tests::fake_convene_state(dir)
         };
         crate::app_router(Default::default(), Default::default(), true).with_state(state)
     }

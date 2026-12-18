@@ -925,4 +925,110 @@ mod tests {
         sorted.sort_by(|a, b| a.group.cmp(&b.group));
         assert_eq!(evaluation.headroom, sorted);
     }
+
+    fn credential(agent: u8, group: &str, prior: f64) -> ReviewerCredential {
+        ReviewerCredential::new(uid(agent), group, prior).unwrap()
+    }
+
+    fn registry(credentials: Vec<ReviewerCredential>) -> HashMap<Uuid, ReviewerCredential> {
+        credentials
+            .into_iter()
+            .map(|credential| (credential.agent_id(), credential))
+            .collect()
+    }
+
+    #[test]
+    fn silent_headroom_lists_only_groups_without_mass_sorted_and_deduplicated() {
+        let config = SequentialEvidenceConfig::new(0.20, 0.75, 2.5, 0.02, 1.0).unwrap();
+        let reviewers = registry(vec![
+            credential(10, "alpha", 0.75),
+            credential(11, "alpha", 0.75),
+            credential(20, "zulu", 0.75),
+            credential(30, "bravo", 0.75),
+            credential(31, "bravo", 0.75),
+        ]);
+        let group_mass = HashMap::from([(GroupKey::Registered("alpha"), 0.4)]);
+
+        let headroom = silent_headroom(config, &reviewers, &group_mass);
+
+        assert_eq!(
+            headroom,
+            vec![
+                GroupHeadroom {
+                    group: GroupId::Registered("bravo".into()),
+                    used: 0.0,
+                    cap: 2.5,
+                },
+                GroupHeadroom {
+                    group: GroupId::Registered("zulu".into()),
+                    used: 0.0,
+                    cap: 2.5,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn silent_headroom_is_empty_when_every_group_has_mass_or_no_reviewers_exist() {
+        let config = SequentialEvidenceConfig::default();
+        let reviewers = registry(vec![
+            credential(10, "alpha", 0.75),
+            credential(20, "bravo", 0.75),
+        ]);
+        let all_used = HashMap::from([
+            (GroupKey::Registered("alpha"), 0.1),
+            (GroupKey::Registered("bravo"), 5.0),
+        ]);
+        assert!(silent_headroom(config, &reviewers, &all_used).is_empty());
+
+        assert!(silent_headroom(config, &HashMap::new(), &HashMap::new()).is_empty());
+    }
+
+    #[test]
+    fn silent_headroom_treats_every_registered_group_as_silent_without_mass() {
+        let config = SequentialEvidenceConfig::default();
+        let reviewers = registry(vec![credential(10, "alpha", 0.75)]);
+
+        let headroom = silent_headroom(config, &reviewers, &HashMap::new());
+        assert_eq!(headroom.len(), 1);
+        assert_eq!(headroom[0].group, GroupId::Registered("alpha".into()));
+        assert_eq!(headroom[0].used, 0.0);
+        assert_eq!(headroom[0].cap, config.correlation_cap);
+
+        // Mass held by an independent (unregistered) author never counts as
+        // mass for a registered group of the same name or any other.
+        let independent_mass = HashMap::from([(GroupKey::Independent(uid(10)), 1.0)]);
+        let headroom = silent_headroom(config, &reviewers, &independent_mass);
+        assert_eq!(headroom.len(), 1);
+        assert_eq!(headroom[0].group, GroupId::Registered("alpha".into()));
+    }
+
+    #[test]
+    fn reviewer_profile_uses_the_credential_for_a_known_reviewer() {
+        let config = SequentialEvidenceConfig::new(0.20, 0.80, 1.0, 0.02, 1.0).unwrap();
+        let reviewers = registry(vec![credential(10, "alpha", 0.9)]);
+
+        let (group, reliability) = reviewer_profile(config, &reviewers, uid(10));
+
+        assert_eq!(group, GroupKey::Registered("alpha"));
+        // The credential's own prior wins over the config default.
+        assert_eq!(reliability, 0.9);
+    }
+
+    #[test]
+    fn reviewer_profile_falls_back_to_an_independent_default_for_an_unknown_reviewer() {
+        let config = SequentialEvidenceConfig::new(0.20, 0.80, 1.0, 0.02, 1.0).unwrap();
+        let reviewers = registry(vec![credential(10, "alpha", 0.9)]);
+
+        let (group, reliability) = reviewer_profile(config, &reviewers, uid(99));
+        assert_eq!(group, GroupKey::Independent(uid(99)));
+        assert_eq!(reliability, 0.80);
+
+        // Distinct unknown authors never share a group, and an empty
+        // registry makes every author independent.
+        let empty = HashMap::new();
+        let (other, _) = reviewer_profile(config, &empty, uid(98));
+        assert_eq!(other, GroupKey::Independent(uid(98)));
+        assert_ne!(group, other);
+    }
 }

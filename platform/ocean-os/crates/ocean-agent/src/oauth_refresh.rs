@@ -378,7 +378,7 @@ fn block_and_backups(json: &Value, block: &str) -> Vec<String> {
 fn refreshable_blocks(provider_block: Option<&str>) -> Vec<&'static RefreshableBlock> {
     BLOCKS
         .iter()
-        .filter(move |def| provider_block.map_or(true, |block| def.block == block))
+        .filter(move |def| provider_block.is_none_or(|block| def.block == block))
         .collect()
 }
 
@@ -944,5 +944,56 @@ mod tests {
         assert_eq!(refreshed["openai-chatgpt"]["subject"], "verified-subject");
         assert_eq!(refreshed["openai-chatgpt"]["id_token"], "fresh-id");
         assert_eq!(refreshed["deepseek"]["api_key"], "keep-me");
+    }
+
+    #[test]
+    fn block_and_backups_handles_primary_backups_and_missing_blocks() {
+        let primary_only = json!({
+            "openai-chatgpt": { "access": "a" },
+            "anthropic": { "access": "b" },
+            "anthropic#backup": { "access": "c" }
+        });
+        assert_eq!(
+            block_and_backups(&primary_only, "openai-chatgpt"),
+            vec!["openai-chatgpt".to_string()]
+        );
+
+        let with_backups = json!({
+            "openai-chatgpt": { "access": "a" },
+            "openai-chatgpt#2": { "access": "b" },
+            "openai-chatgpt#work": { "access": "c" },
+            "openai-chatgpt#": { "access": "empty-label" },
+            "openai-chatgpt#   ": { "access": "blank-label" },
+            "openai-chatgpt-extra#2": { "access": "other-block" }
+        });
+        let keys = block_and_backups(&with_backups, "openai-chatgpt");
+        assert_eq!(keys.first().map(String::as_str), Some("openai-chatgpt"));
+        assert_eq!(keys.len(), 3);
+        assert!(keys.contains(&"openai-chatgpt#2".to_string()));
+        assert!(keys.contains(&"openai-chatgpt#work".to_string()));
+
+        let missing_primary = json!({
+            "deepseek": { "api_key": "k" }
+        });
+        assert_eq!(
+            block_and_backups(&missing_primary, "openai-chatgpt"),
+            vec!["openai-chatgpt".to_string()]
+        );
+
+        let backup_without_primary = json!({
+            "openai-chatgpt#fallback": { "access": "d" }
+        });
+        assert_eq!(
+            block_and_backups(&backup_without_primary, "openai-chatgpt"),
+            vec![
+                "openai-chatgpt".to_string(),
+                "openai-chatgpt#fallback".to_string()
+            ]
+        );
+
+        assert_eq!(
+            block_and_backups(&Value::Null, "openai-chatgpt"),
+            vec!["openai-chatgpt".to_string()]
+        );
     }
 }
