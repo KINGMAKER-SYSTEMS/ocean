@@ -321,10 +321,6 @@ const GIT_WORKTREE_LIST_MAX_BYTES: usize = 256 * 1024;
 /// Ceiling on `git rev-parse --git-common-dir` stdout (one absolute path).
 const GIT_COMMON_DIR_MAX_BYTES: usize = 64 * 1024;
 
-/// Ceiling on collected git stderr; diagnostics are discarded by every caller
-/// here, this only bounds buffer growth.
-const GIT_STDERR_MAX_BYTES: usize = 64 * 1024;
-
 /// Run one read-only git invocation and collect its stdout under a byte
 /// ceiling.
 ///

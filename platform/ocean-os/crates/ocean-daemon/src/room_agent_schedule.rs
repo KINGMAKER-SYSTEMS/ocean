@@ -140,7 +140,7 @@ pub(super) fn evaluate_tick(
     }
     if schedule
         .quiet_hours
-        .is_some_and(|quiet| quiet.contains(u32::from(now.hour())))
+        .is_some_and(|quiet| quiet.contains(now.hour()))
     {
         return skip(TickSkip::QuietHours);
     }
