@@ -273,4 +273,54 @@ mod tests {
         assert_eq!(output.accounting.output_lines, FINAL_LINE_CAP);
         assert!(output.text.contains("101 lines elided"));
     }
+
+    #[test]
+    fn logical_lines_counts_trailing_partial_line_once() {
+        assert_eq!(logical_lines(""), 0);
+        assert_eq!(logical_lines("a"), 1);
+        assert_eq!(logical_lines("a\n"), 1);
+        assert_eq!(logical_lines("a\nb"), 2);
+        assert_eq!(logical_lines("a\nb\n"), 2);
+        assert_eq!(logical_lines("\n"), 1);
+        assert_eq!(logical_lines("\n\n"), 2);
+    }
+
+    #[test]
+    fn cap_lines_returns_text_unchanged_at_or_under_cap() {
+        assert_eq!(cap_lines("", 3), "");
+        assert_eq!(cap_lines("a\nb\nc", 3), "a\nb\nc");
+        assert_eq!(cap_lines("a\nb\nc\n", 3), "a\nb\nc\n");
+    }
+
+    #[test]
+    fn cap_lines_keeps_head_and_tail_around_elision_marker() {
+        let text: String = (0..20).map(|index| format!("line{index}\n")).collect();
+        let capped = cap_lines(&text, 10);
+        // head = 10 * 3 / 5 = 6, tail = 10 - (6 + 1) = 3, omitted = 20 - 6 - 3 = 11.
+        let expected = "line0\nline1\nline2\nline3\nline4\nline5\n\
+                        [\u{2026}11 lines elided\u{2026}]\n\
+                        line17\nline18\nline19\n";
+        assert_eq!(capped, expected);
+        assert_eq!(logical_lines(&capped), 10);
+    }
+
+    #[test]
+    fn cap_lines_with_zero_cap_elides_every_line() {
+        assert_eq!(cap_lines("a\nb\n", 0), "[\u{2026}2 lines elided\u{2026}]\n");
+    }
+
+    #[test]
+    fn passthrough_echoes_capture_with_equal_accounting() {
+        let output = passthrough("a\nb", PassthroughReason::NoChange);
+        assert_eq!(
+            output.disposition,
+            Disposition::Passthrough(PassthroughReason::NoChange)
+        );
+        assert_eq!(output.text, "a\nb");
+        assert_eq!(output.accounting.input_bytes, 3);
+        assert_eq!(output.accounting.output_bytes, 3);
+        assert_eq!(output.accounting.input_lines, 2);
+        assert_eq!(output.accounting.output_lines, 2);
+        assert!(output.original_text.is_none());
+    }
 }

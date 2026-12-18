@@ -4773,6 +4773,30 @@ mod tests {
     }
 
     #[test]
+    fn mtime_millis_converts_seconds_and_clamps_negative_nanos() {
+        assert_eq!(
+            mtime_millis(0, 0),
+            Some(0.0),
+            "the epoch itself should convert to zero milliseconds"
+        );
+        assert_eq!(
+            mtime_millis(1, 500_000),
+            Some(1000.5),
+            "sub-millisecond nanos should contribute fractional milliseconds"
+        );
+        assert_eq!(
+            mtime_millis(2, -5),
+            Some(2000.0),
+            "negative nanos should be clamped to zero before conversion"
+        );
+        assert_eq!(
+            mtime_millis(-1, 0),
+            None,
+            "pre-epoch seconds should have no millisecond representation"
+        );
+    }
+
+    #[test]
     fn compare_mtime_desc_path_asc_orders_newest_first_then_missing_then_paths() {
         fn entry(
             display_path: &str,
