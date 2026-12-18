@@ -656,7 +656,6 @@ pub fn short_cwd(cwd: &Path, home: Option<&Path>) -> String {
 /// Case-insensitive resume picker filter: empty/whitespace matches every
 /// session; otherwise matches a substring of `title`, a substring of `cwd`'s
 /// display string, or a prefix of `id` (mid-id fragments do not match).
-#[allow(dead_code)]
 pub fn matches_resume_query(session: &Session, query: &str) -> bool {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {

@@ -67,6 +67,9 @@ pub enum Action {
     Render,
     /// Quit the app.
     Quit,
+    /// `/restart` — reopen this chat on the installed ocean binary and daemon.
+    /// The run loop performs it; chat does not check busy or cancel the turn.
+    Restart,
     /// A streamed agent event arrived from the daemon SSE. Boxed — it's much
     /// larger than the other variants and rides a hot channel.
     AgentEvent(Box<AgentTurnEvent>),
@@ -320,6 +323,8 @@ pub enum Action {
     /// `/memory` — open the retained-memory browser (fetched from the daemon's
     /// long-term store). Read/search view of what the agent has remembered.
     OpenMemory,
+    /// `/resume` — open the resume picker. `/sessions` still focuses the rail.
+    OpenResume,
     /// The async `GET /v1/memory` fetch for the browser came back.
     MemoryLoaded {
         entries: Vec<crate::shell::client::MemoryEntry>,

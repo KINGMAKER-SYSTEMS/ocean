@@ -29,9 +29,8 @@ mod offshore;
 mod panel;
 mod pty;
 mod rail;
-// `/restart` decision helpers. `daemon_is_current` is called by
-// `daemon_boot::restart_daemon_prod`. The other helpers stay `#[cfg(test)]`
-// until the slash command is wired (no `allow(dead_code)` for them).
+// `/restart` decision helpers. `App` calls them, then this module `exec`s the
+// installed ocean binary only after the terminal guard drops.
 mod restart;
 mod resume;
 mod sessions;
@@ -45,7 +44,7 @@ mod workflow_graph;
 
 use std::io::{self, Write};
 
-use app::{App, CleanExit};
+use app::{App, CleanExit, RestartPlan, RunOutcome};
 use client::DaemonClient;
 use ocean_agent_sdk::AgentSessionId;
 use ocean_core::EventEnvelope;
@@ -62,6 +61,9 @@ fn envelope_matches_session(
 
 /// Entry point for the new shell. Blocks on a tokio runtime, runs the app loop,
 /// and always restores the terminal on the way out.
+///
+/// `/restart` drops the terminal guard before `exec`, so the replacement
+/// process inherits the restored terminal and `OSC7577_TOKEN`.
 pub fn run(
     url: &str,
     workspace_root: String,
@@ -87,30 +89,92 @@ pub fn run(
         None
     };
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(async move {
+    rt.block_on(run_workbench(
+        url,
+        workspace_root,
+        initial_session,
+        startup_notice,
+    ))
+}
+
+async fn run_workbench(
+    url: &str,
+    workspace_root: String,
+    initial_session: Option<sessions::Session>,
+    mut startup_notice: Option<String>,
+) -> anyhow::Result<()> {
+    let mut allow_exec = true;
+    let mut reinit_argv: Option<Vec<String>> = None;
+    loop {
         let client = DaemonClient::new(url)?;
-        let mut app = App::new(client, workspace_root);
-        if let Some(session) = initial_session {
+        let mut app = App::new(client, workspace_root.clone());
+        if let Some(session) = initial_session.clone() {
             app.resume_initial_session(session)?;
         }
-        let mut terminal = tui::init()?;
+        let mut terminal = match tui::init() {
+            Ok(terminal) => terminal,
+            Err(error) => {
+                if let Some(argv) = reinit_argv.as_ref() {
+                    return Err(anyhow::anyhow!("{error} {}", argv.join(" ")));
+                }
+                return Err(error.into());
+            }
+        };
         // Option+Space owns the explicit dictation toggle; hold-Space stays off
         // so ordinary Space remains ordinary typing in every terminal.
         app.set_hold_to_dictate(false);
         // The OCEAN splash: hold, then slide-and-fade. Runs before the event
         // pump spawns, so its direct crossterm polling can't race the app loop.
         crate::splash::play(&mut terminal)?;
-        if let Some(notice) = startup_notice {
+        if let Some(notice) = startup_notice.take() {
             app.set_notice(notice);
         }
-        let exit = app.run(&mut terminal).await?;
-        // `Guard` restores the primary screen on drop. A line written before
-        // that drop lands on the alternate screen and vanishes with it.
-        // `?` above returns before this print, and a panic never reaches it.
+        let outcome = app.run(&mut terminal).await?;
+        // `Guard` restores the primary screen on drop, before any `exec`.
+        // A line written before that drop lands on the alternate screen and
+        // vanishes with it. `?` above returns before this print, and a panic
+        // never reaches it.
         drop(terminal);
-        print_resume_line(&exit);
+        match outcome {
+            RunOutcome::Exited(exit) => {
+                print_resume_line(&exit);
+                return Ok(());
+            }
+            RunOutcome::Restart(_) if !allow_exec => return Ok(()),
+            RunOutcome::Restart(plan) => match exec_or_refuse(&plan) {
+                Ok(()) => {
+                    allow_exec = false;
+                    reinit_argv = Some(plan.argv);
+                }
+                Err(argv) => return Err(anyhow::anyhow!("{}", argv.join(" "))),
+            },
+        }
+    }
+}
+
+/// `Ok` when `exec` returned and the app should run once more. `Err` is the
+/// resume argv on platforms with no process replacement.
+fn exec_or_refuse(plan: &RestartPlan) -> Result<(), Vec<String>> {
+    #[cfg(unix)]
+    {
+        let _ = exec_installed(plan);
         Ok(())
-    })
+    }
+    #[cfg(not(unix))]
+    {
+        Err(plan.argv.clone())
+    }
+}
+
+/// Replace this process with the installed `ocean`. Inherits the environment,
+/// including `OSC7577_TOKEN`. Returns only when `exec` fails.
+#[cfg(unix)]
+fn exec_installed(plan: &RestartPlan) -> std::io::Error {
+    use std::os::unix::process::CommandExt;
+    std::process::Command::new(&plan.binary)
+        .args(&plan.argv[1..])
+        .current_dir(&plan.cwd)
+        .exec()
 }
 
 /// Print the one-line resume command after a clean exit with a bound session.
