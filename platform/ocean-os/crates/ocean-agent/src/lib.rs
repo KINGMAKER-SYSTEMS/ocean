@@ -2587,6 +2587,7 @@ impl AgentRuntime {
         self.admit_provenanced_turn(session, request_id, prompt, None, None, false, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn admit_provenanced_turn(
         &self,
         mut session: session::Session,
@@ -4851,6 +4852,7 @@ fn capability_authorizes_tool(capabilities: &[String], tool_name: &str) -> bool 
 /// memory/history/mail tools are appended after the ambient intersection so an
 /// empty Phase 1 ceiling can coexist with these narrow read authorities.
 /// `tools_disabled` is stronger than every admitted handle.
+#[allow(clippy::too_many_arguments)]
 fn apply_admitted_room_tools(
     mut tools: Vec<SharedTool>,
     authorized_capabilities: Option<&[String]>,
@@ -5804,7 +5806,7 @@ fn validate_dispatch_control(
     control: &PromptControl,
     cwd: &str,
 ) -> anyhow::Result<()> {
-    validate_native_cli_control(&snapshot.model, &control, cwd)?;
+    validate_native_cli_control(&snapshot.model, control, cwd)?;
     // Validate before any provider attempt, persistence, or subprocess launch.
     // A plain fixed error is deliberately ineligible for provider failover.
     if control.strict_tool_allowlist.is_some() && !control.tools_disabled {

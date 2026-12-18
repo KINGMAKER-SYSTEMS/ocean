@@ -378,7 +378,7 @@ fn block_and_backups(json: &Value, block: &str) -> Vec<String> {
 fn refreshable_blocks(provider_block: Option<&str>) -> Vec<&'static RefreshableBlock> {
     BLOCKS
         .iter()
-        .filter(move |def| provider_block.map_or(true, |block| def.block == block))
+        .filter(move |def| provider_block.is_none_or(|block| def.block == block))
         .collect()
 }
 

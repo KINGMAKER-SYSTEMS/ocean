@@ -26,22 +26,13 @@ pub(crate) trait RoomMailTransport: Send + Sync {
     async fn send(&self, request: MailSendRequest) -> Result<MailSendConfirmation, ()>;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct MailDispatchPolicy {
     /// Operator enable switch. False is the fail-closed default and stops all
     /// connector sends.
     pub connector_sends_enabled: bool,
     /// Per sending mailbox, across rooms, for a documented UTC calendar day.
     pub daily_cap: u32,
-}
-
-impl Default for MailDispatchPolicy {
-    fn default() -> Self {
-        Self {
-            connector_sends_enabled: false,
-            daily_cap: 0,
-        }
-    }
 }
 
 pub(crate) fn send_request(mail: ocean_store::ReservedRoomMail) -> MailSendRequest {

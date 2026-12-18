@@ -891,6 +891,77 @@ impl SqliteRoomStore {
 mod tests {
     use super::*;
     use crate::RoomStore;
+    use chrono::TimeZone;
+
+    fn grant_row() -> GrantRow {
+        (
+            "res-1".into(),
+            "source".into(),
+            "/tmp/source".into(),
+            "directory".into(),
+            "read".into(),
+            r#"["agent-a"]"#.into(),
+            Some("2030-01-01T00:00:00Z".into()),
+            "3".into(),
+            "available".into(),
+            "owner".into(),
+            "2026-01-01T00:00:00Z".into(),
+            "decision-1".into(),
+            "digest-1".into(),
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn grant_from_row_decodes_a_valid_row() {
+        let key = RoomKey::new("hq");
+        let grant = grant_from_row(&key, grant_row()).unwrap();
+        assert_eq!(grant.room_id, key);
+        assert_eq!(grant.resource_id, "res-1");
+        assert_eq!(grant.access_mode, ResourceAccessMode::Read);
+        assert_eq!(
+            grant.authorized_agent_member_ids,
+            vec!["agent-a".to_string()]
+        );
+        assert_eq!(
+            grant.expires_at,
+            Some(Utc.with_ymd_and_hms(2030, 1, 1, 0, 0, 0).unwrap())
+        );
+        assert_eq!(grant.generation, 3);
+        assert_eq!(grant.status, ResourceStatus::Available);
+        assert_eq!(
+            grant.granted_at,
+            Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap()
+        );
+        assert_eq!(grant.revoked_at, None);
+        assert_eq!(grant.revoked_by, None);
+    }
+
+    #[test]
+    fn grant_from_row_rejects_unknown_enums_and_bad_timestamps() {
+        let key = RoomKey::new("hq");
+        let encode_error = |row: GrantRow| match grant_from_row(&key, row) {
+            Err(RoomStoreError::Encode(msg)) => msg,
+            other => panic!("expected an encode error, got {other:?}"),
+        };
+
+        let mut row = grant_row();
+        row.4 = "admin".into();
+        assert!(encode_error(row).contains("unknown resource access mode"));
+
+        let mut row = grant_row();
+        row.8 = "paused".into();
+        assert!(encode_error(row).contains("unknown resource status"));
+
+        let mut row = grant_row();
+        row.10 = "yesterday".into();
+        assert!(encode_error(row).contains("bad timestamp"));
+
+        let mut row = grant_row();
+        row.13 = Some("not-a-time".into());
+        assert!(encode_error(row).contains("bad timestamp"));
+    }
 
     fn room() -> (SqliteRoomStore, RoomKey) {
         let mut s = SqliteRoomStore::open_in_memory().unwrap();
