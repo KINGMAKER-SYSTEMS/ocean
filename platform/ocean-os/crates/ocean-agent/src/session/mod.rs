@@ -544,6 +544,7 @@ fn purge_duplicate_session_files(config_dir: &Path, id: SessionId, keep: &Path) 
     }
 }
 
+#[cfg(test)]
 pub fn load(config_dir: &Path, id: SessionId) -> anyhow::Result<Session> {
     match load_resumable(config_dir, id)? {
         Some(session) => Ok(session),
@@ -657,11 +658,6 @@ fn candidate_session_paths(config_dir: &Path, filename: &str) -> std::io::Result
     // Final fallback: a loose file in the legacy layout we haven't migrated yet.
     out.push(root.join(filename));
     Ok(out)
-}
-
-pub fn detail(config_dir: &Path, id: SessionId) -> anyhow::Result<SessionDetail> {
-    let session = load(config_dir, id)?;
-    Ok(session_detail(session))
 }
 
 fn history_search_capacity_error(observed_bytes: u64, max_bytes: u64) -> anyhow::Error {
@@ -1020,10 +1016,11 @@ pub(crate) fn pending_continuations(config_dir: &Path) -> anyhow::Result<Vec<Ses
         .collect())
 }
 
+/// Winning sessions plus the per-file errors met while ranking them.
+type AuthoritativeWinners = (Vec<(Session, ())>, Vec<anyhow::Error>);
+
 /// One authoritative copy per session id, newest-first ranked, settled or not.
-fn authoritative_winners(
-    config_dir: &Path,
-) -> anyhow::Result<(Vec<(Session, ())>, Vec<anyhow::Error>)> {
+fn authoritative_winners(config_dir: &Path) -> anyhow::Result<AuthoritativeWinners> {
     let dir = sessions_dir(config_dir);
     struct Candidate {
         rank: (i64, usize, PathBuf),

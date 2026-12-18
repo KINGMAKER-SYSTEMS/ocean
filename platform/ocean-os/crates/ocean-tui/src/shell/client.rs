@@ -2885,4 +2885,56 @@ mod tests {
             assert_eq!(catalog_thinking_level(unknown), None, "{unknown:?}");
         }
     }
+
+    #[test]
+    fn ok_or_payload_error_accepts_ok_true() {
+        assert_eq!(
+            ok_or_payload_error(&serde_json::json!({ "ok": true })),
+            Ok(())
+        );
+        // An error field is ignored when the payload says ok.
+        assert_eq!(
+            ok_or_payload_error(&serde_json::json!({ "ok": true, "error": "stale" })),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn ok_or_payload_error_surfaces_the_explicit_error_string() {
+        let payload = serde_json::json!({ "ok": false, "error": "room is full" });
+        assert_eq!(
+            ok_or_payload_error(&payload),
+            Err("room is full".to_string())
+        );
+    }
+
+    #[test]
+    fn ok_or_payload_error_falls_back_on_missing_or_malformed_error() {
+        let fallback = "the daemon rejected the room request".to_string();
+        for payload in [
+            serde_json::json!({ "ok": false }),
+            serde_json::json!({ "ok": false, "error": null }),
+            serde_json::json!({ "ok": false, "error": 42 }),
+            serde_json::json!({ "ok": false, "error": { "message": "nested" } }),
+            serde_json::json!({ "ok": "true" }),
+            serde_json::json!({}),
+            serde_json::json!(null),
+            serde_json::json!("ok"),
+        ] {
+            assert_eq!(
+                ok_or_payload_error(&payload),
+                Err(fallback.clone()),
+                "{payload}"
+            );
+        }
+    }
+
+    #[test]
+    fn ok_or_payload_error_uses_error_string_when_ok_is_missing() {
+        let payload = serde_json::json!({ "error": "no such room" });
+        assert_eq!(
+            ok_or_payload_error(&payload),
+            Err("no such room".to_string())
+        );
+    }
 }

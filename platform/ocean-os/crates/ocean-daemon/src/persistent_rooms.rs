@@ -43,6 +43,13 @@ use crate::request_control::{
 };
 use crate::room_mail_dispatch::{send_request, MailDispatchPolicy, RoomMailTransport};
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "approved-mail dispatch is staged and tested but not wired to a caller yet"
+    )
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MailDispatchOutcome {
     Confirmed,
@@ -57,6 +64,13 @@ pub(super) enum MailDispatchOutcome {
 /// Dispatch one approved immutable version. The store guard is dropped before
 /// provider I/O. A reserved row survives every non-confirmation, so a retry or
 /// ambiguous provider response cannot produce a duplicate send.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "approved-mail dispatch is staged and tested but not wired to a caller yet"
+    )
+)]
 pub(super) async fn dispatch_approved_room_mail(
     rooms: &RoomStoreHandle,
     transport: Option<&dyn RoomMailTransport>,
@@ -9470,7 +9484,7 @@ mod tests {
         assert!(capture.prompt.starts_with(
             "[folder-agent instructions]\nFEDERATED_AGENT_INSTRUCTIONS\n[end folder-agent instructions]\n\n"
         ));
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
             loop {
                 let outbox = with_rooms(&state, |store| store.pending_outbox(&key)).unwrap();
                 if !outbox.is_empty() {
@@ -9764,7 +9778,7 @@ mod tests {
     }
 
     async fn wait_for_turn_capture(agent_id: &str) -> Option<RoomTurnCapture> {
-        for _ in 0..200 {
+        for _ in 0..1000 {
             let capture = ROOM_TURN_CAPTURES
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())

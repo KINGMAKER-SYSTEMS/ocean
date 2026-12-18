@@ -1092,4 +1092,54 @@ mod tests {
         assert!(full_file.mtime.is_some(), "full scan should include mtime");
         assert_eq!(full_file.size, Some(2.0));
     }
+
+    #[test]
+    fn normalize_worker_count_maps_zero_to_clamped_available_parallelism() {
+        let expected = super::available_worker_count().clamp(1, super::MAX_WALK_WORKERS);
+        assert_eq!(super::normalize_worker_count(0), expected);
+        assert!((1..=super::MAX_WALK_WORKERS).contains(&super::normalize_worker_count(0)));
+        assert_eq!(super::normalize_worker_count_with_available(0, 0), 1);
+        assert_eq!(super::normalize_worker_count_with_available(0, 8), 8);
+        assert_eq!(
+            super::normalize_worker_count_with_available(0, 1024),
+            super::MAX_WALK_WORKERS
+        );
+    }
+
+    #[test]
+    fn normalize_worker_count_keeps_small_values_and_caps_large_ones() {
+        assert_eq!(super::normalize_worker_count(1), 1);
+        assert_eq!(super::normalize_worker_count(2), 2);
+        assert_eq!(super::normalize_worker_count(7), 7);
+        assert_eq!(
+            super::normalize_worker_count(super::MAX_WALK_WORKERS),
+            super::MAX_WALK_WORKERS
+        );
+        assert_eq!(
+            super::normalize_worker_count(super::MAX_WALK_WORKERS + 1),
+            super::MAX_WALK_WORKERS
+        );
+        assert_eq!(
+            super::normalize_worker_count(usize::MAX),
+            super::MAX_WALK_WORKERS
+        );
+    }
+
+    #[test]
+    fn should_parallelize_requires_threshold_item_count() {
+        assert!(!super::should_parallelize(0));
+        assert!(!super::should_parallelize(super::PARALLEL_MIN_FILES - 1));
+        // At and above the threshold the answer depends only on whether the
+        // shared pool has more than one worker.
+        let multi_worker = super::walk_workers() > 1;
+        assert_eq!(
+            super::should_parallelize(super::PARALLEL_MIN_FILES),
+            multi_worker
+        );
+        assert_eq!(
+            super::should_parallelize(super::PARALLEL_MIN_FILES + 1),
+            multi_worker
+        );
+        assert_eq!(super::should_parallelize(usize::MAX), multi_worker);
+    }
 }

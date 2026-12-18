@@ -108,4 +108,60 @@ mod tests {
         let long = format!("https://example.invalid/{}", "a".repeat(MAX_URL_BYTES));
         assert!(SourceCitation::from_url(&long).is_none());
     }
+
+    #[test]
+    fn has_fragment_credentials_distinguishes_clean_urls_from_credential_fragments() {
+        for clean in [
+            "https://example.invalid/docs",
+            "https://example.invalid/docs#section-1",
+            "https://example.invalid/docs#L10-L20",
+            "https://example.invalid/docs#source=overview&page=2",
+            "https://example.invalid/docs#/route?tab=details&mode=read",
+            "https://example.invalid/docs#intro:~:text=token=sample",
+            "https://example.invalid/docs#token=",
+            "https://example.invalid/docs#/cb?api_key=&state=ok",
+        ] {
+            let url = reqwest::Url::parse(clean).unwrap();
+            assert!(
+                !has_fragment_credentials(&url),
+                "clean url {clean:?} must not be flagged"
+            );
+        }
+
+        for key in [
+            "access_token",
+            "refresh_token",
+            "id_token",
+            "token",
+            "code",
+            "api_key",
+            "apikey",
+            "password",
+            "client_secret",
+            "signature",
+            "authorization",
+            "credential",
+        ] {
+            let direct =
+                reqwest::Url::parse(&format!("https://example.invalid/cb#{key}=sample")).unwrap();
+            assert!(
+                has_fragment_credentials(&direct),
+                "credential key {key:?} in fragment must be flagged"
+            );
+        }
+
+        for credential_bearing in [
+            "https://example.invalid/cb#ACCESS_TOKEN=sample&state=ok",
+            "https://example.invalid/cb#access_token%3Dsample",
+            "https://example.invalid/cb#token%3d",
+            "https://example.invalid/app#/callback?code=sample&state=xyz",
+            "https://example.invalid/docs#token=sample:~:text=Heading",
+        ] {
+            let url = reqwest::Url::parse(credential_bearing).unwrap();
+            assert!(
+                has_fragment_credentials(&url),
+                "credential url {credential_bearing:?} must be flagged"
+            );
+        }
+    }
 }

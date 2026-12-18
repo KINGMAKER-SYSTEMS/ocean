@@ -73,8 +73,10 @@ pub(crate) const WEB_FETCH_CAPABILITY: &str = "web_fetch";
 /// Process-local: a daemon restart resets the cap, which only ever loosens it
 /// for the rest of that UTC day. Keys carry the room so one agent bound in two
 /// rooms has a cap per room.
-static ROOM_POST_COUNTERS: LazyLock<Mutex<std::collections::HashMap<(String, String, u32), u32>>> =
-    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+type RoomPostCounters = std::collections::HashMap<(String, String, u32), u32>;
+
+static ROOM_POST_COUNTERS: LazyLock<Mutex<RoomPostCounters>> =
+    LazyLock::new(|| Mutex::new(RoomPostCounters::new()));
 
 /// The outbound tools this binding's room granted, in reserved-name order.
 ///

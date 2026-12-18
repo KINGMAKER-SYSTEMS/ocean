@@ -292,6 +292,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn default_hook_timeout_secs_returns_the_shared_constant() {
+        assert_eq!(default_hook_timeout_secs(), DEFAULT_HOOK_TIMEOUT_SECS);
+        assert!(default_hook_timeout_secs() > 0);
+    }
+
+    #[test]
+    fn default_true_returns_true() {
+        assert!(default_true());
+    }
+
+    #[test]
     fn hook_event_names_match_config_keys() {
         #[derive(Deserialize)]
         struct Wrapper {

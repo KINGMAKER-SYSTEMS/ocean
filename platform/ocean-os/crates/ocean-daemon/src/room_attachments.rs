@@ -851,7 +851,7 @@ impl BlobDir {
             0,
         )?;
         let metadata = file.metadata()?;
-        if metadata.dev() != prior.st_dev as u64 || metadata.ino() != prior.st_ino as u64 {
+        if metadata.dev() != prior.st_dev as u64 || metadata.ino() != prior.st_ino {
             return Err(std::io::Error::other("attachment entry changed"));
         }
         Ok(metadata)
@@ -1007,7 +1007,7 @@ impl BlobDir {
         if !metadata.is_file()
             || metadata.len() != expected
             || metadata.dev() != prior.st_dev as u64
-            || metadata.ino() != prior.st_ino as u64
+            || metadata.ino() != prior.st_ino
         {
             return Err(std::io::Error::other("attachment file changed"));
         }

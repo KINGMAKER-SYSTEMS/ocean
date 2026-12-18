@@ -626,6 +626,28 @@ fn account_model_routes(models: &[OpenAiListedModel]) -> Vec<ocean_providers::Mo
         .collect()
 }
 
+pub(super) async fn model_set(
+    State(state): State<AppState>,
+    Json(req): Json<ModelSetRequest>,
+) -> Json<serde_json::Value> {
+    // Without this an OpenAI-compatible daemon accepts any string at all,
+    // because the endpoint is the resolver's catch-all for unknown ids.
+    if let Some(error) = unserved_local_selection(&req.model).await {
+        return Json(json!({"ok": false, "error": error}));
+    }
+    let selection = tokio::task::spawn_blocking(move || state.runtime.set_model(&req.model))
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|result| result);
+    match selection {
+        Ok((provider, model)) => {
+            tracing::info!(provider, model, "model swapped");
+            Json(json!({"ok": true, "provider": provider, "model": model}))
+        }
+        Err(e) => Json(json!({"ok": false, "error": e.to_string()})),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1075,27 +1097,5 @@ mod tests {
         assert!(valid_chatgpt_slug("gpt-6.1-sol"));
         assert!(!valid_chatgpt_slug("../other-provider"));
         assert!(!valid_chatgpt_slug(""));
-    }
-}
-
-pub(super) async fn model_set(
-    State(state): State<AppState>,
-    Json(req): Json<ModelSetRequest>,
-) -> Json<serde_json::Value> {
-    // Without this an OpenAI-compatible daemon accepts any string at all,
-    // because the endpoint is the resolver's catch-all for unknown ids.
-    if let Some(error) = unserved_local_selection(&req.model).await {
-        return Json(json!({"ok": false, "error": error}));
-    }
-    let selection = tokio::task::spawn_blocking(move || state.runtime.set_model(&req.model))
-        .await
-        .map_err(anyhow::Error::from)
-        .and_then(|result| result);
-    match selection {
-        Ok((provider, model)) => {
-            tracing::info!(provider, model, "model swapped");
-            Json(json!({"ok": true, "provider": provider, "model": model}))
-        }
-        Err(e) => Json(json!({"ok": false, "error": e.to_string()})),
     }
 }

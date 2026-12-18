@@ -462,4 +462,157 @@ mod tests {
         assert_eq!(trim_eol("a\r"), "a\r");
         assert_eq!(trim_eol(""), "");
     }
+
+    #[test]
+    fn word_segments_identical_pair_is_none() {
+        // Identical lines have no intra-line highlight to show.
+        assert!(word_segments("let x = 1;", "let x = 1;").is_none());
+        assert!(word_segments("", "").is_none());
+    }
+
+    #[test]
+    fn word_segments_dissimilar_pair_is_none() {
+        // No shared words → ratio below WORD_SIMILARITY_FLOOR (0.5), so the
+        // pair is too dissimilar for a meaningful intra-line edit.
+        let del = "the quick brown fox jumps over the lazy dog";
+        let add = "completely unrelated zebra quantum physics equation";
+        assert!(word_segments(del, add).is_none());
+    }
+
+    #[test]
+    fn word_segments_one_word_change_flags_only_that_word() {
+        let del = "let x = 1;";
+        let add = "let x = 2;";
+        let (dsegs, asegs) = word_segments(del, add).expect("similar pair segments");
+
+        // Concatenating each side's segment text reproduces the original line.
+        let joined_del: String = dsegs.iter().map(|s| s.text.as_str()).collect();
+        let joined_add: String = asegs.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(joined_del, del);
+        assert_eq!(joined_add, add);
+
+        // Only the changed word is flagged on each side. similar's word mode
+        // splits on whitespace only, so the trailing `;` rides with the token.
+        let del_changed: Vec<&str> = dsegs
+            .iter()
+            .filter(|s| s.changed)
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(del_changed, vec!["1;"]);
+        let add_changed: Vec<&str> = asegs
+            .iter()
+            .filter(|s| s.changed)
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(add_changed, vec!["2;"]);
+
+        // The shared prefix stays unflagged on both sides.
+        assert!(dsegs.iter().any(|s| !s.changed && s.text.contains("let x")));
+        assert!(asegs.iter().any(|s| !s.changed && s.text.contains("let x")));
+    }
+
+    fn plain(kind: DiffKind, t: &str) -> DiffRow {
+        DiffRow::simple(kind, t)
+    }
+
+    #[test]
+    fn replace_rows_pairs_equal_lengths_and_emits_dels_before_adds() {
+        let rows = replace_rows(
+            &["alpha beta\n", "gamma delta\n"],
+            &["one two\n", "three four\n"],
+        );
+        assert_eq!(
+            rows,
+            vec![
+                plain(DiffKind::Del, "alpha beta"),
+                plain(DiffKind::Del, "gamma delta"),
+                plain(DiffKind::Add, "one two"),
+                plain(DiffKind::Add, "three four"),
+            ]
+        );
+    }
+
+    #[test]
+    fn replace_rows_highlights_words_in_similar_pairs() {
+        let rows = replace_rows(&["let value = 1"], &["let value = 2"]);
+        assert_eq!(kinds(&rows), vec![DiffKind::Del, DiffKind::Add]);
+        assert_eq!(
+            rows[0].segs,
+            vec![DiffSeg::plain("let value = "), DiffSeg::changed("1")]
+        );
+        assert_eq!(
+            rows[1].segs,
+            vec![DiffSeg::plain("let value = "), DiffSeg::changed("2")]
+        );
+    }
+
+    #[test]
+    fn replace_rows_keeps_extra_deletions_after_the_paired_ones() {
+        let rows = replace_rows(&["alpha beta", "second", "third\n"], &["one two"]);
+        assert_eq!(
+            rows,
+            vec![
+                plain(DiffKind::Del, "alpha beta"),
+                plain(DiffKind::Del, "second"),
+                plain(DiffKind::Del, "third"),
+                plain(DiffKind::Add, "one two"),
+            ]
+        );
+    }
+
+    #[test]
+    fn replace_rows_keeps_extra_additions_after_the_paired_ones() {
+        let rows = replace_rows(&["alpha beta"], &["one two", "second", "third\r\n"]);
+        assert_eq!(
+            rows,
+            vec![
+                plain(DiffKind::Del, "alpha beta"),
+                plain(DiffKind::Add, "one two"),
+                plain(DiffKind::Add, "second"),
+                plain(DiffKind::Add, "third"),
+            ]
+        );
+    }
+
+    #[test]
+    fn replace_rows_handles_empty_slices() {
+        assert!(replace_rows(&[], &[]).is_empty());
+        assert_eq!(
+            replace_rows(&["gone\n"], &[]),
+            vec![plain(DiffKind::Del, "gone")]
+        );
+        assert_eq!(
+            replace_rows(&[], &["new\n"]),
+            vec![plain(DiffKind::Add, "new")]
+        );
+    }
+
+    #[test]
+    fn word_segments_marks_only_the_changed_words_inline() {
+        let (del, add) =
+            word_segments("the quick brown fox", "the quick red fox").expect("similar");
+        assert_eq!(
+            del,
+            vec![
+                DiffSeg::plain("the quick "),
+                DiffSeg::changed("brown"),
+                DiffSeg::plain(" fox"),
+            ]
+        );
+        assert_eq!(
+            add,
+            vec![
+                DiffSeg::plain("the quick "),
+                DiffSeg::changed("red"),
+                DiffSeg::plain(" fox"),
+            ]
+        );
+    }
+
+    #[test]
+    fn word_segments_falls_back_for_identical_or_dissimilar_lines() {
+        assert_eq!(word_segments("same line", "same line"), None);
+        assert_eq!(word_segments("alpha beta gamma", "one two three"), None);
+        assert_eq!(word_segments("", "something"), None);
+    }
 }

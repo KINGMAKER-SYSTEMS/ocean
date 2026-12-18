@@ -196,6 +196,34 @@ mod tests {
         include_str!("../../../docs/examples/ocean-buddy/phone-unavailable.json");
 
     #[test]
+    fn photo_attached_result_is_an_actionless_result_card() {
+        let id = Uuid::new_v4();
+        let card = BuddyCard::photo_attached_result(id);
+        assert_eq!(card.id, id);
+        assert_eq!(card.kind, BuddyComponentKind::ResultCard);
+        assert_eq!(card.title, "Photo attached to current Ocean context.");
+        assert_eq!(
+            card.detail.as_deref(),
+            Some("Mock iPhone capture accepted by Ocean.")
+        );
+        assert!(card.actions.is_empty());
+    }
+
+    #[test]
+    fn phone_unavailable_error_is_an_actionless_error_card() {
+        let id = Uuid::new_v4();
+        let card = BuddyCard::phone_unavailable_error(id);
+        assert_eq!(card.id, id);
+        assert_eq!(card.kind, BuddyComponentKind::ErrorCard);
+        assert_eq!(card.title, "Photo was not attached.");
+        assert_eq!(
+            card.detail.as_deref(),
+            Some("iPhone is unavailable. Bring it online and try again.")
+        );
+        assert!(card.actions.is_empty());
+    }
+
+    #[test]
     fn json_fixtures_cover_happy_and_failure_lifecycles() {
         let happy: Vec<BuddyEvent> = serde_json::from_str(HAPPY_PATH).unwrap();
         assert_eq!(

@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 use crate::room_operator::{OperatorAuthError, OPERATOR_HEADER};
 use crate::AppState;
 
+#[cfg(test)]
 pub(crate) const HUB_STREAM_PATH: &str = "/v1/hub/model-stream";
 
 /// Every `ProviderId` a hub request may name, by wire name.
@@ -336,7 +337,7 @@ mod tests {
             provider_logins: Arc::new(crate::provider_auth::ProviderLogins::with_auth_file(
                 auth_file,
             )),
-            ..crate::tests::fake_convene_state(&dir)
+            ..crate::tests::fake_convene_state(dir)
         };
         crate::app_router(Default::default(), Default::default(), true).with_state(state)
     }
@@ -587,5 +588,59 @@ mod tests {
             upstream.closed.await.unwrap(),
             "the relay left the upstream request running after the client left"
         );
+    }
+
+    #[test]
+    fn provider_from_wire_resolves_known_and_rejects_unknown_names() {
+        for provider in WIRE_PROVIDERS {
+            assert_eq!(
+                provider_from_wire(provider.as_str()),
+                Some(provider.clone()),
+                "wire provider {:?} must round-trip",
+                provider.as_str()
+            );
+        }
+        for (wire, expected) in [
+            ("deepseek", ProviderId::DeepSeek),
+            ("openai", ProviderId::OpenAi),
+            ("openai-codex", ProviderId::OpenAiCodex),
+            ("openai-chatgpt", ProviderId::OpenAiChatGpt),
+            ("anthropic", ProviderId::Anthropic),
+            ("claude-code", ProviderId::ClaudeCode),
+            ("grok", ProviderId::Grok),
+            ("cursor", ProviderId::Cursor),
+            ("antigravity", ProviderId::Antigravity),
+        ] {
+            assert_eq!(provider_from_wire(wire), Some(expected), "wire={wire:?}");
+        }
+        for unknown in [
+            "",
+            "no-such-provider",
+            "DeepSeek",
+            " deepseek ",
+            "ocean-hub",
+            "native-cli",
+        ] {
+            assert_eq!(provider_from_wire(unknown), None, "unknown={unknown:?}");
+        }
+    }
+
+    #[test]
+    fn oauth_blocks_returns_provider_refresh_blocks() {
+        assert_eq!(
+            oauth_blocks(ProviderId::ClaudeCode),
+            &["claude-code", "anthropic-oauth"]
+        );
+        assert_eq!(oauth_blocks(ProviderId::OpenAiChatGpt), &["openai-chatgpt"]);
+        for provider in WIRE_PROVIDERS {
+            if matches!(provider, ProviderId::ClaudeCode | ProviderId::OpenAiChatGpt) {
+                continue;
+            }
+            assert!(
+                oauth_blocks(provider.clone()).is_empty(),
+                "unexpected oauth blocks for {:?}",
+                provider
+            );
+        }
     }
 }
