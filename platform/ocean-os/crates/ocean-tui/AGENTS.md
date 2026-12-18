@@ -127,16 +127,22 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   with no `HOME` it fell back to a relative path. `CLIENT_TAGS` mirrors every
   flag `ocean-agent`'s `surface_flag` emits (including `TAURI` for
   desktop-app turns); add a tag there when the taxonomy grows, or rail titles
-  and resumed history leak the raw tag.
+  and resumed history leak the raw tag. `discover` filters through
+  `is_interactive_client`, keeping that interactive `surface_flag` client set
+  (`tui`, `surface-web`, `surface-tauri`, `surface-extension`, `surface-mobile`,
+  `surface-canvas`, `surface-slack`, `cli`, `leo-voice`, `acp-zed`) plus legacy
+  `None` records, and hiding every other client.
 - No test in this crate mutates `OCEAN_CONFIG_DIR`, `XDG_CONFIG_HOME`, `HOME`
   or `USERPROFILE` in the process environment — not even behind a mutex.
   `HOME` has unlocked ambient readers (`app::tests::cd_expands_a_leading_tilde_against_home`,
   `daemon_boot`, `offshore`) that a set/restore on another thread races under
   the default multi-threaded runner; a module-local lock cannot exclude them.
   Config-dir precedence is proved by injecting values instead:
-  `shell/sessions.rs` uses `sessions_dir_from` / `config_dir_from` and the
-  `_in(base, …)` store readers, and `shell/history.rs` passes overrides to
-  `history_path_with` and builds `PromptHistory` with an explicit path. Keep
+  `shell/sessions.rs` uses `sessions_dir_from` / `config_dir_from`, the
+  `_in(base, …)` store readers, and `short_cwd` (which takes an injected
+  `home: Option<&Path>` and never reads process `HOME`), and `shell/history.rs`
+  passes overrides to `history_path_with` and builds `PromptHistory` with an
+  explicit path. Keep
   it that way — add a `*_with`/`*_from` seam rather than a `set_var`. HOME
   fixtures must be native absolute paths (`std::env::temp_dir()`), because on
   Windows the shared resolver rejects a rooted-but-not-absolute HOME in
