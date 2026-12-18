@@ -124,14 +124,36 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   and its injected-value twin `config_dir_from`) plus `sessions`. Never join
   `$HOME/.config/ocean-rs` directly — with a config-dir override set the TUI
   would report "session not found" or list another profile's sessions, and
-  with no `HOME` it fell back to a relative path. `CLIENT_TAGS` mirrors every
+  with no `HOME` it fell back to a relative path. `latest_interactive`
+  returns the newest record whose `client_type` is exactly `tui` and whose
+  `workspace_root` (or `cwd`) falls under the project root, otherwise the
+  newest TUI session in the store. Any other `client_type`, including a
+  missing field, stays out of that selection. `ocean --continue` / `-c`
+  (conflicting with `--session` / `OCEAN_SESSION`) calls `latest_interactive`
+  from `shell::run`, resumes the match via `resume_initial_session`, or falls
+  back to the normal startup chooser (`launch_open = true`) with an ephemeral
+  bottom-row notice (`"no previous interactive session found"`) set after the
+  splash via `App::set_notice`. `CLIENT_TAGS` mirrors every
   flag `ocean-agent`'s `surface_flag` emits (including `TAURI` for
   desktop-app turns); add a tag there when the taxonomy grows, or rail titles
   and resumed history leak the raw tag. `discover` filters through
   `is_interactive_client`, keeping that interactive `surface_flag` client set
   (`tui`, `surface-web`, `surface-tauri`, `surface-extension`, `surface-mobile`,
   `surface-canvas`, `surface-slack`, `cli`, `leo-voice`, `acp-zed`) plus legacy
-  `None` records, and hiding every other client.
+  `None` records, and hiding every other client. `discover_for_resume` (and its
+  injected-store twin `discover_for_resume_in`) shares the same
+  `<base>/<bucket>/*.json` walk and parser, requires a UUID `session.id`,
+  applies `is_interactive_client` unless `include_all` is set, returns
+  in-root matches newest-first with `fell_back_global: false`, and falls back
+  to matching sessions from other workspaces newest-first with
+  `fell_back_global: true` when the current root has no matching sessions.
+  The resume picker calls `discover_for_resume` off the input thread.
+  `Ctrl+a` toggles `include_all` (`^a all` / `^a interactive`); `r` and
+  `Ctrl+r` refresh. A completion whose workspace or `include_all` does not
+  match the open picker is discarded. Rows are sanitized `title`, `short_cwd`,
+  and age, title first. The overlay title adds `all` and/or `recent` when
+  show-all or a global fallback is active, and an empty fallback does not
+  claim the sessions are missing from this workspace.
 - No test in this crate mutates `OCEAN_CONFIG_DIR`, `XDG_CONFIG_HOME`, `HOME`
   or `USERPROFILE` in the process environment — not even behind a mutex.
   `HOME` has unlocked ambient readers (`app::tests::cd_expands_a_leading_tilde_against_home`,
@@ -477,7 +499,13 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   after a typed non-timeout connection failure, never a probe/request timeout,
   HTTP error, or invalid response. Health failures still degrade status. Start via
   `launchctl kickstart` (no `-k`) when the LaunchAgent supervises it, direct
-  spawn (cwd=$HOME, reaped child) only when unsupervised. Eligibility gates
+  spawn (cwd=$HOME, reaped child) only when unsupervised. A live restart is
+  separate: `restart_daemon_prod` leaves a current daemon alone, runs
+  `launchctl kickstart -k` with `current_uid()` when launchd supervises, and
+  otherwise SIGTERMs the single port-4780 listener before `direct_spawn`.
+  Unknown supervision, an installer plist window, multiple listeners, or a
+  missing `lsof` do not spawn. `launchctl_kickstart` stays without `-k`.
+  No `/restart` command in this change. Eligibility gates
   run BEFORE any process probe: default `127.0.0.1:4780` only,
   `OCEAN_TUI_AUTOSTART=0` disables, `OCEAN_DAEMON_BIN` overrides discovery.
   Discovery uses native PATH splitting and the Windows `.exe` suffix, and
@@ -537,9 +565,11 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 - Normal launch (2026-07-13, owner-directed) opens a centered OCEAN chooser
   over a clean chat-only workspace: `+ new in <cwd>`, `resume session`, blank
   `editor` (which reveals files), or `open graph`. Startup never auto-resumes;
-  explicit `--session` remains direct opt-in. Resume is a nested, current-
-  workspace picker with keyboard/mouse parity, selection-relative scrolling,
-  terminal-safe labels, and off-thread session discovery through `Action`.
+  explicit `--session` remains direct opt-in. Resume is a nested picker
+  (interactive sessions by default, `Ctrl+a` for every client, global
+  fallback when this workspace has none) with keyboard/mouse
+  parity, selection-relative scrolling, terminal-safe title/cwd/age rows, and
+  off-thread session discovery through `Action`.
 - Herdr lifecycle projection (`shell/herdr.rs`) is a fail-soft client adapter,
   not session/runtime authority. It activates only in a Herdr pane, derives
   `idle`/`working`/`blocked` from already-accepted Elm actions, ignores
@@ -561,11 +591,28 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   processes spawned by the TUI (`pty.rs`, `daemon_boot.rs`, `herdr.rs`,
   `git.rs`), never expose the token in logs/debug output, and keep unit tests
   disabled under `#[cfg(test)]` so `cargo test` never overwrites an operator's
-  live pane record. Verify: `cargo test -p ocean-tui shell::resume` and
+  live pane record. A clean exit (`App::run` returns `Ok`) with a session bound
+  prints one `Resume this chat: …` line on the primary screen after the
+  alternate screen is restored. `format_resume_line` joins `build_argv`, so
+  the line matches the OSC command (`--url` only when the daemon URL is not
+  `http://127.0.0.1:4780`). No bound session, an error return, or a panic
+  prints nothing. Verify: `cargo test -p ocean-tui shell::resume` and
   `cargo test -p ocean-tui osc_7577`.
 
 ## Verification
 
+- `/restart` decision helpers (`shell/restart.rs`) are pure: no slash command,
+  process spawn, or `App::run` change. `daemon_is_current` is a production
+  caller of `daemon_boot::restart_daemon_prod`. The other helpers stay
+  `#[cfg(test)]` until the command wiring gives them a production caller, so
+  the non-test binary carries no dead code and no `allow(dead_code)` for them.
+  They decide refusal while a turn is active, daemon currency (running `GET /health` `revision` against the last
+  field of `ocean-daemon --version`; both hex, neither `unknown`, either a
+  prefix of the other; never `HealthResponse.version`), the launcher path (first
+  file `ocean` on `PATH`, else `~/.local/bin/ocean`, returned unchanged so the
+  installer symlink chain is not canonicalized to the old binary), and
+  `resume::build_argv` for the restart command. Verify: `cargo test --locked
+  -p ocean-tui --bin ocean-tui shell::restart`.
 - Run `cargo test -p ocean-tui errfmt` for transport patterns, JSON messages, URL hosts and error copy.
 - Splash banner palette and width: `cargo test -p ocean-tui splash::tests`.
 - Status bar token formatting and display-cell clipping: `cargo test -p ocean-tui status`.

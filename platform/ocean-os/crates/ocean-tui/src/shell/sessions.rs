@@ -96,6 +96,16 @@ fn discover_ocean(root: &Path, out: &mut Vec<Session>) {
 }
 
 fn discover_in(root: &Path, base: &Path, out: &mut Vec<Session>) {
+    walk_ocean_sessions(base, |session| {
+        if let Some(session) = session_under_root(root, session) {
+            if is_interactive_client(session.client_type.as_deref()) {
+                out.push(session);
+            }
+        }
+    });
+}
+
+fn walk_ocean_sessions(base: &Path, mut visit: impl FnMut(Session)) {
     let Ok(dirs) = fs::read_dir(base) else {
         return;
     };
@@ -118,25 +128,23 @@ fn discover_in(root: &Path, base: &Path, out: &mut Vec<Session>) {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
                 continue;
             };
-            if let Some(session) = ocean_session_from_value(root, &p, &v) {
-                if is_interactive_client(session.client_type.as_deref()) {
-                    out.push(session);
-                }
+            if let Some(session) = parse_ocean_session(&p, &v) {
+                visit(session);
             }
         }
     }
 }
 
-fn ocean_session_from_value(root: &Path, path: &Path, v: &serde_json::Value) -> Option<Session> {
+fn parse_ocean_session(path: &Path, v: &serde_json::Value) -> Option<Session> {
     let id = json_str(v, "id")?.to_string();
-    let cwd = json_str(v, "cwd").map(PathBuf::from);
-    let workspace = json_str(v, "workspace_root").map(PathBuf::from);
-    let match_path = workspace.as_ref().or(cwd.as_ref())?;
-    let worktree = worktree_label(root, match_path)?;
-    let run_cwd = workspace
-        .clone()
-        .or(cwd)
-        .unwrap_or_else(|| root.to_path_buf());
+    let cwd = json_str(v, "workspace_root")
+        .or_else(|| json_str(v, "cwd"))
+        .map(PathBuf::from)?;
+    let worktree = cwd
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "main".into());
     let mtime = v
         .get("updated_ms")
         .and_then(|x| x.as_u64())
@@ -155,13 +163,22 @@ fn ocean_session_from_value(root: &Path, path: &Path, v: &serde_json::Value) -> 
     Some(Session {
         id,
         title,
-        cwd: run_cwd,
+        cwd,
         worktree,
         branch: json_str(v, "git_branch").map(str::to_string),
         client_type: json_str(v, "client_type").map(str::to_string),
         mtime,
         path: path.to_path_buf(),
     })
+}
+
+fn session_under_root(root: &Path, mut session: Session) -> Option<Session> {
+    session.worktree = worktree_label(root, &session.cwd)?;
+    Some(session)
+}
+
+fn ocean_session_from_value(root: &Path, path: &Path, v: &serde_json::Value) -> Option<Session> {
+    parse_ocean_session(path, v).and_then(|session| session_under_root(root, session))
 }
 
 fn ocean_title(v: &serde_json::Value) -> Option<String> {
@@ -226,6 +243,54 @@ pub fn discover(root: &Path) -> Vec<Session> {
     discover_ocean(root, &mut out);
     sort_sessions(&mut out);
     out
+}
+
+#[derive(Clone, Debug)]
+pub struct ResumeDiscovery {
+    pub sessions: Vec<Session>,
+    pub fell_back_global: bool,
+}
+
+/// Discover resumable UUID sessions for `root`, falling back to matching
+/// sessions from other workspaces when `root` has none.
+pub fn discover_for_resume(root: &Path, include_all: bool) -> ResumeDiscovery {
+    discover_for_resume_in(root, &sessions_dir(), include_all)
+}
+
+pub(crate) fn discover_for_resume_in(
+    root: &Path,
+    base: &Path,
+    include_all: bool,
+) -> ResumeDiscovery {
+    let mut scoped = Vec::new();
+    let mut other = Vec::new();
+    walk_ocean_sessions(base, |mut session| {
+        if uuid::Uuid::parse_str(&session.id).is_err() {
+            return;
+        }
+        if !include_all && !is_interactive_client(session.client_type.as_deref()) {
+            return;
+        }
+        if let Some(worktree) = worktree_label(root, &session.cwd) {
+            session.worktree = worktree;
+            scoped.push(session);
+        } else {
+            other.push(session);
+        }
+    });
+    if !scoped.is_empty() {
+        sort_sessions(&mut scoped);
+        ResumeDiscovery {
+            sessions: scoped,
+            fell_back_global: false,
+        }
+    } else {
+        sort_sessions(&mut other);
+        ResumeDiscovery {
+            sessions: other,
+            fell_back_global: true,
+        }
+    }
 }
 
 /// Resolve an exact session id or unambiguous prefix across every persisted
@@ -299,6 +364,85 @@ fn resolve_in(base: &Path, query: &str) -> Result<Session, String> {
             matches.len()
         )),
     }
+}
+
+/// Newest interactive TUI session for `root`.
+///
+/// Only records whose `client_type` is exactly `"tui"` qualify. The newest
+/// match whose `workspace_root` (else `cwd`) falls under `root` wins; when
+/// none do, the newest `tui` session anywhere in the store is returned.
+/// Order is `updated_ms` (file mtime in milliseconds when that field is
+/// absent), then session id, then path.
+pub fn latest_interactive(root: &Path) -> Option<Session> {
+    latest_interactive_in(&sessions_dir(), root)
+}
+
+fn latest_interactive_in(base: &Path, root: &Path) -> Option<Session> {
+    fn consider(best: &mut Option<(u64, Session)>, updated_ms: u64, session: Session) {
+        let replace = match best {
+            None => true,
+            Some((best_ms, best_session)) => {
+                (updated_ms, session.id.as_str(), session.path.as_path())
+                    > (
+                        *best_ms,
+                        best_session.id.as_str(),
+                        best_session.path.as_path(),
+                    )
+            }
+        };
+        if replace {
+            *best = Some((updated_ms, session));
+        }
+    }
+
+    let mut under_root: Option<(u64, Session)> = None;
+    let mut anywhere: Option<(u64, Session)> = None;
+    let Ok(dirs) = fs::read_dir(base) else {
+        return None;
+    };
+    for dir in dirs
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+    {
+        let Ok(files) = fs::read_dir(dir) else {
+            continue;
+        };
+        for path in files.flatten().map(|entry| entry.path()) {
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            if json_str(&value, "client_type") != Some("tui") {
+                continue;
+            }
+            let Some(session_root) = json_str(&value, "workspace_root")
+                .or_else(|| json_str(&value, "cwd"))
+                .map(PathBuf::from)
+            else {
+                continue;
+            };
+            let Some(session) = ocean_session_from_value(&session_root, &path, &value) else {
+                continue;
+            };
+            let updated_ms = value
+                .get("updated_ms")
+                .and_then(|ms| ms.as_u64())
+                .unwrap_or_else(|| mtime_secs(&path).saturating_mul(1000));
+            if worktree_label(root, &session_root).is_some() {
+                consider(&mut under_root, updated_ms, session);
+            } else {
+                consider(&mut anywhere, updated_ms, session);
+            }
+        }
+    }
+
+    under_root.or(anywhere).map(|(_, session)| session)
 }
 
 /// Daemon-aligned session store: the daemon's config dir (`OCEAN_CONFIG_DIR` →
@@ -484,7 +628,6 @@ fn clean_history_text(s: &str) -> String {
 /// Abbreviate `cwd` against an injected `home` directory (`~` or `~/...` with
 /// `/` separators). Pure helper: takes `home` explicitly and never reads or
 /// writes process `HOME`.
-#[allow(dead_code)]
 pub fn short_cwd(cwd: &Path, home: Option<&Path>) -> String {
     let Some(home) = home.filter(|h| !h.as_os_str().is_empty()) else {
         return cwd.display().to_string();
@@ -748,6 +891,45 @@ mod tests {
         .expect("write session");
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn write_client_session(
+        base: &Path,
+        file: &str,
+        id: &str,
+        updated_ms: Option<u64>,
+        workspace: Option<&Path>,
+        cwd: Option<&Path>,
+        client_type: Option<&str>,
+        title: &str,
+    ) {
+        let mut value = json!({
+            "id": id,
+            "model": "fake-ok",
+            "provider": "fake",
+            "messages": [{
+                "role": "user",
+                "content": [{ "type": "text", "text": title }]
+            }]
+        });
+        if let Some(ms) = updated_ms {
+            value["updated_ms"] = json!(ms);
+        }
+        if let Some(path) = workspace {
+            value["workspace_root"] = json!(path);
+        }
+        if let Some(path) = cwd {
+            value["cwd"] = json!(path);
+        }
+        if let Some(kind) = client_type {
+            value["client_type"] = json!(kind);
+        }
+        fs::write(
+            base.join("bucket").join(file),
+            serde_json::to_vec(&value).expect("encode session"),
+        )
+        .expect("write session");
+    }
+
     #[test]
     fn resolver_prefers_newest_exact_duplicate() {
         let base = resolver_fixture("exact");
@@ -785,6 +967,291 @@ mod tests {
             .unwrap_err()
             .contains("not found"));
         let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn resolver_latest_interactive_prefers_newest_tui_in_root() {
+        let base = resolver_fixture("latest-root");
+        let root = base.join("project");
+        let worktree = root.join("trees").join("feature");
+        let nested = root.join("nested");
+        let elsewhere = base.join("elsewhere");
+        // Same-second stamps: a seconds-only rank would tie and keep zzz-main.
+        write_client_session(
+            &base,
+            "main.json",
+            "zzz-main",
+            Some(5_000),
+            Some(&root),
+            Some(&root),
+            Some("tui"),
+            "older in root",
+        );
+        write_client_session(
+            &base,
+            "worktree.json",
+            "aaa-worktree",
+            Some(5_001),
+            Some(&worktree),
+            Some(&worktree),
+            Some("tui"),
+            "worktree",
+        );
+        write_client_session(
+            &base,
+            "cwd.json",
+            "mmm-cwd",
+            Some(5_002),
+            None,
+            Some(&nested),
+            Some("tui"),
+            "cwd only",
+        );
+        write_client_session(
+            &base,
+            "other.json",
+            "other-new",
+            Some(9_000),
+            Some(&elsewhere),
+            Some(&elsewhere),
+            Some("tui"),
+            "newer elsewhere",
+        );
+
+        let resolved = latest_interactive_in(&base, &root).expect("tui under root");
+        assert_eq!(resolved.id, "mmm-cwd");
+        assert_eq!(resolved.title, "cwd only");
+        assert_eq!(resolved.cwd, nested);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn resolver_latest_interactive_falls_back_when_root_has_no_tui() {
+        let base = resolver_fixture("latest-fallback");
+        let root = base.join("project");
+        let older_workspace = base.join("workspace-a");
+        let newer_workspace = base.join("workspace-b");
+        write_client_session(
+            &base,
+            "root-factory.json",
+            "root-factory",
+            Some(9_000),
+            Some(&root),
+            Some(&root),
+            Some("factory"),
+            "factory in root",
+        );
+        write_client_session(
+            &base,
+            "older.json",
+            "zzz-older",
+            Some(4_000),
+            Some(&older_workspace),
+            Some(&older_workspace),
+            Some("tui"),
+            "older elsewhere",
+        );
+        write_client_session(
+            &base,
+            "newer.json",
+            "aaa-newer",
+            Some(4_001),
+            Some(&newer_workspace),
+            Some(&newer_workspace),
+            Some("tui"),
+            "newer elsewhere",
+        );
+
+        let resolved = latest_interactive_in(&base, &root).expect("fallback tui");
+        assert_eq!(resolved.id, "aaa-newer");
+        assert_eq!(resolved.title, "newer elsewhere");
+        assert_eq!(resolved.cwd, newer_workspace);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn resolver_latest_interactive_skips_non_tui_sessions() {
+        let base = resolver_fixture("latest-skip");
+        let root = base.join("project");
+        for (index, kind) in [
+            "factory",
+            "factory-console",
+            "agentsworld/worker",
+            "ocean-subagent",
+            "ocean-daemon-restart",
+            "cli",
+            "surface-web",
+            "surface-tauri",
+            "room",
+            "acp-zed",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            write_client_session(
+                &base,
+                &format!("rejected-{index}.json"),
+                &format!("rejected-{index}"),
+                Some(10_000 + index as u64),
+                Some(&root),
+                Some(&root),
+                Some(kind),
+                kind,
+            );
+        }
+        write_client_session(
+            &base,
+            "legacy.json",
+            "legacy",
+            Some(50_000),
+            Some(&root),
+            Some(&root),
+            None,
+            "missing client_type",
+        );
+        write_client_session(
+            &base,
+            "tui.json",
+            "the-tui",
+            Some(1_000),
+            Some(&root),
+            Some(&root),
+            Some("tui"),
+            "interactive",
+        );
+
+        let resolved = latest_interactive_in(&base, &root).expect("only the tui session");
+        assert_eq!(resolved.id, "the-tui");
+        assert_eq!(resolved.title, "interactive");
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn resolver_latest_interactive_returns_none_without_a_tui_session() {
+        let base = resolver_fixture("latest-none");
+        let root = base.join("project");
+        write_client_session(
+            &base,
+            "cli.json",
+            "cli-only",
+            Some(5_000),
+            Some(&root),
+            Some(&root),
+            Some("cli"),
+            "cli only",
+        );
+        write_client_session(
+            &base,
+            "legacy.json",
+            "legacy",
+            Some(6_000),
+            Some(&root),
+            Some(&root),
+            None,
+            "legacy",
+        );
+        write_client_session(
+            &base,
+            "unrooted.json",
+            "unrooted",
+            Some(7_000),
+            None,
+            None,
+            Some("tui"),
+            "no workspace",
+        );
+        fs::write(base.join("bucket").join("note.txt"), b"nope").expect("write note");
+        fs::write(base.join("bucket").join("bad.json"), b"{").expect("write bad json");
+
+        assert!(latest_interactive_in(&base, &root).is_none());
+        let _ = fs::remove_dir_all(&base);
+
+        let empty = resolver_fixture("latest-empty");
+        assert!(latest_interactive_in(&empty, &root).is_none());
+        let _ = fs::remove_dir_all(empty);
+    }
+
+    #[test]
+    fn resolver_latest_interactive_orders_by_updated_ms_then_id() {
+        let ties = resolver_fixture("latest-tie");
+        let root = ties.join("project");
+        write_client_session(
+            &ties,
+            "lower.json",
+            "aaa",
+            Some(8_000),
+            Some(&root),
+            Some(&root),
+            Some("tui"),
+            "lower id",
+        );
+        write_client_session(
+            &ties,
+            "higher.json",
+            "zzz",
+            Some(8_000),
+            Some(&root),
+            Some(&root),
+            Some("tui"),
+            "higher id",
+        );
+        let resolved = latest_interactive_in(&ties, &root).expect("tie breaks on id");
+        assert_eq!(resolved.id, "zzz");
+        let _ = fs::remove_dir_all(ties);
+
+        let stamped = resolver_fixture("latest-mtime");
+        let stamped_root = stamped.join("project");
+        // Greater id and a later write must not beat an explicit future stamp,
+        // and a missing stamp must beat updated_ms of 1 even with a lesser id.
+        write_client_session(
+            &stamped,
+            "future.json",
+            "aaa-future",
+            Some(9_000_000_000_000),
+            Some(&stamped_root),
+            Some(&stamped_root),
+            Some("tui"),
+            "future",
+        );
+        write_client_session(
+            &stamped,
+            "disk.json",
+            "zzz-disk",
+            None,
+            Some(&stamped_root),
+            Some(&stamped_root),
+            Some("tui"),
+            "from mtime",
+        );
+        let resolved = latest_interactive_in(&stamped, &stamped_root).expect("stamp wins");
+        assert_eq!(resolved.id, "aaa-future");
+        let _ = fs::remove_dir_all(&stamped);
+
+        let disk = resolver_fixture("latest-disk");
+        let disk_root = disk.join("project");
+        write_client_session(
+            &disk,
+            "disk.json",
+            "aaa-disk",
+            None,
+            Some(&disk_root),
+            Some(&disk_root),
+            Some("tui"),
+            "from mtime",
+        );
+        write_client_session(
+            &disk,
+            "ancient.json",
+            "zzz-ancient",
+            Some(1),
+            Some(&disk_root),
+            Some(&disk_root),
+            Some("tui"),
+            "ancient",
+        );
+        let resolved = latest_interactive_in(&disk, &disk_root).expect("mtime wins");
+        assert_eq!(resolved.id, "aaa-disk");
+        let _ = fs::remove_dir_all(disk);
     }
 
     #[test]
@@ -1383,6 +1850,259 @@ mod tests {
         assert_eq!(s.mtime, expected_mtime);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discover_for_resume_in_filters_and_sorts_in_root_sessions() {
+        let base = resolver_fixture("resume-in-root");
+        let root = base.join("workspace");
+        let worktree = root.join("trees/feature");
+        let other_workspace = base.join("other-workspace");
+        fs::create_dir_all(&worktree).expect("create root worktree");
+        fs::create_dir_all(&other_workspace).expect("create other workspace");
+
+        let write_raw = |file: &str, value: serde_json::Value| {
+            fs::write(
+                base.join("bucket").join(file),
+                serde_json::to_vec(&value).expect("encode session"),
+            )
+            .expect("write session");
+        };
+
+        let id_legacy = "10000000-0000-4000-8000-000000000001";
+        let id_tui = "10000000-0000-4000-8000-000000000002";
+        let id_factory = "10000000-0000-4000-8000-000000000003";
+        let id_factory_console = "10000000-0000-4000-8000-000000000004";
+        let id_worker = "10000000-0000-4000-8000-000000000005";
+        let id_subagent = "10000000-0000-4000-8000-000000000006";
+        let id_restart = "10000000-0000-4000-8000-000000000007";
+        let id_other_tui = "10000000-0000-4000-8000-000000000008";
+
+        write_raw(
+            "legacy.json",
+            json!({
+                "id": id_legacy,
+                "updated_ms": 1_000_000u64,
+                "workspace_root": &root,
+                "title": "Legacy in-root",
+                "messages": []
+            }),
+        );
+        write_raw(
+            "tui.json",
+            json!({
+                "id": id_tui,
+                "updated_ms": 2_000_000u64,
+                "client_type": "tui",
+                "workspace_root": &worktree,
+                "title": "TUI in-root worktree",
+                "messages": []
+            }),
+        );
+        write_raw(
+            "factory.json",
+            json!({
+                "id": id_factory,
+                "updated_ms": 3_000_000u64,
+                "client_type": "factory",
+                "workspace_root": &root,
+                "title": "Factory session",
+                "messages": []
+            }),
+        );
+        write_raw(
+            "factory-console.json",
+            json!({
+                "id": id_factory_console,
+                "updated_ms": 4_000_000u64,
+                "client_type": "factory-console",
+                "workspace_root": &root,
+                "title": "Factory console session",
+                "messages": []
+            }),
+        );
+        write_raw(
+            "worker.json",
+            json!({
+                "id": id_worker,
+                "updated_ms": 5_000_000u64,
+                "client_type": "agentsworld/worker",
+                "workspace_root": &root,
+                "title": "Worker session",
+                "messages": []
+            }),
+        );
+        write_raw(
+            "subagent.json",
+            json!({
+                "id": id_subagent,
+                "updated_ms": 6_000_000u64,
+                "client_type": "ocean-subagent",
+                "workspace_root": &root,
+                "title": "Subagent session",
+                "messages": []
+            }),
+        );
+        write_raw(
+            "restart.json",
+            json!({
+                "id": id_restart,
+                "updated_ms": 7_000_000u64,
+                "client_type": "ocean-daemon-restart",
+                "workspace_root": &root,
+                "title": "Restart session",
+                "messages": []
+            }),
+        );
+        write_raw(
+            "bad-id.json",
+            json!({
+                "id": "not-a-uuid",
+                "updated_ms": 8_000_000u64,
+                "client_type": "tui",
+                "workspace_root": &root,
+                "title": "Bad id session",
+                "messages": []
+            }),
+        );
+        write_raw(
+            "other-tui.json",
+            json!({
+                "id": id_other_tui,
+                "updated_ms": 9_000_000u64,
+                "client_type": "tui",
+                "workspace_root": &other_workspace,
+                "title": "Other workspace TUI",
+                "messages": []
+            }),
+        );
+
+        let interactive = discover_for_resume_in(&root, &base, false);
+        assert!(!interactive.fell_back_global);
+        let interactive_ids: Vec<&str> =
+            interactive.sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(interactive_ids, vec![id_tui, id_legacy]);
+        assert_eq!(interactive.sessions[0].worktree, "trees/feature");
+        assert_eq!(interactive.sessions[1].worktree, "main");
+
+        let all = discover_for_resume_in(&root, &base, true);
+        assert!(!all.fell_back_global);
+        let all_ids: Vec<&str> = all.sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            all_ids,
+            vec![
+                id_restart,
+                id_subagent,
+                id_worker,
+                id_factory_console,
+                id_factory,
+                id_tui,
+                id_legacy,
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn discover_for_resume_in_falls_back_to_other_workspaces_when_root_has_no_matches() {
+        let base = resolver_fixture("resume-fallback");
+        let factory_only_root = base.join("factory-only");
+        let empty_root = base.join("empty-root");
+        let other_a = base.join("other-a");
+        let other_b = base.join("other-b");
+        for dir in [&factory_only_root, &empty_root, &other_a, &other_b] {
+            fs::create_dir_all(dir).expect("create workspace fixture");
+        }
+
+        let write_raw = |file: &str, value: serde_json::Value| {
+            fs::write(
+                base.join("bucket").join(file),
+                serde_json::to_vec(&value).expect("encode session"),
+            )
+            .expect("write session");
+        };
+
+        let id_root_factory = "20000000-0000-4000-8000-000000000001";
+        let id_other_older = "20000000-0000-4000-8000-000000000002";
+        let id_other_newer = "20000000-0000-4000-8000-000000000003";
+        let id_other_factory = "20000000-0000-4000-8000-000000000004";
+
+        write_raw(
+            "root-factory.json",
+            json!({
+                "id": id_root_factory,
+                "updated_ms": 5_000_000u64,
+                "client_type": "factory",
+                "workspace_root": &factory_only_root,
+                "title": "Only factory in root",
+                "messages": []
+            }),
+        );
+        write_raw(
+            "other-older.json",
+            json!({
+                "id": id_other_older,
+                "updated_ms": 2_000_000u64,
+                "client_type": "tui",
+                "workspace_root": &other_a,
+                "title": "Older other TUI",
+                "messages": []
+            }),
+        );
+        write_raw(
+            "other-newer.json",
+            json!({
+                "id": id_other_newer,
+                "updated_ms": 6_000_000u64,
+                "client_type": "tui",
+                "workspace_root": &other_b,
+                "title": "Newer other TUI",
+                "messages": []
+            }),
+        );
+        write_raw(
+            "other-factory.json",
+            json!({
+                "id": id_other_factory,
+                "updated_ms": 7_000_000u64,
+                "client_type": "factory",
+                "workspace_root": &other_b,
+                "title": "Other factory session",
+                "messages": []
+            }),
+        );
+        write_raw(
+            "other-bad-id.json",
+            json!({
+                "id": "not-a-uuid",
+                "updated_ms": 8_000_000u64,
+                "client_type": "tui",
+                "workspace_root": &other_b,
+                "title": "Other bad id",
+                "messages": []
+            }),
+        );
+
+        let from_factory_only = discover_for_resume_in(&factory_only_root, &base, false);
+        assert!(from_factory_only.fell_back_global);
+        let factory_only_ids: Vec<&str> = from_factory_only
+            .sessions
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(factory_only_ids, vec![id_other_newer, id_other_older]);
+        assert_eq!(
+            from_factory_only.sessions[0].client_type.as_deref(),
+            Some("tui")
+        );
+
+        let from_empty = discover_for_resume_in(&empty_root, &base, false);
+        assert!(from_empty.fell_back_global);
+        let empty_ids: Vec<&str> = from_empty.sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(empty_ids, vec![id_other_newer, id_other_older]);
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
