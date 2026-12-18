@@ -589,4 +589,58 @@ mod tests {
             "the relay left the upstream request running after the client left"
         );
     }
+
+    #[test]
+    fn provider_from_wire_resolves_known_and_rejects_unknown_names() {
+        for provider in WIRE_PROVIDERS {
+            assert_eq!(
+                provider_from_wire(provider.as_str()),
+                Some(provider.clone()),
+                "wire provider {:?} must round-trip",
+                provider.as_str()
+            );
+        }
+        for (wire, expected) in [
+            ("deepseek", ProviderId::DeepSeek),
+            ("openai", ProviderId::OpenAi),
+            ("openai-codex", ProviderId::OpenAiCodex),
+            ("openai-chatgpt", ProviderId::OpenAiChatGpt),
+            ("anthropic", ProviderId::Anthropic),
+            ("claude-code", ProviderId::ClaudeCode),
+            ("grok", ProviderId::Grok),
+            ("cursor", ProviderId::Cursor),
+            ("antigravity", ProviderId::Antigravity),
+        ] {
+            assert_eq!(provider_from_wire(wire), Some(expected), "wire={wire:?}");
+        }
+        for unknown in [
+            "",
+            "no-such-provider",
+            "DeepSeek",
+            " deepseek ",
+            "ocean-hub",
+            "native-cli",
+        ] {
+            assert_eq!(provider_from_wire(unknown), None, "unknown={unknown:?}");
+        }
+    }
+
+    #[test]
+    fn oauth_blocks_returns_provider_refresh_blocks() {
+        assert_eq!(
+            oauth_blocks(ProviderId::ClaudeCode),
+            &["claude-code", "anthropic-oauth"]
+        );
+        assert_eq!(oauth_blocks(ProviderId::OpenAiChatGpt), &["openai-chatgpt"]);
+        for provider in WIRE_PROVIDERS {
+            if matches!(provider, ProviderId::ClaudeCode | ProviderId::OpenAiChatGpt) {
+                continue;
+            }
+            assert!(
+                oauth_blocks(provider.clone()).is_empty(),
+                "unexpected oauth blocks for {:?}",
+                provider
+            );
+        }
+    }
 }
