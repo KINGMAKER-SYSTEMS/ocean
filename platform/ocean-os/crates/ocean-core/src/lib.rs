@@ -1981,6 +1981,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn default_prompt_stop_reason_is_unknown() {
+        assert_eq!(default_prompt_stop_reason(), "unknown");
+    }
+
+    #[test]
+    fn is_zero_u64_distinguishes_zero_from_non_zero() {
+        assert!(is_zero_u64(&0));
+        assert!(!is_zero_u64(&1));
+        assert!(!is_zero_u64(&u64::MAX));
+    }
+
+    #[test]
+    fn mint_decision_token_is_64_lowercase_hex_and_unique() {
+        let first = mint_decision_token();
+        let second = mint_decision_token();
+        for token in [&first, &second] {
+            assert_eq!(token.len(), 64);
+            assert!(token
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        }
+        assert_ne!(first, second);
+    }
+
+    #[test]
     fn decision_token_rejects_zero_padding_that_aliases_the_length_xor() {
         // The length XOR used to be truncated to u8, so a presented token that
         // is the expected token plus 256 NUL bytes folded to a zero difference.

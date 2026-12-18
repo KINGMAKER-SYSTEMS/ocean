@@ -599,4 +599,244 @@ mod tests {
             PlanOutcome::Continue(ReviewAction::ChallengeLeader { .. })
         ));
     }
+
+    /// Assess a field of two single-stance proposals (authors 10 and 20) with
+    /// every roster credential registered.
+    fn two_proposal_assessment(
+        config: SequentialEvidenceConfig,
+        roster: &[ReviewerCredential],
+    ) -> QuorumAssessment {
+        let mut eng = engine(config, 60_000);
+        for reviewer in roster {
+            eng.register_reviewer(reviewer.clone());
+        }
+        eng.propose(uid(1), uid(10), 0);
+        eng.propose(uid(2), uid(20), 0);
+        eng.assessment(0).unwrap()
+    }
+
+    fn roster_of(
+        config: SequentialEvidenceConfig,
+        members: &[(u8, &str)],
+    ) -> Vec<ReviewerCredential> {
+        members
+            .iter()
+            .map(|(reviewer, group)| credential(config, uid(*reviewer), group))
+            .collect()
+    }
+
+    #[test]
+    fn first_unused_group_candidate_picks_lowest_id_in_the_unused_group() {
+        let config = SequentialEvidenceConfig::default();
+        let roster = roster_of(
+            config,
+            &[(10, "a"), (20, "b"), (31, "fresh"), (30, "fresh")],
+        );
+        let assessment = two_proposal_assessment(config, &roster);
+
+        assert_eq!(
+            first_unused_group_candidate(&assessment, &roster, &HashSet::new()),
+            Some((GroupId::Registered("fresh".into()), uid(30)))
+        );
+    }
+
+    #[test]
+    fn first_unused_group_candidate_skips_live_authors_and_exhausted_groups() {
+        let config = SequentialEvidenceConfig::default();
+        let roster = roster_of(
+            config,
+            &[(10, "a"), (20, "b"), (30, "fresh"), (31, "fresh")],
+        );
+        let assessment = two_proposal_assessment(config, &roster);
+
+        let live = HashSet::from([uid(30)]);
+        assert_eq!(
+            first_unused_group_candidate(&assessment, &roster, &live),
+            Some((GroupId::Registered("fresh".into()), uid(31)))
+        );
+
+        // Every reviewer in the only unused group already has a stance.
+        let live = HashSet::from([uid(30), uid(31)]);
+        assert_eq!(
+            first_unused_group_candidate(&assessment, &roster, &live),
+            None
+        );
+    }
+
+    #[test]
+    fn first_unused_group_candidate_ignores_groups_outside_the_roster() {
+        let config = SequentialEvidenceConfig::default();
+        let registered = roster_of(config, &[(10, "a"), (20, "b"), (30, "fresh")]);
+        let assessment = two_proposal_assessment(config, &registered);
+
+        // The engine knows group "fresh", but the caller's roster does not
+        // include any of its reviewers.
+        let roster = roster_of(config, &[(10, "a"), (20, "b")]);
+        assert_eq!(
+            first_unused_group_candidate(&assessment, &roster, &HashSet::new()),
+            None
+        );
+        assert_eq!(
+            first_unused_group_candidate(&assessment, &[], &HashSet::new()),
+            None
+        );
+    }
+
+    #[test]
+    fn first_unused_group_candidate_falls_through_to_the_next_group_with_a_reviewer() {
+        let config = SequentialEvidenceConfig::default();
+        let registered = roster_of(
+            config,
+            &[
+                (10, "a"),
+                (20, "b"),
+                (30, "alpha-fresh"),
+                (40, "beta-fresh"),
+            ],
+        );
+        let assessment = two_proposal_assessment(config, &registered);
+
+        // "alpha-fresh" sorts first but has no roster reviewer.
+        let roster = roster_of(config, &[(10, "a"), (20, "b"), (40, "beta-fresh")]);
+        assert_eq!(
+            first_unused_group_candidate(&assessment, &roster, &HashSet::new()),
+            Some((GroupId::Registered("beta-fresh".into()), uid(40)))
+        );
+    }
+
+    #[test]
+    fn oldest_leader_supporter_orders_by_time_then_author_id() {
+        let config = SequentialEvidenceConfig::default();
+        let roster = roster_of(
+            config,
+            &[(10, "a"), (11, "b"), (12, "c"), (13, "d"), (20, "e")],
+        );
+        let mut eng = engine(config, 60_000);
+        for reviewer in &roster {
+            eng.register_reviewer(reviewer.clone());
+        }
+        eng.propose(uid(1), uid(12), 200);
+        eng.propose(uid(2), uid(20), 0);
+        eng.endorse(uid(1), uid(13), None, 100);
+        eng.endorse(uid(1), uid(11), None, 100);
+        eng.endorse(uid(1), uid(10), None, 300);
+        let assessment = eng.assessment(300).unwrap();
+
+        // Oldest are 11 and 13 at t=100; the lower author id wins the tie.
+        assert_eq!(
+            oldest_leader_supporter(&assessment, &roster, uid(1)),
+            Some(uid(11))
+        );
+    }
+
+    #[test]
+    fn oldest_leader_supporter_skips_non_roster_authors_and_inhibitors() {
+        let config = SequentialEvidenceConfig::default();
+        let all = roster_of(
+            config,
+            &[(10, "a"), (11, "b"), (12, "c"), (13, "d"), (20, "e")],
+        );
+        let mut eng = engine(config, 60_000);
+        for reviewer in &all {
+            eng.register_reviewer(reviewer.clone());
+        }
+        eng.propose(uid(1), uid(10), 0);
+        eng.propose(uid(2), uid(20), 0);
+        eng.endorse(uid(1), uid(11), None, 50);
+        eng.inhibit(uid(1), uid(12), None, 10);
+        eng.endorse(uid(1), uid(13), None, 80);
+        let assessment = eng.assessment(100).unwrap();
+
+        // Roster excludes the oldest supporter (10); the inhibitor at t=10 is
+        // never a supporter, so the oldest eligible is 11.
+        let roster = roster_of(config, &[(11, "b"), (12, "c"), (13, "d")]);
+        assert_eq!(
+            oldest_leader_supporter(&assessment, &roster, uid(1)),
+            Some(uid(11))
+        );
+
+        // Only the inhibitor remains on the roster: no supporter.
+        let roster = roster_of(config, &[(12, "c")]);
+        assert_eq!(oldest_leader_supporter(&assessment, &roster, uid(1)), None);
+
+        // Empty roster, and a leader with no matching stances.
+        assert_eq!(oldest_leader_supporter(&assessment, &[], uid(1)), None);
+        assert_eq!(oldest_leader_supporter(&assessment, &all, uid(99)), None);
+    }
+
+    #[test]
+    fn challenge_candidate_requires_group_headroom() {
+        let config = SequentialEvidenceConfig::default();
+        let roster = roster_of(config, &[(10, "a"), (20, "b")]);
+        let assessment = two_proposal_assessment(config, &roster);
+
+        // Both groups sit exactly at cap after one default stance each.
+        assert_eq!(
+            challenge_candidate(&assessment, &roster, &HashSet::new()),
+            None
+        );
+        assert_eq!(challenge_candidate(&assessment, &[], &HashSet::new()), None);
+
+        // A credential whose group the engine never registered has no
+        // headroom entry and is never selected.
+        let stranger = roster_of(config, &[(50, "unregistered")]);
+        assert_eq!(
+            challenge_candidate(&assessment, &stranger, &HashSet::new()),
+            None
+        );
+    }
+
+    #[test]
+    fn challenge_candidate_prefers_non_live_then_lowest_id_among_equal_headroom() {
+        let config = SequentialEvidenceConfig::default();
+        let roster = roster_of(
+            config,
+            &[(10, "a"), (20, "b"), (31, "fresh"), (30, "fresh")],
+        );
+        let assessment = two_proposal_assessment(config, &roster);
+
+        assert_eq!(
+            challenge_candidate(&assessment, &roster, &HashSet::new()),
+            Some(uid(30))
+        );
+        // A live author is deprioritised, not removed.
+        assert_eq!(
+            challenge_candidate(&assessment, &roster, &HashSet::from([uid(30)])),
+            Some(uid(31))
+        );
+        assert_eq!(
+            challenge_candidate(&assessment, &roster, &HashSet::from([uid(30), uid(31)])),
+            Some(uid(30))
+        );
+    }
+
+    #[test]
+    fn challenge_candidate_prefers_more_headroom_but_not_over_a_non_live_reviewer() {
+        let config = SequentialEvidenceConfig::default();
+        let roster = roster_of(
+            config,
+            &[(10, "a"), (20, "b"), (30, "partial"), (40, "silent")],
+        );
+        let mut eng = engine(config, 60_000);
+        for reviewer in &roster {
+            eng.register_reviewer(reviewer.clone());
+        }
+        eng.propose(uid(1), uid(10), 0);
+        eng.propose(uid(2), uid(20), 0);
+        // "partial" holds half a default stance: some headroom remains, but
+        // less than the silent group's full cap.
+        eng.endorse(uid(1), uid(30), Some(0.5), 0);
+        let assessment = eng.assessment(0).unwrap();
+
+        // Silent group has more headroom, despite the larger reviewer id.
+        assert_eq!(
+            challenge_candidate(&assessment, &roster, &HashSet::new()),
+            Some(uid(40))
+        );
+        // The silent reviewer holding a live stance loses to the non-live one.
+        assert_eq!(
+            challenge_candidate(&assessment, &roster, &HashSet::from([uid(40)])),
+            Some(uid(30))
+        );
+    }
 }
