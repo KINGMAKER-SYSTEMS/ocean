@@ -572,7 +572,12 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   processes spawned by the TUI (`pty.rs`, `daemon_boot.rs`, `herdr.rs`,
   `git.rs`), never expose the token in logs/debug output, and keep unit tests
   disabled under `#[cfg(test)]` so `cargo test` never overwrites an operator's
-  live pane record. Verify: `cargo test -p ocean-tui shell::resume` and
+  live pane record. A clean exit (`App::run` returns `Ok`) with a session bound
+  prints one `Resume this chat: …` line on the primary screen after the
+  alternate screen is restored. `format_resume_line` joins `build_argv`, so
+  the line matches the OSC command (`--url` only when the daemon URL is not
+  `http://127.0.0.1:4780`). No bound session, an error return, or a panic
+  prints nothing. Verify: `cargo test -p ocean-tui shell::resume` and
   `cargo test -p ocean-tui osc_7577`.
 
 ## Verification
