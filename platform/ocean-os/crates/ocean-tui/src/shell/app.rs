@@ -853,6 +853,8 @@ pub struct App {
     /// Last applied discovery searched outside this workspace.
     resume_fallback_global: bool,
     resume_sel: usize,
+    /// Type-to-filter query. Empty matches every loaded session.
+    resume_query: String,
     resume_sessions: Vec<crate::shell::sessions::Session>,
     resume_hit: Vec<(Rect, usize)>,
 }
@@ -1048,6 +1050,7 @@ impl App {
             resume_show_all: false,
             resume_fallback_global: false,
             resume_sel: 0,
+            resume_query: String::new(),
             resume_sessions: Vec::new(),
             resume_hit: Vec::new(),
         };
@@ -1519,6 +1522,14 @@ impl App {
             match evt {
                 CrosstermEvent::Key(k) => self.resume_key(k),
                 CrosstermEvent::Mouse(m) => self.resume_mouse(m),
+                // Keep the paste in the filter. Control characters are dropped
+                // so a multiline paste cannot leak into the composer.
+                CrosstermEvent::Paste(text) => {
+                    for c in text.chars().filter(|c| !c.is_control()) {
+                        self.resume_query.push(c);
+                    }
+                    self.resume_sel = 0;
+                }
                 _ => {}
             }
             return;
@@ -3424,9 +3435,8 @@ impl App {
                     self.resume_fallback_global = *fell_back_global;
                     if self.resume_open {
                         self.resume_sessions = sessions.clone();
-                        self.resume_sel = self
-                            .resume_sel
-                            .min(self.resume_sessions.len().saturating_sub(1));
+                        let visible = self.resume_filtered().len();
+                        self.resume_sel = self.resume_sel.min(visible.saturating_sub(1));
                     }
                 }
             }
@@ -4042,6 +4052,7 @@ impl App {
             }
             // `/memory`: open the retained-memory browser and fetch the store
             // off-thread (read-only). Overlay shows "loading…" until it lands.
+            Action::OpenResume => self.open_resume_picker(),
             Action::OpenMemory => {
                 self.memory_open = true;
                 self.memory_loading = true;
@@ -5159,6 +5170,7 @@ impl App {
 
     fn open_resume_picker(&mut self) {
         self.resume_sel = 0;
+        self.resume_query.clear();
         self.resume_show_all = false;
         self.resume_fallback_global = false;
         self.resume_sessions.clear();
@@ -5190,37 +5202,64 @@ impl App {
         });
     }
 
+    /// Sessions matching `resume_query` (title, cwd, or id prefix), in load order.
+    fn resume_filtered(&self) -> Vec<&crate::shell::sessions::Session> {
+        self.resume_sessions
+            .iter()
+            .filter(|session| {
+                crate::shell::sessions::matches_resume_query(session, &self.resume_query)
+            })
+            .collect()
+    }
+
     fn resume_key(&mut self, k: crossterm::event::KeyEvent) {
+        let n = self.resume_filtered().len();
         match k.code {
-            KeyCode::Esc | KeyCode::Char('q') => self.resume_open = false,
-            KeyCode::Up | KeyCode::Char('k') => self.resume_sel = self.resume_sel.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => {
-                if !self.resume_sessions.is_empty() {
-                    self.resume_sel = (self.resume_sel + 1).min(self.resume_sessions.len() - 1);
+            KeyCode::Esc => {
+                if self.resume_query.is_empty() {
+                    self.resume_open = false;
+                } else {
+                    self.resume_query.clear();
+                    self.resume_sel = 0;
                 }
             }
-            KeyCode::Enter | KeyCode::Char(' ') => self.resume_apply(),
-            // Unmodified `a` stays free for a later type-to-filter.
+            KeyCode::Up => self.resume_sel = self.resume_sel.saturating_sub(1),
+            KeyCode::Down => {
+                if n > 0 {
+                    self.resume_sel = (self.resume_sel + 1).min(n - 1);
+                }
+            }
+            KeyCode::Enter => self.resume_apply(),
             KeyCode::Char('a') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.resume_show_all = !self.resume_show_all;
                 self.resume_sel = 0;
                 self.request_resume_sessions();
             }
-            KeyCode::Char('r')
-                if k.modifiers.is_empty() || k.modifiers.contains(KeyModifiers::CONTROL) =>
-            {
+            KeyCode::Char('r') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.request_resume_sessions();
+            }
+            KeyCode::Backspace => {
+                self.resume_query.pop();
+                self.resume_sel = 0;
+            }
+            KeyCode::Char(c)
+                if !k.modifiers.contains(KeyModifiers::CONTROL)
+                    && !k.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                self.resume_query.push(c);
+                self.resume_sel = 0;
             }
             _ => {}
         }
     }
 
     fn resume_mouse(&mut self, m: crossterm::event::MouseEvent) {
+        let n = self.resume_filtered().len();
         match m.kind {
             MouseEventKind::ScrollUp => self.resume_sel = self.resume_sel.saturating_sub(1),
             MouseEventKind::ScrollDown => {
-                if !self.resume_sessions.is_empty() {
-                    self.resume_sel = (self.resume_sel + 1).min(self.resume_sessions.len() - 1);
+                if n > 0 {
+                    self.resume_sel = (self.resume_sel + 1).min(n - 1);
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
@@ -5240,7 +5279,11 @@ impl App {
     }
 
     fn resume_apply(&mut self) {
-        let Some(session) = self.resume_sessions.get(self.resume_sel).cloned() else {
+        let Some(session) = self
+            .resume_filtered()
+            .get(self.resume_sel)
+            .map(|session| (*session).clone())
+        else {
             return;
         };
         let Ok(id) = uuid::Uuid::parse_str(&session.id) else {
@@ -7027,75 +7070,114 @@ impl App {
             return;
         }
 
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(" filter ", Style::default().fg(theme::COMMENT)),
+                Span::styled(
+                    format!("{}{}", self.resume_query, g("▏", "_")),
+                    Style::default().fg(theme::FG),
+                ),
+            ]))
+            .style(Style::default().bg(theme::BG_HL)),
+            Rect::new(inner.x, inner.y, inner.width, 1),
+        );
+        let list_top = inner.y + 1;
         if self.resume_sessions.is_empty() {
-            let message = if self.resume_loading {
-                " loading sessions… "
-            } else if self.resume_fallback_global {
-                " no resumable Ocean sessions "
-            } else {
-                " no resumable Ocean sessions in this workspace "
-            };
-            frame.render_widget(
-                Paragraph::new(Span::styled(
-                    truncate_cells(message, inner.width as usize),
-                    Style::default().fg(theme::COMMENT),
-                ))
-                .style(Style::default().bg(theme::SLATE)),
-                Rect::new(inner.x, inner.y, inner.width, 1),
-            );
-        } else {
-            let visible = inner.height.saturating_sub(1) as usize;
-            let start =
-                selection_window_start(self.resume_sel, self.resume_sessions.len(), visible);
-            let home = Self::home_dir();
-            for (slot, (index, session)) in self
-                .resume_sessions
-                .iter()
-                .enumerate()
-                .skip(start)
-                .take(visible)
-                .enumerate()
-            {
-                let selected = index == self.resume_sel;
-                let marker = if selected { g("▎", ">") } else { " " };
-                let title = sanitize_line(&session.title);
-                let cwd = sanitize_line(&crate::shell::sessions::short_cwd(
-                    &session.cwd,
-                    Some(home.as_path()),
-                ));
-                let age = sanitize_line(&crate::shell::sessions::ago(session.mtime));
-                // Title stays first so a narrow terminal still shows it after truncation.
-                let label = truncate_cells(
-                    &format!("{marker} {title}  {cwd}  {age}"),
-                    inner.width as usize,
-                );
-                let rect = Rect::new(inner.x, inner.y + slot as u16, inner.width, 1);
+            if inner.height >= 2 {
+                let message = if self.resume_loading {
+                    " loading sessions… "
+                } else if self.resume_fallback_global {
+                    " no resumable Ocean sessions "
+                } else {
+                    " no resumable Ocean sessions in this workspace "
+                };
                 frame.render_widget(
                     Paragraph::new(Span::styled(
-                        label,
-                        Style::default()
-                            .fg(if selected { theme::FG } else { theme::COMMENT })
-                            .add_modifier(if selected {
-                                Modifier::BOLD
-                            } else {
-                                Modifier::empty()
-                            }),
+                        truncate_cells(message, inner.width as usize),
+                        Style::default().fg(theme::COMMENT),
                     ))
-                    .style(Style::default().bg(if selected {
-                        theme::BG_HL
-                    } else {
-                        theme::SLATE
-                    })),
-                    rect,
+                    .style(Style::default().bg(theme::SLATE)),
+                    Rect::new(inner.x, list_top, inner.width, 1),
                 );
-                self.resume_hit.push((rect, index));
+            }
+        } else {
+            let visible = inner.height.saturating_sub(2) as usize;
+            // Own the painted rows before touching `resume_hit`. `resume_filtered`
+            // borrows `self`, so the hit list cannot be filled inside that loop.
+            let rows: Vec<(usize, String, String, String)> = {
+                let filtered = self.resume_filtered();
+                if filtered.is_empty() || visible == 0 {
+                    Vec::new()
+                } else {
+                    let start = selection_window_start(self.resume_sel, filtered.len(), visible);
+                    let home = Self::home_dir();
+                    filtered
+                        .iter()
+                        .enumerate()
+                        .skip(start)
+                        .take(visible)
+                        .map(|(index, session)| {
+                            (
+                                index,
+                                sanitize_line(&session.title),
+                                sanitize_line(&crate::shell::sessions::short_cwd(
+                                    &session.cwd,
+                                    Some(home.as_path()),
+                                )),
+                                sanitize_line(&crate::shell::sessions::ago(session.mtime)),
+                            )
+                        })
+                        .collect()
+                }
+            };
+            if rows.is_empty() && self.resume_filtered().is_empty() {
+                if inner.height >= 2 {
+                    frame.render_widget(
+                        Paragraph::new(Span::styled(
+                            truncate_cells(" no matching sessions ", inner.width as usize),
+                            Style::default().fg(theme::COMMENT),
+                        ))
+                        .style(Style::default().bg(theme::SLATE)),
+                        Rect::new(inner.x, list_top, inner.width, 1),
+                    );
+                }
+            } else {
+                for (slot, (index, title, cwd, age)) in rows.into_iter().enumerate() {
+                    let selected = index == self.resume_sel;
+                    let marker = if selected { g("▎", ">") } else { " " };
+                    // Title stays first so a narrow terminal still shows it after truncation.
+                    let label = truncate_cells(
+                        &format!("{marker} {title}  {cwd}  {age}"),
+                        inner.width as usize,
+                    );
+                    let rect = Rect::new(inner.x, list_top + slot as u16, inner.width, 1);
+                    frame.render_widget(
+                        Paragraph::new(Span::styled(
+                            label,
+                            Style::default()
+                                .fg(if selected { theme::FG } else { theme::COMMENT })
+                                .add_modifier(if selected {
+                                    Modifier::BOLD
+                                } else {
+                                    Modifier::empty()
+                                }),
+                        ))
+                        .style(Style::default().bg(if selected {
+                            theme::BG_HL
+                        } else {
+                            theme::SLATE
+                        })),
+                        rect,
+                    );
+                    self.resume_hit.push((rect, index));
+                }
             }
         }
         let footer_y = inner.y + inner.height.saturating_sub(1);
         let hint = if self.resume_show_all {
-            " ↑↓ select · enter resume · r refresh · ^a interactive · esc back "
+            " ↑↓ select · enter resume · ^r refresh · ^a interactive · esc back "
         } else {
-            " ↑↓ select · enter resume · r refresh · ^a all · esc back "
+            " ↑↓ select · enter resume · ^r refresh · ^a all · esc back "
         };
         frame.render_widget(
             Paragraph::new(Span::styled(hint, Style::default().fg(theme::COMMENT)))
@@ -11529,6 +11611,210 @@ mod tests {
         let empty = render_app_to_string(&mut app, 96, 24);
         assert!(empty.contains("no resumable Ocean sessions"), "{empty}");
         assert!(!empty.contains("in this workspace"), "{empty}");
+    }
+
+    fn resume_type(app: &mut App, text: &str) {
+        for c in text.chars() {
+            app.resume_key(crossterm::event::KeyEvent::new(
+                KeyCode::Char(c),
+                KeyModifiers::NONE,
+            ));
+        }
+    }
+
+    fn filter_resume_session(id: &str, title: &str, cwd: &str) -> crate::shell::sessions::Session {
+        let mut session = resumable_session(1, title);
+        session.id = id.to_string();
+        session.cwd = PathBuf::from(cwd);
+        session
+    }
+
+    fn filtered_titles(app: &App) -> Vec<String> {
+        app.resume_filtered()
+            .iter()
+            .map(|session| session.title.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn open_resume_action_opens_the_picker() {
+        let mut app = offline_app();
+        app.resume_query = "stale".into();
+        app.resume_show_all = true;
+        app.dispatch(Action::OpenResume);
+        assert!(app.resume_open);
+        assert!(app.resume_query.is_empty());
+        assert!(!app.resume_show_all);
+        assert_eq!(app.resume_sel, 0);
+    }
+
+    #[tokio::test]
+    async fn resume_type_to_filter_narrows_rows_and_resumes_the_match() {
+        let mut app = offline_app();
+        app.resume_open = true;
+        let alpha = filter_resume_session(
+            "11111111-1111-4111-8111-111111111111",
+            "alpha notes",
+            "/tmp/alpha-cwd",
+        );
+        let beta_id = "22222222-2222-4222-8222-222222222222";
+        let beta = filter_resume_session(beta_id, "other work", "/tmp/src/cwd-filter");
+        let gamma = filter_resume_session(
+            "33333333-3333-4333-8333-333333333333",
+            "gamma plan",
+            "/tmp/gamma-cwd",
+        );
+        app.resume_sel = 9;
+        app.resume_query = "alpha".into();
+        app.dispatch(Action::ResumeSessionsLoaded {
+            workspace_root: app.workspace_root.clone(),
+            include_all: false,
+            fell_back_global: false,
+            sessions: vec![alpha.clone(), beta.clone(), gamma.clone()],
+        });
+        assert_eq!(app.resume_sel, 0, "selection clamps to the filtered list");
+        assert_eq!(filtered_titles(&app), vec!["alpha notes".to_string()]);
+
+        app.resume_query.clear();
+        resume_type(&mut app, "a");
+        assert!(
+            !app.resume_show_all,
+            "plain a filters and does not toggle show-all"
+        );
+        assert_eq!(app.resume_query, "a");
+        assert_eq!(
+            filtered_titles(&app),
+            vec!["alpha notes".to_string(), "gamma plan".to_string()]
+        );
+        app.resume_key(crossterm::event::KeyEvent::new(
+            KeyCode::Down,
+            KeyModifiers::NONE,
+        ));
+        assert_eq!(app.resume_sel, 1);
+        app.resume_key(crossterm::event::KeyEvent::new(
+            KeyCode::Down,
+            KeyModifiers::NONE,
+        ));
+        assert_eq!(app.resume_sel, 1, "down stops on the last filtered row");
+        app.resume_mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.resume_sel, 0);
+
+        resume_type(&mut app, "lpha");
+        assert_eq!(app.resume_query, "alpha");
+        assert_eq!(filtered_titles(&app), vec!["alpha notes".to_string()]);
+        for _ in 0..4 {
+            app.resume_key(crossterm::event::KeyEvent::new(
+                KeyCode::Backspace,
+                KeyModifiers::NONE,
+            ));
+        }
+        assert_eq!(app.resume_query, "a");
+        assert_eq!(
+            filtered_titles(&app),
+            vec!["alpha notes".to_string(), "gamma plan".to_string()],
+            "backspace widens the filtered rows"
+        );
+
+        app.resume_key(crossterm::event::KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        ));
+        assert!(app.resume_query.is_empty());
+        assert!(app.resume_open, "esc clears a query before closing");
+        assert_eq!(filtered_titles(&app).len(), 3);
+
+        resume_type(&mut app, "cwd-filter");
+        assert_eq!(filtered_titles(&app), vec!["other work".to_string()]);
+        app.resume_key(crossterm::event::KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        ));
+        resume_type(&mut app, "2222");
+        assert_eq!(
+            filtered_titles(&app),
+            vec!["other work".to_string()],
+            "id prefix matches, a mid-id fragment would not"
+        );
+
+        let query_before = app.resume_query.clone();
+        app.resume_key(crossterm::event::KeyEvent::new(
+            KeyCode::Char('r'),
+            KeyModifiers::CONTROL,
+        ));
+        assert_eq!(
+            app.resume_query, query_before,
+            "ctrl+r refreshes, it does not type"
+        );
+        assert!(app.resume_loading);
+        app.resume_key(crossterm::event::KeyEvent::new(
+            KeyCode::Char('a'),
+            KeyModifiers::CONTROL,
+        ));
+        assert!(app.resume_show_all);
+        assert_eq!(app.resume_query, query_before);
+        assert_eq!(app.resume_sel, 0);
+
+        app.resume_query = "zzzz-nope".into();
+        let none = render_app_to_string(&mut app, 96, 24);
+        assert!(none.contains("no matching sessions"), "{none}");
+        assert!(none.contains("zzzz-nope"), "{none}");
+        assert!(app.resume_hit.is_empty());
+
+        app.resume_show_all = false;
+        app.resume_query = "cwd-filter".into();
+        app.resume_sel = 0;
+        let screen = render_app_to_string(&mut app, 96, 24);
+        assert!(screen.contains("other work"), "{screen}");
+        assert!(!screen.contains("alpha notes"), "{screen}");
+        let row = app
+            .resume_hit
+            .iter()
+            .find(|(_, index)| *index == 0)
+            .expect("filtered row")
+            .0;
+        let want = AgentSessionId(uuid::Uuid::parse_str(beta_id).unwrap());
+        app.on_crossterm(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            row.x + 1,
+            row.y,
+        ));
+        assert!(!app.resume_open);
+        assert_eq!(app.session_id, Some(want));
+
+        app.resume_open = true;
+        app.resume_sessions = vec![alpha, beta, gamma];
+        app.resume_query = "2222".into();
+        app.resume_sel = 0;
+        app.resume_key(crossterm::event::KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        ));
+        assert!(!app.resume_open);
+        assert_eq!(app.session_id, Some(want));
+
+        app.resume_open = true;
+        app.resume_query.clear();
+        app.on_crossterm(CrosstermEvent::Paste("/mod\n".into()));
+        assert!(
+            !app.chat.wants_tab(),
+            "paste must not leak into the composer"
+        );
+        assert_eq!(app.resume_query, "/mod");
+        app.resume_key(crossterm::event::KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        ));
+        assert!(app.resume_query.is_empty() && app.resume_open);
+        app.resume_key(crossterm::event::KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        ));
+        assert!(!app.resume_open);
     }
 
     #[test]
