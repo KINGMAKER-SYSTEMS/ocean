@@ -545,6 +545,18 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   an official agent source. The distributable launcher is owned by the standalone
   [`Risingtides-dev/ocean-herdr`](https://github.com/Risingtides-dev/ocean-herdr)
   repository.
+- Program Resume Protocol / OSC 7577 (`shell/resume.rs`) reports Ocean's active
+  resume command (`ocean` or `ocean --session <uuid>`, plus `--url <url>` when
+  non-default) and active workspace `cwd`, signed with `OSC7577_TOKEN`
+  (SHA-256 over `<body_without_mac>:<token>`), whenever the TUI starts, binds
+  or switches sessions, runs `/new`, or changes directories via `/cd`. Emit
+  `clear=1` only on an explicit operator quit (`Ctrl-Q` or `/quit`), never on
+  SIGHUP, SIGTERM, terminal EOF, or panic. Strip `OSC7577_TOKEN` from child
+  processes spawned by the TUI (`pty.rs`, `daemon_boot.rs`, `herdr.rs`,
+  `git.rs`), never expose the token in logs/debug output, and keep unit tests
+  disabled under `#[cfg(test)]` so `cargo test` never overwrites an operator's
+  live pane record. Verify: `cargo test -p ocean-tui shell::resume` and
+  `cargo test -p ocean-tui osc_7577`.
 
 ## Verification
 
