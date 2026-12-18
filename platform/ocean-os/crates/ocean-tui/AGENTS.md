@@ -128,8 +128,12 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   returns the newest record whose `client_type` is exactly `tui` and whose
   `workspace_root` (or `cwd`) falls under the project root, otherwise the
   newest TUI session in the store. Any other `client_type`, including a
-  missing field, stays out of that selection. The resolver stays
-  `#[allow(dead_code)]` until the `--continue` flag calls it. `CLIENT_TAGS` mirrors every
+  missing field, stays out of that selection. `ocean --continue` / `-c`
+  (conflicting with `--session` / `OCEAN_SESSION`) calls `latest_interactive`
+  from `shell::run`, resumes the match via `resume_initial_session`, or falls
+  back to the normal startup chooser (`launch_open = true`) with an ephemeral
+  bottom-row notice (`"no previous interactive session found"`) set after the
+  splash via `App::set_notice`. `CLIENT_TAGS` mirrors every
   flag `ocean-agent`'s `surface_flag` emits (including `TAURI` for
   desktop-app turns); add a tag there when the taxonomy grows, or rail titles
   and resumed history leak the raw tag. `discover` filters through
