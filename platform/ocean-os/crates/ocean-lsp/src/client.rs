@@ -727,6 +727,52 @@ pub fn known_extensions() -> &'static HashSet<&'static str> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn language_id_maps_every_extension_arm() {
+        let cases = [
+            ("a.rs", "rust"),
+            ("a.ts", "typescript"),
+            ("a.mts", "typescript"),
+            ("a.cts", "typescript"),
+            ("a.tsx", "typescriptreact"),
+            ("a.js", "javascript"),
+            ("a.mjs", "javascript"),
+            ("a.cjs", "javascript"),
+            ("a.jsx", "javascriptreact"),
+            ("a.py", "python"),
+            ("a.go", "go"),
+            ("a.json", "json"),
+            ("a.toml", "toml"),
+            ("a.md", "markdown"),
+            ("src/dir.d/lib.rs", "rust"),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(language_id(Path::new(path)), expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn language_id_falls_back_to_plaintext() {
+        for path in ["Makefile", "a.txt", "a.unknown", "a.", "a.RS", "a.Ts"] {
+            assert_eq!(language_id(Path::new(path)), "plaintext", "{path}");
+        }
+    }
+
+    #[test]
+    fn known_extensions_lists_routed_language_server_extensions() {
+        let exts = known_extensions();
+        let expected = [
+            "rs", "ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs", "py", "go",
+        ];
+        for ext in expected {
+            assert!(exts.contains(ext), "missing {ext}");
+        }
+        assert_eq!(exts.len(), expected.len());
+        for ext in ["json", "toml", "md"] {
+            assert!(!exts.contains(ext), "unexpected {ext}");
+        }
+    }
+
     #[tokio::test]
     async fn terminal_cleanup_before_task_registration_aborts_late_task() {
         let lifecycle = Lifecycle {
