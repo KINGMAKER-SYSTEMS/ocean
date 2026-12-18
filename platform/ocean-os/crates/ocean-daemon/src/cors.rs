@@ -303,4 +303,73 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn is_trusted_origin_str_checks_builtin_extra_and_untrusted_origins() {
+        let extra = vec![
+            "https://ocean.example.com".to_string(),
+            "https://tunnel.test".to_string(),
+        ];
+
+        // Built-in trusted origins work even with an empty extra allowlist.
+        for trusted in [
+            "http://localhost",
+            "http://localhost:8080",
+            "https://localhost:3000",
+            "http://127.0.0.1",
+            "http://127.0.0.1:4780",
+            "https://127.0.0.1:8790",
+            "http://[::1]",
+            "https://[::1]:8080",
+            "chrome-extension://abcdefghijklmnop",
+            "chrome-extension://",
+            "tauri://localhost",
+            "https://tauri.localhost",
+        ] {
+            assert!(
+                is_trusted_origin_str(trusted, &[]),
+                "built-in origin {trusted:?} must be trusted"
+            );
+        }
+
+        // Extra allowlisted origins match exact and ASCII case-insensitively.
+        for allowed in [
+            "https://ocean.example.com",
+            "HTTPS://OCEAN.EXAMPLE.COM",
+            "https://tunnel.test",
+            "https://Tunnel.Test",
+        ] {
+            assert!(
+                is_trusted_origin_str(allowed, &extra),
+                "allowlisted origin {allowed:?} must be trusted"
+            );
+            assert!(
+                !is_trusted_origin_str(allowed, &[]),
+                "origin {allowed:?} must not be trusted without extra allowlist"
+            );
+        }
+
+        // Untrusted and malformed origins are rejected.
+        for untrusted in [
+            "",
+            "null",
+            "not a url",
+            "https://evil.com",
+            "http://localhost.evil.com",
+            "http://127.0.0.1.evil.com",
+            "http://[::1]evil",
+            "ws://localhost:8080",
+            "chrome-extension:",
+            "http://tauri.localhost",
+            "tauri://localhost:8080",
+            "tauri://evil",
+            "http://ocean.example.com",
+            "https://ocean.example.com/",
+        ] {
+            assert!(
+                !is_trusted_origin_str(untrusted, &extra),
+                "untrusted origin {untrusted:?} must be rejected"
+            );
+        }
+    }
 }

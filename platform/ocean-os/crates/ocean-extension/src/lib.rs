@@ -956,4 +956,92 @@ mod tests {
             ));
         }
     }
+
+    #[test]
+    fn validate_service_events_accepts_empty_and_full_allowlist() {
+        assert!(validate_service_events("svc", &[]).is_ok());
+        let allowed = [
+            "daemon_started",
+            "session_started",
+            "turn_started",
+            "permission_requested",
+            "permission_resolved",
+            "tool_started",
+            "tool_finished",
+            "turn_finished",
+            "session_stopped",
+            "daemon_stopping",
+        ];
+        let events: Vec<String> = allowed.iter().map(|event| (*event).to_string()).collect();
+        assert!(validate_service_events("svc", &events).is_ok());
+    }
+
+    #[test]
+    fn validate_service_events_rejects_unknown_event() {
+        let error = validate_service_events("svc", &[String::from("turn_exploded")])
+            .expect_err("unknown event must be rejected");
+        assert!(matches!(
+            &error,
+            ExtensionManifestError::InvalidServiceEvent { service_id, value }
+                if service_id == "svc" && value == "turn_exploded"
+        ));
+    }
+
+    #[test]
+    fn validate_service_events_rejects_duplicate_event() {
+        let error = validate_service_events(
+            "svc",
+            &[String::from("turn_started"), String::from("turn_started")],
+        )
+        .expect_err("duplicate event must be rejected");
+        assert!(matches!(
+            &error,
+            ExtensionManifestError::InvalidServiceEvent { value, .. } if value == "turn_started"
+        ));
+    }
+
+    #[test]
+    fn validate_service_events_rejects_wrong_case() {
+        let error = validate_service_events("svc", &[String::from("Turn_Started")])
+            .expect_err("wrong-case event must be rejected");
+        assert!(matches!(
+            &error,
+            ExtensionManifestError::InvalidServiceEvent { value, .. } if value == "Turn_Started"
+        ));
+    }
+
+    #[test]
+    fn validate_resource_path_syntax_accepts_relative_paths() {
+        for raw in ["skills", "a/b.md", "./a"] {
+            for id in [Some("skill-id"), None] {
+                assert_eq!(
+                    validate_resource_path_syntax("skill", id, raw).unwrap(),
+                    PathBuf::from(raw),
+                    "{raw:?} with id {id:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn validate_resource_path_syntax_rejects_lexical_escapes() {
+        for raw in ["", "/etc/passwd", "../x", "a/../../b"] {
+            for id in [Some("skill-id"), None] {
+                match validate_resource_path_syntax("skill", id, raw) {
+                    Err(ExtensionManifestError::InvalidResourcePath {
+                        kind,
+                        id: reported_id,
+                        path,
+                        reason,
+                    }) => {
+                        assert_eq!(kind, "skill", "{raw:?} with id {id:?}");
+                        assert_eq!(reported_id.as_deref(), id, "{raw:?}");
+                        assert_eq!(path, PathBuf::from(raw), "{raw:?}");
+                        assert!(!reason.is_empty(), "{raw:?}");
+                    }
+                    other => panic!("expected InvalidResourcePath for {raw:?}, got {other:?}"),
+                }
+            }
+        }
+    }
 }

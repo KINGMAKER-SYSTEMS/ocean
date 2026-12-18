@@ -621,4 +621,47 @@ mod tests {
             assert_eq!(old, before);
         }
     }
+
+    #[test]
+    fn check_target_current_and_size_enforce_preview_guards() {
+        let preview = Preview {
+            id: Uuid::new_v4(),
+            path: PathBuf::from("src/lib.rs"),
+            target: PathBuf::from("/workspace/src/lib.rs"),
+            before: "fn old() {}\n".into(),
+            after: "fn new() {}\n".into(),
+            approval: None,
+        };
+
+        assert_eq!(
+            check_target(Path::new("/workspace/src/lib.rs"), &preview),
+            Ok(())
+        );
+        assert_eq!(
+            check_target(Path::new("/workspace/src/other.rs"), &preview),
+            Err("structural edit target moved; preview again".into())
+        );
+
+        assert_eq!(check_current("fn old() {}\n", &preview), Ok(()));
+        assert_eq!(
+            check_current("fn old() {}", &preview),
+            Err("stale structural preview; preview again".into())
+        );
+        assert_eq!(
+            check_current("", &preview),
+            Err("stale structural preview; preview again".into())
+        );
+
+        assert_eq!(check_size(0), Ok(()));
+        assert_eq!(check_size(PREVIEW_LIMIT - 1), Ok(()));
+        assert_eq!(check_size(PREVIEW_LIMIT), Ok(()));
+        assert_eq!(
+            check_size(PREVIEW_LIMIT + 1),
+            Err("structural result exceeds 12 KiB; narrow the query".into())
+        );
+        assert_eq!(
+            check_size(usize::MAX),
+            Err("structural result exceeds 12 KiB; narrow the query".into())
+        );
+    }
 }

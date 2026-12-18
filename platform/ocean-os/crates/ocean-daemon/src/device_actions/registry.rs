@@ -62,8 +62,6 @@ enum ArgvWord {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ArgKind {
-    /// Any string up to the length limit with no control characters.
-    Text,
     /// The whole value must match this pattern (compared by its source text).
     Pattern { source: String },
     /// Exactly one of the listed values.
@@ -82,7 +80,6 @@ impl ArgKind {
 
     fn matches(&self, value: &str) -> Result<bool, RegistryError> {
         match self {
-            Self::Text => Ok(true),
             Self::Pattern { source } => regex::Regex::new(&bounded_pattern(source)?)
                 .map(|pattern| pattern.is_match(value))
                 .map_err(|_| RegistryError::Invalid),
@@ -118,8 +115,6 @@ pub(crate) struct DeviceRegistry {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RegistryError {
-    /// The file is absent: an empty registry, not a misconfiguration.
-    Missing,
     /// Present, but not a valid registry. Nothing is loaded.
     Invalid,
 }
@@ -365,7 +360,6 @@ impl DeviceActionSpec {
     pub(super) fn argument_descriptions(&self) -> impl Iterator<Item = String> + '_ {
         self.args.iter().map(|arg| {
             let rule = match &arg.kind {
-                ArgKind::Text => "text".to_owned(),
                 ArgKind::Pattern { source } => format!("text matching /{source}/"),
                 ArgKind::Enum(values) => format!("one of {}", values.join("|")),
                 ArgKind::Int { min, max } => format!("an integer {min}..={max}"),

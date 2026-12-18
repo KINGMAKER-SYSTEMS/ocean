@@ -215,14 +215,26 @@ fn quote_remote_word(word: &str) -> String {
     quoted
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::{os::unix::fs::PermissionsExt, path::PathBuf};
 
     #[test]
     fn valid_alias_checks_length_and_ascii_characters() {
-        for alias in ["mesh-studio", "host.local", "a_b", "-host", "Node42"] {
+        // Leading dashes with only allowed characters are accepted by `valid_alias`
+        // (option injection is blocked by `--` before the alias in `ssh` argv);
+        // option forms carrying `=` or whitespace are rejected.
+        for alias in [
+            "a",
+            "mesh-studio",
+            "host.local",
+            "a_b",
+            "-host",
+            "--",
+            "Node42",
+        ] {
             assert!(valid_alias(alias), "{alias:?}");
         }
         assert!(valid_alias(&"a".repeat(255)));
@@ -230,14 +242,31 @@ mod tests {
 
         for alias in [
             "",
+            " ",
+            " host",
+            "host ",
             "-oProxyCommand=x",
+            "-p 22",
             "a b",
             "a\tb",
             "a\nb",
+            "a\rb",
             "a@b",
             "a/b",
+            "a:b",
             "a;b",
+            "a|b",
+            "a&b",
             "a$b",
+            "a`b",
+            "a(b)",
+            "a'b",
+            "a\"b",
+            "a\\b",
+            "a*b",
+            "a?b",
+            "a<b",
+            "a>b",
             "café",
         ] {
             assert!(!valid_alias(alias), "{alias:?}");
@@ -261,10 +290,20 @@ mod tests {
     #[test]
     fn quote_remote_word_preserves_empty_words_quotes_and_spaces() {
         assert_eq!(quote_remote_word(""), "''");
-        assert_eq!(quote_remote_word("a'b'c'd"), r"'a'\''b'\''c'\''d'");
+        assert_eq!(quote_remote_word("plain"), "'plain'");
+        assert_eq!(quote_remote_word("foo-bar_1.2"), "'foo-bar_1.2'");
+        assert_eq!(quote_remote_word("hello world"), "'hello world'");
         assert_eq!(quote_remote_word(" a  b "), "' a  b '");
+        assert_eq!(quote_remote_word("'"), r"''\'''");
+        assert_eq!(quote_remote_word("it's"), r"'it'\''s'");
+        assert_eq!(quote_remote_word("a'b'c'd"), r"'a'\''b'\''c'\''d'");
+        assert_eq!(
+            quote_remote_word("$HOME; echo $(id)"),
+            "'$HOME; echo $(id)'"
+        );
     }
 
+    #[cfg(unix)]
     #[test]
     fn remote_argv_round_trips_shell_words() {
         let words = ["", "space here", "'quote'", "$HOME; *", "line\nbreak", "é"];
@@ -292,6 +331,7 @@ mod tests {
         assert_eq!(actual, words);
     }
 
+    #[cfg(unix)]
     fn stub(contents: &str) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ssh-stub");
@@ -300,6 +340,7 @@ mod tests {
         (dir, path)
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn exact_arguments_exclusive_identity_and_json_output() {
         let (dir, program) = stub("#!/bin/sh\n");
@@ -364,6 +405,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn timeout_cancellation_and_single_failure() {
         let (_dir, program) = stub("#!/bin/sh\nsleep 10\n");
@@ -402,6 +444,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn output_overflow_is_drained_and_rejected() {
         let (_dir, program) = stub("#!/bin/sh\nhead -c 70000 /dev/zero\n");
