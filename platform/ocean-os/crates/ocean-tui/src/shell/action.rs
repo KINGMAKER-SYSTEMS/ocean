@@ -67,6 +67,9 @@ pub enum Action {
     Render,
     /// Quit the app.
     Quit,
+    /// `/restart` — reopen this chat on the installed ocean binary and daemon.
+    /// The run loop performs it; chat does not check busy or cancel the turn.
+    Restart,
     /// A streamed agent event arrived from the daemon SSE. Boxed — it's much
     /// larger than the other variants and rides a hot channel.
     AgentEvent(Box<AgentTurnEvent>),
