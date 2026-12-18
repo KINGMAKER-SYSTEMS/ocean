@@ -43,7 +43,9 @@ mod tree;
 mod tui;
 mod workflow_graph;
 
-use app::App;
+use std::io::{self, Write};
+
+use app::{App, CleanExit};
 use client::DaemonClient;
 use ocean_agent_sdk::AgentSessionId;
 use ocean_core::EventEnvelope;
@@ -83,6 +85,22 @@ pub fn run(
         // The OCEAN splash: hold, then slide-and-fade. Runs before the event
         // pump spawns, so its direct crossterm polling can't race the app loop.
         crate::splash::play(&mut terminal)?;
-        app.run(&mut terminal).await
+        let exit = app.run(&mut terminal).await?;
+        // `Guard` restores the primary screen on drop. A line written before
+        // that drop lands on the alternate screen and vanishes with it.
+        // `?` above returns before this print, and a panic never reaches it.
+        drop(terminal);
+        print_resume_line(&exit);
+        Ok(())
     })
+}
+
+/// Print the one-line resume command after a clean exit with a bound session.
+/// A start-menu quit has no session, so it prints nothing.
+fn print_resume_line(exit: &CleanExit) {
+    let Some(line) = resume::format_resume_line(exit.session_id, &exit.daemon_url) else {
+        return;
+    };
+    let mut out = io::stdout().lock();
+    let _ = writeln!(out, "{line}");
 }
