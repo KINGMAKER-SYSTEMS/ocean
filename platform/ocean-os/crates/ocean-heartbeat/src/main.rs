@@ -853,6 +853,59 @@ mod tests {
         ))
     }
 
+    fn routine_with_session_file(session_file: Option<PathBuf>) -> RoutineConfig {
+        RoutineConfig {
+            id: "unit".into(),
+            description: None,
+            cwd: PathBuf::from("/"),
+            client_type: default_client_type(),
+            session_file,
+            prompt: "unit".into(),
+            project_id: None,
+            timeout_seconds: default_timeout_seconds(),
+        }
+    }
+
+    #[test]
+    fn default_client_type_is_heartbeat() {
+        assert_eq!(default_client_type(), "heartbeat");
+    }
+
+    #[test]
+    fn routine_state_without_session_file_is_new() {
+        let state = routine_state(&routine_with_session_file(None));
+        assert_eq!(state.session_file, None);
+        assert_eq!(state.last_session_id, None);
+        assert_eq!(state.session_status, "new");
+    }
+
+    #[test]
+    fn routine_state_missing_or_empty_session_file_is_new() {
+        let missing = temporary_path("routine-state-missing");
+        let state = routine_state(&routine_with_session_file(Some(missing.clone())));
+        assert_eq!(state.session_file, Some(missing.display().to_string()));
+        assert_eq!(state.last_session_id, None);
+        assert_eq!(state.session_status, "new");
+
+        let empty = temporary_path("routine-state-empty");
+        fs::write(&empty, "  \n").unwrap();
+        let state = routine_state(&routine_with_session_file(Some(empty.clone())));
+        let _ = fs::remove_file(&empty);
+        assert_eq!(state.last_session_id, None);
+        assert_eq!(state.session_status, "new");
+    }
+
+    #[test]
+    fn routine_state_populated_session_file_is_linked_and_trimmed() {
+        let path = temporary_path("routine-state-linked");
+        fs::write(&path, "  session-123\n").unwrap();
+        let state = routine_state(&routine_with_session_file(Some(path.clone())));
+        let _ = fs::remove_file(&path);
+        assert_eq!(state.session_file, Some(path.display().to_string()));
+        assert_eq!(state.last_session_id.as_deref(), Some("session-123"));
+        assert_eq!(state.session_status, "linked");
+    }
+
     #[test]
     fn levenshtein_handles_basic_and_non_ascii_edits() {
         assert_eq!(levenshtein("", "abc"), 3);
