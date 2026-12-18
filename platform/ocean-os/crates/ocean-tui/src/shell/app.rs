@@ -61,7 +61,7 @@ use super::{
     event::{Event, EventHandler},
     git,
     herdr::Reporter as HerdrReporter,
-    kitty,
+    kitty, restart,
     resume::Reporter as ResumeReporter,
     status::{self, StatusData, Tone},
     theme::{self, g},
@@ -674,6 +674,10 @@ pub struct App {
     /// blocks new submissions until a fenced sync or TurnFinished resolves it.
     sessions_with_unknown_turn_outcome: HashSet<AgentSessionId>,
     should_quit: bool,
+    /// Idle `/restart`. `App::run` does the blocking work, then stores a plan
+    /// and leaves the loop. `should_quit` stays false so OSC 7577 is kept.
+    restart_requested: bool,
+    restart_plan: Option<RestartPlan>,
     actions_tx: mpsc::UnboundedSender<Action>,
     actions_rx: mpsc::UnboundedReceiver<Action>,
     /// Hold-Space is enabled only when the terminal reports real key releases.
@@ -869,6 +873,34 @@ pub(crate) struct CleanExit {
     pub(crate) daemon_url: String,
 }
 
+/// How [`App::run`] left the event loop.
+pub(crate) enum RunOutcome {
+    /// Operator quit, or the terminal closed. OSC 7577 is cleared only when
+    /// `should_quit` was set (`Ctrl-Q` or `/quit`).
+    Exited(CleanExit),
+    /// Re-exec the installed `ocean` after the terminal guard drops.
+    Restart(RestartPlan),
+}
+
+/// Installed launcher, resume argv, and workspace cwd for `/restart`.
+pub(crate) struct RestartPlan {
+    pub(crate) binary: PathBuf,
+    pub(crate) argv: Vec<String>,
+    /// Workspace root. Not canonicalized, and not `current_exe`.
+    pub(crate) cwd: String,
+}
+
+fn restart_failure_label(outcome: &daemon_boot::RestartDaemonOutcome) -> String {
+    match outcome {
+        daemon_boot::RestartDaemonOutcome::AlreadyCurrent => "daemon already current".into(),
+        daemon_boot::RestartDaemonOutcome::Started => "daemon restarted".into(),
+        daemon_boot::RestartDaemonOutcome::SupervisionUnknown => "supervision unknown".into(),
+        daemon_boot::RestartDaemonOutcome::SupervisionMaintenance => "launchd maintenance".into(),
+        daemon_boot::RestartDaemonOutcome::BinaryNotFound => "daemon binary not found".into(),
+        daemon_boot::RestartDaemonOutcome::Failed(error) => format!("restart failed: {error}"),
+    }
+}
+
 /// A title-bar button — the clickable icon toggles on the right of the title
 /// row. Buttons TOGGLE (rails/terminal) or select the center surface; keys
 /// and `/` commands mirror them but always-show instead of toggling.
@@ -940,6 +972,8 @@ impl App {
             sessions_requiring_sync: HashSet::new(),
             sessions_with_unknown_turn_outcome: HashSet::new(),
             should_quit: false,
+            restart_requested: false,
+            restart_plan: None,
             actions_tx,
             actions_rx,
             hold_to_dictate: false,
@@ -1106,7 +1140,7 @@ impl App {
         self.resume.sync(self.session_id, &self.workspace_root);
     }
 
-    pub async fn run(mut self, terminal: &mut tui::Tui) -> anyhow::Result<CleanExit> {
+    pub async fn run(mut self, terminal: &mut tui::Tui) -> anyhow::Result<RunOutcome> {
         self.sync_resume();
         self.request_git_status();
         // One-shot startup fetch of the model registry so the status row can
@@ -1247,7 +1281,7 @@ impl App {
         // unconditionally at render_hz and never on input, so a keypress waited a
         // frame and, if a draw ran long, input backed up behind the timer.
         let mut dirty = true; // paint the first frame
-        while !self.should_quit {
+        while !self.should_quit && self.restart_plan.is_none() {
             let Some(event) = events.next().await else {
                 break;
             };
@@ -1373,6 +1407,14 @@ impl App {
                 self.previous_placements.clear();
             }
             self.image_view_was_open = self.image_view.is_some();
+            if self.restart_requested && !self.should_quit {
+                self.restart_requested = false;
+                self.finish_restart(terminal).await?;
+                if self.restart_plan.is_some() {
+                    break;
+                }
+                dirty = true;
+            }
         }
         // Captured before the OSC clear below. `clear()` drops the terminal's
         // resume record; it does not unbind the chat this process just left.
@@ -1383,11 +1425,101 @@ impl App {
         // Only clear the OSC 7577 resume record on an explicit operator quit
         // (`Ctrl-Q` or `/quit`). If the loop ended because the terminal closed
         // (`events.next() == None`), keep the record so the terminal can resume
-        // this exact session after a restart.
+        // this exact session after a restart. `/restart` leaves `should_quit`
+        // false so Rex keeps the pane record across the re-exec.
         if self.should_quit {
             self.resume.clear();
         }
-        Ok(exit)
+        if let Some(plan) = self.restart_plan.take() {
+            return Ok(RunOutcome::Restart(plan));
+        }
+        Ok(RunOutcome::Exited(exit))
+    }
+
+    /// Daemon currency, optional restart, then the installed-ocean plan.
+    ///
+    /// Blocking process work runs on `spawn_blocking`. The health wait sleeps
+    /// with `tokio::time::sleep` between `poll_until` attempts.
+    async fn finish_restart(&mut self, terminal: &mut tui::Tui) -> anyhow::Result<()> {
+        let running_revision = self
+            .client
+            .health()
+            .await
+            .ok()
+            .and_then(|health| health.revision);
+        let installed_version = tokio::task::spawn_blocking(|| {
+            let Some(binary) = daemon_boot::discover_binary() else {
+                return String::new();
+            };
+            match std::process::Command::new(binary).arg("--version").output() {
+                Ok(output) => String::from_utf8_lossy(&output.stdout).into_owned(),
+                Err(_) => String::new(),
+            }
+        })
+        .await
+        .unwrap_or_default();
+        if !restart::daemon_is_current(running_revision.as_deref(), &installed_version) {
+            self.set_notice("restarting ocean-daemon; waiting for /health".to_string());
+            terminal.draw(|frame| self.draw(frame))?;
+            let outcome = tokio::task::spawn_blocking(move || {
+                daemon_boot::restart_daemon_prod(running_revision.as_deref(), &installed_version)
+            })
+            .await
+            .unwrap_or_else(|_| {
+                daemon_boot::RestartDaemonOutcome::Failed("restart task panicked".into())
+            });
+            match outcome {
+                daemon_boot::RestartDaemonOutcome::AlreadyCurrent => {}
+                daemon_boot::RestartDaemonOutcome::Started => {
+                    if !self.daemon_answers_health().await {
+                        self.notice_restart_error("ocean-daemon did not answer /health");
+                        return Ok(());
+                    }
+                }
+                other => {
+                    self.notice_restart_error(&restart_failure_label(&other));
+                    return Ok(());
+                }
+            }
+        }
+        let path_env = std::env::var("PATH").ok();
+        let home = Self::home_dir();
+        let binary = tokio::task::spawn_blocking(move || {
+            restart::resolve_ocean_binary(path_env.as_deref(), &home)
+        })
+        .await
+        .ok()
+        .flatten();
+        let argv = restart::restart_argv(self.session_id, self.client.base_url());
+        let Some(binary) = binary else {
+            self.set_notice(format!("ocean binary not found {}", argv.join(" ")));
+            return Ok(());
+        };
+        self.restart_plan = Some(RestartPlan {
+            binary,
+            argv,
+            cwd: self.workspace_root.clone(),
+        });
+        Ok(())
+    }
+
+    /// Up to 30 health probes. Sleep sits outside `poll_until`.
+    async fn daemon_answers_health(&self) -> bool {
+        for attempt in 0..30 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            let up = self.client.health().await.is_ok();
+            if daemon_boot::poll_until(|| up, 1) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn notice_restart_error(&mut self, detail: &str) {
+        let argv = restart::restart_argv(self.session_id, self.client.base_url());
+        self.set_notice(format!("{detail} {}", argv.join(" ")));
     }
 
     fn is_dictation_toggle_key(key: &crossterm::event::KeyEvent) -> bool {
@@ -2381,6 +2513,14 @@ impl App {
                 self.herdr.release();
                 self.resume.clear();
                 self.should_quit = true;
+                return;
+            }
+            Action::Restart => {
+                if let Some(text) = restart::turn_blocks_restart(self.chat.is_busy()) {
+                    self.set_notice(text.to_string());
+                    return;
+                }
+                self.restart_requested = true;
                 return;
             }
             Action::Status(s) => self.set_notice(s.clone()),
@@ -12875,6 +13015,21 @@ mod tests {
         idle.on_crossterm(ctrl_c);
         assert!(!idle.should_quit);
         assert!(idle.status.contains("Ctrl-Q"));
+    }
+
+    #[test]
+    fn restart_while_a_turn_is_running_stays_in_the_tui() {
+        let mut app = offline_app();
+        app.chat.adopt_active_turn();
+        assert!(app.chat.is_busy());
+        app.dispatch(Action::Restart);
+        assert_eq!(app.status, "turn running, /stop first or wait");
+        assert!(!app.should_quit);
+        assert!(!app.restart_requested);
+        assert!(app.restart_plan.is_none());
+        assert!(!app.resume.is_cleared());
+        assert!(!app.interrupt_pending);
+        assert!(app.chat.is_busy());
     }
 
     #[test]
