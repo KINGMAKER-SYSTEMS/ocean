@@ -71,6 +71,7 @@ fn observer(path: std::path::PathBuf) -> ReadinessObserver {
                     ReadinessReason::NoBalance => UnreadyReason::NoBalance,
                     ReadinessReason::NoSubscription => UnreadyReason::NoSubscription,
                     ReadinessReason::QuotaExhausted => UnreadyReason::QuotaExhausted,
+                    ReadinessReason::RateLimited => UnreadyReason::RateLimited,
                 };
                 (
                     model_scoped.then_some(model),
