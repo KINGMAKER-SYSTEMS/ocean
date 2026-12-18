@@ -5052,6 +5052,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn workspace_patch_status_maps_codes_and_statuses_to_sentences() {
+        let not_found = "workspace folder not found on this Ocean";
+        assert_eq!(
+            workspace_patch_status(400, Some("invalid_workspace_root")),
+            not_found
+        );
+        assert_eq!(
+            workspace_patch_status(404, Some("invalid_workspace_root")),
+            not_found
+        );
+        assert_eq!(
+            workspace_patch_status(404, Some("other")),
+            "This room is closed."
+        );
+        assert_eq!(workspace_patch_status(404, None), "This room is closed.");
+        assert_eq!(
+            workspace_patch_status(400, Some("bad_path")),
+            "workspace update failed: bad_path"
+        );
+        for error in [Some(""), None] {
+            assert_eq!(
+                workspace_patch_status(500, error),
+                "workspace update failed: HTTP 500"
+            );
+        }
+    }
+
+    #[test]
     fn unread_baseline_survives_the_read_advance_that_opening_a_room_triggers() {
         let opened = next_unread_baseline(None, Some("room-a"), Some(5));
         assert_eq!(opened, Some(("room-a".to_string(), Some(5))));
