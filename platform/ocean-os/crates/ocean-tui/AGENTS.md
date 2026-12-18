@@ -148,12 +148,18 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   to matching sessions from other workspaces newest-first with
   `fell_back_global: true` when the current root has no matching sessions.
   The resume picker calls `discover_for_resume` off the input thread.
-  `Ctrl+a` toggles `include_all` (`^a all` / `^a interactive`); `r` and
-  `Ctrl+r` refresh. A completion whose workspace or `include_all` does not
-  match the open picker is discarded. Rows are sanitized `title`, `short_cwd`,
-  and age, title first. The overlay title adds `all` and/or `recent` when
-  show-all or a global fallback is active, and an empty fallback does not
-  claim the sessions are missing from this workspace.
+  `/resume` opens this picker (`Action::OpenResume`); `/sessions` still
+  focuses the session rail. Typing filters rows by title, cwd, or an id
+  prefix (`matches_resume_query`); Backspace widens the list, and Esc
+  clears a non-empty query before it closes the picker. `Ctrl+a` toggles
+  `include_all` (`^a all` / `^a interactive`); `Ctrl+r` refreshes.
+  Unmodified letters type into the filter, including `a` and `r`. A
+  completion whose workspace or `include_all` does not match the open
+  picker is discarded. Rows are sanitized `title`, `short_cwd`, and age,
+  title first. The overlay title adds `all` and/or `recent` when show-all
+  or a global fallback is active, and an empty fallback does not claim
+  the sessions are missing from this workspace. A non-empty session list
+  with no filter hits shows `no matching sessions`.
 - No test in this crate mutates `OCEAN_CONFIG_DIR`, `XDG_CONFIG_HOME`, `HOME`
   or `USERPROFILE` in the process environment — not even behind a mutex.
   `HOME` has unlocked ambient readers (`app::tests::cd_expands_a_leading_tilde_against_home`,
@@ -578,10 +584,11 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   over a clean chat-only workspace: `+ new in <cwd>`, `resume session`, blank
   `editor` (which reveals files), or `open graph`. Startup never auto-resumes;
   explicit `--session` remains direct opt-in. Resume is a nested picker
-  (interactive sessions by default, `Ctrl+a` for every client, global
+  (interactive sessions by default, `Ctrl+a` for every client, type-to-filter
+  on title, cwd, and id prefix, global
   fallback when this workspace has none) with keyboard/mouse
   parity, selection-relative scrolling, terminal-safe title/cwd/age rows, and
-  off-thread session discovery through `Action`.
+  off-thread session discovery through `Action`. `/resume` opens it.
 - Herdr lifecycle projection (`shell/herdr.rs`) is a fail-soft client adapter,
   not session/runtime authority. It activates only in a Herdr pane, derives
   `idle`/`working`/`blocked` from already-accepted Elm actions, ignores
