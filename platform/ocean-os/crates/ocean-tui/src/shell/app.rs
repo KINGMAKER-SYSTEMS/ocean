@@ -857,6 +857,16 @@ pub struct App {
     resume_hit: Vec<(Rect, usize)>,
 }
 
+/// Bound chat a clean exit may offer to reopen.
+///
+/// [`App::run`] returns this only when the loop finishes without error. A
+/// panic never produces it, and a draw or startup failure returns `Err`, so
+/// neither path can print a resume command for a chat that did not exit cleanly.
+pub(crate) struct CleanExit {
+    pub(crate) session_id: Option<AgentSessionId>,
+    pub(crate) daemon_url: String,
+}
+
 /// A title-bar button — the clickable icon toggles on the right of the title
 /// row. Buttons TOGGLE (rails/terminal) or select the center surface; keys
 /// and `/` commands mirror them but always-show instead of toggling.
@@ -1093,7 +1103,7 @@ impl App {
         self.resume.sync(self.session_id, &self.workspace_root);
     }
 
-    pub async fn run(mut self, terminal: &mut tui::Tui) -> anyhow::Result<()> {
+    pub async fn run(mut self, terminal: &mut tui::Tui) -> anyhow::Result<CleanExit> {
         self.sync_resume();
         self.request_git_status();
         // One-shot startup fetch of the model registry so the status row can
@@ -1361,6 +1371,12 @@ impl App {
             }
             self.image_view_was_open = self.image_view.is_some();
         }
+        // Captured before the OSC clear below. `clear()` drops the terminal's
+        // resume record; it does not unbind the chat this process just left.
+        let exit = CleanExit {
+            session_id: self.session_id,
+            daemon_url: self.client.base_url().to_string(),
+        };
         // Only clear the OSC 7577 resume record on an explicit operator quit
         // (`Ctrl-Q` or `/quit`). If the loop ended because the terminal closed
         // (`events.next() == None`), keep the record so the terminal can resume
@@ -1368,7 +1384,7 @@ impl App {
         if self.should_quit {
             self.resume.clear();
         }
-        Ok(())
+        Ok(exit)
     }
 
     fn is_dictation_toggle_key(key: &crossterm::event::KeyEvent) -> bool {

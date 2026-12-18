@@ -124,7 +124,12 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   and its injected-value twin `config_dir_from`) plus `sessions`. Never join
   `$HOME/.config/ocean-rs` directly — with a config-dir override set the TUI
   would report "session not found" or list another profile's sessions, and
-  with no `HOME` it fell back to a relative path. `CLIENT_TAGS` mirrors every
+  with no `HOME` it fell back to a relative path. `latest_interactive`
+  returns the newest record whose `client_type` is exactly `tui` and whose
+  `workspace_root` (or `cwd`) falls under the project root, otherwise the
+  newest TUI session in the store. Any other `client_type`, including a
+  missing field, stays out of that selection. The resolver stays
+  `#[allow(dead_code)]` until the `--continue` flag calls it. `CLIENT_TAGS` mirrors every
   flag `ocean-agent`'s `surface_flag` emits (including `TAURI` for
   desktop-app turns); add a tag there when the taxonomy grows, or rail titles
   and resumed history leak the raw tag. `discover` filters through
@@ -576,7 +581,12 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   processes spawned by the TUI (`pty.rs`, `daemon_boot.rs`, `herdr.rs`,
   `git.rs`), never expose the token in logs/debug output, and keep unit tests
   disabled under `#[cfg(test)]` so `cargo test` never overwrites an operator's
-  live pane record. Verify: `cargo test -p ocean-tui shell::resume` and
+  live pane record. A clean exit (`App::run` returns `Ok`) with a session bound
+  prints one `Resume this chat: …` line on the primary screen after the
+  alternate screen is restored. `format_resume_line` joins `build_argv`, so
+  the line matches the OSC command (`--url` only when the daemon URL is not
+  `http://127.0.0.1:4780`). No bound session, an error return, or a panic
+  prints nothing. Verify: `cargo test -p ocean-tui shell::resume` and
   `cargo test -p ocean-tui osc_7577`.
 
 ## Verification
