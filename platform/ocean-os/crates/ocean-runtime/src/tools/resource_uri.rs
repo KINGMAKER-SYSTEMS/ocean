@@ -592,6 +592,25 @@ mod tests {
     }
 
     #[test]
+    fn is_token_char_accepts_letters_digits_and_token_punctuation_only() {
+        for c in 'a'..='z' {
+            assert!(is_token_char(c), "{c}");
+        }
+        for c in 'A'..='Z' {
+            assert!(is_token_char(c), "{c}");
+        }
+        for c in '0'..='9' {
+            assert!(is_token_char(c), "{c}");
+        }
+        for c in ['-', '_', '.'] {
+            assert!(is_token_char(c), "{c:?}");
+        }
+        for c in ['/', ':', ' ', '%', '?', '#', 'é'] {
+            assert!(!is_token_char(c), "{c:?}");
+        }
+    }
+
+    #[test]
     fn max_path_segments_limits_each_resource_kind() {
         assert_eq!(max_path_segments(ResourceKind::Artifact), 0);
         assert_eq!(max_path_segments(ResourceKind::Session), 0);
