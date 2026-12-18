@@ -49,6 +49,9 @@ impl TermPane {
         let mut cmd = CommandBuilder::new(shell);
         cmd.cwd(cwd);
         cmd.env("TERM", "xterm-256color");
+        // OSC 7577 security: Ocean owns the outer terminal's resume record, so
+        // nested shells must not inherit the outer pane's signing token.
+        cmd.env_remove(super::resume::TOKEN_ENV);
         let child = pair.slave.spawn_command(cmd)?;
         drop(pair.slave);
 

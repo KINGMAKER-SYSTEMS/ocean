@@ -62,6 +62,7 @@ use super::{
     git,
     herdr::Reporter as HerdrReporter,
     kitty,
+    resume::Reporter as ResumeReporter,
     status::{self, StatusData, Tone},
     theme::{self, g},
     tui,
@@ -604,6 +605,10 @@ pub struct App {
     /// Best-effort projection of the authoritative TUI lifecycle into a
     /// surrounding Herdr pane. Disabled automatically outside Herdr.
     herdr: HerdrReporter,
+    /// Program Resume Protocol (OSC 7577) reporter for Rex and other
+    /// OSC 7577–capable terminals. Disabled automatically when `OSC7577_TOKEN`
+    /// is absent or during unit tests.
+    resume: ResumeReporter,
     /// Model selected for the current or next session. For a bound session this
     /// mirrors the daemon's persisted session-config value, not a UI-only guess.
     model_override: Option<String>,
@@ -863,6 +868,7 @@ impl App {
     pub fn new(client: DaemonClient, workspace_root: String) -> Self {
         let (actions_tx, actions_rx) = mpsc::unbounded_channel();
         let root = PathBuf::from(&workspace_root);
+        let resume = ResumeReporter::from_env(client.base_url());
         let mut app = Self {
             project_commands_generation: 0,
             client,
@@ -893,6 +899,7 @@ impl App {
             pending_new_session: None,
             new_session_generation: 0,
             herdr: HerdrReporter::from_env(),
+            resume,
             model_override: None,
             model_config_generation: 0,
             model_config_revision: None,
@@ -1067,12 +1074,18 @@ impl App {
         };
         let _ = self.tray.update(&resume);
         self.herdr.observe(&resume, self.session_id);
+        self.sync_resume();
         self.rail.live_id = Some(session.id);
         self.launch_open = false;
         Ok(())
     }
 
+    fn sync_resume(&mut self) {
+        self.resume.sync(self.session_id, &self.workspace_root);
+    }
+
     pub async fn run(mut self, terminal: &mut tui::Tui) -> anyhow::Result<()> {
+        self.sync_resume();
         self.request_git_status();
         // One-shot startup fetch of the model registry so the status row can
         // show the daemon's current model BEFORE the first turn (chat.model()
@@ -1338,6 +1351,13 @@ impl App {
                 self.previous_placements.clear();
             }
             self.image_view_was_open = self.image_view.is_some();
+        }
+        // Only clear the OSC 7577 resume record on an explicit operator quit
+        // (`Ctrl-Q` or `/quit`). If the loop ended because the terminal closed
+        // (`events.next() == None`), keep the record so the terminal can resume
+        // this exact session after a restart.
+        if self.should_quit {
+            self.resume.clear();
         }
         Ok(())
     }
@@ -2323,6 +2343,7 @@ impl App {
         match &action {
             Action::Quit => {
                 self.herdr.release();
+                self.resume.clear();
                 self.should_quit = true;
                 return;
             }
@@ -4411,6 +4432,9 @@ impl App {
         }
         if let Some(next) = follow_up {
             self.dispatch(next);
+        }
+        if !self.should_quit {
+            self.sync_resume();
         }
     }
 
@@ -10994,6 +11018,133 @@ mod tests {
             Some(want_str),
         );
         assert!(app.herdr.is_ever_bound());
+    }
+
+    #[tokio::test]
+    async fn osc_7577_tracks_resume_bind_cd_new_and_clean_quit() {
+        use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+        use std::sync::{Arc, Mutex};
+
+        let token = "dummy-token-replace-me";
+        let sent: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink_buf = Arc::clone(&sent);
+
+        let dir_a = std::env::temp_dir().join(format!("ocean-osc7577-a-{}", uuid::Uuid::new_v4()));
+        let dir_b = std::env::temp_dir().join(format!("ocean-osc7577-b-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let dir_a_canon = std::fs::canonicalize(&dir_a).unwrap();
+        let dir_b_canon = std::fs::canonicalize(&dir_b).unwrap();
+        let dir_a_str = dir_a_canon.to_string_lossy().into_owned();
+        let dir_b_str = dir_b_canon.to_string_lossy().into_owned();
+
+        let client = DaemonClient::new("http://127.0.0.1:4780").unwrap();
+        let mut app = App::new(client, dir_a_str.clone());
+        app.resume = ResumeReporter::with_token_and_sink(
+            token,
+            std::process::id(),
+            "http://127.0.0.1:4780",
+            move |seq| sink_buf.lock().unwrap().push(seq.to_string()),
+        );
+
+        let session = resumable_session(77, "osc7577-resume-test");
+        let session_id = AgentSessionId(uuid::Uuid::parse_str(&session.id).unwrap());
+
+        app.resume_initial_session(session).expect("resume");
+        assert_eq!(
+            app.resume.reported_state(),
+            Some((Some(session_id), dir_a_str.as_str()))
+        );
+
+        // `/cd` updates cwd while preserving the active `--session`.
+        app.dispatch(Action::SwitchProject(dir_b_str.clone()));
+        assert_eq!(
+            app.resume.reported_state(),
+            Some((Some(session_id), dir_b_str.as_str()))
+        );
+
+        // `/new` drops `--session` so a restart opens fresh `ocean` in the new dir.
+        app.dispatch(Action::NewSession);
+        assert_eq!(
+            app.resume.reported_state(),
+            Some((None, dir_b_str.as_str()))
+        );
+
+        // Binding a fresh session reports `--session <new_id>` in the new dir.
+        let fresh_id = AgentSessionId(uuid::Uuid::new_v4());
+        app.dispatch(Action::SessionBound(fresh_id));
+        assert_eq!(
+            app.resume.reported_state(),
+            Some((Some(fresh_id), dir_b_str.as_str()))
+        );
+
+        // Clean `/quit` clears the resume record once.
+        app.dispatch(Action::Quit);
+        assert!(app.resume.is_cleared());
+
+        let frames = sent.lock().unwrap();
+        assert_eq!(frames.len(), 5, "expected 4 reports + 1 clear: {frames:?}");
+        let decode_field = |frame: &str, key: &str| -> Option<String> {
+            let body = frame.strip_prefix("\x1b]7577;")?.strip_suffix("\x1b\\")?;
+            let (before_mac, _) = body.rsplit_once(":mac=")?;
+            before_mac.split(':').find_map(|pair| {
+                let (k, v) = pair.split_once('=')?;
+                (k == key).then(|| v.to_string())
+            })
+        };
+        let decode_b64 = |raw: &str| -> String {
+            String::from_utf8(BASE64_STANDARD.decode(raw).unwrap()).unwrap()
+        };
+
+        let argv0: Vec<String> = decode_field(&frames[0], "argv")
+            .unwrap()
+            .split(',')
+            .map(decode_b64)
+            .collect();
+        assert_eq!(argv0, vec!["ocean", "--session", &session_id.0.to_string()]);
+        assert_eq!(
+            decode_b64(&decode_field(&frames[0], "cwd").unwrap()),
+            dir_a_str
+        );
+
+        let argv1: Vec<String> = decode_field(&frames[1], "argv")
+            .unwrap()
+            .split(',')
+            .map(decode_b64)
+            .collect();
+        assert_eq!(argv1, vec!["ocean", "--session", &session_id.0.to_string()]);
+        assert_eq!(
+            decode_b64(&decode_field(&frames[1], "cwd").unwrap()),
+            dir_b_str
+        );
+
+        let argv2: Vec<String> = decode_field(&frames[2], "argv")
+            .unwrap()
+            .split(',')
+            .map(decode_b64)
+            .collect();
+        assert_eq!(argv2, vec!["ocean"]);
+        assert_eq!(
+            decode_b64(&decode_field(&frames[2], "cwd").unwrap()),
+            dir_b_str
+        );
+
+        let argv3: Vec<String> = decode_field(&frames[3], "argv")
+            .unwrap()
+            .split(',')
+            .map(decode_b64)
+            .collect();
+        assert_eq!(argv3, vec!["ocean", "--session", &fresh_id.0.to_string()]);
+        assert_eq!(
+            decode_b64(&decode_field(&frames[3], "cwd").unwrap()),
+            dir_b_str
+        );
+
+        assert_eq!(decode_field(&frames[4], "clear").as_deref(), Some("1"));
+        assert!(decode_field(&frames[4], "argv").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 
     #[test]

@@ -509,6 +509,8 @@ fn stable_position(id: &str) -> (f32, f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeZone;
+    use chrono::Timelike;
     use ocean_observatory::{
         Correlation, Cursor, EventKind, ProducerKind, ToolOutcome, Topology, Visibility,
     };
@@ -776,5 +778,34 @@ mod tests {
             node("a", ExecutionPhase::Running),
         ]));
         assert_eq!(graph.nodes[graph.selected].execution_id, "b");
+    }
+
+    #[test]
+    fn parse_time_accepts_zulu_timestamp() {
+        let expected = Utc.with_ymd_and_hms(2026, 12, 17, 10, 0, 0).unwrap();
+        assert_eq!(parse_time("2026-12-17T10:00:00Z"), Some(expected));
+    }
+
+    #[test]
+    fn parse_time_converts_offsets_to_utc_instants() {
+        let expected = Utc.with_ymd_and_hms(2026, 12, 17, 8, 30, 0).unwrap();
+        assert_eq!(parse_time("2026-12-17T10:30:00+02:00"), Some(expected));
+    }
+
+    #[test]
+    fn parse_time_preserves_fractional_seconds() {
+        let expected = Utc
+            .with_ymd_and_hms(2026, 12, 17, 10, 0, 0)
+            .unwrap()
+            .with_nanosecond(123_456_789)
+            .unwrap();
+        assert_eq!(parse_time("2026-12-17T10:00:00.123456789Z"), Some(expected));
+    }
+
+    #[test]
+    fn parse_time_rejects_empty_and_non_rfc3339_input() {
+        assert_eq!(parse_time(""), None);
+        assert_eq!(parse_time("2026-12-17 10:00:00"), None);
+        assert_eq!(parse_time("yesterday"), None);
     }
 }
