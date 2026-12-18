@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 use crate::room_operator::{OperatorAuthError, OPERATOR_HEADER};
 use crate::AppState;
 
+#[cfg(test)]
 pub(crate) const HUB_STREAM_PATH: &str = "/v1/hub/model-stream";
 
 /// Every `ProviderId` a hub request may name, by wire name.
