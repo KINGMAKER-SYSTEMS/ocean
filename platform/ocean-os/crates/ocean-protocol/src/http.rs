@@ -152,6 +152,35 @@ mod tests {
         );
     }
 
+    /// The env parser itself must reject everything but a positive integer,
+    /// so a bad override can never leave the HTTP clients with a zero or
+    /// garbage timeout: absent, empty, zero, negative, junk and fractional
+    /// values all fall back to `None` (the caller then keeps the default);
+    /// surrounding whitespace is tolerated, and the full `u64` seconds range
+    /// (up to `u64::MAX`) is accepted without overflow.
+    #[test]
+    fn parse_positive_secs_rejects_non_positive_junk_and_fractions() {
+        assert_eq!(parse_positive_secs(None), None);
+        assert_eq!(parse_positive_secs(Some("")), None);
+        assert_eq!(parse_positive_secs(Some("0")), None);
+        assert_eq!(parse_positive_secs(Some("-5")), None);
+        assert_eq!(parse_positive_secs(Some("abc")), None);
+        assert_eq!(parse_positive_secs(Some("1.5")), None);
+
+        assert_eq!(
+            parse_positive_secs(Some("30")),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            parse_positive_secs(Some("  45 \n")),
+            Some(Duration::from_secs(45))
+        );
+        assert_eq!(
+            parse_positive_secs(Some("18446744073709551615")),
+            Some(Duration::from_secs(u64::MAX))
+        );
+    }
+
     /// The streaming client must build without panicking with the configured
     /// timeout policy applied. (reqwest exposes no getters for these settings,
     /// so we assert construction succeeds — a regression to an unsupported

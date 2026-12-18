@@ -408,4 +408,19 @@ mod tests {
         assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()), 6);
         assert_eq!(wav.len(), 50);
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn microphone_error_prefixes_context_and_points_at_settings() {
+        let hint = "check System Settings → Privacy & Security → Microphone";
+        assert_eq!(
+            microphone_error("open input stream", "device busy"),
+            format!("open input stream: device busy; {hint}")
+        );
+        assert_eq!(
+            microphone_error("start capture", std::io::Error::other("denied")),
+            format!("start capture: denied; {hint}")
+        );
+        assert_eq!(microphone_error("", 7), format!(": 7; {hint}"));
+    }
 }
