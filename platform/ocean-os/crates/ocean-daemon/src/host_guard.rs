@@ -786,4 +786,53 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn split_host_parses_names_ips_brackets_and_rejects_invalid_authorities() {
+        for (authority, expected_host, expected_is_ip) in [
+            ("localhost", "localhost", false),
+            ("localhost:4780", "localhost", false),
+            ("example.com.", "example.com", false),
+            ("example.com.:8080", "example.com", false),
+            ("example.com..", "example.com.", false),
+            ("127.0.0.1", "127.0.0.1", true),
+            ("127.0.0.1:4780", "127.0.0.1", true),
+            ("100.64.0.7:8790", "100.64.0.7", true),
+            ("[::1]", "::1", true),
+            ("[::1]:4780", "::1", true),
+            ("[fd7a:115c:a1e0::7]", "fd7a:115c:a1e0::7", true),
+            ("[fd7a:115c:a1e0::7]:8790", "fd7a:115c:a1e0::7", true),
+        ] {
+            assert_eq!(
+                split_host(authority),
+                Some((expected_host.to_string(), expected_is_ip)),
+                "authority={authority:?}"
+            );
+        }
+
+        for invalid in [
+            "",
+            ".",
+            ".:80",
+            ":4780",
+            "localhost:",
+            "localhost:abc",
+            "localhost:80:90",
+            "localhost/path",
+            "localhost?q=1",
+            "localhost#frag",
+            "local host",
+            " localhost",
+            "[::1",
+            "[::1]extra",
+            "[::1]:",
+            "[::1]:abc",
+            "[]",
+            "[not-ipv6]",
+            "[127.0.0.1]",
+            "::1",
+        ] {
+            assert_eq!(split_host(invalid), None, "authority={invalid:?}");
+        }
+    }
 }
