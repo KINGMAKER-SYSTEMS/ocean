@@ -4509,4 +4509,189 @@ mod tests {
             assert!(!essential_tool(name), "{name:?} is not essential");
         }
     }
+
+    fn test_assistant(provider: &str, model: &str, content: Vec<Content>) -> Message {
+        Message::Assistant(ocean_protocol::AssistantMessage {
+            content,
+            api: "test".into(),
+            provider: provider.into(),
+            model: model.into(),
+            usage: Default::default(),
+            stop_reason: StopReason::ToolUse,
+            error_message: None,
+            timestamp: 0,
+        })
+    }
+
+    fn test_call(id: &str, name: &str) -> Content {
+        Content::ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: Value::Null,
+            thought_signature: None,
+        }
+    }
+
+    fn test_result(id: &str, name: &str, content: Vec<Content>, is_error: bool) -> Message {
+        Message::ToolResult(ocean_protocol::ToolResultMessage {
+            tool_call_id: id.into(),
+            tool_name: name.into(),
+            content,
+            is_error,
+            timestamp: 0,
+        })
+    }
+
+    #[test]
+    fn kimi_search_result_matches_parses_bound_k3_results_and_filters_entries() {
+        let payload = serde_json::json!({
+            "matches": [
+                {"name": "web_fetch", "loaded": true, "already_loaded": false},
+                {"name": "ast_grep", "already_loaded": true},
+                {"name": "skipped_tool", "loaded": false, "already_loaded": false},
+                {"name": "bad_flag", "already_loaded": "yes"},
+                {"loaded": true},
+                {"name": 42}
+            ]
+        })
+        .to_string();
+        let (head, tail) = payload.split_at(payload.len() / 2);
+        let messages = vec![
+            test_assistant(
+                "kimi",
+                "kimi-k3",
+                vec![
+                    test_call("c_other", "read"),
+                    test_call("c_search", DYNAMIC_SEARCH_TOOL),
+                ],
+            ),
+            test_result("c_other", "read", vec![Content::text("ok")], false),
+            test_result(
+                "c_search",
+                DYNAMIC_SEARCH_TOOL,
+                vec![
+                    Content::text(head),
+                    test_call("ignored", "ignored"),
+                    Content::text(tail),
+                ],
+                false,
+            ),
+        ];
+
+        assert_eq!(
+            kimi_search_result_matches(&messages, 2),
+            Some(vec![
+                ("web_fetch".into(), false),
+                ("ast_grep".into(), true),
+                ("bad_flag".into(), false),
+            ])
+        );
+        assert_eq!(kimi_search_result_matches(&messages, 0), None);
+        assert_eq!(kimi_search_result_matches(&messages, 1), None);
+    }
+
+    #[test]
+    fn kimi_search_result_matches_rejects_unpaired_wrong_route_error_or_malformed() {
+        let ok = r#"{"matches":[{"name":"web_fetch"}]}"#;
+        let k3 = |provider, model| {
+            test_assistant(provider, model, vec![test_call("c1", DYNAMIC_SEARCH_TOOL)])
+        };
+        let res = |id, text: &str, is_error| {
+            test_result(id, DYNAMIC_SEARCH_TOOL, vec![Content::text(text)], is_error)
+        };
+
+        let rejected = [
+            (vec![k3("kimi", "kimi-k3"), res("c1", ok, true)], 1),
+            (vec![res("c1", ok, false)], 0),
+            (vec![Message::user_text("hi"), res("c1", ok, false)], 1),
+            (vec![k3("anthropic", "kimi-k3"), res("c1", ok, false)], 1),
+            (vec![k3("kimi", "kimi-k2"), res("c1", ok, false)], 1),
+            (vec![k3("kimi", "kimi-k3"), res("c_other", ok, false)], 1),
+            (vec![k3("kimi", "kimi-k3"), res("c1", "not-json", false)], 1),
+            (vec![k3("kimi", "kimi-k3"), res("c1", "{}", false)], 1),
+            (
+                vec![k3("kimi", "kimi-k3"), res("c1", r#"{"matches":1}"#, false)],
+                1,
+            ),
+        ];
+        for (msgs, idx) in rejected {
+            assert_eq!(kimi_search_result_matches(&msgs, idx), None);
+        }
+    }
+
+    #[test]
+    fn after_tool_result_batch_advances_past_contiguous_tool_results() {
+        let messages = vec![
+            test_assistant("kimi", "kimi-k3", vec![test_call("c1", "read")]),
+            test_result("c1", "read", vec![Content::text("a")], false),
+            test_result("c2", "glob", vec![Content::text("b")], false),
+            Message::user_text("next"),
+            test_result("c3", "read", vec![Content::text("c")], false),
+        ];
+
+        assert_eq!(after_tool_result_batch(&messages, 1), 3);
+        assert_eq!(after_tool_result_batch(&messages, 2), 3);
+        assert_eq!(after_tool_result_batch(&messages, 4), 5);
+        assert_eq!(after_tool_result_batch(&messages, 5), 6);
+        assert_eq!(after_tool_result_batch(&messages, usize::MAX), usize::MAX);
+    }
+
+    #[test]
+    fn cancelled_tool_outcome_sets_error_and_cancelled_metadata() {
+        let outcome = cancelled_tool_outcome("tool execution cancelled");
+        assert_eq!(
+            outcome.content,
+            vec![Content::text("tool execution cancelled")]
+        );
+        assert!(outcome.is_error);
+        assert!(!outcome.terminate);
+        assert!(outcome.side_effects.is_empty());
+        assert_eq!(outcome.details, serde_json::json!({ "cancelled": true }));
+        assert!(outcome.output_meta.is_none());
+        assert!(outcome.projection.is_none());
+
+        let empty = cancelled_tool_outcome("");
+        assert_eq!(empty.content, vec![Content::text("")]);
+        assert!(empty.is_error);
+    }
+
+    #[test]
+    fn anchor_including_call_for_last_finds_issuing_assistant_or_falls_back_to_last() {
+        let user_end = vec![
+            Message::user_text("first"),
+            test_assistant("test", "test", vec![Content::text("reply")]),
+            Message::user_text("second"),
+        ];
+        assert_eq!(anchor_including_call_for_last(&user_end), 2);
+
+        let batch = vec![
+            Message::user_text("go"),
+            test_assistant(
+                "test",
+                "test",
+                vec![test_call("c1", "read"), test_call("c2", "glob")],
+            ),
+            test_result("c1", "read", vec![Content::text("a")], false),
+            test_result("c2", "glob", vec![Content::text("b")], false),
+        ];
+        assert_eq!(anchor_including_call_for_last(&batch), 1);
+
+        let reused = vec![
+            test_assistant("test", "test", vec![test_call("dup", "read")]),
+            test_result("dup", "read", vec![Content::text("old")], false),
+            test_assistant("test", "test", vec![test_call("dup", "read")]),
+            test_result("dup", "read", vec![Content::text("new")], false),
+        ];
+        assert_eq!(anchor_including_call_for_last(&reused), 2);
+
+        let orphan = vec![
+            test_assistant("test", "test", vec![test_call("c1", "read")]),
+            test_result("c_missing", "read", vec![Content::text("x")], false),
+        ];
+        assert_eq!(anchor_including_call_for_last(&orphan), 1);
+        assert_eq!(
+            anchor_including_call_for_last(&[test_result("c1", "read", vec![], false)]),
+            0
+        );
+    }
 }

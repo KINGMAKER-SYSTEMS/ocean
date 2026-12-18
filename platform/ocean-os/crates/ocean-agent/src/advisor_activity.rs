@@ -555,4 +555,33 @@ mod tests {
         );
         assert!(many.rendered_len() <= ADVISOR_ACTIVITY_MAX_VIEW_BYTES);
     }
+
+    #[test]
+    fn text_of_handles_empty_and_mixed_content_blocks() {
+        assert_eq!(text_of(&[]), "");
+
+        let blocks = vec![
+            Content::text("hello "),
+            Content::Thinking {
+                thinking: "private reasoning".into(),
+                thinking_signature: Some("sig".into()),
+            },
+            Content::Image {
+                data: "aGVsbG8=".into(),
+                mime_type: "image/png".into(),
+            },
+            call("call-1", "read", serde_json::json!({ "path": "a.rs" })),
+            Content::text(" world"),
+        ];
+        assert_eq!(text_of(&blocks), format!("hello {OMITTED_MARKER} world"));
+
+        let only_non_text = vec![
+            Content::Thinking {
+                thinking: "ignored".into(),
+                thinking_signature: None,
+            },
+            call("call-2", "bash", Value::Null),
+        ];
+        assert_eq!(text_of(&only_non_text), "");
+    }
 }

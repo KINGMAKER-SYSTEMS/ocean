@@ -4536,4 +4536,44 @@ mod tests {
              degrade gracefully, never lose the edge or crash the call",
         );
     }
+
+    #[test]
+    fn summary_prompt_leads_with_instruction_then_transcript() {
+        let transcript = "caller: the release is locked for friday";
+        let prompt = summary_prompt(transcript);
+        assert!(
+            prompt.starts_with(SUMMARY_INSTRUCTION),
+            "prompt must lead with the summary instruction; got {prompt:?}"
+        );
+        assert!(
+            prompt.contains(&format!("\n\nTranscript:\n{transcript}")),
+            "prompt must carry the header followed by the transcript; got {prompt:?}"
+        );
+        assert_eq!(
+            prompt,
+            format!("{SUMMARY_INSTRUCTION}\n\nTranscript:\n{transcript}"),
+            "prompt is instruction, blank line, header, then the transcript verbatim",
+        );
+    }
+
+    #[test]
+    fn summary_prompt_trims_whitespace_around_transcript() {
+        let prompt = summary_prompt("\n\n  caller: the master is set\n\t \n");
+        assert_eq!(
+            prompt,
+            format!("{SUMMARY_INSTRUCTION}\n\nTranscript:\ncaller: the master is set"),
+            "leading/trailing whitespace and newlines around the transcript are trimmed",
+        );
+    }
+
+    #[test]
+    fn summary_prompt_with_empty_transcript_keeps_header() {
+        let prompt = summary_prompt("  \n\t\n");
+        assert_eq!(
+            prompt,
+            format!("{SUMMARY_INSTRUCTION}\n\nTranscript:\n"),
+            "a whitespace-only transcript still yields the instruction and header, \
+             with nothing after it",
+        );
+    }
 }
