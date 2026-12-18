@@ -9456,4 +9456,28 @@ mod tests {
             "no decorative diamond anywhere on the palette screen"
         );
     }
+
+    #[test]
+    fn link_mask_color_maps_index_to_one_based_rgb_bytes() {
+        assert_eq!(link_mask_color(0), Color::Rgb(1, 0, 0));
+        assert_eq!(link_mask_color(1), Color::Rgb(2, 0, 0));
+        assert_eq!(link_mask_color(254), Color::Rgb(255, 0, 0));
+        // The low byte wraps into the green channel.
+        assert_eq!(link_mask_color(255), Color::Rgb(0, 1, 0));
+        assert_eq!(link_mask_color(256), Color::Rgb(1, 1, 0));
+        // And green wraps into blue.
+        assert_eq!(link_mask_color(0xffff), Color::Rgb(0, 0, 1));
+        assert_eq!(link_mask_color(0x1_0000), Color::Rgb(1, 0, 1));
+    }
+
+    #[test]
+    fn link_mask_color_is_deterministic_and_unique_per_index() {
+        let colors: Vec<Color> = (0..1024).map(link_mask_color).collect();
+        assert_eq!(colors, (0..1024).map(link_mask_color).collect::<Vec<_>>());
+        let unique: std::collections::HashSet<String> =
+            colors.iter().map(|color| format!("{color:?}")).collect();
+        assert_eq!(unique.len(), colors.len());
+        // Index zero is never the background black used for unmarked cells.
+        assert_ne!(link_mask_color(0), Color::Rgb(0, 0, 0));
+    }
 }
