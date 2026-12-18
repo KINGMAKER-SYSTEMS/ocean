@@ -129,6 +129,7 @@ fn readiness_observer(
                     ocean_protocol::ReadinessReason::QuotaExhausted => {
                         UnreadyReason::QuotaExhausted
                     }
+                    ocean_protocol::ReadinessReason::RateLimited => UnreadyReason::RateLimited,
                 };
                 (
                     observation.model_scoped.then_some(model),
