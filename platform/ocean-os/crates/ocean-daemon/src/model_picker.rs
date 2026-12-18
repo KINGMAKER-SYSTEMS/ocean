@@ -211,6 +211,28 @@ mod tests {
     }
 
     #[test]
+    fn local_providers_share_the_first_group() {
+        for provider in LOCAL_PROVIDERS {
+            assert!(is_local(provider), "{provider} should be local");
+            assert_eq!(group_of(provider), (0, "Local".into()), "{provider}");
+        }
+    }
+
+    #[test]
+    fn known_remote_providers_follow_group_order() {
+        for (index, &(provider, name)) in GROUPS.iter().enumerate() {
+            assert_eq!(group_of(provider), (index + 1, name.into()), "{provider}");
+        }
+    }
+
+    #[test]
+    fn unknown_provider_uses_its_own_name_in_the_last_group() {
+        let provider = "zzz-unknown";
+        assert!(!is_local(provider));
+        assert_eq!(group_of(provider), (GROUPS.len() + 1, provider.into()));
+    }
+
+    #[test]
     fn identical_model_labels_survive_in_distinct_provider_groups() {
         let cases = [
             (

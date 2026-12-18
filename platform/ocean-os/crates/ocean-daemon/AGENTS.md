@@ -315,7 +315,9 @@ target.
   id and per (provider, label) pair. Identical names across providers remain
   selectable under separate headings, including Kimi and Moonshot. Use
   `model_display_label` for ChatGPT and Antigravity discovery, preserving
-  effort selection. Groups use `[{group, models}]`, Local first. The
+  effort selection. Groups use `[{group, models}]`, Local first.
+  `model_picker` unit tests directly cover local classification, known group
+  order and display names, and the unknown-provider fallback. The
   current default is always kept. `OCEAN_PICKER_SHOW` (route ids) keeps older
   versions and `OCEAN_PICKER_HIDE` (route ids or `provider/*`) hides routes;
   hidden routes stay selectable by id. Antigravity's per-effort `agy` ids
