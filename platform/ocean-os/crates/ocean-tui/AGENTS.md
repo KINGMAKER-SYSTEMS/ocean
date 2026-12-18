@@ -138,9 +138,11 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   `daemon_boot`, `offshore`) that a set/restore on another thread races under
   the default multi-threaded runner; a module-local lock cannot exclude them.
   Config-dir precedence is proved by injecting values instead:
-  `shell/sessions.rs` uses `sessions_dir_from` / `config_dir_from` and the
-  `_in(base, …)` store readers, and `shell/history.rs` passes overrides to
-  `history_path_with` and builds `PromptHistory` with an explicit path. Keep
+  `shell/sessions.rs` uses `sessions_dir_from` / `config_dir_from`, the
+  `_in(base, …)` store readers, and `short_cwd` (which takes an injected
+  `home: Option<&Path>` and never reads process `HOME`), and `shell/history.rs`
+  passes overrides to `history_path_with` and builds `PromptHistory` with an
+  explicit path. Keep
   it that way — add a `*_with`/`*_from` seam rather than a `set_var`. HOME
   fixtures must be native absolute paths (`std::env::temp_dir()`), because on
   Windows the shared resolver rejects a rooted-but-not-absolute HOME in
