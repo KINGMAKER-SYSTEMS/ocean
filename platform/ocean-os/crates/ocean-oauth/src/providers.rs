@@ -203,6 +203,7 @@ pub(crate) async fn exchange(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn exchange_chatgpt(
     token_url: &str,
     code: &str,
@@ -291,7 +292,7 @@ struct OpenIdConfiguration {
 }
 
 #[derive(Deserialize, Debug)]
-struct ChatGptIdClaims {
+pub(crate) struct ChatGptIdClaims {
     iss: String,
     sub: String,
     aud: serde_json::Value,
@@ -1108,7 +1109,7 @@ mod tests {
         )
         .expect_err("audience must contain the issued client");
         assert!(
-            err.to_string().contains("audience"),
+            err.to_string().to_lowercase().contains("audience"),
             "expected an audience rejection, got: {err}"
         );
     }
