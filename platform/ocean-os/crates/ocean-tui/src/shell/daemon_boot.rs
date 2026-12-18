@@ -352,6 +352,7 @@ fn direct_spawn(binary: &Path) -> Result<(), String> {
     let log_file = open_autostart_log()?;
     let mut cmd = Command::new(binary);
     cmd.current_dir(home_dir())
+        .env_remove(super::resume::TOKEN_ENV)
         .stdin(std::process::Stdio::null())
         .stdout(log_file.try_clone().map_err(|e| e.to_string())?)
         .stderr(log_file);

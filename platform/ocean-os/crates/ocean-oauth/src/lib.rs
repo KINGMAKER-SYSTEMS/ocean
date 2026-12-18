@@ -598,6 +598,35 @@ mod tests {
         #[cfg(unix)]
         assert!(mode_is_0600(&auth));
     }
+
+    #[test]
+    fn valid_account_label_accepts_simple_labels_and_32_byte_limit() {
+        for label in ["2", "work", "a-b_c", &"a".repeat(32)] {
+            assert!(
+                super::valid_account_label(label),
+                "{label:?} should be valid"
+            );
+        }
+    }
+
+    #[test]
+    fn valid_account_label_rejects_empty_overlong_and_primary() {
+        assert!(!super::valid_account_label(""));
+        assert!(!super::valid_account_label(&"a".repeat(33)));
+        assert!(!super::valid_account_label(
+            ocean_providers::PRIMARY_ACCOUNT
+        ));
+    }
+
+    #[test]
+    fn valid_account_label_rejects_disallowed_characters() {
+        for label in ["a b", "a.b", "a/b", "é", "caf\u{e9}"] {
+            assert!(
+                !super::valid_account_label(label),
+                "{label:?} should be invalid"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
