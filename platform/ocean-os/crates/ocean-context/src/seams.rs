@@ -712,6 +712,21 @@ mod tests {
     use super::*;
     use crate::claim::tests::sample_handoff;
 
+    #[test]
+    fn is_repo_relative_checks_path_components() {
+        for (path, expected) in [
+            ("src/lib.rs", true),
+            ("./a/b.rs", true),
+            ("", false),
+            ("/etc/passwd", false),
+            ("../x.rs", false),
+            ("a/../../b", false),
+            ("a/..b/c.rs", true),
+        ] {
+            assert_eq!(is_repo_relative(path), expected, "path: {path:?}");
+        }
+    }
+
     fn ctx_at(now: i64) -> TrustContext {
         TrustContext::new(now, 1_780_980_000)
     }

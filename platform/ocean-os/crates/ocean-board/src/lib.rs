@@ -592,6 +592,73 @@ mod tests {
     }
 
     #[test]
+    fn check_text_rejects_blank_values_with_the_callers_error() {
+        for blank in ["", "   ", "\n\t"] {
+            assert_eq!(
+                check_text(blank, "title", MAX_TITLE_CHARS, EncodeError::EmptyTitle),
+                Err(EncodeError::EmptyTitle)
+            );
+            assert_eq!(
+                check_text(blank, "column", MAX_TITLE_CHARS, EncodeError::EmptyColumn),
+                Err(EncodeError::EmptyColumn)
+            );
+        }
+    }
+
+    #[test]
+    fn check_text_enforces_the_char_limit_not_the_byte_limit() {
+        let at = "a".repeat(MAX_TITLE_CHARS);
+        assert_eq!(
+            check_text(&at, "title", MAX_TITLE_CHARS, EncodeError::EmptyTitle),
+            Ok(())
+        );
+        let over = "a".repeat(MAX_TITLE_CHARS + 1);
+        assert_eq!(
+            check_text(&over, "title", MAX_TITLE_CHARS, EncodeError::EmptyTitle),
+            Err(EncodeError::TooLong {
+                field: "title",
+                max: MAX_TITLE_CHARS
+            })
+        );
+        // Each multibyte character is three bytes here, so a byte count would
+        // reject a title the char count accepts.
+        let multibyte = "あ".repeat(MAX_TITLE_CHARS);
+        assert_eq!(
+            check_text(
+                &multibyte,
+                "column",
+                MAX_TITLE_CHARS,
+                EncodeError::EmptyColumn
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn note_column_ignores_every_default_column() {
+        for column in DEFAULT_COLUMNS {
+            let mut extra = BTreeSet::new();
+            note_column(column, &mut extra);
+            assert!(extra.is_empty());
+        }
+    }
+
+    #[test]
+    fn note_column_records_each_extra_column_once() {
+        let mut extra = BTreeSet::new();
+        note_column("blocked", &mut extra);
+        note_column("blocked", &mut extra);
+        assert_eq!(extra, BTreeSet::from(["blocked".to_string()]));
+        // "done" is a default column, but the match is exact, so the differently
+        // cased name is an extra column, not a default one.
+        note_column("Done", &mut extra);
+        assert_eq!(
+            extra,
+            BTreeSet::from(["blocked".to_string(), "Done".to_string()])
+        );
+    }
+
+    #[test]
     fn folds_a_card_through_its_lifecycle() {
         let create = body(
             "c1",
