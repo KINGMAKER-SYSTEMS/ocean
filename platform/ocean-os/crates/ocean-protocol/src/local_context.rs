@@ -569,6 +569,40 @@ mod tests {
     }
 
     #[test]
+    fn ollama_runner_matches_name_or_model_after_canonicalization() {
+        assert!(ollama_runner_matches(
+            &json!({"name": "qwen:latest"}),
+            "qwen"
+        ));
+        assert!(ollama_runner_matches(
+            &json!({"model": "qwen"}),
+            "qwen:latest"
+        ));
+        assert!(ollama_runner_matches(
+            &json!({"name": "registry.ollama.ai/library/Qwen:latest"}),
+            "qwen"
+        ));
+        assert!(ollama_runner_matches(&json!({"model": "QWEN"}), "qwen"));
+        assert!(!ollama_runner_matches(
+            &json!({"name": "acme/qwen"}),
+            "qwen"
+        ));
+        assert!(!ollama_runner_matches(
+            &json!({"name": "qwen"}),
+            "acme/qwen"
+        ));
+        assert!(!ollama_runner_matches(
+            &json!({"name": "acme/qwen:latest"}),
+            "registry.ollama.ai/library/qwen:latest"
+        ));
+        assert!(!ollama_runner_matches(&json!({"size": 4096}), "qwen"));
+        assert!(!ollama_runner_matches(
+            &json!({"name": 7, "model": null}),
+            "qwen"
+        ));
+    }
+
+    #[test]
     fn serving_context_takes_priority_and_legacy_overrides_respect_the_model_limit() {
         let mut info = json!({
             "serving_context_length": 32768,

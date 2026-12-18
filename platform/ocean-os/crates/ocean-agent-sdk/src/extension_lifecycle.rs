@@ -1028,9 +1028,120 @@ pub struct Shutdown {
 mod tests {
     use super::*;
 
+    fn lifecycle_event(kind: LifecycleEventKind, metadata: LifecycleMetadata) -> LifecycleEvent {
+        LifecycleEvent {
+            protocol: ProtocolName,
+            version: ProtocolV1,
+            frame: EventFrame,
+            daemon_boot_id: Uuid::new_v4(),
+            sequence: Sequence(1),
+            event_id: Uuid::new_v4(),
+            occurred_at: MillisecondTimestamp::new(Utc::now()),
+            kind,
+            scope: LifecycleScope::default(),
+            metadata,
+        }
+    }
+
+    #[test]
+    fn deserialize_uuid_v4_accepts_v4_and_rejects_other_versions() {
+        let v4 = Uuid::new_v4();
+        let v4_json = format!("\"{v4}\"");
+        let mut de = serde_json::Deserializer::from_str(&v4_json);
+        assert_eq!(deserialize_uuid_v4(&mut de).unwrap(), v4);
+
+        let v5 = Uuid::new_v5(&Uuid::NAMESPACE_DNS, b"ocean");
+        let v5_json = format!("\"{v5}\"");
+        let mut de = serde_json::Deserializer::from_str(&v5_json);
+        let err = deserialize_uuid_v4(&mut de).unwrap_err();
+        assert!(err.to_string().contains("event_id must be a UUID v4"));
+
+        let mut de = serde_json::Deserializer::from_str("\"not-a-uuid\"");
+        assert!(deserialize_uuid_v4(&mut de).is_err());
+    }
+
+    #[test]
+    fn metadata_matches_kind_pairs_each_kind_with_its_metadata() {
+        let empty = || LifecycleMetadata::Empty(EmptyMetadata {});
+        let session_stopped = || {
+            LifecycleMetadata::SessionStopped(SessionStoppedMetadata {
+                reason: SessionStopReason::ExplicitStop,
+            })
+        };
+        let daemon_stopping = || {
+            LifecycleMetadata::DaemonStopping(DaemonStoppingMetadata {
+                reason: DaemonStopReason::GracefulShutdown,
+            })
+        };
+
+        for (kind, metadata) in [
+            (LifecycleEventKind::SessionStarted, empty()),
+            (LifecycleEventKind::TurnStarted, empty()),
+            (LifecycleEventKind::SessionStopped, session_stopped()),
+            (LifecycleEventKind::DaemonStopping, daemon_stopping()),
+        ] {
+            assert!(lifecycle_event(kind, metadata).metadata_matches_kind());
+        }
+
+        for (kind, metadata) in [
+            (LifecycleEventKind::DaemonStarted, empty()),
+            (LifecycleEventKind::ToolStarted, empty()),
+            (LifecycleEventKind::SessionStarted, session_stopped()),
+            (LifecycleEventKind::SessionStopped, daemon_stopping()),
+            (LifecycleEventKind::DaemonStopping, empty()),
+        ] {
+            assert!(!lifecycle_event(kind, metadata).metadata_matches_kind());
+        }
+    }
+
     #[test]
     fn daemon_version_serialize_revalidates_private_invariant() {
         let invalid = DaemonVersion("not-semver".to_owned());
         assert_eq!(encode_frame(&invalid), Err(FrameError::InvalidFrame));
+    }
+
+    #[test]
+    fn reject_duplicate_keys_accepts_distinct_top_level_keys() {
+        assert_eq!(reject_duplicate_keys(b"{\"a\":1,\"b\":2}"), Ok(()));
+    }
+
+    #[test]
+    fn reject_duplicate_keys_rejects_duplicate_top_level_keys() {
+        assert_eq!(
+            reject_duplicate_keys(b"{\"a\":1,\"a\":2}"),
+            Err(FrameError::InvalidFrame)
+        );
+    }
+
+    #[test]
+    fn reject_duplicate_keys_rejects_duplicates_in_nested_objects() {
+        assert_eq!(
+            reject_duplicate_keys(b"{\"x\":{\"k\":1,\"k\":2}}"),
+            Err(FrameError::InvalidFrame)
+        );
+    }
+
+    #[test]
+    fn reject_duplicate_keys_rejects_duplicates_inside_array_elements() {
+        assert_eq!(
+            reject_duplicate_keys(b"{\"x\":[{\"k\":1,\"k\":2}]}"),
+            Err(FrameError::InvalidFrame)
+        );
+    }
+
+    #[test]
+    fn reject_duplicate_keys_accepts_same_key_in_sibling_objects() {
+        assert_eq!(
+            reject_duplicate_keys(b"{\"x\":{\"k\":1},\"y\":{\"k\":2}}"),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn reject_duplicate_keys_rejects_trailing_bytes_after_value() {
+        assert_eq!(
+            reject_duplicate_keys(b"{\"a\":1}{\"b\":2}"),
+            Err(FrameError::InvalidFrame)
+        );
     }
 }
