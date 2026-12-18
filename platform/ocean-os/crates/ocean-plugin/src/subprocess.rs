@@ -536,6 +536,62 @@ mod tests {
     use super::*;
     use anyhow::Result;
 
+    /// Build an `Incoming` whose `id` field is the given raw JSON fragment.
+    fn incoming_with_id(id_json: &str) -> Incoming {
+        serde_json::from_str(&format!(
+            r#"{{"jsonrpc":"2.0","id":{id_json},"result":{{}}}}"#
+        ))
+        .expect("test fixture should parse")
+    }
+
+    /// A plain numeric id is returned as-is.
+    #[test]
+    fn numeric_id_accepts_plain_number() {
+        assert_eq!(numeric_id(&incoming_with_id("7")), Some(7));
+    }
+
+    /// Some peers echo ids as strings; a numeric string still routes.
+    #[test]
+    fn numeric_id_accepts_string_encoded_number() {
+        assert_eq!(numeric_id(&incoming_with_id(r#""42""#)), Some(42));
+    }
+
+    /// Anything not a u64 — negative, fractional, non-numeric, null, object,
+    /// or no id at all — must not match a waiter.
+    #[test]
+    fn numeric_id_rejects_non_u64_ids() {
+        // Negative number.
+        assert_eq!(numeric_id(&incoming_with_id("-1")), None);
+        // Float.
+        assert_eq!(numeric_id(&incoming_with_id("1.5")), None);
+        // Non-numeric string.
+        assert_eq!(numeric_id(&incoming_with_id(r#""abc""#)), None);
+        // Negative number as a string.
+        assert_eq!(numeric_id(&incoming_with_id(r#""-1""#)), None);
+        // JSON null (present but null, not absent).
+        assert_eq!(numeric_id(&incoming_with_id("null")), None);
+        // Object id.
+        assert_eq!(numeric_id(&incoming_with_id(r#"{"seq":1}"#)), None);
+        // Missing id entirely.
+        let no_id: Incoming =
+            serde_json::from_str(r#"{"jsonrpc":"2.0","result":{}}"#).expect("should parse");
+        assert_eq!(numeric_id(&no_id), None);
+    }
+
+    /// The full u64 range is preserved, both as a number and as a string, so
+    /// high-id requests are not silently truncated.
+    #[test]
+    fn numeric_id_accepts_u64_max() {
+        assert_eq!(
+            numeric_id(&incoming_with_id("18446744073709551615")),
+            Some(u64::MAX)
+        );
+        assert_eq!(
+            numeric_id(&incoming_with_id(r#""18446744073709551615""#)),
+            Some(u64::MAX)
+        );
+    }
+
     /// A transport whose `recv()` panics once a signal fires. `send` and `close`
     /// are no-ops that succeed, so a `request()` registers its waiter and the
     /// outbound write goes through — then, when the test signals, the I/O loop's
