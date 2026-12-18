@@ -2926,7 +2926,8 @@ impl ChatComponent {
             },
             // Pane/center navigation — the app owns Focus/Center, so emit a
             // targeted Navigate and let it move there.
-            "/sessions" | "/resume" => Some(Action::Navigate(Nav::Sessions)),
+            "/sessions" => Some(Action::Navigate(Nav::Sessions)),
+            "/resume" => Some(Action::OpenResume),
             // Surface handoff — the app owns the bound session id and the OS
             // open; it answers with an honest notice when nothing is bound yet.
             "/web" => Some(Action::OpenInSurface(SurfaceTarget::Web)),
@@ -6213,6 +6214,19 @@ mod tests {
         let act = chat.run_slash("/providers", "");
 
         assert!(matches!(act, Some(Action::OpenProviders)));
+    }
+
+    #[test]
+    fn slash_resume_opens_picker_and_sessions_focuses_the_rail() {
+        let mut chat = ChatComponent::default();
+        assert!(matches!(
+            chat.run_slash("/resume", ""),
+            Some(Action::OpenResume)
+        ));
+        assert!(matches!(
+            chat.run_slash("/sessions", ""),
+            Some(Action::Navigate(Nav::Sessions))
+        ));
     }
 
     #[test]
