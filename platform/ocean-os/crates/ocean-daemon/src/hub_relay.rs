@@ -336,7 +336,7 @@ mod tests {
             provider_logins: Arc::new(crate::provider_auth::ProviderLogins::with_auth_file(
                 auth_file,
             )),
-            ..crate::tests::fake_convene_state(&dir)
+            ..crate::tests::fake_convene_state(dir)
         };
         crate::app_router(Default::default(), Default::default(), true).with_state(state)
     }

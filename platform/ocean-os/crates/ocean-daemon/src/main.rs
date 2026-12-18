@@ -192,6 +192,13 @@ mod room_connection;
 /// Restart-safe outbound Bedrock room client and per-room supervisor (S2 P2-B).
 mod room_federation;
 mod room_github_read;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "approved-mail dispatch is staged and tested but not wired to a caller yet"
+    )
+)]
 mod room_mail_dispatch;
 /// Retention sweeps and orphan cleanup for closed rooms.
 mod room_maintenance;
@@ -259,13 +266,15 @@ use model_catalog::{model_get, model_set, models_list};
 #[cfg(test)]
 use model_roles::resolve_effective_model_id;
 use model_roles::{load_model_roles, resolve_advisor_alias, resolve_turn_model};
+#[cfg(test)]
+use persistent_rooms::room_post_message;
 use persistent_rooms::{
     me_get, me_put, resolve_named_agent, room_create, room_create_invite, room_db_path,
     room_events, room_get, room_get_read_cursor, room_inspect, room_join, room_leave,
-    room_patch_read_cursor, room_post_message, room_post_message_route, room_redeem_invite,
-    room_register_agents, room_retry_outbox, room_snapshot, room_transcript, room_update,
-    rooms_list_persistent, run_federated_trigger_dispatcher, with_rooms, with_rooms_handle,
-    RoomAccessWakeBus, RoomReadCursorWakeBus, RoomStoreHandle, RoomWakeBus,
+    room_patch_read_cursor, room_post_message_route, room_redeem_invite, room_register_agents,
+    room_retry_outbox, room_snapshot, room_transcript, room_update, rooms_list_persistent,
+    run_federated_trigger_dispatcher, with_rooms, with_rooms_handle, RoomAccessWakeBus,
+    RoomReadCursorWakeBus, RoomStoreHandle, RoomWakeBus,
 };
 use project_registry::{
     canonical_git_common_dir, discover_project_worktrees, project_create, project_delete,
@@ -355,10 +364,6 @@ struct AppState {
     /// observability deck survives a refresh (OCEAN-58). Convergence is still
     /// decided only by the per-council `QuorumEngine`; this only mirrors it.
     longhouse: LonghouseRegistryHandle,
-    /// Issue #313: the boot-resolved `OCEAN_LONGHOUSE_MODE` gate. Discovery
-    /// (`GET /`) and the router read one resolved value, so the document never
-    /// advertises a route this daemon did not mount.
-    longhouse_enabled: bool,
     /// Persistent Room lifecycle store (OCEAN-65 / OCEAN-107): durable room
     /// entities (roster + transcript + trigger policy), backed by
     /// `ocean_store::SqliteRoomStore` (OCEAN-86) so rooms and transcripts survive
@@ -902,7 +907,7 @@ fn app_router(
         // Login hub relay (issue #970): stream a provider model through this
         // daemon's own credential. Operator-gated inside the handler, exactly
         // like the login surface below.
-        .route("/v1/hub/model-stream", post(hub_relay::model_stream))
+        .route(hub_relay::HUB_STREAM_PATH, post(hub_relay::model_stream))
         // Operator-authenticated coding-plan login surface (web identity M3).
         .route("/v1/auth/providers", get(provider_auth::list))
         .route(
@@ -1307,7 +1312,6 @@ async fn main() -> anyhow::Result<()> {
         permissions: Arc::new(RwLock::new(HashMap::new())),
         steering_outcomes: Arc::new(SteeringOutcomeRegistry::default()),
         longhouse,
-        longhouse_enabled,
         rooms,
         room_operator,
         room_attachments_root: Arc::new(room_attachments_root),
@@ -2186,8 +2190,8 @@ async fn root(
     // Issue #313: say whether Longhouse is mounted, and list only the routes
     // this daemon actually serves. Both fields read the SAME resolved gate the
     // router mounted `longhouse_routes()` with, so discovery can never disagree
-    // with what answers. `state.longhouse_enabled` alone would describe the
-    // fixture, not the router under test.
+    // with what answers. `AppState` deliberately carries no copy of the gate:
+    // one would describe the fixture, not the router under test.
     let _ = &state;
     Json(json!({
         "ok": true,
@@ -16771,7 +16775,6 @@ mod tests {
             permissions: Arc::new(RwLock::new(HashMap::new())),
             steering_outcomes: Arc::new(SteeringOutcomeRegistry::default()),
             longhouse: Arc::new(Mutex::new(ocean_longhouse::LonghouseRegistry::new())),
-            longhouse_enabled: true,
             rooms,
             room_operator: Arc::new(room_operator::OperatorIdentity::for_test(
                 Some("test-room-operator"),
@@ -20445,7 +20448,6 @@ esac
             permissions: Arc::new(RwLock::new(HashMap::new())),
             steering_outcomes: Arc::new(SteeringOutcomeRegistry::default()),
             longhouse: Arc::new(Mutex::new(ocean_longhouse::LonghouseRegistry::new())),
-            longhouse_enabled: true,
             rooms,
             room_operator: Arc::new(room_operator::OperatorIdentity::for_test(
                 Some("test-room-operator"),
@@ -21126,7 +21128,6 @@ esac
             permissions: Arc::new(RwLock::new(HashMap::new())),
             steering_outcomes: Arc::new(SteeringOutcomeRegistry::default()),
             longhouse: Arc::new(Mutex::new(ocean_longhouse::LonghouseRegistry::new())),
-            longhouse_enabled: true,
             rooms,
             room_operator: Arc::new(room_operator::OperatorIdentity::for_test(
                 Some("test-room-operator"),
@@ -23399,7 +23400,6 @@ esac
             permissions: Arc::new(RwLock::new(HashMap::new())),
             steering_outcomes: Arc::new(SteeringOutcomeRegistry::default()),
             longhouse: Arc::new(Mutex::new(ocean_longhouse::LonghouseRegistry::new())),
-            longhouse_enabled: true,
             rooms,
             room_operator: Arc::new(room_operator::OperatorIdentity::for_test(
                 Some("test-room-operator"),
@@ -31338,7 +31338,7 @@ esac
         );
         std::fs::remove_dir_all(&commands).unwrap();
         std::fs::write(&commands, "not a directory").unwrap();
-        let (status, response) = agent_turn(State(state.clone()), Json(req.clone())).await;
+        let (status, _) = agent_turn(State(state.clone()), Json(req.clone())).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(
             state
