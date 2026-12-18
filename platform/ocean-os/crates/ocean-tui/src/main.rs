@@ -27,6 +27,10 @@ struct Cli {
     /// Resume an Ocean session by exact id or unambiguous id prefix.
     #[arg(long, env = "OCEAN_SESSION")]
     session: Option<String>,
+
+    /// Resume the most recently updated interactive TUI session.
+    #[arg(short = 'c', long = "continue", conflicts_with = "session")]
+    continue_session: bool,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -40,6 +44,7 @@ fn main() -> anyhow::Result<()> {
         &cli.url,
         root.to_string_lossy().into_owned(),
         cli.session.as_deref(),
+        cli.continue_session,
     )
 }
 
@@ -102,6 +107,24 @@ mod tests {
     fn session_flag_targets_the_native_workbench() {
         let cli = Cli::try_parse_from(["ocean", "--session", "abc123"]).expect("valid CLI");
         assert_eq!(cli.session.as_deref(), Some("abc123"));
+        assert!(!cli.continue_session);
+    }
+
+    #[test]
+    fn continue_flag_parses_long_and_short_forms() {
+        let long = Cli::try_parse_from(["ocean", "--continue"]).expect("valid --continue");
+        assert!(long.continue_session);
+        assert!(long.session.is_none());
+
+        let short = Cli::try_parse_from(["ocean", "-c"]).expect("valid -c");
+        assert!(short.continue_session);
+        assert!(short.session.is_none());
+    }
+
+    #[test]
+    fn continue_flag_conflicts_with_session() {
+        assert!(Cli::try_parse_from(["ocean", "--continue", "--session", "x"]).is_err());
+        assert!(Cli::try_parse_from(["ocean", "-c", "--session", "x"]).is_err());
     }
 
     #[test]

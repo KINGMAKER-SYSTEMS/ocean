@@ -453,8 +453,9 @@ pub fn maybe_autostart_prod(url: &str, guard: &AutostartGuard) -> AutostartOutco
     }
 }
 
-// Live restart. No `/restart` caller yet, so this stays `allow(dead_code)`.
-#[allow(dead_code)]
+// Live restart of an outdated daemon. `/restart` calls `restart_daemon_prod`
+// only when `daemon_is_current` is false. Autostart still uses `kickstart`
+// without `-k`.
 mod live_restart {
     use std::path::Path;
     use std::process::Command;
@@ -691,11 +692,9 @@ mod live_restart {
     }
 }
 
-// Unused until `/restart` is wired. `restart_daemon_prod` has no caller here.
-#[allow(dead_code, unused_imports)]
-pub(crate) use live_restart::{
-    poll_until, restart_daemon_prod, restart_daemon_with, RestartDaemonOutcome,
-};
+#[cfg(test)]
+pub(crate) use live_restart::restart_daemon_with;
+pub(crate) use live_restart::{poll_until, restart_daemon_prod, RestartDaemonOutcome};
 
 // ── tests ───────────────────────────────────────────────────────────────────────
 
