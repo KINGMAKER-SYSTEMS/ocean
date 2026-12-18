@@ -687,9 +687,11 @@ fn select_project_instruction(
 mod tests {
     use super::{
         append_room_history_context, append_room_mail_context, append_room_memory_context,
-        assemble_system_prompt, build_turn_system_prompt, load_surface_profile_from,
-        serving_route_line, state_from_provider_config, surface_dir, surface_flag,
-        PromptMemoryContext, ProviderConfig, ProviderId, RuntimeState,
+        assemble_system_prompt, build_turn_system_prompt, cli_surface_prompt,
+        load_surface_profile_from, serving_route_line, state_from_provider_config, surface_dir,
+        surface_flag, tui_surface_prompt, voice_surface_prompt, web_surface_prompt,
+        PromptMemoryContext, ProviderConfig, ProviderId, RuntimeState, TUI_SURFACE_PROMPT,
+        WEB_SURFACE_COMPONENT_PROMPT,
     };
     use ocean_context::{ClaimStatus, Provenance};
     use ocean_memory::{
@@ -1755,5 +1757,37 @@ mod tests {
 
         assert!(prompt.contains(&format!("{}…", "x".repeat(200))));
         assert!(!prompt.contains(&long_fact));
+    }
+
+    #[test]
+    fn surface_prompt_helpers_append_expected_client_sections() {
+        let base = "Base system prompt.";
+
+        let web = web_surface_prompt(base, "Ocean Surface (web)");
+        assert!(web.starts_with(base));
+        assert!(web.contains("## Current client"));
+        assert!(web.contains("You are speaking through **Ocean Surface (web)**."));
+        assert!(web.contains("rich interactive Leptos components"));
+        assert!(web.contains(WEB_SURFACE_COMPONENT_PROMPT));
+
+        let tui = tui_surface_prompt(base);
+        assert_eq!(
+            tui,
+            format!("{base}\n\n## Current client\n\n{TUI_SURFACE_PROMPT}\n")
+        );
+
+        let cli = cli_surface_prompt(base);
+        assert!(cli.starts_with(base));
+        assert!(cli.contains("## Current client"));
+        assert!(cli.contains("**Ocean CLI**"));
+        assert!(cli.contains("one-shot terminal tool"));
+        assert!(cli.contains("No interactivity, just text output."));
+
+        let voice = voice_surface_prompt(base);
+        assert!(voice.starts_with(base));
+        assert!(voice.contains("## Current client"));
+        assert!(voice.contains("**Leo (voice)**"));
+        assert!(voice.contains("concise and spoken aloud"));
+        assert!(voice.contains("Do not use visual components."));
     }
 }
