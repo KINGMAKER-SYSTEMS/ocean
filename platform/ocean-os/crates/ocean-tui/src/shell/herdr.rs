@@ -318,12 +318,12 @@ fn launch(program: OsString, args: Vec<String>) {
     let _ = std::thread::Builder::new()
         .name("ocean-herdr-report".into())
         .spawn(move || {
-            let _ = Command::new(program)
-                .args(args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            // Same ETXTBSY retry as the bounded release path, so a report
+            // spawned while another thread holds a fresh fake or freshly
+            // written binary open is not silently dropped.
+            if let Some(mut child) = spawn_retrying_busy(&program, &args) {
+                let _ = child.wait();
+            }
         });
 }
 

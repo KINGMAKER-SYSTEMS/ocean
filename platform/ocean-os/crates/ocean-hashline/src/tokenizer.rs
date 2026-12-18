@@ -586,6 +586,27 @@ mod tests {
     }
 
     #[test]
+    fn scan_number_skips_whitespace_and_returns_the_remainder() {
+        assert_eq!(scan_number("12abc"), Some((12, "abc")));
+        assert_eq!(scan_number("  7"), Some((7, "")));
+    }
+
+    #[test]
+    fn scan_number_rejects_zero_and_malformed_input() {
+        for input in ["0", "00", "", "abc", "-3", "99999999999999999999999"] {
+            assert_eq!(scan_number(input), None, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn scan_range_sep_consumes_each_form_and_rejects_plain_text() {
+        for input in [".=5", "..5", "-5", " 5"] {
+            assert_eq!(scan_range_sep(input), Some("5"), "{input:?}");
+        }
+        assert_eq!(scan_range_sep("x"), None);
+    }
+
+    #[test]
     fn range_separators_leave_the_end_number_unconsumed() {
         for input in [".=7:", "..7:", "-7:", " 7:"] {
             assert_eq!(scan_range_sep(input), Some("7:"), "{input:?}");
