@@ -272,4 +272,31 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn validate_tool_component_accepts_component_shaped_names() {
+        for name in ["search", "web-fetch", "get_item", "a1"] {
+            validate_tool_component("plugin `name`", name)
+                .unwrap_or_else(|error| panic!("`{name}` must be accepted: {error}"));
+        }
+    }
+
+    #[test]
+    fn validate_tool_component_rejects_invalid_names_with_field_name() {
+        for name in [
+            "",
+            "a__b",
+            "_lead",
+            "trail_",
+            "has space",
+            "dot.name",
+            "ünïcode",
+        ] {
+            let error = validate_tool_component("`name`", name).unwrap_err();
+            assert!(
+                error.to_string().contains("`name`"),
+                "rejecting `{name}` must name the field: {error}"
+            );
+        }
+    }
 }

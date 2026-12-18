@@ -689,6 +689,38 @@ pub fn PaletteView(registry: CommandRegistry, open: RwSignal<bool>) -> impl Into
 mod tests {
     use super::*;
 
+    // ── fuzzy matching ──────────────────────────────────────────────────
+
+    #[test]
+    fn slash_subseq_matches_in_order_subsequence_case_insensitively() {
+        assert!(slash_subseq("Compact", "cpt"));
+        assert!(slash_subseq("COMPACT", "cpt"));
+        assert!(slash_subseq("compact", "compact"));
+    }
+
+    #[test]
+    fn slash_subseq_rejects_out_of_order_query() {
+        assert!(!slash_subseq("compact", "tcp"));
+    }
+
+    #[test]
+    fn slash_subseq_empty_query_always_matches() {
+        assert!(slash_subseq("compact", ""));
+        assert!(slash_subseq("", ""));
+    }
+
+    #[test]
+    fn slash_subseq_rejects_query_longer_than_target() {
+        assert!(!slash_subseq("abc", "abcd"));
+    }
+
+    #[test]
+    fn slash_subseq_uppercase_query_does_not_match() {
+        // Current behaviour: only the target is lowercased, so an uppercase
+        // query never matches any target.
+        assert!(!slash_subseq("compact", "CPT"));
+    }
+
     // ── selection helpers ────────────────────────────────────────────────
 
     #[test]
