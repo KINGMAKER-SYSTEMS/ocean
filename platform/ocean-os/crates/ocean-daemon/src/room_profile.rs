@@ -1569,6 +1569,50 @@ printf '%s' fixture-secret >&2
     }
 
     #[test]
+    fn bounded_text_trims_and_enforces_single_line_char_bounds() {
+        let code = "invalid_test_text";
+
+        // Surrounding whitespace is trimmed away and the trimmed value wins.
+        assert_eq!(bounded_text("  pivot  ", 32, code).unwrap(), "pivot");
+        assert_eq!(bounded_text("\t pad \n", 32, code).unwrap(), "pad");
+
+        // Empty and whitespace-only values are rejected.
+        for blank in ["", "   ", "\t"] {
+            assert_eq!(
+                bounded_text(blank, 32, code).unwrap_err().code(),
+                code,
+                "{blank:?}"
+            );
+        }
+
+        // The bound is counted in chars, not bytes: "ééé" is 3 chars but 6
+        // bytes, so it fits max_chars = 3 while "éééé" (4 chars) does not.
+        assert_eq!(bounded_text("ééé", 3, code).unwrap(), "ééé");
+        assert_eq!(
+            bounded_text("éééé", 3, code).unwrap_err().code(),
+            code,
+            "4 chars over a 3-char bound"
+        );
+
+        // Inner control characters and row-forging brackets are rejected.
+        for bad in ["a\nb", "a\tb", "a[b", "a]b"] {
+            assert_eq!(
+                bounded_text(bad, 32, code).unwrap_err().code(),
+                code,
+                "{bad:?}"
+            );
+        }
+
+        // The error carries whichever code the caller passed in.
+        assert_eq!(
+            bounded_text("", 8, "invalid_other_text")
+                .unwrap_err()
+                .code(),
+            "invalid_other_text"
+        );
+    }
+
+    #[test]
     fn a_remote_must_be_a_url_or_scp_target_and_never_a_path() {
         for ok in [
             "https://github.com/org/repo.git",

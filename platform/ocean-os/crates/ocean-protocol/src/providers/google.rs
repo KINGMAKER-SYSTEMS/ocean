@@ -953,6 +953,73 @@ mod tests {
         }
     }
 
+    #[test]
+    fn has_daily_quota_violation_matches_daily_free_tier_quota_ids() {
+        let quota_type = "type.googleapis.com/google.rpc.QuotaFailure";
+        let daily_requests = "GenerateRequestsPerDayPerProjectPerModel-FreeTier";
+        let daily_tokens = "GenerateContentInputTokensPerModelPerDay-FreeTier";
+        let per_minute = "GenerateRequestsPerMinutePerProjectPerModel-FreeTier";
+        let quota_body = |code: i64, status: &str, detail_type: &str, quota_id: &str| {
+            json!({
+                "error": {
+                    "code": code,
+                    "status": status,
+                    "details": [{
+                        "@type": detail_type,
+                        "violations": [{"quotaId": quota_id}]
+                    }]
+                }
+            })
+            .to_string()
+        };
+        let cases = [
+            (
+                "daily requests quota",
+                quota_body(429, "RESOURCE_EXHAUSTED", quota_type, daily_requests),
+                true,
+            ),
+            (
+                "daily tokens quota",
+                quota_body(429, "RESOURCE_EXHAUSTED", quota_type, daily_tokens),
+                true,
+            ),
+            (
+                "per-minute quota",
+                quota_body(429, "RESOURCE_EXHAUSTED", quota_type, per_minute),
+                false,
+            ),
+            (
+                "code 503",
+                quota_body(503, "RESOURCE_EXHAUSTED", quota_type, daily_requests),
+                false,
+            ),
+            (
+                "status UNAVAILABLE",
+                quota_body(429, "UNAVAILABLE", quota_type, daily_requests),
+                false,
+            ),
+            (
+                "retry-info detail",
+                quota_body(
+                    429,
+                    "RESOURCE_EXHAUSTED",
+                    "google.rpc.RetryInfo",
+                    daily_requests,
+                ),
+                false,
+            ),
+            (
+                "no details key",
+                json!({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED"}}).to_string(),
+                false,
+            ),
+            ("not json", "not json".to_string(), false),
+        ];
+        for (label, body, expected) in cases {
+            assert_eq!(has_daily_quota_violation(&body), expected, "{label}");
+        }
+    }
+
     #[tokio::test]
     async fn function_call_thought_signatures_round_trip() {
         // Gemini GenerateContent SSE fixture with placeholder signatures.
