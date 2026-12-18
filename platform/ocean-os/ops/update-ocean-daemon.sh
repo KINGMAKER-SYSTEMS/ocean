@@ -351,9 +351,11 @@ fi
 built_rev() {
   local probe_home="$STATE_DIR/probe-home"
   rm -rf "$probe_home"; mkdir -p "$probe_home"
-  ( cd "$probe_home" && env -i PATH="$PATH" HOME="$probe_home" OCEAN_UNSUPERVISED=1 \
+  # `timeout` goes outside `env -i`: on stock macOS it is the shell function from the common helper, and
+  # `env` can only run programs, so `env ... timeout` found nothing and every build was rejected.
+  ( cd "$probe_home" && timeout 20 env -i PATH="$PATH" HOME="$probe_home" OCEAN_UNSUPERVISED=1 \
       OCEAN_BIND=127.0.0.1:1 OCEAN_ALLOW_REPO_CWD=1 \
-      timeout 20 "$BIN" --version 2>/dev/null ) | grep -oE '[0-9a-f]{12}(-dirty)?' | head -1 || true
+      "$BIN" --version 2>/dev/null ) | grep -oE '[0-9a-f]{12}(-dirty)?' | head -1 || true
   rm -rf "$probe_home"
 }
 BUILT_REV="$(built_rev)"
