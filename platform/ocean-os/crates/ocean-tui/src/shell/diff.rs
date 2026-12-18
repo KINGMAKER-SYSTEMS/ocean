@@ -462,4 +462,52 @@ mod tests {
         assert_eq!(trim_eol("a\r"), "a\r");
         assert_eq!(trim_eol(""), "");
     }
+
+    #[test]
+    fn word_segments_identical_pair_is_none() {
+        // Identical lines have no intra-line highlight to show.
+        assert!(word_segments("let x = 1;", "let x = 1;").is_none());
+        assert!(word_segments("", "").is_none());
+    }
+
+    #[test]
+    fn word_segments_dissimilar_pair_is_none() {
+        // No shared words → ratio below WORD_SIMILARITY_FLOOR (0.5), so the
+        // pair is too dissimilar for a meaningful intra-line edit.
+        let del = "the quick brown fox jumps over the lazy dog";
+        let add = "completely unrelated zebra quantum physics equation";
+        assert!(word_segments(del, add).is_none());
+    }
+
+    #[test]
+    fn word_segments_one_word_change_flags_only_that_word() {
+        let del = "let x = 1;";
+        let add = "let x = 2;";
+        let (dsegs, asegs) = word_segments(del, add).expect("similar pair segments");
+
+        // Concatenating each side's segment text reproduces the original line.
+        let joined_del: String = dsegs.iter().map(|s| s.text.as_str()).collect();
+        let joined_add: String = asegs.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(joined_del, del);
+        assert_eq!(joined_add, add);
+
+        // Only the changed word is flagged on each side. similar's word mode
+        // splits on whitespace only, so the trailing `;` rides with the token.
+        let del_changed: Vec<&str> = dsegs
+            .iter()
+            .filter(|s| s.changed)
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(del_changed, vec!["1;"]);
+        let add_changed: Vec<&str> = asegs
+            .iter()
+            .filter(|s| s.changed)
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(add_changed, vec!["2;"]);
+
+        // The shared prefix stays unflagged on both sides.
+        assert!(dsegs.iter().any(|s| !s.changed && s.text.contains("let x")));
+        assert!(asegs.iter().any(|s| !s.changed && s.text.contains("let x")));
+    }
 }
