@@ -52,6 +52,12 @@ pub const COMMANDS: &[SlashCommand] = &[
         soon: false,
     },
     SlashCommand {
+        name: "/restart",
+        desc: "reopen this chat on the installed ocean and daemon",
+        group: "session",
+        soon: false,
+    },
+    SlashCommand {
         name: "/resume",
         desc: "resume a past session",
         group: "session",
@@ -487,6 +493,7 @@ mod tests {
         assert!(is_command("/model"));
         assert!(is_command("/stop"));
         assert!(is_command("/abort"));
+        assert!(is_command("/restart"));
         assert!(is_command("/permissions"));
         assert!(is_command("/compact"));
         assert!(!is_command("/home")); // a path, not a command

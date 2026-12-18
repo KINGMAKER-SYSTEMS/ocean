@@ -2790,6 +2790,7 @@ impl ChatComponent {
         let args = args.trim();
         match name {
             "/quit" => Some(Action::Quit),
+            "/restart" => Some(Action::Restart),
             "/stop" | "/abort" => {
                 let cleared = self.discard_queued_prompts();
                 if self.busy {
@@ -6043,6 +6044,20 @@ mod tests {
         assert_eq!(m.first().map(|c| c.name.as_str()), Some("/model"));
         // A message that merely contains a slash mid-text is not command mode.
         assert!(chat_with("/model with args").slash_matches().is_empty());
+    }
+
+    #[test]
+    fn restart_slash_yields_restart_even_when_busy() {
+        let mut chat = ChatComponent {
+            busy: true,
+            ..ChatComponent::default()
+        };
+        assert!(chat.is_busy());
+        assert!(matches!(
+            chat.run_slash("/restart", ""),
+            Some(Action::Restart)
+        ));
+        assert!(chat.is_busy(), "restart must not cancel the turn");
     }
 
     #[test]
