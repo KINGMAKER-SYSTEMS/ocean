@@ -462,6 +462,49 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn parse_line_returns_none_for_empty_and_lone_cr() {
+        assert!(matches!(parse_line(b""), Ok(None)));
+        assert!(matches!(parse_line(b"\r"), Ok(None)));
+    }
+
+    #[test]
+    fn parse_line_decodes_event_with_and_without_trailing_cr() {
+        let event = AssistantMessageEvent::TextStart { content_index: 3 };
+        let line = serde_json::to_vec(&event).expect("encode event");
+        assert!(matches!(
+            parse_line(&line),
+            Ok(Some(AssistantMessageEvent::TextStart { content_index: 3 }))
+        ));
+        let mut crlf = line;
+        crlf.push(b'\r');
+        assert!(matches!(
+            parse_line(&crlf),
+            Ok(Some(AssistantMessageEvent::TextStart { content_index: 3 }))
+        ));
+    }
+
+    #[test]
+    fn parse_line_rejects_malformed_json() {
+        assert!(matches!(
+            parse_line(b"{\"type\": \"start\""),
+            Err(Error::Json(_))
+        ));
+        assert!(matches!(parse_line(b"not json"), Err(Error::Json(_))));
+    }
+
+    #[test]
+    fn parse_line_rejects_line_exceeding_max_event_bytes() {
+        let line = vec![b'x'; MAX_EVENT_BYTES + 1];
+        let Err(Error::InvalidResponse(message)) = parse_line(&line) else {
+            panic!("line over the byte limit must fail");
+        };
+        assert!(
+            message.contains(&MAX_EVENT_BYTES.to_string()),
+            "error must mention the byte limit: {message}"
+        );
+    }
+
     #[tokio::test]
     async fn hub_does_not_follow_redirects() {
         let redirect = b"HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:9/secret\r\ncontent-length: 0\r\n\r\n".to_vec();

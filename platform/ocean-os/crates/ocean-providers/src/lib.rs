@@ -7873,6 +7873,7 @@ mod native_readiness_tests {
 #[cfg(test)]
 mod backup_account_tests {
     use super::*;
+    use std::cmp::Ordering;
 
     fn env_for(dir: &Path, root: serde_json::Value) -> ProviderEnv {
         let auth = dir.join("auth.json");
@@ -7992,5 +7993,31 @@ mod backup_account_tests {
             serde_json::json!({"openai-codex": {"type":"oauth","access":"main-token"}}),
         );
         assert_eq!(provider_accounts(&env, &ProviderId::OpenAiCodex).len(), 1);
+    }
+
+    #[test]
+    fn account_label_order_compares_numeric_labels_by_value() {
+        assert_eq!(account_label_order("2", "10"), Ordering::Less);
+        assert_eq!(account_label_order("10", "2"), Ordering::Greater);
+        assert_eq!(account_label_order("7", "7"), Ordering::Equal);
+    }
+
+    #[test]
+    fn account_label_order_puts_numeric_labels_before_names() {
+        assert_eq!(account_label_order("9", "alpha"), Ordering::Less);
+        assert_eq!(account_label_order("alpha", "3"), Ordering::Greater);
+    }
+
+    #[test]
+    fn account_label_order_falls_back_to_lexical_for_names() {
+        assert_eq!(account_label_order("alpha", "beta"), Ordering::Less);
+        assert_eq!(account_label_order("work", "work"), Ordering::Equal);
+    }
+
+    #[test]
+    fn account_label_order_sorts_mixed_labels() {
+        let mut labels = ["work", "10", "2", "home", "1"];
+        labels.sort_by(|a, b| account_label_order(a, b));
+        assert_eq!(labels, ["1", "2", "10", "home", "work"]);
     }
 }
