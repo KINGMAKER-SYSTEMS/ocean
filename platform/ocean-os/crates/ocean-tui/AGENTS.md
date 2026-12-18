@@ -495,7 +495,13 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   after a typed non-timeout connection failure, never a probe/request timeout,
   HTTP error, or invalid response. Health failures still degrade status. Start via
   `launchctl kickstart` (no `-k`) when the LaunchAgent supervises it, direct
-  spawn (cwd=$HOME, reaped child) only when unsupervised. Eligibility gates
+  spawn (cwd=$HOME, reaped child) only when unsupervised. A live restart is
+  separate: `restart_daemon_prod` leaves a current daemon alone, runs
+  `launchctl kickstart -k` with `current_uid()` when launchd supervises, and
+  otherwise SIGTERMs the single port-4780 listener before `direct_spawn`.
+  Unknown supervision, an installer plist window, multiple listeners, or a
+  missing `lsof` do not spawn. `launchctl_kickstart` stays without `-k`.
+  No `/restart` command in this change. Eligibility gates
   run BEFORE any process probe: default `127.0.0.1:4780` only,
   `OCEAN_TUI_AUTOSTART=0` disables, `OCEAN_DAEMON_BIN` overrides discovery.
   Discovery uses native PATH splitting and the Windows `.exe` suffix, and
@@ -592,11 +598,11 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 ## Verification
 
 - `/restart` decision helpers (`shell/restart.rs`) are pure: no slash command,
-  process spawn, or `App::run` change. The module is `#[cfg(test)]`-gated in
-  `shell/mod.rs` until the command wiring gives it a production caller, so the
-  non-test binary carries no dead code and no `allow(dead_code)`. They decide
-  refusal while a turn is
-  active, daemon currency (running `GET /health` `revision` against the last
+  process spawn, or `App::run` change. `daemon_is_current` is a production
+  caller of `daemon_boot::restart_daemon_prod`. The other helpers stay
+  `#[cfg(test)]` until the command wiring gives them a production caller, so
+  the non-test binary carries no dead code and no `allow(dead_code)` for them.
+  They decide refusal while a turn is active, daemon currency (running `GET /health` `revision` against the last
   field of `ocean-daemon --version`; both hex, neither `unknown`, either a
   prefix of the other; never `HealthResponse.version`), the launcher path (first
   file `ocean` on `PATH`, else `~/.local/bin/ocean`, returned unchanged so the
