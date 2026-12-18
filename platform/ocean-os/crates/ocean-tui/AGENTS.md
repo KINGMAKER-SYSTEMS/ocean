@@ -124,7 +124,12 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   and its injected-value twin `config_dir_from`) plus `sessions`. Never join
   `$HOME/.config/ocean-rs` directly — with a config-dir override set the TUI
   would report "session not found" or list another profile's sessions, and
-  with no `HOME` it fell back to a relative path. `CLIENT_TAGS` mirrors every
+  with no `HOME` it fell back to a relative path. `latest_interactive`
+  returns the newest record whose `client_type` is exactly `tui` and whose
+  `workspace_root` (or `cwd`) falls under the project root, otherwise the
+  newest TUI session in the store. Any other `client_type`, including a
+  missing field, stays out of that selection. The resolver stays
+  `#[allow(dead_code)]` until the `--continue` flag calls it. `CLIENT_TAGS` mirrors every
   flag `ocean-agent`'s `surface_flag` emits (including `TAURI` for
   desktop-app turns); add a tag there when the taxonomy grows, or rail titles
   and resumed history leak the raw tag. `discover` filters through

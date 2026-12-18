@@ -369,6 +369,87 @@ fn resolve_in(base: &Path, query: &str) -> Result<Session, String> {
     }
 }
 
+/// Newest interactive TUI session for `root`.
+///
+/// Only records whose `client_type` is exactly `"tui"` qualify. The newest
+/// match whose `workspace_root` (else `cwd`) falls under `root` wins; when
+/// none do, the newest `tui` session anywhere in the store is returned.
+/// Order is `updated_ms` (file mtime in milliseconds when that field is
+/// absent), then session id, then path.
+#[allow(dead_code)] // Follow-up `--continue` task removes this once the CLI calls it.
+pub fn latest_interactive(root: &Path) -> Option<Session> {
+    latest_interactive_in(&sessions_dir(), root)
+}
+
+#[allow(dead_code)] // Follow-up `--continue` task removes this once the CLI calls it.
+fn latest_interactive_in(base: &Path, root: &Path) -> Option<Session> {
+    fn consider(best: &mut Option<(u64, Session)>, updated_ms: u64, session: Session) {
+        let replace = match best {
+            None => true,
+            Some((best_ms, best_session)) => {
+                (updated_ms, session.id.as_str(), session.path.as_path())
+                    > (
+                        *best_ms,
+                        best_session.id.as_str(),
+                        best_session.path.as_path(),
+                    )
+            }
+        };
+        if replace {
+            *best = Some((updated_ms, session));
+        }
+    }
+
+    let mut under_root: Option<(u64, Session)> = None;
+    let mut anywhere: Option<(u64, Session)> = None;
+    let Ok(dirs) = fs::read_dir(base) else {
+        return None;
+    };
+    for dir in dirs
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+    {
+        let Ok(files) = fs::read_dir(dir) else {
+            continue;
+        };
+        for path in files.flatten().map(|entry| entry.path()) {
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            if json_str(&value, "client_type") != Some("tui") {
+                continue;
+            }
+            let Some(session_root) = json_str(&value, "workspace_root")
+                .or_else(|| json_str(&value, "cwd"))
+                .map(PathBuf::from)
+            else {
+                continue;
+            };
+            let Some(session) = ocean_session_from_value(&session_root, &path, &value) else {
+                continue;
+            };
+            let updated_ms = value
+                .get("updated_ms")
+                .and_then(|ms| ms.as_u64())
+                .unwrap_or_else(|| mtime_secs(&path).saturating_mul(1000));
+            if worktree_label(root, &session_root).is_some() {
+                consider(&mut under_root, updated_ms, session);
+            } else {
+                consider(&mut anywhere, updated_ms, session);
+            }
+        }
+    }
+
+    under_root.or(anywhere).map(|(_, session)| session)
+}
+
 /// Daemon-aligned session store: the daemon's config dir (`OCEAN_CONFIG_DIR` →
 /// `XDG_CONFIG_HOME/ocean-rs` → HOME, or `USERPROFILE` on Windows →
 /// `./.ocean-rs`), then `sessions`. Reads the same records the daemon writes,
@@ -816,6 +897,45 @@ mod tests {
         .expect("write session");
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn write_client_session(
+        base: &Path,
+        file: &str,
+        id: &str,
+        updated_ms: Option<u64>,
+        workspace: Option<&Path>,
+        cwd: Option<&Path>,
+        client_type: Option<&str>,
+        title: &str,
+    ) {
+        let mut value = json!({
+            "id": id,
+            "model": "fake-ok",
+            "provider": "fake",
+            "messages": [{
+                "role": "user",
+                "content": [{ "type": "text", "text": title }]
+            }]
+        });
+        if let Some(ms) = updated_ms {
+            value["updated_ms"] = json!(ms);
+        }
+        if let Some(path) = workspace {
+            value["workspace_root"] = json!(path);
+        }
+        if let Some(path) = cwd {
+            value["cwd"] = json!(path);
+        }
+        if let Some(kind) = client_type {
+            value["client_type"] = json!(kind);
+        }
+        fs::write(
+            base.join("bucket").join(file),
+            serde_json::to_vec(&value).expect("encode session"),
+        )
+        .expect("write session");
+    }
+
     #[test]
     fn resolver_prefers_newest_exact_duplicate() {
         let base = resolver_fixture("exact");
@@ -853,6 +973,291 @@ mod tests {
             .unwrap_err()
             .contains("not found"));
         let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn resolver_latest_interactive_prefers_newest_tui_in_root() {
+        let base = resolver_fixture("latest-root");
+        let root = base.join("project");
+        let worktree = root.join("trees").join("feature");
+        let nested = root.join("nested");
+        let elsewhere = base.join("elsewhere");
+        // Same-second stamps: a seconds-only rank would tie and keep zzz-main.
+        write_client_session(
+            &base,
+            "main.json",
+            "zzz-main",
+            Some(5_000),
+            Some(&root),
+            Some(&root),
+            Some("tui"),
+            "older in root",
+        );
+        write_client_session(
+            &base,
+            "worktree.json",
+            "aaa-worktree",
+            Some(5_001),
+            Some(&worktree),
+            Some(&worktree),
+            Some("tui"),
+            "worktree",
+        );
+        write_client_session(
+            &base,
+            "cwd.json",
+            "mmm-cwd",
+            Some(5_002),
+            None,
+            Some(&nested),
+            Some("tui"),
+            "cwd only",
+        );
+        write_client_session(
+            &base,
+            "other.json",
+            "other-new",
+            Some(9_000),
+            Some(&elsewhere),
+            Some(&elsewhere),
+            Some("tui"),
+            "newer elsewhere",
+        );
+
+        let resolved = latest_interactive_in(&base, &root).expect("tui under root");
+        assert_eq!(resolved.id, "mmm-cwd");
+        assert_eq!(resolved.title, "cwd only");
+        assert_eq!(resolved.cwd, nested);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn resolver_latest_interactive_falls_back_when_root_has_no_tui() {
+        let base = resolver_fixture("latest-fallback");
+        let root = base.join("project");
+        let older_workspace = base.join("workspace-a");
+        let newer_workspace = base.join("workspace-b");
+        write_client_session(
+            &base,
+            "root-factory.json",
+            "root-factory",
+            Some(9_000),
+            Some(&root),
+            Some(&root),
+            Some("factory"),
+            "factory in root",
+        );
+        write_client_session(
+            &base,
+            "older.json",
+            "zzz-older",
+            Some(4_000),
+            Some(&older_workspace),
+            Some(&older_workspace),
+            Some("tui"),
+            "older elsewhere",
+        );
+        write_client_session(
+            &base,
+            "newer.json",
+            "aaa-newer",
+            Some(4_001),
+            Some(&newer_workspace),
+            Some(&newer_workspace),
+            Some("tui"),
+            "newer elsewhere",
+        );
+
+        let resolved = latest_interactive_in(&base, &root).expect("fallback tui");
+        assert_eq!(resolved.id, "aaa-newer");
+        assert_eq!(resolved.title, "newer elsewhere");
+        assert_eq!(resolved.cwd, newer_workspace);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn resolver_latest_interactive_skips_non_tui_sessions() {
+        let base = resolver_fixture("latest-skip");
+        let root = base.join("project");
+        for (index, kind) in [
+            "factory",
+            "factory-console",
+            "agentsworld/worker",
+            "ocean-subagent",
+            "ocean-daemon-restart",
+            "cli",
+            "surface-web",
+            "surface-tauri",
+            "room",
+            "acp-zed",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            write_client_session(
+                &base,
+                &format!("rejected-{index}.json"),
+                &format!("rejected-{index}"),
+                Some(10_000 + index as u64),
+                Some(&root),
+                Some(&root),
+                Some(kind),
+                kind,
+            );
+        }
+        write_client_session(
+            &base,
+            "legacy.json",
+            "legacy",
+            Some(50_000),
+            Some(&root),
+            Some(&root),
+            None,
+            "missing client_type",
+        );
+        write_client_session(
+            &base,
+            "tui.json",
+            "the-tui",
+            Some(1_000),
+            Some(&root),
+            Some(&root),
+            Some("tui"),
+            "interactive",
+        );
+
+        let resolved = latest_interactive_in(&base, &root).expect("only the tui session");
+        assert_eq!(resolved.id, "the-tui");
+        assert_eq!(resolved.title, "interactive");
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn resolver_latest_interactive_returns_none_without_a_tui_session() {
+        let base = resolver_fixture("latest-none");
+        let root = base.join("project");
+        write_client_session(
+            &base,
+            "cli.json",
+            "cli-only",
+            Some(5_000),
+            Some(&root),
+            Some(&root),
+            Some("cli"),
+            "cli only",
+        );
+        write_client_session(
+            &base,
+            "legacy.json",
+            "legacy",
+            Some(6_000),
+            Some(&root),
+            Some(&root),
+            None,
+            "legacy",
+        );
+        write_client_session(
+            &base,
+            "unrooted.json",
+            "unrooted",
+            Some(7_000),
+            None,
+            None,
+            Some("tui"),
+            "no workspace",
+        );
+        fs::write(base.join("bucket").join("note.txt"), b"nope").expect("write note");
+        fs::write(base.join("bucket").join("bad.json"), b"{").expect("write bad json");
+
+        assert!(latest_interactive_in(&base, &root).is_none());
+        let _ = fs::remove_dir_all(&base);
+
+        let empty = resolver_fixture("latest-empty");
+        assert!(latest_interactive_in(&empty, &root).is_none());
+        let _ = fs::remove_dir_all(empty);
+    }
+
+    #[test]
+    fn resolver_latest_interactive_orders_by_updated_ms_then_id() {
+        let ties = resolver_fixture("latest-tie");
+        let root = ties.join("project");
+        write_client_session(
+            &ties,
+            "lower.json",
+            "aaa",
+            Some(8_000),
+            Some(&root),
+            Some(&root),
+            Some("tui"),
+            "lower id",
+        );
+        write_client_session(
+            &ties,
+            "higher.json",
+            "zzz",
+            Some(8_000),
+            Some(&root),
+            Some(&root),
+            Some("tui"),
+            "higher id",
+        );
+        let resolved = latest_interactive_in(&ties, &root).expect("tie breaks on id");
+        assert_eq!(resolved.id, "zzz");
+        let _ = fs::remove_dir_all(ties);
+
+        let stamped = resolver_fixture("latest-mtime");
+        let stamped_root = stamped.join("project");
+        // Greater id and a later write must not beat an explicit future stamp,
+        // and a missing stamp must beat updated_ms of 1 even with a lesser id.
+        write_client_session(
+            &stamped,
+            "future.json",
+            "aaa-future",
+            Some(9_000_000_000_000),
+            Some(&stamped_root),
+            Some(&stamped_root),
+            Some("tui"),
+            "future",
+        );
+        write_client_session(
+            &stamped,
+            "disk.json",
+            "zzz-disk",
+            None,
+            Some(&stamped_root),
+            Some(&stamped_root),
+            Some("tui"),
+            "from mtime",
+        );
+        let resolved = latest_interactive_in(&stamped, &stamped_root).expect("stamp wins");
+        assert_eq!(resolved.id, "aaa-future");
+        let _ = fs::remove_dir_all(&stamped);
+
+        let disk = resolver_fixture("latest-disk");
+        let disk_root = disk.join("project");
+        write_client_session(
+            &disk,
+            "disk.json",
+            "aaa-disk",
+            None,
+            Some(&disk_root),
+            Some(&disk_root),
+            Some("tui"),
+            "from mtime",
+        );
+        write_client_session(
+            &disk,
+            "ancient.json",
+            "zzz-ancient",
+            Some(1),
+            Some(&disk_root),
+            Some(&disk_root),
+            Some("tui"),
+            "ancient",
+        );
+        let resolved = latest_interactive_in(&disk, &disk_root).expect("mtime wins");
+        assert_eq!(resolved.id, "aaa-disk");
+        let _ = fs::remove_dir_all(disk);
     }
 
     #[test]
