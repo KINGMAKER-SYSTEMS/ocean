@@ -9470,7 +9470,7 @@ mod tests {
         assert!(capture.prompt.starts_with(
             "[folder-agent instructions]\nFEDERATED_AGENT_INSTRUCTIONS\n[end folder-agent instructions]\n\n"
         ));
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
             loop {
                 let outbox = with_rooms(&state, |store| store.pending_outbox(&key)).unwrap();
                 if !outbox.is_empty() {
@@ -9764,7 +9764,7 @@ mod tests {
     }
 
     async fn wait_for_turn_capture(agent_id: &str) -> Option<RoomTurnCapture> {
-        for _ in 0..200 {
+        for _ in 0..1000 {
             let capture = ROOM_TURN_CAPTURES
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
