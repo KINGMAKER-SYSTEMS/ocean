@@ -22,6 +22,7 @@ pub struct Status {
 
 fn git(root: &Path, args: &[&str]) -> Option<String> {
     let out = Command::new("git")
+        .env_remove(super::resume::TOKEN_ENV)
         // A background status must not refresh the index under index.lock.
         .arg("--no-optional-locks")
         .arg("-C")
