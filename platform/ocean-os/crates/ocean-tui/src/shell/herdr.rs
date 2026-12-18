@@ -349,6 +349,7 @@ fn spawn_retrying_busy(program: &OsString, args: &[String]) -> Option<std::proce
     for attempt in 0..50 {
         match Command::new(program)
             .args(args)
+            .env_remove(super::resume::TOKEN_ENV)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

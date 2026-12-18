@@ -756,4 +756,14 @@ mod tests {
         assert!(!dirs[1].expanded);
         assert!(dirs[1].branches.iter().all(|b| !b.expanded));
     }
+
+    #[test]
+    fn display_worktree_returns_last_path_segment() {
+        assert_eq!(display_worktree("/Users/me/dev/ocean"), "ocean");
+        assert_eq!(display_worktree("ocean"), "ocean");
+        assert_eq!(display_worktree("a/b"), "b");
+        // Documents current behaviour: rsplit_once leaves an empty leaf.
+        assert_eq!(display_worktree("/trailing/"), "");
+        assert_eq!(display_worktree(""), "");
+    }
 }

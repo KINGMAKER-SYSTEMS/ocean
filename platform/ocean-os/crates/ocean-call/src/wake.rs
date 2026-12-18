@@ -228,6 +228,40 @@ mod tests {
         );
     }
 
+    /// `normalize` lowercases STT text and collapses runs of non-alphanumerics
+    /// (including leading/trailing ones) into single spaces.
+    #[test]
+    fn normalize_lowercases_and_collapses_non_alphanumerics() {
+        assert_eq!(normalize("  Hey,  OCEAN!! "), "hey ocean");
+        // Punctuation-only input collapses to the empty string.
+        assert_eq!(normalize("..."), "");
+    }
+
+    /// `match_wake` detects a *leading* wake phrase with word boundaries:
+    /// punctuation around the phrase is tolerated, a longer word sharing the
+    /// prefix ("oceanic") does not match, and a non-leading mention is ignored.
+    #[test]
+    fn match_wake_anchors_word_boundary_and_extracts_command() {
+        // Bare wake phrase (with punctuation/case noise) arms.
+        assert_eq!(match_wake("Hey, Ocean!"), WakeMatch::Armed);
+        assert_eq!(match_wake("ocean"), WakeMatch::Armed);
+        // Wake phrase followed by a command returns the normalized command.
+        assert_eq!(
+            match_wake("okay ocean, what's next?"),
+            WakeMatch::Command("what s next".to_string())
+        );
+        assert_eq!(
+            match_wake("ok ocean open the door"),
+            WakeMatch::Command("open the door".to_string())
+        );
+        // "oceanic" shares the prefix but is a different word: no match.
+        assert_eq!(match_wake("oceanic views"), WakeMatch::None);
+        // Wake phrase must lead the utterance.
+        assert_eq!(match_wake("say hey ocean"), WakeMatch::None);
+        // Empty text never matches.
+        assert_eq!(match_wake(""), WakeMatch::None);
+    }
+
     /// A bare "hey ocean" arms the gate. If a *cooldown* (from a prior reply) is
     /// active at that moment, the utterance is correctly silenced — but the
     /// `armed` flag must NOT be left set. Leaving it set means that after the
