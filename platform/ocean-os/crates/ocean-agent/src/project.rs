@@ -56,6 +56,7 @@ fn lock_projects(config_dir: &Path) -> anyhow::Result<std::fs::File> {
 
 /// Replace the full project list under writer custody. Read-modify-write callers
 /// must instead use `upsert`/`delete`, which acquire custody before reading.
+#[cfg(test)]
 pub fn save_all(config_dir: &Path, projects: &[Project]) -> anyhow::Result<()> {
     let _guard = lock_projects(config_dir)?;
     save_all_locked(config_dir, projects)

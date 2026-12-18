@@ -438,7 +438,7 @@ async fn a_failed_create_reports_ollamas_error() {
 
 #[tokio::test]
 async fn the_pulled_model_and_its_copy_both_reach_discovery_with_contexts() {
-    let mut stub = Stub::default();
+    let stub = Stub::default();
     stub.release.store(true, Ordering::SeqCst);
     stub.registry.lock().unwrap().insert(
         "qwen4-uncensored:35b-a3b-q4km".into(),

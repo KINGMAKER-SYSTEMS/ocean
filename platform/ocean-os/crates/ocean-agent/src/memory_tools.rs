@@ -871,4 +871,30 @@ mod tests {
                 .contains("must not be written"));
         }
     }
+
+    #[test]
+    fn memory_error_formats_every_variant() {
+        assert_eq!(memory_error(MemoryError::NotFound), "memory_not_found");
+        assert_eq!(
+            memory_error(MemoryError::Conflict),
+            "memory_revision_conflict"
+        );
+        assert_eq!(
+            memory_error(MemoryError::Credential),
+            "memory_credential_refused"
+        );
+        assert_eq!(memory_error(MemoryError::Disabled), "memory_disabled");
+        assert_eq!(
+            memory_error(MemoryError::BadInput("invalid scope".into())),
+            "invalid scope"
+        );
+        assert_eq!(
+            memory_error(MemoryError::Db("sqlite busy".into())),
+            "memory_storage_unavailable"
+        );
+        assert_eq!(
+            memory_error(MemoryError::Encode("malformed json".into())),
+            "memory_storage_unavailable"
+        );
+    }
 }
