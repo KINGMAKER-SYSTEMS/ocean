@@ -10,7 +10,7 @@
 //! left session rail.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug)]
@@ -560,6 +560,54 @@ fn clean_history_text(s: &str) -> String {
         },
         None => t.to_string(),
     }
+}
+
+/// Abbreviate `cwd` against an injected `home` directory (`~` or `~/...` with
+/// `/` separators). Pure helper: takes `home` explicitly and never reads or
+/// writes process `HOME`.
+#[allow(dead_code)]
+pub fn short_cwd(cwd: &Path, home: Option<&Path>) -> String {
+    let Some(home) = home.filter(|h| !h.as_os_str().is_empty()) else {
+        return cwd.display().to_string();
+    };
+    let Ok(rel) = cwd.strip_prefix(home) else {
+        return cwd.display().to_string();
+    };
+    if cwd == home {
+        return "~".to_string();
+    }
+    let mut parts = Vec::new();
+    for component in rel.components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_string_lossy()),
+            Component::CurDir => {}
+            _ => return cwd.display().to_string(),
+        }
+    }
+    if parts.is_empty() {
+        "~".to_string()
+    } else {
+        format!("~/{}", parts.join("/"))
+    }
+}
+
+/// Case-insensitive resume picker filter: empty/whitespace matches every
+/// session; otherwise matches a substring of `title`, a substring of `cwd`'s
+/// display string, or a prefix of `id` (mid-id fragments do not match).
+#[allow(dead_code)]
+pub fn matches_resume_query(session: &Session, query: &str) -> bool {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    session.title.to_lowercase().contains(&needle)
+        || session
+            .cwd
+            .display()
+            .to_string()
+            .to_lowercase()
+            .contains(&needle)
+        || session.id.to_lowercase().starts_with(&needle)
 }
 
 /// Human "2h", "3d", "now" from a unix-seconds mtime.
@@ -1740,6 +1788,68 @@ mod tests {
         assert_eq!(s.mtime, expected_mtime);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn short_cwd_abbreviates_under_injected_home_and_keeps_non_matching_paths() {
+        let home = Path::new("/Users/ada");
+
+        assert_eq!(short_cwd(Path::new("/Users/ada"), Some(home)), "~");
+        assert_eq!(
+            short_cwd(Path::new("/Users/ada/src/ocean"), Some(home)),
+            "~/src/ocean"
+        );
+        // Sharing only leading characters must not abbreviate.
+        assert_eq!(
+            short_cwd(Path::new("/Users/ada2/src"), Some(home)),
+            "/Users/ada2/src"
+        );
+        // Missing or empty home returns cwd verbatim.
+        assert_eq!(
+            short_cwd(Path::new("/Users/ada/src/ocean"), None),
+            "/Users/ada/src/ocean"
+        );
+        assert_eq!(
+            short_cwd(Path::new("/Users/ada/src/ocean"), Some(Path::new(""))),
+            "/Users/ada/src/ocean"
+        );
+    }
+
+    #[test]
+    fn matches_resume_query_filters_by_title_cwd_or_id_prefix() {
+        let session = Session {
+            id: "AbCd1234-5678-90ef-aaaa-bbbbbbbbbbbb".to_string(),
+            title: "Fix Resume Picker Filtering".to_string(),
+            cwd: PathBuf::from("/Users/ada/Src/Ocean-OS"),
+            worktree: "main".to_string(),
+            branch: Some("feat/resume".to_string()),
+            client_type: Some("tui".to_string()),
+            mtime: 1_700_000_000,
+            path: PathBuf::from("/tmp/session.json"),
+        };
+
+        // Empty and whitespace queries match every session.
+        assert!(matches_resume_query(&session, ""));
+        assert!(matches_resume_query(&session, "   \t\n  "));
+
+        // Case-insensitive title substring.
+        assert!(matches_resume_query(&session, "resume picker"));
+        assert!(matches_resume_query(&session, "FILTERING"));
+
+        // Case-insensitive cwd substring.
+        assert!(matches_resume_query(&session, "src/ocean-os"));
+        assert!(matches_resume_query(&session, "ADA"));
+
+        // Case-insensitive id prefix.
+        assert!(matches_resume_query(&session, "abcd12"));
+        assert!(matches_resume_query(&session, "ABCD"));
+
+        // Mid-id substring that is not a prefix must not match.
+        assert!(!matches_resume_query(&session, "1234-5678"));
+        assert!(!matches_resume_query(&session, "90ef"));
+
+        // Unrelated miss.
+        assert!(!matches_resume_query(&session, "nonexistent-term"));
     }
 
     /// Live check against the real session store. Ignored by default (machine-
