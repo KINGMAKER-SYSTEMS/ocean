@@ -29,9 +29,9 @@ mod offshore;
 mod panel;
 mod pty;
 mod rail;
-// Pure `/restart` decision helpers, test-gated until the command wiring
-// gives them a production caller (no `allow(dead_code)`).
-#[cfg(test)]
+// `/restart` decision helpers. `daemon_is_current` is called by
+// `daemon_boot::restart_daemon_prod`. The other helpers stay `#[cfg(test)]`
+// until the slash command is wired (no `allow(dead_code)` for them).
 mod restart;
 mod resume;
 mod sessions;

@@ -1,22 +1,27 @@
 //! Pure decision helpers for `/restart`.
 //!
 //! Refusal, daemon currency, the launcher path, and the resume argv are
-//! decided here without spawning a process or touching `App::run`, so later
-//! tasks only perform side effects these tests already fix. The module is
-//! test-gated until that wiring lands: the helpers have no production caller
-//! yet, and the crate keeps `clippy --all-targets -D warnings` clean without
-//! `allow(dead_code)`.
+//! decided here without spawning a process or touching `App::run`.
+//! `daemon_is_current` is a production caller of
+//! `daemon_boot::restart_daemon_prod`. The other helpers stay `#[cfg(test)]`
+//! until the slash command is wired, so the non-test binary carries no dead
+//! code and no `allow(dead_code)` for them.
 
+#[cfg(test)]
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
 use ocean_agent_sdk::AgentSessionId;
 
+#[cfg(test)]
 use super::resume;
 
 /// The only refusal copy: a running turn must be stopped or awaited first.
+#[cfg(test)]
 const TURN_RUNNING: &str = "turn running, /stop first or wait";
 
 /// `Some(refusal)` while a turn is active, else `None`.
+#[cfg(test)]
 pub(crate) fn turn_blocks_restart(turn_active: bool) -> Option<&'static str> {
     turn_active.then_some(TURN_RUNNING)
 }
@@ -57,6 +62,7 @@ fn is_revision_token(token: &str) -> bool {
 /// The path is returned unchanged. The installer's `~/.local/bin/ocean` is a
 /// symlink chain to the versioned binary, so canonicalizing would pin the
 /// previously selected file.
+#[cfg(test)]
 pub(crate) fn resolve_ocean_binary(path_env: Option<&str>, home: &Path) -> Option<PathBuf> {
     for dir in std::env::split_paths(path_env.unwrap_or("")) {
         if dir.as_os_str().is_empty() {
@@ -79,6 +85,7 @@ pub(crate) fn resolve_ocean_binary(path_env: Option<&str>, home: &Path) -> Optio
 }
 
 /// The resume argv for restarting into the same session and daemon.
+#[cfg(test)]
 pub(crate) fn restart_argv(session_id: Option<AgentSessionId>, daemon_url: &str) -> Vec<String> {
     resume::build_argv(session_id, daemon_url)
 }
