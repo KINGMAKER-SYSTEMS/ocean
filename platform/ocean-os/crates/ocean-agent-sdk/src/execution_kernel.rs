@@ -336,3 +336,41 @@ impl<'a> CellGate<'a> {
         self.closed = true;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scope() -> CellScope {
+        CellScope {
+            kernel: KernelIdentity {
+                session_id: AgentSessionId::new_v4(),
+                kernel_id: Uuid::new_v4(),
+                language: Language::Python,
+            },
+            turn_id: AgentTurnId::new_v4(),
+            cell_id: Uuid::new_v4(),
+        }
+    }
+
+    #[test]
+    fn check_origin_accepts_only_the_bound_channel_and_scope() {
+        let channel = KernelChannel::default();
+        let other_channel = KernelChannel::default();
+        let bound = scope();
+        let mut gate = CellGate::new(&channel, bound, "kernel", &[]);
+
+        assert_eq!(gate.check_origin(&channel, bound), Ok(()));
+        assert_eq!(
+            gate.check_origin(&other_channel, bound),
+            Err(Refusal::WrongOrigin)
+        );
+        assert_eq!(
+            gate.check_origin(&channel, scope()),
+            Err(Refusal::WrongOrigin)
+        );
+
+        gate.revoke();
+        assert_eq!(gate.check_origin(&channel, bound), Err(Refusal::Closed));
+    }
+}

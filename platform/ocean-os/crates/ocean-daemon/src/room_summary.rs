@@ -324,6 +324,10 @@ fn upsert_summary_artifact(
 }
 
 /// What phase 1 resolved before any provider work happens.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one short-lived value per summarize pass, moved out immediately"
+)]
 enum Prepared {
     Ready {
         page: ocean_store::TranscriptPage,

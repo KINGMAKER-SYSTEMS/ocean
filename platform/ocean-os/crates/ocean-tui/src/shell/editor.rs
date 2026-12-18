@@ -625,4 +625,36 @@ mod tests {
         tab.move_cursor(1, -6, 4);
         assert_eq!(cursor(&tab), (0, 4, 0));
     }
+
+    #[test]
+    fn byte_idx_maps_ascii_columns_one_to_one() {
+        assert_eq!(EditorTab::byte_idx("abc", 0), 0);
+        assert_eq!(EditorTab::byte_idx("abc", 1), 1);
+        assert_eq!(EditorTab::byte_idx("abc", 2), 2);
+    }
+
+    #[test]
+    fn byte_idx_handles_multibyte_characters() {
+        // "héllo" is 5 characters but 6 bytes: h(1) é(2) l(1) l(1) o(1).
+        assert_eq!(EditorTab::byte_idx("héllo", 0), 0);
+        assert_eq!(EditorTab::byte_idx("héllo", 1), 1);
+        assert_eq!(EditorTab::byte_idx("héllo", 2), 3);
+        assert_eq!(EditorTab::byte_idx("héllo", 4), 5);
+
+        // "a🌊b" is 3 characters but 6 bytes: a(1) 🌊(4) b(1).
+        assert_eq!(EditorTab::byte_idx("a🌊b", 0), 0);
+        assert_eq!(EditorTab::byte_idx("a🌊b", 1), 1);
+        assert_eq!(EditorTab::byte_idx("a🌊b", 2), 5);
+    }
+
+    #[test]
+    fn byte_idx_clamps_past_end_and_handles_empty_line() {
+        // The end-of-line column and any column past it clamp to line.len().
+        assert_eq!(EditorTab::byte_idx("héllo", 5), 6);
+        assert_eq!(EditorTab::byte_idx("héllo", 99), 6);
+
+        // An empty line has no columns; every request returns 0.
+        assert_eq!(EditorTab::byte_idx("", 0), 0);
+        assert_eq!(EditorTab::byte_idx("", 3), 0);
+    }
 }

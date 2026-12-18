@@ -1728,11 +1728,14 @@ pub(super) mod tests {
         .await
     }
 
+    /// One `/api/show` stub row: model, capabilities, optional extra fields.
+    type ShowCapability<'a> = (&'a str, &'a [&'a str], Option<&'a serde_json::Value>);
+
     /// A stub whose `/api/show` bodies may carry extra per-model fields.
     pub(crate) async fn stub_endpoint_with_details_on(
         address: &str,
         models: &[&str],
-        capabilities: Option<&[(&str, &[&str], Option<&serde_json::Value>)]>,
+        capabilities: Option<&[ShowCapability<'_>]>,
         quants: &[(&str, &str)],
         model_info_quants: &[(&str, &str)],
         unreachable: &[&str],
@@ -1751,10 +1754,11 @@ pub(super) mod tests {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn stub_endpoint_with_details_inner(
         address: &str,
         models: &[&str],
-        capabilities: Option<&[(&str, &[&str], Option<&serde_json::Value>)]>,
+        capabilities: Option<&[ShowCapability<'_>]>,
         quants: &[(&str, &str)],
         model_info_quants: &[(&str, &str)],
         unreachable: &[&str],
