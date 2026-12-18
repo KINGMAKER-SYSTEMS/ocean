@@ -289,4 +289,93 @@ index 0a1b2c3..4d5e6f7 100644
             ])
         );
     }
+
+    fn git_on_path() -> bool {
+        Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    fn repo_git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A temp repo holding one committed 3-line `notes.txt`.
+    fn committed_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        repo_git(dir.path(), &["init", "--initial-branch=test-main"]);
+        fs::write(dir.path().join("notes.txt"), "alpha\nbeta\ngamma\n").unwrap();
+        repo_git(dir.path(), &["add", "notes.txt"]);
+        repo_git(
+            dir.path(),
+            &[
+                "-c",
+                "user.name=Ocean Test",
+                "-c",
+                "user.email=ocean@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=.git/disabled-hooks",
+                "commit",
+                "-m",
+                "fixture",
+            ],
+        );
+        dir
+    }
+
+    #[test]
+    fn changed_lines_marks_modified_and_appended_rows() {
+        if !git_on_path() {
+            eprintln!("skipping: git is not on PATH");
+            return;
+        }
+        let dir = committed_repo();
+        // Line 2 rewritten in place, line 4 appended.
+        fs::write(dir.path().join("notes.txt"), "alpha\nBETA\ngamma\ndelta\n").unwrap();
+        assert_eq!(
+            changed_lines(dir.path(), Path::new("notes.txt")),
+            expect_marks(&[(1, Mark::Modified), (3, Mark::Added)])
+        );
+    }
+
+    #[test]
+    fn changed_lines_is_empty_for_an_unmodified_file() {
+        if !git_on_path() {
+            eprintln!("skipping: git is not on PATH");
+            return;
+        }
+        let dir = committed_repo();
+        assert_eq!(
+            changed_lines(dir.path(), Path::new("notes.txt")),
+            expect_marks(&[])
+        );
+    }
+
+    #[test]
+    fn changed_lines_is_empty_outside_a_repo() {
+        if !git_on_path() {
+            eprintln!("skipping: git is not on PATH");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("notes.txt"), "alpha\n").unwrap();
+        assert_eq!(
+            changed_lines(dir.path(), Path::new("notes.txt")),
+            expect_marks(&[])
+        );
+    }
 }
