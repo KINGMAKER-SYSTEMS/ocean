@@ -444,7 +444,7 @@ mod tests {
                         .and_then(|value| value.to_str().ok())
                         .map(str::to_owned),
                 ));
-                reply(&uri.path())
+                reply(uri.path())
             }
         });
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
