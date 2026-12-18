@@ -266,6 +266,7 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
 
 - `cargo test -p ocean-protocol api_responses --locked`
 
+- `cargo test -p ocean-protocol --lib providers::codex` covers Codex session ID reuse and UUID fallback.
 - `cargo test -p ocean-protocol dsml_salvage --locked`
 - `cargo test -p ocean-protocol merge_ --locked`
 - `cargo test -p ocean-protocol`

@@ -1777,6 +1777,34 @@ mod tests {
         assert_eq!(body["stream"], true);
     }
     #[test]
+    fn session_id_helpers_preserve_explicit_id() {
+        let options = StreamOptions {
+            session_id: Some("abc".into()),
+            ..Default::default()
+        };
+
+        assert_eq!(stable_session_id(&options), Some("abc"));
+        assert_eq!(request_session_id(&options), "abc");
+    }
+
+    #[test]
+    fn session_id_helpers_generate_fresh_request_ids_for_missing_or_empty_id() {
+        for session_id in [None, Some(String::new())] {
+            let options = StreamOptions {
+                session_id,
+                ..Default::default()
+            };
+
+            assert_eq!(stable_session_id(&options), None);
+            let first = uuid::Uuid::parse_str(&request_session_id(&options))
+                .expect("first request ID should be a UUID");
+            let second = uuid::Uuid::parse_str(&request_session_id(&options))
+                .expect("second request ID should be a UUID");
+            assert_ne!(first, second);
+        }
+    }
+
+    #[test]
     fn build_body_uses_stable_session_as_prompt_cache_key() {
         let options = StreamOptions {
             session_id: Some("session-stable-123".into()),
