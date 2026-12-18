@@ -381,4 +381,26 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn parent_word_maps_parent_kinds_to_placeholder_labels() {
+        for (kind, word) in [
+            ("function_item", "fn"),
+            ("arrow_function", "fn"),
+            ("method_declaration", "fn"),
+            ("function_definition", "def"),
+            ("struct_type", "struct"),
+            ("enum_specifier", "enum"),
+            ("trait_item", "trait"),
+            ("impl_item", "impl"),
+            ("class_definition", "class"),
+            ("interface_declaration", "interface"),
+            ("type_spec", "type"),
+            ("type_alias_declaration", "type"),
+        ] {
+            assert_eq!(Lang::parent_word(kind), Some(word), "{kind}");
+        }
+        // Parents without a cheap, meaningful label get no placeholder word.
+        assert_eq!(Lang::parent_word("block"), None);
+    }
 }
