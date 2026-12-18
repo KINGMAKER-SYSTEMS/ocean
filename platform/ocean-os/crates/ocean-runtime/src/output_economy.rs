@@ -599,4 +599,66 @@ mod tests {
             assert!(!code.contains(forbidden), "{forbidden} in output_economy");
         }
     }
+
+    #[test]
+    fn invocation_for_argv_handles_empty_recognized_and_unrecognized_commands() {
+        assert_eq!(invocation_for_argv(&[]), None);
+
+        let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        for (argv, expected) in [
+            (
+                &["cargo"][..],
+                Invocation::new(Program::Cargo, Vec::<String>::new()),
+            ),
+            (
+                &["cargo", "test", "-p", "ocean-runtime"][..],
+                Invocation::new(Program::Cargo, ["test", "-p", "ocean-runtime"]),
+            ),
+            (
+                &["git", "status", "--short"][..],
+                Invocation::new(Program::Git, ["status", "--short"]),
+            ),
+            (
+                &["gh", "pr", "view", "42"][..],
+                Invocation::new(Program::Gh, ["pr", "view", "42"]),
+            ),
+            (
+                &["npm", "test", "--", "--watch=false"][..],
+                Invocation::new(Program::Npm, ["test", "--", "--watch=false"]),
+            ),
+            (
+                &["npx", "vitest", "run"][..],
+                Invocation::new(Program::Npx, ["vitest", "run"]),
+            ),
+            (
+                &["pytest", "-k", "foo bar"][..],
+                Invocation::new(Program::Pytest, ["-k", "foo bar"]),
+            ),
+        ] {
+            assert_eq!(
+                invocation_for_argv(&to_vec(argv)),
+                Some(expected),
+                "argv {argv:?} must map to its M1 invocation"
+            );
+        }
+
+        for ineligible in [
+            &[""][..],
+            &["ls", "-la"][..],
+            &["bash", "-lc", "git status"][..],
+            &["env", "git", "status"][..],
+            &["/usr/bin/git", "status"][..],
+            &["./cargo", "test"][..],
+            &["bin/pytest"][..],
+            &["Git", "status"][..],
+            &["git ", "status"][..],
+            &[" git", "status"][..],
+        ] {
+            assert_eq!(
+                invocation_for_argv(&to_vec(ineligible)),
+                None,
+                "argv {ineligible:?} must be ineligible"
+            );
+        }
+    }
 }

@@ -1220,4 +1220,134 @@ mod tests {
             "RoomMailScope { generation: 7, .. }"
         );
     }
+
+    #[test]
+    fn thread_json_renders_fields_optional_nulls_and_truncates_headers() {
+        let populated = MailThread {
+            id: "thr-1".into(),
+            subject: "Weekly sync".into(),
+            last_date: "2026-12-18T00:00:00Z".into(),
+            senders: vec!["alice@example.com".into(), "bob@example.com".into()],
+            message_count: 12,
+            link: Some("https://mail.example.com/t/1".into()),
+            latest_message_id: Some("msg-99".into()),
+        };
+        assert_eq!(
+            thread_json(&populated),
+            json!({
+                "id": "thr-1",
+                "subject": "Weekly sync",
+                "last_date": "2026-12-18T00:00:00Z",
+                "senders": ["alice@example.com", "bob@example.com"],
+                "message_count": "12",
+                "link": "https://mail.example.com/t/1",
+                "latest_message_id": "msg-99",
+            })
+        );
+
+        let long = "a".repeat(MAX_HEADER_CHARS + 20);
+        let sparse = MailThread {
+            id: long.clone(),
+            subject: long.clone(),
+            last_date: "2026-12-18".into(),
+            senders: vec![long],
+            message_count: 0,
+            link: None,
+            latest_message_id: None,
+        };
+        let rendered = thread_json(&sparse);
+        assert_eq!(
+            rendered["id"].as_str().unwrap().chars().count(),
+            MAX_HEADER_CHARS
+        );
+        assert_eq!(
+            rendered["subject"].as_str().unwrap().chars().count(),
+            MAX_HEADER_CHARS
+        );
+        assert_eq!(
+            rendered["senders"][0].as_str().unwrap().chars().count(),
+            MAX_HEADER_CHARS
+        );
+        assert_eq!(rendered["message_count"], "0");
+        assert!(rendered["link"].is_null());
+        assert!(rendered["latest_message_id"].is_null());
+    }
+
+    #[test]
+    fn message_json_renders_fields_and_applies_header_and_body_limits() {
+        let message = MailMessage {
+            id: "msg-1".into(),
+            thread_id: "thr-1".into(),
+            sender: "alice@example.com".into(),
+            subject: "Hello".into(),
+            date: "2026-12-18".into(),
+            body: "Body text".into(),
+            link: Some("https://mail.example.com/m/1".into()),
+        };
+        assert_eq!(
+            message_json(&message),
+            json!({
+                "id": "msg-1",
+                "thread_id": "thr-1",
+                "sender": "alice@example.com",
+                "subject": "Hello",
+                "date": "2026-12-18",
+                "body": "Body text",
+                "link": "https://mail.example.com/m/1",
+            })
+        );
+
+        let oversized = MailMessage {
+            id: "i".repeat(MAX_HEADER_CHARS + 5),
+            thread_id: "t".repeat(MAX_HEADER_CHARS + 5),
+            sender: "s".repeat(MAX_HEADER_CHARS + 5),
+            subject: "u".repeat(MAX_HEADER_CHARS + 5),
+            date: "d".repeat(MAX_HEADER_CHARS + 5),
+            body: "b".repeat(MAX_BODY_CHARS + 25),
+            link: None,
+        };
+        let rendered = message_json(&oversized);
+        for key in ["id", "thread_id", "sender", "subject", "date"] {
+            assert_eq!(
+                rendered[key].as_str().unwrap().chars().count(),
+                MAX_HEADER_CHARS
+            );
+        }
+        assert_eq!(
+            rendered["body"].as_str().unwrap().chars().count(),
+            MAX_BODY_CHARS
+        );
+        assert!(rendered["link"].is_null());
+    }
+
+    #[test]
+    fn page_json_renders_empty_non_empty_and_overflow_pagination() {
+        let empty: Vec<u32> = Vec::new();
+        assert_eq!(
+            page_json(&empty, false, 10, |n| json!(n)),
+            json!({ "status": "ok", "items": [], "has_more": false })
+        );
+        assert_eq!(
+            page_json(&empty, true, 10, |n| json!(n)),
+            json!({ "status": "ok", "items": [], "has_more": true })
+        );
+
+        let items = [1u32, 2, 3];
+        assert_eq!(
+            page_json(&items, false, 3, |n| json!({ "v": n })),
+            json!({
+                "status": "ok",
+                "items": [{ "v": 1 }, { "v": 2 }, { "v": 3 }],
+                "has_more": false,
+            })
+        );
+        assert_eq!(
+            page_json(&items, true, 5, |n| json!(n)),
+            json!({ "status": "ok", "items": [1, 2, 3], "has_more": true })
+        );
+        assert_eq!(
+            page_json(&items, false, 2, |n| json!(n)),
+            json!({ "status": "ok", "items": [1, 2], "has_more": true })
+        );
+    }
 }

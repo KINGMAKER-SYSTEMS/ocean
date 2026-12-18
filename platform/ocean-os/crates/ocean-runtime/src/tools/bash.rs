@@ -928,4 +928,107 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn parse_argv_mode_args_accepts_valid_argv_and_command_with_empty_placeholders() {
+        for program in ["cargo", "git", "gh", "npm", "npx", "pytest"] {
+            assert!(matches!(
+                parse_argv_mode_args(&json!({"argv": [program, "--version"]})),
+                Ok(Invocation::Argv(tokens)) if tokens == [program, "--version"]
+            ));
+        }
+
+        for args in [
+            json!({"argv": ["git", "status"], "command": ""}),
+            json!({"argv": ["git", "status"], "command": "   \t  "}),
+            json!({"argv": ["git", "status"], "command": null}),
+        ] {
+            assert!(matches!(
+                parse_argv_mode_args(&args),
+                Ok(Invocation::Argv(tokens)) if tokens == ["git", "status"]
+            ));
+        }
+
+        for args in [
+            json!({"command": "echo hi"}),
+            json!({"command": "echo hi", "argv": []}),
+            json!({"command": "echo hi", "argv": null}),
+        ] {
+            assert!(matches!(
+                parse_argv_mode_args(&args),
+                Ok(Invocation::Command("echo hi"))
+            ));
+        }
+    }
+
+    #[test]
+    fn parse_argv_mode_args_rejects_missing_conflicting_wrong_type_and_ineligible() {
+        let ineligible_err = format!(
+            "'argv' executable must be one of: {ARGV_MODE_ELIGIBLE} (use 'command' otherwise)"
+        );
+        let cases = [
+            (json!({}), "provide exactly one of 'command' or 'argv'"),
+            (
+                json!({"command": null, "argv": null}),
+                "provide exactly one of 'command' or 'argv'",
+            ),
+            (
+                json!({"command": "   ", "argv": []}),
+                "provide exactly one of 'command' or 'argv'",
+            ),
+            (
+                json!("git status"),
+                "provide exactly one of 'command' or 'argv'",
+            ),
+            (
+                json!({"command": "git status", "argv": ["git", "status"]}),
+                "provide exactly one of 'command' or 'argv', not both",
+            ),
+            (json!({"command": 123}), "'command' must be a string"),
+            (json!({"command": true}), "'command' must be a string"),
+            (json!({"command": ["git"]}), "'command' must be a string"),
+            (
+                json!({"argv": "git status"}),
+                "'argv' must be an array of strings",
+            ),
+            (json!({"argv": 42}), "'argv' must be an array of strings"),
+            (
+                json!({"argv": {"cmd": "git"}}),
+                "'argv' must be an array of strings",
+            ),
+            (
+                json!({"argv": ["git", 1]}),
+                "'argv' must be an array of strings",
+            ),
+            (
+                json!({"argv": [null]}),
+                "'argv' must be an array of strings",
+            ),
+            (
+                json!({"argv": ["git", true]}),
+                "'argv' must be an array of strings",
+            ),
+            (json!({"argv": [""]}), "'argv' executable must not be empty"),
+            (
+                json!({"argv": ["", "status"]}),
+                "'argv' executable must not be empty",
+            ),
+            (
+                json!({"argv": ["bash", "-lc", "echo hi"]}),
+                ineligible_err.as_str(),
+            ),
+            (
+                json!({"argv": ["/usr/bin/git", "status"]}),
+                ineligible_err.as_str(),
+            ),
+            (json!({"argv": ["Git", "status"]}), ineligible_err.as_str()),
+        ];
+        for (payload, expected) in cases {
+            assert_eq!(
+                parse_argv_mode_args(&payload).err().as_deref(),
+                Some(expected),
+                "payload {payload}"
+            );
+        }
+    }
 }

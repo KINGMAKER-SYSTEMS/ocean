@@ -1907,4 +1907,36 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("generation"));
     }
+
+    #[test]
+    fn catalog_text_formats_empty_and_populated_entries() {
+        assert_eq!(catalog_text(&[]), " No folders are currently contributed.");
+
+        let single = [RoomResourceCatalogEntry {
+            resource_id: "res-1".into(),
+            display_name: "docs".into(),
+            access_mode: "read".into(),
+        }];
+        assert_eq!(
+            catalog_text(&single),
+            " Contributed folders (resource_id: alias [access]): res-1: docs [read];"
+        );
+
+        let multiple = [
+            RoomResourceCatalogEntry {
+                resource_id: "res-1".into(),
+                display_name: "source".into(),
+                access_mode: "read".into(),
+            },
+            RoomResourceCatalogEntry {
+                resource_id: "res-2".into(),
+                display_name: "assets".into(),
+                access_mode: "read-only".into(),
+            },
+        ];
+        assert_eq!(
+            catalog_text(&multiple),
+            " Contributed folders (resource_id: alias [access]): res-1: source [read]; res-2: assets [read-only];"
+        );
+    }
 }
