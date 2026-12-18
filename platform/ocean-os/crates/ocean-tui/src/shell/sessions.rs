@@ -24,6 +24,9 @@ pub struct Session {
     /// Git branch stamped onto the record at session creation (daemon-side
     /// `bind_workspace`). Older records predate the field → `None`.
     pub branch: Option<String>,
+    /// Client surface that created/drove the session (e.g. `"tui"`, `"factory"`).
+    /// `None` means the file was written before the field existed.
+    pub client_type: Option<String>,
     pub mtime: u64, // unix seconds
     pub path: PathBuf,
 }
@@ -67,6 +70,27 @@ fn trim_title(s: &str) -> String {
     }
 }
 
+/// Allow-list of human-facing client types (`ocean_agent::system_prompt::surface_flag`)
+/// plus legacy records written before `client_type` existed (`None`).
+/// Every other client string (workers, subagents, unknown names, empty string) is hidden.
+pub fn is_interactive_client(client_type: Option<&str>) -> bool {
+    matches!(
+        client_type,
+        None | Some(
+            "tui"
+                | "surface-web"
+                | "surface-tauri"
+                | "surface-extension"
+                | "surface-mobile"
+                | "surface-canvas"
+                | "surface-slack"
+                | "cli"
+                | "leo-voice"
+                | "acp-zed"
+        )
+    )
+}
+
 fn discover_ocean(root: &Path, out: &mut Vec<Session>) {
     discover_in(root, &sessions_dir(), out);
 }
@@ -95,7 +119,9 @@ fn discover_in(root: &Path, base: &Path, out: &mut Vec<Session>) {
                 continue;
             };
             if let Some(session) = ocean_session_from_value(root, &p, &v) {
-                out.push(session);
+                if is_interactive_client(session.client_type.as_deref()) {
+                    out.push(session);
+                }
             }
         }
     }
@@ -116,17 +142,23 @@ fn ocean_session_from_value(root: &Path, path: &Path, v: &serde_json::Value) -> 
         .and_then(|x| x.as_u64())
         .map(|ms| ms / 1000)
         .unwrap_or_else(|| mtime_secs(path));
-    let title = ocean_title(v).unwrap_or_else(|| {
-        let model = json_str(v, "model").unwrap_or("model");
-        let provider = json_str(v, "provider").unwrap_or("ocean");
-        format!("{provider}/{model}")
-    });
+    let title = json_str(v, "title")
+        .map(str::trim)
+        .filter(|t| is_real_message(t))
+        .map(trim_title)
+        .or_else(|| ocean_title(v))
+        .unwrap_or_else(|| {
+            let model = json_str(v, "model").unwrap_or("model");
+            let provider = json_str(v, "provider").unwrap_or("ocean");
+            format!("{provider}/{model}")
+        });
     Some(Session {
         id,
         title,
         cwd: run_cwd,
         worktree,
         branch: json_str(v, "git_branch").map(str::to_string),
+        client_type: json_str(v, "client_type").map(str::to_string),
         mtime,
         path: path.to_path_buf(),
     })
@@ -1507,6 +1539,205 @@ mod tests {
         assert_eq!(hist[0].role, "user");
         assert_eq!(hist[0].text, "hello there");
         assert!(!hist[0].text.contains("[TUI]"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_interactive_client_allow_lists_human_surfaces_and_legacy_none() {
+        assert!(is_interactive_client(None));
+        for client in [
+            "tui",
+            "surface-web",
+            "surface-tauri",
+            "surface-extension",
+            "surface-mobile",
+            "surface-canvas",
+            "surface-slack",
+            "cli",
+            "leo-voice",
+            "acp-zed",
+        ] {
+            assert!(
+                is_interactive_client(Some(client)),
+                "expected interactive client {client:?} to be allowed"
+            );
+        }
+        for client in [
+            "factory",
+            "factory-console",
+            "agentsworld/worker",
+            "agentsworld/lead",
+            "ocean-subagent",
+            "ocean-daemon-restart",
+            "unknown-client",
+            "",
+        ] {
+            assert!(
+                !is_interactive_client(Some(client)),
+                "expected non-interactive client {client:?} to be hidden"
+            );
+        }
+    }
+
+    #[test]
+    fn ocean_session_title_prefers_real_top_level_title_then_user_message_then_model() {
+        let root = PathBuf::from("/tmp/ocean-tui-title-root");
+        let path = Path::new("/tmp/s.json");
+
+        // Real top-level title wins over the first user message after trimming and newline folding.
+        let with_title = json!({
+            "id": "s-real-title",
+            "updated_ms": 10_000u64,
+            "model": "deepseek-v4",
+            "provider": "deepseek",
+            "client_type": "tui",
+            "workspace_root": "/tmp/ocean-tui-title-root",
+            "title": "  Ship interactive\nsession filter  ",
+            "messages": [{ "role": "user", "content": "[TUI] first user prompt" }]
+        });
+        let s = ocean_session_from_value(&root, path, &with_title).expect("valid session");
+        assert_eq!(s.title, "Ship interactive session filter");
+        assert_eq!(s.client_type.as_deref(), Some("tui"));
+
+        // Long top-level title runs through trim_title clipping.
+        let long_title = format!("  {}  ", "a".repeat(65));
+        let with_long_title = json!({
+            "id": "s-long-title",
+            "updated_ms": 10_000u64,
+            "workspace_root": "/tmp/ocean-tui-title-root",
+            "title": long_title,
+            "messages": [{ "role": "user", "content": "ignored prompt" }]
+        });
+        let s = ocean_session_from_value(&root, path, &with_long_title).expect("valid session");
+        assert_eq!(s.title, format!("{}…", "a".repeat(59)));
+
+        // Blank and injected-context top-level titles fall through to the first real user message.
+        for rejected in [
+            "",
+            "   \n\t ",
+            "<environment_context>details",
+            "<user_instructions>details",
+            "  <cwd>/repo",
+            "# AGENTS.md instructions",
+            "<system>details",
+            "Caveat: generated output",
+        ] {
+            let v = json!({
+                "id": "s-fallback-user",
+                "updated_ms": 10_000u64,
+                "model": "m",
+                "provider": "p",
+                "workspace_root": "/tmp/ocean-tui-title-root",
+                "title": rejected,
+                "messages": [{ "role": "user", "content": "[TUI] first user prompt" }]
+            });
+            let s = ocean_session_from_value(&root, path, &v).expect("valid session");
+            assert_eq!(
+                s.title, "first user prompt",
+                "title {rejected:?} should fall through to first user message"
+            );
+        }
+
+        // When top-level title is rejected (or absent) and no real user message exists,
+        // fall through to {provider}/{model}.
+        let fallback_model = json!({
+            "id": "s-fallback-model",
+            "updated_ms": 10_000u64,
+            "model": "fake-ok",
+            "provider": "fake",
+            "workspace_root": "/tmp/ocean-tui-title-root",
+            "title": "   ",
+            "messages": [{ "role": "user", "content": "<environment_context>only noise" }]
+        });
+        let s = ocean_session_from_value(&root, path, &fallback_model).expect("valid session");
+        assert_eq!(s.title, "fake/fake-ok");
+        assert_eq!(s.client_type, None);
+    }
+
+    #[test]
+    fn discover_in_filters_non_interactive_clients_and_keeps_legacy_and_tui_newest_first() {
+        let base = resolver_fixture("discover-filter");
+        let workspace = base.join("workspace");
+        fs::create_dir_all(&workspace).expect("create workspace");
+
+        let write_raw = |file: &str, value: serde_json::Value| {
+            fs::write(
+                base.join("bucket").join(file),
+                serde_json::to_vec(&value).expect("encode session"),
+            )
+            .expect("write session");
+        };
+
+        // Legacy session without client_type (older mtime).
+        write_raw(
+            "legacy.json",
+            json!({
+                "id": "11111111-1111-4111-8111-111111111111",
+                "updated_ms": 1_000_000u64,
+                "workspace_root": workspace,
+                "title": "Legacy session",
+                "messages": []
+            }),
+        );
+        // Interactive tui session (newer mtime).
+        write_raw(
+            "tui.json",
+            json!({
+                "id": "22222222-2222-4222-8222-222222222222",
+                "updated_ms": 2_000_000u64,
+                "client_type": "tui",
+                "workspace_root": workspace,
+                "title": "Interactive TUI session",
+                "messages": []
+            }),
+        );
+        // Non-interactive factory session (newest mtime — must be filtered out).
+        write_raw(
+            "factory.json",
+            json!({
+                "id": "33333333-3333-4333-8333-333333333333",
+                "updated_ms": 3_000_000u64,
+                "client_type": "factory",
+                "workspace_root": workspace,
+                "title": "Factory worker session",
+                "messages": []
+            }),
+        );
+
+        let mut found = Vec::new();
+        discover_in(&workspace, &base, &mut found);
+        sort_sessions(&mut found);
+
+        assert_eq!(found.len(), 2, "only legacy and tui sessions should remain");
+        assert_eq!(found[0].id, "22222222-2222-4222-8222-222222222222");
+        assert_eq!(found[0].client_type.as_deref(), Some("tui"));
+        assert_eq!(found[0].mtime, 2_000);
+        assert_eq!(found[1].id, "11111111-1111-4111-8111-111111111111");
+        assert_eq!(found[1].client_type, None);
+        assert_eq!(found[1].mtime, 1_000);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ocean_session_mtime_falls_back_to_file_mtime_when_updated_ms_absent() {
+        let dir = fixture_dir("mtime-fallback");
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("session.json");
+        let v = json!({
+            "id": "44444444-4444-4444-8444-444444444444",
+            "workspace_root": &dir,
+            "title": "No updated_ms",
+            "messages": []
+        });
+        fs::write(&path, serde_json::to_vec(&v).expect("encode session")).expect("write fixture");
+
+        let expected_mtime = mtime_secs(&path);
+        assert!(expected_mtime > 0, "fixture file should have a valid mtime");
+
+        let s = ocean_session_from_value(&dir, &path, &v).expect("valid session");
+        assert_eq!(s.mtime, expected_mtime);
 
         let _ = fs::remove_dir_all(&dir);
     }
