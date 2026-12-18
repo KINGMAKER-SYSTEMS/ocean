@@ -566,6 +566,18 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 
 ## Verification
 
+- `/restart` decision helpers (`shell/restart.rs`) are pure: no slash command,
+  process spawn, or `App::run` change. The module is `#[cfg(test)]`-gated in
+  `shell/mod.rs` until the command wiring gives it a production caller, so the
+  non-test binary carries no dead code and no `allow(dead_code)`. They decide
+  refusal while a turn is
+  active, daemon currency (running `GET /health` `revision` against the last
+  field of `ocean-daemon --version`; both hex, neither `unknown`, either a
+  prefix of the other; never `HealthResponse.version`), the launcher path (first
+  file `ocean` on `PATH`, else `~/.local/bin/ocean`, returned unchanged so the
+  installer symlink chain is not canonicalized to the old binary), and
+  `resume::build_argv` for the restart command. Verify: `cargo test --locked
+  -p ocean-tui --bin ocean-tui shell::restart`.
 - Run `cargo test -p ocean-tui errfmt` for transport patterns, JSON messages, URL hosts and error copy.
 - Splash banner palette and width: `cargo test -p ocean-tui splash::tests`.
 - Status bar token formatting and display-cell clipping: `cargo test -p ocean-tui status`.

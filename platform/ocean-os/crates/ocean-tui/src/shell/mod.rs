@@ -29,6 +29,10 @@ mod offshore;
 mod panel;
 mod pty;
 mod rail;
+// Pure `/restart` decision helpers, test-gated until the command wiring
+// gives them a production caller (no `allow(dead_code)`).
+#[cfg(test)]
+mod restart;
 mod resume;
 mod sessions;
 mod slash;
