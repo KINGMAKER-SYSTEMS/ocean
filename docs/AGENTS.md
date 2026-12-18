@@ -8,6 +8,7 @@ Keep canonical repository routing, the public/private split and team setup disco
 
 - `MIGRATION.md` owns cutover and existing-work migration instructions.
 - `SOURCE_RECONCILIATION.md` owns verified source-tip comparisons, unresolved divergence, and catch-up constraints.
+- `FULL_TILT_RUNBOOK.md` owns the operator runbook for driving Ocean at high parallelism: crates, the unit-test program, CI seats and the build-only CI contract. Keep it aligned with `.github/AGENTS.md`, which owns the workflow itself.
 - `TEAM_ONBOARDING.md` owns the supported platform matrix and coworker acceptance path; distinguish released packages from unsigned desktop candidates. Installation, provider inference and multi-machine collaboration are separate evidence.
 
 ## Local Contracts

@@ -290,6 +290,55 @@ mod tests {
     }
 
     #[test]
+    fn topology_depth_counts_root_as_one() {
+        let state = snapshot(vec![node("root", "root", None)]);
+        assert_eq!(topology_depth(&state, "root").unwrap(), 1);
+    }
+
+    #[test]
+    fn topology_depth_counts_three_level_chain() {
+        let state = snapshot(vec![
+            node("root", "root", None),
+            node("child", "root", Some("root")),
+            node("grandchild", "root", Some("child")),
+        ]);
+        assert_eq!(topology_depth(&state, "grandchild").unwrap(), 3);
+    }
+
+    #[test]
+    fn topology_depth_of_unknown_id_is_one() {
+        let state = snapshot(vec![node("root", "root", None)]);
+        assert_eq!(topology_depth(&state, "missing").unwrap(), 1);
+    }
+
+    #[test]
+    fn topology_depth_counts_missing_parent_as_level() {
+        let state = snapshot(vec![node("child", "root", Some("ghost"))]);
+        assert_eq!(topology_depth(&state, "child").unwrap(), 2);
+    }
+
+    #[test]
+    fn topology_depth_rejects_two_node_cycle() {
+        let state = snapshot(vec![
+            node("a", "root", Some("b")),
+            node("b", "root", Some("a")),
+        ]);
+        assert!(matches!(
+            topology_depth(&state, "a"),
+            Err(AdmissionError::CycleDetected)
+        ));
+    }
+
+    #[test]
+    fn topology_depth_rejects_self_parent() {
+        let state = snapshot(vec![node("a", "root", Some("a"))]);
+        assert!(matches!(
+            topology_depth(&state, "a"),
+            Err(AdmissionError::CycleDetected)
+        ));
+    }
+
+    #[test]
     fn rejects_cross_authority_parent() {
         let request = AdmissionRequest {
             parent_execution_id: "parent".into(),
