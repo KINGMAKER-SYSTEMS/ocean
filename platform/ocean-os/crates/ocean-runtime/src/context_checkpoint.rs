@@ -476,4 +476,119 @@ mod tests {
             result_for("call_1", "first"),
         ]));
     }
+
+    #[test]
+    fn tool_calls_yields_only_tool_call_blocks_in_order() {
+        let Message::Assistant(mut assistant) = request("read", json!({"a": 1})) else {
+            unreachable!();
+        };
+        assistant.content.clear();
+        assert_eq!(tool_calls(&assistant).count(), 0);
+
+        let args_a = json!({"a": 1});
+        let args_b = json!({"b": 2});
+        assistant.content = vec![
+            Content::text("thinking"),
+            Content::ToolCall {
+                id: "c1".into(),
+                name: "read".into(),
+                arguments: args_a.clone(),
+                thought_signature: None,
+            },
+            Content::text("more"),
+            Content::ToolCall {
+                id: "c2".into(),
+                name: "write".into(),
+                arguments: args_b.clone(),
+                thought_signature: None,
+            },
+        ];
+        assert_eq!(
+            tool_calls(&assistant).collect::<Vec<_>>(),
+            vec![("c1", "read", &args_a), ("c2", "write", &args_b)]
+        );
+    }
+
+    #[test]
+    fn singleton_result_validates_tool_pairing_stop_reason_and_boundaries() {
+        let args = json!({"goal": "check"});
+        let valid = vec![
+            Message::user_text("start"),
+            request(CHECKPOINT, args.clone()),
+            result(CHECKPOINT, "ok"),
+            Message::user_text("after"),
+        ];
+        let (assistant, matched_args, res) =
+            singleton_result(&valid, 1, CHECKPOINT).expect("valid singleton");
+        assert_eq!(assistant.stop_reason, StopReason::ToolUse);
+        assert_eq!(matched_args, &args);
+        assert_eq!(res.tool_name, CHECKPOINT);
+
+        assert!(singleton_result(&valid, 0, CHECKPOINT).is_none());
+        assert!(singleton_result(&valid, 3, CHECKPOINT).is_none());
+        assert!(singleton_result(&valid, 99, CHECKPOINT).is_none());
+        assert!(singleton_result(&valid, 1, REWIND).is_none());
+
+        let mut wrong_stop = vec![request(CHECKPOINT, json!({})), result(CHECKPOINT, "ok")];
+        if let Message::Assistant(a) = &mut wrong_stop[0] {
+            a.stop_reason = StopReason::Stop;
+        }
+        let mut err_res = vec![request(CHECKPOINT, json!({})), result(CHECKPOINT, "boom")];
+        if let Message::ToolResult(r) = &mut err_res[1] {
+            r.is_error = true;
+        }
+        for (msgs, tool) in [
+            (wrong_stop, CHECKPOINT),
+            (vec![two_calls(), result_for("call_1", "first")], "first"),
+            (
+                vec![
+                    request(CHECKPOINT, json!({})),
+                    result_for("other", CHECKPOINT),
+                ],
+                CHECKPOINT,
+            ),
+            (
+                vec![request(CHECKPOINT, json!({})), result(REWIND, "ok")],
+                CHECKPOINT,
+            ),
+            (err_res, CHECKPOINT),
+            (
+                vec![
+                    request(CHECKPOINT, json!({})),
+                    result(CHECKPOINT, "ok"),
+                    result_for("call_2", "extra"),
+                ],
+                CHECKPOINT,
+            ),
+        ] {
+            assert!(singleton_result(&msgs, 0, tool).is_none());
+        }
+    }
+
+    #[test]
+    fn valid_checkpoint_requires_matching_uuid_in_singleton_checkpoint_result() {
+        let id = Uuid::new_v4();
+        let good = vec![
+            request(CHECKPOINT, json!({"goal": "explore"})),
+            result(CHECKPOINT, &id.to_string()),
+        ];
+        assert!(valid_checkpoint(&good, 0, id));
+        assert!(!valid_checkpoint(&good, 0, Uuid::new_v4()));
+        assert!(!valid_checkpoint(&good, 1, id));
+
+        let mut empty = result(CHECKPOINT, "");
+        if let Message::ToolResult(r) = &mut empty {
+            r.content.clear();
+        }
+        for bad in [
+            vec![
+                request(CHECKPOINT, json!({})),
+                result(CHECKPOINT, "not-a-uuid"),
+            ],
+            vec![request(CHECKPOINT, json!({})), empty],
+            vec![request(REWIND, json!({})), result(REWIND, &id.to_string())],
+        ] {
+            assert!(!valid_checkpoint(&bad, 0, id));
+        }
+    }
 }
