@@ -764,4 +764,32 @@ esac"#,
             NativeCliStatus::Unavailable
         );
     }
+
+    #[test]
+    fn command_name_maps_only_the_subscription_cli_providers() {
+        assert_eq!(command_name(&ProviderId::Grok), Some("grok"));
+        assert_eq!(command_name(&ProviderId::Cursor), Some("cursor-agent"));
+        assert_eq!(command_name(&ProviderId::Antigravity), Some("agy"));
+        for provider in [
+            ProviderId::DeepSeek,
+            ProviderId::OpenAi,
+            ProviderId::OpenAiCodex,
+            ProviderId::OpenAiChatGpt,
+            ProviderId::Anthropic,
+            ProviderId::ClaudeCode,
+            ProviderId::MiniMax,
+            ProviderId::Kimi,
+            ProviderId::KimiCoding,
+            ProviderId::Glm,
+            ProviderId::Google,
+            ProviderId::Xai,
+            ProviderId::OpenAiCompatible,
+            ProviderId::Ollama,
+            ProviderId::LlamaCpp,
+            ProviderId::Mesh,
+            ProviderId::Fake,
+        ] {
+            assert_eq!(command_name(&provider), None, "{provider:?}");
+        }
+    }
 }
