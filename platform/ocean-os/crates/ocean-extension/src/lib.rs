@@ -1009,4 +1009,39 @@ mod tests {
             ExtensionManifestError::InvalidServiceEvent { value, .. } if value == "Turn_Started"
         ));
     }
+
+    #[test]
+    fn validate_resource_path_syntax_accepts_relative_paths() {
+        for raw in ["skills", "a/b.md", "./a"] {
+            for id in [Some("skill-id"), None] {
+                assert_eq!(
+                    validate_resource_path_syntax("skill", id, raw).unwrap(),
+                    PathBuf::from(raw),
+                    "{raw:?} with id {id:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn validate_resource_path_syntax_rejects_lexical_escapes() {
+        for raw in ["", "/etc/passwd", "../x", "a/../../b"] {
+            for id in [Some("skill-id"), None] {
+                match validate_resource_path_syntax("skill", id, raw) {
+                    Err(ExtensionManifestError::InvalidResourcePath {
+                        kind,
+                        id: reported_id,
+                        path,
+                        reason,
+                    }) => {
+                        assert_eq!(kind, "skill", "{raw:?} with id {id:?}");
+                        assert_eq!(reported_id.as_deref(), id, "{raw:?}");
+                        assert_eq!(path, PathBuf::from(raw), "{raw:?}");
+                        assert!(!reason.is_empty(), "{raw:?}");
+                    }
+                    other => panic!("expected InvalidResourcePath for {raw:?}, got {other:?}"),
+                }
+            }
+        }
+    }
 }
