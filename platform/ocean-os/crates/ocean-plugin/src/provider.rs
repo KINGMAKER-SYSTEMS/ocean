@@ -214,6 +214,48 @@ mod tests {
     use crate::plugin::PluginError;
     use serde_json::json;
 
+    #[test]
+    fn normalize_schema_preserves_object_schema() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "options": {
+                    "type": "object",
+                    "properties": { "name": { "type": "string" } }
+                }
+            }
+        });
+
+        assert_eq!(normalize_schema(schema.clone()), schema);
+    }
+
+    #[test]
+    fn normalize_schema_defaults_non_objects() {
+        for schema in [Value::Null, json!("string"), json!([1, 2]), json!(42)] {
+            let actual = normalize_schema(schema.clone());
+            assert_eq!(actual, json!({ "type": "object" }), "schema: {schema}");
+        }
+    }
+
+    #[test]
+    fn value_to_content_renders_raw_strings_and_compact_json() {
+        for (value, expected) in [
+            (json!("hello\nworld"), "hello\nworld"),
+            (json!(42), "42"),
+            (json!(true), "true"),
+            (Value::Null, "null"),
+            (
+                json!({ "items": ["hello", 42] }),
+                r#"{"items":["hello",42]}"#,
+            ),
+        ] {
+            match value_to_content(value.clone()) {
+                Content::Text { text } => assert_eq!(text, expected, "value: {value}"),
+                other => panic!("expected text content for {value}, got {other:?}"),
+            }
+        }
+    }
+
     /// An in-process fake plugin: serves a fixed tool list and echoes invoke
     /// args back under `{ "echoed": <args> }`, so the adapter can be tested
     /// without spawning a subprocess.
