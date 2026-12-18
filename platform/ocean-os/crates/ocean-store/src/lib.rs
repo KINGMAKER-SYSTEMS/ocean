@@ -9984,6 +9984,35 @@ mod tests {
     use ocean_core::{evaluate_trigger_policy, RoomTriggerEvent};
 
     #[test]
+    fn decode_agent_run_round_trips_valid_json_and_rejects_invalid_json() {
+        let key = RoomKey::new("decode-run");
+        let run = agent_run(&key, "r1", Utc::now());
+        let body = serde_json::to_string(&run).unwrap();
+        assert_eq!(decode_agent_run(&body).unwrap(), run);
+
+        let err = decode_agent_run("{not json").unwrap_err();
+        assert!(matches!(&err, RoomStoreError::Encode(msg) if msg.starts_with("bad agent run:")));
+    }
+
+    #[test]
+    fn attachment_marker_links_the_attachment_and_keeps_marker_shape() {
+        let draft = MessageDraft::attachment_marker(
+            "system",
+            RoomParticipantKind::System,
+            RoomMessageKind::System,
+            "attached report.pdf",
+            "att-1",
+        );
+        assert_eq!(draft.author_id, "system");
+        assert_eq!(draft.author_kind, RoomParticipantKind::System);
+        assert_eq!(draft.kind, RoomMessageKind::System);
+        assert_eq!(draft.body, "attached report.pdf");
+        assert_eq!(draft.attachment_id, Some("att-1"));
+        assert_eq!(draft.thread_parent_seq, None);
+        assert_eq!(draft.session_id, None);
+    }
+
+    #[test]
     fn split_top_level_preserves_commas_inside_strings() {
         assert_eq!(
             split_top_level(r#""a":1,"b":"x,y""#),

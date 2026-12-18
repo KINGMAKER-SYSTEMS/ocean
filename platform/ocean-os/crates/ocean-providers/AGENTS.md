@@ -49,6 +49,9 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   `<account_block>#<label>` (numeric labels first), then for Codex the
   `OCEAN_CODEX_BACKUP_AUTH_FILES` CLI files. Expired or duplicate tokens are
   left out. It never decides when to switch; `ocean-agent::account_pool` does.
+  Label ordering (`account_label_order`: numeric labels by value, numbers
+  before names, otherwise lexical) has direct unit tests in
+  `backup_account_tests`.
   Verify with `cargo test --locked -p ocean-providers --lib backup_account`.
 
 - `resolve_credential_origin` projects only the fixed `CredentialOrigin` enum
