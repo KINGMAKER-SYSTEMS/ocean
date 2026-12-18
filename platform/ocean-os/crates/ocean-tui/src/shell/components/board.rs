@@ -657,6 +657,7 @@ impl Component for BoardComponent {
 mod tests {
     use super::*;
     use ocean_board::project;
+    use ocean_core::{FederatedMessageMeta, RoomMessage, RoomMessageKind, RoomParticipantKind};
 
     fn row(clock: u64, author: &str, envelope: CardEnvelope) -> BoardRow {
         BoardRow {
@@ -967,5 +968,57 @@ mod tests {
             board.cards[card].column, "done",
             "the pending move is newer than the confirmed create and wins"
         );
+    }
+
+    /// Fixture federation metadata; only `global_sequence` feeds
+    /// `BoardRow::from_message`'s clock choice.
+    fn federated_meta(global_sequence: u64) -> FederatedMessageMeta {
+        FederatedMessageMeta {
+            ledger_event_id: format!("evt-{global_sequence}"),
+            global_sequence,
+            source_id: "room:warroom:member:m1:producer:p1".into(),
+            source_sequence: 1,
+            client_event_id: format!("cli-{global_sequence}"),
+            origin_principal_id: "princ-x".into(),
+            origin_member_id: "mem-y".into(),
+        }
+    }
+
+    /// Fixture transcript entry carrying only what `from_message` reads;
+    /// `federated` is the Bedrock `global_sequence` (`None` = local-only).
+    fn room_message(seq: u64, author: &str, body: &str, federated: Option<u64>) -> RoomMessage {
+        RoomMessage {
+            seq,
+            author_id: author.into(),
+            author_kind: RoomParticipantKind::Human,
+            kind: RoomMessageKind::Message,
+            body: body.into(),
+            created_at: chrono::Utc::now(),
+            federated: federated.map(federated_meta),
+            thread_parent_seq: None,
+            session_id: None,
+            attachment_id: None,
+        }
+    }
+
+    /// A local-only message (no federated metadata) keeps the room `seq` as
+    /// the pending-only fallback clock; author and body copy verbatim.
+    #[test]
+    fn from_message_without_federation_uses_pending_local_seq() {
+        let row = BoardRow::from_message(&room_message(7, "ec", "hello board", None));
+        assert_eq!(row.clock, EventClock::Pending(7));
+        assert_eq!(row.author_id, "ec");
+        assert_eq!(row.body, "hello board");
+    }
+
+    /// Federated metadata wins regardless of the local `seq`: the confirmed
+    /// Bedrock `global_sequence` becomes the row's clock even when `seq` is
+    /// the larger number.
+    #[test]
+    fn from_message_with_federation_uses_confirmed_global_sequence() {
+        let row = BoardRow::from_message(&room_message(99, "deepseek", "review it", Some(42)));
+        assert_eq!(row.clock, EventClock::Confirmed(42));
+        assert_eq!(row.author_id, "deepseek");
+        assert_eq!(row.body, "review it");
     }
 }
