@@ -1199,4 +1199,45 @@ mod tests {
         }
         assert!(!names.contains("not_a_builtin_tool"));
     }
+
+    #[test]
+    fn builtin_tool_names_contain_every_core_tool() {
+        let names = builtin_tool_names();
+        for core in [
+            "read",
+            "write",
+            "edit",
+            "bash",
+            "ls",
+            "grep",
+            "glob",
+            "web_fetch",
+            "web_extract",
+            "todo",
+            "component_render",
+            "component_unmount",
+            "component_wait",
+            "surface_patch",
+            "slack_canvas",
+        ] {
+            assert!(
+                names.contains(core),
+                "builtin_tool_names() must contain {core:?}; a drop or typo \
+                 would misclassify agent.toml tool allowlists as unknown"
+            );
+        }
+    }
+
+    #[test]
+    fn builtin_tool_names_reject_blank_and_non_builtin_entries() {
+        let names = builtin_tool_names();
+        assert!(
+            !names.contains(""),
+            "builtin_tool_names() must never hold an empty string; got: {names:?}"
+        );
+        assert!(
+            !names.contains("plugin__factory__file_issue"),
+            "plugin-namespaced tools are not builtins; got: {names:?}"
+        );
+    }
 }
