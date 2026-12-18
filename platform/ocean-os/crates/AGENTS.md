@@ -180,7 +180,7 @@ The workspace currently contains 32 Rust packages.
 - Handoff store helper tests cover fence sizing, claims-block parsing, and safe file names. Verify with `cargo test -p ocean-context store`.
 - Hashline header and range scanner tests cover tag syntax, separators, and the inclusive span limit. Validate with `cargo test -p ocean-hashline tokenizer::tests`.
 - Hashline stale-edit recovery helper tests cover exact matching, anchor shifts, and line remapping. Validate with `cargo test -p ocean-hashline recovery::`.
-- Hashline patcher tests cover phantom lines, boundary insertions, and edit ordering. Validate with `cargo test -p ocean-hashline patcher::tests`.
+- Hashline patcher tests cover phantom lines, boundary insertions, edit ordering, and `apply_ops` EOF bound rejection before lowering (plus its happy path). Validate with `cargo test -p ocean-hashline patcher::tests`.
 - Run the narrowest relevant package check first, then the targeted root checks for the actual change.
 - Longhouse turn preparation and inspection require a strict majority of non-stopword name words (at least two characters, parenthesized aliases excluded) plus a scored name hit. Description hits only order eligible candidates; explicit role/objective assembly uses `SkillIndex::rank_for_role`, which retains description ranking and returns no workflows or SOPs. Verify with `cargo test --locked -p ocean-longhouse`; `relevance_v2.json` pins exact skill/workflow scores and terms.
 - Session/history changes usually cross `ocean-agent`, `ocean-core`, and `ocean-daemon`; coordinate explicitly.
