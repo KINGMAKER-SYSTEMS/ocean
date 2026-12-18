@@ -43,6 +43,13 @@ use crate::request_control::{
 };
 use crate::room_mail_dispatch::{send_request, MailDispatchPolicy, RoomMailTransport};
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "approved-mail dispatch is staged and tested but not wired to a caller yet"
+    )
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MailDispatchOutcome {
     Confirmed,
@@ -57,6 +64,13 @@ pub(super) enum MailDispatchOutcome {
 /// Dispatch one approved immutable version. The store guard is dropped before
 /// provider I/O. A reserved row survives every non-confirmation, so a retry or
 /// ambiguous provider response cannot produce a duplicate send.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "approved-mail dispatch is staged and tested but not wired to a caller yet"
+    )
+)]
 pub(super) async fn dispatch_approved_room_mail(
     rooms: &RoomStoreHandle,
     transport: Option<&dyn RoomMailTransport>,

@@ -165,7 +165,7 @@ pub(super) fn build(
         .into_iter()
         .map(|((_, name), mut models)| {
             if name == LOCAL_GROUP {
-                models.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()));
+                models.sort_by_key(|model| model.label.to_lowercase());
             }
             let models: Vec<_> = models.into_iter().map(route_entry).collect();
             json!({ "group": name, "models": models })
