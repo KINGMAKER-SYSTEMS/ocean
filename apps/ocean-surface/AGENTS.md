@@ -1463,7 +1463,11 @@ ships today and are updated slice by slice.
   same-machine caveat is stated once per attempt: the provider redirects to
   the daemon machine's localhost, so a browser elsewhere cannot finish it.
 - Verification: `cargo test -p ocean-surface-ui coding_plans`, the proxy's
-  `cargo test coding_plan`, `cd crates/ocean-tauri && cargo test coding_plan`.
+  `cargo test coding_plan`, `cd crates/ocean-tauri && cargo test coding_plan`
+  (the module's direct `PlanRoute::parse` unit tests pin the five kind shapes
+  with their methods and paths, refuse unexpected ids and unknown kinds, and
+  bound the id alphabet: a 64-byte `[A-Za-z0-9_-]` id parses while empty,
+  65-byte, `/`, `.`, `%`, space and non-ASCII ids are refused).
 
 ## Workspace Files lifecycle
 

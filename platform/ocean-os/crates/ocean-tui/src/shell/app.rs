@@ -3553,6 +3553,10 @@ impl App {
                     self.submit_turn(*submission_id, prompt.clone(), intent);
                 }
             }
+            Action::Steer { text } => {
+                // Handled in a follow-up task; keep the dispatch match explicit.
+                let _ = text;
+            }
             Action::OpenFile(path) => {
                 self.editor.open(path.clone());
                 self.center = Center::Editor;
@@ -11219,6 +11223,7 @@ mod tests {
             worktree: "main".into(),
             branch: Some("main".into()),
             client_type: None,
+            user_messages: 2,
             mtime: index as u64,
             path: root.join("session.json"),
         }
