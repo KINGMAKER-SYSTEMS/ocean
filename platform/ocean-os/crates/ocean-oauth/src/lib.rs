@@ -822,6 +822,23 @@ mod status_tests {
         }
         assert_eq!(OAuthProvider::from_label("gemini"), None);
     }
+
+    #[test]
+    fn auth_json_keys_are_pinned_distinct_and_round_trip() {
+        // These keys name the auth-JSON blocks every saved login lives under;
+        // renaming one would orphan existing credentials, so pin them exactly.
+        assert_eq!(OAuthProvider::Claude.auth_json_key(), "claude-code");
+        assert_eq!(OAuthProvider::Codex.auth_json_key(), "openai-codex");
+        assert_eq!(OAuthProvider::ChatGptPlan.auth_json_key(), "openai-chatgpt");
+        for (index, provider) in OAuthProvider::ALL.iter().enumerate() {
+            for other in OAuthProvider::ALL.iter().skip(index + 1) {
+                assert_ne!(provider.auth_json_key(), other.auth_json_key());
+            }
+        }
+        for provider in OAuthProvider::ALL {
+            assert_eq!(OAuthProvider::from_label(provider.label()), Some(provider));
+        }
+    }
 }
 
 #[cfg(test)]

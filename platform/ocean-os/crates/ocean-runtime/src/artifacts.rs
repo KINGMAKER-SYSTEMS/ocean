@@ -1014,6 +1014,34 @@ mod tests {
     }
 
     #[test]
+    fn with_retention_clamps_to_the_documented_bounds() {
+        let state = tempfile::tempdir().unwrap();
+        let open = || DurableArtifacts::new(state.path(), "s1").unwrap();
+        assert_eq!(
+            open().with_retention(0).retention,
+            std::time::Duration::from_secs(MIN_DURABLE_RETENTION_SECS)
+        );
+        assert_eq!(
+            open().with_retention(u64::MAX).retention,
+            std::time::Duration::from_secs(MAX_DURABLE_RETENTION_SECS)
+        );
+        let in_range = 3600;
+        assert!(MIN_DURABLE_RETENTION_SECS < in_range && in_range < MAX_DURABLE_RETENTION_SECS);
+        assert_eq!(
+            open().with_retention(in_range).retention,
+            std::time::Duration::from_secs(in_range)
+        );
+    }
+
+    #[test]
+    fn is_durable_reflects_attached_durable_state() {
+        let state = tempfile::tempdir().unwrap();
+        assert!(!ArtifactStore::new(8, 4).is_durable());
+        let durable = ArtifactStore::new(8, 4).with_durable(state.path(), "s1");
+        assert!(durable.is_durable());
+    }
+
+    #[test]
     fn mixed_bytes_recover_and_evict_with_exact_accounting() {
         let state = tempfile::tempdir().unwrap();
         let mut store = ArtifactStore::new(8, 4).with_durable(state.path(), "binary");

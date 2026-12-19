@@ -1092,4 +1092,106 @@ mod tests {
         ids.dedup();
         assert_eq!(ids.len(), total, "concurrent mints must never share an id");
     }
+
+    /// `plain` is the only constructor an external [`AgentTool`] can reach, so
+    /// it must carry the ordinary result through unchanged and attach no
+    /// provider projection (a projection needs an artifact lease only the
+    /// runtime's output-economy wrapper can mint).
+    #[test]
+    fn plain_result_carries_no_projection_and_keeps_the_raw_result() {
+        let raw = AgentToolResult {
+            content: vec![Content::text("plain body")],
+            details: serde_json::json!({"probe": 1}),
+            terminate: true,
+            side_effects: Vec::new(),
+            output: None,
+            bounded_by_producer: false,
+        };
+        let wrapped = ToolExecutionResult::plain(raw.clone());
+
+        assert!(
+            !wrapped.has_provider_projection(),
+            "plain() must attach no provider projection"
+        );
+        assert!(
+            wrapped.provider_content().is_none(),
+            "no provider content without a projection"
+        );
+        assert!(
+            wrapped.recovery_artifact_id().is_none(),
+            "no recovery artifact without a projection"
+        );
+
+        let borrowed = wrapped.result();
+        assert_eq!(
+            borrowed.content, raw.content,
+            "result() must borrow the exact raw result"
+        );
+        assert_eq!(borrowed.details, raw.details, "raw details must survive");
+        assert!(borrowed.terminate, "raw terminate flag must survive");
+
+        let taken = wrapped.into_result();
+        assert_eq!(
+            taken.content, raw.content,
+            "into_result() must return the exact raw result"
+        );
+        assert_eq!(taken.details, raw.details);
+        assert!(taken.terminate);
+    }
+
+    /// The JSON Schema `tool_def` must copy from the tool verbatim.
+    fn echo_schema() -> Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "description": "Text to echo back to the caller."
+                }
+            },
+            "required": ["text"]
+        })
+    }
+
+    /// Minimal [`AgentTool`] fixture: a name, a description and one schema
+    /// value. `execute` is never called here; it only satisfies the trait.
+    struct EchoTool;
+
+    #[async_trait]
+    impl AgentTool for EchoTool {
+        fn name(&self) -> &str {
+            "echo"
+        }
+
+        fn description(&self) -> &str {
+            "Echoes the given text back to the caller."
+        }
+
+        fn parameters(&self) -> Value {
+            echo_schema()
+        }
+
+        async fn execute(
+            &self,
+            _tool_call_id: &str,
+            _args: Value,
+        ) -> Result<AgentToolResult, String> {
+            Ok(AgentToolResult::text("ok"))
+        }
+    }
+
+    #[test]
+    fn tool_def_copies_name_description_and_parameters_exactly() {
+        let def = tool_def(&EchoTool);
+        assert_eq!(def.name, "echo", "name must match name()");
+        assert_eq!(
+            def.description, "Echoes the given text back to the caller.",
+            "description must match description()"
+        );
+        assert_eq!(
+            def.parameters,
+            echo_schema(),
+            "parameters must match parameters() exactly"
+        );
+    }
 }

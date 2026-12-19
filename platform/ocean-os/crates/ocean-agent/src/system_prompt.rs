@@ -573,8 +573,11 @@ fn append_client_type_from(
             Some("surface-slack") => slack_surface_prompt(prompt),
             Some("surface-canvas") => canvas_surface_prompt(prompt),
             Some("surface-mobile") => mobile_surface_prompt(prompt),
+            // `"headless"` is the default tag stamped on new sessions when no
+            // client header was supplied; it must produce the exact same
+            // system prompt as `None` (no "unknown client" suffix).
+            None | Some("headless") => prompt.to_string(),
             Some(other) => format!("{prompt}\n\n## Current client\n\nYou are speaking through an unknown client: `{other}`.\n"),
-            None => prompt.to_string(),
         }
 }
 
@@ -1205,11 +1208,24 @@ mod tests {
         assert_eq!(surface_flag(Some("surface-slack")), "SLACK");
         assert_eq!(surface_flag(Some("surface-canvas")), "CNVS");
         assert_eq!(surface_flag(Some("surface-mobile")), "MOBL");
-        // Unknown / absent → sentinel, never a panic.
+        // Unknown / absent / non-human tags → sentinel, never a panic.
+        assert_eq!(surface_flag(Some("headless")), "?");
+        assert_eq!(surface_flag(Some("factory")), "?");
         assert_eq!(surface_flag(Some("who-knows")), "?");
         assert_eq!(surface_flag(None), "?");
         // surface_dir mirrors surface_flag (same labels, one source).
         assert_eq!(surface_dir(Some("surface-slack")), "SLACK");
+    }
+
+    #[test]
+    fn headless_client_type_keeps_surface_flag_and_prompt_identical_to_none() {
+        let root = empty_assistants_root();
+        assert_eq!(surface_flag(Some("headless")), "?");
+        assert_eq!(surface_dir(Some("headless")), "?");
+        let without_client = build_system_prompt_from(None, None, Some(root.path()), None);
+        let headless = build_system_prompt_from(None, Some("headless"), Some(root.path()), None);
+        assert_eq!(headless, without_client);
+        assert!(!headless.contains("unknown client"));
     }
 
     #[test]

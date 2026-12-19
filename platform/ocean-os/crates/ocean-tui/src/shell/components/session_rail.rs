@@ -583,6 +583,7 @@ mod tests {
             worktree: worktree.into(),
             branch: branch.map(str::to_string),
             client_type: None,
+            user_messages: 2,
             mtime,
             path: PathBuf::from(format!("/tmp/{id}.json")),
         }
