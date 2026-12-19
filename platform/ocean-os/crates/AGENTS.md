@@ -200,6 +200,7 @@ The workspace currently contains 32 Rust packages.
 
 ## Verification
 
+- `cargo test -p ocean-longhouse config::` covers mode parsing, default and per-mode enablement, timeout conversion, and optional URL handling without environment access.
 - `cargo test -p ocean-agent-sdk --test ids_and_scoping` covers context usage floors, UUID conversions and display, and Longhouse session scope.
 
 - Index parity: compare this table with `cargo metadata --no-deps --format-version=1`.
