@@ -963,6 +963,77 @@ mod tests {
         assert!(encode_error(row).contains("bad timestamp"));
     }
 
+    fn in_memory_grant(
+        authorized: &[&str],
+        status: ResourceStatus,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> RoomResourceGrant {
+        RoomResourceGrant {
+            room_id: RoomKey::new("hq"),
+            resource_id: "res-1".into(),
+            display_name: "source".into(),
+            local_root: "/tmp/source".into(),
+            resource_kind: "folder".into(),
+            access_mode: ResourceAccessMode::Read,
+            authorized_agent_member_ids: authorized.iter().map(|id| id.to_string()).collect(),
+            expires_at,
+            generation: 1,
+            status,
+            granted_by: "operator-1".into(),
+            granted_at: Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
+            decision_id: "decision-1".into(),
+            request_digest: "digest-1".into(),
+            revoked_at: None,
+            revoked_by: None,
+        }
+    }
+
+    #[test]
+    fn authorizes_agent_requires_exact_membership() {
+        let empty = in_memory_grant(&[], ResourceStatus::Available, None);
+        assert!(!empty.authorizes_agent("builder"), "empty list denies all");
+        assert!(!empty.authorizes_agent(""));
+
+        let grant = in_memory_grant(&["builder"], ResourceStatus::Available, None);
+        assert!(grant.authorizes_agent("builder"));
+        assert!(!grant.authorizes_agent("build"), "no prefix matching");
+        assert!(
+            !grant.authorizes_agent("builder2"),
+            "no superstring matching"
+        );
+        assert!(!grant.authorizes_agent("Builder"), "no case folding");
+    }
+
+    #[test]
+    fn effective_status_pins_the_expiry_boundary() {
+        let now = Utc.with_ymd_and_hms(2030, 1, 1, 0, 0, 0).unwrap();
+
+        let boundary = in_memory_grant(&["builder"], ResourceStatus::Available, Some(now));
+        assert_eq!(
+            boundary.effective_status(now),
+            ResourceStatus::Revoked,
+            "expires_at == now is already expired"
+        );
+
+        let live = in_memory_grant(
+            &["builder"],
+            ResourceStatus::Available,
+            Some(now + chrono::Duration::seconds(1)),
+        );
+        assert_eq!(live.effective_status(now), ResourceStatus::Available);
+
+        let revoked = in_memory_grant(
+            &["builder"],
+            ResourceStatus::Revoked,
+            Some(now + chrono::Duration::seconds(3600)),
+        );
+        assert_eq!(
+            revoked.effective_status(now),
+            ResourceStatus::Revoked,
+            "revoked is terminal: a future expiry never renews it"
+        );
+    }
+
     fn room() -> (SqliteRoomStore, RoomKey) {
         let mut s = SqliteRoomStore::open_in_memory().unwrap();
         let key = RoomKey::new("hq");
