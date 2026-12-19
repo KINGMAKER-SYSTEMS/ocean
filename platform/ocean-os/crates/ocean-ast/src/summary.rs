@@ -887,6 +887,67 @@ mod tests {
         assert!(s.segments.iter().any(|seg| seg.kind == SegmentKind::Elided));
     }
 
+    // ---- select_folded_spans (direct) -----------------------------------
+
+    /// Two roots: `root-a` (lines 2-11, 10 lines) with two children (lines
+    /// 3-4 and 8-9, 2 lines each), and childless `root-b` (lines 14-18, 5
+    /// lines). Of 20 total lines, 5 stay visible with both roots folded.
+    /// Unfolding `root-a` reveals 6 lines (its span minus its children);
+    /// unfolding `root-b` reveals its whole 5 lines.
+    fn sample_forest() -> ElidableForest {
+        let mut forest = ElidableForest::default();
+        let root_a = forest.push(None, 2, 11, Some("root-a".to_string()));
+        forest.push(Some(root_a), 3, 4, None);
+        forest.push(Some(root_a), 8, 9, None);
+        forest.push(None, 14, 18, Some("root-b".to_string()));
+        forest
+    }
+
+    #[test]
+    fn select_folded_spans_unfold_until_zero_returns_roots() {
+        let forest = sample_forest();
+        let mut folded = select_folded_spans(&forest, 20, 0, 100);
+        folded.sort_unstable();
+        assert_eq!(folded, vec![0, 3]);
+    }
+
+    #[test]
+    fn select_folded_spans_empty_forest_returns_empty() {
+        let forest = ElidableForest::default();
+        assert!(select_folded_spans(&forest, 20, 10, 50).is_empty());
+    }
+
+    #[test]
+    fn select_folded_spans_generous_budget_replaces_root_with_children() {
+        let forest = sample_forest();
+        let mut folded = select_folded_spans(&forest, 20, 16, 100);
+        folded.sort_unstable();
+        // Root-a (0) leaves the fold set and its children (1, 2) enter it;
+        // childless root-b (3) unfolds fully, so it leaves the set too.
+        assert_eq!(folded, vec![1, 2]);
+    }
+
+    #[test]
+    fn select_folded_spans_small_limit_skips_first_root_unfolds_second() {
+        let forest = sample_forest();
+        let mut folded = select_folded_spans(&forest, 20, 12, 10);
+        folded.sort_unstable();
+        // Revealing root-a would add 6 lines (total 11) past the limit of
+        // 10, so it stays folded while the BFS moves on; root-b adds 5
+        // lines (total 10) and unfolds.
+        assert_eq!(folded, vec![0]);
+    }
+
+    #[test]
+    fn select_folded_spans_stops_once_visible_reaches_until() {
+        let forest = sample_forest();
+        let mut folded = select_folded_spans(&forest, 20, 11, 100);
+        folded.sort_unstable();
+        // Unfolding root-a lands exactly on the target, so the pass stops
+        // before touching root-b (3) or the newly queued children.
+        assert_eq!(folded, vec![1, 2, 3]);
+    }
+
     // ---- render stability & fidelity -----------------------------------
 
     #[test]
