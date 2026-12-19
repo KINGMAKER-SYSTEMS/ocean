@@ -105,3 +105,63 @@ pub trait Plugin: Send + Sync {
     /// is responsible for mapping it into an `AgentToolResult`.
     async fn invoke_tool(&self, name: &str, args: Value) -> Result<Value, PluginError>;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_sets_name_and_schema_with_no_description() {
+        let tool = PluginTool::new("x", serde_json::json!({"type": "object"}));
+        assert_eq!(tool.name, "x");
+        assert_eq!(tool.description, None);
+        assert_eq!(tool.input_schema, serde_json::json!({"type": "object"}));
+    }
+
+    #[test]
+    fn serializes_input_schema_as_camel_case_wire_key() {
+        let tool = PluginTool::new("x", serde_json::json!({"type": "object"}));
+        let wire = serde_json::to_value(&tool).expect("tool serializes");
+        assert_eq!(wire["name"], "x");
+        assert_eq!(wire["inputSchema"], serde_json::json!({"type": "object"}));
+        // A `None` description serializes as JSON null, not a skipped key.
+        assert!(wire["description"].is_null());
+        assert!(
+            wire.get("input_schema").is_none(),
+            "snake_case key must not appear on the wire: {wire}"
+        );
+    }
+
+    #[test]
+    fn absent_input_schema_deserializes_to_default_value() {
+        // The `tools/list` wire shape (see `subprocess.rs`) makes `inputSchema`
+        // optional. Serde's `default` on a plain `Value` field supplies
+        // `Value::default()` (`Null`); the documented `{}` empty-object schema
+        // is applied at the manifest seam by `ToolDecl::into_plugin_tool`.
+        let tool: PluginTool = serde_json::from_str(r#"{"name":"ping"}"#).expect("tool parses");
+        assert_eq!(tool.name, "ping");
+        assert_eq!(tool.description, None);
+        assert_eq!(tool.input_schema, Value::default());
+    }
+
+    #[test]
+    fn round_trips_through_the_wire_shape() {
+        let tool = PluginTool {
+            name: "greet".into(),
+            description: Some("Return a greeting".into()),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {"who": {"type": "string"}}
+            }),
+        };
+        let wire = serde_json::to_string(&tool).expect("tool serializes");
+        let back: PluginTool = serde_json::from_str(&wire).expect("tool parses");
+        assert_eq!(tool, back);
+
+        // A tool built with `new` survives the same round trip.
+        let bare = PluginTool::new("x", serde_json::json!({"type": "object"}));
+        let wire = serde_json::to_string(&bare).expect("tool serializes");
+        let back: PluginTool = serde_json::from_str(&wire).expect("tool parses");
+        assert_eq!(bare, back);
+    }
+}

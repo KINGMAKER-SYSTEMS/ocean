@@ -1679,4 +1679,142 @@ mod tests {
         );
         assert!(!recall2.is_carried());
     }
+
+    // ---- seeded_pick: the deterministic tie-break primitive ------------------
+
+    // A lone candidate has nothing to tie against: it is returned for any seed.
+    #[test]
+    fn seeded_pick_returns_single_candidate() {
+        let solo = uid(7);
+        for seed in [0u64, 1, 42, u64::MAX] {
+            assert_eq!(seeded_pick(&[solo], seed), solo);
+        }
+    }
+
+    // The winner is always drawn from the candidate set, never invented.
+    #[test]
+    fn seeded_pick_winner_is_always_a_candidate() {
+        for n in 1u8..=6 {
+            let candidates: Vec<Uuid> = (1..=n).map(uid).collect();
+            for seed in 0..64u64 {
+                assert!(
+                    candidates.contains(&seeded_pick(&candidates, seed)),
+                    "winner outside candidate set for n={n}, seed={seed}"
+                );
+            }
+        }
+    }
+
+    // The same (candidates, seed) always yields the same winner.
+    #[test]
+    fn seeded_pick_is_stable_across_repeated_calls() {
+        let candidates = vec![uid(1), uid(2), uid(3), uid(4), uid(5)];
+        for seed in 0..16u64 {
+            let first = seeded_pick(&candidates, seed);
+            for _ in 0..8 {
+                assert_eq!(seeded_pick(&candidates, seed), first);
+            }
+        }
+    }
+
+    // The winner depends only on the candidate SET, not the slice order:
+    // reversing, rotating, or scrambling the input leaves it unchanged.
+    #[test]
+    fn seeded_pick_is_independent_of_input_order() {
+        let candidates = [uid(1), uid(2), uid(3), uid(4), uid(5)];
+        let orders: [Vec<Uuid>; 4] = [
+            candidates.to_vec(),
+            {
+                let mut v = candidates.to_vec();
+                v.reverse();
+                v
+            },
+            candidates.iter().copied().cycle().skip(2).take(5).collect(),
+            vec![
+                candidates[3],
+                candidates[0],
+                candidates[4],
+                candidates[2],
+                candidates[1],
+            ],
+        ];
+        for seed in 0..16u64 {
+            let winner = seeded_pick(&orders[0], seed);
+            for order in &orders[1..] {
+                assert_eq!(seeded_pick(order, seed), winner);
+            }
+        }
+    }
+
+    // The seed genuinely steers the choice: over a spread of seeds a fixed
+    // five-candidate field produces more than one distinct winner (otherwise
+    // the tie-break would degenerate to "always the same leader").
+    #[test]
+    fn seeded_pick_seed_changes_the_winner() {
+        let candidates = vec![uid(1), uid(2), uid(3), uid(4), uid(5)];
+        let mut winners = std::collections::HashSet::new();
+        for seed in 0..64u64 {
+            winners.insert(seeded_pick(&candidates, seed));
+        }
+        assert!(
+            winners.len() >= 2,
+            "expected the seed to change the winner, got one winner across 64 seeds"
+        );
+    }
+
+    // ---- accessors: evidence_config, proposal_count, proposer_of -------------
+
+    // NetWeight is the legacy rule and carries no evidence policy; the
+    // sequential rule hands back exactly the config it was built with.
+    #[test]
+    fn evidence_config_is_none_for_net_weight_and_some_for_sequential() {
+        let net = QuorumRule::NetWeight {
+            cutoff: 3.0,
+            margin: 1.0,
+        };
+        assert_eq!(net.evidence_config(), None);
+
+        let cfg = SequentialEvidenceConfig::default();
+        assert_eq!(
+            QuorumRule::SequentialEvidence(cfg).evidence_config(),
+            Some(cfg)
+        );
+    }
+
+    // A fresh engine tracks nothing; each distinct proposal id adds one entry,
+    // and re-proposing an already-tracked id is deduped, not a third proposal.
+    #[test]
+    fn proposal_count_tracks_distinct_proposals_only() {
+        let mut eng = QuorumEngine::new(QuorumConfig {
+            rule: QuorumRule::NetWeight {
+                cutoff: 3.0,
+                margin: 1.0,
+            },
+            mark_ttl_ms: 60_000,
+            tie_break_seed: 1,
+        });
+        assert_eq!(eng.proposal_count(), 0);
+
+        let (p1, p2) = (uid(1), uid(2));
+        let (a, b) = (uid(10), uid(11));
+        eng.propose(p1, a, 0);
+        eng.propose(p2, b, 0);
+        assert_eq!(eng.proposal_count(), 2);
+
+        // Re-proposing a tracked id refreshes the stance but adds no entry.
+        eng.propose(p1, a, 1);
+        assert_eq!(eng.proposal_count(), 2);
+    }
+
+    // proposer_of binds a tracked proposal to its original proposer and stays
+    // None for ids the engine has never seen.
+    #[test]
+    fn proposer_of_returns_author_for_tracked_only() {
+        let mut eng = QuorumEngine::with_defaults();
+        let (p1, a) = (uid(1), uid(10));
+        eng.propose(p1, a, 0);
+
+        assert_eq!(eng.proposer_of(p1), Some(a));
+        assert_eq!(eng.proposer_of(uid(99)), None);
+    }
 }

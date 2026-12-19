@@ -343,6 +343,27 @@ mod tests {
     }
 
     #[test]
+    fn is_present_treats_null_blank_and_empty_as_absent() {
+        // The absence rules underneath validate: JSON null, an empty or
+        // whitespace-only string, and an empty array all count as unfilled.
+        assert!(!is_present(&json!(null)));
+        assert!(!is_present(&json!("")));
+        assert!(!is_present(&json!("  \t\n")));
+        assert!(!is_present(&json!([])));
+    }
+
+    #[test]
+    fn is_present_accepts_everything_else() {
+        // Everything else counts as filled — including falsy-looking JSON:
+        // a non-empty array (even [null]) and any scalar or object (0, false, {}).
+        assert!(is_present(&json!("x")));
+        assert!(is_present(&json!([null])));
+        assert!(is_present(&json!({})));
+        assert!(is_present(&json!(0)));
+        assert!(is_present(&json!(false)));
+    }
+
+    #[test]
     fn shipped_handoff_already_conforms() {
         // A handoff's real TOML frontmatter already carries every required field,
         // so the standard ratifies an existing primitive — zero diagnostics.
