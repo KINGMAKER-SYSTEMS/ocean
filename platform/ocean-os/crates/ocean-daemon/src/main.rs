@@ -28,12 +28,13 @@ use ocean_agent_sdk::{
     ToolCallId, ToolResult, CONTEXT_SOURCE_FINAL_ROUND, CONTEXT_SOURCE_LAST_COMPLETED_ROUND,
 };
 use ocean_core::{
-    CompactResponse, EventEnvelope, HealthResponse, OceanEvent, PermissionControlResponse,
-    PermissionDecision as PermissionDecisionBody, PermissionDecisionRequest, PermissionId,
-    PermissionMode, PermissionStatus, PermissionsResponse, ProjectRef, PromptRequest,
-    RequestControlResponse, RequestCreateResponse, RequestId, RequestState, RequestStatus,
-    RequestsResponse, RoomKey, RoomMessageKind, RoomParticipantKind, SessionDetail, SessionId,
-    SessionResponse, SessionRunState, SteeringOutcome, SteeringOutcomeStatus,
+    is_interactive_session, CompactResponse, EventEnvelope, HealthResponse, OceanEvent,
+    PermissionControlResponse, PermissionDecision as PermissionDecisionBody,
+    PermissionDecisionRequest, PermissionId, PermissionMode, PermissionStatus, PermissionsResponse,
+    ProjectRef, PromptRequest, RequestControlResponse, RequestCreateResponse, RequestId,
+    RequestState, RequestStatus, RequestsResponse, RoomKey, RoomMessageKind, RoomParticipantKind,
+    SessionDetail, SessionId, SessionResponse, SessionRunState, SteeringOutcome,
+    SteeringOutcomeStatus,
 };
 use ocean_runtime::{AgentEvent, PermissionDecision as AgentPermissionDecision, PermissionPolicy};
 // Brings the `RoomStore` trait methods (create/get/list/append_message/…) into
@@ -3473,6 +3474,9 @@ struct SessionListQuery {
     /// fetch the following page.
     #[serde(default)]
     cursor: Option<String>,
+    /// Return only human-facing sessions.
+    #[serde(default)]
+    interactive: Option<bool>,
 }
 
 impl SessionListQuery {
@@ -3555,6 +3559,28 @@ impl SessionDetailQuery {
     }
 }
 
+fn paginate_sessions(
+    items: Vec<ocean_core::SessionSummary>,
+    cursor: Option<&str>,
+    limit: Option<usize>,
+) -> ocean_agent::Page<ocean_core::SessionSummary> {
+    let effective_limit = ocean_agent::clamp_list_limit(limit);
+    let start = cursor
+        .and_then(|cursor| items.iter().position(|item| item.id.to_string() == cursor))
+        .map_or(0, |index| index + 1);
+    let take = effective_limit.min(items.len().saturating_sub(start));
+    let has_more = items.len().saturating_sub(start) > take;
+    let page_items = items.into_iter().skip(start).take(take).collect::<Vec<_>>();
+    let next_cursor = has_more
+        .then(|| page_items.last().map(|item| item.id.to_string()))
+        .flatten();
+    ocean_agent::Page {
+        items: page_items,
+        next_cursor,
+        has_more,
+    }
+}
+
 async fn sessions(
     State(state): State<AppState>,
     Query(q): Query<SessionListQuery>,
@@ -3563,10 +3589,44 @@ async fn sessions(
     // Bounded + paginated (OCEAN-250): a daemon with thousands of historical
     // sessions no longer pours every one into a multi-MB response per poll. The
     // `sessions` array shape is unchanged; `next_cursor`/`has_more` are additive.
-    match state
-        .runtime
-        .list_sessions_page(scope.as_deref(), q.cursor.as_deref(), q.limit)
-    {
+    let page = if q.interactive == Some(true) {
+        state
+            .runtime
+            .list_sessions(scope.as_deref())
+            .map(|sessions| {
+                let filtered = sessions
+                    .into_iter()
+                    .filter(|summary| {
+                        state
+                            .runtime
+                            .session_detail_optional(summary.id)
+                            .is_ok_and(|detail| {
+                                detail.is_some_and(|detail| {
+                                    let user_messages = detail
+                                        .messages
+                                        .iter()
+                                        .filter(|message| {
+                                            message.get("role").and_then(Value::as_str)
+                                                == Some("user")
+                                        })
+                                        .count();
+                                    is_interactive_session(
+                                        detail.client_type.as_deref(),
+                                        user_messages,
+                                        detail.cwd.as_deref().unwrap_or_default(),
+                                    )
+                                })
+                            })
+                    })
+                    .collect::<Vec<_>>();
+                paginate_sessions(filtered, q.cursor.as_deref(), q.limit)
+            })
+    } else {
+        state
+            .runtime
+            .list_sessions_page(scope.as_deref(), q.cursor.as_deref(), q.limit)
+    };
+    match page {
         Ok(page) => Json(json!({
             "ok": true,
             "sessions": page.items,
@@ -26843,6 +26903,67 @@ esac
         assert!(all["next_cursor"].is_null());
 
         std::env::remove_var("OCEAN_YOLO");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sessions_interactive_filter_precedes_pagination() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let state = fake_convene_state(&tmp);
+        state
+            .runtime
+            .create_session("/tmp/project", Some("headless".into()))
+            .unwrap();
+        state
+            .runtime
+            .create_session("/tmp/project", Some("factory".into()))
+            .unwrap();
+        state
+            .runtime
+            .create_session("/tmp/project", Some("tui".into()))
+            .unwrap();
+        let expected_tui = state
+            .runtime
+            .list_sessions(None)
+            .unwrap()
+            .into_iter()
+            .find(|summary| {
+                state
+                    .runtime
+                    .session_detail_optional(summary.id)
+                    .unwrap()
+                    .unwrap()
+                    .client_type
+                    .as_deref()
+                    == Some("tui")
+            })
+            .unwrap()
+            .id
+            .to_string();
+        let unfiltered = sessions(
+            State(state.clone()),
+            Query(SessionListQuery {
+                limit: Some(2),
+                ..Default::default()
+            }),
+        )
+        .await
+        .0;
+        assert_eq!(unfiltered["sessions"].as_array().unwrap().len(), 2);
+        assert_eq!(unfiltered["has_more"], json!(true));
+        let filtered = sessions(
+            State(state),
+            Query(SessionListQuery {
+                interactive: Some(true),
+                limit: Some(2),
+                ..Default::default()
+            }),
+        )
+        .await
+        .0;
+        assert_eq!(filtered["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(filtered["sessions"][0]["id"], json!(expected_tui));
+        assert_eq!(filtered["has_more"], json!(false));
     }
 
     /// `GET /v1/sessions` pages: capped page + cursor, paging covers every
