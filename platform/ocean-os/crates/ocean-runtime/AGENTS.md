@@ -260,7 +260,8 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 - Run `cargo test -p ocean-runtime error::tests` for HTTP status propagation and the max-turn and timeout messages.
 
 - Run `cargo test -p ocean-runtime resource_uri` for scheme parsing, kind lookup,
-  token validation errors and per-kind path limits.
+  token validation errors, per-kind path limits, and exact byte recovery for
+  valid UTF-8, invalid UTF-8, and empty resources.
 
 - Issue #518: disk reads stream the opened file to EOF with bounded preview and
   capture memory, so 1-based line windows can advance beyond the old byte
@@ -322,6 +323,8 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 No child boundaries defined within `ocean-runtime/` at this time.
 
 ## PR completion note
+
+- Artifact capture unit coverage (#1933) directly verifies total-byte and zero-entry budget refusals leave the store empty, and that fitting non-UTF-8 captures retain exact bytes and publish unpinned for later eviction. Validate with `cargo test --locked -p ocean-runtime --lib artifacts::tests`.
 
 - Web-fetch helper unit tests (#1473) pin accepted and malformed arXiv IDs and single-pass HTML entity decoding. Verify with `cargo test -p ocean-runtime web_fetch`.
 - Tool-limit fallback previews back up to a UTF-8 character boundary before truncation; regression: `tool_limit_fallback_preview_truncates_on_a_char_boundary`.
