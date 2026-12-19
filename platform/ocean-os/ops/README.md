@@ -51,6 +51,60 @@ Keep the immutable tag update and deletion protections in place.
 If tag creation succeeds and dispatch is unconfirmed, check existing release
 runs for the tag before using `gh workflow run release.yml --ref <tag>`.
 
+## Browser pool
+
+`browser-pool/pool_service.py` leases one Docker browser container per session
+to the daemon's remote-browser backend. Python 3.11+ standard library only;
+the container runtime is reached through the `docker` CLI (Docker Desktop, or
+Colima through its `colima` context).
+
+```sh
+export OCEAN_BROWSER_POOL_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+python3 ops/browser-pool/pool_service.py --host 127.0.0.1 --port 8765 --docker "docker --context colima"
+```
+
+Each session gets its own `ocean-browser:latest` container with `--memory 2g
+--cpus 1.5` and no host mounts. The image contract this pins: CDP on 9222
+(serving `/json/version`), noVNC on 6080, both published on ephemeral ports,
+and the browser profile at `/profile` (`OCEAN_BROWSER_PROFILE`). The
+container is created stopped, an optional seed is copied in with `docker cp`
+(never mounted), and only then is the browser started. Containers carry
+`agentsworld.job=<job>` and `ocean.browser-pool.session=<session_id>`.
+
+`--advertise-host` (default `127.0.0.1`) is the address those ports are
+published on and named in `cdp_ws_url` and `vnc_url`; set it to the pool's
+Tailscale address for a remote daemon. CDP and noVNC are unauthenticated, so
+never advertise a public address. A `seed_profile` must resolve to a
+directory inside `--seed-root`; `..` and symlinks cannot escape it, and
+without a root every seed is refused with 403 `seed_profile_forbidden`.
+
+| Endpoint | Behavior |
+| --- | --- |
+| `POST /sessions` | Body `{session_id, seed_profile?, headful?}`. Returns 201 `{session_id, cdp_ws_url, vnc_url, expires_at, ttl_seconds}`. |
+| `POST /sessions/{id}/renew` | Extends `expires_at` by the TTL from now (default 1800 s). An expired lease is 404 and cleaned up, never resurrected. |
+| `DELETE /sessions/{id}` | Removes the container and its profile volume; 503 until both are confirmed gone. |
+| `GET /health` | `{status, sessions, max_sessions, ttl_seconds}`. |
+
+- Every endpoint, including `/health`, requires `Authorization: Bearer
+  <token>` (`OCEAN_BROWSER_POOL_TOKEN` or `--token`, at least 16 characters),
+  compared in constant time. Without it: 401.
+- `POST /sessions` refuses with 409 `pool_full` at `--max-sessions` (default
+  20), 409 `session_exists` for a leased id, 503 `low_disk` when the runtime
+  has less than `--min-free-gb` (default 30) free, and 503
+  `runtime_unavailable` when Docker fails; it never leases blind. Free space is
+  read with `df` inside a throwaway labelled container, so Colima's VM disk is
+  what gets measured.
+- Idle leases expire after the TTL and a background sweep deletes their
+  container and volume. A lease whose removal is not confirmed stays in the
+  table and is retried on the next sweep. Docker calls run outside the lease
+  lock, so a slow launch never blocks another session's renewal or release.
+- The listening socket is the pool's exclusive ownership of its containers:
+  startup removes leftover containers carrying its job and session labels only
+  after the port is bound, and SIGINT/SIGTERM drain every lease before exit.
+
+Tests need no Docker: `python3 -B -m unittest discover -s ops/browser-pool -p
+test_pool_service.py` drives the service against a `FakeRuntime`.
+
 ## Offline coding-agent evaluation
 
 On macOS or Linux, use Python 3.11+, Git, and an Ocean daemon binary built from
