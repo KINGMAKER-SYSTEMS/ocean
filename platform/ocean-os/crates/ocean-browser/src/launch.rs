@@ -1,7 +1,8 @@
 //! Chrome discovery + launch flag assembly. The flag list is pure and unit
 //! tested; the actual spawn is delegated to chromiumoxide.
 
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 use chromiumoxide::browser::{Browser, BrowserConfig};
 use futures::StreamExt;
@@ -182,10 +183,415 @@ async fn launch_fresh(cfg: &LaunchConfig) -> Result<LaunchedChrome, BrowserError
     Ok(LaunchedChrome { browser })
 }
 
+/// Owner-only Chrome user-data directory for one isolated launch. The directory
+/// and any copied seed data are removed on drop, including after a failed or
+/// abandoned preparation.
+#[derive(Debug)]
+pub struct TempProfileDir {
+    path: PathBuf,
+}
+
+impl TempProfileDir {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempProfileDir {
+    fn drop(&mut self) {
+        match std::fs::remove_dir_all(&self.path) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                tracing::warn!(kind = ?err.kind(), "temporary chrome profile removal failed");
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Runtime files Chrome writes into a live profile; copying them would confuse
+/// or block the fresh instance.
+const SKIPPED_RUNTIME_ENTRIES: [&str; 6] = [
+    "SingletonLock",
+    "SingletonSocket",
+    "SingletonCookie",
+    "DevToolsActivePort",
+    "LOCK",
+    "RunningChromeVersion",
+];
+
+fn launch_error(message: impl Into<String>) -> BrowserError {
+    BrowserError::Launch(message.into())
+}
+
+/// Create an isolated, owner-only profile directory under `temp_root` (or the
+/// system temp dir). When `seed_profile` is given it is validated before any
+/// destination is created, then copied without runtime artifacts, links or
+/// special files. The seed is only read.
+pub fn prepare_isolated_profile(
+    temp_root: Option<&Path>,
+    seed_profile: Option<&Path>,
+) -> Result<TempProfileDir, BrowserError> {
+    // Unresolved `..` would let a missing component hide a nesting inside the
+    // seed from canonicalization, so reject it before anything is created.
+    if temp_root.is_some_and(|root| {
+        root.components()
+            .any(|part| part == std::path::Component::ParentDir)
+    }) {
+        return Err(launch_error("temporary profile root must not contain `..`"));
+    }
+    let root = match temp_root {
+        Some(root) => root.to_path_buf(),
+        None => std::env::temp_dir(),
+    };
+    let root = canonical_existing(&root);
+    let seed = match seed_profile {
+        Some(seed) => Some(validate_seed(
+            seed,
+            &root,
+            &chrome_user_data_roots(|key| std::env::var_os(key)),
+        )?),
+        None => None,
+    };
+    let guard = create_session_dir(&root)?;
+    if let Some(seed) = seed {
+        copy_profile_tree(&seed, guard.path())?;
+    }
+    Ok(guard)
+}
+
+/// Everyday Chrome user-data roots on macOS, Linux and Windows, including the
+/// release channels and any configured `CHROME_CONFIG_HOME`/`XDG_CONFIG_HOME`.
+/// Environment access is injected so the list is testable without mutating
+/// process state.
+fn chrome_user_data_roots(env: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
+    let non_empty = |key: &str| {
+        env(key)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    // Config bases only derive Chrome-specific child names; the bases
+    // themselves are shared directories and must stay usable for seeds.
+    let mut roots: Vec<PathBuf> = non_empty("CHROME_USER_DATA_DIR").into_iter().collect();
+    let mut config_bases: Vec<PathBuf> = ["CHROME_CONFIG_HOME", "XDG_CONFIG_HOME"]
+        .iter()
+        .filter_map(|key| non_empty(key))
+        .collect();
+    if let Some(home) = non_empty("HOME") {
+        config_bases.push(home.join(".config"));
+        let support = home.join("Library/Application Support");
+        for channel in [
+            "Google/Chrome",
+            "Google/Chrome Beta",
+            "Google/Chrome Dev",
+            "Google/Chrome Canary",
+            "Chromium",
+        ] {
+            roots.push(support.join(channel));
+        }
+    }
+    for base in &config_bases {
+        for name in [
+            "google-chrome",
+            "google-chrome-beta",
+            "google-chrome-unstable",
+            "google-chrome-canary",
+            "chromium",
+        ] {
+            roots.push(base.join(name));
+        }
+    }
+    if let Some(local) = non_empty("LOCALAPPDATA") {
+        for channel in [
+            "Google/Chrome",
+            "Google/Chrome SxS",
+            "Google/Chrome Beta",
+            "Google/Chrome Dev",
+            "Chromium",
+        ] {
+            roots.push(local.join(channel).join("User Data"));
+        }
+    }
+    roots
+}
+
+/// Canonicalize the longest existing prefix of `path`, so roots that do not
+/// exist yet still compare correctly against resolved seed paths.
+fn canonical_existing(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+    };
+    let mut existing = absolute.as_path();
+    let mut tail = Vec::new();
+    loop {
+        if let Ok(canonical) = existing.canonicalize() {
+            return tail
+                .iter()
+                .rev()
+                .fold(canonical, |acc, part| acc.join(part));
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                tail.push(name);
+                existing = parent;
+            }
+            _ => return absolute,
+        }
+    }
+}
+
+/// Reject non-directories, seeds at or below everyday Chrome roots (including
+/// through symlinks), and temp roots nested inside the seed. Returns the
+/// canonical seed path.
+fn validate_seed(
+    seed: &Path,
+    temp_root: &Path,
+    everyday: &[PathBuf],
+) -> Result<PathBuf, BrowserError> {
+    let is_dir = std::fs::metadata(seed).is_ok_and(|meta| meta.is_dir());
+    if !is_dir {
+        return Err(launch_error("seed profile must be an existing directory"));
+    }
+    let seed = canonical_existing(seed);
+    if temp_root.starts_with(&seed) {
+        return Err(launch_error(
+            "temporary profile root must not be inside the seed profile",
+        ));
+    }
+    let protected: Vec<PathBuf> = everyday
+        .iter()
+        .map(|root| canonical_existing(root))
+        .collect();
+    if protected.iter().any(|root| seed.starts_with(root)) {
+        return Err(launch_error(
+            "seed profile is inside an everyday Chrome user-data directory",
+        ));
+    }
+    if protected
+        .iter()
+        .any(|root| root.exists() && root.starts_with(&seed))
+    {
+        return Err(launch_error(
+            "seed profile contains an everyday Chrome user-data directory",
+        ));
+    }
+    Ok(seed)
+}
+
+/// Make a unique, owner-only session directory under `root`. The guard is
+/// returned before any copying so failures clean up through its drop.
+fn create_session_dir(root: &Path) -> Result<TempProfileDir, BrowserError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    std::fs::create_dir_all(root).map_err(|err| {
+        launch_error(format!(
+            "temporary profile root unavailable ({:?})",
+            err.kind()
+        ))
+    })?;
+    for _ in 0..16 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = root.join(format!(
+            "ocean-chrome-{}-{nanos:x}-{count}",
+            std::process::id()
+        ));
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&path) {
+            Ok(()) => return Ok(TempProfileDir { path }),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(launch_error(format!(
+                    "temporary profile directory failed ({:?})",
+                    err.kind()
+                )));
+            }
+        }
+    }
+    Err(launch_error(
+        "could not allocate a unique temporary profile directory",
+    ))
+}
+
+fn copy_error(err: std::io::Error) -> BrowserError {
+    launch_error(format!("temporary profile copy failed ({:?})", err.kind()))
+}
+
+/// Recursively copy regular files and directories. Symlinks (including broken
+/// links), sockets, FIFOs and devices are skipped, as are runtime artifacts.
+/// Unix walks by descriptor: each entry is opened with `O_NOFOLLOW` and checked
+/// on the open handle, so an entry swapped for a link mid-copy is skipped.
+#[cfg(unix)]
+fn copy_profile_tree(src: &Path, dst: &Path) -> Result<(), BrowserError> {
+    use std::os::unix::ffi::OsStrExt;
+    let src = std::ffi::CString::new(src.as_os_str().as_bytes())
+        .map_err(|_| launch_error("seed profile path contains a NUL byte"))?;
+    let (root, _) = open_entry(libc::AT_FDCWD, &src)
+        .map_err(copy_error)?
+        .filter(|(_, kind)| *kind == libc::S_IFDIR)
+        .ok_or_else(|| launch_error("seed profile must be a real directory"))?;
+    copy_dir_fd(&root, dst)
+}
+
+#[cfg(unix)]
+fn copy_dir_fd(dir: &std::os::unix::io::OwnedFd, dst: &Path) -> Result<(), BrowserError> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let fd = dir.as_raw_fd();
+    for name in list_dir_names(fd).map_err(copy_error)? {
+        if name
+            .to_str()
+            .is_ok_and(|name| SKIPPED_RUNTIME_ENTRIES.contains(&name))
+        {
+            continue;
+        }
+        let Some((child, kind)) = open_entry(fd, &name).map_err(copy_error)? else {
+            continue;
+        };
+        let to = dst.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
+        if kind == libc::S_IFDIR {
+            std::fs::create_dir(&to).map_err(copy_error)?;
+            copy_dir_fd(&child, &to)?;
+        } else {
+            let mut from = std::fs::File::from(child);
+            let mut out = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&to)
+                .map_err(copy_error)?;
+            std::io::copy(&mut from, &mut out).map_err(copy_error)?;
+        }
+    }
+    Ok(())
+}
+
+/// Open `name` under `dir` without following links or blocking on FIFOs, then
+/// confirm on the open handle that it is still the kind classified by stat.
+/// `Ok(None)` means the entry is a link, special file, or changed underneath us.
+#[cfg(unix)]
+fn open_entry(
+    dir: std::os::unix::io::RawFd,
+    name: &std::ffi::CStr,
+) -> std::io::Result<Option<(std::os::unix::io::OwnedFd, libc::mode_t)>> {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::{FromRawFd, OwnedFd};
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `name` is NUL-terminated and `stat` is a valid out-pointer.
+    if unsafe { libc::fstatat(dir, name.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        return skip_vanished(std::io::Error::last_os_error());
+    }
+    let kind = stat.st_mode & libc::S_IFMT;
+    if kind != libc::S_IFDIR && kind != libc::S_IFREG {
+        return Ok(None);
+    }
+    let directory = if kind == libc::S_IFDIR {
+        libc::O_DIRECTORY
+    } else {
+        0
+    };
+    // SAFETY: `name` is NUL-terminated; a non-negative result is owned below.
+    let fd = unsafe {
+        libc::openat(
+            dir,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | directory,
+        )
+    };
+    if fd < 0 {
+        return skip_vanished(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just opened and nothing else owns it.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let meta = file.metadata()?;
+    let same_entry = meta.dev() == stat.st_dev as u64
+        && meta.ino() == stat.st_ino as u64
+        && (meta.mode() as libc::mode_t & libc::S_IFMT) == kind;
+    if !same_entry {
+        return Ok(None);
+    }
+    Ok(Some((OwnedFd::from(file), kind)))
+}
+
+/// Entries that vanished, became links, or are otherwise unopenable without
+/// following are skipped; every other error fails the copy.
+#[cfg(unix)]
+fn skip_vanished<T>(err: std::io::Error) -> std::io::Result<Option<T>> {
+    match err.raw_os_error() {
+        Some(libc::ENOENT | libc::ELOOP | libc::ENOTDIR) => Ok(None),
+        _ => Err(err),
+    }
+}
+
+#[cfg(unix)]
+fn list_dir_names(dir: std::os::unix::io::RawFd) -> std::io::Result<Vec<std::ffi::CString>> {
+    // SAFETY: duplicates a valid descriptor; the duplicate is owned below.
+    let dup = unsafe { libc::fcntl(dir, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `dup` is open and becomes owned by the stream on success.
+    let stream = unsafe { libc::fdopendir(dup) };
+    if stream.is_null() {
+        let err = std::io::Error::last_os_error();
+        // SAFETY: `fdopendir` failed, so `dup` is still ours to close.
+        unsafe { libc::close(dup) };
+        return Err(err);
+    }
+    let mut names = Vec::new();
+    loop {
+        // SAFETY: `stream` is a live directory handle from `fdopendir`.
+        let entry = unsafe { libc::readdir(stream) };
+        if entry.is_null() {
+            break;
+        }
+        // SAFETY: readdir returns a NUL-terminated name valid until the next call.
+        let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if !matches!(name.to_bytes(), b"." | b"..") {
+            names.push(name.to_owned());
+        }
+    }
+    // SAFETY: closes the stream and its descriptor exactly once.
+    unsafe { libc::closedir(stream) };
+    Ok(names)
+}
+
+#[cfg(not(unix))]
+fn copy_profile_tree(src: &Path, dst: &Path) -> Result<(), BrowserError> {
+    for entry in std::fs::read_dir(src).map_err(copy_error)? {
+        let entry = entry.map_err(copy_error)?;
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .is_some_and(|name| SKIPPED_RUNTIME_ENTRIES.contains(&name))
+        {
+            continue;
+        }
+        let file_type = entry.file_type().map_err(copy_error)?;
+        let (from, to) = (entry.path(), dst.join(&name));
+        if file_type.is_dir() {
+            std::fs::create_dir(&to).map_err(copy_error)?;
+            copy_profile_tree(&from, &to)?;
+        } else if file_type.is_file() {
+            std::fs::copy(&from, &to).map_err(copy_error)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     #[cfg(unix)]
     struct AbortTaskOnDrop<T> {
@@ -463,5 +869,267 @@ mod tests {
             "fake browser process {pid} survived cancellation"
         );
         cleanup.disarm();
+    }
+
+    #[cfg(unix)]
+    const RUNTIME_ARTIFACTS: [&str; 6] = [
+        "SingletonLock",
+        "SingletonSocket",
+        "SingletonCookie",
+        "DevToolsActivePort",
+        "LOCK",
+        "RunningChromeVersion",
+    ];
+
+    #[cfg(unix)]
+    fn write_file(path: &Path, body: &str) {
+        std::fs::create_dir_all(path.parent().expect("fixture parent"))
+            .expect("create fixture dir");
+        std::fs::write(path, body).expect("write fixture");
+    }
+
+    #[cfg(unix)]
+    fn list_tree(root: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read dir") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    stack.push(path.clone());
+                }
+                out.push(path);
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temp_profile_dirs_are_unique_private_and_removed_on_drop() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::fs::canonicalize(scratch_dir()).expect("canonical scratch dir");
+        let first = prepare_isolated_profile(Some(&root), None).expect("first profile");
+        let second = prepare_isolated_profile(Some(&root), None).expect("second profile");
+        assert_ne!(first.path(), second.path());
+        assert!(first.path().starts_with(&root));
+        let mode = std::fs::metadata(first.path())
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+        let first_path = first.path().to_path_buf();
+        drop(first);
+        assert!(!first_path.exists());
+        assert!(second.path().is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copies_nested_files_without_mutating_seed() {
+        let root = scratch_dir();
+        let seed = root.join("seed");
+        write_file(&seed.join("Default/Preferences"), "{}");
+        write_file(
+            &seed.join("Default/Local Storage/leveldb/000003.log"),
+            "kept",
+        );
+        let before = list_tree(&seed);
+        let copy =
+            prepare_isolated_profile(Some(&root.join("sessions")), Some(&seed)).expect("copy");
+        let copied = copy.path().join("Default/Local Storage/leveldb/000003.log");
+        assert_eq!(
+            std::fs::read_to_string(&copied).expect("copied log"),
+            "kept"
+        );
+        std::fs::write(copy.path().join("Default/Preferences"), "changed").expect("mutate copy");
+        std::fs::remove_file(&copied).expect("remove copied log");
+        assert_eq!(
+            std::fs::read_to_string(seed.join("Default/Preferences")).expect("seed"),
+            "{}"
+        );
+        assert_eq!(list_tree(&seed), before);
+        let copy_path = copy.path().to_path_buf();
+        drop(copy);
+        assert!(!copy_path.exists());
+        assert!(seed.join("Default/Preferences").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_runtime_artifacts_links_and_special_files() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = scratch_dir();
+        let seed = root.join("seed");
+        write_file(&seed.join("Default/Preferences"), "{}");
+        for name in RUNTIME_ARTIFACTS {
+            write_file(&seed.join(name), "runtime");
+            write_file(&seed.join("Default").join(name), "runtime");
+        }
+        std::os::unix::fs::symlink(seed.join("Default/Preferences"), seed.join("linked"))
+            .expect("symlink");
+        std::os::unix::fs::symlink(seed.join("missing"), seed.join("broken"))
+            .expect("broken symlink");
+        let fifo = std::ffi::CString::new(seed.join("Default/pipe").as_os_str().as_bytes())
+            .expect("fifo path");
+        assert_eq!(
+            unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) },
+            0,
+            "mkfifo fixture"
+        );
+        let copy =
+            prepare_isolated_profile(Some(&root.join("sessions")), Some(&seed)).expect("copy");
+        assert_eq!(
+            std::fs::read_to_string(copy.path().join("Default/Preferences")).expect("prefs"),
+            "{}"
+        );
+        for name in RUNTIME_ARTIFACTS {
+            assert!(
+                !copy.path().join(name).exists(),
+                "{name} copied at top level"
+            );
+            assert!(
+                !copy.path().join("Default").join(name).exists(),
+                "{name} copied nested"
+            );
+        }
+        for name in ["linked", "broken", "Default/pipe"] {
+            assert!(
+                std::fs::symlink_metadata(copy.path().join(name)).is_err(),
+                "{name} copied"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalid_seed_is_rejected_before_creating_destination() {
+        let root = scratch_dir();
+        let destination = root.join("sessions");
+        let file = root.join("not-a-dir");
+        std::fs::write(&file, "x").expect("file fixture");
+        assert!(prepare_isolated_profile(Some(&destination), Some(&root.join("missing"))).is_err());
+        assert!(prepare_isolated_profile(Some(&destination), Some(&file)).is_err());
+        assert!(!destination.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn everyday_and_configured_chrome_roots_are_rejected() {
+        let base = scratch_dir();
+        let home = base.join("home");
+        let config = base.join("config");
+        let local = base.join("local");
+        let custom = base.join("custom-user-data");
+        let chrome = home.join("Library/Application Support/Google/Chrome");
+        let canary = home.join("Library/Application Support/Google/Chrome Canary");
+        let configured = config.join("google-chrome");
+        let linux_canary = config.join("google-chrome-canary");
+        let windows_dev = local.join("Google/Chrome Dev/User Data");
+        for dir in [
+            chrome.join("Default"),
+            canary.clone(),
+            configured.join("Default"),
+            linux_canary.join("Default"),
+            windows_dev.join("Default"),
+            custom.join("Default"),
+            config.join("ocean-rs/chrome-profile"),
+            base.join("elsewhere"),
+        ] {
+            std::fs::create_dir_all(&dir).expect("profile fixture");
+        }
+        let alias = base.join("alias");
+        std::os::unix::fs::symlink(&chrome, &alias).expect("alias symlink");
+        let env = |key: &str| match key {
+            "HOME" => Some(home.clone().into_os_string()),
+            "CHROME_CONFIG_HOME" => Some(config.clone().into_os_string()),
+            "XDG_CONFIG_HOME" => Some(OsString::new()),
+            "LOCALAPPDATA" => Some(local.clone().into_os_string()),
+            "CHROME_USER_DATA_DIR" => Some(custom.clone().into_os_string()),
+            _ => None,
+        };
+        let roots = chrome_user_data_roots(env);
+        assert!(roots.contains(&chrome) && roots.contains(&configured) && roots.contains(&canary));
+        assert!(
+            roots.contains(&linux_canary)
+                && roots.contains(&windows_dev)
+                && roots.contains(&custom)
+        );
+        assert!(!roots.contains(&config));
+        assert!(!roots.iter().any(|root| root.as_os_str().is_empty()));
+        let temp = canonical_existing(&base.join("sessions"));
+        for seed in [
+            chrome.clone(),
+            chrome.join("Default"),
+            alias,
+            canary,
+            configured.clone(),
+            configured.join("Default"),
+            linux_canary,
+            windows_dev,
+            custom,
+            home.join("Library/Application Support/Google"),
+            home.clone(),
+            config.clone(),
+        ] {
+            assert!(
+                validate_seed(&seed, &temp, &roots).is_err(),
+                "{} accepted",
+                seed.display()
+            );
+        }
+        assert!(validate_seed(&base.join("elsewhere"), &temp, &roots).is_ok());
+        assert!(validate_seed(&config.join("ocean-rs/chrome-profile"), &temp, &roots).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temp_root_inside_seed_is_rejected_without_mutating_seed() {
+        let root = scratch_dir();
+        let seed = root.join("seed");
+        write_file(&seed.join("Default/Preferences"), "{}");
+        let before = list_tree(&seed);
+        assert!(prepare_isolated_profile(Some(&seed.join("tmp")), Some(&seed)).is_err());
+        assert!(prepare_isolated_profile(Some(&seed), Some(&seed)).is_err());
+        assert!(!seed.join("tmp").exists());
+        assert_eq!(list_tree(&seed), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temp_root_with_parent_component_is_rejected_before_creating_anything() {
+        let root = scratch_dir();
+        let seed = root.join("seed");
+        write_file(&seed.join("Default/Preferences"), "{}");
+        let before = list_tree(&seed);
+        let escaping = root.join("missing/../seed/sessions");
+        assert!(prepare_isolated_profile(Some(&escaping), Some(&seed)).is_err());
+        assert!(!root.join("missing").exists());
+        assert!(!seed.join("sessions").exists());
+        assert_eq!(list_tree(&seed), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn partial_copy_failure_removes_destination() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root ignores file modes, so the unreadable fixture cannot fail there.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = scratch_dir();
+        let seed = root.join("seed");
+        write_file(&seed.join("Default/a.json"), "{}");
+        let locked = seed.join("Default/z.json");
+        write_file(&locked, "{}");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod fixture");
+        let sessions = root.join("sessions");
+        assert!(prepare_isolated_profile(Some(&sessions), Some(&seed)).is_err());
+        assert_eq!(
+            std::fs::read_dir(&sessions).expect("sessions root").count(),
+            0
+        );
     }
 }

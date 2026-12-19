@@ -28,6 +28,8 @@ base64 = { workspace = true }
 thiserror = "1"
 tracing = { workspace = true }
 
-[dev-dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
 tokio = { workspace = true }
