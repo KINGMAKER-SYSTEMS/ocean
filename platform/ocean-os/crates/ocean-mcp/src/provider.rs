@@ -670,4 +670,49 @@ mod tests {
         // First retry uses the base delay.
         assert_eq!(delays[0], REFETCH_BASE_BACKOFF);
     }
+
+    // An object schema is the one valid shape: it must pass through unchanged
+    // (properties, required, and any other keys included), byte-for-byte.
+    #[test]
+    fn normalize_schema_returns_object_schema_unchanged() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string", "description": "file to read" },
+                "offset": { "type": "integer", "default": 0 }
+            },
+            "required": ["path"],
+            "additionalProperties": false
+        });
+
+        let normalized = normalize_schema(schema.clone());
+        assert_eq!(normalized, schema);
+        // Byte-for-byte: the serialized document is identical too.
+        assert_eq!(
+            serde_json::to_string(&normalized).unwrap(),
+            serde_json::to_string(&schema).unwrap()
+        );
+    }
+
+    // An empty object is still an object schema (no properties): it stays `{}`
+    // rather than being rewritten to `{"type":"object"}`.
+    #[test]
+    fn normalize_schema_keeps_empty_object_as_is() {
+        let schema = serde_json::json!({});
+        assert_eq!(normalize_schema(schema), serde_json::json!({}));
+    }
+
+    // Every non-object shape — null (server omitted inputSchema), array,
+    // string, number, bool — degrades to the permissive `{"type":"object"}`.
+    #[test]
+    fn normalize_schema_defaults_non_objects_to_object() {
+        let expected = serde_json::json!({ "type": "object" });
+        assert_eq!(normalize_schema(Value::Null), expected);
+        assert_eq!(normalize_schema(serde_json::json!(["a", "b"])), expected);
+        assert_eq!(normalize_schema(serde_json::json!("object")), expected);
+        assert_eq!(normalize_schema(serde_json::json!(42)), expected);
+        assert_eq!(normalize_schema(serde_json::json!(1.5)), expected);
+        assert_eq!(normalize_schema(serde_json::json!(true)), expected);
+        assert_eq!(normalize_schema(serde_json::json!(false)), expected);
+    }
 }
