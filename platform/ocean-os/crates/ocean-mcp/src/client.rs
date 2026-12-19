@@ -1020,6 +1020,27 @@ mod tests {
     }
 
     #[test]
+    fn response_id_accepts_numeric_and_string_encoded_ids() {
+        let numeric: Incoming = serde_json::from_str(r#"{"id": 7, "result": {}}"#).unwrap();
+        assert_eq!(response_id(&numeric), Some(7));
+        // Some servers echo the id back as a string.
+        let string: Incoming = serde_json::from_str(r#"{"id": "7", "result": {}}"#).unwrap();
+        assert_eq!(response_id(&string), Some(7));
+    }
+
+    #[test]
+    fn response_id_rejects_unusable_ids() {
+        let negative: Incoming = serde_json::from_str(r#"{"id": -7, "result": {}}"#).unwrap();
+        assert_eq!(response_id(&negative), None);
+        let junk: Incoming = serde_json::from_str(r#"{"id": "abc", "result": {}}"#).unwrap();
+        assert_eq!(response_id(&junk), None);
+        let null: Incoming = serde_json::from_str(r#"{"id": null, "result": {}}"#).unwrap();
+        assert_eq!(response_id(&null), None);
+        let missing: Incoming = serde_json::from_str(r#"{"result": {}}"#).unwrap();
+        assert_eq!(response_id(&missing), None);
+    }
+
+    #[test]
     fn text_blocks_map_to_text_content() {
         let blocks = vec![
             json!({ "type": "text", "text": "hello" }),
@@ -1072,6 +1093,36 @@ mod tests {
             .as_text()
             .unwrap()
             .contains("image content omitted"));
+    }
+
+    #[test]
+    fn image_block_builds_image_content_with_given_mime() {
+        let block = json!({ "type": "image", "data": "aGVsbG8=", "mimeType": "image/webp" });
+        match image_block(&block) {
+            Some(Content::Image { data, mime_type }) => {
+                assert_eq!(data, "aGVsbG8=");
+                assert_eq!(mime_type, "image/webp");
+            }
+            other => panic!("expected image content, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn image_block_without_mime_defaults_to_png() {
+        let block = json!({ "type": "image", "data": "Zm9v" });
+        match image_block(&block) {
+            Some(Content::Image { data, mime_type }) => {
+                assert_eq!(data, "Zm9v");
+                assert_eq!(mime_type, "image/png");
+            }
+            other => panic!("expected image content, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn image_block_without_data_is_none() {
+        let block = json!({ "type": "image", "mimeType": "image/png" });
+        assert!(image_block(&block).is_none());
     }
 
     #[test]
