@@ -1,4 +1,4 @@
-//! xAI STT (speech-to-text) and TTS (text-to-speech) endpoints (voice phase 4).
+//! xAI speech endpoints (voice phase 4) and an unselected OpenAI STT client.
 //!
 //! `POST /v1/voice/stt` and `POST /v1/voice/tts` let a surface transcribe or
 //! synthesize speech through xAI without ever holding a provider key: the daemon
@@ -10,7 +10,9 @@
 //! (multipart builder, JSON body builder, upstream calls) so they stay
 //! unit-testable without HTTP.
 
-use std::sync::LazyLock;
+use std::{fmt, sync::LazyLock};
+
+use reqwest::StatusCode;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -29,6 +31,17 @@ pub(crate) const MAX_STT_AUDIO_BYTES: usize = 12 * 1024 * 1024;
 
 const XAI_STT_URL: &str = "https://api.x.ai/v1/stt";
 const XAI_TTS_URL: &str = "https://api.x.ai/v1/tts";
+#[cfg_attr(not(test), allow(dead_code))]
+const OPENAI_STT_URL: &str = "https://api.openai.com/v1/audio/transcriptions";
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const OPENAI_STT_MODEL: &str = "whisper-1";
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const OPENAI_STT_FIELDS: [(&str, &str); 3] = [
+    ("model", OPENAI_STT_MODEL),
+    ("language", "en"),
+    ("response_format", "json"),
+];
+const MAX_UPSTREAM_ERROR_DETAIL: usize = 1024;
 
 /// Shared, timeout-bounded upstream client: connect 10s, request 60s — the
 /// same bounds the legacy surface proxy used for these non-streaming batch
@@ -72,6 +85,14 @@ impl SttAudioFormat {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn openai_mime(self) -> &'static str {
+        match self {
+            Self::WebM => "audio/webm",
+            Self::Wav => "audio/wav",
+        }
+    }
+
     fn mime(self) -> &'static str {
         match self {
             Self::WebM => "application/octet-stream",
@@ -111,6 +132,23 @@ pub(crate) fn build_stt_form(
         .text("response_format", "json"))
 }
 
+/// Build OpenAI's transcription multipart request without changing xAI metadata.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn build_openai_stt_form(
+    audio_bytes: &[u8],
+    format: SttAudioFormat,
+) -> Result<reqwest::multipart::Form, String> {
+    let part = reqwest::multipart::Part::bytes(audio_bytes.to_vec())
+        .file_name(format.filename())
+        .mime_str(format.openai_mime())
+        .map_err(|e| format!("multipart mime: {e}"))?;
+    let mut form = reqwest::multipart::Form::new().part("file", part);
+    for (name, value) in OPENAI_STT_FIELDS {
+        form = form.text(name, value);
+    }
+    Ok(form)
+}
+
 /// Build the JSON body for xAI TTS. Replicates the surface proxy's exact shape:
 /// model `grok-tts`, text, voice, language `en`, response_format `mp3`.
 ///
@@ -141,36 +179,122 @@ pub(crate) fn stt_text(payload: &Value) -> String {
         .to_string()
 }
 
-/// POST raw audio bytes to xAI STT and return the transcribed text.
-///
-/// Returns `Ok(text)` on success, or a human-readable error string (mapped to
-/// 502 by the handler — the key itself never appears in errors).
-pub(crate) async fn transcribe(
-    api_key: &str,
-    audio_bytes: &[u8],
-    format: SttAudioFormat,
-) -> Result<String, String> {
-    let form = build_stt_form(audio_bytes, format)?;
+/// STT failures retain enough structure for a separate route-level fallback policy.
+#[derive(Debug)]
+pub(crate) enum SttError {
+    Request(String),
+    Transport(String),
+    Status { status: StatusCode, detail: String },
+    Malformed(String),
+}
 
-    let resp = HTTP
-        .post(XAI_STT_URL)
+impl SttError {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn warrants_fallback(&self) -> bool {
+        match self {
+            Self::Transport(_) => true,
+            Self::Status { status, .. } => status.is_server_error(),
+            Self::Request(_) | Self::Malformed(_) => false,
+        }
+    }
+}
+
+impl fmt::Display for SttError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Request(detail) => write!(f, "stt request failed: {detail}"),
+            Self::Transport(detail) => write!(f, "stt upstream request failed: {detail}"),
+            Self::Status { status, detail } => {
+                write!(f, "stt upstream failed ({status}): {detail}")
+            }
+            Self::Malformed(detail) => write!(f, "stt upstream response was not JSON: {detail}"),
+        }
+    }
+}
+
+/// Bound echoed error details by Unicode characters, never splitting UTF-8.
+fn bounded_detail(body: &str) -> String {
+    let mut chars = body.trim().chars();
+    let mut detail: String = chars.by_ref().take(MAX_UPSTREAM_ERROR_DETAIL).collect();
+    if chars.next().is_some() {
+        detail.push_str("...");
+    }
+    detail
+}
+
+async fn post_stt_form(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: &str,
+    form: reqwest::multipart::Form,
+) -> Result<String, SttError> {
+    let resp = client
+        .post(url)
         .bearer_auth(api_key)
         .multipart(form)
         .send()
         .await
-        .map_err(|e| format!("stt upstream request failed: {e}"))?;
-
+        .map_err(|e| {
+            if e.is_builder() {
+                SttError::Request(e.without_url().to_string())
+            } else {
+                SttError::Transport(e.without_url().to_string())
+            }
+        })?;
     let status = resp.status();
-    let payload: Value = resp
-        .json()
+    let body = resp
+        .bytes()
         .await
-        .map_err(|e| format!("stt upstream response was not JSON: {e}"))?;
-
+        .map_err(|e| SttError::Transport(e.without_url().to_string()))?;
+    // Classify failures before JSON decoding: provider outages may serve HTML.
     if !status.is_success() {
-        return Err(format!("stt upstream failed ({status}): {payload}"));
+        let body = String::from_utf8_lossy(&body);
+        // Redact before bounding, including keys that cross the truncation boundary.
+        let redacted = if api_key.is_empty() {
+            body.into_owned()
+        } else {
+            body.replace(api_key, "[REDACTED]")
+        };
+        return Err(SttError::Status {
+            status,
+            detail: bounded_detail(&redacted),
+        });
     }
-
+    let payload: Value =
+        serde_json::from_slice(&body).map_err(|e| SttError::Malformed(e.to_string()))?;
     Ok(stt_text(&payload))
+}
+
+/// POST raw audio bytes to xAI STT. The handler still maps every error to 502.
+pub(crate) async fn transcribe(
+    api_key: &str,
+    audio_bytes: &[u8],
+    format: SttAudioFormat,
+) -> Result<String, SttError> {
+    let form = build_stt_form(audio_bytes, format).map_err(SttError::Request)?;
+    post_stt_form(&HTTP, XAI_STT_URL, api_key, form).await
+}
+
+/// OpenAI client only; the voice route does not select this provider yet.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn transcribe_openai(
+    api_key: &str,
+    audio_bytes: &[u8],
+    format: SttAudioFormat,
+) -> Result<String, SttError> {
+    transcribe_openai_at(&HTTP, OPENAI_STT_URL, api_key, audio_bytes, format).await
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+async fn transcribe_openai_at(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: &str,
+    audio_bytes: &[u8],
+    format: SttAudioFormat,
+) -> Result<String, SttError> {
+    let form = build_openai_stt_form(audio_bytes, format).map_err(SttError::Request)?;
+    post_stt_form(client, url, api_key, form).await
 }
 
 /// POST the TTS body to xAI and return the audio bytes with the upstream
@@ -297,3 +421,7 @@ mod tests {
         assert_eq!(body["voice"], "Rex");
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/voice_speech/openai_client.rs"]
+mod openai_client_tests;
