@@ -3879,4 +3879,79 @@ mod tests {
         assert!(!hit("anything", ""));
         assert!(!hit("alias", "(alias)"));
     }
+
+    #[test]
+    fn relevance_evidence_scores_zero_without_shared_terms() {
+        let terms = PromptTerms::from_text("restructure the ledger accounts");
+        let evidence = relevance_evidence(
+            &terms,
+            "Remotion Video",
+            "Render programmatic video",
+            Scoring::TOLERANT,
+        );
+        assert_eq!(evidence.score, 0);
+        assert!(evidence.matched_prompt_terms.is_empty());
+        assert!(!evidence.exact_name_phrase);
+    }
+
+    #[test]
+    fn relevance_evidence_scores_name_hits_above_description_only_hits() {
+        // The same prompt term ("postgres") hits the candidate's name in one
+        // case and only its description in the other: NAME_HIT plus coverage
+        // beats DESC_HIT plus coverage.
+        let terms = PromptTerms::from_text("optimize a slow postgres query");
+        let name_hit = relevance_evidence(
+            &terms,
+            "Supabase Postgres",
+            "Managed database",
+            Scoring::TOLERANT,
+        );
+        let desc_hit = relevance_evidence(
+            &terms,
+            "Managed Database",
+            "A postgres service",
+            Scoring::TOLERANT,
+        );
+        assert_eq!(name_hit.score, NAME_HIT + 1);
+        assert_eq!(desc_hit.score, DESC_HIT + 1);
+        assert!(name_hit.score > desc_hit.score);
+        assert_eq!(name_hit.matched_prompt_terms, ["postgres"]);
+        assert_eq!(desc_hit.matched_prompt_terms, ["postgres"]);
+        // A single-word name hit is not an exact multiword name phrase.
+        assert!(!name_hit.exact_name_phrase);
+    }
+
+    #[test]
+    fn relevance_evidence_flags_and_rewards_the_exact_name_phrase() {
+        // Both retained name terms ("text", "video") hit the name; appearing
+        // contiguously in prompt order adds the phrase bonus on top.
+        let ordered = PromptTerms::from_text("convert text to video please");
+        let phrase = relevance_evidence(
+            &ordered,
+            "Text to Video",
+            "Generate moving imagery",
+            Scoring::TOLERANT,
+        );
+        assert!(phrase.exact_name_phrase);
+        assert_eq!(phrase.matched_prompt_terms, ["text", "video"]);
+        assert_eq!(phrase.score, 2 * NAME_HIT + 2 + EXACT_NAME_PHRASE_BONUS);
+
+        // The same terms out of order keep both name hits and the coverage
+        // points but lose the flag and the bonus.
+        let scrambled_prompt = PromptTerms::from_text("render video then text overlay");
+        let scrambled = relevance_evidence(
+            &scrambled_prompt,
+            "Text to Video",
+            "Generate moving imagery",
+            Scoring::TOLERANT,
+        );
+        assert!(!scrambled.exact_name_phrase);
+        assert_eq!(scrambled.matched_prompt_terms, ["video", "text"]);
+        assert_eq!(scrambled.score, 2 * NAME_HIT + 2);
+        assert_eq!(
+            phrase.score - scrambled.score,
+            EXACT_NAME_PHRASE_BONUS,
+            "the ordered phrase adds exactly the bonus"
+        );
+    }
 }
