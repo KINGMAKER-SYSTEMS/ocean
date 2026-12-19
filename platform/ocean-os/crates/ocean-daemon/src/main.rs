@@ -2579,10 +2579,12 @@ async fn prompt(
         }
     };
 
-    if req.session_id.is_none() {
+    let is_new_session = req.session_id.is_none();
+    if is_new_session {
         req.session_id = Some(SessionId::new_v4());
         req.create_if_missing = true;
     }
+    req.client_type = resolve_turn_client_type(req.client_type, is_new_session);
     let session_lease = match req.session_id {
         Some(session_id) => match state.runtime.try_session_operation(session_id) {
             Ok(lease) => Some(lease),
@@ -2768,10 +2770,12 @@ async fn create_request(
         }
     };
 
-    if req.session_id.is_none() {
+    let is_new_session = req.session_id.is_none();
+    if is_new_session {
         req.session_id = Some(SessionId::new_v4());
         req.create_if_missing = true;
     }
+    req.client_type = resolve_turn_client_type(req.client_type, is_new_session);
     let session_lease = match req.session_id {
         Some(session_id) => match state.runtime.try_session_operation(session_id) {
             Ok(lease) => Some(lease),
@@ -6528,6 +6532,18 @@ async fn agent_turn(
     }
 }
 
+/// Resolve the effective `client_type` for a turn. New sessions that omit
+/// `client_type` (or supply a blank string) are tagged `"headless"` so `None`
+/// stays reserved for legacy session files. Resumed sessions keep `None` when
+/// omitted so existing session files are not rewritten with a new client tag.
+fn resolve_turn_client_type(client_type: Option<String>, is_new_session: bool) -> Option<String> {
+    match client_type {
+        Some(value) if !value.trim().is_empty() => Some(value),
+        _ if is_new_session => Some(ocean_agent::HEADLESS_CLIENT_TYPE.to_string()),
+        _ => None,
+    }
+}
+
 pub(crate) async fn agent_turn_admission(
     state: AppState,
     req: AgentTurnRequest,
@@ -6613,6 +6629,7 @@ pub(crate) async fn agent_turn_admission(
     };
 
     let is_new_session = session_id.is_none();
+    let client_type = resolve_turn_client_type(client_type, is_new_session);
     let session_id = session_id.unwrap_or_else(AgentSessionId::new_v4);
     let turn_id = AgentTurnId::new_v4();
     let request_id = turn_id.0;
@@ -20842,6 +20859,167 @@ esac
                 .model_spec(),
             "anthropic/claude-opus-5-5"
         );
+    }
+
+    #[tokio::test]
+    async fn agent_turn_without_client_type_persists_headless_and_preserves_factory_and_legacy() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _env = TestEnvRestore::capture(&[
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_MODEL",
+            "OCEAN_YOLO",
+            "OCEAN_LONGHOUSE_PREPARE",
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let workspace_str = workspace.to_string_lossy().into_owned();
+        let state = fake_convene_state(&tmp);
+        let mut events = state.agent_events.subscribe_with_replay(None).1;
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), true)
+            .with_state(state.clone());
+
+        // 1. New `/v1/agent/turns` turn without `client_type` persists `"headless"`.
+        let (status, raw) = session_config_http_request(
+            app.clone(),
+            Method::POST,
+            "/v1/agent/turns".into(),
+            Some(json!({
+                "prompt": "headless check",
+                "cwd": workspace_str,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "raw={raw}");
+        let headless_resp: AgentTurnResponse = serde_json::from_str(&raw).unwrap();
+        assert!(headless_resp.ok, "err={:?}", headless_resp.error);
+        let (finished, error) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            next_turn_finished(&mut events),
+        )
+        .await
+        .unwrap();
+        assert_eq!(finished, AgentTurnStatus::Completed, "{error:?}");
+        let headless_detail = state
+            .runtime
+            .session_detail(core_sid(headless_resp.session_id))
+            .unwrap();
+        assert_eq!(headless_detail.client_type.as_deref(), Some("headless"));
+
+        // 2. New `/v1/prompt` one-shot turn without `client_type` persists `"headless"`.
+        let (status, raw) = session_config_http_request(
+            app.clone(),
+            Method::POST,
+            "/v1/prompt".into(),
+            Some(json!({
+                "prompt": "oneshot check",
+                "cwd": workspace_str,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "raw={raw}");
+        let oneshot_resp: ocean_core::PromptResponse = serde_json::from_str(&raw).unwrap();
+        assert!(oneshot_resp.ok, "stderr={}", oneshot_resp.stderr);
+        let oneshot_detail = state
+            .runtime
+            .session_detail(oneshot_resp.session_id.expect("session minted"))
+            .unwrap();
+        assert_eq!(oneshot_detail.client_type.as_deref(), Some("headless"));
+
+        // 3. New turn with `client_type = "factory"` persists `"factory"`.
+        let (status, raw) = session_config_http_request(
+            app.clone(),
+            Method::POST,
+            "/v1/agent/turns".into(),
+            Some(json!({
+                "prompt": "factory check",
+                "cwd": workspace_str,
+                "client_type": "factory",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "raw={raw}");
+        let factory_resp: AgentTurnResponse = serde_json::from_str(&raw).unwrap();
+        assert!(factory_resp.ok, "err={:?}", factory_resp.error);
+        let (finished, error) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            next_turn_finished(&mut events),
+        )
+        .await
+        .unwrap();
+        assert_eq!(finished, AgentTurnStatus::Completed, "{error:?}");
+        let factory_detail = state
+            .runtime
+            .session_detail(core_sid(factory_resp.session_id))
+            .unwrap();
+        assert_eq!(factory_detail.client_type.as_deref(), Some("factory"));
+
+        // 4. Explicit session create without `client_type` persists and returns `"headless"`.
+        let (status, raw) = session_config_http_request(
+            app.clone(),
+            Method::POST,
+            "/v1/agent/sessions".into(),
+            Some(json!({
+                "workspace_root": workspace_str,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "raw={raw}");
+        let created: AgentSessionCreateResponse = serde_json::from_str(&raw).unwrap();
+        assert_eq!(created.client_type.as_deref(), Some("headless"));
+        assert_eq!(
+            state
+                .runtime
+                .session_detail(core_sid(created.session_id))
+                .unwrap()
+                .client_type
+                .as_deref(),
+            Some("headless")
+        );
+
+        // 5. Existing legacy session (written without `client_type`) is NOT rewritten
+        // when resumed without a client header.
+        let legacy_id = AgentSessionId::new_v4();
+        let legacy_bucket = tmp.path().join("sessions").join("legacy");
+        std::fs::create_dir_all(&legacy_bucket).unwrap();
+        std::fs::write(
+            legacy_bucket.join(format!("{legacy_id}.json")),
+            serde_json::to_vec(&json!({
+                "id": legacy_id,
+                "created_ms": 1000,
+                "updated_ms": 1000,
+                "model": "fake-ok",
+                "provider": "fake",
+                "workspace_root": workspace_str,
+                "cwd": workspace_str,
+                "messages": [],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (status, raw) = session_config_http_request(
+            app,
+            Method::POST,
+            "/v1/agent/turns".into(),
+            Some(json!({
+                "session_id": legacy_id,
+                "prompt": "resume legacy",
+                "cwd": workspace_str,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "raw={raw}");
+        let legacy_resp: AgentTurnResponse = serde_json::from_str(&raw).unwrap();
+        assert!(legacy_resp.ok, "err={:?}", legacy_resp.error);
+        let (finished, error) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            next_turn_finished(&mut events),
+        )
+        .await
+        .unwrap();
+        assert_eq!(finished, AgentTurnStatus::Completed, "{error:?}");
+        let legacy_detail = state.runtime.session_detail(core_sid(legacy_id)).unwrap();
+        assert_eq!(legacy_detail.client_type, None);
     }
 
     #[tokio::test]
