@@ -1004,4 +1004,34 @@ mod tests {
             .collect();
         assert_eq!(ids, vec!["b", "a"]);
     }
+
+    #[test]
+    fn attention_state_rank_label_and_class_name_cover_every_variant() {
+        let expected = [
+            (
+                IslandAttentionState::NeedsHuman,
+                0,
+                "Needs attention",
+                "is-needs-human",
+            ),
+            (IslandAttentionState::Failed, 1, "Failed", "is-failed"),
+            (
+                IslandAttentionState::Cancelling,
+                2,
+                "Stopping",
+                "is-cancelling",
+            ),
+            (IslandAttentionState::Running, 3, "Running", "is-running"),
+        ];
+        for (state, rank, label, class_name) in expected {
+            assert_eq!(state.rank(), rank);
+            assert_eq!(state.label(), label);
+            assert_eq!(state.class_name(), class_name);
+        }
+        let classes: std::collections::HashSet<_> = expected
+            .iter()
+            .map(|(state, ..)| state.class_name())
+            .collect();
+        assert_eq!(classes.len(), expected.len());
+    }
 }
