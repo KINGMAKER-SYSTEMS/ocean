@@ -123,6 +123,10 @@ pub enum Action {
         submission_id: u64,
         prompt: String,
     },
+    /// Steer an active turn with operator guidance while the agent is busy.
+    Steer {
+        text: String,
+    },
     SubmitProjectCommand {
         submission_id: u64,
         prompt: String,
