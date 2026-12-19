@@ -266,6 +266,8 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
 
 - `cargo test -p ocean-protocol types::` covers retry configuration fallback and the exact Kimi K3 hub route.
 
+- `cargo test -p ocean-protocol error::` covers HTTP status lookup through nested retry errors and failures without a status.
+
 - `cargo test -p ocean-protocol --test sse_errors --locked`
 
 - `cargo test -p ocean-protocol api_responses --locked`
