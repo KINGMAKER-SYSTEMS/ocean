@@ -109,32 +109,33 @@ pub(crate) enum LocalSttKind {
     Openai,
     WhisperCpp,
 }
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used when local STT provider wiring lands")
+)]
 impl LocalSttKind {
     pub(crate) fn from_config(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "openai" => Some(Self::Openai),
-            "whisper.cpp" | "whispercpp" | "whisper_cpp" => Some(Self::WhisperCpp),
+            "whisper.cpp" | "whispercpp" | "whisper_cpp" | "whisper-cpp" => Some(Self::WhisperCpp),
             _ => None,
         }
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used when local STT provider wiring lands")
-)]
+const STT_BASE_TIMEOUT_SECS: u64 = 30;
+const STT_MAX_TIMEOUT_SECS: u64 = 300;
+const STT_WAV_BYTES_PER_SEC: usize = 32_000;
+
 pub(crate) fn stt_timeout() -> Duration {
-    Duration::from_secs(30)
+    Duration::from_secs(STT_BASE_TIMEOUT_SECS)
 }
 pub(crate) fn stt_timeout_for_clip_len(bytes: usize) -> Duration {
-    // Allow roughly 30 seconds of processing per minute of audio, capped at five minutes.
-    let audio_seconds = bytes.div_ceil(32_000);
-    Duration::from_secs(
-        30 + (audio_seconds as u64)
-            .div_ceil(60)
-            .saturating_mul(30)
-            .min(270),
-    )
+    // 30 s base plus estimated clip duration at 32 kB/s (16 kHz mono 16-bit WAV), capped at 5 min.
+    let base = stt_timeout();
+    let clip_secs = (bytes / STT_WAV_BYTES_PER_SEC) as u64;
+    base.saturating_add(Duration::from_secs(clip_secs))
+        .min(Duration::from_secs(STT_MAX_TIMEOUT_SECS).max(base))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,28 +237,25 @@ pub(crate) async fn stt_post(
     form: reqwest::multipart::Form,
     timeout: Duration,
 ) -> Result<Value, SttUpstreamError> {
-    let response = STT_HTTP
-        .post(url)
-        .bearer_auth(api_key)
-        .multipart(form)
-        .timeout(timeout)
-        .send()
-        .await
-        .map_err(|e| {
-            if e.is_timeout() {
-                SttUpstreamError::Timeout
-            } else if e.is_builder() {
-                SttUpstreamError::Misconfigured
-            } else {
-                SttUpstreamError::RequestFailed
-            }
-        })?;
+    let mut req = STT_HTTP.post(url).multipart(form).timeout(timeout);
+    if !api_key.is_empty() {
+        req = req.bearer_auth(api_key);
+    }
+    let response = req.send().await.map_err(|e| {
+        if e.is_timeout() {
+            SttUpstreamError::Timeout
+        } else if e.is_builder() {
+            SttUpstreamError::Misconfigured
+        } else {
+            SttUpstreamError::RequestFailed
+        }
+    })?;
     let status = response.status();
     if !status.is_success() {
         let code = status.as_u16();
         return Err(if status == reqwest::StatusCode::REQUEST_TIMEOUT {
             SttUpstreamError::Timeout
-        } else if status.is_server_error() {
+        } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
             SttUpstreamError::Unavailable { status: code }
         } else if status.is_client_error() || status.is_redirection() {
             SttUpstreamError::Rejected { status: code }
@@ -319,6 +317,40 @@ pub(crate) async fn synthesize(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+        use tokio::io::AsyncReadExt;
+
+        let mut request = Vec::new();
+        let header_end = loop {
+            let mut chunk = [0; 1024];
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "request ended before headers");
+            request.extend_from_slice(&chunk[..n]);
+            if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                break end + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&request[..header_end]);
+        let length = headers
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length: ")
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+            })
+            .unwrap_or(0);
+        let already = request.len().saturating_sub(header_end);
+        request.resize(header_end + length, 0);
+        if already < length {
+            stream
+                .read_exact(&mut request[header_end + already..])
+                .await
+                .unwrap();
+        }
+        request
+    }
+
     #[test]
     fn upstream_errors_are_sanitized_and_classified() {
         let error = SttUpstreamError::Unavailable { status: 503 };
@@ -329,25 +361,40 @@ mod tests {
         );
         assert!(!SttUpstreamError::Rejected { status: 415 }.is_retryable());
         assert!(SttUpstreamError::Unavailable { status: 503 }.is_retryable());
+        assert!(SttUpstreamError::Timeout.is_retryable());
+        assert!(SttUpstreamError::RequestFailed.is_retryable());
         assert!(!SttUpstreamError::Misconfigured.is_retryable());
         assert!(!SttUpstreamError::InvalidResponse.is_retryable());
     }
     #[test]
     fn provider_parse_and_config() {
         assert_eq!(SttProviderId::parse("OpenAI"), Some(SttProviderId::Openai));
+        assert_eq!(SttProviderId::parse(" local "), Some(SttProviderId::Local));
+        assert_eq!(SttProviderId::parse("xai"), Some(SttProviderId::Xai));
+        assert_eq!(SttProviderId::parse("other"), None);
+        assert_eq!(
+            LocalSttKind::from_config("openai"),
+            Some(LocalSttKind::Openai)
+        );
         assert_eq!(
             LocalSttKind::from_config("whisper.cpp"),
             Some(LocalSttKind::WhisperCpp)
         );
+        assert_eq!(LocalSttKind::from_config("unknown"), None);
     }
     #[test]
     fn timeout_scales_by_wav_clip_size() {
         assert_eq!(stt_timeout(), Duration::from_secs(30));
-        assert_eq!(stt_timeout_for_clip_len(32_000), Duration::from_secs(30));
-        assert_eq!(stt_timeout_for_clip_len(320_000), Duration::from_secs(45));
-        assert_eq!(stt_timeout_for_clip_len(640_000), Duration::from_secs(60));
+        assert_eq!(stt_timeout_for_clip_len(0), Duration::from_secs(30));
+        assert_eq!(stt_timeout_for_clip_len(32_000), Duration::from_secs(31));
+        assert_eq!(stt_timeout_for_clip_len(320_000), Duration::from_secs(40));
+        assert_eq!(stt_timeout_for_clip_len(640_000), Duration::from_secs(50));
         assert_eq!(
             stt_timeout_for_clip_len(9_600_000),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            stt_timeout_for_clip_len(MAX_STT_AUDIO_BYTES),
             Duration::from_secs(300)
         );
     }
@@ -358,30 +405,36 @@ mod tests {
     }
     #[tokio::test]
     async fn stt_http_statuses_have_retry_policy_classification() {
-        use tokio::{
-            io::{AsyncReadExt, AsyncWriteExt},
-            net::TcpListener,
-        };
-        for (code, expected) in [
-            (408, SttUpstreamError::Timeout),
-            (503, SttUpstreamError::Unavailable { status: 503 }),
-            (302, SttUpstreamError::Rejected { status: 302 }),
+        use tokio::{io::AsyncWriteExt, net::TcpListener};
+        for (code, reason, expected) in [
+            (408, "Request Timeout", SttUpstreamError::Timeout),
+            (
+                429,
+                "Too Many Requests",
+                SttUpstreamError::Unavailable { status: 429 },
+            ),
+            (
+                503,
+                "Service Unavailable",
+                SttUpstreamError::Unavailable { status: 503 },
+            ),
+            (302, "Found", SttUpstreamError::Rejected { status: 302 }),
+            (
+                415,
+                "Unsupported Media Type",
+                SttUpstreamError::Rejected { status: 415 },
+            ),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let server = tokio::spawn(async move {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let mut request = [0; 2048];
-                let _ = stream.read(&mut request).await.unwrap();
-                let reason = if code == 408 {
-                    "Request Timeout"
-                } else if code == 503 {
-                    "Service Unavailable"
-                } else {
-                    "Found"
-                };
-                let response = format!("HTTP/1.1 {code} {reason}\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n");
+                let _ = read_http_request(&mut stream).await;
+                let response = format!(
+                    "HTTP/1.1 {code} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
                 stream.write_all(response.as_bytes()).await.unwrap();
+                let _ = stream.shutdown().await;
             });
             let result = stt_post(
                 &format!("http://{addr}/"),
@@ -396,42 +449,18 @@ mod tests {
     }
     #[tokio::test]
     async fn transcribe_accepts_injected_mock_url() {
-        use tokio::{
-            io::{AsyncReadExt, AsyncWriteExt},
-            net::TcpListener,
-        };
+        use tokio::{io::AsyncWriteExt, net::TcpListener};
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            let header_end = loop {
-                let mut chunk = [0; 1024];
-                let n = stream.read(&mut chunk).await.unwrap();
-                assert!(n > 0, "request ended before headers");
-                request.extend_from_slice(&chunk[..n]);
-                if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break end + 4;
-                }
-            };
-            let headers = String::from_utf8_lossy(&request[..header_end]);
-            let length = headers
-                .lines()
-                .find_map(|line| {
-                    line.to_ascii_lowercase()
-                        .strip_prefix("content-length: ")
-                        .and_then(|v| v.trim().parse::<usize>().ok())
-                })
-                .unwrap_or(0);
-            let already = request.len().saturating_sub(header_end);
-            request.resize(header_end + length, 0);
-            if already < length {
-                stream
-                    .read_exact(&mut request[header_end + already..])
-                    .await
-                    .unwrap();
-            }
+            let request = read_http_request(&mut stream).await;
+            let raw = String::from_utf8_lossy(&request);
+            assert!(raw.contains("POST /stt HTTP/1.1"));
+            assert!(raw.contains("grok-stt"));
+            assert!(raw.contains("clip.wav"));
             stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"text\":\"hello\"}").await.unwrap();
+            let _ = stream.shutdown().await;
         });
         assert_eq!(
             transcribe(
