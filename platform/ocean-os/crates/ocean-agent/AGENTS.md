@@ -19,6 +19,10 @@ transcripts by session id.
 
 ## Local Contracts
 
+- `src/config.rs` owns daemon TOML configuration, including the optional typed
+  `[voice.stt]` surface; validate configuration before runtime consumption.
+  Verify focused changes with `cargo test -p ocean-agent config::tests`.
+
 - Real inference, one-shot summary, and compaction calls attach the canonical
   provider identity and credential-scoped readiness observer.
 
