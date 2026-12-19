@@ -200,7 +200,16 @@ mod tests {
             assert!(!profile.structural_edits(false, true));
             assert!(!profile.structural_edits(true, false));
         }
-        for client in ["tui", "factory", "cli", "acp-zed", "leo-voice", "room", ""] {
+        for client in [
+            "tui",
+            "factory",
+            "cli",
+            "headless",
+            "acp-zed",
+            "leo-voice",
+            "room",
+            "",
+        ] {
             assert!(!HarnessProfile::from_client_type(Some(client)).structural_edits(true, true));
         }
         assert!(!HarnessProfile::from_client_type(None).structural_edits(true, true));
@@ -289,6 +298,7 @@ mod tests {
             "surface-canvas",
             "surface-mobile",
             "heartbeat-cron",
+            "headless",
             "unknown",
             "",
         ] {
@@ -299,6 +309,11 @@ mod tests {
             );
         }
         assert_eq!(HarnessProfile::from_client_type(None), HarnessProfile::Cli);
+        assert_eq!(
+            HarnessProfile::from_client_type(Some("headless"))
+                .effective_capabilities_with_env(None),
+            HarnessProfile::from_client_type(None).effective_capabilities_with_env(None)
+        );
     }
 
     #[test]

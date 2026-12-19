@@ -87,7 +87,7 @@ The workspace currently contains 32 Rust packages.
 | `ocean-ast` | Tree-sitter structural selection, parse validation and read-time summarization | Filesystem edits and permissions | `ocean-ast/src/query.rs`, `ocean-ast/src/lib.rs::summarize_code` | — | `cargo test --locked -p ocean-runtime --lib tools::ast_edit::tests` |
 | `ocean-board` | Card envelope codec and deterministic transcript projection | Room authority and rendering | `ocean-board/src/lib.rs` | `ocean-board/AGENTS.md` | `cargo test -p ocean-board` |
 | `ocean-browser` | Legacy Chrome DevTools handle, launch, ordered non-internal tab filtering, perception, and bounded network/download capture (feature-gated, default-off `legacy-chromium`; replaced by the OceanWebKit browser host) | Runtime permission policy and tool registration | `ocean-browser/src/lib.rs` | — | `cargo test -p ocean-browser --features legacy-chromium` |
-| `ocean-call` | PSTN/Twilio/LiveKit audio and call-intelligence pipeline | Daemon HTTP route ownership | `ocean-call/src/lib.rs`, `session_task.rs` | — | `cargo test -p ocean-call` |
+| `ocean-call` | PSTN/Twilio/LiveKit audio and call-intelligence pipeline | Daemon HTTP route ownership | `ocean-call/src/lib.rs`, `session_task.rs` | — | `cargo test -p ocean-call`, `cargo test -p ocean-call --test segment_state` for interim reset and silence buffering |
 | `ocean-cli` | Thin daemon command/prompt/session client and local subprocess plugin authoring | Agent loop, session persistence, extension service lifecycle | `ocean-cli/src/main.rs`, `ocean-cli/src/extension_author.rs` | — | `cargo test -p ocean-cli` |
 | `ocean-context` | Evidence-bearing handoff claims, extraction, replay, reverification | Agent sessions; hashline edits; general AST summaries | `ocean-context/src/lib.rs`, `extract.rs` | — | `cargo test -p ocean-context` |
 | `ocean-core` | Low-level daemon request/response/event/session protocol types | Product-facing agent SDK behavior | `ocean-core/src/lib.rs` | `ocean-core/AGENTS.md` | `cargo test -p ocean-core` |
@@ -200,6 +200,8 @@ The workspace currently contains 32 Rust packages.
 
 ## Verification
 
+- `cargo test -p ocean-agent-sdk --test ids_and_scoping` covers context usage floors, UUID conversions and display, and Longhouse session scope.
+
 - Index parity: compare this table with `cargo metadata --no-deps --format-version=1`.
 - Package logic: run the row's narrow command and the nearest local contract checks.
 - Repo-wide completion: follow `../AGENTS.md`, including compatibility and MSRV lanes when build/dependency contracts change.
@@ -239,3 +241,9 @@ The workspace currently contains 32 Rust packages.
 - Confined grant-only skill snapshot API: `ocean-agent::project_instruction::project_skill_files`
   owns bounded discovery without daemon activation; see `ocean-agent/AGENTS.md`
   and `cargo test --locked -p ocean-agent --lib project_skill`.
+
+- PluginTool wire shape: `ocean-plugin`'s `PluginTool` serializes `input_schema` as the
+  camel-case `inputSchema` key of the JSON-RPC `tools/list` payload and deserializes an
+  absent `inputSchema` to `Value::Null` (serde's `Default` for `Value`); the documented
+  `{}` empty-object schema is applied at the manifest seam by `ToolDecl::into_plugin_tool`.
+  Verify: `cargo test --locked -p ocean-plugin --lib plugin::tests`.

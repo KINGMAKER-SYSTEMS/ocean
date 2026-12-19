@@ -2616,10 +2616,12 @@ async fn prompt(
         }
     };
 
-    if req.session_id.is_none() {
+    let is_new_session = req.session_id.is_none();
+    if is_new_session {
         req.session_id = Some(SessionId::new_v4());
         req.create_if_missing = true;
     }
+    req.client_type = resolve_turn_client_type(req.client_type, is_new_session);
     let session_lease = match req.session_id {
         Some(session_id) => match state.runtime.try_session_operation(session_id) {
             Ok(lease) => Some(lease),
@@ -2805,10 +2807,12 @@ async fn create_request(
         }
     };
 
-    if req.session_id.is_none() {
+    let is_new_session = req.session_id.is_none();
+    if is_new_session {
         req.session_id = Some(SessionId::new_v4());
         req.create_if_missing = true;
     }
+    req.client_type = resolve_turn_client_type(req.client_type, is_new_session);
     let session_lease = match req.session_id {
         Some(session_id) => match state.runtime.try_session_operation(session_id) {
             Ok(lease) => Some(lease),
@@ -6565,6 +6569,18 @@ async fn agent_turn(
     }
 }
 
+/// Resolve the effective `client_type` for a turn. New sessions that omit
+/// `client_type` (or supply a blank string) are tagged `"headless"` so `None`
+/// stays reserved for legacy session files. Resumed sessions keep `None` when
+/// omitted so existing session files are not rewritten with a new client tag.
+fn resolve_turn_client_type(client_type: Option<String>, is_new_session: bool) -> Option<String> {
+    match client_type {
+        Some(value) if !value.trim().is_empty() => Some(value),
+        _ if is_new_session => Some(ocean_agent::HEADLESS_CLIENT_TYPE.to_string()),
+        _ => None,
+    }
+}
+
 pub(crate) async fn agent_turn_admission(
     state: AppState,
     req: AgentTurnRequest,
@@ -6650,6 +6666,7 @@ pub(crate) async fn agent_turn_admission(
     };
 
     let is_new_session = session_id.is_none();
+    let client_type = resolve_turn_client_type(client_type, is_new_session);
     let session_id = session_id.unwrap_or_else(AgentSessionId::new_v4);
     let turn_id = AgentTurnId::new_v4();
     let request_id = turn_id.0;
@@ -8699,6 +8716,8 @@ async fn agent_session(
 /// session's pinned model (`"session"`) or the daemon's global selection
 /// (`"global"`). `config_revision` is the persisted monotonic model-authority
 /// fence shared with scoped config events and synchronized snapshots.
+/// `title`/`title_source` carry the persisted session label and its
+/// provenance (`auto`/`user`, `null` while untitled).
 fn session_config_json(
     state: &AppState,
     session_id: AgentSessionId,
@@ -8717,6 +8736,8 @@ fn session_config_json(
         "provider": &config.provider,
         "config_revision": config.config_revision,
         "client_type": config.client_type.as_deref(),
+        "title": &config.title,
+        "title_source": config.title_source,
         "permission_mode": {
             "persisted": ocean_agent::load_permission_mode(&config_dir),
             "effective": effective_permission_mode(),
@@ -8754,13 +8775,15 @@ async fn agent_session_config_get(
     }
 }
 
-/// Body for `PATCH /v1/agent/sessions/{id}/config`. v1 accepts ONLY `model`;
-/// permission_mode / skills / mcp are daemon-global state today and their
-/// per-session versions are v2 scope.
+/// Body for `PATCH /v1/agent/sessions/{id}/config`. v1 accepts `model` and
+/// an optional `title`; permission_mode / skills / mcp are daemon-global
+/// state today and their per-session versions are v2 scope.
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AgentSessionConfigPatchRequest {
     model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
 }
 
 /// `PATCH /v1/agent/sessions/{id}/config` — session-config RPC v1 (write).
@@ -8838,6 +8861,37 @@ async fn agent_session_config_patch(
             );
         }
     };
+    // A user title is validated and persisted before the model pin so a
+    // rejected title (empty/blank) mutates nothing, and a valid one cannot be
+    // lost if the model write fails mid-way. `title_source: "user"` keeps
+    // automatic titling from ever replacing it, and `set_user_title` trims.
+    if let Some(title) = req.title.as_deref() {
+        if title.trim().is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "title must not be empty" })),
+            );
+        }
+        match state
+            .runtime
+            .set_session_title_with_lease(&session_lease, title)
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "ok": false, "error": "session not found" })),
+                );
+            }
+            Err(error) => {
+                tracing::warn!(%session_id, %error, "agent_session_config_patch: title persist failed");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": "internal server error" })),
+                );
+            }
+        }
+    }
     // Model changes have their own scoped `SessionConfigChanged` event below.
     // Do not also emit the generic transcript-invalidation signal: model
     // metadata does not mutate transcript history, and forcing `/sync` here can
@@ -8849,11 +8903,23 @@ async fn agent_session_config_patch(
     ) {
         Ok(Some(detail)) => {
             let config_revision = detail.config_revision;
+            // Re-read the persisted session so the projection reports the
+            // stored title (this PATCH's or a previous one's), not a
+            // pre-patch snapshot.
+            let (title, title_source) = match state
+                .runtime
+                .session_model_config_optional(core_sid(session_id))
+            {
+                Ok(Some(fresh)) => (fresh.title, fresh.title_source),
+                _ => (None, None),
+            };
             let config = ocean_agent::SessionModelConfig {
                 model: detail.model,
                 provider: detail.provider,
                 config_revision,
                 client_type: detail.client_type,
+                title,
+                title_source,
             };
             emit_agent(
                 &state.events,
@@ -20928,6 +20994,167 @@ esac
     }
 
     #[tokio::test]
+    async fn agent_turn_without_client_type_persists_headless_and_preserves_factory_and_legacy() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _env = TestEnvRestore::capture(&[
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_MODEL",
+            "OCEAN_YOLO",
+            "OCEAN_LONGHOUSE_PREPARE",
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let workspace_str = workspace.to_string_lossy().into_owned();
+        let state = fake_convene_state(&tmp);
+        let mut events = state.agent_events.subscribe_with_replay(None).1;
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), true)
+            .with_state(state.clone());
+
+        // 1. New `/v1/agent/turns` turn without `client_type` persists `"headless"`.
+        let (status, raw) = session_config_http_request(
+            app.clone(),
+            Method::POST,
+            "/v1/agent/turns".into(),
+            Some(json!({
+                "prompt": "headless check",
+                "cwd": workspace_str,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "raw={raw}");
+        let headless_resp: AgentTurnResponse = serde_json::from_str(&raw).unwrap();
+        assert!(headless_resp.ok, "err={:?}", headless_resp.error);
+        let (finished, error) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            next_turn_finished(&mut events),
+        )
+        .await
+        .unwrap();
+        assert_eq!(finished, AgentTurnStatus::Completed, "{error:?}");
+        let headless_detail = state
+            .runtime
+            .session_detail(core_sid(headless_resp.session_id))
+            .unwrap();
+        assert_eq!(headless_detail.client_type.as_deref(), Some("headless"));
+
+        // 2. New `/v1/prompt` one-shot turn without `client_type` persists `"headless"`.
+        let (status, raw) = session_config_http_request(
+            app.clone(),
+            Method::POST,
+            "/v1/prompt".into(),
+            Some(json!({
+                "prompt": "oneshot check",
+                "cwd": workspace_str,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "raw={raw}");
+        let oneshot_resp: ocean_core::PromptResponse = serde_json::from_str(&raw).unwrap();
+        assert!(oneshot_resp.ok, "stderr={}", oneshot_resp.stderr);
+        let oneshot_detail = state
+            .runtime
+            .session_detail(oneshot_resp.session_id.expect("session minted"))
+            .unwrap();
+        assert_eq!(oneshot_detail.client_type.as_deref(), Some("headless"));
+
+        // 3. New turn with `client_type = "factory"` persists `"factory"`.
+        let (status, raw) = session_config_http_request(
+            app.clone(),
+            Method::POST,
+            "/v1/agent/turns".into(),
+            Some(json!({
+                "prompt": "factory check",
+                "cwd": workspace_str,
+                "client_type": "factory",
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "raw={raw}");
+        let factory_resp: AgentTurnResponse = serde_json::from_str(&raw).unwrap();
+        assert!(factory_resp.ok, "err={:?}", factory_resp.error);
+        let (finished, error) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            next_turn_finished(&mut events),
+        )
+        .await
+        .unwrap();
+        assert_eq!(finished, AgentTurnStatus::Completed, "{error:?}");
+        let factory_detail = state
+            .runtime
+            .session_detail(core_sid(factory_resp.session_id))
+            .unwrap();
+        assert_eq!(factory_detail.client_type.as_deref(), Some("factory"));
+
+        // 4. Explicit session create without `client_type` persists and returns `"headless"`.
+        let (status, raw) = session_config_http_request(
+            app.clone(),
+            Method::POST,
+            "/v1/agent/sessions".into(),
+            Some(json!({
+                "workspace_root": workspace_str,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "raw={raw}");
+        let created: AgentSessionCreateResponse = serde_json::from_str(&raw).unwrap();
+        assert_eq!(created.client_type.as_deref(), Some("headless"));
+        assert_eq!(
+            state
+                .runtime
+                .session_detail(core_sid(created.session_id))
+                .unwrap()
+                .client_type
+                .as_deref(),
+            Some("headless")
+        );
+
+        // 5. Existing legacy session (written without `client_type`) is NOT rewritten
+        // when resumed without a client header.
+        let legacy_id = AgentSessionId::new_v4();
+        let legacy_bucket = tmp.path().join("sessions").join("legacy");
+        std::fs::create_dir_all(&legacy_bucket).unwrap();
+        std::fs::write(
+            legacy_bucket.join(format!("{legacy_id}.json")),
+            serde_json::to_vec(&json!({
+                "id": legacy_id,
+                "created_ms": 1000,
+                "updated_ms": 1000,
+                "model": "fake-ok",
+                "provider": "fake",
+                "workspace_root": workspace_str,
+                "cwd": workspace_str,
+                "messages": [],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (status, raw) = session_config_http_request(
+            app,
+            Method::POST,
+            "/v1/agent/turns".into(),
+            Some(json!({
+                "session_id": legacy_id,
+                "prompt": "resume legacy",
+                "cwd": workspace_str,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "raw={raw}");
+        let legacy_resp: AgentTurnResponse = serde_json::from_str(&raw).unwrap();
+        assert!(legacy_resp.ok, "err={:?}", legacy_resp.error);
+        let (finished, error) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            next_turn_finished(&mut events),
+        )
+        .await
+        .unwrap();
+        assert_eq!(finished, AgentTurnStatus::Completed, "{error:?}");
+        let legacy_detail = state.runtime.session_detail(core_sid(legacy_id)).unwrap();
+        assert_eq!(legacy_detail.client_type, None);
+    }
+
+    #[tokio::test]
     async fn session_config_reports_explicit_pin_when_model_equals_global() {
         let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
         let _env = TestEnvRestore::capture(&[
@@ -21027,6 +21254,139 @@ esac
             &envelope.event,
             AgentTurnEvent::SessionConfigChanged { .. }
         )));
+    }
+
+    /// `PATCH .../config` accepts an optional `title`: it persists with
+    /// `title_source: "user"` (so it survives restart and automatic
+    /// titling never replaces it), replaces an auto title, refuses an empty
+    /// title without mutation, and a model-only PATCH leaves the title
+    /// alone. GET reports both fields from the same persisted projection.
+    #[tokio::test]
+    async fn session_config_http_patch_persists_user_title_and_source() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _env = TestEnvRestore::capture(&[
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_MODEL",
+            "OCEAN_YOLO",
+            "OCEAN_LONGHOUSE_PREPARE",
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let state = fake_convene_state(&tmp);
+        let (session_id, _, _) = state
+            .runtime
+            .create_session(tmp.path().to_str().unwrap(), Some("surface-web".into()))
+            .unwrap();
+        let core_id = session_id;
+        let uri = format!("/v1/agent/sessions/{session_id}/config");
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), true)
+            .with_state(state.clone());
+        let known = ocean_agent::known_models()
+            .into_iter()
+            .next()
+            .expect("public model catalog must not be empty");
+
+        // Untitled session: GET reports a null title with no source.
+        let (status, raw) =
+            session_config_http_request(app.clone(), Method::GET, uri.clone(), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let initial = session_config_response_json(&raw);
+        assert_eq!(initial["title"], serde_json::Value::Null);
+        assert_eq!(initial["title_source"], serde_json::Value::Null);
+
+        // Give the session an auto title, then PATCH a user title over it.
+        let mut stored = state.runtime.session_write_for_test(core_id);
+        stored.ensure_title("auto derived label");
+        assert_eq!(stored.title_source, Some(ocean_agent::TitleSource::Auto));
+        state.runtime.save_session_for_test(stored);
+        let (status, raw) = session_config_http_request(
+            app.clone(),
+            Method::PATCH,
+            uri.clone(),
+            Some(json!({ "model": known.id, "title": "  handpicked label  " })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let patched = session_config_response_json(&raw);
+        assert_eq!(patched["title"], "handpicked label");
+        assert_eq!(patched["title_source"], "user");
+
+        // The write is durable with user provenance and survives a restart:
+        // re-load straight from the session store, not the runtime cache.
+        let persisted = state
+            .runtime
+            .session_model_config_optional(core_id)
+            .unwrap()
+            .expect("persisted session config");
+        assert_eq!(persisted.title.as_deref(), Some("handpicked label"));
+        assert_eq!(persisted.title_source, Some(ocean_agent::TitleSource::User));
+        let reread = state.runtime.session_write_for_test(core_id);
+        assert_eq!(reread.title.as_deref(), Some("handpicked label"));
+        assert_eq!(reread.title_source, Some(ocean_agent::TitleSource::User));
+
+        // A model-only PATCH leaves the title untouched.
+        let other = ocean_agent::known_models()
+            .into_iter()
+            .find(|model| model.id != known.id)
+            .expect("a second catalog model");
+        let (status, raw) = session_config_http_request(
+            app.clone(),
+            Method::PATCH,
+            uri.clone(),
+            Some(json!({ "model": other.id })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let model_only = session_config_response_json(&raw);
+        assert_eq!(model_only["title"], "handpicked label");
+        assert_eq!(model_only["title_source"], "user");
+
+        // An empty title is refused without mutation.
+        let (status, raw) = session_config_http_request(
+            app.clone(),
+            Method::PATCH,
+            uri.clone(),
+            Some(json!({ "model": known.id, "title": "   " })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            session_config_response_json(&raw),
+            json!({ "ok": false, "error": "title must not be empty" })
+        );
+        let refused = state
+            .runtime
+            .session_model_config_optional(core_id)
+            .unwrap()
+            .expect("persisted session config");
+        assert_eq!(refused.title.as_deref(), Some("handpicked label"));
+        assert_eq!(refused.title_source, Some(ocean_agent::TitleSource::User));
+
+        // A title-only PATCH (same model) still records the user title.
+        let (status, raw) = session_config_http_request(
+            app.clone(),
+            Method::PATCH,
+            uri.clone(),
+            Some(json!({ "model": known.id, "title": "renamed once more" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let renamed = session_config_response_json(&raw);
+        assert_eq!(renamed["title"], "renamed once more");
+        assert_eq!(renamed["title_source"], "user");
+
+        // The extra-key rule still holds for keys other than model/title.
+        let (status, raw) = session_config_http_request(
+            app,
+            Method::PATCH,
+            uri,
+            Some(json!({ "model": known.id, "skills": [] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            session_config_response_json(&raw),
+            json!({ "ok": false, "error": "invalid_request" })
+        );
     }
 
     #[tokio::test]
