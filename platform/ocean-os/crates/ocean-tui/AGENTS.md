@@ -158,6 +158,10 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   picker is discarded. Rows are sanitized `title`, `short_cwd`, and age,
   title first. The overlay title adds `all` and/or `recent` when show-all
   or a global fallback is active, and an empty fallback does not claim
+  a session. `latest_interactive` classifies through
+  `ocean_core::is_interactive_session` with `Session.user_messages`
+  (legacy `None` records need 2+ real user messages; any cwd under
+  `*/factory/worktrees/*` is headless regardless of client type).
   the sessions are missing from this workspace. A non-empty session list
   with no filter hits shows `no matching sessions`.
 - No test in this crate mutates `OCEAN_CONFIG_DIR`, `XDG_CONFIG_HOME`, `HOME`

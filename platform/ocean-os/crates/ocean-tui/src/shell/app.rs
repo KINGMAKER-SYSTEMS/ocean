@@ -11187,6 +11187,7 @@ mod tests {
             worktree: "main".into(),
             branch: Some("main".into()),
             client_type: None,
+            user_messages: 2,
             mtime: index as u64,
             path: root.join("session.json"),
         }
