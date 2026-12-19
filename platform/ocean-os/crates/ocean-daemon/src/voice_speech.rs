@@ -20,6 +20,11 @@ use serde_json::{json, Value};
 /// Default voice id for TTS when the request body omits one.
 pub(crate) const DEFAULT_VOICE: &str = "leo";
 
+/// Upper bound for a `POST /v1/voice/stt` request body. A 5-minute 16 kHz mono
+/// 16-bit PCM WAV is ~9.6 MB (32,000 bytes/sec), above Axum's 2 MiB default;
+/// 12 MiB leaves headroom while keeping uploads bounded.
+pub(crate) const MAX_STT_AUDIO_BYTES: usize = 12 * 1024 * 1024;
+
 // --- Upstream URLs -----------------------------------------------------------
 
 const XAI_STT_URL: &str = "https://api.x.ai/v1/stt";
