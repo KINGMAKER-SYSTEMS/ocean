@@ -4543,6 +4543,40 @@ impl App {
                     }
                 });
             }
+            Action::ComponentConfirm {
+                component_id,
+                confirmed,
+            } => {
+                let component_id = component_id.clone();
+                let confirmed = *confirmed;
+                if let Some(session_id) = self.session_id {
+                    let client = self.client.clone();
+                    let tx = self.actions_tx.clone();
+                    tokio::spawn(async move {
+                        let result = client
+                            .post_confirm_event(session_id, &component_id, confirmed)
+                            .await;
+                        let _ = tx.send(Action::ComponentConfirmResult {
+                            component_id,
+                            confirmed,
+                            result,
+                        });
+                    });
+                } else {
+                    let err = "no bound session".to_string();
+                    self.set_notice(errfmt::humanize(&format!("confirm: {err}")));
+                    let _ = self.actions_tx.send(Action::ComponentConfirmResult {
+                        component_id,
+                        confirmed,
+                        result: Err(err),
+                    });
+                }
+            }
+            Action::ComponentConfirmResult {
+                result: Err(err), ..
+            } => {
+                self.set_notice(errfmt::humanize(&format!("confirm: {err}")));
+            }
             _ => {}
         }
         // Project lifecycle only after the app has filtered stale session
@@ -15357,5 +15391,242 @@ mod tests {
             assert_eq!(permission_mode_label(mode), option.1);
             assert_eq!(PERMISSION_OPTIONS[permission_mode_index(mode)].0, mode);
         }
+    }
+
+    fn mount_confirm(app: &mut App, session_id: AgentSessionId, component_id: &str) {
+        app.chat.update(&Action::AgentEvent(Box::new(
+            AgentTurnEvent::ComponentRender {
+                session_id,
+                component_id: component_id.into(),
+                kind: "confirm".into(),
+                props: serde_json::json!({ "body": "ship it" }),
+                replace: false,
+            },
+        )));
+    }
+
+    async fn read_component_event(
+        socket: &mut tokio::net::TcpStream,
+    ) -> (String, serde_json::Value) {
+        use tokio::io::AsyncReadExt;
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let n = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut chunk))
+                .await
+                .expect("timed out reading confirm request")
+                .expect("read confirm request");
+            assert!(n > 0, "EOF before confirm request headers");
+            bytes.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers = String::from_utf8(bytes[..header_end].to_vec()).expect("utf8 headers");
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while bytes.len() < header_end + content_length {
+            let n = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut chunk))
+                .await
+                .expect("timed out reading confirm body")
+                .expect("read confirm body");
+            assert!(n > 0, "EOF before confirm request body");
+            bytes.extend_from_slice(&chunk[..n]);
+        }
+        let request_line = headers.lines().next().unwrap_or_default().to_string();
+        let body = serde_json::from_slice(&bytes[header_end..header_end + content_length])
+            .expect("confirm request JSON");
+        (request_line, body)
+    }
+
+    #[tokio::test]
+    async fn confirm_answer_dispatch_posts_event_and_settles_on_success() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind confirm event server");
+        let address = listener.local_addr().expect("mock address");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept confirm POST");
+            let captured = read_component_event(&mut socket).await;
+            let body = "{}";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket
+                .write_all(response.as_bytes())
+                .await
+                .expect("write 200");
+            captured
+        });
+
+        let mut app = offline_app();
+        let session_id = AgentSessionId(uuid::Uuid::from_u128(1731));
+        app.client = DaemonClient::new(&format!("http://{address}")).expect("client");
+        app.session_id = Some(session_id);
+        mount_confirm(&mut app, session_id, "confirm-ship");
+        let action = app
+            .chat
+            .handle_key(crossterm::event::KeyEvent::new(
+                KeyCode::Char('y'),
+                KeyModifiers::NONE,
+            ))
+            .expect("Y emits a confirm");
+        app.dispatch(action);
+
+        let (request_line, body) = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server timed out")
+            .expect("server task");
+        assert_eq!(request_line, "POST /v1/component/event HTTP/1.1");
+        assert_eq!(
+            body,
+            crate::shell::client::confirm_component_event_body(session_id, "confirm-ship", true)
+        );
+
+        let result = tokio::time::timeout(Duration::from_secs(5), app.actions_rx.recv())
+            .await
+            .expect("confirm result timed out")
+            .expect("channel open");
+        app.dispatch(result);
+        let screen = render_app_to_string(&mut app, 100, 24);
+        assert!(
+            screen.contains("✓ Confirmed"),
+            "successful POST settles the card: {screen:?}"
+        );
+        let follow = app.chat.handle_key(crossterm::event::KeyEvent::new(
+            KeyCode::Char('n'),
+            KeyModifiers::NONE,
+        ));
+        assert!(
+            !matches!(follow, Some(Action::ComponentConfirm { .. })),
+            "a settled confirm stops intercepting Y/N, got {follow:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn confirm_answer_http_failure_surfaces_notice_and_keeps_card_answerable() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind confirm error server");
+        let address = listener.local_addr().expect("mock address");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept confirm POST");
+            let _ = read_component_event(&mut socket).await;
+            let body = serde_json::json!({ "error": "registry busy" }).to_string();
+            let response = format!(
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket
+                .write_all(response.as_bytes())
+                .await
+                .expect("write 500");
+        });
+
+        let mut app = offline_app();
+        let session_id = AgentSessionId(uuid::Uuid::from_u128(1731));
+        app.client = DaemonClient::new(&format!("http://{address}")).expect("client");
+        app.session_id = Some(session_id);
+        mount_confirm(&mut app, session_id, "confirm-ship");
+        let action = app
+            .chat
+            .handle_key(crossterm::event::KeyEvent::new(
+                KeyCode::Char('y'),
+                KeyModifiers::NONE,
+            ))
+            .expect("Y emits a confirm");
+        assert!(
+            app.chat
+                .handle_key(crossterm::event::KeyEvent::new(
+                    KeyCode::Char('n'),
+                    KeyModifiers::NONE,
+                ))
+                .is_none(),
+            "duplicate Y/N is ignored while the POST is in flight"
+        );
+        app.dispatch(action);
+        server.await.expect("server task");
+        let result = tokio::time::timeout(Duration::from_secs(5), app.actions_rx.recv())
+            .await
+            .expect("confirm result timed out")
+            .expect("channel open");
+        app.dispatch(result);
+        assert!(
+            app.status.contains("confirm:"),
+            "failed POST surfaces a confirm notice, got {}",
+            app.status
+        );
+        assert!(
+            app.status.contains("500"),
+            "notice keeps the HTTP status, got {}",
+            app.status
+        );
+        let screen = render_app_to_string(&mut app, 100, 24);
+        assert!(
+            !screen.contains("Confirmed") && !screen.contains("Declined"),
+            "a failed POST leaves the card unresolved: {screen:?}"
+        );
+        let retry = app.chat.handle_key(crossterm::event::KeyEvent::new(
+            KeyCode::Char('n'),
+            KeyModifiers::NONE,
+        ));
+        assert!(
+            matches!(
+                retry,
+                Some(Action::ComponentConfirm { ref component_id, confirmed: false })
+                    if component_id == "confirm-ship"
+            ),
+            "the card is answerable again, got {retry:?}"
+        );
+    }
+
+    #[test]
+    fn confirm_answer_unbound_session_surfaces_notice_and_keeps_card_answerable() {
+        let mut app = offline_app();
+        let session_id = AgentSessionId(uuid::Uuid::from_u128(1731));
+        mount_confirm(&mut app, session_id, "confirm-ship");
+        assert!(app.session_id.is_none());
+        let action = app
+            .chat
+            .handle_key(crossterm::event::KeyEvent::new(
+                KeyCode::Char('y'),
+                KeyModifiers::NONE,
+            ))
+            .expect("Y emits a confirm");
+        app.dispatch(action);
+        assert!(
+            app.status.contains("confirm: no bound session"),
+            "an unbound session surfaces immediately, got {}",
+            app.status
+        );
+        let result = app.actions_rx.try_recv().expect("error result queued");
+        app.dispatch(result);
+        assert!(
+            app.status.contains("confirm: no bound session"),
+            "the result handler keeps the notice, got {}",
+            app.status
+        );
+        let retry = app.chat.handle_key(crossterm::event::KeyEvent::new(
+            KeyCode::Char('n'),
+            KeyModifiers::NONE,
+        ));
+        assert!(
+            matches!(
+                retry,
+                Some(Action::ComponentConfirm { ref component_id, confirmed: false })
+                    if component_id == "confirm-ship"
+            ),
+            "the card stays answerable, got {retry:?}"
+        );
     }
 }

@@ -442,6 +442,20 @@ pub enum Action {
         permission_id: ocean_core::PermissionId,
         allow: bool,
     },
+    /// Operator answered a `confirm` component (plain Y/N). The app posts
+    /// `/v1/component/event` and reports the outcome as `ComponentConfirmResult`.
+    /// The card stays unresolved until that result is `Ok`.
+    ComponentConfirm {
+        component_id: String,
+        confirmed: bool,
+    },
+    /// Async outcome of [`Action::ComponentConfirm`]. `Ok` settles the card;
+    /// `Err` leaves it unanswered so the operator can try again.
+    ComponentConfirmResult {
+        component_id: String,
+        confirmed: bool,
+        result: Result<(), String>,
+    },
     /// `/board <room-key>` — open a persistent room's Kanban board projection
     /// in the center surface. `None` re-enters the last opened board.
     OpenBoard {

@@ -960,14 +960,34 @@ impl DaemonClient {
 
     /// `POST /v1/component/event` — deliver a user interaction event for a
     /// rendered component to a waiting `component_wait` tool call.
-    #[allow(dead_code)]
     pub async fn post_component_event(
         &self,
         session_id: AgentSessionId,
         component_id: &str,
         event: serde_json::Value,
     ) -> Result<(), String> {
-        let body = component_event_body(session_id, component_id, event);
+        self.send_component_event(component_event_body(session_id, component_id, event))
+            .await
+    }
+
+    /// Convenience wrapper around [`Self::post_component_event`] for `confirm`
+    /// component responses.
+    pub async fn post_confirm_event(
+        &self,
+        session_id: AgentSessionId,
+        component_id: &str,
+        confirmed: bool,
+    ) -> Result<(), String> {
+        let body = confirm_component_event_body(session_id, component_id, confirmed);
+        let event = body
+            .get("event")
+            .cloned()
+            .unwrap_or_else(|| confirm_event_payload(confirmed));
+        self.post_component_event(session_id, component_id, event)
+            .await
+    }
+
+    async fn send_component_event(&self, body: serde_json::Value) -> Result<(), String> {
         let response = self
             .http
             .post(format!("{}/v1/component/event", self.base))
@@ -992,19 +1012,6 @@ impl DaemonClient {
             None => format!("component event failed ({status})"),
         })
     }
-
-    /// Convenience wrapper around [`Self::post_component_event`] for `confirm`
-    /// component responses.
-    #[allow(dead_code)]
-    pub async fn post_confirm_event(
-        &self,
-        session_id: AgentSessionId,
-        component_id: &str,
-        confirmed: bool,
-    ) -> Result<(), String> {
-        self.post_component_event(session_id, component_id, confirm_event_payload(confirmed))
-            .await
-    }
 }
 
 fn confirm_event_payload(confirmed: bool) -> serde_json::Value {
@@ -1015,7 +1022,6 @@ fn confirm_event_payload(confirmed: bool) -> serde_json::Value {
 }
 
 /// Build the JSON payload expected by `POST /v1/component/event`.
-#[allow(dead_code)]
 pub fn component_event_body(
     session_id: AgentSessionId,
     component_id: &str,
@@ -1030,7 +1036,6 @@ pub fn component_event_body(
 
 /// Build the `POST /v1/component/event` JSON payload for a `confirm`
 /// component response.
-#[allow(dead_code)]
 pub fn confirm_component_event_body(
     session_id: AgentSessionId,
     component_id: &str,

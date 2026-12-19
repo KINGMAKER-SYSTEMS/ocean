@@ -579,6 +579,13 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   history load, and new-session reset must not leak pinned state. Treat every
   component prop as agent-controlled terminal text: sanitize controls, measure
   Unicode display cells, and clamp to the card viewport before creating spans.
+  A `confirm` card answers with unmodified Y/N (Shift allowed). That press marks
+  the newest unresolved card in flight and emits `Action::ComponentConfirm`;
+  `App` posts `POST /v1/component/event` and settles the card only on
+  `ComponentConfirmResult` `Ok` (`Confirmed` / `Declined`). Duplicate Y/N while
+  that POST is in flight is ignored. A failed post, or no bound session, surfaces
+  `confirm: …` and leaves the card unresolved so it can be answered again.
+  Verify: `cargo test --locked -p ocean-tui confirm_answer`.
 
 - Normal launch (2026-07-13, owner-directed) opens a centered OCEAN chooser
   over a clean chat-only workspace: `+ new in <cwd>`, `resume session`, blank
@@ -633,6 +640,7 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   attachment MIME, and model ranking and preload names): `cargo test --locked -p ocean-tui app_helpers_`.
 - Room URL path-segment guards and encoding: `cargo test --locked -p ocean-tui --bin ocean-tui shell::client::tests::room_url_`.
 - Component event POST client helper and confirm payload contract: `cargo test -p ocean-tui component_event`.
+- Confirm Y/N posts, settlement, and error recovery: `cargo test --locked -p ocean-tui confirm_answer`.
 - SSE readers in `shell/client.rs` frame on raw bytes and decode only complete
   frames, preserving UTF-8 characters split across network chunks.
 - Daemon health/autostart policy: `cargo test --locked -p ocean-tui --bin ocean-tui shell::daemon_boot::tests`.
