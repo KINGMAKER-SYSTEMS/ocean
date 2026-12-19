@@ -135,6 +135,10 @@ pub(crate) struct ConsentPreview {
     pub(crate) definition_digest: String,
     pub(crate) definition_revision: Option<String>,
     pub(crate) requested_capabilities: Vec<String>,
+    /// Capabilities the daemon says may be granted; the sheet renders the
+    /// choices, `begin_confirm` refuses anything outside it.
+    #[serde(default)]
+    pub(crate) grantable_capabilities: Vec<String>,
     pub(crate) device_action_grants: Vec<String>,
     pub(crate) mode: ConsentMode,
     pub(crate) binding_status: Option<String>,
@@ -201,7 +205,11 @@ pub(crate) struct Frozen {
     digest: String,
     revision: Option<String>,
     requested: Vec<String>,
+    grantable_capabilities: Vec<String>,
     device_action_grants: Vec<String>,
+    /// The page's chosen `room_capability_grants`, adopted at `begin_confirm`
+    /// only after every entry is checked against the frozen grantable set.
+    room_capability_grants: Vec<String>,
     mode: ConsentMode,
     binding_status: Option<String>,
     decision_id: String,
@@ -229,7 +237,7 @@ impl Frozen {
             title
         };
         let message = format!(
-            "Room: {}\nPackage: {}\nAgent id: {}\nOwner: {}\nActivation: {} ({})\nCapabilities: {}\nDigest: {}",
+            "Room: {}\nPackage: {}\nAgent id: {}\nOwner: {}\nActivation: {} ({})\nCapabilities: {}\nGrants: {}\nDigest: {}",
             self.room,
             self.package_id,
             self.agent_member_id,
@@ -237,6 +245,7 @@ impl Frozen {
             self.activation_policy.dialog_label(),
             self.activation_policy.as_str(),
             capability_line(&self.requested),
+            capability_line(&self.room_capability_grants),
             self.digest,
         );
         (title, message, action)
@@ -252,8 +261,12 @@ impl Frozen {
             );
             map.insert("context_policy".into(), json!(self.context_policy));
             map.insert("memory_scope".into(), json!(self.memory_scope));
-            // Phase 1 grants nothing beyond the operator intersection.
-            map.insert("room_capability_grants".into(), json!([]));
+            // Exactly the grants the operator approved in the dialog, every
+            // entry validated against the frozen grantable set.
+            map.insert(
+                "room_capability_grants".into(),
+                json!(self.room_capability_grants),
+            );
         };
         let mut body = Map::new();
         common(&mut body);
@@ -286,6 +299,7 @@ impl Frozen {
             definition_digest: self.digest.clone(),
             definition_revision: self.revision.clone(),
             requested_capabilities: self.requested.clone(),
+            grantable_capabilities: self.grantable_capabilities.clone(),
             device_action_grants: self.device_action_grants.clone(),
             mode: self.mode,
             binding_status: self.binding_status.clone(),
@@ -615,6 +629,39 @@ fn freeze_preview(
         Some(Value::String(raw)) => Activation::parse(raw).ok_or(BAD)?,
         Some(_) => return Err(BAD),
     };
+    // Capabilities the daemon marks grantable, validated like the requested
+    // ones: bounded count and length, no dialog-unsafe characters.
+    let grantable_capabilities = match body.get("grantable_capabilities") {
+        // Older daemon previews (and #1758's local bootstrap) predate this
+        // field: absent grants nothing, it does not invalidate the preview.
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) if items.len() <= 128 => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(dialog_unsafe))
+                    .map(str::to_string)
+                    .ok_or(BAD)
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        _ => return Err(BAD),
+    };
+    // Device declarations become dialog text through the same grant path, so
+    // they need the same bounds and dialog-safe characters; an absent field
+    // stays the empty default.
+    let device_action_grants = match body.get("device_action_grants") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) if items.len() <= 128 => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(dialog_unsafe))
+                    .map(str::to_string)
+                    .ok_or(BAD)
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        _ => return Err(BAD),
+    };
     Ok(Frozen {
         room: room.to_string(),
         package_id: package_id.to_string(),
@@ -624,12 +671,11 @@ fn freeze_preview(
         digest,
         revision,
         requested,
-        device_action_grants: serde_json::from_value(
-            body.get("device_action_grants")
-                .cloned()
-                .unwrap_or_else(|| json!([])),
-        )
-        .map_err(|_| BAD)?,
+        grantable_capabilities,
+        device_action_grants,
+        // A frozen preview starts with no grants; the page chooses at
+        // `begin_confirm` from the frozen grantable set.
+        room_capability_grants: Vec::new(),
         mode: if binding.is_some() {
             ConsentMode::Reauthorize
         } else {
@@ -826,13 +872,19 @@ impl ConsentBroker {
 
     /// Claim a ready consent for native confirmation. With `activation`, the
     /// frozen decision adopts that policy first, so the dialog and the body
-    /// name the same choice; without it the frozen policy stands. A decision
-    /// already dispatched once (lost acknowledgement) may only be replayed:
-    /// a different activation invalidates and drops it, and nothing is sent.
+    /// name the same choice; without it the frozen policy stands. With
+    /// `grants`, the frozen decision adopts that canonical `room_capability_grants`
+    /// set, but only after every entry is checked against the frozen grantable
+    /// set (`grantable_capabilities` plus `device_action_grants`): anything
+    /// else is `invalid_request` before any dialog. A decision already
+    /// dispatched once (lost acknowledgement) may only be replayed: a
+    /// different activation or grant set invalidates and drops it, and
+    /// nothing is sent.
     pub(crate) fn begin_confirm(
         &self,
         consent_id: &str,
         activation: Option<Activation>,
+        grants: Option<Vec<String>>,
     ) -> Result<Frozen, String> {
         let mut pending = self.pending.lock();
         let entries = &mut pending.entries;
@@ -849,13 +901,47 @@ impl ConsentBroker {
             return Err("consent_invalidated".into());
         };
         if let Some(activation) = activation {
-            if activation != frozen.activation_policy {
-                if entry.dispatched {
-                    entries.remove(index);
-                    return Err("consent_invalidated".into());
-                }
+            if activation != frozen.activation_policy && entry.dispatched {
+                entries.remove(index);
+                return Err("consent_invalidated".into());
+            }
+        }
+        if let Some(grants) = grants {
+            // Canonical form first: a replay must be judged on content, not on
+            // the order or repetition the page happened to send.
+            let mut wanted = grants;
+            wanted.sort();
+            wanted.dedup();
+            // Validate everything before committing either argument: a
+            // refused grant set must not leave the previous argument's
+            // mutation behind.
+            let grantable = |cap: &str| {
+                frozen.grantable_capabilities.iter().any(|g| g == cap)
+                    || frozen.device_action_grants.iter().any(|g| g == cap)
+            };
+            if wanted.iter().any(|cap| !grantable(cap)) {
+                return Err("invalid_request".into());
+            }
+            // A dispatched decision id is bound to the body that may have
+            // landed: a different grant set cannot be forged under it.
+            if wanted != frozen.room_capability_grants && entry.dispatched {
+                entries.remove(index);
+                return Err("consent_invalidated".into());
+            }
+            // The native confirmation must name every grant it authorizes;
+            // `capability_line` truncates, so a set it cannot show in full is
+            // refused before any dialog instead of being sent unnamed.
+            if capability_line(&wanted).contains(" (+") {
+                return Err("invalid_request".into());
+            }
+            if let Some(activation) = activation {
                 frozen.activation_policy = activation;
             }
+            if wanted != frozen.room_capability_grants {
+                frozen.room_capability_grants = wanted;
+            }
+        } else if let Some(activation) = activation {
+            frozen.activation_policy = activation;
         }
         entry.phase = Phase::Confirming;
         Ok((**frozen).clone())
@@ -1173,11 +1259,12 @@ pub(crate) async fn room_consent_authorize(
     state: tauri::State<'_, ConsentState>,
     consent_id: String,
     activation_policy: Option<String>,
+    room_capability_grants: Option<Vec<String>>,
 ) -> Result<ConsentOutcome, String> {
     main_window(&window)?;
     let activation = parse_activation_arg(activation_policy.as_deref())?;
     let broker = state.0.clone();
-    let frozen = broker.begin_confirm(&consent_id, activation)?;
+    let frozen = broker.begin_confirm(&consent_id, activation, room_capability_grants)?;
     let (title, message, action) = frozen.dialog_text();
     let confirmed = native_confirm(&app, title, message, action, false).await;
     let Some(_) = broker.finish_confirm(&consent_id, confirmed)? else {
@@ -1369,6 +1456,13 @@ mod tests {
         .to_string()
     }
 
+    /// `preview_body` with a `grantable_capabilities` override.
+    fn preview_body_with(grantables: Value, binding: Option<Value>) -> String {
+        let mut body: Value = serde_json::from_str(&preview_body(true, binding)).unwrap();
+        body["grantable_capabilities"] = grantables;
+        body.to_string()
+    }
+
     fn broker(port: u16, key: &Path) -> ConsentBroker {
         ConsentBroker::new(DaemonTransport::new(
             &format!("http://127.0.0.1:{port}"),
@@ -1397,6 +1491,355 @@ mod tests {
             };
             assert_eq!(body["room_capability_grants"], json!([]));
         }
+    }
+
+    #[test]
+    fn a_chosen_grant_is_adopted_sent_and_named_in_the_dialog() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = key_file(dir.path(), 0o600);
+        let applied = json!({"ok": true, "created": true, "binding": {"agent_member_id": "agent-scout-1", "status": "active", "generation": "1"}});
+        let (port, daemon) = fake_daemon(vec![
+            Some(http(
+                "200 OK",
+                &preview_body_with(json!(["room_post", "file_issue"]), None),
+            )),
+            Some(http("201 Created", &applied.to_string())),
+        ]);
+        let broker = broker(port, &key);
+        let preview = broker.preview("room", "scout").unwrap();
+        assert_eq!(preview.grantable_capabilities, ["room_post", "file_issue"]);
+        // The page's choice is canonicalized (sorted, deduped) and adopted
+        // before the dialog, which names exactly what will be sent.
+        let frozen = broker
+            .begin_confirm(
+                &preview.consent_id,
+                None,
+                Some(vec![
+                    "file_issue".to_string(),
+                    "room_post".to_string(),
+                    "file_issue".to_string(),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(frozen.room_capability_grants, ["file_issue", "room_post"]);
+        let (_, message, _) = frozen.dialog_text();
+        assert!(
+            message.contains("\nGrants: file_issue, room_post\n"),
+            "{message}"
+        );
+        broker
+            .finish_confirm(&preview.consent_id, true)
+            .unwrap()
+            .unwrap();
+        let outcome = broker.send_decision(&preview.consent_id);
+        let seen = daemon.join().unwrap();
+        assert_eq!(outcome.state, OutcomeState::Applied);
+        assert_eq!(
+            json_body(&seen[1])["room_capability_grants"],
+            json!(["file_issue", "room_post"])
+        );
+    }
+
+    #[test]
+    fn a_grant_outside_the_frozen_grantable_set_is_refused_before_any_dialog() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = key_file(dir.path(), 0o600);
+        let applied = json!({"ok": true, "created": true, "binding": {"agent_member_id": "agent-scout-1", "status": "active", "generation": "1"}});
+        let mut body: Value =
+            serde_json::from_str(&preview_body_with(json!(["room_post"]), None)).unwrap();
+        body["device_action_grants"] = json!(["device:studio:status"]);
+        let (port, daemon) = fake_daemon(vec![
+            Some(http("200 OK", &body.to_string())),
+            Some(http("201 Created", &applied.to_string())),
+        ]);
+        let broker = broker(port, &key);
+        let preview = broker.preview("room", "scout").unwrap();
+        // A `device_action_grants` entry is grantable too ...
+        let via_device = broker
+            .begin_confirm(
+                &preview.consent_id,
+                None,
+                Some(vec!["device:studio:status".to_string()]),
+            )
+            .unwrap();
+        assert_eq!(via_device.room_capability_grants, ["device:studio:status"]);
+        // ... then abandoned natively so the refused attempt below is next.
+        broker.pending.lock().entries[0].phase = Phase::Ready;
+        // Anything outside the frozen grantable set is `invalid_request`
+        // before any dialog; the consent stays ready, nothing is sent.
+        for refused_grant in ["web_fetch", "room_post; drop", ""] {
+            assert_eq!(
+                broker
+                    .begin_confirm(
+                        &preview.consent_id,
+                        None,
+                        Some(vec![refused_grant.to_string()]),
+                    )
+                    .unwrap_err(),
+                "invalid_request",
+                "{refused_grant:?}"
+            );
+            assert_eq!(
+                broker.pending.lock().entries[0].phase,
+                Phase::Ready,
+                "{refused_grant:?}: not claimed"
+            );
+        }
+        // A later valid choice still works and is what is sent.
+        broker
+            .begin_confirm(
+                &preview.consent_id,
+                None,
+                Some(vec!["room_post".to_string()]),
+            )
+            .unwrap();
+        broker
+            .finish_confirm(&preview.consent_id, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            broker.send_decision(&preview.consent_id).state,
+            OutcomeState::Applied
+        );
+        let seen = daemon.join().unwrap();
+        assert_eq!(seen.len(), 2, "refused attempts contacted no one");
+        assert_eq!(
+            json_body(&seen[1])["room_capability_grants"],
+            json!(["room_post"])
+        );
+    }
+
+    #[test]
+    fn a_malformed_device_grant_declaration_is_an_invalid_preview() {
+        let base: Value = serde_json::from_str(&preview_body(true, None)).unwrap();
+        for bad in [
+            json!(["device:studio:status\ngood"]),
+            json!(["device:studio\u{202E}status"]),
+            json!([""]),
+            json!(["a".repeat(129)]),
+            json!(["ok", 42]),
+            json!("device:studio:status"),
+            json!((0..129).map(|_| "ok").collect::<Vec<_>>()),
+        ] {
+            let mut body = base.clone();
+            body["device_action_grants"] = bad.clone();
+            let error =
+                freeze_preview("room", "scout", body.as_object().unwrap(), fresh_id()).unwrap_err();
+            assert_eq!(error, "invalid_preview", "{bad:?}");
+        }
+        // An absent or null field keeps the empty default.
+        for absent in [false, true] {
+            let mut body = base.clone();
+            if absent {
+                body.as_object_mut().unwrap().remove("device_action_grants");
+            } else {
+                body["device_action_grants"] = Value::Null;
+            }
+            let frozen =
+                freeze_preview("room", "scout", body.as_object().unwrap(), fresh_id()).unwrap();
+            assert!(frozen.device_action_grants.is_empty(), "absent={absent}");
+        }
+    }
+
+    #[test]
+    fn grants_that_cannot_fully_fit_the_dialog_line_are_refused_without_adopting_activation() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = key_file(dir.path(), 0o600);
+        let binding = json!({"agent_member_id": "agent-scout-1", "status": "active", "activation_policy": "explicit_only"});
+        let mut body: Value =
+            serde_json::from_str(&preview_body_with(json!([]), Some(binding))).unwrap();
+        // Valid entries, but more than one dialog line can name in full.
+        let device: Vec<String> = (0..90)
+            .map(|i| format!("device:studio:status_{i:02}"))
+            .collect();
+        body["device_action_grants"] = json!(device);
+        let (port, daemon) = fake_daemon(vec![Some(http("200 OK", &body.to_string()))]);
+        let broker = broker(port, &key);
+        let preview = broker.preview("room", "scout").unwrap();
+        // The choice alone would display truncated, so it is `invalid_request`
+        // before any dialog.
+        assert_eq!(
+            broker
+                .begin_confirm(
+                    &preview.consent_id,
+                    Some(Activation::Mention),
+                    Some(device.clone()),
+                )
+                .unwrap_err(),
+            "invalid_request",
+        );
+        // Nothing was adopted: the frozen activation and grant set are still
+        // the frozen defaults, and a call omitting both inherits them rather
+        // than the rejected request's choice.
+        let untouched = broker
+            .begin_confirm(&preview.consent_id, None, None)
+            .unwrap();
+        assert_eq!(untouched.activation_policy, Activation::ExplicitOnly);
+        assert!(untouched.room_capability_grants.is_empty());
+        assert!(untouched.room_capability_grants.is_empty());
+        daemon.join().unwrap();
+    }
+
+    #[test]
+    fn a_preview_without_grantable_capabilities_still_freezes_with_none_grantable() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = key_file(dir.path(), 0o600);
+        let mut body: Value = serde_json::from_str(&preview_body(true, None)).unwrap();
+        body.as_object_mut()
+            .unwrap()
+            .remove("grantable_capabilities");
+        let (port, daemon) = fake_daemon(vec![
+            Some(http("200 OK", &body.to_string())),
+            Some(http(
+                "201 Created",
+                &json!({"ok": true, "created": true, "binding": {"agent_member_id": "agent-scout-1", "status": "active", "generation": "1"}})
+                    .to_string(),
+            )),
+        ]);
+        let broker = broker(port, &key);
+        let preview = broker.preview("room", "scout").unwrap();
+        assert!(preview.grantable_capabilities.is_empty());
+        // Nothing is grantable, so any chosen grant is refused; an empty
+        // choice still confirms and sends no grants.
+        assert_eq!(
+            broker
+                .begin_confirm(
+                    &preview.consent_id,
+                    None,
+                    Some(vec!["room_post".to_string()]),
+                )
+                .unwrap_err(),
+            "invalid_request",
+        );
+        let frozen = broker
+            .begin_confirm(&preview.consent_id, None, None)
+            .unwrap();
+        assert!(frozen.room_capability_grants.is_empty());
+        broker
+            .finish_confirm(&preview.consent_id, true)
+            .unwrap()
+            .unwrap();
+        let outcome = broker.send_decision(&preview.consent_id);
+        assert_eq!(outcome.state, OutcomeState::Applied);
+        assert_eq!(
+            json_body(&daemon.join().unwrap()[1])["room_capability_grants"],
+            json!([])
+        );
+    }
+
+    #[test]
+    fn a_dispatched_decision_never_replays_under_a_changed_grant_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = key_file(dir.path(), 0o600);
+        let (port, daemon) = fake_daemon(vec![
+            Some(http(
+                "200 OK",
+                &preview_body_with(json!(["room_post", "file_issue"]), None),
+            )),
+            None, // the authorize is written; its acknowledgement is lost
+        ]);
+        let consent_broker = broker(port, &key);
+        let preview = consent_broker.preview("room", "scout").unwrap();
+        consent_broker
+            .begin_confirm(
+                &preview.consent_id,
+                None,
+                Some(vec!["room_post".to_string()]),
+            )
+            .unwrap();
+        consent_broker
+            .finish_confirm(&preview.consent_id, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            consent_broker.send_decision(&preview.consent_id).state,
+            OutcomeState::Unknown
+        );
+        assert_eq!(
+            json_body(&daemon.join().unwrap()[1])["room_capability_grants"],
+            json!(["room_post"])
+        );
+        // The decision id is bound to the `room_post` body that may have
+        // landed: a different grant set cannot be forged under it. The
+        // consent is dropped, exactly as for a changed activation.
+        assert_eq!(
+            consent_broker
+                .begin_confirm(
+                    &preview.consent_id,
+                    None,
+                    Some(vec!["file_issue".to_string()]),
+                )
+                .unwrap_err(),
+            "consent_invalidated"
+        );
+        assert!(consent_broker.pending.lock().entries.is_empty());
+        assert_eq!(
+            consent_broker
+                .begin_confirm(&preview.consent_id, None, None)
+                .unwrap_err(),
+            "consent_expired"
+        );
+
+        // Before dispatch the choice is free: on a seeded Ready consent a
+        // changed grant set is adopted under the same decision id.
+        let (fresh_port, fresh_daemon) = fake_daemon(vec![Some(http(
+            "200 OK",
+            &preview_body_with(json!(["room_post", "file_issue"]), None),
+        ))]);
+        let fresh_broker = broker(fresh_port, &key);
+        let preview = fresh_broker.preview("room", "scout").unwrap();
+        fresh_daemon.join().unwrap();
+        let first = fresh_broker
+            .begin_confirm(
+                &preview.consent_id,
+                None,
+                Some(vec!["room_post".to_string()]),
+            )
+            .unwrap();
+        fresh_broker.pending.lock().entries[0].phase = Phase::Ready; // dialog abandoned natively
+        let second = fresh_broker
+            .begin_confirm(
+                &preview.consent_id,
+                None,
+                Some(vec!["file_issue".to_string()]),
+            )
+            .unwrap();
+        assert_eq!(second.room_capability_grants, ["file_issue"]);
+        assert_eq!(first.decision_id, second.decision_id);
+    }
+
+    #[test]
+    fn reauthorize_carries_the_chosen_grants_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = key_file(dir.path(), 0o600);
+        let binding = json!({"agent_member_id": "agent-scout-1", "status": "suspended", "activation_policy": "mention", "context_policy": "invocation_only", "memory_scope": "none"});
+        let (port, daemon) = fake_daemon(vec![Some(http(
+            "200 OK",
+            &preview_body_with(json!(["room_post"]), Some(binding)),
+        ))]);
+        let broker = broker(port, &key);
+        let preview = broker.preview("room", "scout").unwrap();
+        assert_eq!(preview.mode, ConsentMode::Reauthorize);
+        assert_eq!(preview.grantable_capabilities, ["room_post"]);
+        let frozen = broker
+            .begin_confirm(
+                &preview.consent_id,
+                None,
+                Some(vec!["room_post".to_string()]),
+            )
+            .unwrap();
+        let Intent::Reauthorize { body, .. } = frozen.intent() else {
+            panic!("reauthorize intent");
+        };
+        assert_eq!(body["room_capability_grants"], json!(["room_post"]));
+        assert_eq!(body["activation_policy"], "mention");
+        assert_eq!(
+            frozen.dialog_text().1,
+            format!(
+                "Room: room\nPackage: scout\nAgent id: agent-scout-1\nOwner: member-owner\nActivation: when @mentioned (mention)\nCapabilities: read\nGrants: room_post\nDigest: {DIGEST}"
+            )
+        );
+        daemon.join().unwrap();
     }
 
     #[test]
@@ -1555,9 +1998,13 @@ mod tests {
         ]);
         let broker = broker(port, &key);
         let preview = broker.preview("room", "scout").unwrap();
-        let frozen = broker.begin_confirm(&preview.consent_id, None).unwrap();
+        let frozen = broker
+            .begin_confirm(&preview.consent_id, None, None)
+            .unwrap();
         assert_eq!(
-            broker.begin_confirm(&preview.consent_id, None).unwrap_err(),
+            broker
+                .begin_confirm(&preview.consent_id, None, None)
+                .unwrap_err(),
             "consent_in_progress"
         );
         let frozen2 = broker
@@ -1587,7 +2034,9 @@ mod tests {
         assert!(uuid::Uuid::parse_str(body["decision_id"].as_str().unwrap()).is_ok());
         // Consumed: a second authorize of the same consent cannot be sent.
         assert_eq!(
-            broker.begin_confirm(&preview.consent_id, None).unwrap_err(),
+            broker
+                .begin_confirm(&preview.consent_id, None, None)
+                .unwrap_err(),
             "consent_expired"
         );
     }
@@ -1611,7 +2060,7 @@ mod tests {
         );
         // The page's choice is adopted before the dialog, which names it ...
         let frozen = broker
-            .begin_confirm(&preview.consent_id, Some(Activation::Mention))
+            .begin_confirm(&preview.consent_id, Some(Activation::Mention), None)
             .unwrap();
         assert_eq!(frozen.activation_policy, Activation::Mention);
         let (_, message, _) = frozen.dialog_text();
@@ -1675,7 +2124,9 @@ mod tests {
         let broker = broker(port, &key);
         let preview = broker.preview("room", "scout").unwrap();
         assert!(parse_activation_arg(Some("always")).is_err());
-        let frozen = broker.begin_confirm(&preview.consent_id, None).unwrap();
+        let frozen = broker
+            .begin_confirm(&preview.consent_id, None, None)
+            .unwrap();
         assert_eq!(frozen.activation_policy, Activation::ExplicitOnly);
         assert_eq!(daemon.join().unwrap().len(), 1);
     }
@@ -1695,7 +2146,9 @@ mod tests {
         assert_eq!(preview.mode, ConsentMode::Reauthorize);
         assert_eq!(preview.activation_policy, Activation::TaskAndThread);
         // Without a page choice the binding's own policy is what is re-pinned.
-        let frozen = broker.begin_confirm(&preview.consent_id, None).unwrap();
+        let frozen = broker
+            .begin_confirm(&preview.consent_id, None, None)
+            .unwrap();
         assert_eq!(frozen.activation_policy, Activation::TaskAndThread);
         let Intent::Reauthorize { body, .. } = frozen.intent() else {
             panic!("reauthorize intent");
@@ -1738,10 +2191,10 @@ mod tests {
         ]);
         let broker = broker(port, &key);
         let a = broker.preview("room", "scout").unwrap();
-        broker.begin_confirm(&a.consent_id, None).unwrap();
+        broker.begin_confirm(&a.consent_id, None, None).unwrap();
         assert_eq!(broker.finish_confirm(&a.consent_id, false).unwrap(), None);
         let b = broker.preview("room", "scout").unwrap();
-        broker.begin_confirm(&b.consent_id, None).unwrap();
+        broker.begin_confirm(&b.consent_id, None, None).unwrap();
         broker.cancel(None); // navigation while the dialog is open
         assert_eq!(
             broker.finish_confirm(&b.consent_id, true).unwrap_err(),
@@ -1750,7 +2203,7 @@ mod tests {
         let c = broker.preview("room", "scout").unwrap();
         broker.cancel(Some(&c.consent_id));
         assert_eq!(
-            broker.begin_confirm(&c.consent_id, None).unwrap_err(),
+            broker.begin_confirm(&c.consent_id, None, None).unwrap_err(),
             "consent_expired"
         );
         // Only the three unprivileged previews ever reached the daemon.
@@ -1774,7 +2227,9 @@ mod tests {
         ]);
         let broker = broker(port, &key);
         let preview = broker.preview("room", "scout").unwrap();
-        broker.begin_confirm(&preview.consent_id, None).unwrap();
+        broker
+            .begin_confirm(&preview.consent_id, None, None)
+            .unwrap();
         let _frozen = broker
             .finish_confirm(&preview.consent_id, true)
             .unwrap()
@@ -1806,7 +2261,9 @@ mod tests {
         let broker = broker(port, &key);
         let preview = broker.preview("room", "scout").unwrap();
         assert_eq!(preview.mode, ConsentMode::Reauthorize);
-        broker.begin_confirm(&preview.consent_id, None).unwrap();
+        broker
+            .begin_confirm(&preview.consent_id, None, None)
+            .unwrap();
         let frozen = broker
             .finish_confirm(&preview.consent_id, true)
             .unwrap()
@@ -1825,7 +2282,7 @@ mod tests {
         // An explicit retry re-confirms and replays the identical decision id
         // with the identical body: naming the same activation is a replay ...
         let retry = broker
-            .begin_confirm(&preview.consent_id, Some(Activation::Mention))
+            .begin_confirm(&preview.consent_id, Some(Activation::Mention), None)
             .unwrap();
         assert_eq!(retry.decision_id, frozen.decision_id);
         assert_eq!(retry, frozen);
@@ -1846,7 +2303,7 @@ mod tests {
         let broker = broker(port, &key);
         let preview = broker.preview("room", "scout").unwrap();
         broker
-            .begin_confirm(&preview.consent_id, Some(Activation::Mention))
+            .begin_confirm(&preview.consent_id, Some(Activation::Mention), None)
             .unwrap();
         broker
             .finish_confirm(&preview.consent_id, true)
@@ -1865,13 +2322,15 @@ mod tests {
         // and the page starts over from a fresh preview.
         assert_eq!(
             broker
-                .begin_confirm(&preview.consent_id, Some(Activation::ExplicitOnly))
+                .begin_confirm(&preview.consent_id, Some(Activation::ExplicitOnly), None)
                 .unwrap_err(),
             "consent_invalidated"
         );
         assert!(broker.pending.lock().entries.is_empty());
         assert_eq!(
-            broker.begin_confirm(&preview.consent_id, None).unwrap_err(),
+            broker
+                .begin_confirm(&preview.consent_id, None, None)
+                .unwrap_err(),
             "consent_expired"
         );
 
@@ -1882,7 +2341,7 @@ mod tests {
         let preview = broker.preview("room", "scout").unwrap();
         daemon.join().unwrap();
         let first = broker
-            .begin_confirm(&preview.consent_id, Some(Activation::TaskAndThread))
+            .begin_confirm(&preview.consent_id, Some(Activation::TaskAndThread), None)
             .unwrap();
         assert_eq!(first.activation_policy, Activation::TaskAndThread);
         // A declined confirmation discards the consent (existing rule) ...
@@ -1893,12 +2352,12 @@ mod tests {
         // ... so test the pre-dispatch change on a seeded Ready consent instead.
         let id = seed_consent(&broker);
         let a = broker
-            .begin_confirm(&id, Some(Activation::Mention))
+            .begin_confirm(&id, Some(Activation::Mention), None)
             .unwrap();
         assert_eq!(a.activation_policy, Activation::Mention);
         broker.pending.lock().entries[0].phase = Phase::Ready; // dialog abandoned natively
         let b = broker
-            .begin_confirm(&id, Some(Activation::ExplicitOnly))
+            .begin_confirm(&id, Some(Activation::ExplicitOnly), None)
             .unwrap();
         assert_eq!(b.activation_policy, Activation::ExplicitOnly);
         assert_eq!(a.decision_id, b.decision_id);
@@ -1937,7 +2396,7 @@ mod tests {
         drop(pending);
         broker.ttl = Duration::ZERO;
         assert_eq!(
-            broker.begin_confirm(&ids[1], None).unwrap_err(),
+            broker.begin_confirm(&ids[1], None, None).unwrap_err(),
             "consent_expired"
         );
     }
@@ -1999,7 +2458,7 @@ mod tests {
         ]);
         let mut broker = broker(port, &key);
         let a = broker.preview("room", "scout").unwrap();
-        broker.begin_confirm(&a.consent_id, None).unwrap();
+        broker.begin_confirm(&a.consent_id, None, None).unwrap();
         // The operator confirms only after the frozen preview expired.
         broker.ttl = Duration::ZERO;
         assert_eq!(
@@ -2014,7 +2473,7 @@ mod tests {
         // A consent stuck in Confirming past the TTL is pruned too.
         broker.ttl = CONSENT_TTL;
         let b = broker.preview("room", "scout").unwrap();
-        broker.begin_confirm(&b.consent_id, None).unwrap();
+        broker.begin_confirm(&b.consent_id, None, None).unwrap();
         broker.ttl = Duration::ZERO;
         broker.prune(&mut broker.pending.lock().entries);
         assert!(
@@ -2076,14 +2535,16 @@ mod tests {
         let broker = broker(port, &key);
         let preview = broker.preview("team.room", "scout").unwrap();
         daemon.join().unwrap();
-        let frozen = broker.begin_confirm(&preview.consent_id, None).unwrap();
+        let frozen = broker
+            .begin_confirm(&preview.consent_id, None, None)
+            .unwrap();
         let (title, message, action) = frozen.dialog_text();
         assert_eq!(action, "Authorize");
         assert_eq!(title, "ScoutOwner: someone-else");
         assert_eq!(
             message,
             format!(
-                "Room: team.room\nPackage: scout\nAgent id: agent-scout-1\nOwner: member-owner\nActivation: only when invoked (explicit_only)\nCapabilities: read, write\nDigest: {DIGEST}"
+                "Room: team.room\nPackage: scout\nAgent id: agent-scout-1\nOwner: member-owner\nActivation: only when invoked (explicit_only)\nCapabilities: read, write\nGrants: none\nDigest: {DIGEST}"
             )
         );
 
@@ -2141,7 +2602,9 @@ mod tests {
         ]);
         let broker = broker(port, &key);
         let preview = broker.preview("room", "scout").unwrap();
-        broker.begin_confirm(&preview.consent_id, None).unwrap();
+        broker
+            .begin_confirm(&preview.consent_id, None, None)
+            .unwrap();
         let frozen = broker
             .finish_confirm(&preview.consent_id, true)
             .unwrap()
@@ -2152,7 +2615,9 @@ mod tests {
         assert_eq!(outcome.code.as_deref(), Some("invalid_reply"));
         // The slot is not stuck in Sending: an explicit retry can re-confirm
         // the same decision.
-        let retry = broker.begin_confirm(&preview.consent_id, None).unwrap();
+        let retry = broker
+            .begin_confirm(&preview.consent_id, None, None)
+            .unwrap();
         assert_eq!(retry.decision_id, frozen.decision_id);
     }
 
@@ -2238,7 +2703,7 @@ mod tests {
             id
         } else {
             let id = seed_consent(broker);
-            broker.begin_confirm(&id, None).unwrap();
+            broker.begin_confirm(&id, None, None).unwrap();
             broker.finish_confirm(&id, true).unwrap().unwrap();
             id
         }
@@ -2422,7 +2887,7 @@ mod tests {
         let (port, listener) = silent_daemon();
         let mut broker = broker(port, &key);
         let id = seed_consent(&broker);
-        broker.begin_confirm(&id, None).unwrap();
+        broker.begin_confirm(&id, None, None).unwrap();
         let ids: Vec<_> = (1..MAX_PENDING)
             .map(|i| broker.begin_revoke("room", &format!("agent-{i}")).unwrap())
             .collect();
@@ -2521,7 +2986,9 @@ mod tests {
         assert_eq!(preview.mode, ConsentMode::Authorize);
         assert_eq!(preview.definition_digest, DIGEST);
         assert!(!serde_json::to_string(&preview).unwrap().contains(KEY));
-        assert!(broker.begin_confirm(&preview.consent_id, None).is_ok());
+        assert!(broker
+            .begin_confirm(&preview.consent_id, None, None)
+            .is_ok());
     }
 
     #[test]
