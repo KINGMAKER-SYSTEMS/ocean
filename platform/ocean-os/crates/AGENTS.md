@@ -200,6 +200,8 @@ The workspace currently contains 32 Rust packages.
 
 ## Verification
 
+- `cargo test -p ocean-agent-sdk --test ids_and_scoping` covers context usage floors, UUID conversions and display, and Longhouse session scope.
+
 - Index parity: compare this table with `cargo metadata --no-deps --format-version=1`.
 - Package logic: run the row's narrow command and the nearest local contract checks.
 - Repo-wide completion: follow `../AGENTS.md`, including compatibility and MSRV lanes when build/dependency contracts change.
@@ -239,3 +241,9 @@ The workspace currently contains 32 Rust packages.
 - Confined grant-only skill snapshot API: `ocean-agent::project_instruction::project_skill_files`
   owns bounded discovery without daemon activation; see `ocean-agent/AGENTS.md`
   and `cargo test --locked -p ocean-agent --lib project_skill`.
+
+- PluginTool wire shape: `ocean-plugin`'s `PluginTool` serializes `input_schema` as the
+  camel-case `inputSchema` key of the JSON-RPC `tools/list` payload and deserializes an
+  absent `inputSchema` to `Value::Null` (serde's `Default` for `Value`); the documented
+  `{}` empty-object schema is applied at the manifest seam by `ToolDecl::into_plugin_tool`.
+  Verify: `cargo test --locked -p ocean-plugin --lib plugin::tests`.

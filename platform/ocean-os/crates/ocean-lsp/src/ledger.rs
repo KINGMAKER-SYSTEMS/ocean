@@ -83,9 +83,13 @@ mod tests {
     use super::*;
 
     fn diag(line: u32, msg: &str) -> Diagnostic {
+        diag_with(line, "error", msg)
+    }
+
+    fn diag_with(line: u32, severity: &'static str, msg: &str) -> Diagnostic {
         Diagnostic {
             line,
-            severity: "error",
+            severity,
             message: msg.into(),
         }
     }
@@ -115,6 +119,92 @@ mod tests {
             strip_location_prefix("expected `:` after field"),
             "expected `:` after field",
             "colons inside a normal message must not be treated as a location"
+        );
+    }
+
+    #[test]
+    fn reset_resurfaces_diagnostics_for_that_path_only() {
+        let mut ledger = DiagnosticsLedger::new();
+        let a = Path::new("/w/a.rs");
+        let b = Path::new("/w/b.rs");
+        assert_eq!(
+            ledger.reduce(a, &[diag(3, "cannot find value `x`")]).len(),
+            1
+        );
+        assert_eq!(ledger.reduce(b, &[diag(1, "mismatched types")]).len(), 1);
+        // Both files are now fully seen; repeats are suppressed.
+        assert!(ledger
+            .reduce(a, &[diag(3, "cannot find value `x`")])
+            .is_empty());
+        assert!(ledger.reduce(b, &[diag(1, "mismatched types")]).is_empty());
+        // After reset(A), A's diagnostic resurfaces but B stays suppressed.
+        ledger.reset(a);
+        assert_eq!(
+            ledger.reduce(a, &[diag(3, "cannot find value `x`")]).len(),
+            1,
+            "reset(A) must forget A's history"
+        );
+        assert!(
+            ledger.reduce(b, &[diag(1, "mismatched types")]).is_empty(),
+            "reset(A) must not clear path B"
+        );
+    }
+
+    #[test]
+    fn same_message_on_another_file_is_new() {
+        let mut ledger = DiagnosticsLedger::new();
+        let a = Path::new("/w/a.rs");
+        let b = Path::new("/w/b.rs");
+        assert_eq!(ledger.reduce(a, &[diag(3, "unused variable")]).len(), 1);
+        let on_b = ledger.reduce(b, &[diag(3, "unused variable")]);
+        assert_eq!(on_b.len(), 1, "per-path ledgers must be independent");
+    }
+
+    #[test]
+    fn severity_distinguishes_identity() {
+        let mut ledger = DiagnosticsLedger::new();
+        let path = Path::new("/w/main.rs");
+        assert_eq!(
+            ledger
+                .reduce(path, &[diag_with(3, "error", "unused variable")])
+                .len(),
+            1
+        );
+        let warned = ledger.reduce(path, &[diag_with(3, "warning", "unused variable")]);
+        assert_eq!(
+            warned.len(),
+            1,
+            "same message at a different severity is a new problem"
+        );
+        assert!(ledger
+            .reduce(path, &[diag_with(4, "warning", "unused variable")])
+            .is_empty());
+    }
+
+    #[test]
+    fn duplicates_within_one_reduce_collapse() {
+        let mut ledger = DiagnosticsLedger::new();
+        let path = Path::new("/w/main.rs");
+        let out = ledger.reduce(
+            path,
+            &[diag(3, "unused variable"), diag(3, "unused variable")],
+        );
+        assert_eq!(out.len(), 1, "identical diagnostics in one call collapse");
+        assert!(ledger
+            .reduce(path, &[diag(3, "unused variable")])
+            .is_empty());
+    }
+
+    #[test]
+    fn shifted_location_prefix_counts_as_one() {
+        let mut ledger = DiagnosticsLedger::new();
+        let path = Path::new("/w/main.rs");
+        let first = ledger.reduce(path, &[diag(3, "src/main.rs:3:10: unused variable")]);
+        assert_eq!(first.len(), 1);
+        let shifted = ledger.reduce(path, &[diag(9, "src/main.rs:9:2: unused variable")]);
+        assert!(
+            shifted.is_empty(),
+            "only the line:col prefix differs → the same problem"
         );
     }
 }
