@@ -89,6 +89,14 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   credential and stores a valid optional label as a backup account. ChatGPT
   plan OAuth does not accept backup labels; reject invalid requests before
   starting the browser flow.
+- While a turn runs, Enter steers it through `POST /v1/agent/sessions/{id}/steer`
+  and Alt+Enter or Tab queues a follow-up. An accepted steer adds a pending
+  `↳ steering: <text>` line keyed by the daemon's `steer_id`. When steering is
+  unavailable (older daemon, no open turn, full inbox, transport failure) the
+  text joins the follow-up queue, or runs at once if the turn already ended. A
+  refused or oversized steer goes back to the composer. Results for a session
+  or binding generation the view no longer holds are dropped. Verify with
+  `cargo test --locked -p ocean-tui steer`.
 - Text Ocean writes into the transcript itself (`/help`, `/beam`, an
   unknown-command hint, a send-failure notice) is `Turn::Notice`. It renders
   like assistant text but is not a model reply: `/copy` skips it and streamed
