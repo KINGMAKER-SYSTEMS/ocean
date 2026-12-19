@@ -642,6 +642,28 @@ claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)
         );
     }
 
+    #[test]
+    fn antigravity_parses_gemini_helium_effort_rows() {
+        // The helium tier has no `-4-` in its ids; `agy` still lists one
+        // TAB-separated row per effort.
+        let output = "\
+gemini-helium-low\tGemini Helium (Low)
+gemini-helium-medium\tGemini Helium (Medium)
+gemini-helium-high\tGemini Helium (High)
+gemini-helium-xhigh\tGemini Helium (XHigh)
+";
+        let expected = [
+            ("gemini-helium-low", "Gemini Helium (Low)"),
+            ("gemini-helium-medium", "Gemini Helium (Medium)"),
+            ("gemini-helium-high", "Gemini Helium (High)"),
+            ("gemini-helium-xhigh", "Gemini Helium (XHigh)"),
+        ];
+        assert_eq!(
+            parse_antigravity_models(output),
+            expected.map(|(id, label)| (id.to_owned(), label.to_owned()))
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn antigravity_model_listing_is_gated_and_cached() {

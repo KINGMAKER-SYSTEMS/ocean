@@ -580,6 +580,34 @@ mod tests {
     use serde_json::{json, Value};
     use tokio::sync::mpsc;
 
+    #[test]
+    fn display_name_prefers_label_and_falls_back_to_id() {
+        let labeled: ModelInfo =
+            serde_json::from_value(json!({"id": "gpt-5", "label": "GPT-5"})).unwrap();
+        let unlabeled: ModelInfo = serde_json::from_value(json!({"id": "gpt-5"})).unwrap();
+
+        assert_eq!(labeled.display_name(), "GPT-5");
+        assert_eq!(unlabeled.display_name(), "gpt-5");
+    }
+
+    #[test]
+    fn display_name_appends_provider_unless_already_present_ignoring_case() {
+        let labeled: ModelInfo = serde_json::from_value(json!({
+            "id": "gpt-5", "label": "GPT-5", "provider": "openai"
+        }))
+        .unwrap();
+        let embedded: ModelInfo = serde_json::from_value(json!({
+            "id": "claude", "label": "Claude (Anthropic)", "provider": "anthropic"
+        }))
+        .unwrap();
+        let unlabeled: ModelInfo =
+            serde_json::from_value(json!({"id": "gpt-5", "provider": "openai"})).unwrap();
+
+        assert_eq!(labeled.display_name(), "GPT-5 · openai");
+        assert_eq!(embedded.display_name(), "Claude (Anthropic)");
+        assert_eq!(unlabeled.display_name(), "gpt-5 · openai");
+    }
+
     struct FakeDaemon {
         client: DaemonClient,
         requests: mpsc::UnboundedReceiver<(Method, Uri, bytes::Bytes)>,
