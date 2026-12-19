@@ -3465,7 +3465,7 @@ impl App {
                             let chunks = dictation_text_chunks(text);
                             if chunks.is_empty() {
                                 self.active_dictation_id = None;
-                                self.set_notice("no speech heard — try again".into());
+                                self.set_notice("didn't catch that".into());
                                 follow_up = Some(Action::DictationCancel { id: *id });
                             } else {
                                 let tx = self.actions_tx.clone();

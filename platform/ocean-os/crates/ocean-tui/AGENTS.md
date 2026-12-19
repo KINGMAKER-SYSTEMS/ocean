@@ -447,7 +447,10 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   typing in every terminal. Esc cancels an active capture or transcription.
   The Kitty keyboard disambiguation protocol remains enabled where supported so
   modifier chords arrive distinctly.
-  macOS capture is a bounded 30s mono WAV path in `shell/dictation.rs`; other
+  macOS capture is a bounded mono WAV path in `shell/dictation.rs` (default
+  300s / 5m, configurable via `OCEAN_DICTATION_MAX_SECS`, preserving captured
+  audio when the cap is hit and rejecting too-short/empty/near-silent captures
+  with `"didn't catch that"`); other
   platforms fail visibly without audio build dependencies. The live RMS history
   replaces the prompt box with a btop-style meter, while the draft/cursor remain
   untouched. `/v1/voice/stt` returns one final transcript, so word-by-word paint
