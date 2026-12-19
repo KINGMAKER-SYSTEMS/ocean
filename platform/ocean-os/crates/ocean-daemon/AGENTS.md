@@ -1295,6 +1295,8 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
 - `cargo test -p ocean-daemon bus::tests::`
 - `cargo test -p ocean-daemon fulfillment -- --nocapture`
 - `cargo test -p ocean-daemon cors::tests:: -- --nocapture`
+  covers `BrowserOrigins::trusts` directly for built-in origins, lookalike
+  hosts, and case-insensitive operator allowlist entries.
 - `cargo test -p ocean-daemon host_guard:: --locked -- --test-threads=1`
 - `cargo test -p ocean-daemon cross_site_write:: --locked -- --test-threads=1`
 - `cargo test -p ocean-daemon startup::tests::allowed_hosts_ --locked -- --test-threads=1`
