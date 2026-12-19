@@ -15586,6 +15586,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn confirm_answer_y_posts_event_and_settles_card() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind confirm answer server");
+        let address = listener.local_addr().expect("confirm answer address");
+        let session_id = AgentSessionId(uuid::Uuid::from_u128(0x1745));
+        let component_id = "cmp-confirm-answer".to_string();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept confirm");
+            let captured = read_json_request(&mut socket).await;
+            socket
+                .write_all(http_json("200 OK", r#"{"status":"delivered"}"#).as_bytes())
+                .await
+                .expect("write 200");
+            captured
+        });
+
+        let mut app = offline_app();
+        app.session_id = Some(session_id);
+        app.client = DaemonClient::new(&format!("http://{address}")).expect("client");
+        app.dispatch(Action::AgentEvent(Box::new(
+            AgentTurnEvent::ComponentRender {
+                session_id,
+                component_id: component_id.clone(),
+                kind: "confirm".into(),
+                props: serde_json::json!({ "body": "land the branch" }),
+                replace: true,
+            },
+        )));
+
+        let action = app
+            .chat
+            .handle_key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('y'),
+                crossterm::event::KeyModifiers::NONE,
+            ))
+            .expect("Y answers the confirm");
+        assert!(
+            matches!(&action, Action::ComponentConfirm { component_id: id, confirmed: true } if *id == component_id),
+            "{action:?}"
+        );
+        app.dispatch(action);
+
+        let (request_line, body) = server.await.expect("confirm server finished");
+        assert_eq!(request_line, "POST /v1/component/event HTTP/1.1");
+        assert_eq!(
+            body,
+            crate::shell::client::confirm_component_event_body(session_id, &component_id, true)
+        );
+
+        let result = recv_confirm(&mut app).await;
+        assert!(
+            matches!(
+                &result,
+                Action::ComponentConfirmResult { result: Ok(()), .. }
+            ),
+            "{result:?}"
+        );
+        app.dispatch(result);
+
+        let screen = render_app_to_string(&mut app, 120, 40);
+        let settled = format!("{} Confirmed", crate::shell::theme::g("✓", "+"));
+        assert!(screen.contains(&settled), "{screen}");
+        let next = app.chat.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('n'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(
+            !matches!(next, Some(Action::ComponentConfirm { .. })),
+            "{next:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn confirm_dispatch_without_session_reports_no_bound_session() {
         let mut app = offline_app();
         assert!(app.session_id.is_none());
