@@ -232,6 +232,21 @@ impl std::error::Error for HistorySearchCapacityError {}
 /// Persisted session-model configuration used by daemon selection and config
 /// projection. `config_revision > 0` proves at least one explicit config RPC
 /// mutation; revision zero covers both inherited new sessions and legacy files.
+/// Default `client_type` stamped on newly created sessions when the caller
+/// omits `client_type` (one-shot runs and headless API turns). Kept out of
+/// `system_prompt::surface_flag` and `append_client_type_from` so prompts
+/// and tool policy stay identical to an omitted client type.
+pub const HEADLESS_CLIENT_TYPE: &str = "headless";
+
+/// Normalize an optional `client_type` for a newly created session, falling
+/// back to [`HEADLESS_CLIENT_TYPE`] when absent or blank.
+pub fn resolve_new_session_client_type(client_type: Option<String>) -> String {
+    match client_type {
+        Some(value) if !value.trim().is_empty() => value,
+        _ => HEADLESS_CLIENT_TYPE.to_string(),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionModelConfig {
     pub model: String,
@@ -2600,7 +2615,7 @@ impl AgentRuntime {
         );
         let mut session = session::Session::new_with_route(lease.id, String::new(), String::new());
         session.bind_workspace(Path::new(cwd));
-        session.client_type = client_type;
+        session.client_type = Some(resolve_new_session_client_type(client_type));
         self.admit_provenanced_turn(session, request_id, prompt, None, None, false, origin)?;
         *lease.admitted_request.lock().unwrap() = Some(request_id);
         Ok(())
@@ -3194,8 +3209,10 @@ impl AgentRuntime {
     /// not adopt an existing session that happens to share a workspace. The
     /// surface owns the returned `session_id` and threads it onto every turn.
     ///
-    /// `client_type`, when supplied, is recorded on the session so the first
-    /// turn's surface profile is correct even if that turn omits it.
+    /// `client_type`, when supplied and non-blank, is recorded on the session
+    /// so the first turn's surface profile is correct even if that turn omits
+    /// it. When omitted or blank, new sessions are tagged `"headless"` so
+    /// `None` remains reserved for legacy session files.
     pub fn create_session(
         &self,
         cwd: &str,
@@ -3241,9 +3258,7 @@ impl AgentRuntime {
             session.set_model(model, provider);
         }
         session.bind_workspace(Path::new(cwd));
-        if client_type.is_some() {
-            session.client_type = client_type.clone();
-        }
+        session.client_type = Some(resolve_new_session_client_type(client_type));
         session::save(&self.config_dir, &session)?;
         Ok((session.id, cwd.to_string(), session.client_type))
     }
@@ -3308,33 +3323,37 @@ impl AgentRuntime {
         // exactly the reroute signal. An ordinary creating turn, and every
         // resumed turn, keeps today's behavior: inherit the effective
         // snapshot's route / keep the stored pin untouched.
-        let mut session = match session::load_resumable(&self.config_dir, session_id)? {
-            Some(existing) => existing,
-            None if !supplied || req.create_if_missing => match control.requested_model.clone() {
-                Some(requested) => session::Session::new_with_route(
-                    session_id,
-                    requested,
-                    requested_provider_route(snapshot, &control),
-                ),
-                // Ordinary creation still pins the ROUTE (selection provider),
-                // never the wire model's protocol provider — a claude-code
-                // OAuth selection must persist `provider = "claude-code"`, not
-                // the Anthropic protocol id its wire model carries. This write
-                // happens BEFORE the provider call (accepted-user checkpoint),
-                // so it is the pin a pre-stream failover leaves behind.
-                None => session::Session::new_with_route(
-                    session_id,
-                    snapshot.model.id.clone(),
-                    snapshot
-                        .provider_config
-                        .selection
-                        .provider
-                        .as_str()
-                        .to_string(),
-                ),
-            },
-            None => anyhow::bail!("session not found: {session_id}"),
-        };
+        let (mut session, created_new) =
+            match session::load_resumable(&self.config_dir, session_id)? {
+                Some(existing) => (existing, false),
+                None if !supplied || req.create_if_missing => {
+                    let fresh = match control.requested_model.clone() {
+                        Some(requested) => session::Session::new_with_route(
+                            session_id,
+                            requested,
+                            requested_provider_route(snapshot, &control),
+                        ),
+                        // Ordinary creation still pins the ROUTE (selection provider),
+                        // never the wire model's protocol provider — a claude-code
+                        // OAuth selection must persist `provider = "claude-code"`, not
+                        // the Anthropic protocol id its wire model carries. This write
+                        // happens BEFORE the provider call (accepted-user checkpoint),
+                        // so it is the pin a pre-stream failover leaves behind.
+                        None => session::Session::new_with_route(
+                            session_id,
+                            snapshot.model.id.clone(),
+                            snapshot
+                                .provider_config
+                                .selection
+                                .provider
+                                .as_str()
+                                .to_string(),
+                        ),
+                    };
+                    (fresh, true)
+                }
+                None => anyhow::bail!("session not found: {session_id}"),
+            };
         Self::initialize_admitted_route(&mut session, &control, snapshot);
         // The daemon's DurableTurnGuard already wrote this marker under the
         // session lease. This in-runtime re-mark only fills a markerless
@@ -3351,6 +3370,15 @@ impl AgentRuntime {
             );
         }
         session.bind_workspace(Path::new(&req.cwd));
+        if created_new {
+            session.client_type = Some(resolve_new_session_client_type(req.client_type.clone()));
+        } else if let Some(ct) = req
+            .client_type
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            session.client_type = Some(ct.to_string());
+        }
 
         // Record what ACTUALLY ran in the separate effective fields, and any
         // failover reroute, so `GET /v1/sessions/{id}` reports the reroute.
@@ -3505,36 +3533,40 @@ impl AgentRuntime {
         // exactly the reroute signal. An ordinary creating turn, and every
         // resumed turn, keeps today's behavior: inherit the effective
         // snapshot's route / keep the stored pin untouched.
-        let mut session = match session::load_resumable(&self.config_dir, session_id)? {
-            Some(existing) => existing,
-            None if !supplied || req.create_if_missing => match control.requested_model.clone() {
-                Some(requested) => session::Session::new_with_route(
-                    session_id,
-                    requested,
-                    requested_provider_route(snapshot, &control),
-                ),
-                // Ordinary creation still pins the ROUTE (selection provider),
-                // never the wire model's protocol provider — a claude-code
-                // OAuth selection must persist `provider = "claude-code"`, not
-                // the Anthropic protocol id its wire model carries. This write
-                // happens BEFORE the provider call (accepted-user checkpoint),
-                // so it is the pin a pre-stream failover leaves behind.
-                None => session::Session::new_with_route(
-                    session_id,
-                    snapshot.model.id.clone(),
-                    snapshot
-                        .provider_config
-                        .selection
-                        .provider
-                        .as_str()
-                        .to_string(),
-                ),
-            },
-            None => anyhow::bail!(
-                "session not found: {session_id} (resume requires an existing session; \
+        let (mut session, created_new) =
+            match session::load_resumable(&self.config_dir, session_id)? {
+                Some(existing) => (existing, false),
+                None if !supplied || req.create_if_missing => {
+                    let fresh = match control.requested_model.clone() {
+                        Some(requested) => session::Session::new_with_route(
+                            session_id,
+                            requested,
+                            requested_provider_route(snapshot, &control),
+                        ),
+                        // Ordinary creation still pins the ROUTE (selection provider),
+                        // never the wire model's protocol provider — a claude-code
+                        // OAuth selection must persist `provider = "claude-code"`, not
+                        // the Anthropic protocol id its wire model carries. This write
+                        // happens BEFORE the provider call (accepted-user checkpoint),
+                        // so it is the pin a pre-stream failover leaves behind.
+                        None => session::Session::new_with_route(
+                            session_id,
+                            snapshot.model.id.clone(),
+                            snapshot
+                                .provider_config
+                                .selection
+                                .provider
+                                .as_str()
+                                .to_string(),
+                        ),
+                    };
+                    (fresh, true)
+                }
+                None => anyhow::bail!(
+                    "session not found: {session_id} (resume requires an existing session; \
                  pass create_if_missing to start a new one with this id)"
-            ),
-        };
+                ),
+            };
         Self::initialize_admitted_route(&mut session, &control, snapshot);
         // The daemon's DurableTurnGuard already wrote this marker under the
         // session lease. This in-runtime re-mark only fills a markerless
@@ -3579,14 +3611,23 @@ impl AgentRuntime {
         // Surface identity (Fixes 1–3). The session remembers the surface it
         // was last steered from. Detect a switch (for example, from the desktop
         // Surface to the Chrome extension) so the agent is told, then record
-        // the new surface on the session for next turn / resume.
+        // the new surface on the session for next turn / resume. New sessions
+        // that omit `client_type` are tagged `"headless"` so `None` stays
+        // reserved for legacy session files.
         let prev_surface = session.client_type.clone();
-        let surface_switched = match (prev_surface.as_deref(), req.client_type.as_deref()) {
-            (Some(old), Some(new)) => old != new,
-            _ => false,
-        };
-        if req.client_type.is_some() {
-            session.client_type = req.client_type.clone();
+        let explicit_client_type = req
+            .client_type
+            .as_deref()
+            .filter(|value| !value.trim().is_empty());
+        let surface_switched = matches!(
+            (prev_surface.as_deref(), explicit_client_type),
+            (Some(old), Some(new))
+                if old != new && (old != HEADLESS_CLIENT_TYPE || !session.messages.is_empty())
+        );
+        if created_new {
+            session.client_type = Some(resolve_new_session_client_type(req.client_type.clone()));
+        } else if let Some(ct) = explicit_client_type {
+            session.client_type = Some(ct.to_string());
         }
         let native_cli = snapshot.model.api == "native-cli";
         let checkpoint_tools = !native_cli
@@ -12051,9 +12092,29 @@ done
         assert_eq!(runtime.list_sessions(None).unwrap().len(), 1);
 
         // Each create mints a fresh id (matches the implicit create-on-turn path).
-        let (id2, _, _) = runtime.create_session(".", None).unwrap();
+        // Omitting `client_type` tags the new session `"headless"` rather than `None`.
+        let (id2, _, ct2) = runtime.create_session(".", None).unwrap();
         assert_ne!(id, id2);
-        assert_eq!(runtime.list_sessions(None).unwrap().len(), 2);
+        assert_eq!(ct2.as_deref(), Some("headless"));
+        assert_eq!(
+            runtime.session_detail(id2).unwrap().client_type.as_deref(),
+            Some("headless")
+        );
+        // Blank `client_type` also falls back to `"headless"`, while `"factory"`
+        // is preserved verbatim.
+        let (id3, _, ct3) = runtime.create_session(".", Some("   ".into())).unwrap();
+        assert_eq!(ct3.as_deref(), Some("headless"));
+        assert_eq!(
+            runtime.session_detail(id3).unwrap().client_type.as_deref(),
+            Some("headless")
+        );
+        let (id4, _, ct4) = runtime.create_session(".", Some("factory".into())).unwrap();
+        assert_eq!(ct4.as_deref(), Some("factory"));
+        assert_eq!(
+            runtime.session_detail(id4).unwrap().client_type.as_deref(),
+            Some("factory")
+        );
+        assert_eq!(runtime.list_sessions(None).unwrap().len(), 4);
 
         // An empty cwd has nothing to bind to and is rejected.
         assert!(runtime.create_session("   ", None).is_err());

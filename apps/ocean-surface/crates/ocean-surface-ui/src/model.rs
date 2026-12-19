@@ -93,3 +93,60 @@ impl Turn {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `Turn::user` renders as the user's own message: no daemon turn id, a
+    /// `User` role, and exactly one text block carrying the typed input.
+    #[test]
+    fn user_turn_is_user_role_with_single_text_block() {
+        let turn = Turn::user("hi");
+        assert_eq!(turn.role, Role::User);
+        assert_eq!(turn.turn_id, None);
+        match turn.blocks.as_slice() {
+            [Block::Text(text)] => assert_eq!(text, "hi"),
+            other => panic!("expected one text block, got {other:?}"),
+        }
+    }
+
+    /// `Turn::assistant` opens an assistant turn under the daemon's id: the id
+    /// is kept and the turn starts empty — blocks arrive over the event stream.
+    #[test]
+    fn assistant_turn_keeps_id_and_starts_empty() {
+        let turn = Turn::assistant("turn-7".to_string());
+        assert_eq!(turn.role, Role::Assistant);
+        assert_eq!(turn.turn_id.as_deref(), Some("turn-7"));
+        assert!(turn.blocks.is_empty());
+    }
+
+    /// `Turn::system` surfaces daemon status as an assistant-authored note:
+    /// no turn id, one text block, so it renders like a spoken line.
+    #[test]
+    fn system_turn_is_assistant_role_with_single_text_block() {
+        let turn = Turn::system("note");
+        assert_eq!(turn.role, Role::Assistant);
+        assert_eq!(turn.turn_id, None);
+        match turn.blocks.as_slice() {
+            [Block::Text(text)] => assert_eq!(text, "note"),
+            other => panic!("expected one text block, got {other:?}"),
+        }
+    }
+
+    /// `ComponentPlacement` defaults to inline (so every existing render is
+    /// unchanged) and speaks the lowercase wire form `props.placement` uses.
+    #[test]
+    fn component_placement_defaults_to_inline_lowercase_wire_form() {
+        assert_eq!(ComponentPlacement::default(), ComponentPlacement::Inline);
+        assert_eq!(
+            serde_json::to_string(&ComponentPlacement::default()).expect("serialize placement"),
+            "\"inline\""
+        );
+        assert_eq!(
+            serde_json::from_str::<ComponentPlacement>("\"pinned\"")
+                .expect("deserialize placement"),
+            ComponentPlacement::Pinned
+        );
+    }
+}
