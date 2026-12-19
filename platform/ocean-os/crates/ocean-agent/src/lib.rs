@@ -253,6 +253,11 @@ pub struct SessionModelConfig {
     pub provider: String,
     pub config_revision: u64,
     pub client_type: Option<String>,
+    /// Persisted display title (`None` when the session is untitled).
+    pub title: Option<String>,
+    /// Provenance of `title`: `auto` when derived from a turn prompt, `user`
+    /// when set explicitly. `None` when the session has no title yet.
+    pub title_source: Option<TitleSource>,
 }
 
 impl SessionModelConfig {
@@ -262,6 +267,8 @@ impl SessionModelConfig {
             provider: session.provider,
             config_revision: session.config_revision,
             client_type: session.client_type,
+            title: session.title,
+            title_source: session.title_source,
         }
     }
 
@@ -2480,6 +2487,27 @@ impl AgentRuntime {
         session.set_model(model, provider);
         session::save(&self.config_dir, &session)?;
         Ok(Some(session::session_detail(session)))
+    }
+
+    /// Set a persisted session's user-authored display title (session-config
+    /// RPC v1, `PATCH /v1/agent/sessions/{id}/config`). Load-mutate-persist
+    /// under the same per-session lock as the run path, so a concurrent turn's
+    /// load→run→save can never clobber the title (or vice versa). Marks the
+    /// stored title [`session::TitleSource::User`] so automatic titling never
+    /// replaces it. Returns `Ok(false)` when no such session exists — the
+    /// caller maps that to 404.
+    pub fn set_session_title_with_lease(
+        &self,
+        lease: &SessionOperationLease,
+        title: &str,
+    ) -> anyhow::Result<bool> {
+        let id = lease.id;
+        let Some(mut session) = session::load_resumable(&self.config_dir, id)? else {
+            return Ok(false);
+        };
+        session.set_user_title(title);
+        session::save(&self.config_dir, &session)?;
+        Ok(true)
     }
 
     /// Read the authoritative public session projection under the same mutation
@@ -12101,6 +12129,8 @@ done
             provider: "fake".into(),
             config_revision,
             client_type: Some("test".into()),
+            title: None,
+            title_source: None,
         };
 
         assert!(config(1).is_session_pinned("fake-ok"));
@@ -12117,6 +12147,8 @@ done
                 provider: route.provider.clone(),
                 config_revision: 1,
                 client_type: None,
+                title: None,
+                title_source: None,
             };
             assert_eq!(config.model_spec(), route.id);
             let selection = ocean_providers::resolve_model_selection(&ProviderEnv {
