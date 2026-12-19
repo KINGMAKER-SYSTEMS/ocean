@@ -835,4 +835,44 @@ mod tests {
             assert_eq!(split_host(invalid), None, "authority={invalid:?}");
         }
     }
+
+    fn split(authority: &str) -> Option<(String, bool)> {
+        split_host(authority)
+    }
+
+    #[test]
+    fn split_host_accepts_names_ipv4_and_bracketed_ipv6() {
+        let some = |h: &str, ip: bool| Some((h.to_string(), ip));
+        assert_eq!(split("localhost"), some("localhost", false));
+        assert_eq!(split("localhost:80"), some("localhost", false));
+        assert_eq!(split("127.0.0.1:8080"), some("127.0.0.1", true));
+        assert_eq!(split("127.0.0.1"), some("127.0.0.1", true));
+        assert_eq!(split("[::1]"), some("::1", true));
+        assert_eq!(split("[::1]:80"), some("::1", true));
+        assert_eq!(split("example.com."), some("example.com", false));
+        assert_eq!(split("example.com.:80"), some("example.com", false));
+        // A dotted name that is not a valid IPv4 literal stays a name.
+        assert_eq!(split("999.1.1.1"), some("999.1.1.1", false));
+    }
+
+    #[test]
+    fn split_host_rejects_malformed_authorities() {
+        for bad in [
+            "[nothost]",
+            "[::1]x",
+            "[::1]:",
+            "[::1]:8a",
+            "host:",
+            "host:8a",
+            ".",
+            ":80",
+            "a/b",
+            "a?b",
+            "a#b",
+            "a b",
+            "",
+        ] {
+            assert_eq!(split(bad), None, "{bad:?} must be rejected");
+        }
+    }
 }
