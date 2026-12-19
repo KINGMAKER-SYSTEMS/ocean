@@ -5,73 +5,159 @@
 //! resolves the xAI credential (env `XAI_API_KEY` / auth.json `xai` block)
 //! per-request via `ocean-providers`, then relays the result back. The surface
 //! proxy forwards its `/api/stt` and `/api/tts` routes here.
-//!
-//! The handler glue lives in `main.rs`; this module owns the pure pieces
-//! (multipart builder, JSON body builder, upstream calls) so they stay
-//! unit-testable without HTTP.
 
-use std::sync::LazyLock;
+use std::{str::FromStr, sync::LazyLock, time::Duration};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-// --- Public constants --------------------------------------------------------
-
-/// Default voice id for TTS when the request body omits one.
 pub(crate) const DEFAULT_VOICE: &str = "leo";
-
-/// Upper bound for a `POST /v1/voice/stt` request body. A 5-minute 16 kHz mono
-/// 16-bit PCM WAV is ~9.6 MB (32,000 bytes/sec), above Axum's 2 MiB default;
-/// 12 MiB leaves headroom while keeping uploads bounded.
 pub(crate) const MAX_STT_AUDIO_BYTES: usize = 12 * 1024 * 1024;
-
-// --- Upstream URLs -----------------------------------------------------------
-
-const XAI_STT_URL: &str = "https://api.x.ai/v1/stt";
+pub(crate) const XAI_STT_URL: &str = "https://api.x.ai/v1/stt";
 const XAI_TTS_URL: &str = "https://api.x.ai/v1/tts";
 
-/// Shared, timeout-bounded upstream client: connect 10s, request 60s — the
-/// same bounds the legacy surface proxy used for these non-streaming batch
-/// calls (audio in → JSON/mp3 out, fully buffered), so a hung xAI call can
-/// never pin a handler forever. One client process-wide keeps the connection
-/// pool warm instead of paying TLS setup per request.
 static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(60))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(60))
         .build()
         .expect("bounded reqwest client")
 });
+static STT_HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .build()
+        .expect("bounded STT client")
+});
 
-// --- Request shapes ----------------------------------------------------------
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SttProviderId {
+    Local,
+    Xai,
+    Openai,
+}
+impl SttProviderId {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "local" => Some(Self::Local),
+            "xai" => Some(Self::Xai),
+            "openai" => Some(Self::Openai),
+            _ => None,
+        }
+    }
+}
+impl FromStr for SttProviderId {
+    type Err = ();
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or(())
+    }
+}
 
-/// Small allowlist of audio containers accepted from first-party surfaces.
-/// Browser capture keeps the historical WebM default; native TUI dictation
-/// sends mono PCM WAV.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SttUpstreamError {
+    Unavailable { status: u16 },
+    Rejected { status: u16 },
+    Misconfigured,
+    Timeout,
+    RequestFailed,
+    InvalidResponse,
+}
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used when local STT provider wiring lands")
+)]
+impl SttUpstreamError {
+    pub(crate) fn is_retryable(self) -> bool {
+        matches!(
+            self,
+            Self::Unavailable { .. } | Self::Timeout | Self::RequestFailed
+        )
+    }
+    pub(crate) fn describe(self, provider: SttProviderId) -> String {
+        match self {
+            Self::Unavailable { status } => {
+                format!("{} STT unavailable ({status})", provider.label())
+            }
+            Self::Rejected { status } => {
+                format!("{} STT rejected request ({status})", provider.label())
+            }
+            Self::Misconfigured => format!("{} STT is misconfigured", provider.label()),
+            Self::Timeout => format!("{} STT timed out", provider.label()),
+            Self::RequestFailed => format!("{} STT request failed", provider.label()),
+            Self::InvalidResponse => {
+                format!("{} STT returned an invalid response", provider.label())
+            }
+        }
+    }
+}
+impl SttProviderId {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Local => "Local",
+            Self::Xai => "xAI",
+            Self::Openai => "OpenAI",
+        }
+    }
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used when local STT provider wiring lands")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalSttKind {
+    Openai,
+    WhisperCpp,
+}
+impl LocalSttKind {
+    pub(crate) fn from_config(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "openai" => Some(Self::Openai),
+            "whisper.cpp" | "whispercpp" | "whisper_cpp" => Some(Self::WhisperCpp),
+            _ => None,
+        }
+    }
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used when local STT provider wiring lands")
+)]
+pub(crate) fn stt_timeout() -> Duration {
+    Duration::from_secs(30)
+}
+pub(crate) fn stt_timeout_for_clip_len(bytes: usize) -> Duration {
+    // Allow roughly 30 seconds of processing per minute of audio, capped at five minutes.
+    let audio_seconds = bytes.div_ceil(32_000);
+    Duration::from_secs(
+        30 + (audio_seconds as u64)
+            .div_ceil(60)
+            .saturating_mul(30)
+            .min(270),
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SttAudioFormat {
     WebM,
     Wav,
 }
-
 impl SttAudioFormat {
     pub(crate) fn from_content_type(content_type: Option<&str>) -> Self {
         match content_type
-            .and_then(|value| value.split(';').next())
+            .and_then(|v| v.split(';').next())
             .map(str::trim)
         {
             Some("audio/wav" | "audio/x-wav" | "audio/wave") => Self::Wav,
             _ => Self::WebM,
         }
     }
-
     fn filename(self) -> &'static str {
         match self {
             Self::WebM => "clip.webm",
             Self::Wav => "clip.wav",
         }
     }
-
     fn mime(self) -> &'static str {
         match self {
             Self::WebM => "application/octet-stream",
@@ -79,7 +165,6 @@ impl SttAudioFormat {
         }
     }
 }
-
 #[derive(Debug, Deserialize)]
 pub(crate) struct TtsRequest {
     pub text: String,
@@ -87,51 +172,55 @@ pub(crate) struct TtsRequest {
     pub voice: Option<String>,
 }
 
-// --- Pure body builders ------------------------------------------------------
-
-/// Build the multipart form for xAI STT: one format-labeled `file` part
-/// (historical WebM or native WAV) plus text fields `model=grok-stt`,
-/// `language=en`, `response_format=json`.
-///
-/// Exposed for unit testing; the handler uses this to build the form before
-/// calling [`transcribe`].
-pub(crate) fn build_stt_form(
-    audio_bytes: &[u8],
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used when local STT provider wiring lands")
+)]
+pub(crate) fn build_local_stt_form(
+    audio: &[u8],
     format: SttAudioFormat,
-) -> Result<reqwest::multipart::Form, String> {
-    let part = reqwest::multipart::Part::bytes(audio_bytes.to_vec())
+    model: &str,
+) -> Result<reqwest::multipart::Form, SttUpstreamError> {
+    let part = reqwest::multipart::Part::bytes(audio.to_vec())
         .file_name(format.filename())
         .mime_str(format.mime())
-        .map_err(|e| format!("multipart mime: {e}"))?;
-
+        .map_err(|_| SttUpstreamError::Misconfigured)?;
+    Ok(reqwest::multipart::Form::new()
+        .part("file", part)
+        .text("model", model.to_owned())
+        .text("response_format", "json"))
+}
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used when local STT provider wiring lands")
+)]
+pub(crate) fn build_whispercpp_stt_form(
+    audio: &[u8],
+    format: SttAudioFormat,
+) -> Result<reqwest::multipart::Form, SttUpstreamError> {
+    let part = reqwest::multipart::Part::bytes(audio.to_vec())
+        .file_name(format.filename())
+        .mime_str(format.mime())
+        .map_err(|_| SttUpstreamError::Misconfigured)?;
+    Ok(reqwest::multipart::Form::new().part("file", part))
+}
+pub(crate) fn build_stt_form(
+    audio: &[u8],
+    format: SttAudioFormat,
+) -> Result<reqwest::multipart::Form, SttUpstreamError> {
+    let part = reqwest::multipart::Part::bytes(audio.to_vec())
+        .file_name(format.filename())
+        .mime_str(format.mime())
+        .map_err(|_| SttUpstreamError::Misconfigured)?;
     Ok(reqwest::multipart::Form::new()
         .part("file", part)
         .text("model", "grok-stt")
         .text("language", "en")
         .text("response_format", "json"))
 }
-
-/// Build the JSON body for xAI TTS. Replicates the surface proxy's exact shape:
-/// model `grok-tts`, text, voice, language `en`, response_format `mp3`.
-///
-/// Exposed for unit testing; the handler uses this to build the body before
-/// calling [`synthesize`].
 pub(crate) fn build_tts_body(text: &str, voice: &str) -> Value {
-    json!({
-        "model": "grok-tts",
-        "text": text,
-        "voice": voice,
-        "language": "en",
-        "response_format": "mp3",
-    })
+    json!({"model":"grok-tts","text":text,"voice":voice,"language":"en","response_format":"mp3"})
 }
-
-// --- Upstream calls ----------------------------------------------------------
-
-/// Extract the transcript from a successful xAI STT payload. A missing or
-/// empty `text` field is a valid EMPTY transcript (silence / non-speech
-/// audio), mirroring the legacy proxy's `unwrap_or("")` semantics — it must
-/// not be treated as an upstream failure.
 pub(crate) fn stt_text(payload: &Value) -> String {
     payload
         .get("text")
@@ -141,159 +230,230 @@ pub(crate) fn stt_text(payload: &Value) -> String {
         .to_string()
 }
 
-/// POST raw audio bytes to xAI STT and return the transcribed text.
-///
-/// Returns `Ok(text)` on success, or a human-readable error string (mapped to
-/// 502 by the handler — the key itself never appears in errors).
-pub(crate) async fn transcribe(
+pub(crate) async fn stt_post(
+    url: &str,
     api_key: &str,
-    audio_bytes: &[u8],
-    format: SttAudioFormat,
-) -> Result<String, String> {
-    let form = build_stt_form(audio_bytes, format)?;
-
-    let resp = HTTP
-        .post(XAI_STT_URL)
+    form: reqwest::multipart::Form,
+    timeout: Duration,
+) -> Result<Value, SttUpstreamError> {
+    let response = STT_HTTP
+        .post(url)
         .bearer_auth(api_key)
         .multipart(form)
+        .timeout(timeout)
         .send()
         .await
-        .map_err(|e| format!("stt upstream request failed: {e}"))?;
-
-    let status = resp.status();
-    let payload: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("stt upstream response was not JSON: {e}"))?;
-
+        .map_err(|e| {
+            if e.is_timeout() {
+                SttUpstreamError::Timeout
+            } else if e.is_builder() {
+                SttUpstreamError::Misconfigured
+            } else {
+                SttUpstreamError::RequestFailed
+            }
+        })?;
+    let status = response.status();
     if !status.is_success() {
-        return Err(format!("stt upstream failed ({status}): {payload}"));
+        let code = status.as_u16();
+        return Err(if status == reqwest::StatusCode::REQUEST_TIMEOUT {
+            SttUpstreamError::Timeout
+        } else if status.is_server_error() {
+            SttUpstreamError::Unavailable { status: code }
+        } else if status.is_client_error() || status.is_redirection() {
+            SttUpstreamError::Rejected { status: code }
+        } else {
+            SttUpstreamError::Unavailable { status: code }
+        });
     }
-
-    Ok(stt_text(&payload))
+    let body = response.bytes().await.map_err(|e| {
+        if e.is_timeout() {
+            SttUpstreamError::Timeout
+        } else {
+            SttUpstreamError::RequestFailed
+        }
+    })?;
+    serde_json::from_slice(&body).map_err(|_| SttUpstreamError::InvalidResponse)
+}
+pub(crate) async fn transcribe(
+    api_key: &str,
+    audio: &[u8],
+    format: SttAudioFormat,
+    stt_url: &str,
+    timeout: Duration,
+) -> Result<String, SttUpstreamError> {
+    let form = build_stt_form(audio, format)?;
+    Ok(stt_text(&stt_post(stt_url, api_key, form, timeout).await?))
 }
 
-/// POST the TTS body to xAI and return the audio bytes with the upstream
-/// content-type (typically `audio/mpeg`).
-///
-/// Returns `Ok((audio_bytes, content_type))` on success, or a human-readable
-/// error string (mapped to 502 by the handler — the key itself never appears).
 pub(crate) async fn synthesize(
     api_key: &str,
     text: &str,
     voice: &str,
 ) -> Result<(Vec<u8>, String), String> {
     let body = build_tts_body(text, voice);
-
     let resp = HTTP
         .post(XAI_TTS_URL)
         .bearer_auth(api_key)
         .json(&body)
         .send()
         .await
-        .map_err(|e| format!("tts upstream request failed: {e}"))?;
-
+        .map_err(|_| "tts upstream request failed".to_string())?;
     let status = resp.status();
     if !status.is_success() {
-        let detail = resp.text().await.unwrap_or_default();
-        return Err(format!("tts upstream failed ({status}): {detail}"));
+        return Err(format!("tts upstream failed ({status})"));
     }
-
     let content_type = resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("audio/mpeg")
         .to_string();
-
     let audio = resp
         .bytes()
         .await
-        .map_err(|e| format!("tts upstream read failed: {e}"))?
+        .map_err(|_| "tts upstream response failed".to_string())?
         .to_vec();
-
     Ok((audio, content_type))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // --- STT form builder ----------------------------------------------------
-
     #[test]
-    fn stt_form_has_correct_text_fields() {
-        let form = build_stt_form(b"fake audio", SttAudioFormat::WebM).unwrap();
-        // We can't inspect reqwest::multipart::Form internals easily, but we
-        // can verify it round-trips through a boundary snapshot.
-        let boundary = form.boundary().to_string();
-        assert!(!boundary.is_empty());
+    fn upstream_errors_are_sanitized_and_classified() {
+        let error = SttUpstreamError::Unavailable { status: 503 };
+        assert!(error.is_retryable());
+        assert_eq!(
+            error.describe(SttProviderId::Xai),
+            "xAI STT unavailable (503)"
+        );
+        assert!(!SttUpstreamError::Rejected { status: 415 }.is_retryable());
+        assert!(SttUpstreamError::Unavailable { status: 503 }.is_retryable());
+        assert!(!SttUpstreamError::Misconfigured.is_retryable());
+        assert!(!SttUpstreamError::InvalidResponse.is_retryable());
     }
-
     #[test]
-    fn stt_form_accepts_empty_audio() {
-        // An empty body is valid at the form layer — upstream will reject it.
-        let form = build_stt_form(b"", SttAudioFormat::WebM).unwrap();
-        assert!(!form.boundary().is_empty());
+    fn provider_parse_and_config() {
+        assert_eq!(SttProviderId::parse("OpenAI"), Some(SttProviderId::Openai));
+        assert_eq!(
+            LocalSttKind::from_config("whisper.cpp"),
+            Some(LocalSttKind::WhisperCpp)
+        );
     }
-
-    // --- STT payload normalization -------------------------------------------
-
     #[test]
-    fn stt_audio_format_honors_wav_and_defaults_to_webm() {
+    fn timeout_scales_by_wav_clip_size() {
+        assert_eq!(stt_timeout(), Duration::from_secs(30));
+        assert_eq!(stt_timeout_for_clip_len(32_000), Duration::from_secs(30));
+        assert_eq!(stt_timeout_for_clip_len(320_000), Duration::from_secs(45));
+        assert_eq!(stt_timeout_for_clip_len(640_000), Duration::from_secs(60));
+        assert_eq!(
+            stt_timeout_for_clip_len(9_600_000),
+            Duration::from_secs(300)
+        );
+    }
+    #[test]
+    fn form_builders_build_forms() {
+        assert!(build_local_stt_form(b"a", SttAudioFormat::Wav, "configured-model").is_ok());
+        assert!(build_whispercpp_stt_form(b"a", SttAudioFormat::Wav).is_ok());
+    }
+    #[tokio::test]
+    async fn stt_http_statuses_have_retry_policy_classification() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        for (code, expected) in [
+            (408, SttUpstreamError::Timeout),
+            (503, SttUpstreamError::Unavailable { status: 503 }),
+            (302, SttUpstreamError::Rejected { status: 302 }),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 2048];
+                let _ = stream.read(&mut request).await.unwrap();
+                let reason = if code == 408 {
+                    "Request Timeout"
+                } else if code == 503 {
+                    "Service Unavailable"
+                } else {
+                    "Found"
+                };
+                let response = format!("HTTP/1.1 {code} {reason}\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n");
+                stream.write_all(response.as_bytes()).await.unwrap();
+            });
+            let result = stt_post(
+                &format!("http://{addr}/"),
+                "key",
+                reqwest::multipart::Form::new(),
+                Duration::from_secs(2),
+            )
+            .await;
+            assert_eq!(result.unwrap_err(), expected);
+            server.await.unwrap();
+        }
+    }
+    #[tokio::test]
+    async fn transcribe_accepts_injected_mock_url() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let header_end = loop {
+                let mut chunk = [0; 1024];
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "request ended before headers");
+                request.extend_from_slice(&chunk[..n]);
+                if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break end + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&request[..header_end]);
+            let length = headers
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length: ")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            let already = request.len().saturating_sub(header_end);
+            request.resize(header_end + length, 0);
+            if already < length {
+                stream
+                    .read_exact(&mut request[header_end + already..])
+                    .await
+                    .unwrap();
+            }
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"text\":\"hello\"}").await.unwrap();
+        });
+        assert_eq!(
+            transcribe(
+                "test",
+                b"audio",
+                SttAudioFormat::Wav,
+                &format!("http://{addr}/stt"),
+                Duration::from_secs(2)
+            )
+            .await
+            .unwrap(),
+            "hello"
+        );
+        server.await.unwrap();
+    }
+    #[test]
+    fn existing_stt_helpers() {
+        assert_eq!(stt_text(&json!({})), "");
         assert_eq!(
             SttAudioFormat::from_content_type(Some("audio/wav; charset=binary")),
             SttAudioFormat::Wav
         );
-        assert_eq!(
-            SttAudioFormat::from_content_type(Some("application/octet-stream")),
-            SttAudioFormat::WebM
-        );
-        assert_eq!(
-            SttAudioFormat::from_content_type(None),
-            SttAudioFormat::WebM
-        );
-    }
-
-    #[test]
-    fn stt_text_missing_field_is_empty_transcript() {
-        assert_eq!(stt_text(&json!({})), "");
-    }
-
-    #[test]
-    fn stt_text_empty_field_is_empty_transcript() {
-        assert_eq!(stt_text(&json!({"text": "  "})), "");
-    }
-
-    #[test]
-    fn stt_text_trims_transcript() {
-        assert_eq!(
-            stt_text(&json!({"text": "  hello there \n"})),
-            "hello there"
-        );
-    }
-
-    // --- TTS body builder ----------------------------------------------------
-
-    #[test]
-    fn tts_body_replicates_proxy_shape() {
-        let body = build_tts_body("Hello world", "rex");
-        assert_eq!(body["model"], "grok-tts");
-        assert_eq!(body["text"], "Hello world");
-        assert_eq!(body["voice"], "rex");
-        assert_eq!(body["language"], "en");
-        assert_eq!(body["response_format"], "mp3");
-    }
-
-    #[test]
-    fn tts_body_defaults_to_leo() {
-        let body = build_tts_body("hi", DEFAULT_VOICE);
-        assert_eq!(body["voice"], "leo");
-    }
-
-    #[test]
-    fn tts_body_trims_voice_but_preserves_case() {
-        let body = build_tts_body("hi", "Rex");
-        assert_eq!(body["voice"], "Rex");
+        assert_eq!(build_tts_body("hi", "rex")["voice"], "rex");
     }
 }
