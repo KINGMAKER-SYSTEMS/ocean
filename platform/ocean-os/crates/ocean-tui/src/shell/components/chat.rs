@@ -9,7 +9,7 @@
 use std::{
     collections::{HashSet, VecDeque},
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -1283,12 +1283,36 @@ impl ChatComponent {
         self.dictation.phase != DictationPhase::Idle
     }
 
+    /// Elapsed duration and latest normalized input level (`0.0..=1.0`) while
+    /// actively recording voice dictation. Returns `None` outside `Recording`.
+    pub fn dictation_recording_state(&self) -> Option<(Duration, f32)> {
+        if self.dictation.phase != DictationPhase::Recording {
+            return None;
+        }
+        let elapsed = self
+            .dictation
+            .started_at
+            .map_or(Duration::ZERO, |started| started.elapsed());
+        let level = self
+            .dictation
+            .levels
+            .back()
+            .copied()
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0);
+        Some((elapsed, level))
+    }
+
     #[cfg(test)]
     pub fn composer_text(&self) -> &str {
         &self.input
     }
 
     fn draw_dictation(&self, frame: &mut Frame, area: Rect) {
+        self.draw_dictation_with_max_secs(frame, area, crate::shell::dictation::max_capture_secs());
+    }
+
+    fn draw_dictation_with_max_secs(&self, frame: &mut Frame, area: Rect, max_secs: u64) {
         frame.render_widget(
             Block::default().style(Style::default().bg(theme::BG_DARK)),
             area,
@@ -1306,10 +1330,11 @@ impl ChatComponent {
             );
         }
 
-        let elapsed = self
+        let elapsed_dur = self
             .dictation
             .started_at
-            .map_or(0.0, |started| started.elapsed().as_secs_f32());
+            .map_or(Duration::ZERO, |started| started.elapsed());
+        let elapsed = elapsed_dur.as_secs_f32();
         let (mark, label, hint, color) = match self.dictation.phase {
             DictationPhase::Starting => (
                 g("◌", "o"),
@@ -1317,20 +1342,29 @@ impl ChatComponent {
                 "Esc cancels".to_string(),
                 theme::BLUE,
             ),
-            DictationPhase::Recording => (
-                g("●", "*"),
-                format!(
+            DictationPhase::Recording => {
+                let remaining_secs = max_secs.saturating_sub(elapsed_dur.as_secs());
+                let near_cap =
+                    max_secs > 0 && remaining_secs <= crate::shell::status::RECORDING_CAP_WARN_SECS;
+                let base_label = format!(
                     "VOICE  {:02}:{:04.1}",
                     (elapsed / 60.0) as u32,
                     elapsed % 60.0
-                ),
-                if self.dictation.toggle {
+                );
+                let label = if near_cap {
+                    let sep = g("·", "-");
+                    format!("{base_label}  {sep} {remaining_secs}s left")
+                } else {
+                    base_label
+                };
+                let hint = if self.dictation.toggle {
                     "Option+Space to transcribe".to_string()
                 } else {
                     "release SPACE to transcribe".to_string()
-                },
-                theme::CYAN,
-            ),
+                };
+                let color = if near_cap { theme::YELLOW } else { theme::CYAN };
+                (g("●", "*"), label, hint, color)
+            }
             DictationPhase::Transcribing => {
                 let spinner = [g("◐", "-"), g("◓", "\\"), g("◑", "|"), g("◒", "/")]
                     [((elapsed * 8.0) as usize) % 4];
@@ -5597,6 +5631,94 @@ mod tests {
         assert!(screen.contains("release SPACE"), "{screen:?}");
         assert!(!screen.contains("draft stays hidden"), "{screen:?}");
         assert_eq!(chat.input, "draft stays hidden");
+    }
+
+    #[test]
+    fn dictation_recording_state_reports_elapsed_and_level_only_while_recording() {
+        let mut chat = ChatComponent::default();
+        assert!(chat.dictation_recording_state().is_none());
+
+        chat.update(&Action::DictationStart {
+            id: 11,
+            toggle: true,
+        });
+        assert!(
+            chat.dictation_recording_state().is_none(),
+            "Starting phase is not yet recording"
+        );
+
+        chat.update(&Action::DictationCaptureStarted { id: 11 });
+        let (_, initial_level) = chat
+            .dictation_recording_state()
+            .expect("Recording phase should report state");
+        assert_eq!(initial_level, 0.0);
+
+        chat.update(&Action::DictationLevel {
+            id: 11,
+            level: 0.72,
+        });
+        let (_, level) = chat
+            .dictation_recording_state()
+            .expect("Recording phase should report latest level");
+        assert!((level - 0.72).abs() < 1e-6, "level={level}");
+
+        chat.update(&Action::DictationLevel { id: 11, level: 1.5 });
+        let (_, clamped) = chat
+            .dictation_recording_state()
+            .expect("Recording phase should clamp level");
+        assert_eq!(clamped, 1.0);
+
+        chat.update(&Action::DictationStop { id: 11 });
+        assert!(
+            chat.dictation_recording_state().is_none(),
+            "Transcribing phase clears recording state"
+        );
+
+        chat.update(&Action::DictationCancel { id: 11 });
+        assert!(chat.dictation_recording_state().is_none());
+    }
+
+    #[test]
+    fn draw_dictation_shows_yellow_cap_warning_within_ten_seconds() {
+        let mut chat = ChatComponent::default();
+        chat.update(&Action::DictationStart {
+            id: 12,
+            toggle: false,
+        });
+        chat.update(&Action::DictationCaptureStarted { id: 12 });
+        chat.update(&Action::DictationLevel { id: 12, level: 0.4 });
+        chat.dictation.started_at = Some(Instant::now());
+
+        let render = |chat: &ChatComponent, max_secs: u64| -> (String, Color) {
+            let backend = ratatui::backend::TestBackend::new(72, 4);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal
+                .draw(|frame| {
+                    chat.draw_dictation_with_max_secs(frame, Rect::new(0, 0, 72, 4), max_secs);
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let mut header = String::new();
+            let mut voice_fg = Color::Reset;
+            for x in 0..72 {
+                let cell = &buf[(x, 0)];
+                header.push_str(cell.symbol());
+                if cell.symbol() == "V" && voice_fg == Color::Reset {
+                    voice_fg = cell.fg;
+                }
+            }
+            (header, voice_fg)
+        };
+
+        let (normal_header, normal_fg) = render(&chat, 300);
+        assert!(normal_header.contains("VOICE"), "{normal_header:?}");
+        assert!(!normal_header.contains("left"), "{normal_header:?}");
+        assert_eq!(normal_fg, theme::CYAN);
+
+        let (warn_header, warn_fg) = render(&chat, 8);
+        assert!(warn_header.contains("VOICE"), "{warn_header:?}");
+        assert!(warn_header.contains("s left"), "{warn_header:?}");
+        assert_eq!(warn_fg, theme::YELLOW);
     }
 
     #[test]

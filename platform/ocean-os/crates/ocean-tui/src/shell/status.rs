@@ -16,6 +16,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::action::HealthSource;
 use super::git;
+use super::theme;
 
 /// Independently-clearable degraded state per health source. `Some(condition)`
 /// = degraded with that terse condition; `None` = healthy.
@@ -90,6 +91,17 @@ fn sanitize(s: &str) -> String {
         .collect()
 }
 
+/// Live voice dictation recording state for the bottom status row.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RecordingStatus {
+    /// Whole elapsed seconds since microphone capture started.
+    pub elapsed_secs: u64,
+    /// Latest normalized input level in `0.0..=1.0`.
+    pub level: f32,
+    /// Effective capture duration cap in seconds.
+    pub max_secs: u64,
+}
+
 /// Everything the bottom row draws from, snapshotted once per frame.
 pub struct StatusData<'a> {
     /// Model driving turns, if bound. Highest priority — never clipped.
@@ -110,18 +122,27 @@ pub struct StatusData<'a> {
     /// Authoritative provider-reported total for the last finished turn.
     /// Unknown totals stay absent; cache breakdowns are never added here.
     pub provider_footprint: Option<u64>,
+    /// Active voice dictation recording timer, input level, and cap.
+    /// `None` when idle or outside the recording phase.
+    pub recording: Option<RecordingStatus>,
 }
 
 /// Width of the two-space separator between rendered segments (plain ASCII —
 /// no decorative interpuncts on UI surfaces).
 const SEP_W: usize = 2;
 
+/// Number of cells in the compact footer recording level bar.
+const RECORDING_LEVEL_BAR_CELLS: usize = 6;
+
+/// Seconds before the capture cap when recording switches to a warning countdown.
+pub(crate) const RECORDING_CAP_WARN_SECS: u64 = 10;
+
 /// Build the ordered segment list, clipping to `max_width` display columns.
-/// LAYOUT order: model · branch · health · error · activity · processed tokens/rate.
+/// LAYOUT order: model · branch · health · error · recording · activity · processed tokens/rate.
 /// SURVIVAL is separate: on overflow whole segments drop by rank — processed
-/// tokens/rate first, then activity, then branch, then health/error; the model (identity,
-/// rank 0) never drops. Whatever survives alone is width-clamped so a single
-/// long name can't overflow the row.
+/// tokens/rate first, then activity, then branch, then health/error/recording;
+/// the model (identity, rank 0) never drops. Whatever survives alone is
+/// width-clamped so a single long name can't overflow the row.
 pub fn segments(d: &StatusData, max_width: usize) -> Vec<Segment> {
     // (segment, drop_rank) — higher rank drops first; ties drop rightmost.
     let mut ranked: Vec<(Segment, u8)> = Vec::new();
@@ -138,6 +159,9 @@ pub fn segments(d: &StatusData, max_width: usize) -> Vec<Segment> {
     }
     if let Some(e) = d.error.filter(|e| !e.trim().is_empty()) {
         ranked.push((Segment::new(e.to_string(), Tone::Warn), 1));
+    }
+    if let Some(rec) = d.recording {
+        ranked.push((recording_segment(rec), 1));
     }
     if let Some(a) = d.activity {
         ranked.push((Segment::new(a.to_string(), Tone::Muted), 3));
@@ -228,6 +252,39 @@ fn git_segment(g: &git::Status) -> Option<Segment> {
     ))
 }
 
+/// Voice recording: `● REC M:SS ▓▓▓░░░`, switching to `Tone::Warn` with a
+/// `· Ns left` countdown when within [`RECORDING_CAP_WARN_SECS`] of the cap.
+fn recording_segment(r: RecordingStatus) -> Segment {
+    let mins = r.elapsed_secs / 60;
+    let secs = r.elapsed_secs % 60;
+    let level = if r.level.is_finite() {
+        r.level.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let filled = ((level * RECORDING_LEVEL_BAR_CELLS as f32).round() as usize)
+        .min(RECORDING_LEVEL_BAR_CELLS);
+    let mut bar = String::with_capacity(RECORDING_LEVEL_BAR_CELLS * 3);
+    for idx in 0..RECORDING_LEVEL_BAR_CELLS {
+        bar.push_str(if idx < filled {
+            theme::g("▓", "#")
+        } else {
+            theme::g("░", ".")
+        });
+    }
+
+    let remaining = r.max_secs.saturating_sub(r.elapsed_secs);
+    let near_cap = r.max_secs > 0 && remaining <= RECORDING_CAP_WARN_SECS;
+    let dot = theme::g("●", "*");
+    let text = if near_cap {
+        let sep = theme::g("·", "-");
+        format!("{dot} REC {mins}:{secs:02} {bar} {sep} {remaining}s left")
+    } else {
+        format!("{dot} REC {mins}:{secs:02} {bar}")
+    };
+    Segment::new(text, if near_cap { Tone::Warn } else { Tone::Primary })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,6 +326,7 @@ mod tests {
             tok_per_s: None,
             provider_footprint: None,
             git: None,
+            recording: None,
         }
     }
 
@@ -411,5 +469,152 @@ mod tests {
         d.model = Some("m");
         d.error = Some("   ");
         assert_eq!(segments(&d, 120).len(), 1);
+    }
+
+    #[test]
+    fn recording_segment_formats_timer_and_level_bar() {
+        let dot = theme::g("●", "*");
+        let full = theme::g("▓", "#");
+        let empty = theme::g("░", ".");
+
+        let mut d = base();
+        d.recording = Some(RecordingStatus {
+            elapsed_secs: 12,
+            level: 0.5,
+            max_secs: 300,
+        });
+        let segs = segments(&d, 120);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(
+            segs[0].text,
+            format!("{dot} REC 0:12 {}{}", full.repeat(3), empty.repeat(3))
+        );
+        assert_eq!(segs[0].tone, Tone::Primary);
+
+        d.recording = Some(RecordingStatus {
+            elapsed_secs: 65,
+            level: 1.5,
+            max_secs: 300,
+        });
+        let segs = segments(&d, 120);
+        assert_eq!(segs[0].text, format!("{dot} REC 1:05 {}", full.repeat(6)));
+        assert_eq!(segs[0].tone, Tone::Primary);
+
+        d.recording = Some(RecordingStatus {
+            elapsed_secs: 0,
+            level: f32::NAN,
+            max_secs: 300,
+        });
+        let segs = segments(&d, 120);
+        assert_eq!(segs[0].text, format!("{dot} REC 0:00 {}", empty.repeat(6)));
+        assert_eq!(segs[0].tone, Tone::Primary);
+    }
+
+    #[test]
+    fn recording_segment_warns_within_ten_seconds_of_cap() {
+        let dot = theme::g("●", "*");
+        let full = theme::g("▓", "#");
+        let empty = theme::g("░", ".");
+        let sep = theme::g("·", "-");
+
+        // 11s left stays normal primary tone without countdown text.
+        let mut d = base();
+        d.recording = Some(RecordingStatus {
+            elapsed_secs: 289,
+            level: 0.5,
+            max_secs: 300,
+        });
+        let seg = &segments(&d, 120)[0];
+        assert_eq!(seg.tone, Tone::Primary);
+        assert!(!seg.text.contains("left"), "{seg:?}");
+
+        // Exactly 10s left enters Warn tone with countdown.
+        d.recording = Some(RecordingStatus {
+            elapsed_secs: 290,
+            level: 0.5,
+            max_secs: 300,
+        });
+        let seg = &segments(&d, 120)[0];
+        assert_eq!(seg.tone, Tone::Warn);
+        assert_eq!(
+            seg.text,
+            format!(
+                "{dot} REC 4:50 {}{} {sep} 10s left",
+                full.repeat(3),
+                empty.repeat(3)
+            )
+        );
+
+        // 8s left matches expected countdown format.
+        d.recording = Some(RecordingStatus {
+            elapsed_secs: 292,
+            level: 0.5,
+            max_secs: 300,
+        });
+        let seg = &segments(&d, 120)[0];
+        assert_eq!(seg.tone, Tone::Warn);
+        assert_eq!(
+            seg.text,
+            format!(
+                "{dot} REC 4:52 {}{} {sep} 8s left",
+                full.repeat(3),
+                empty.repeat(3)
+            )
+        );
+
+        // At or past cap clamps remaining at 0s left.
+        d.recording = Some(RecordingStatus {
+            elapsed_secs: 305,
+            level: 0.0,
+            max_secs: 300,
+        });
+        let seg = &segments(&d, 120)[0];
+        assert_eq!(seg.tone, Tone::Warn);
+        assert!(seg.text.ends_with("0s left"), "{seg:?}");
+    }
+
+    #[test]
+    fn recording_segment_survives_narrow_widths_above_extras_while_model_wins() {
+        let git = git::Status {
+            is_repo: true,
+            branch: "feat/voice".into(),
+            dirty: 2,
+            ahead: 0,
+            behind: 0,
+        };
+        let mut d = base();
+        d.model = Some("claude-sonnet-5");
+        d.git = Some(&git);
+        d.recording = Some(RecordingStatus {
+            elapsed_secs: 12,
+            level: 0.5,
+            max_secs: 300,
+        });
+        d.activity = Some("working");
+        d.tok_per_s = Some(42.0);
+
+        let rec_text = recording_segment(d.recording.unwrap()).text;
+        let texts =
+            |w: usize| -> Vec<String> { segments(&d, w).iter().map(|s| s.text.clone()).collect() };
+
+        // Wide: model · branch · recording · activity · tok/s.
+        assert_eq!(
+            texts(200),
+            vec![
+                "claude-sonnet-5",
+                "feat/voice ~2",
+                rec_text.as_str(),
+                "working",
+                "42 tok/s",
+            ]
+        );
+        // Narrow enough to drop tok/s, activity, and branch — recording (rank 1) survives.
+        let model_and_rec_w = "claude-sonnet-5".width() + SEP_W + rec_text.width() + 1;
+        assert_eq!(
+            texts(model_and_rec_w),
+            vec!["claude-sonnet-5", rec_text.as_str()]
+        );
+        // Tighter still: recording drops, model (rank 0) survives alone.
+        assert_eq!(texts(model_and_rec_w - 1), vec!["claude-sonnet-5"]);
     }
 }
