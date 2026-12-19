@@ -177,7 +177,7 @@ The workspace currently contains 32 Rust packages.
 - `ocean-heartbeat` subscribes with `replay=1` after admission so fast terminal events are not lost; it still filters replayed history by turn id and ignores running statuses. Its unit tests pin character-counted model suggestions, home expansion, config round trips, and use a local HTTP fixture to verify completed/failed wake exit codes without provider access. Generated launchd plists XML-escape every interpolated string value.
 - Prefer small, explicit package boundaries.
 - Hashline overlap validation runs when each pending operation is flushed and reports the offending hunk source line. Insertions remain exempt. Validate with `cargo test --locked -p ocean-hashline`.
-- Handoff store helper tests cover fence sizing, claims-block parsing, and safe file names. Verify with `cargo test -p ocean-context store`.
+- Handoff store helper tests cover fence sizing, claims-block parsing, safe file names, and the default `<repo_root>/.ocean/handoffs` location contract. Verify with `cargo test -p ocean-context store`.
 - Hashline header and range scanner tests cover tag syntax, separators, and the inclusive span limit. Validate with `cargo test -p ocean-hashline tokenizer::tests`.
 - Hashline stale-edit recovery helper tests cover exact matching, anchor shifts, line remapping, and the two recovery strategies called directly (`apply_to_snapshot` transplant plus no-op/absent-context/ambiguous refusals, `replay_session_chain` replay plus line-count/row/EOF gates). Validate with `cargo test -p ocean-hashline recovery::`.
 - Hashline patcher tests cover phantom lines, boundary insertions, edit ordering, and `apply_ops` EOF bound rejection before lowering (plus its happy path). Validate with `cargo test -p ocean-hashline patcher::tests`.
@@ -200,6 +200,7 @@ The workspace currently contains 32 Rust packages.
 
 ## Verification
 
+- `cargo test -p ocean-longhouse config::` covers mode parsing, default and per-mode enablement, timeout conversion, and optional URL handling without environment access.
 - `cargo test -p ocean-agent-sdk --test ids_and_scoping` covers context usage floors, UUID conversions and display, and Longhouse session scope.
 
 - Index parity: compare this table with `cargo metadata --no-deps --format-version=1`.
