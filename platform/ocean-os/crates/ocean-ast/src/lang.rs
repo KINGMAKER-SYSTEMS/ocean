@@ -403,4 +403,38 @@ mod tests {
         // Parents without a cheap, meaningful label get no placeholder word.
         assert_eq!(Lang::parent_word("block"), None);
     }
+
+    #[test]
+    fn ts_language_parses_valid_snippets_without_error() {
+        // Each snippet must be valid in its own grammar, and where a sibling
+        // grammar could silently accept it, invalid there: a TypeScript type
+        // annotation is a syntax error for the JavaScript grammar, and Tsx JSX
+        // is a syntax error for the (non-JSX) TypeScript grammar.
+        for (language, snippet) in [
+            (Lang::Rust, "fn main() {}"),
+            (Lang::TypeScript, "let x: number = 1;"),
+            (Lang::Tsx, "const x = <div/>;"),
+            (Lang::JavaScript, "const x = 1;"),
+            (Lang::Python, "def f():\n    pass\n"),
+            (Lang::Go, "package main\n"),
+            (Lang::Bash, "echo hi\n"),
+            (Lang::Toml, "a = 1\n"),
+            (Lang::Json, "{\"a\": 1}"),
+        ] {
+            let mut parser = tree_sitter::Parser::new();
+            parser
+                .set_language(&language.ts_language())
+                .unwrap_or_else(|error| {
+                    panic!("{} grammar failed to load: {error:?}", language.name())
+                });
+            let tree = parser
+                .parse(snippet, None)
+                .unwrap_or_else(|| panic!("{} grammar returned no tree", language.name()));
+            assert!(
+                !tree.root_node().has_error(),
+                "{} grammar reported an error parsing {snippet:?}",
+                language.name()
+            );
+        }
+    }
 }

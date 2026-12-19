@@ -3465,7 +3465,7 @@ impl App {
                             let chunks = dictation_text_chunks(text);
                             if chunks.is_empty() {
                                 self.active_dictation_id = None;
-                                self.set_notice("no speech heard — try again".into());
+                                self.set_notice("didn't catch that".into());
                                 follow_up = Some(Action::DictationCancel { id: *id });
                             } else {
                                 let tx = self.actions_tx.clone();
@@ -3552,6 +3552,10 @@ impl App {
                     };
                     self.submit_turn(*submission_id, prompt.clone(), intent);
                 }
+            }
+            Action::Steer { text } => {
+                // Handled in a follow-up task; keep the dispatch match explicit.
+                let _ = text;
             }
             Action::OpenFile(path) => {
                 self.editor.open(path.clone());
@@ -11219,6 +11223,7 @@ mod tests {
             worktree: "main".into(),
             branch: Some("main".into()),
             client_type: None,
+            user_messages: 2,
             mtime: index as u64,
             path: root.join("session.json"),
         }
