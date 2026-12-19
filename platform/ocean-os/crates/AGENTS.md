@@ -200,6 +200,8 @@ The workspace currently contains 32 Rust packages.
 
 ## Verification
 
+- `cargo test -p ocean-agent-sdk --test ids_and_scoping` covers context usage floors, UUID conversions and display, and Longhouse session scope.
+
 - Index parity: compare this table with `cargo metadata --no-deps --format-version=1`.
 - Package logic: run the row's narrow command and the nearest local contract checks.
 - Repo-wide completion: follow `../AGENTS.md`, including compatibility and MSRV lanes when build/dependency contracts change.
