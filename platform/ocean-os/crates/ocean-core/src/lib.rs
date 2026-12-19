@@ -2052,6 +2052,41 @@ mod tests {
         assert_eq!(serialized["stdout"], "partial");
     }
 
+    fn failure_response(terminal_error: Option<&str>, stderr: &str) -> PromptResponse {
+        PromptResponse {
+            ok: false,
+            request_id: None,
+            session_id: None,
+            code: None,
+            stop_reason: default_prompt_stop_reason(),
+            model_rounds: 0,
+            wall_ms: 0,
+            stdout: String::new(),
+            stderr: stderr.into(),
+            terminal_error: terminal_error.map(Into::into),
+            cwd: String::new(),
+            usage: TokenUsage::default(),
+            tool_activity: String::new(),
+        }
+    }
+
+    #[test]
+    fn prompt_response_failure_message_prefers_terminal_error() {
+        // The captured terminal failure wins even when the legacy stderr
+        // transcript is non-empty.
+        let response = failure_response(Some("provider 529"), "round transcript");
+        assert_eq!(response.failure_message(), "provider 529");
+    }
+
+    #[test]
+    fn prompt_response_failure_message_falls_back_to_stderr_then_empty() {
+        assert_eq!(
+            failure_response(None, "timeout").failure_message(),
+            "timeout"
+        );
+        assert_eq!(failure_response(None, "").failure_message(), "");
+    }
+
     #[test]
     fn prompt_request_defaults_for_legacy_clients() {
         let request: PromptRequest = serde_json::from_str(r#"{"prompt":"hello"}"#).unwrap();
@@ -3375,6 +3410,26 @@ mod tests {
         assert!(!run.state.is_terminal());
         assert!(RoomAgentRunState::Done.is_terminal());
         assert!(RoomAgentRunState::Failed { reason: "x".into() }.is_terminal());
+    }
+
+    #[test]
+    fn room_agent_run_state_is_parked_only_for_awaiting_reply() {
+        assert!(RoomAgentRunState::AwaitingReply.is_parked());
+        // Parked waits for a thread reply, so it is not a terminal state.
+        assert!(!RoomAgentRunState::AwaitingReply.is_terminal());
+        for state in [
+            RoomAgentRunState::Queued,
+            RoomAgentRunState::Thinking,
+            RoomAgentRunState::RunningTool {
+                label: "edit".into(),
+            },
+            RoomAgentRunState::AwaitingPermission,
+            RoomAgentRunState::Done,
+            RoomAgentRunState::Failed { reason: "x".into() },
+            RoomAgentRunState::Cancelled,
+        ] {
+            assert!(!state.is_parked(), "{state:?} must not count as parked");
+        }
     }
 
     /// `request_id` is additive: a run body stored before the field existed
