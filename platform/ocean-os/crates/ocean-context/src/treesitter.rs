@@ -1198,6 +1198,59 @@ export enum Mode { Open, Closed }
         assert_eq!(fnv1a64("foobar"), "85944171f73967e8");
     }
 
+    #[test]
+    fn fnv1a64_always_formats_as_16_lowercase_hex_chars() {
+        // The encoding (width + case), not just the digest value, is part of
+        // what stored handoff sig-hashes pin — a leading zero must survive
+        // and uppercase hex would silently orphan every anchor.
+        for s in ["", "a", "foobar", "gate::requires_permission"] {
+            let h = fnv1a64(s);
+            assert_eq!(h.len(), 16, "{s:?}: width must be exactly 16");
+            assert!(
+                h.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "{s:?}: {h} must be lowercase hex only"
+            );
+        }
+    }
+
+    #[test]
+    fn probe_symbol_rust_finds_fn_and_struct_and_reports_missing() {
+        assert!(matches!(
+            probe_symbol(Lang::Rust, RUST_SRC, "requires_permission"),
+            SymbolProbe::Found(_)
+        ));
+        assert!(matches!(
+            probe_symbol(Lang::Rust, RUST_SRC, "Gate"),
+            SymbolProbe::Found(_)
+        ));
+        assert_eq!(
+            probe_symbol(Lang::Rust, RUST_SRC, "no_such_symbol"),
+            SymbolProbe::Absent
+        );
+    }
+
+    #[test]
+    fn probe_symbol_rust_hash_tracks_signature_not_body() {
+        let base = probe_symbol(Lang::Rust, RUST_SRC, "requires_permission");
+        // Body churn alone must not move the Found hash.
+        let body_edited =
+            RUST_SRC.replace("action != \"read\"", "action != \"read\" && self.level > 0");
+        assert_eq!(
+            base,
+            probe_symbol(Lang::Rust, &body_edited, "requires_permission")
+        );
+        // A signature edit must move it.
+        let sig_edited = RUST_SRC.replace(
+            "requires_permission(&self, action: &str)",
+            "requires_permission(&self)",
+        );
+        assert_ne!(
+            base,
+            probe_symbol(Lang::Rust, &sig_edited, "requires_permission")
+        );
+    }
+
     // ---- worktree-mode resolver semantics (no git history needed) ----
 
     fn resolver_in(dir: &std::path::Path) -> TreeSitterResolver {
