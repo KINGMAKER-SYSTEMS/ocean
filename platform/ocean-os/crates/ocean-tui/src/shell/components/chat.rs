@@ -46,6 +46,26 @@ const DRAWER_BODY_ROWS: usize = 40;
 /// Kill-ring depth (⌃U / ⌃K push, ⌃Y yanks the newest).
 const KILL_RING_CAP: usize = 10;
 
+/// Footer hint shown while an agent turn is running.
+const BUSY_FOOTER_HINT: &str = "enter steer · alt+enter queue · esc interrupt";
+
+/// How a submit key (`Enter`, `Alt+Enter`, or `Tab`) routes while a turn is
+/// running: plain Enter steers the active turn, while Alt+Enter and Tab append
+/// to the follow-up FIFO queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BusyEnterRoute {
+    Steer,
+    Queue,
+}
+
+fn busy_enter_route(code: KeyCode, modifiers: KeyModifiers) -> BusyEnterRoute {
+    match code {
+        KeyCode::Tab => BusyEnterRoute::Queue,
+        KeyCode::Enter if modifiers.contains(KeyModifiers::ALT) => BusyEnterRoute::Queue,
+        _ => BusyEnterRoute::Steer,
+    }
+}
+
 /// One rendered unit of transcript.
 enum Turn {
     /// Operator's prompt.
@@ -2475,7 +2495,8 @@ impl ChatComponent {
 
     /// Whether Tab should route to the composer instead of cycling focus — true
     /// when the `/` palette or `@` mention picker is open (both handle Tab for
-    /// completion, but app.rs swallows it for focus-cycling first).
+    /// completion, but app.rs swallows it for focus-cycling first), or while
+    /// busy with non-empty composer text so Tab queues the follow-up.
     pub fn wants_tab(&self) -> bool {
         // `/` palette: open only while something matches. With no match there
         // is nothing to complete, and claiming Tab would just swallow it.
@@ -2483,7 +2504,10 @@ impl ChatComponent {
             return true;
         }
         // `@` mention picker: the cursor-relative token starts with `@`.
-        self.mention_query().is_some()
+        if self.mention_query().is_some() {
+            return true;
+        }
+        (self.busy || self.queued_prompts_paused) && !self.input.trim().is_empty()
     }
 
     /// Whether a turn is currently streaming (submit → TurnFinished). Busy
@@ -3612,7 +3636,14 @@ impl Component for ChatComponent {
                     self.drawer_focus_prev();
                     return None;
                 }
-                KeyCode::Char(' ') | KeyCode::Enter => {
+                KeyCode::Char(' ') => {
+                    self.toggle_focused_drawer();
+                    return None;
+                }
+                KeyCode::Enter
+                    if !(self.busy || self.queued_prompts_paused)
+                        || self.input.trim().is_empty() =>
+                {
                     self.toggle_focused_drawer();
                     return None;
                 }
@@ -3752,7 +3783,11 @@ impl Component for ChatComponent {
                 self.cursor_line_end();
                 None
             }
-            (KeyCode::Enter, _) => {
+            (code @ KeyCode::Enter, modifiers) | (code @ KeyCode::Tab, modifiers)
+                if code == KeyCode::Enter
+                    || ((self.busy || self.queued_prompts_paused)
+                        && !self.input.trim().is_empty()) =>
+            {
                 let text = self.input.trim().to_string();
                 if text.is_empty() {
                     return if self.busy {
@@ -3814,6 +3849,9 @@ impl Component for ChatComponent {
                     self.input.clear();
                     self.cursor = None;
                     self.scroll_back = 0;
+                    if self.busy && busy_enter_route(code, modifiers) == BusyEnterRoute::Steer {
+                        return Some(Action::Steer { text });
+                    }
                     self.turns.push(Turn::Queued(text.clone()));
                     self.queued_prompts.push_back(text);
                     return Some(Action::Status(format!(
@@ -5284,10 +5322,10 @@ impl Component for ChatComponent {
             body.width.saturating_sub(2),
         );
         frame.render_widget(para.scroll((scroll, 0)), body);
-        // Footer: always blank. No key legends, no counters; activity lives on
-        // the bottom status row (derived from this component's state), never
-        // duplicated here. The reserved row stays so panel geometry is stable.
-        panel::footer(frame, transcript_area, "");
+        // Idle footer stays blank; while a turn is running, surface the busy
+        // steer/queue/interrupt key hint.
+        let footer = if self.busy { BUSY_FOOTER_HINT } else { "" };
+        panel::footer(frame, transcript_area, footer);
 
         if self.dictation.replaces_composer() {
             self.draw_dictation(frame, composer_area);
@@ -6461,7 +6499,7 @@ mod tests {
         chat.turns.push(Turn::User("long task".into()));
         chat.turns.push(Turn::Assistant("working".into()));
         chat.input = "queued follow-up".into();
-        let _ = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let _ = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
         assert_eq!(chat.queued_prompts.len(), 1);
 
         assert!(chat.run_slash("/clear", "").is_none());
@@ -6499,7 +6537,7 @@ mod tests {
             input: "then run the migration".into(),
             ..Default::default()
         };
-        let _ = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let _ = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
         assert!(chat.run_slash("/clear", "").is_none());
 
         let next = chat.update(&turn_finished(AgentTurnStatus::Completed, None));
@@ -8493,16 +8531,122 @@ mod tests {
     }
 
     #[test]
+    fn busy_enter_route_maps_plain_enter_to_steer_and_alt_enter_or_tab_to_queue() {
+        assert_eq!(
+            busy_enter_route(KeyCode::Enter, KeyModifiers::NONE),
+            BusyEnterRoute::Steer
+        );
+        assert_eq!(
+            busy_enter_route(KeyCode::Enter, KeyModifiers::SHIFT),
+            BusyEnterRoute::Steer
+        );
+        assert_eq!(
+            busy_enter_route(KeyCode::Enter, KeyModifiers::ALT),
+            BusyEnterRoute::Queue
+        );
+        assert_eq!(
+            busy_enter_route(KeyCode::Enter, KeyModifiers::ALT | KeyModifiers::SHIFT),
+            BusyEnterRoute::Queue
+        );
+        assert_eq!(
+            busy_enter_route(KeyCode::Tab, KeyModifiers::NONE),
+            BusyEnterRoute::Queue
+        );
+        assert_eq!(
+            busy_enter_route(KeyCode::Tab, KeyModifiers::ALT),
+            BusyEnterRoute::Queue
+        );
+    }
+
+    #[test]
+    fn busy_enter_emits_steer_while_alt_enter_and_tab_queue() {
+        // Idle Enter behavior is unchanged.
+        let mut idle = ChatComponent {
+            input: "normal turn".into(),
+            ..Default::default()
+        };
+        assert!(!idle.wants_tab());
+        assert!(matches!(
+            idle.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Some(Action::SubmitPrompt { prompt, .. }) if prompt == "normal turn"
+        ));
+
+        // While busy, plain Enter emits Action::Steer without touching queued_prompts.
+        let mut chat = ChatComponent {
+            input: "focus on tests".into(),
+            busy: true,
+            ..Default::default()
+        };
+        assert!(chat.wants_tab());
+        let steer = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            steer,
+            Some(Action::Steer { text }) if text == "focus on tests"
+        ));
+        assert!(chat.input.is_empty());
+        assert!(chat.queued_prompts.is_empty());
+        assert!(!chat.wants_tab());
+
+        // Alt+Enter while busy queues even when a tool drawer is focused.
+        let alpha = add_tool(&mut chat, "alpha", "x");
+        chat.focused_drawer = Some(alpha.clone());
+        chat.input = "queued via alt enter".into();
+        let queued_alt = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        assert!(matches!(
+            queued_alt,
+            Some(Action::Status(message)) if message.contains("1 waiting")
+        ));
+        assert!(
+            !expanded_of(&chat, &alpha),
+            "Alt+Enter queued instead of toggling drawer"
+        );
+
+        // Tab while busy with non-empty text also queues.
+        chat.input = "queued via tab".into();
+        assert!(chat.wants_tab());
+        let queued_tab = chat.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(matches!(
+            queued_tab,
+            Some(Action::Status(message)) if message.contains("2 waiting")
+        ));
+        assert_eq!(
+            chat.queued_prompts
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["queued via alt enter", "queued via tab"]
+        );
+    }
+
+    #[test]
+    fn busy_enter_footer_shows_steer_queue_interrupt_hint_only_while_busy() {
+        let mut chat = ChatComponent::default();
+        chat.turns.push(Turn::User("hi".into()));
+        let idle = render_chat_to_string(&mut chat, 80, 12);
+        assert!(
+            !idle.contains(BUSY_FOOTER_HINT),
+            "idle footer must not show busy hint, got: {idle:?}"
+        );
+
+        chat.busy = true;
+        let busy = render_chat_to_string(&mut chat, 80, 12);
+        assert!(
+            busy.contains("enter steer · alt+enter queue · esc interrupt"),
+            "busy footer must show exact hint, got: {busy:?}"
+        );
+    }
+
+    #[test]
     fn enter_while_busy_queues_fifo_and_finish_submits_next() {
         let mut chat = ChatComponent {
             input: "first follow-up".into(),
             busy: true,
             ..Default::default()
         };
-        let first = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let first = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
         assert!(matches!(first, Some(Action::Status(message)) if message.contains("1 waiting")));
         chat.input = "second follow-up".into();
-        let second = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let second = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
         assert!(matches!(second, Some(Action::Status(message)) if message.contains("2 waiting")));
         assert!(chat.input.is_empty());
         assert_eq!(chat.queued_prompts.len(), 2);
@@ -8530,7 +8674,7 @@ mod tests {
             busy: true,
             ..Default::default()
         };
-        let queued = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let queued = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
         assert!(matches!(queued, Some(Action::Status(_))));
 
         let interrupt = chat.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
@@ -8560,7 +8704,7 @@ mod tests {
             busy: true,
             ..Default::default()
         };
-        let _ = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let _ = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
 
         let terminal = chat.update(&turn_finished(
             AgentTurnStatus::Failed,
@@ -8583,7 +8727,7 @@ mod tests {
         };
         let model_pause = chat.pause_queued_prompts_for_model();
         chat.input = "run on the new model".into();
-        let _ = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let _ = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
 
         assert!(chat
             .update(&turn_finished(AgentTurnStatus::Completed, None))
@@ -8610,7 +8754,7 @@ mod tests {
             };
             let model_pause = chat.pause_queued_prompts_for_model();
             chat.input = "must remain paused".into();
-            let _ = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            let _ = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
             let error = matches!(status, AgentTurnStatus::Failed).then_some("provider failed");
 
             let _ = chat.update(&turn_finished(status, error));
@@ -8644,7 +8788,7 @@ mod tests {
         };
         let model_generation = chat.pause_queued_prompts_for_model();
         chat.input = "old queued".into();
-        let _ = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let _ = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
 
         let stop = chat.run_slash("/stop", "").expect("interrupt action");
         chat.update(&stop);
@@ -8699,7 +8843,7 @@ mod tests {
             panic!("expected root submission");
         };
         escaped.input = "follow-up".into();
-        let _ = escaped.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let _ = escaped.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
         escaped.update(&Action::TurnOutcomeUnknown {
             submission_id,
             session_id: AgentSessionId(Uuid::from_u128(9941)),
@@ -8727,7 +8871,7 @@ mod tests {
             panic!("expected root submission");
         };
         chat.input = "follow-up".into();
-        let _ = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let _ = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
         let interrupt = chat
             .handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
             .expect("interrupt action");
@@ -8758,7 +8902,7 @@ mod tests {
             ..Default::default()
         };
         chat.input = "wait".into();
-        let _ = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let _ = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
         chat.update(&Action::InterruptTurn);
 
         let outcome = chat.update(&turn_finished(AgentTurnStatus::Completed, None));
@@ -8782,7 +8926,7 @@ mod tests {
             };
             for prompt in ["first", "second"] {
                 chat.input = prompt.into();
-                let _ = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                let _ = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
             }
             chat.input = command.into();
 
@@ -8809,7 +8953,7 @@ mod tests {
             panic!("expected root submission");
         };
         chat.input = "follow-up".into();
-        let queued = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let queued = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
         assert!(matches!(queued, Some(Action::Status(_))));
 
         let turn_id = AgentTurnId(Uuid::from_u128(9901));
@@ -8849,7 +8993,7 @@ mod tests {
                 panic!("expected root submission");
             };
             chat.input = "follow-up".into();
-            let _ = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            let _ = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
             let turn_id = AgentTurnId(Uuid::from_u128(9910 + index));
             let error = matches!(status, AgentTurnStatus::Failed).then_some("provider failed");
 
@@ -8893,7 +9037,7 @@ mod tests {
                 panic!("expected root submission");
             };
             chat.input = "follow-up".into();
-            let _ = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            let _ = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
             let error = matches!(status, AgentTurnStatus::Failed).then_some("provider failed");
             let _ = chat.update(&turn_finished_for(
                 AgentTurnId(Uuid::from_u128(9920 + index)),
@@ -8930,7 +9074,7 @@ mod tests {
             panic!("expected root submission");
         };
         failed.input = "follow-up".into();
-        let _ = failed.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let _ = failed.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
         failed.update(&Action::TurnSendFailed {
             submission_id,
             prompt: "root".into(),
@@ -8964,7 +9108,7 @@ mod tests {
             panic!("expected root submission");
         };
         busy.input = "follow-up".into();
-        let _ = busy.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let _ = busy.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
         busy.update(&Action::TurnSessionBusy {
             submission_id,
             session_id: AgentSessionId(Uuid::from_u128(9902)),
@@ -9058,7 +9202,7 @@ mod tests {
         };
         let model_generation = chat.pause_queued_prompts_for_model();
         chat.input = "follow-up".into();
-        let _ = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let _ = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
         chat.update(&Action::InterruptTurn);
 
         chat.update(&Action::TurnSendFailed {
@@ -9098,7 +9242,7 @@ mod tests {
             panic!("expected root submission");
         };
         chat.input = "follow-up".into();
-        let _ = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let _ = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
         chat.update(&Action::TurnSessionBusy {
             submission_id,
             session_id: AgentSessionId(Uuid::from_u128(9903)),
@@ -9128,7 +9272,7 @@ mod tests {
             busy: true,
             ..Default::default()
         };
-        let _ = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let _ = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
         let _ = render_chat_to_string(&mut chat, 50, 12);
         assert!(!chat.queued_prompts.is_empty());
         assert!(chat.last_wrapped_rows.is_some());
