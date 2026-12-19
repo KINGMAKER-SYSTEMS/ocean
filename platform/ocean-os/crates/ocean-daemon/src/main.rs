@@ -9390,26 +9390,17 @@ where
     ))
 }
 
-/// Transcribe raw audio bytes via xAI STT (voice phase 4). The daemon holds
-/// the xAI key; the surface proxy forwards `/api/stt` here so the browser
-/// never touches the provider credential.
+/// Transcribe raw audio bytes via the configured `[voice.stt]` upstreams
+/// (voice phase 4). The daemon holds provider keys; the surface proxy forwards
+/// `/api/stt` here so the browser never touches a provider credential. Absent
+/// `[voice.stt]` section → today's pure-xAI path. A configuration load or
+/// validation failure is a hard 503 — fail closed, never silently fall back to
+/// xAI with a half-read config.
 async fn voice_stt(
     State(_state): State<AppState>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> (StatusCode, Json<Value>) {
-    let key = match ocean_providers::resolve_xai_api_key() {
-        Some(k) => k,
-        None => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({
-                    "error": "no xAI credential configured (XAI_API_KEY / auth.json xai block)"
-                })),
-            );
-        }
-    };
-
     if body.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -9422,11 +9413,124 @@ async fn voice_stt(
             .get(header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok()),
     );
-    match voice_speech::transcribe(&key, &body, audio_format).await {
-        Ok(text) => (StatusCode::OK, Json(json!({ "text": text }))),
+    // Fail closed: a present-but-invalid ocean.toml must not degrade into the
+    // pure-xAI path (that would upload local-only clips to a paid provider).
+    let stt_cfg = match ocean_agent::DaemonConfig::load(_state.runtime.config_dir()) {
+        Ok(cfg) => cfg.voice.and_then(|voice| voice.stt),
         Err(err) => {
+            // Bounded, path-free note; the detail stays in the daemon log.
+            tracing::warn!(error = %err, "voice.stt config failed to load; rejecting STT");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "daemon voice.stt configuration failed to load" })),
+            );
+        }
+    };
+    let timeout = voice_speech::stt_timeout(body.len());
+
+    let chain: Vec<voice_speech::SttProviderId> = match &stt_cfg {
+        Some(stt_cfg) => stt_cfg
+            .providers
+            .iter()
+            .filter_map(|p| voice_speech::SttProviderId::parse(p))
+            .collect(),
+        None => vec![voice_speech::SttProviderId::Xai],
+    };
+
+    let mut first_error: Option<voice_speech::SttUpstreamError> = None;
+    let mut text: Option<String> = None;
+    for provider in chain {
+        // Credentials resolve per attempt, only for the paid provider being
+        // tried: a local-only installation never needs an xAI key, and the
+        // OpenAI upstream must carry OpenAI's credential — never xAI's.
+        let attempt = match provider {
+            voice_speech::SttProviderId::Local => {
+                voice_speech::transcribe_local(
+                    stt_cfg
+                        .as_ref()
+                        .and_then(|c| c.local_url.as_deref())
+                        .unwrap_or_default(),
+                    voice_speech::LocalSttKind::from_config(
+                        stt_cfg.as_ref().and_then(|c| c.local_kind.as_deref()),
+                    ),
+                    stt_cfg.as_ref().and_then(|c| c.local_model.as_deref()),
+                    audio_format,
+                    &body,
+                    timeout,
+                )
+                .await
+            }
+            voice_speech::SttProviderId::Openai => {
+                let key = ocean_providers::resolve_credential_from_env(
+                    &ocean_providers::ProviderId::OpenAi,
+                );
+                match key {
+                    Ok(Some(credential)) => {
+                        let url = stt_cfg
+                            .as_ref()
+                            .and_then(|c| c.openai_url.as_deref())
+                            .unwrap_or_default();
+                        let model = stt_cfg
+                            .as_ref()
+                            .and_then(|c| c.openai_model.as_deref())
+                            .unwrap_or("whisper-1");
+                        voice_speech::transcribe_openai(
+                            credential.secret.expose(),
+                            url,
+                            model,
+                            audio_format,
+                            &body,
+                            timeout,
+                        )
+                        .await
+                    }
+                    _ => Err(voice_speech::SttUpstreamError::MissingCredential),
+                }
+            }
+            voice_speech::SttProviderId::Xai => match ocean_providers::resolve_xai_api_key() {
+                Some(key) => {
+                    voice_speech::transcribe(
+                        &key,
+                        voice_speech::XAI_STT_URL,
+                        &body,
+                        audio_format,
+                        timeout,
+                    )
+                    .await
+                }
+                None => Err(voice_speech::SttUpstreamError::MissingCredential),
+            },
+        };
+        match attempt {
+            Ok(transcript) => {
+                text = Some(transcript);
+                break;
+            }
+            // A provider that rejected the clip or is misconfigured stops the
+            // chain: the same audio would be rejected (or lost) everywhere,
+            // and rejected clips must never be re-sent to a paid provider.
+            Err(err) => {
+                let retryable = err.is_retryable();
+                first_error = first_error.or(Some(err));
+                if !retryable {
+                    break;
+                }
+            }
+        }
+    }
+
+    match text {
+        Some(text) => (StatusCode::OK, Json(json!({ "text": text }))),
+        None => {
+            let err =
+                first_error.unwrap_or(voice_speech::SttUpstreamError::Unavailable { status: None });
             tracing::warn!(error = %err, "stt upstream failed");
-            (StatusCode::BAD_GATEWAY, Json(json!({ "error": err })))
+            let status = if err.is_retryable() {
+                StatusCode::BAD_GATEWAY
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(json!({ "error": err.describe("voice.stt") })))
         }
     }
 }
@@ -15543,6 +15647,124 @@ mod tests {
 
         let over = send(voice_speech::MAX_STT_AUDIO_BYTES + 1).await.unwrap();
         assert_eq!(over.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    /// #1768 route verification: `providers = ["local"]` with a working local
+    /// whisper server must transcribe without any xAI (or OpenAI) credential
+    /// in the environment, and a clip the local server rejects with 4xx must
+    /// stop the chain instead of falling through to a paid provider.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn voice_stt_local_only_chain_needs_no_xai_credential_and_rejection_stops_fallback() {
+        use tower::ServiceExt as _;
+
+        // Both scenarios run in-process. Credential isolation comes from a
+        // test-only auth.json (OCEAN_AUTH_FILE) that provides exactly the xAI
+        // key the fallback scenario needs.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // First scenario: the local server accepts the clip.
+        let accept_app: axum::Router = axum::Router::new().route(
+            "/v1/audio/transcriptions",
+            axum::routing::post(|| async { axum::Json(json!({ "text": "local transcript" })) }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, accept_app).await.unwrap();
+        });
+
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = root.path().join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join("ocean.toml"),
+            format!(
+                "[voice.stt]\nproviders = [\"local\"]\nlocal_url = \"http://{addr}\"\nlocal_model = \"large-v3\"\n"
+            ),
+        )
+        .unwrap();
+        let runtime =
+            Arc::new(AgentRuntime::with_config_dir(config_dir.clone()).expect("fake runtime"));
+        let state = AppState {
+            runtime,
+            ..permission_test_state()
+        };
+        let content_headers = {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            headers
+        };
+        let response = voice_stt(
+            axum::extract::State(state.clone()),
+            content_headers.clone(),
+            axum::body::Bytes::from_static(b"webm bytes"),
+        )
+        .await;
+        assert_eq!(response.0, StatusCode::OK, "{:?}", response.1);
+        assert_eq!(response.1 .0["text"], "local transcript");
+        server.abort();
+
+        // Second scenario: the local server rejects the clip with 422 and an
+        // xAI credential IS resolvable — the chain must still stop so the
+        // rejected audio is never re-sent to xAI.
+        let reject_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let reject_addr = reject_listener.local_addr().unwrap();
+        let reject_app: axum::Router = axum::Router::new().route(
+            "/v1/audio/transcriptions",
+            axum::routing::post(|| async {
+                (
+                    axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                    axum::Json(json!({ "error": "Bearer sk-secret-token=abc123 leaked detail" })),
+                )
+            }),
+        );
+        let reject_server = tokio::spawn(async move {
+            axum::serve(reject_listener, reject_app).await.unwrap();
+        });
+        std::fs::write(
+            config_dir.join("ocean.toml"),
+            format!(
+                "[voice.stt]\nproviders = [\"local\", \"xai\"]\nlocal_url = \"http://{reject_addr}\"\nlocal_model = \"large-v3\"\n"
+            ),
+        )
+        .unwrap();
+        let runtime =
+            Arc::new(AgentRuntime::with_config_dir(config_dir.clone()).expect("fake runtime"));
+        let state = AppState {
+            runtime,
+            ..permission_test_state()
+        };
+        // Provide an xAI credential through the test's own auth file so the
+        // fallback would fire if the chain advanced (it must not).
+        let auth = root.path().join("auth.json");
+        std::fs::write(
+            &auth,
+            r#"{"providers":{"xai":{"api_key":"xai-test-key-not-real"}}}"#,
+        )
+        .unwrap();
+        let previous_auth = std::env::var_os("OCEAN_AUTH_FILE");
+        std::env::set_var("OCEAN_AUTH_FILE", &auth);
+        let response = voice_stt(
+            axum::extract::State(state),
+            content_headers,
+            axum::body::Bytes::from_static(b"webm bytes"),
+        )
+        .await;
+        match previous_auth {
+            Some(value) => std::env::set_var("OCEAN_AUTH_FILE", value),
+            None => std::env::remove_var("OCEAN_AUTH_FILE"),
+        }
+        reject_server.abort();
+        assert_eq!(response.0, StatusCode::BAD_REQUEST, "{:?}", response.1);
+        let err = response.1 .0["error"].as_str().unwrap_or_default();
+        assert!(err.contains("422"), "sanitized error: {err}");
+        // No upstream payload, no credential material, no URL in the error.
+        assert!(!err.contains("Bearer"), "error leaked payload: {err}");
+        assert!(!err.contains("xai-test-key"), "error leaked key: {err}");
+        assert!(!err.contains("127.0.0.1"), "error leaked URL: {err}");
     }
 
     fn persistent_room_http_json(raw: &str) -> serde_json::Value {

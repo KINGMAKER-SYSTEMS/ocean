@@ -67,6 +67,157 @@ pub struct DaemonConfig {
     pub project_compatibility: Vec<ProjectCompatibility>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_mcp: Vec<ProjectMcpApproval>,
+    /// The optional `[voice.stt]` table: additional speech-to-text upstreams
+    /// (local whisper server, OpenAI-compatible endpoint) beyond xAI. Absent →
+    /// today's pure-xAI behavior (zero change).
+    #[serde(default)]
+    pub voice: Option<VoiceSection>,
+}
+
+/// The `[voice]` table. Currently only `[voice.stt]` is defined.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VoiceSection {
+    #[serde(default)]
+    pub stt: Option<VoiceSttConfig>,
+}
+
+/// `[voice.stt]`: ordered STT upstream selection plus the per-upstream
+/// endpoints. `providers` lists which upstreams to try, in priority order
+/// (`local` | `xai` | `openai`); omitted → local-first default chain, empty →
+/// invalid. A custom Deserialize impl records whether the key was present so
+/// [`VoiceSttConfig::validate`] can tell an omitted list from an empty one.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VoiceSttConfig {
+    /// Ordered upstream ids: `local`, `xai`, `openai`. Empty/absent → xAI.
+    #[serde(default)]
+    pub providers: Vec<String>,
+    /// Base URL of a local OpenAI-compatible or whisper.cpp server
+    /// (`http://127.0.0.1:8080`); the path is appended per `local_kind`.
+    #[serde(default)]
+    pub local_url: Option<String>,
+    /// `openai` (default) → `{local_url}/v1/audio/transcriptions`;
+    /// `whispercpp` → `{local_url}/inference`.
+    #[serde(default)]
+    pub local_kind: Option<String>,
+    /// Model id sent to the local server (whisper.cpp servers often need none).
+    #[serde(default)]
+    pub local_model: Option<String>,
+    /// Base URL of an OpenAI-compatible transcription endpoint
+    /// (`{openai_url}/v1/audio/transcriptions`).
+    #[serde(default)]
+    pub openai_url: Option<String>,
+    /// Model id for the OpenAI-compatible endpoint (e.g. `gpt-4o-transcribe`).
+    #[serde(default)]
+    pub openai_model: Option<String>,
+    /// Serde bookkeeping: `true` iff the TOML contained an explicit
+    /// `providers` key. Distinguishes an omitted list (gets the local-first
+    /// default at validate time) from an explicitly empty one (rejected).
+    #[serde(skip)]
+    pub(crate) providers_was_omitted: bool,
+}
+
+impl<'de> Deserialize<'de> for VoiceSttConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            #[serde(default)]
+            providers: Vec<String>,
+            #[serde(default)]
+            local_url: Option<String>,
+            #[serde(default)]
+            local_kind: Option<String>,
+            #[serde(default)]
+            local_model: Option<String>,
+            #[serde(default)]
+            openai_url: Option<String>,
+            #[serde(default)]
+            openai_model: Option<String>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        Ok(Self {
+            providers_was_omitted: raw.providers.is_empty(),
+            providers: raw.providers,
+            local_url: raw.local_url,
+            local_kind: raw.local_kind,
+            local_model: raw.local_model,
+            openai_url: raw.openai_url,
+            openai_model: raw.openai_model,
+        })
+    }
+}
+
+impl VoiceSttConfig {
+    /// Cross-field invariants for `[voice.stt]`, run at config load. An
+    /// omitted `providers` list defaults to the local-first chain from
+    /// #1752/#1769 (`["local", "xai"]` when a `local_url` is configured,
+    /// otherwise `["xai"]`); an explicitly empty list stays an error.
+    pub(crate) fn validate(&mut self) -> anyhow::Result<()> {
+        if self.providers.is_empty() && !self.providers_was_omitted {
+            let local = self
+                .local_url
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|url| !url.is_empty());
+            self.providers = if local {
+                vec!["local".into(), "xai".into()]
+            } else {
+                vec!["xai".into()]
+            };
+        }
+        anyhow::ensure!(
+            !self.providers.is_empty(),
+            "[voice.stt] providers must be non-empty (omit the section entirely for xAI-only)"
+        );
+        for provider in &self.providers {
+            match provider.as_str() {
+                "local" => {
+                    let url = self.local_url.as_deref().map(str::trim);
+                    anyhow::ensure!(
+                        url.is_some_and(|u| !u.is_empty()),
+                        "[voice.stt] providers includes \"local\" but local_url is not set"
+                    );
+                    let kind = self.local_kind.as_deref().map(str::trim);
+                    anyhow::ensure!(
+                        kind.is_none_or(|k| k == "openai" || k == "whispercpp"),
+                        "[voice.stt] local_kind must be \"openai\" or \"whispercpp\""
+                    );
+                    // The default local kind is OpenAI-compatible, and those
+                    // servers (Speaches, faster-whisper's OpenAI shim, …)
+                    // require a model id per request; whisper.cpp servers load
+                    // their own, so the model stays optional there.
+                    if kind.is_none_or(|k| k == "openai") {
+                        anyhow::ensure!(
+                            self.local_model
+                                .as_deref()
+                                .map(str::trim)
+                                .is_some_and(|m| !m.is_empty()),
+                            "[voice.stt] local openai-compatible kind requires a nonblank local_model"
+                        );
+                    }
+                }
+                "xai" => {}
+                "openai" => {
+                    let url = self.openai_url.as_deref().map(str::trim);
+                    anyhow::ensure!(
+                        url.is_some_and(|u| !u.is_empty()),
+                        "[voice.stt] providers includes \"openai\" but openai_url is not set"
+                    );
+                }
+                other => {
+                    anyhow::bail!(
+                        "[voice.stt] unknown provider `{other}` (use local | xai | openai)"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -292,6 +443,11 @@ impl DaemonConfig {
             }
         }
         crate::project_mcp::validate_approvals(self)?;
+        if let Some(voice) = &mut self.voice {
+            if let Some(stt) = &mut voice.stt {
+                stt.validate()?;
+            }
+        }
         let mut seen = HashSet::new();
         for s in &self.mcp.server {
             // Server names namespace tools as `mcp__<name>__<tool>`. Two servers
@@ -406,6 +562,126 @@ mod tests {
         let encoded = toml::to_string(&grant).unwrap();
         assert!(encoded.contains("\"opencode\""));
         assert!(!encoded.contains("open_code"));
+    }
+
+    #[test]
+    fn voice_stt_section_absent_yields_none_and_defaults() {
+        let cfg: DaemonConfig = toml::from_str("mcp = { server = [] }").unwrap();
+        assert!(cfg.voice.is_none());
+        assert!(cfg.web_search.is_none());
+    }
+
+    #[test]
+    fn voice_stt_section_parses_all_fields() {
+        let cfg: DaemonConfig = toml::from_str(
+            r#"
+            [voice.stt]
+            providers = ["local", "openai", "xai"]
+            local_url = "http://127.0.0.1:8080"
+            local_kind = "whispercpp"
+            local_model = "large-v3"
+            openai_url = "https://api.openai.com"
+            openai_model = "gpt-4o-transcribe"
+        "#,
+        )
+        .unwrap();
+        let stt = cfg.voice.as_ref().unwrap().stt.as_ref().unwrap();
+        assert_eq!(stt.providers, vec!["local", "openai", "xai"]);
+        assert_eq!(stt.local_url.as_deref(), Some("http://127.0.0.1:8080"));
+        assert_eq!(stt.local_kind.as_deref(), Some("whispercpp"));
+        assert_eq!(stt.local_model.as_deref(), Some("large-v3"));
+        assert_eq!(stt.openai_url.as_deref(), Some("https://api.openai.com"));
+        assert_eq!(stt.openai_model.as_deref(), Some("gpt-4o-transcribe"));
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn voice_stt_section_rejects_unknown_fields_and_providers() {
+        // Unknown key inside [voice.stt] → deny_unknown_fields error.
+        assert!(
+            toml::from_str::<DaemonConfig>("[voice.stt]\nproviders = [\"xai\"]\nbogus = 1")
+                .is_err()
+        );
+        let cfg: DaemonConfig = toml::from_str("[voice.stt]\nproviders = [\"groq\"]").unwrap();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("unknown provider"), "got: {err}");
+    }
+
+    #[test]
+    fn voice_stt_section_requires_url_for_selected_providers() {
+        // local without local_url
+        let cfg: DaemonConfig = toml::from_str("[voice.stt]\nproviders = [\"local\"]").unwrap();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("local_url"), "got: {err}");
+
+        // openai without openai_url
+        let cfg: DaemonConfig = toml::from_str("[voice.stt]\nproviders = [\"openai\"]").unwrap();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("openai_url"), "got: {err}");
+
+        // xai-only section is fine with no URLs.
+        let cfg: DaemonConfig = toml::from_str("[voice.stt]\nproviders = [\"xai\"]").unwrap();
+        cfg.validate().unwrap();
+
+        // The local-openai default kind requires a nonblank `local_model`
+        // (Speaches and other OpenAI-compatible servers reject model-less
+        // requests); whisper.cpp keeps the model optional.
+        let cfg: DaemonConfig = toml::from_str(
+            "[voice.stt]\nproviders = [\"local\"]\nlocal_url = \"http://127.0.0.1:8080\"",
+        )
+        .unwrap();
+        assert!(cfg.validate().is_err());
+        let cfg: DaemonConfig = toml::from_str(
+            "[voice.stt]\nproviders = [\"local\"]\nlocal_url = \"http://127.0.0.1:8080\"\nlocal_model = \" \"",
+        )
+        .unwrap();
+        assert!(cfg.validate().is_err());
+        let cfg: DaemonConfig = toml::from_str(
+            "[voice.stt]\nproviders = [\"local\"]\nlocal_url = \"http://127.0.0.1:8080\"\nlocal_model = \"large-v3\"",
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        // whisper.cpp servers load their own model: `local_model` stays
+        // optional for that kind.
+        let cfg: DaemonConfig = toml::from_str(
+            "[voice.stt]\nproviders = [\"local\"]\nlocal_url = \"http://127.0.0.1:8080\"\nlocal_kind = \"whispercpp\"",
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn voice_stt_section_rejects_empty_providers() {
+        let cfg: DaemonConfig = toml::from_str("[voice.stt]\nproviders = []").unwrap();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("must be non-empty"), "got: {err}");
+    }
+
+    /// Omitted `providers` gets the local-first default from #1752/#1769:
+    /// `["local", "xai"]` when a local URL is configured, else `["xai"]`.
+    /// An explicitly empty `providers = []` stays a validation error.
+    #[test]
+    fn voice_stt_section_defaults_providers_when_omitted() {
+        let cfg: DaemonConfig = toml::from_str(
+            "[voice.stt]\nlocal_url = \"http://127.0.0.1:8080\"\nlocal_kind = \"whispercpp\"",
+        )
+        .unwrap();
+        let stt = cfg.voice.as_ref().unwrap().stt.as_ref().unwrap();
+        assert_eq!(stt.providers, Vec::<String>::new(), "parse leaves it empty");
+        cfg.validate().unwrap();
+        assert_eq!(stt.providers, vec!["local", "xai"]);
+
+        // No local URL → xAI only (today's pure-xAI behavior, unchanged).
+        let cfg: DaemonConfig =
+            toml::from_str("[voice.stt]\nopenai_url = \"https://api.openai.com\"").unwrap();
+        let stt = cfg.voice.as_ref().unwrap().stt.as_ref().unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(stt.providers, vec!["xai"]);
+
+        // Explicit empty list remains rejected — the operator asked for no
+        // upstream, which cannot be honored.
+        let cfg: DaemonConfig = toml::from_str("[voice.stt]\nproviders = []").unwrap();
+        assert!(cfg.validate().is_err());
     }
 
     #[test]
