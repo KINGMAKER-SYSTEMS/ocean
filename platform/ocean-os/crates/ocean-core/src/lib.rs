@@ -1,5 +1,7 @@
 //! Shared protocol types for Ocean daemon clients.
 
+use std::path::Path;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -391,6 +393,59 @@ pub struct SessionSummary {
     /// Updated-at epoch ms — used by clients to render relative time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_ms: Option<i64>,
+}
+
+/// Client surfaces that count as human-facing (`ocean_agent::system_prompt`'s
+/// `surface_flag` taxonomy): the TUI, every `surface-*` client, the CLI,
+/// leo-voice, and ACP/Zed.
+const INTERACTIVE_CLIENT_TYPES: [&str; 10] = [
+    "tui",
+    "surface-web",
+    "surface-tauri",
+    "surface-extension",
+    "surface-mobile",
+    "surface-canvas",
+    "surface-slack",
+    "cli",
+    "leo-voice",
+    "acp-zed",
+];
+
+/// Shared interactive-session rule for persisted session records (TUI resume
+/// picker, session rail, `--continue`, and the daemon):
+///
+/// - any cwd under a `*/factory/worktrees/*` root is headless regardless of
+///   client type or transcript (agent worktree farms flood pickers);
+/// - an explicit `client_type` is interactive only on the human-surface
+///   allow-list above;
+/// - a missing `client_type` (legacy records) is interactive only when the
+///   transcript carries at least 2 real user messages;
+/// - every other string (`factory`, `factory-console`, workers, subagents,
+///   unknown names, empty) is headless.
+pub fn is_interactive_session(client_type: Option<&str>, user_messages: usize, cwd: &str) -> bool {
+    if path_under_factory_worktrees(cwd) {
+        return false;
+    }
+    match client_type {
+        Some(client) => INTERACTIVE_CLIENT_TYPES.contains(&client),
+        None => user_messages >= 2,
+    }
+}
+
+/// True when `cwd` sits inside a `factory/worktrees` subtree: its path
+/// components contain `factory` immediately followed by `worktrees`.
+fn path_under_factory_worktrees(cwd: &str) -> bool {
+    let mut components = Path::new(cwd).components();
+    while let Some(component) = components.next() {
+        if component.as_os_str() == "factory" {
+            if let Some(next) = components.next() {
+                if next.as_os_str() == "worktrees" {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Runtime state exposed by `GET /v1/sessions/{id}` for command-center clients.
@@ -2052,6 +2107,41 @@ mod tests {
         assert_eq!(serialized["stdout"], "partial");
     }
 
+    fn failure_response(terminal_error: Option<&str>, stderr: &str) -> PromptResponse {
+        PromptResponse {
+            ok: false,
+            request_id: None,
+            session_id: None,
+            code: None,
+            stop_reason: default_prompt_stop_reason(),
+            model_rounds: 0,
+            wall_ms: 0,
+            stdout: String::new(),
+            stderr: stderr.into(),
+            terminal_error: terminal_error.map(Into::into),
+            cwd: String::new(),
+            usage: TokenUsage::default(),
+            tool_activity: String::new(),
+        }
+    }
+
+    #[test]
+    fn prompt_response_failure_message_prefers_terminal_error() {
+        // The captured terminal failure wins even when the legacy stderr
+        // transcript is non-empty.
+        let response = failure_response(Some("provider 529"), "round transcript");
+        assert_eq!(response.failure_message(), "provider 529");
+    }
+
+    #[test]
+    fn prompt_response_failure_message_falls_back_to_stderr_then_empty() {
+        assert_eq!(
+            failure_response(None, "timeout").failure_message(),
+            "timeout"
+        );
+        assert_eq!(failure_response(None, "").failure_message(), "");
+    }
+
     #[test]
     fn prompt_request_defaults_for_legacy_clients() {
         let request: PromptRequest = serde_json::from_str(r#"{"prompt":"hello"}"#).unwrap();
@@ -3377,6 +3467,26 @@ mod tests {
         assert!(RoomAgentRunState::Failed { reason: "x".into() }.is_terminal());
     }
 
+    #[test]
+    fn room_agent_run_state_is_parked_only_for_awaiting_reply() {
+        assert!(RoomAgentRunState::AwaitingReply.is_parked());
+        // Parked waits for a thread reply, so it is not a terminal state.
+        assert!(!RoomAgentRunState::AwaitingReply.is_terminal());
+        for state in [
+            RoomAgentRunState::Queued,
+            RoomAgentRunState::Thinking,
+            RoomAgentRunState::RunningTool {
+                label: "edit".into(),
+            },
+            RoomAgentRunState::AwaitingPermission,
+            RoomAgentRunState::Done,
+            RoomAgentRunState::Failed { reason: "x".into() },
+            RoomAgentRunState::Cancelled,
+        ] {
+            assert!(!state.is_parked(), "{state:?} must not count as parked");
+        }
+    }
+
     /// `request_id` is additive: a run body stored before the field existed
     /// still decodes (as `None`), and a present id round-trips under its own
     /// key. Mutation: drop `#[serde(default)]` on the field -> RED.
@@ -3579,5 +3689,61 @@ mod tests {
         assert_eq!(bounded_prose(&"é".repeat(200), 128).chars().count(), 128);
         let bracketed = format!("[{}", "é".repeat(200));
         assert_eq!(bounded_prose(&bracketed, 128).chars().count(), 128);
+    }
+
+    /// Mutation: let `None` count as interactive with fewer than 2 real user
+    /// messages, or let a `tui` client_type override a factory-worktree cwd,
+    /// or let `factory-console` onto the allow-list -> RED.
+    #[test]
+    fn is_interactive_session_applies_one_shared_rule() {
+        // Legacy records (no client_type) need at least 2 real user messages.
+        assert!(!is_interactive_session(None, 0, "/tmp/project"));
+        assert!(!is_interactive_session(None, 1, "/tmp/project"));
+        assert!(is_interactive_session(None, 2, "/tmp/project"));
+
+        // Explicit client types must be on the allow-list, any count.
+        for client in INTERACTIVE_CLIENT_TYPES {
+            assert!(
+                is_interactive_session(Some(client), 0, "/tmp/project"),
+                "{client} should be interactive"
+            );
+        }
+        for client in [
+            "factory",
+            "factory-console",
+            "agentsworld/worker",
+            "ocean-subagent",
+            "unknown-client",
+            "",
+        ] {
+            assert!(
+                !is_interactive_session(Some(client), 2, "/tmp/project"),
+                "{client} should be headless"
+            );
+        }
+
+        // Factory worktree cwds are headless regardless of client or history.
+        for cwd in [
+            "/Users/ada/factory/worktrees/ocean/1712",
+            "/Users/ada/factory/worktrees",
+            "factory/worktrees/agent",
+        ] {
+            assert!(
+                !is_interactive_session(Some("tui"), 3, cwd),
+                "{cwd} should be headless"
+            );
+            assert!(!is_interactive_session(None, 3, cwd));
+        }
+        // Look-alike prefixes stay interactive.
+        assert!(is_interactive_session(
+            Some("tui"),
+            2,
+            "/Users/ada/myfactory/worktrees/ocean"
+        ));
+        assert!(is_interactive_session(
+            Some("tui"),
+            2,
+            "/Users/ada/factoryx/worktrees/ocean"
+        ));
     }
 }
