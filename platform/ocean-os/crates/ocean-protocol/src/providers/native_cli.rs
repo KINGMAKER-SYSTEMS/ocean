@@ -1219,6 +1219,64 @@ exit 17
         }
     }
 
+    #[test]
+    fn antigravity_notice_matches_only_short_notice_prefixes() {
+        for (notice, expected) in [
+            ("Authentication required", ANTIGRAVITY_SIGN_IN),
+            ("Not logged in to Antigravity", ANTIGRAVITY_SIGN_IN),
+            ("Quota reached", "antigravity quota exhausted"),
+            ("Quota exhausted", "antigravity quota exhausted"),
+            ("Quota exceeded", "antigravity quota exhausted"),
+            ("Quota limit reached", "antigravity quota exhausted"),
+        ] {
+            assert_eq!(antigravity_notice(notice).as_deref(), Some(expected));
+        }
+        // The optional warning sign, with and without the U+FE0F variation
+        // selector, is skipped before the prefix match.
+        for lead in ["\u{26a0}", "\u{26a0}\u{fe0f}"] {
+            assert_eq!(
+                antigravity_notice(&format!("{lead} Not logged in to Antigravity")).as_deref(),
+                Some(ANTIGRAVITY_SIGN_IN)
+            );
+            assert_eq!(
+                antigravity_notice(&format!("{lead}Quota reached")).as_deref(),
+                Some("antigravity quota exhausted")
+            );
+        }
+        // A prefix starting the second word still counts as a notice.
+        assert_eq!(
+            antigravity_notice("Error: quota exceeded").as_deref(),
+            Some("antigravity quota exhausted")
+        );
+        assert_eq!(
+            antigravity_notice("Error: authentication required").as_deref(),
+            Some(ANTIGRAVITY_SIGN_IN)
+        );
+        // A prefix glued to an alphanumeric or underscore is ordinary text.
+        for text in [
+            "Quota reached42",
+            "Quota reached_soon",
+            "Authentication required2",
+            "Authentication required_for_setup",
+        ] {
+            assert_eq!(antigravity_notice(text).as_deref(), None, "{text}");
+        }
+        // Ordinary model output and the empty string are not notices.
+        for text in ["", "Here is the answer you asked for."] {
+            assert_eq!(antigravity_notice(text).as_deref(), None, "{text}");
+        }
+        // The cap is 400 chars, so a notice at the cap matches and one past it
+        // is treated as ordinary output.
+        let exactly_400 = format!("Quota reached {}", "a".repeat(386));
+        assert_eq!(exactly_400.chars().count(), 400);
+        assert_eq!(
+            antigravity_notice(&exactly_400).as_deref(),
+            Some("antigravity quota exhausted")
+        );
+        let too_long = format!("Quota reached {}", "a".repeat(387));
+        assert_eq!(antigravity_notice(&too_long).as_deref(), None);
+    }
+
     /// Real `grok -p .. --output-format streaming-json --always-approve` output
     /// (grok 1.0.97, grok-4.7-build) for a list_dir + read_file turn.
     const GROK_FIXTURE: &str = include_str!("../../tests/fixtures/grok_streaming_json.jsonl");

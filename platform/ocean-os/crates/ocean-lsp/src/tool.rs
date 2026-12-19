@@ -768,6 +768,86 @@ mod tests {
         assert!(collect_workspace_edit(&with_rename_file).is_err());
     }
 
+    #[test]
+    fn edited_text_applies_non_overlapping_edits_on_different_lines() {
+        // Pure string computation: the path only ever appears in messages,
+        // so nothing on disk is read or written.
+        let path = Path::new("/w/a.rs");
+        let text = "fn foo() {}\nfoo();\n";
+        // Server order is first-line-first; application is last-first, so the
+        // earlier offsets stay valid without recomputing them.
+        let edits = [
+            (0, 3, 0, 6, "bar".to_string()),
+            (1, 0, 1, 3, "bar".to_string()),
+        ];
+        assert_eq!(
+            edited_text(path, text, &edits).unwrap(),
+            "fn bar() {}\nbar();\n"
+        );
+    }
+
+    #[test]
+    fn edited_text_applies_two_edits_on_one_line() {
+        let path = Path::new("/w/a.rs");
+        let text = "foo + foo\n";
+        // Both `foo`s are renamed in one pass; the later edit is applied
+        // first, leaving the earlier offset untouched.
+        let edits = [
+            (0, 0, 0, 3, "alpha".to_string()),
+            (0, 6, 0, 9, "beta".to_string()),
+        ];
+        assert_eq!(edited_text(path, text, &edits).unwrap(), "alpha + beta\n");
+    }
+
+    #[test]
+    fn edited_text_maps_utf16_columns_after_multibyte_chars() {
+        let path = Path::new("/w/a.rs");
+        // 'é' is 2 bytes / 1 UTF-16 unit and '😀' is 4 bytes / 2 UTF-16
+        // units, so `old` sits at UTF-16 columns 18..21 but byte columns
+        // 21..24: a byte-column bug would slice into `use`.
+        let text = "let é = \"😀\"; use old;\n";
+        let edits = [(0, 18, 0, 21, "new".to_string())];
+        assert_eq!(
+            edited_text(path, text, &edits).unwrap(),
+            "let é = \"😀\"; use new;\n"
+        );
+    }
+
+    #[test]
+    fn edited_text_rejects_out_of_range_line() {
+        let path = Path::new("/w/a.rs");
+        // Two content lines plus a trailing newline: line 2 is the empty
+        // final line, line 3 does not exist.
+        let text = "foo();\nbar();\n";
+        let edits = [(3, 0, 3, 3, "x".to_string())];
+        let err = edited_text(path, text, &edits).unwrap_err();
+        assert!(err.contains("out of range"), "{err}");
+        assert!(err.contains(&path.display().to_string()), "{err}");
+    }
+
+    #[test]
+    fn edited_text_rejects_reversed_range() {
+        let path = Path::new("/w/a.rs");
+        let text = "abcdef\n";
+        // Start after end on one line, and start line after end line.
+        for (sl, sc, el, ec) in [(0, 4, 0, 2), (1, 0, 0, 2)] {
+            let edits = [(sl, sc, el, ec, "X".to_string())];
+            let err = edited_text(path, text, &edits).unwrap_err();
+            assert!(err.contains("reversed"), "{err}");
+            assert!(err.contains(&path.display().to_string()), "{err}");
+        }
+    }
+
+    #[test]
+    fn edited_text_rejects_overlapping_edits() {
+        let path = Path::new("/w/a.rs");
+        let text = "abcdef\n";
+        let edits = [(0, 0, 0, 4, "X".to_string()), (0, 2, 0, 6, "Y".to_string())];
+        let err = edited_text(path, text, &edits).unwrap_err();
+        assert!(err.contains("overlapping"), "{err}");
+        assert!(err.contains(&path.display().to_string()), "{err}");
+    }
+
     #[tokio::test]
     async fn apply_edits_rewrites_disk_last_first() {
         let dir = std::env::temp_dir().join(format!("ocean-lsp-apply-{}", std::process::id()));

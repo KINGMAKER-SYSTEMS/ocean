@@ -1527,6 +1527,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn first_line_end_finds_each_line_end_shape() {
+        // No bytes and no terminator are both "no complete line yet".
+        assert_eq!(first_line_end(b""), None);
+        assert_eq!(first_line_end(b"abc"), None);
+        // LF, CRLF and a lone CR each end the first line just past their bytes.
+        assert_eq!(first_line_end(b"ab\ncd"), Some(3));
+        assert_eq!(first_line_end(b"ab\r\ncd"), Some(4));
+        assert_eq!(first_line_end(b"ab\rcd"), Some(3));
+        // A line end at the very start.
+        assert_eq!(first_line_end(b"\n"), Some(1));
+        assert_eq!(first_line_end(b"\r\n"), Some(2));
+        // The first end wins; later ends belong to the next line.
+        assert_eq!(first_line_end(b"a\n\r\n"), Some(2));
+    }
+
+    #[test]
+    fn first_line_end_holds_a_trailing_cr_for_its_possible_lf() {
+        // A CR in the last byte of a chunk is not a line end yet: the LF that
+        // would turn it into a CRLF may be the first byte of the next chunk.
+        assert_eq!(first_line_end(b"ab\r"), None);
+        // Once that LF arrives, the same line ends just past the CRLF.
+        assert_eq!(first_line_end(b"ab\r\n"), Some(4));
+    }
+
+    #[test]
+    fn check_response_size_accepts_the_cap_and_rejects_one_byte_more() {
+        assert!(check_response_size(MAX_MESSAGE_BYTES).is_ok());
+        assert!(check_response_size(MAX_MESSAGE_BYTES + 1).is_err());
+    }
+
     #[tokio::test]
     async fn complete_lines_forwards_each_line_once_its_end_arrives() {
         use futures_util::stream;
