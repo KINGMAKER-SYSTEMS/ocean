@@ -52,6 +52,8 @@ single-threaded measurement only.
 
 ## Verification
 
+- For filtered request limits, run `cargo test -p ocean-walker --test request_limit`.
+
 - For closure-based traversal decisions, run
   `cargo test -p ocean-walker --test for_each_entry`.
 - For direct candidate execution, run
