@@ -262,7 +262,8 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 - Run `cargo test -p ocean-runtime error::tests` for HTTP status propagation and the max-turn and timeout messages.
 
 - Run `cargo test -p ocean-runtime resource_uri` for scheme parsing, kind lookup,
-  token validation errors and per-kind path limits.
+  token validation errors, per-kind path limits, and exact byte recovery for
+  valid UTF-8, invalid UTF-8, and empty resources.
 
 - Issue #518: disk reads stream the opened file to EOF with bounded preview and
   capture memory, so 1-based line windows can advance beyond the old byte
