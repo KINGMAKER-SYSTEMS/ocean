@@ -1679,4 +1679,86 @@ mod tests {
         );
         assert!(!recall2.is_carried());
     }
+
+    // ---- seeded_pick: the deterministic tie-break primitive ------------------
+
+    // A lone candidate has nothing to tie against: it is returned for any seed.
+    #[test]
+    fn seeded_pick_returns_single_candidate() {
+        let solo = uid(7);
+        for seed in [0u64, 1, 42, u64::MAX] {
+            assert_eq!(seeded_pick(&[solo], seed), solo);
+        }
+    }
+
+    // The winner is always drawn from the candidate set, never invented.
+    #[test]
+    fn seeded_pick_winner_is_always_a_candidate() {
+        for n in 1u8..=6 {
+            let candidates: Vec<Uuid> = (1..=n).map(uid).collect();
+            for seed in 0..64u64 {
+                assert!(
+                    candidates.contains(&seeded_pick(&candidates, seed)),
+                    "winner outside candidate set for n={n}, seed={seed}"
+                );
+            }
+        }
+    }
+
+    // The same (candidates, seed) always yields the same winner.
+    #[test]
+    fn seeded_pick_is_stable_across_repeated_calls() {
+        let candidates = vec![uid(1), uid(2), uid(3), uid(4), uid(5)];
+        for seed in 0..16u64 {
+            let first = seeded_pick(&candidates, seed);
+            for _ in 0..8 {
+                assert_eq!(seeded_pick(&candidates, seed), first);
+            }
+        }
+    }
+
+    // The winner depends only on the candidate SET, not the slice order:
+    // reversing, rotating, or scrambling the input leaves it unchanged.
+    #[test]
+    fn seeded_pick_is_independent_of_input_order() {
+        let candidates = [uid(1), uid(2), uid(3), uid(4), uid(5)];
+        let orders: [Vec<Uuid>; 4] = [
+            candidates.to_vec(),
+            {
+                let mut v = candidates.to_vec();
+                v.reverse();
+                v
+            },
+            candidates.iter().copied().cycle().skip(2).take(5).collect(),
+            vec![
+                candidates[3],
+                candidates[0],
+                candidates[4],
+                candidates[2],
+                candidates[1],
+            ],
+        ];
+        for seed in 0..16u64 {
+            let winner = seeded_pick(&orders[0], seed);
+            for order in &orders[1..] {
+                assert_eq!(seeded_pick(order, seed), winner);
+            }
+        }
+    }
+
+    // The seed genuinely steers the choice: over a spread of seeds a fixed
+    // five-candidate field produces more than one distinct winner (otherwise
+    // the tie-break would degenerate to "always the same leader").
+    #[test]
+    fn seeded_pick_seed_changes_the_winner() {
+        let candidates = vec![uid(1), uid(2), uid(3), uid(4), uid(5)];
+        let mut winners = std::collections::HashSet::new();
+        for seed in 0..64u64 {
+            winners.insert(seeded_pick(&candidates, seed));
+        }
+        assert!(
+            winners.len() >= 2,
+            "expected the seed to change the winner, got one winner across 64 seeds"
+        );
+    }
 }
