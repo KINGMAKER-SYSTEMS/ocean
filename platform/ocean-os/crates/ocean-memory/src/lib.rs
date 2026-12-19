@@ -1345,6 +1345,44 @@ mod tests {
     }
 
     #[test]
+    fn scope_round_trips_all_variants() {
+        for scope in [
+            MemoryScope::Agent,
+            MemoryScope::Operator,
+            MemoryScope::Shared,
+        ] {
+            assert_eq!(MemoryScope::parse(scope.as_str()), Some(scope));
+        }
+    }
+
+    #[test]
+    fn scope_parse_rejects_invalid_strings() {
+        for input in ["", "Agent", "agents", " agent"] {
+            assert_eq!(MemoryScope::parse(input), None, "input {input:?}");
+        }
+    }
+
+    #[test]
+    fn kind_round_trips_all_variants() {
+        for kind in [
+            MemoryKind::Fact,
+            MemoryKind::Preference,
+            MemoryKind::Relationship,
+            MemoryKind::Event,
+            MemoryKind::Skill,
+        ] {
+            assert_eq!(MemoryKind::parse(kind.as_str()), Some(kind));
+        }
+    }
+
+    #[test]
+    fn kind_parse_rejects_invalid_strings() {
+        for input in ["", "Fact", "facts", " fact"] {
+            assert_eq!(MemoryKind::parse(input), None, "input {input:?}");
+        }
+    }
+
+    #[test]
     fn put_then_get_round_trips() {
         let mut store = SqliteMemoryStore::open_in_memory().unwrap();
         let m = sample_memory("coworker-a", "prefers dark mode");
