@@ -1,6 +1,7 @@
 //! Daemon boot-path — health re-probe, autostart eligibility, binary discovery,
-//! and launchd-aware process start. Discovery uses each platform's executable
-//! suffix and PATH separator; launchd ownership remains macOS-only.
+//! launchd-aware process start, and restart of an outdated live daemon.
+//! Discovery uses each platform's executable suffix and PATH separator;
+//! launchd ownership remains macOS-only.
 //!
 //! The health-monitor loop lives in `app::run` (it owns the async context and
 //! the action channel); this module is the pure-logic engine underneath.
@@ -98,25 +99,30 @@ pub enum AutostartOutcome {
 
 // ── URL eligibility ─────────────────────────────────────────────────────────────
 
-/// Check whether `url` targets the local default daemon (host == 127.0.0.1 or
-/// localhost, port == 4780) so autostart can safely own the process.
-fn url_is_localhost_4780(url: &str) -> bool {
+/// Default daemon endpoint. Restart's listener lookup uses this port, split
+/// the same way as [`url_is_localhost_4780`].
+const DEFAULT_DAEMON_URL: &str = "http://127.0.0.1:4780";
+
+/// Split `host` and `port` at the last colon, after dropping the scheme and
+/// any path, query, or fragment. Same authority parse as autostart eligibility.
+fn split_host_port(url: &str) -> Option<(&str, u16)> {
     let authority = url
         .strip_prefix("http://")
         .or_else(|| url.strip_prefix("https://"))
         .unwrap_or(url);
-    // Drop trailing slash, path, query, fragment.
     let authority = authority.split('/').next().unwrap_or(authority);
-    // Split host:port at the LAST colon.
-    let (host, port_str) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h, p),
-        None => return false,
-    };
-    let port: u16 = match port_str.parse() {
-        Ok(p) => p,
-        Err(_) => return false,
-    };
-    port == 4780 && (host == "127.0.0.1" || host == "localhost")
+    let (host, port_str) = authority.rsplit_once(':')?;
+    let port = port_str.parse().ok()?;
+    Some((host, port))
+}
+
+/// Check whether `url` targets the local default daemon (host == 127.0.0.1 or
+/// localhost, port == 4780) so autostart can safely own the process.
+fn url_is_localhost_4780(url: &str) -> bool {
+    matches!(
+        split_host_port(url),
+        Some((host, 4780)) if host == "127.0.0.1" || host == "localhost"
+    )
 }
 
 /// Extract `host:port` from a URL for status messages.
@@ -446,6 +452,249 @@ pub fn maybe_autostart_prod(url: &str, guard: &AutostartGuard) -> AutostartOutco
         }
     }
 }
+
+// Live restart of an outdated daemon. `/restart` calls `restart_daemon_prod`
+// only when `daemon_is_current` is false. Autostart still uses `kickstart`
+// without `-k`.
+mod live_restart {
+    use std::path::Path;
+    use std::process::Command;
+    use std::time::Duration;
+
+    use super::{direct_spawn, discover_binary, launchd_job_installed, launchd_supervises};
+
+    const LISTEN_PORT_POLLS: usize = 50;
+    const LISTEN_PORT_PAUSE: Duration = Duration::from_millis(100);
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) enum RestartDaemonOutcome {
+        AlreadyCurrent,
+        Started,
+        SupervisionUnknown,
+        SupervisionMaintenance,
+        BinaryNotFound,
+        Failed(String),
+    }
+
+    /// `current` calls neither closure. `Some(true)` calls only `kickstart_k`.
+    /// `None`, and `Some(false)` with a plist installed, call neither.
+    pub(crate) fn restart_daemon_with(
+        current: bool,
+        supervised: Option<bool>,
+        job_installed: bool,
+        kickstart_k: impl FnOnce() -> Result<(), String>,
+        stop_then_spawn: impl FnOnce() -> Result<(), String>,
+    ) -> RestartDaemonOutcome {
+        if current {
+            return RestartDaemonOutcome::AlreadyCurrent;
+        }
+        match supervised {
+            Some(true) => match kickstart_k() {
+                Ok(()) => RestartDaemonOutcome::Started,
+                Err(error) => RestartDaemonOutcome::Failed(error),
+            },
+            None => RestartDaemonOutcome::SupervisionUnknown,
+            Some(false) if job_installed => RestartDaemonOutcome::SupervisionMaintenance,
+            Some(false) => match stop_then_spawn() {
+                Ok(()) => RestartDaemonOutcome::Started,
+                Err(error) => RestartDaemonOutcome::Failed(error),
+            },
+        }
+    }
+
+    /// True when `probe` returns true. Does not sleep.
+    pub(crate) fn poll_until(mut probe: impl FnMut() -> bool, attempts: usize) -> bool {
+        for _ in 0..attempts {
+            if probe() {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn restart_daemon_prod(
+        running_revision: Option<&str>,
+        installed_version_stdout: &str,
+    ) -> RestartDaemonOutcome {
+        let current =
+            super::super::restart::daemon_is_current(running_revision, installed_version_stdout);
+        if current {
+            return restart_daemon_with(true, None, true, || Ok(()), || Ok(()));
+        }
+        let supervised = launchd_supervises();
+        let job_installed = launchd_job_installed();
+        if supervised == Some(false) && !job_installed {
+            return stop_then_direct_spawn();
+        }
+        restart_daemon_with(
+            false,
+            supervised,
+            job_installed,
+            launchctl_kickstart_k,
+            || Err("stop_then_spawn is only for an unsupervised daemon".into()),
+        )
+    }
+
+    fn launchctl_kickstart_k() -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        {
+            let uid = super::current_uid()
+                .ok_or_else(|| "cannot restart LaunchAgent: UID unavailable".to_string())?;
+            let label = format!("gui/{uid}/dev.risingtides.ocean-daemon");
+            let status = Command::new("launchctl")
+                .args(["kickstart", "-k", &label])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map_err(|error| format!("launchctl kickstart -k: {error}"))?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "launchctl kickstart -k exited {}",
+                    status.code().unwrap_or(-1)
+                ))
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err("launchctl not available on this platform".into())
+        }
+    }
+
+    fn default_daemon_port() -> u16 {
+        super::split_host_port(super::DEFAULT_DAEMON_URL)
+            .map(|(_, port)| port)
+            .unwrap_or(4780)
+    }
+
+    fn stop_then_direct_spawn() -> RestartDaemonOutcome {
+        let port = default_daemon_port();
+        stop_then_direct_spawn_with(
+            discover_binary().as_deref(),
+            || lsof_listen_stdout(port),
+            terminate_listener,
+            || wait_until_listen_port_free(port),
+            direct_spawn,
+        )
+    }
+
+    /// Lookup is `lsof` stdout. Multiple pids, non-numeric output, or a lookup
+    /// error does not kill or spawn. One pid is SIGTERM'd; spawn waits for
+    /// `port_down`.
+    pub(super) fn stop_then_direct_spawn_with(
+        binary: Option<&Path>,
+        lookup: impl FnOnce() -> Result<String, String>,
+        kill_pid: impl FnOnce(u32) -> Result<(), String>,
+        port_down: impl FnOnce() -> bool,
+        spawn: impl FnOnce(&Path) -> Result<(), String>,
+    ) -> RestartDaemonOutcome {
+        let Some(binary) = binary else {
+            return RestartDaemonOutcome::BinaryNotFound;
+        };
+        let stdout = match lookup() {
+            Ok(stdout) => stdout,
+            Err(error) => return RestartDaemonOutcome::Failed(error),
+        };
+        let pids = match parse_lsof_listen_pids(&stdout) {
+            Ok(pids) => pids,
+            Err(error) => return RestartDaemonOutcome::Failed(error),
+        };
+        if let Some(pid) = pids.first().copied() {
+            if let Err(error) = kill_pid(pid) {
+                return RestartDaemonOutcome::Failed(error);
+            }
+            if !port_down() {
+                return RestartDaemonOutcome::Failed("listener still holds the port".into());
+            }
+        }
+        match spawn(binary) {
+            Ok(()) => RestartDaemonOutcome::Started,
+            Err(error) => RestartDaemonOutcome::Failed(error),
+        }
+    }
+
+    fn parse_lsof_listen_pids(stdout: &str) -> Result<Vec<u32>, String> {
+        let mut pids = Vec::new();
+        for line in stdout.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let pid: u32 = match line.parse() {
+                Ok(pid) if pid > 0 => pid,
+                _ => return Err("non-numeric lsof output".into()),
+            };
+            pids.push(pid);
+        }
+        if pids.len() > 1 {
+            let count = pids.len();
+            return Err(format!("multiple listener pids ({count})"));
+        }
+        Ok(pids)
+    }
+
+    fn lsof_listen_stdout(port: u16) -> Result<String, String> {
+        let spec = format!("-iTCP:{port}");
+        let output = Command::new("lsof")
+            .args(["-t", "-nP", spec.as_str(), "-sTCP:LISTEN"])
+            .output()
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    "lsof missing".to_string()
+                } else {
+                    format!("lsof: {error}")
+                }
+            })?;
+        // Exit 1 and empty stdout is lsof's "no matches" (zero pids).
+        String::from_utf8(output.stdout).map_err(|_| "non-numeric lsof output".to_string())
+    }
+
+    fn terminate_listener(pid: u32) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            let pid = libc::pid_t::try_from(pid).map_err(|_| format!("pid {pid} out of range"))?;
+            if pid <= 0 {
+                return Err(format!("pid {pid} out of range"));
+            }
+            // SAFETY: `pid` is a positive process id. SIGTERM carries no pointer.
+            let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(format!("kill {pid}: {}", std::io::Error::last_os_error()))
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pid;
+            Err("listener kill is unsupported on this platform".into())
+        }
+    }
+
+    fn wait_until_listen_port_free(port: u16) -> bool {
+        let mut pause = false;
+        poll_until(
+            || {
+                if pause {
+                    std::thread::sleep(LISTEN_PORT_PAUSE);
+                }
+                pause = true;
+                match lsof_listen_stdout(port) {
+                    Ok(stdout) => parse_lsof_listen_pids(&stdout)
+                        .ok()
+                        .is_some_and(|pids| pids.is_empty()),
+                    Err(_) => false,
+                }
+            },
+            LISTEN_PORT_POLLS,
+        )
+    }
+}
+
+#[cfg(test)]
+pub(crate) use live_restart::restart_daemon_with;
+pub(crate) use live_restart::{poll_until, restart_daemon_prod, RestartDaemonOutcome};
 
 // ── tests ───────────────────────────────────────────────────────────────────────
 
@@ -951,5 +1200,202 @@ mod tests {
             }
             // If resolution fails, uid is None — no fabricated value.
         }
+    }
+
+    fn outcome_with(
+        current: bool,
+        supervised: Option<bool>,
+        job_installed: bool,
+    ) -> (RestartDaemonOutcome, u32, u32) {
+        use std::cell::Cell;
+        let kick = Cell::new(0u32);
+        let spawn = Cell::new(0u32);
+        let outcome = restart_daemon_with(
+            current,
+            supervised,
+            job_installed,
+            || {
+                kick.set(kick.get() + 1);
+                Ok(())
+            },
+            || {
+                spawn.set(spawn.get() + 1);
+                Ok(())
+            },
+        );
+        (outcome, kick.get(), spawn.get())
+    }
+
+    #[test]
+    fn restart_skips_kickstart_and_spawn_when_daemon_is_current() {
+        let revision = "0123456789abcdef0123456789abcdef01234567";
+        let current = super::super::restart::daemon_is_current(
+            Some(revision),
+            "ocean-daemon 0123456789abcdef\n",
+        );
+        assert!(current);
+        let (outcome, kick, spawn) = outcome_with(current, Some(true), false);
+        assert_eq!(outcome, RestartDaemonOutcome::AlreadyCurrent);
+        assert_eq!(kick, 0);
+        assert_eq!(spawn, 0);
+    }
+
+    #[test]
+    fn restart_uses_kickstart_k_only_when_launchd_supervises() {
+        let (outcome, kick, spawn) = outcome_with(false, Some(true), true);
+        assert_eq!(outcome, RestartDaemonOutcome::Started);
+        assert_eq!(kick, 1);
+        assert_eq!(spawn, 0);
+    }
+
+    #[test]
+    fn restart_stop_then_spawn_only_when_unsupervised_and_no_plist() {
+        let (outcome, kick, spawn) = outcome_with(false, Some(false), false);
+        assert_eq!(outcome, RestartDaemonOutcome::Started);
+        assert_eq!(kick, 0);
+        assert_eq!(spawn, 1);
+    }
+
+    #[test]
+    fn restart_does_not_spawn_during_supervision_maintenance_or_unknown() {
+        let (maintenance, kick, spawn) = outcome_with(false, Some(false), true);
+        assert_eq!(maintenance, RestartDaemonOutcome::SupervisionMaintenance);
+        assert_eq!(kick, 0);
+        assert_eq!(spawn, 0);
+
+        let (unknown, kick, spawn) = outcome_with(false, None, false);
+        assert_eq!(unknown, RestartDaemonOutcome::SupervisionUnknown);
+        assert_eq!(kick, 0);
+        assert_eq!(spawn, 0);
+
+        // Unknown wins over a plist on disk: still no spawn.
+        let (unknown_installed, kick, spawn) = outcome_with(false, None, true);
+        assert_eq!(unknown_installed, RestartDaemonOutcome::SupervisionUnknown);
+        assert_eq!(kick, 0);
+        assert_eq!(spawn, 0);
+    }
+
+    #[test]
+    fn poll_until_stops_on_first_success_and_honors_attempt_cap() {
+        use std::cell::Cell;
+        let calls = Cell::new(0u32);
+        assert!(poll_until(
+            || {
+                calls.set(calls.get() + 1);
+                calls.get() == 2
+            },
+            5,
+        ));
+        assert_eq!(calls.get(), 2);
+
+        let calls = Cell::new(0u32);
+        assert!(!poll_until(
+            || {
+                calls.set(calls.get() + 1);
+                false
+            },
+            3,
+        ));
+        assert_eq!(calls.get(), 3);
+
+        let calls = Cell::new(0u32);
+        assert!(!poll_until(
+            || {
+                calls.set(calls.get() + 1);
+                true
+            },
+            0,
+        ));
+        assert_eq!(calls.get(), 0);
+    }
+
+    fn scripted_stop(
+        stdout: Result<&str, &str>,
+        port_down: bool,
+    ) -> (RestartDaemonOutcome, u32, u32, u32) {
+        use std::cell::Cell;
+        use std::path::Path;
+        let lookup_calls = Cell::new(0u32);
+        let kills = Cell::new(0u32);
+        let spawns = Cell::new(0u32);
+        let outcome = super::live_restart::stop_then_direct_spawn_with(
+            Some(Path::new("/usr/bin/ocean-daemon")),
+            || {
+                lookup_calls.set(lookup_calls.get() + 1);
+                match stdout {
+                    Ok(text) => Ok(text.to_string()),
+                    Err(error) => Err(error.to_string()),
+                }
+            },
+            |_| {
+                kills.set(kills.get() + 1);
+                Ok(())
+            },
+            || port_down,
+            |_| {
+                spawns.set(spawns.get() + 1);
+                Ok(())
+            },
+        );
+        (outcome, lookup_calls.get(), kills.get(), spawns.get())
+    }
+
+    #[test]
+    fn stop_then_spawn_refuses_multiple_pids() {
+        let (outcome, lookups, kills, spawns) = scripted_stop(Ok("111\n222\n"), true);
+        assert_eq!(
+            outcome,
+            RestartDaemonOutcome::Failed("multiple listener pids (2)".into())
+        );
+        assert_eq!(lookups, 1);
+        assert_eq!(kills, 0);
+        assert_eq!(spawns, 0);
+
+        let (outcome, _, kills, spawns) = scripted_stop(Ok("nope\n"), true);
+        assert_eq!(
+            outcome,
+            RestartDaemonOutcome::Failed("non-numeric lsof output".into())
+        );
+        assert_eq!(kills, 0);
+        assert_eq!(spawns, 0);
+
+        let (outcome, _, kills, spawns) = scripted_stop(Err("lsof missing"), true);
+        assert_eq!(outcome, RestartDaemonOutcome::Failed("lsof missing".into()));
+        assert_eq!(kills, 0);
+        assert_eq!(spawns, 0);
+
+        let (outcome, lookups, kills, spawns) = scripted_stop(Ok("\n"), true);
+        assert_eq!(outcome, RestartDaemonOutcome::Started);
+        assert_eq!(lookups, 1);
+        assert_eq!(kills, 0);
+        assert_eq!(spawns, 1);
+
+        let (outcome, _, kills, spawns) = scripted_stop(Ok("4242\n"), false);
+        assert_eq!(
+            outcome,
+            RestartDaemonOutcome::Failed("listener still holds the port".into())
+        );
+        assert_eq!(kills, 1);
+        assert_eq!(spawns, 0);
+
+        let (outcome, _, kills, spawns) = scripted_stop(Ok("4242\n"), true);
+        assert_eq!(outcome, RestartDaemonOutcome::Started);
+        assert_eq!(kills, 1);
+        assert_eq!(spawns, 1);
+
+        use std::cell::Cell;
+        let lookups = Cell::new(0u32);
+        let missing = super::live_restart::stop_then_direct_spawn_with(
+            None,
+            || {
+                lookups.set(lookups.get() + 1);
+                Ok(String::new())
+            },
+            |_| unreachable!("kill"),
+            || unreachable!("wait"),
+            |_| unreachable!("spawn"),
+        );
+        assert_eq!(missing, RestartDaemonOutcome::BinaryNotFound);
+        assert_eq!(lookups.get(), 0);
     }
 }

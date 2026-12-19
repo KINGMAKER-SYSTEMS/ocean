@@ -233,6 +233,19 @@ fn is_valid_argv(argv: &[String]) -> bool {
     argv.iter().all(|arg| !contains_control_char(arg))
 }
 
+/// One line for the restored terminal after a clean TUI exit.
+///
+/// `None` when no session is bound, so quitting the start menu prints nothing.
+/// The command is [`build_argv`], the same argv OSC 7577 reports, so the
+/// printed line and the pane record cannot drift.
+pub(crate) fn format_resume_line(
+    session_id: Option<AgentSessionId>,
+    daemon_url: &str,
+) -> Option<String> {
+    let argv = build_argv(Some(session_id?), daemon_url);
+    Some(format!("Resume this chat: {}", argv.join(" ")))
+}
+
 /// Build the `ocean` resume argv for the given session and daemon URL.
 pub(crate) fn build_argv(session_id: Option<AgentSessionId>, daemon_url: &str) -> Vec<String> {
     let mut argv = vec![AGENT_COMMAND.to_string()];
@@ -351,6 +364,37 @@ mod tests {
             seq,
             "\x1b]7577;pid=74877:time=1795543200:argv=bGF6eWdpdA==:cwd=L2hvbWUvdXNlci9zcmMvcHJvamVjdA==:mac=35cb909805c380336efd3689a125acc774a9dec8422a1d21492ebec06ca758e1\x1b\\"
         );
+    }
+
+    #[test]
+    fn format_resume_line_covers_default_url_custom_url_and_no_session() {
+        let id = AgentSessionId(Uuid::from_u128(0x01234567_89ab_cdef_0123_456789abcdef));
+        let uuid = id.0.to_string();
+
+        assert_eq!(
+            format_resume_line(Some(id), DEFAULT_DAEMON_URL),
+            Some(format!("Resume this chat: ocean --session {uuid}"))
+        );
+        // A trailing slash on the default host is still the default argv.
+        assert_eq!(
+            format_resume_line(Some(id), "http://127.0.0.1:4780/"),
+            Some(format!("Resume this chat: ocean --session {uuid}"))
+        );
+        assert_eq!(
+            format_resume_line(Some(id), "http://10.0.0.4:4780/"),
+            Some(format!(
+                "Resume this chat: ocean --session {uuid} --url http://10.0.0.4:4780"
+            ))
+        );
+        assert_eq!(
+            format_resume_line(Some(id), "http://10.0.0.4:4780/"),
+            Some(format!(
+                "Resume this chat: {}",
+                build_argv(Some(id), "http://10.0.0.4:4780/").join(" ")
+            ))
+        );
+        assert_eq!(format_resume_line(None, DEFAULT_DAEMON_URL), None);
+        assert_eq!(format_resume_line(None, "http://10.0.0.4:4780"), None);
     }
 
     #[test]

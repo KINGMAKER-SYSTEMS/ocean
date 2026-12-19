@@ -5446,4 +5446,215 @@ mod tests {
             "FollowLinks::Never should not traverse a symlink root, got: {paths:?}"
         );
     }
+
+    fn collected(path: &str, native: &str) -> CollectedEntry {
+        CollectedEntry {
+            native_relative_path: PathBuf::from(native),
+            display_path: path.to_owned(),
+            file_type: FileType::File,
+            mtime: None,
+            size: None,
+        }
+    }
+
+    #[test]
+    fn parallel_file_candidate_walk_requires_no_link_following_and_same_fs_off() {
+        let base = WalkOptions {
+            follow_links: FollowLinks::Never,
+            same_file_system: false,
+            ..WalkOptions::default()
+        };
+        // The worker count is process-wide; the options only matter when the
+        // shared pool has more than one worker.
+        let multi_worker = walk_workers() > 1;
+        assert_eq!(should_use_parallel_file_candidate_walk(base), multi_worker);
+        for follow_links in [FollowLinks::Roots, FollowLinks::Always] {
+            assert!(!should_use_parallel_file_candidate_walk(WalkOptions {
+                follow_links,
+                ..base
+            }));
+        }
+        assert!(!should_use_parallel_file_candidate_walk(WalkOptions {
+            same_file_system: true,
+            ..base
+        }));
+    }
+
+    #[test]
+    fn sort_collected_depth_first_puts_contents_before_parent() {
+        let mut entries = vec![
+            collected("a", "a"),
+            collected("b.txt", "b.txt"),
+            collected("a/z.txt", "a/z.txt"),
+            collected("a/sub", "a/sub"),
+            collected("a/sub/inner.txt", "a/sub/inner.txt"),
+            collected("a0", "a0"),
+        ];
+        sort_collected_depth_first(&mut entries);
+        let order: Vec<&str> = entries
+            .iter()
+            .map(|entry| entry.display_path.as_str())
+            .collect();
+        assert_eq!(
+            order,
+            ["a/sub/inner.txt", "a/sub", "a/z.txt", "a", "a0", "b.txt"]
+        );
+    }
+
+    #[test]
+    fn sort_collected_depth_first_breaks_display_ties_by_native_path() {
+        let mut entries = vec![collected("same", "native-b"), collected("same", "native-a")];
+        sort_collected_depth_first(&mut entries);
+        assert_eq!(entries[0].native_relative_path, PathBuf::from("native-a"));
+        assert_eq!(entries[1].native_relative_path, PathBuf::from("native-b"));
+
+        let mut empty: Vec<CollectedEntry> = Vec::new();
+        sort_collected_depth_first(&mut empty);
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn walk_decision_to_control_maps_every_decision() {
+        assert_eq!(
+            walk_decision_to_control(WalkDecision::Include),
+            WalkControl::Continue
+        );
+        assert_eq!(
+            walk_decision_to_control(WalkDecision::Skip),
+            WalkControl::Continue
+        );
+        assert_eq!(
+            walk_decision_to_control(WalkDecision::SkipDescend),
+            WalkControl::SkipDescend
+        );
+        assert_eq!(
+            walk_decision_to_control(WalkDecision::Stop),
+            WalkControl::Quit
+        );
+    }
+
+    #[test]
+    fn missing_metadata_error_matches_only_missing_kinds() {
+        assert!(is_missing_metadata_error(&io::Error::from(
+            io::ErrorKind::NotFound
+        )));
+        assert!(is_missing_metadata_error(&io::Error::from(
+            io::ErrorKind::NotADirectory
+        )));
+        assert!(!is_missing_metadata_error(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
+        assert!(!is_missing_metadata_error(&io::Error::other("boom")));
+    }
+
+    #[test]
+    fn skippable_directory_error_includes_permission_denied() {
+        for kind in [
+            io::ErrorKind::NotFound,
+            io::ErrorKind::NotADirectory,
+            io::ErrorKind::PermissionDenied,
+        ] {
+            assert!(is_skippable_directory_error(&io::Error::from(kind)));
+        }
+        for kind in [io::ErrorKind::InvalidData, io::ErrorKind::Interrupted] {
+            assert!(!is_skippable_directory_error(&io::Error::from(kind)));
+        }
+        assert!(!is_skippable_directory_error(&io::Error::other("boom")));
+    }
+
+    #[test]
+    fn ignore_line_covers_root_matches_ancestor_rules() {
+        let matcher_root = Path::new("/repo");
+        let source = Path::new("/repo/.gitignore");
+        let root = Path::new("/repo/build/out");
+        assert!(ignore_line_covers_root(
+            matcher_root,
+            source,
+            "build/",
+            root
+        ));
+        assert!(ignore_line_covers_root(matcher_root, source, "out", root));
+        assert!(ignore_line_covers_root(matcher_root, source, "*", root));
+        assert!(!ignore_line_covers_root(
+            matcher_root,
+            source,
+            "other/",
+            root
+        ));
+        // Negation lines never ignore on their own.
+        assert!(!ignore_line_covers_root(
+            matcher_root,
+            source,
+            "!build/",
+            root
+        ));
+        // Comments and blank lines add no rule.
+        assert!(!ignore_line_covers_root(
+            matcher_root,
+            source,
+            "# build/",
+            root
+        ));
+        assert!(!ignore_line_covers_root(matcher_root, source, "", root));
+    }
+
+    #[test]
+    fn name_predicates_classify_dot_git_and_node_modules() {
+        assert!(is_dot_entry(OsStr::new(".")));
+        assert!(is_dot_entry(OsStr::new("..")));
+        assert!(!is_dot_entry(OsStr::new("")));
+        assert!(!is_dot_entry(OsStr::new("...")));
+        assert!(!is_dot_entry(OsStr::new(".hidden")));
+
+        assert!(is_git_name(OsStr::new(".git")));
+        assert!(!is_git_name(OsStr::new("git")));
+        assert!(!is_git_name(OsStr::new(".gitignore")));
+        assert!(!is_git_name(OsStr::new(".GIT")));
+
+        assert!(is_node_modules_name(OsStr::new("node_modules")));
+        assert!(!is_node_modules_name(OsStr::new("node_modules2")));
+        assert!(!is_node_modules_name(OsStr::new("Node_Modules")));
+        assert!(!is_node_modules_name(OsStr::new("")));
+    }
+
+    #[test]
+    fn entry_name_borrows_utf8_and_lossily_converts_invalid_names() {
+        assert!(matches!(
+            entry_name(OsStr::new("plain.txt")),
+            Cow::Borrowed("plain.txt")
+        ));
+        assert_eq!(entry_name(OsStr::new("")), "");
+        assert_eq!(entry_name(OsStr::new("caf\u{e9}")), "caf\u{e9}");
+        #[cfg(unix)]
+        {
+            let invalid = OsStr::from_bytes(b"bad\xffname");
+            assert_eq!(entry_name(invalid), "bad\u{fffd}name");
+        }
+    }
+
+    #[test]
+    fn hidden_name_is_leading_dot_only() {
+        assert!(is_hidden_name(OsStr::new(".hidden")));
+        assert!(is_hidden_name(OsStr::new(".")));
+        assert!(is_hidden_name(OsStr::new("..")));
+        assert!(is_hidden_name(OsStr::new(".git")));
+        assert!(!is_hidden_name(OsStr::new("visible")));
+        assert!(!is_hidden_name(OsStr::new("a.b")));
+        assert!(!is_hidden_name(OsStr::new("")));
+    }
+
+    #[test]
+    fn push_relative_name_inserts_separator_after_first_component() {
+        let mut relative = String::new();
+        push_relative_name(&mut relative, "a");
+        assert_eq!(relative, "a");
+        push_relative_name(&mut relative, "b");
+        assert_eq!(relative, "a/b");
+        push_relative_name(&mut relative, "");
+        assert_eq!(relative, "a/b/");
+
+        let mut empty = String::new();
+        push_relative_name(&mut empty, "");
+        assert_eq!(empty, "");
+    }
 }

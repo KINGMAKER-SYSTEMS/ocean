@@ -121,4 +121,58 @@ mod tests {
         assert!(find_root(&nested, &["nonexistent.xyz"]).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// `detected` fixture: the named static defs, each paired with a distinct
+    /// dummy root (server_for_file never touches the filesystem).
+    fn detected(names: &[&str]) -> Vec<(&'static ServerDef, PathBuf)> {
+        names
+            .iter()
+            .map(|name| {
+                let def = SERVERS.iter().find(|d| d.name == *name).unwrap();
+                (def, PathBuf::from(format!("root-of-{name}")))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn server_for_file_matches_extension_and_paired_root() {
+        let detected = detected(&["rust-analyzer", "typescript-language-server", "gopls"]);
+        let (def, root) = server_for_file(&detected, Path::new("src/main.rs")).unwrap();
+        assert_eq!(def.name, "rust-analyzer");
+        assert_eq!(root, Path::new("root-of-rust-analyzer"));
+        let (def, root) = server_for_file(&detected, Path::new("a.tsx")).unwrap();
+        assert_eq!(def.name, "typescript-language-server");
+        assert_eq!(root, Path::new("root-of-typescript-language-server"));
+        let (def, _) = server_for_file(&detected, Path::new("a.mjs")).unwrap();
+        assert_eq!(def.name, "typescript-language-server");
+    }
+
+    #[test]
+    fn server_for_file_rejects_no_and_unknown_extension() {
+        let detected = detected(&[
+            "rust-analyzer",
+            "typescript-language-server",
+            "pyright",
+            "gopls",
+        ]);
+        assert!(server_for_file(&detected, Path::new("Makefile")).is_none());
+        assert!(server_for_file(&detected, Path::new("a.txt")).is_none());
+    }
+
+    #[test]
+    fn server_for_file_rejects_undetected_server() {
+        // pyright owns `.py` but is absent from `detected`.
+        let detected = detected(&["rust-analyzer", "typescript-language-server", "gopls"]);
+        assert!(server_for_file(&detected, Path::new("script.py")).is_none());
+        assert!(server_for_file(&[], Path::new("src/main.rs")).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn server_for_file_rejects_non_utf8_extension() {
+        use std::os::unix::ffi::OsStrExt;
+        let detected = detected(&["rust-analyzer"]);
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"a.\xffrs"));
+        assert!(server_for_file(&detected, path).is_none());
+    }
 }

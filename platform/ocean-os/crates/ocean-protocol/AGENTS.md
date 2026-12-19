@@ -82,6 +82,8 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   signature on a preceding part attaches to the first unsigned call in that
   candidate; thought text decodes as Thinking rather than visible Text.
   Unsigned calls omit the field. Verify with `cargo test --locked -p ocean-protocol --lib providers::google::tests`.
+  Direct helper tests pin recursive schema projection and thinking-level mapping
+  for Gemini 2.5, 3, and `models/`-prefixed Gemini 4 IDs.
 - Gemini HTTP 429 responses with a structured daily request or input-token
   quota violation return the original provider error for pre-stream handling.
   This decision applies to the current request and model.
