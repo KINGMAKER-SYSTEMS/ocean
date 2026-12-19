@@ -3452,7 +3452,10 @@ impl App {
                         }
                         Err(error) => {
                             self.active_dictation_id = None;
-                            self.set_notice(errfmt::humanize(error));
+                            // Local capture errors are already user-facing; humanize
+                            // would truncate the fix hint and misread words like
+                            // "unauthorized" as LLM credential errors.
+                            self.set_notice(error.clone());
                         }
                     }
                 }
@@ -3488,7 +3491,10 @@ impl App {
                         }
                         Err(error) => {
                             self.active_dictation_id = None;
-                            self.set_notice(errfmt::humanize(error));
+                            // Local capture errors are already user-facing; humanize
+                            // would truncate the fix hint and misread words like
+                            // "unauthorized" as LLM credential errors.
+                            self.set_notice(error.clone());
                         }
                     }
                 }
@@ -9277,6 +9283,23 @@ mod tests {
             .iter()
             .flat_map(|chunk| chunk.chars())
             .all(|ch| !ch.is_control()));
+    }
+
+    #[test]
+    fn dictation_capture_error_is_surfaced_verbatim() {
+        let mut app = offline_app();
+        let message = "microphone permission denied (input device \"MacBook Pro Microphone\"): \
+            unauthorized timeout; grant Microphone access to iTerm in System Settings → \
+            Privacy & Security → Microphone"
+            .to_string();
+        assert!(message.chars().count() > 120);
+        app.active_dictation_id = Some(7);
+        app.dispatch(Action::DictationCaptured {
+            id: 7,
+            audio: Err(message.clone()),
+        });
+        assert_eq!(app.status, message);
+        assert!(app.active_dictation_id.is_none());
     }
 
     #[test]
