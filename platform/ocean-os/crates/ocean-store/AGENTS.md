@@ -324,6 +324,8 @@ transaction; top-level scheduled output still enforces the daily post cap.
 
 ## Verification
 
+- `cargo test -p ocean-store --test room_existence` checks room existence and sorted keys across a soft close.
+
 - `cargo test -p ocean-store`
   includes direct unit tests for room-list cursor decoding, thread parent
   sequence conversions, owner display names, capability normalization, the
