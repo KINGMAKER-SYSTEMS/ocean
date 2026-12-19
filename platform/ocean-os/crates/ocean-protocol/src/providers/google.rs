@@ -337,7 +337,7 @@ fn apply_reasoning(body: &mut Value, level: ThinkingLevel) {
 /// the model's default applies; levels above `high` clamp to `high`.
 fn gemini_thinking_level(model_id: &str, level: ThinkingLevel) -> Option<&'static str> {
     let id = model_id.rsplit('/').next().unwrap_or(model_id);
-    let leveled = ["gemini-3", "gemini-4"]
+    let leveled = ["gemini-3", "gemini-4", "gemini-helium"]
         .iter()
         .any(|prefix| id.starts_with(prefix));
     if !leveled {
@@ -845,7 +845,13 @@ mod tests {
         ];
 
         for (level, expected) in cases {
-            for model_id in ["gemini-3-pro", "models/gemini-4-x"] {
+            for model_id in [
+                "gemini-3-pro",
+                "models/gemini-4-x",
+                "gemini-4-helium",
+                "gemini-helium",
+                "models/gemini-helium",
+            ] {
                 assert_eq!(
                     gemini_thinking_level(model_id, level),
                     expected,
