@@ -781,6 +781,45 @@ mod tests {
     }
 
     #[test]
+    fn unique_leader_requires_a_runner_up() {
+        let config = SequentialEvidenceConfig::default();
+        let reviewers = HashMap::new();
+        let empty = evaluate_field(config, &[], &[], &reviewers);
+        assert_eq!(empty.leader(), None);
+        assert_eq!(empty.unique_leader(), None);
+
+        let single = evaluate_field(config, &[(uid(1), 0)], &[], &reviewers);
+        assert_eq!(single.leader().unwrap().proposal, uid(1));
+        assert_eq!(single.unique_leader(), None);
+    }
+
+    #[test]
+    fn unique_leader_requires_strictly_more_evidence() {
+        let config = SequentialEvidenceConfig::default();
+        let reviewers = HashMap::new();
+        let votes = [contribution(2, 10), contribution(1, 11)];
+        let ahead = evaluate_field(config, &proposals(), &votes[..1], &reviewers);
+        assert_eq!(ahead.leader().unwrap().proposal, uid(2));
+        assert_eq!(ahead.unique_leader(), ahead.leader());
+
+        let tied = evaluate_field(config, &proposals(), &votes, &reviewers);
+        assert_eq!(tied.ranked()[0].log_evidence, tied.ranked()[1].log_evidence);
+        assert_eq!(tied.leader().unwrap().proposal, uid(1));
+        assert_eq!(tied.unique_leader(), None);
+    }
+
+    #[test]
+    fn evidence_defaults_and_reviewer_accessors_report_configured_values() {
+        let config = SequentialEvidenceConfig::default();
+        assert_eq!(config.default_reliability(), 0.75);
+        assert_eq!(config.decision_loss(), 1.0);
+
+        let reviewer = credential(10, "group-a", 0.9);
+        assert_eq!(reviewer.correlation_group(), "group-a");
+        assert_eq!(reviewer.reliability_prior(), 0.9);
+    }
+
+    #[test]
     fn uniform_field_never_chooses_an_arbitrary_leader() {
         let config = SequentialEvidenceConfig::new(0.05, 0.75, 1.10, 1.0, 1.0).unwrap();
         let snapshot = evaluate_field(config, &proposals(), &[], &HashMap::new());
