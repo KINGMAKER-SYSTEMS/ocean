@@ -128,6 +128,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn enabled_by_default_and_in_all_modes_except_disabled() {
+        assert!(LonghouseConfig::default().enabled());
+
+        for (mode, expected) in [
+            (LonghouseMode::Disabled, false),
+            (LonghouseMode::Embedded, true),
+            (LonghouseMode::Local, true),
+            (LonghouseMode::Remote, true),
+        ] {
+            let config = LonghouseConfig {
+                mode,
+                ..Default::default()
+            };
+            assert_eq!(config.enabled(), expected, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn timeout_uses_milliseconds() {
+        let config = LonghouseConfig {
+            timeout_ms: 1_234,
+            ..Default::default()
+        };
+        assert_eq!(config.timeout(), Duration::from_millis(config.timeout_ms));
+    }
+
+    #[test]
+    fn effective_url_preserves_the_optional_url() {
+        let mut config = LonghouseConfig::default();
+        assert_eq!(config.effective_url(), None);
+
+        let url = "https://example.com/Longhouse/";
+        config.url = Some(url.to_owned());
+        assert_eq!(config.effective_url(), Some(url));
+    }
+
+    #[test]
     fn parses_modes() {
         assert_eq!(
             LonghouseMode::parse("disabled"),
