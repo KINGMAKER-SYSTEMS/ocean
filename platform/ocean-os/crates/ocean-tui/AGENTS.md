@@ -631,6 +631,7 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   `cargo test --locked -p ocean-tui --bin ocean-tui shell::restart`.
 - Run `cargo test -p ocean-tui errfmt` for transport patterns, JSON messages, URL hosts and error copy.
 - Splash banner palette and width: `cargo test -p ocean-tui splash::tests`.
+- Panel display-cell padding and footer rendering: `cargo test -p ocean-tui panel::`.
 - Status bar token formatting and display-cell clipping: `cargo test -p ocean-tui status`.
 - Session rail message filtering, title clipping, worktree labels and ages: `cargo test -p ocean-tui sessions`.
 - Markdown block helpers and rendering: `cargo test -p ocean-tui shell::markdown`.
