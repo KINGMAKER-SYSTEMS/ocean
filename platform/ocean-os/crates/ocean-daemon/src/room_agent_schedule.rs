@@ -227,7 +227,8 @@ async fn wake(
     position: &SchedulePosition,
     now: DateTime<Utc>,
 ) -> TickOutcome {
-    let Some(roster_agent) = resolve_roster_agent(state, &agent.room_id, &agent.agent_member_id)
+    let Some((package_id, roster_agent)) =
+        resolve_wake_agent(state, &agent.room_id, &agent.agent_member_id)
     else {
         return TickOutcome::Skipped(TickSkip::AgentBusy);
     };
@@ -235,7 +236,7 @@ async fn wake(
         state,
         &agent.room_id,
         &agent.agent_member_id,
-        &agent.agent_member_id,
+        &package_id,
         AdmissionTrigger::Schedule,
     )
     .await
@@ -285,18 +286,38 @@ async fn wake(
 /// The room roster's `Agent` participant for a bound agent, which is the shape
 /// `spawn_room_agent_turn` names in the room. `None` when the room is gone or
 /// the agent is no longer on its roster.
-fn resolve_roster_agent(
+/// The package id and the room's `Agent` participant for a due wake. A local
+/// roster agent is its own package id. A federated room's bound agent is named
+/// by its local binding, and only when the credential-owning human owns it.
+/// `None` otherwise, so the wake is skipped.
+pub(super) fn resolve_wake_agent(
     state: &AppState,
     room: &RoomKey,
     agent_member_id: &str,
-) -> Option<ocean_core::RoomParticipant> {
-    persistent_rooms::with_rooms(state, |store| store.room_participants(room))
-        .ok()?
-        .into_iter()
-        .find(|participant| {
+) -> Option<(String, ocean_core::RoomParticipant)> {
+    persistent_rooms::with_rooms(state, |store| -> Result<_, ocean_store::RoomStoreError> {
+        let roster = store.room_participants(room)?;
+        if let Some(participant) = roster.into_iter().find(|participant| {
             participant.id == agent_member_id
                 && matches!(participant.kind, ocean_core::RoomParticipantKind::Agent)
-        })
+        }) {
+            return Ok(Some((participant.id.clone(), participant)));
+        }
+        if !room_agent_authority::federated_owned_agent_member(store, room, agent_member_id)? {
+            return Ok(None);
+        }
+        let Some(name) = store.resolve_room_agent(room, agent_member_id)? else {
+            return Ok(None);
+        };
+        let participant = ocean_core::RoomParticipant {
+            id: agent_member_id.to_string(),
+            display_name: name.clone(),
+            kind: ocean_core::RoomParticipantKind::Agent,
+        };
+        Ok(Some((name, participant)))
+    })
+    .ok()
+    .flatten()
 }
 
 /// The scheduler loop until `shutdown`: one pass on each poll, each pass in
