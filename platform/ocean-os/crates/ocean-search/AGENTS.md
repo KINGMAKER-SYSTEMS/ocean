@@ -46,8 +46,9 @@ PCRE2, regex repair, auto-multiline, oversized-prefix search, or runtime policy.
 ## Verification
 
 - `cargo test -p ocean-search --lib` covers line endings, UTF-8 clipping,
-  byte counts, `node_modules` globs, `compile_globs` count/byte limits, and
-  `path_output_saturated` limit boundaries.
+  byte counts, `node_modules` globs, `compile_globs` count/byte limits,
+  `path_output_saturated` limit boundaries, `content_text_bytes` context
+  byte sums, and `display_path` unix projections.
 - `cargo test -p ocean-search`
 - `cargo clippy -p ocean-search --all-targets -- -D warnings`
 - `cargo +1.88.0 test -p ocean-search`

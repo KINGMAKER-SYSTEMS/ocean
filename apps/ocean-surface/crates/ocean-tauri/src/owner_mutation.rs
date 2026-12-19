@@ -158,13 +158,36 @@ mod tests {
     }
 
     #[test]
-    fn only_the_three_owner_routes_can_be_built() {
-        assert_eq!(
-            OwnerMutation::parse("rename_owner", None, None)
-                .unwrap()
-                .path(),
-            "/v1/me"
-        );
+    fn rename_owner_accepts_no_ids() {
+        let rename = OwnerMutation::parse("rename_owner", None, None).unwrap();
+        assert_eq!(rename, OwnerMutation::RenameOwner);
+        assert_eq!(rename.method(), Method::Put);
+        assert_eq!(rename.path(), "/v1/me");
+        assert!(OwnerMutation::parse("rename_owner", Some("r"), None).is_err());
+        assert!(OwnerMutation::parse("rename_owner", None, Some("a")).is_err());
+    }
+
+    #[test]
+    fn room_mutations_require_each_id_to_be_one_to_512_bytes() {
+        let limit = "é".repeat(256);
+        let oversized = format!("{limit}x");
+        for kind in ["run_permission", "agent_settings"] {
+            assert!(OwnerMutation::parse(kind, Some(&limit), Some(&limit)).is_ok());
+            for invalid in [None, Some(""), Some(oversized.as_str())] {
+                assert!(
+                    OwnerMutation::parse(kind, invalid, Some("target")).is_err(),
+                    "{kind} accepted invalid room"
+                );
+                assert!(
+                    OwnerMutation::parse(kind, Some("room"), invalid).is_err(),
+                    "{kind} accepted invalid target"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn room_mutations_encode_each_path_segment() {
         let decision =
             OwnerMutation::parse("run_permission", Some("team room"), Some("run/1")).unwrap();
         assert_eq!(decision.method(), Method::Post);
@@ -172,26 +195,26 @@ mod tests {
             decision.path(),
             "/v1/rooms/persistent/team%20room/runs/run%2F1/permission"
         );
-        let settings = OwnerMutation::parse("agent_settings", Some("r"), Some("..")).unwrap();
+        let settings =
+            OwnerMutation::parse("agent_settings", Some("team/1"), Some("agent one")).unwrap();
         assert_eq!(settings.method(), Method::Put);
         assert_eq!(
             settings.path(),
-            "/v1/rooms/persistent/r/agents/%2E%2E/settings"
+            "/v1/rooms/persistent/team%2F1/agents/agent%20one/settings"
         );
         assert!(settings.request("{}").is_operator());
-        for (kind, room, target) in [
-            ("bindings", Some("r"), Some("a")),
-            ("rename_owner", Some("r"), None),
-            ("run_permission", Some("r"), None),
-            ("run_permission", None, Some("x")),
-            ("agent_settings", Some(""), Some("a")),
-            ("/v1/me", None, None),
-        ] {
-            assert!(
-                OwnerMutation::parse(kind, room, target).is_err(),
-                "{kind} {room:?} {target:?}"
-            );
-        }
+
+        let parent = OwnerMutation::parse("agent_settings", Some("r"), Some("..")).unwrap();
+        assert_eq!(
+            parent.path(),
+            "/v1/rooms/persistent/r/agents/%2E%2E/settings"
+        );
+    }
+
+    #[test]
+    fn unknown_kinds_and_literal_paths_are_refused() {
+        assert!(OwnerMutation::parse("bindings", Some("r"), Some("a")).is_err());
+        assert!(OwnerMutation::parse("/v1/me", None, None).is_err());
     }
 
     #[test]

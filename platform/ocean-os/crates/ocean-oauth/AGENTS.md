@@ -89,3 +89,11 @@ This crate owns browser OAuth 2.0 + PKCE login for provider subscriptions: bind 
   regression tests verify idle EOF, continued callback usability, and drop-time
   socket cleanup before the deadline. Validation: `cargo test -p ocean-oauth`
   (57 unit tests and 2 integration tests passed).
+
+- 2026-12-19 — glm-rt (claude sonnet), issue #1676: test-only change pinning the
+  three auth-JSON block keys in a new `status_tests` unit
+  `auth_json_keys_are_pinned_distinct_and_round_trip` (`src/lib.rs`), so
+  renaming `claude-code`, `openai-codex`, or `openai-chatgpt` cannot silently
+  orphan saved logins; the test also asserts the keys stay pairwise distinct and
+  every provider still round-trips `label()`/`from_label()`. Validation:
+  `cargo test -p ocean-oauth --lib auth_json_key` (from `platform/ocean-os`).
