@@ -1403,6 +1403,62 @@ mod tests {
     }
 
     #[test]
+    fn load_grant_on_returns_none_for_unknown_and_some_for_stored_grant() {
+        let (mut s, key) = room();
+        assert!(load_grant_on(&s.conn, &key, "res-missing")
+            .unwrap()
+            .is_none());
+
+        let (grant, ..) = s
+            .grant_room_resource(&key, input("/tmp/root-a", "dec-1", "d1"), Utc::now())
+            .unwrap();
+        assert_eq!(
+            load_grant_on(&s.conn, &key, &grant.resource_id).unwrap(),
+            Some(grant)
+        );
+    }
+
+    #[test]
+    fn validate_profile_resource_refs_on_accepts_empty_and_live_refs() {
+        let (mut s, key) = room();
+        let now = Utc::now();
+        assert!(validate_profile_resource_refs_on(&s.conn, &key, [], now).is_ok());
+
+        let (grant, ..) = s
+            .grant_room_resource(&key, input("/tmp/root-a", "dec-1", "d1"), now)
+            .unwrap();
+        assert!(validate_profile_resource_refs_on(&s.conn, &key, [grant.resource_id], now).is_ok());
+    }
+
+    #[test]
+    fn validate_profile_resource_refs_on_rejects_unknown_and_revoked_refs() {
+        let (mut s, key) = room();
+        let now = Utc::now();
+        let missing = "res-missing";
+        assert!(matches!(
+            validate_profile_resource_refs_on(&s.conn, &key, [missing.to_owned()], now),
+            Err(RoomStoreError::UnknownResourceGrant { room, resource_id })
+                if room == key && resource_id == missing
+        ));
+
+        let (grant, ..) = s
+            .grant_room_resource(&key, input("/tmp/root-a", "dec-1", "d1"), now)
+            .unwrap();
+        s.set_room_resource_status(
+            &key,
+            &grant.resource_id,
+            status(ResourceStatus::Revoked, "dec-2"),
+            now,
+        )
+        .unwrap();
+        assert!(matches!(
+            validate_profile_resource_refs_on(&s.conn, &key, [grant.resource_id.clone()], now),
+            Err(RoomStoreError::UnknownResourceGrant { room, resource_id })
+                if room == key && resource_id == grant.resource_id
+        ));
+    }
+
+    #[test]
     fn one_live_grant_per_root_until_revoked() {
         let (mut s, key) = room();
         let (g, ..) = s
