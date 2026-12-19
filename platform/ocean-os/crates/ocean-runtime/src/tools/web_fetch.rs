@@ -865,6 +865,50 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[test]
+    fn valid_arxiv_id_accepts_modern_and_legacy_ids() {
+        for id in [
+            "2401.1234",
+            "2401.12345",
+            "2401.12345v3",
+            "hep-th/9901001",
+            "math-ph/0101001v2",
+        ] {
+            assert!(valid_arxiv_id(id), "expected to accept {id:?}");
+        }
+    }
+
+    #[test]
+    fn valid_arxiv_id_rejects_malformed_ids() {
+        for id in [
+            "240.1234",
+            "2401.123",
+            "2401.123456",
+            "2401.1234v",
+            "2401.1234vx",
+            "HEP-TH/9901001",
+            "/9901001",
+            "hep-th/990100",
+            "",
+        ] {
+            assert!(!valid_arxiv_id(id), "expected to reject {id:?}");
+        }
+    }
+
+    #[test]
+    fn decode_entities_decodes_supported_entities_once() {
+        for (encoded, decoded) in [
+            ("&lt;", "<"),
+            ("&gt;", ">"),
+            ("&quot;", "\""),
+            ("&#39;", "'"),
+            ("&amp;", "&"),
+            ("&amp;lt;", "&lt;"),
+        ] {
+            assert_eq!(decode_entities(encoded), decoded, "input: {encoded:?}");
+        }
+    }
+
+    #[test]
     fn public_document_url_and_resolution_policy() {
         for url in [
             "http://localhost/",

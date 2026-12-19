@@ -10710,16 +10710,48 @@ mod tests {
     fn launch_app() -> App {
         let client = DaemonClient::new("http://127.0.0.1:1")
             .expect("DaemonClient builds without connecting");
+        // The name must be unique per call, not just per process: the test
+        // binary is one pid, so a wall-clock-only suffix let two parallel
+        // tests share a workspace whenever the clock was too coarse to
+        // separate them; one test's cleanup then deleted the other's dir
+        // mid-run (CI saw the pty spawn fail ENOENT, then `remove_dir_all`
+        // panic NotFound). The counter is the within-run guarantee; pid and
+        // nanos keep separate runs apart.
+        static WORKSPACE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = WORKSPACE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
-            "ocean-tui-login-test-{}-{}",
+            "ocean-tui-login-test-{}-{}-{}",
             std::process::id(),
+            seq,
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos(),
         ));
-        let _ = std::fs::create_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("scratch workspace creates");
         App::new(client, root.to_string_lossy().into_owned())
+    }
+
+    /// Parallel `launch_app` calls must never share a workspace: a shared
+    /// name let one test's cleanup delete another's dir mid-run (the CI
+    /// `a_live_shell_alone_does_not_shorten_the_repaint_clock` NotFound flake).
+    #[test]
+    fn launch_app_gives_parallel_tests_distinct_workspaces() {
+        let mut joins = Vec::new();
+        for _ in 0..8 {
+            joins.push(std::thread::spawn(|| launch_app().workspace_root));
+        }
+        let roots: Vec<String> = joins
+            .into_iter()
+            .map(|j| j.join().expect("launch_app thread"))
+            .collect();
+        let mut unique = roots.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), roots.len(), "workspace roots must be unique");
+        for root in &roots {
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 
     /// Most existing tests exercise an already-open workbench rather than the

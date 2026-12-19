@@ -852,7 +852,7 @@ fn app_router(
         )
         // Voice phase 4: STT + TTS endpoints. The daemon holds the xAI key;
         // the surface proxy forwards `/api/stt` and `/api/tts` here.
-        .route("/v1/voice/stt", post(voice_stt))
+        .route("/v1/voice/stt", with_stt_body_limit(post(voice_stt)))
         .route("/v1/voice/tts", post(voice_tts))
         .route(
             "/v1/agent/sessions/{id}/messages",
@@ -9379,6 +9379,17 @@ async fn voice_realtime_client_secret(
     }
 }
 
+/// Raise Axum's 2 MiB default body limit on the STT route so 5-minute WAV
+/// dictation uploads are accepted, while still bounding the upload.
+fn with_stt_body_limit<S>(route: axum::routing::MethodRouter<S>) -> axum::routing::MethodRouter<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    route.layer(axum::extract::DefaultBodyLimit::max(
+        voice_speech::MAX_STT_AUDIO_BYTES,
+    ))
+}
+
 /// Transcribe raw audio bytes via xAI STT (voice phase 4). The daemon holds
 /// the xAI key; the surface proxy forwards `/api/stt` here so the browser
 /// never touches the provider credential.
@@ -15497,6 +15508,41 @@ mod tests {
             content_type,
             String::from_utf8(bytes.to_vec()).unwrap(),
         )
+    }
+
+    /// `POST /v1/voice/stt` must accept payloads above Axum's 2 MiB default
+    /// (a 5-minute 16 kHz mono WAV is ~9.6 MB) yet still reject payloads over
+    /// `MAX_STT_AUDIO_BYTES`. A stub handler stands in for `voice_stt` so the
+    /// test is independent of xAI credentials; it extracts `Bytes` like the
+    /// real handler, which is what triggers the body-limit check.
+    #[tokio::test]
+    async fn voice_stt_body_limit_accepts_five_minute_wav_and_rejects_oversize() {
+        use tower::ServiceExt as _;
+
+        async fn stub(body: axum::body::Bytes) -> (StatusCode, String) {
+            (StatusCode::OK, body.len().to_string())
+        }
+        let app: Router = Router::new().route("/v1/voice/stt", with_stt_body_limit(post(stub)));
+        let send = |len: usize| {
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/voice/stt")
+                .header(axum::http::header::CONTENT_TYPE, "audio/wav")
+                .body(axum::body::Body::from(vec![0u8; len]))
+                .unwrap();
+            app.clone().oneshot(request)
+        };
+
+        // Above the 2 MiB Axum default, matching a 5-minute WAV (~9.6 MB).
+        for len in [2 * 1024 * 1024 + 512 * 1024, 9_600_000] {
+            let response = send(len).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{len} bytes");
+        }
+        let at_cap = send(voice_speech::MAX_STT_AUDIO_BYTES).await.unwrap();
+        assert_eq!(at_cap.status(), StatusCode::OK);
+
+        let over = send(voice_speech::MAX_STT_AUDIO_BYTES + 1).await.unwrap();
+        assert_eq!(over.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     fn persistent_room_http_json(raw: &str) -> serde_json::Value {

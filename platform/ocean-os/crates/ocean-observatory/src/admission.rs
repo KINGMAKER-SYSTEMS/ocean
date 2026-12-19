@@ -376,4 +376,124 @@ mod tests {
         assert_ne!(first.binding_token, second.binding_token);
         assert_eq!(bindings.len(), 2);
     }
+
+    fn safe_request() -> AdmissionRequest {
+        AdmissionRequest {
+            parent_execution_id: "parent".into(),
+            root_execution_id: "root".into(),
+            labels: vec!["team:ocean".into()],
+            producer_id: "extension:test".into(),
+            lease_duration_seconds: 30,
+            idempotency_key: "request-1".into(),
+        }
+    }
+
+    fn repeated(count: usize) -> String {
+        "a".repeat(count)
+    }
+
+    #[test]
+    fn validate_safe_metadata_accepts_valid_request() {
+        assert!(validate_safe_metadata(&safe_request()).is_ok());
+    }
+
+    #[test]
+    fn validate_safe_metadata_rejects_unsafe_producer_id() {
+        for producer_id in [
+            String::new(),
+            repeated(129),
+            "producer id".into(),
+            "pröducer".into(),
+        ] {
+            let mut request = safe_request();
+            request.producer_id = producer_id;
+            assert!(matches!(
+                validate_safe_metadata(&request),
+                Err(AdmissionError::UnsafeMetadata)
+            ));
+        }
+    }
+
+    #[test]
+    fn validate_safe_metadata_rejects_unsafe_idempotency_key() {
+        for idempotency_key in [
+            String::new(),
+            repeated(129),
+            "request 1".into(),
+            "reqüest".into(),
+        ] {
+            let mut request = safe_request();
+            request.idempotency_key = idempotency_key;
+            assert!(matches!(
+                validate_safe_metadata(&request),
+                Err(AdmissionError::UnsafeMetadata)
+            ));
+        }
+    }
+
+    #[test]
+    fn validate_safe_metadata_accepts_128_byte_identifiers() {
+        let mut request = safe_request();
+        request.producer_id = repeated(128);
+        request.idempotency_key = repeated(128);
+        assert!(validate_safe_metadata(&request).is_ok());
+    }
+
+    #[test]
+    fn validate_safe_metadata_enforces_max_safe_labels() {
+        let mut request = safe_request();
+        request.labels = (0..MAX_SAFE_LABELS)
+            .map(|index| format!("label-{index}"))
+            .collect();
+        assert!(validate_safe_metadata(&request).is_ok());
+        request.labels.push("extra".into());
+        assert!(matches!(
+            validate_safe_metadata(&request),
+            Err(AdmissionError::UnsafeMetadata)
+        ));
+    }
+
+    #[test]
+    fn validate_safe_metadata_enforces_max_safe_label_bytes() {
+        let mut request = safe_request();
+        request.labels = vec![repeated(MAX_SAFE_LABEL_BYTES)];
+        assert!(validate_safe_metadata(&request).is_ok());
+        request.labels = vec![repeated(MAX_SAFE_LABEL_BYTES + 1)];
+        assert!(matches!(
+            validate_safe_metadata(&request),
+            Err(AdmissionError::UnsafeMetadata)
+        ));
+    }
+
+    #[test]
+    fn validate_safe_metadata_rejects_empty_label() {
+        let mut request = safe_request();
+        request.labels = vec![String::new()];
+        assert!(matches!(
+            validate_safe_metadata(&request),
+            Err(AdmissionError::UnsafeMetadata)
+        ));
+    }
+
+    #[test]
+    fn validate_safe_metadata_rejects_label_with_space() {
+        let mut request = safe_request();
+        request.labels = vec!["team ocean".into()];
+        assert!(matches!(
+            validate_safe_metadata(&request),
+            Err(AdmissionError::UnsafeMetadata)
+        ));
+    }
+
+    #[test]
+    fn validate_safe_metadata_allows_slash_in_labels_not_identifiers() {
+        let mut request = safe_request();
+        request.labels = vec!["team/ocean".into()];
+        assert!(validate_safe_metadata(&request).is_ok());
+        request.producer_id = "extension/ocean".into();
+        assert!(matches!(
+            validate_safe_metadata(&request),
+            Err(AdmissionError::UnsafeMetadata)
+        ));
+    }
 }
