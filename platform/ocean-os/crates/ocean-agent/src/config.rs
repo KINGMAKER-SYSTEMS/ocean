@@ -31,6 +31,8 @@ pub struct DaemonConfig {
     pub mcp: McpSection,
     #[serde(default)]
     pub hooks: HooksConfig,
+    #[serde(default)]
+    pub voice: Option<VoiceSection>,
     /// Named model *roles* (oh-my-pi-style indirection): a `[roles]` table
     /// mapping a symbolic role name to a concrete model alias. E.g.
     ///
@@ -67,6 +69,125 @@ pub struct DaemonConfig {
     pub project_compatibility: Vec<ProjectCompatibility>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_mcp: Vec<ProjectMcpApproval>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VoiceSection {
+    #[serde(default)]
+    pub stt: Option<VoiceSttConfig>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VoiceSttConfig {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<String>,
+    #[serde(skip)]
+    providers_present: bool,
+    #[serde(default)]
+    pub local_url: Option<String>,
+    #[serde(default = "default_local_kind")]
+    pub local_kind: String,
+    #[serde(default)]
+    pub local_model: Option<String>,
+    #[serde(default)]
+    pub openai_url: Option<String>,
+    #[serde(default)]
+    pub openai_model: Option<String>,
+}
+
+fn default_local_kind() -> String {
+    "openai".to_owned()
+}
+
+impl<'de> Deserialize<'de> for VoiceSttConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            #[serde(default)]
+            providers: Option<Vec<String>>,
+            #[serde(default)]
+            local_url: Option<String>,
+            #[serde(default = "default_local_kind")]
+            local_kind: String,
+            #[serde(default)]
+            local_model: Option<String>,
+            #[serde(default)]
+            openai_url: Option<String>,
+            #[serde(default)]
+            openai_model: Option<String>,
+        }
+        let f = Fields::deserialize(deserializer)?;
+        Ok(Self {
+            providers: f.providers.clone().unwrap_or_default(),
+            providers_present: f.providers.is_some(),
+            local_url: f.local_url,
+            local_kind: f.local_kind,
+            local_model: f.local_model,
+            openai_url: f.openai_url,
+            openai_model: f.openai_model,
+        })
+    }
+}
+
+fn is_http_base_url(value: &str) -> bool {
+    reqwest::Url::parse(value)
+        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+}
+
+impl VoiceSttConfig {
+    fn providers_present(&self) -> bool {
+        self.providers_present || !self.providers.is_empty()
+    }
+
+    pub fn effective_providers(&self) -> Vec<&str> {
+        if !self.providers_present() {
+            if self.local_url.is_some() {
+                vec!["local", "xai"]
+            } else {
+                vec!["xai"]
+            }
+        } else {
+            self.providers.iter().map(String::as_str).collect()
+        }
+    }
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.providers_present() || !self.providers.is_empty(),
+            "[voice.stt] providers must not be empty"
+        );
+        for p in &self.providers {
+            anyhow::ensure!(
+                ["local", "xai", "openai"].contains(&p.as_str()),
+                "unknown [voice.stt] provider `{p}`"
+            );
+        }
+        anyhow::ensure!(
+            ["openai", "whispercpp"].contains(&self.local_kind.as_str()),
+            "unknown [voice.stt] local_kind `{}`",
+            self.local_kind
+        );
+        let providers = self.effective_providers();
+        if providers.contains(&"local") {
+            anyhow::ensure!(
+                self.local_url.as_deref().is_some_and(is_http_base_url),
+                "[voice.stt] local_url must be an absolute HTTP(S) URL with a host"
+            );
+        }
+        if providers.contains(&"openai") {
+            anyhow::ensure!(
+                self.openai_url.as_deref().is_some_and(is_http_base_url),
+                "[voice.stt] openai_url must be an absolute HTTP(S) URL with a host"
+            );
+            anyhow::ensure!(
+                self.openai_model.as_deref().is_some_and(|s| !s.is_empty()),
+                "[voice.stt] openai_model required for openai provider"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -345,6 +466,11 @@ impl DaemonConfig {
         if let Some(offshore) = &self.offshore {
             offshore.validate()?;
         }
+        if let Some(voice) = &self.voice {
+            if let Some(stt) = &voice.stt {
+                stt.validate()?;
+            }
+        }
         self.hooks.validate()?;
         Ok(())
     }
@@ -357,6 +483,51 @@ pub(crate) fn valid_search_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_stt_config_distinguishes_omitted_and_empty_providers() {
+        let absent: DaemonConfig = toml::from_str("").unwrap();
+        assert!(absent.voice.is_none());
+        let omitted: DaemonConfig =
+            toml::from_str("[voice.stt]\nlocal_url='http://local'").unwrap();
+        let stt = omitted.voice.unwrap().stt.unwrap();
+        assert_eq!(stt.effective_providers(), vec!["local", "xai"]);
+        assert!(stt.validate().is_ok());
+        let mut edited = stt.clone();
+        edited.providers = vec!["openai".to_owned()];
+        assert!(edited.validate().is_err());
+        let encoded = toml::to_string(&stt).unwrap();
+        assert!(!encoded.contains("providers"));
+        let round_tripped: VoiceSttConfig = toml::from_str(&encoded).unwrap();
+        assert_eq!(round_tripped.effective_providers(), vec!["local", "xai"]);
+        let explicit: DaemonConfig = toml::from_str("[voice.stt]\nproviders=[]").unwrap();
+        assert!(explicit.voice.unwrap().stt.unwrap().validate().is_err());
+        let defaulted: DaemonConfig = toml::from_str("[voice.stt]").unwrap();
+        assert_eq!(
+            defaulted.voice.unwrap().stt.unwrap().effective_providers(),
+            vec!["xai"]
+        );
+    }
+
+    #[test]
+    fn voice_stt_config_validates_providers_kind_and_urls() {
+        let all: DaemonConfig = toml::from_str("[voice.stt]\nproviders=['local','xai','openai']\nlocal_url='http://local'\nlocal_kind='whispercpp'\nlocal_model='m'\nopenai_url='https://api.openai.com'\nopenai_model='m'").unwrap();
+        all.voice.unwrap().stt.unwrap().validate().unwrap();
+        for text in [
+            "[voice.stt]\nproviders=['bad']",
+            "[voice.stt]\nlocal_kind='bad'",
+            "[voice.stt]\nproviders=['local']",
+            "[voice.stt]\nproviders=['openai']\nopenai_url='https://example.com'",
+            "[voice.stt]\nproviders=['local']\nlocal_url='localhost:8080'",
+            "[voice.stt]\nproviders=['openai']\nopenai_url='not a URL'\nopenai_model='m'",
+        ] {
+            let cfg: DaemonConfig = toml::from_str(text).unwrap();
+            assert!(
+                cfg.voice.unwrap().stt.unwrap().validate().is_err(),
+                "{text}"
+            );
+        }
+    }
 
     #[test]
     fn valid_search_name_enforces_length_and_charset() {

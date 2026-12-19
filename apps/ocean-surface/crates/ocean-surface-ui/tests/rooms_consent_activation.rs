@@ -205,16 +205,23 @@ fn the_sheet_renders_one_radio_per_policy_and_the_choice_reaches_the_frozen_body
     let shell_src = read(SHELL);
     let shell = squash(production(&shell_src));
     assert!(shell.contains(
-        "consent_id:String,activation_policy:Option<String>,)->Result<ConsentOutcome,String>{main_window(&window)?;letactivation=parse_activation_arg(activation_policy.as_deref())?;"
+        "consent_id:String,activation_policy:Option<String>,room_capability_grants:Option<Vec<String>>,)->Result<ConsentOutcome,String>{main_window(&window)?;letactivation=parse_activation_arg(activation_policy.as_deref())?;"
     ));
-    assert!(shell.contains("letfrozen=broker.begin_confirm(&consent_id,activation)?;"));
+    assert!(shell.contains(
+        "letfrozen=broker.begin_confirm(&consent_id,activation,room_capability_grants)?;"
+    ));
     assert!(shell_src.contains("Activation: {} ({})"));
     assert!(shell.contains(
         r#"map.insert("activation_policy".into(),json!(self.activation_policy.as_str()),);"#
     ));
-    // A dispatched decision is replayed only unchanged.
+    // A dispatched decision is replayed only unchanged: for grants, a
+    // different set invalidates the consent exactly as a changed activation
+    // policy does.
     assert!(shell.contains(
-        "ifentry.dispatched{entries.remove(index);returnErr(\"consent_invalidated\".into());}"
+        "ifactivation!=frozen.activation_policy&&entry.dispatched{entries.remove(index);returnErr(\"consent_invalidated\".into());}"
+    ));
+    assert!(shell.contains(
+        "ifwanted!=frozen.room_capability_grants&&entry.dispatched{entries.remove(index);returnErr(\"consent_invalidated\".into());}"
     ));
 }
 
