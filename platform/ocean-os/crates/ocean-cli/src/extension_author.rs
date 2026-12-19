@@ -153,6 +153,8 @@ fn validate_tool_component(field: &str, name: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ocean_plugin::ToolDecl;
+    use serde_json::{json, Value};
     use tempfile::TempDir;
 
     #[cfg(unix)]
@@ -298,5 +300,114 @@ mod tests {
                 "rejecting `{name}` must name the field: {error}"
             );
         }
+    }
+
+    fn valid_manifest() -> PluginManifest {
+        PluginManifest {
+            name: "demo".to_string(),
+            version: "0.1.0".to_string(),
+            entry: "target/debug/ocean-plugin-demo".to_string(),
+            tools: vec![declared_tool("search", None)],
+        }
+    }
+
+    fn declared_tool(name: &str, input_schema: Option<Value>) -> ToolDecl {
+        ToolDecl {
+            name: name.to_string(),
+            description: Some("demo tool".to_string()),
+            input_schema,
+        }
+    }
+
+    #[test]
+    fn validate_fields_accepts_valid_manifest() {
+        validate_fields(&valid_manifest())
+            .unwrap_or_else(|error| panic!("valid manifest must pass: {error:#}"));
+    }
+
+    #[test]
+    fn validate_fields_rejects_whitespace_version() {
+        let mut manifest = valid_manifest();
+        manifest.version = " \t ".to_string();
+        let error = validate_fields(&manifest).unwrap_err();
+        assert!(
+            error.to_string().contains("`version`"),
+            "error must name the blank version: {error:#}"
+        );
+    }
+
+    #[test]
+    fn validate_fields_rejects_empty_entry() {
+        let mut manifest = valid_manifest();
+        manifest.entry = String::new();
+        let error = validate_fields(&manifest).unwrap_err();
+        assert!(
+            error.to_string().contains("`entry`"),
+            "error must name the empty entry: {error:#}"
+        );
+    }
+
+    #[test]
+    fn validate_fields_rejects_empty_tools() {
+        let mut manifest = valid_manifest();
+        manifest.tools.clear();
+        let error = validate_fields(&manifest).unwrap_err();
+        assert!(
+            error.to_string().contains("`[[tool]]`"),
+            "error must ask for a `[[tool]]` entry: {error:#}"
+        );
+    }
+
+    #[test]
+    fn validate_fields_rejects_duplicate_tool_names() {
+        let mut manifest = valid_manifest();
+        manifest.tools.push(declared_tool("search", None));
+        let error = validate_fields(&manifest).unwrap_err();
+        assert!(
+            error.to_string().contains("duplicate tool name `search`"),
+            "error must name the duplicated tool: {error:#}"
+        );
+    }
+
+    #[test]
+    fn validate_fields_rejects_non_object_input_schema() {
+        let mut manifest = valid_manifest();
+        manifest.tools[0].input_schema = Some(json!("just a string"));
+        let error = validate_fields(&manifest).unwrap_err();
+        assert!(
+            error.to_string().contains("must be a JSON Schema object"),
+            "error must reject a non-object input_schema: {error:#}"
+        );
+    }
+
+    #[test]
+    fn validate_fields_rejects_non_object_input_schema_type() {
+        let mut manifest = valid_manifest();
+        manifest.tools[0].input_schema = Some(json!({ "type": "string" }));
+        let error = validate_fields(&manifest).unwrap_err();
+        assert!(
+            error.to_string().contains("`input_schema.type`"),
+            "error must reject a non-object input_schema type: {error:#}"
+        );
+    }
+
+    #[test]
+    fn validate_fields_accepts_input_schema_without_type() {
+        let mut manifest = valid_manifest();
+        manifest.tools[0].input_schema =
+            Some(json!({ "properties": { "who": { "type": "string" } } }));
+        validate_fields(&manifest)
+            .unwrap_or_else(|error| panic!("schema without `type` must pass: {error:#}"));
+    }
+
+    #[test]
+    fn validate_fields_error_for_invalid_tool_name_names_tool_index() {
+        let mut manifest = valid_manifest();
+        manifest.tools.push(declared_tool("has space", None));
+        let error = validate_fields(&manifest).unwrap_err();
+        assert!(
+            error.to_string().contains("tool #2"),
+            "error must name the offending tool's position: {error:#}"
+        );
     }
 }

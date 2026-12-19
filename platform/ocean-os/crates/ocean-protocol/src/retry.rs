@@ -547,6 +547,28 @@ mod tests {
         assert_eq!(classify_response(400, "bad request"), None);
     }
 
+    /// `classify_status` maps 429 to the rate-limit class on status alone — the
+    /// spent-quota carve-out that returns `None` lives in `classify_response`,
+    /// which inspects the body.
+    #[test]
+    fn classify_status_marks_rate_limit_and_server_error_bounds() {
+        assert_eq!(classify_status(429), Some(ClassifiedStatus::RateLimited));
+        // 500..=599 inclusive on both ends: the boundary codes stay retry-worthy.
+        assert_eq!(classify_status(500), Some(ClassifiedStatus::ServerError));
+        assert_eq!(classify_status(503), Some(ClassifiedStatus::ServerError));
+        assert_eq!(classify_status(599), Some(ClassifiedStatus::ServerError));
+    }
+
+    /// Everything outside 429 and 500..=599 is not retried on status alone:
+    /// success, ordinary client errors, the 4xx codes bracketing 429, and 600+
+    /// (past the top of the 5xx range, so the upper bound must hold).
+    #[test]
+    fn classify_status_ignores_success_client_errors_and_out_of_range() {
+        for status in [200, 400, 401, 404, 428, 430, 499, 600] {
+            assert_eq!(classify_status(status), None, "status {status}");
+        }
+    }
+
     #[test]
     fn parse_retry_after_accepts_seconds_only() {
         assert_eq!(parse_retry_after(" 5 "), Some(Duration::from_secs(5)));

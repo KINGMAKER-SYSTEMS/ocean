@@ -2,7 +2,21 @@ use super::*;
 use ocean_core::SessionId;
 use std::io::{Read, Write};
 
+/// Provenance of [`Session::title`].
+///
+/// Serializes as `"auto"` or `"user"`. Legacy sessions that carry a persisted
+/// `title` without `title_source` deserialize as `Some(TitleSource::User)` so
+/// automatic titling never overwrites an existing label; sessions without a
+/// title stay `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TitleSource {
+    Auto,
+    User,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "SessionWire")]
 pub struct Session {
     pub id: SessionId,
     pub created_ms: i64,
@@ -48,6 +62,12 @@ pub struct Session {
     /// label from the first user message. See [`session_display_title`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Provenance of [`Session::title`]: `auto` when derived from a turn prompt,
+    /// `user` when set explicitly (or inferred on deserialize for legacy
+    /// sessions that already have a non-empty `title`). `None` when the session
+    /// has no title yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_source: Option<TitleSource>,
     /// The model the operator originally requested when selection-time or
     /// pre-stream failover rerouted the turn to an alternate. `None` when the
     /// turn ran on the requested model. `model`/`provider` remain the session's
@@ -84,6 +104,97 @@ pub struct Session {
     /// is admitted or when the daemon declines to continue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pending_continuation: Option<ocean_core::PendingContinuation>,
+}
+
+/// Wire mirror of [`Session`] used for `#[serde(from = "SessionWire")]` so
+/// every deserialization path applies the legacy `title_source` default:
+/// a persisted non-empty `title` with no `title_source` reads as
+/// `Some(TitleSource::User)`, while an untitled session leaves it `None`.
+#[derive(Deserialize)]
+struct SessionWire {
+    id: SessionId,
+    created_ms: i64,
+    updated_ms: i64,
+    model: String,
+    provider: String,
+    #[serde(default)]
+    config_revision: u64,
+    messages: Vec<Message>,
+    #[serde(default)]
+    context_history: Option<ocean_runtime::context_checkpoint::ContextHistory>,
+    #[serde(default)]
+    workspace_root: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    git_branch: Option<String>,
+    #[serde(default)]
+    git_commit: Option<String>,
+    #[serde(default)]
+    client_type: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    title_source: Option<TitleSource>,
+    #[serde(default)]
+    requested_model: Option<String>,
+    #[serde(default)]
+    reroute_reason: Option<String>,
+    #[serde(default)]
+    effective_model: Option<String>,
+    #[serde(default)]
+    effective_provider: Option<String>,
+    #[serde(default)]
+    last_turn_status: Option<String>,
+    #[serde(default)]
+    last_turn_error: Option<String>,
+    #[serde(default)]
+    model_rounds: u32,
+    #[serde(default)]
+    last_turn_model_rounds: Option<u32>,
+    #[serde(default)]
+    durable_turn: Option<ocean_core::DurableSessionTurn>,
+    #[serde(default)]
+    pending_continuation: Option<ocean_core::PendingContinuation>,
+}
+
+impl From<SessionWire> for Session {
+    fn from(raw: SessionWire) -> Self {
+        let title_source = match raw.title_source {
+            Some(source) => Some(source),
+            None if raw.title.as_deref().is_some_and(|t| !t.trim().is_empty()) => {
+                Some(TitleSource::User)
+            }
+            None => None,
+        };
+        Self {
+            id: raw.id,
+            created_ms: raw.created_ms,
+            updated_ms: raw.updated_ms,
+            model: raw.model,
+            provider: raw.provider,
+            config_revision: raw.config_revision,
+            messages: raw.messages,
+            context_history: raw.context_history,
+            workspace_root: raw.workspace_root,
+            cwd: raw.cwd,
+            git_branch: raw.git_branch,
+            git_commit: raw.git_commit,
+            client_type: raw.client_type,
+            title: raw.title,
+            title_source,
+            requested_model: raw.requested_model,
+            reroute_reason: raw.reroute_reason,
+            effective_model: raw.effective_model,
+            effective_provider: raw.effective_provider,
+            last_turn_status: raw.last_turn_status,
+            last_turn_error: raw.last_turn_error,
+            model_rounds: raw.model_rounds,
+            last_turn_model_rounds: raw.last_turn_model_rounds,
+            durable_turn: raw.durable_turn,
+            pending_continuation: raw.pending_continuation,
+        }
+    }
 }
 
 impl Session {
@@ -130,6 +241,7 @@ impl Session {
             git_commit: None,
             client_type: None,
             title: None,
+            title_source: None,
             requested_model: None,
             reroute_reason: None,
             effective_model: None,
@@ -182,20 +294,86 @@ impl Session {
         self.updated_ms = ocean_protocol::now_ms();
     }
 
-    /// Adopt `original` as the session's display [`Session::title`] if unset.
-    /// Called on the first user turn with the PRE-composition prompt (the user's
-    /// own words, before the surface flag / guidance / Longhouse advisory are
-    /// layered on), so the switcher label never collapses to an injected prefix.
-    /// First write wins — later turns and resumes never relabel — and blank input
-    /// is ignored so an empty turn can't erase the label. Stored already
-    /// truncated so the persisted label matches what the read side would render.
-    pub fn ensure_title(&mut self, original: &str) {
-        if self.title.is_some() {
+    /// Mint a continuation session from `parent`, preserving the parent's route,
+    /// workspace/surface metadata, and display title + [`TitleSource`].
+    pub fn new_continuation(id: SessionId, parent: &Session) -> Self {
+        Self::new_continuation_with_route(id, parent.model.clone(), parent.provider.clone(), parent)
+    }
+
+    /// Mint a continuation session from `parent` with an explicit model/provider
+    /// route, inheriting the parent's workspace/surface metadata and display
+    /// title + [`TitleSource`].
+    pub fn new_continuation_with_route(
+        id: SessionId,
+        model: String,
+        provider: String,
+        parent: &Session,
+    ) -> Self {
+        let mut session = Self::new_with_route(id, model, provider);
+        session.workspace_root = parent.workspace_root.clone();
+        session.cwd = parent.cwd.clone();
+        session.git_branch = parent.git_branch.clone();
+        session.git_commit = parent.git_commit.clone();
+        session.client_type = parent.client_type.clone();
+        session.inherit_title_from(parent);
+        session
+    }
+
+    /// Inherit the display title and [`TitleSource`] from a parent session.
+    /// Never overwrites an existing [`TitleSource::User`] title on `self`.
+    pub fn inherit_title_from(&mut self, parent: &Session) {
+        if self.title_source == Some(TitleSource::User) {
             return;
         }
-        let trimmed = original.trim();
+        if let Some(parent_title) = parent.title.as_deref() {
+            let trimmed = parent_title.trim();
+            if !trimmed.is_empty() {
+                let cleaned = strip_continuation_preamble(trimmed).trim();
+                if !cleaned.is_empty() {
+                    self.title = Some(if cleaned.len() == trimmed.len() {
+                        trimmed.to_string()
+                    } else {
+                        truncate_title(cleaned)
+                    });
+                    self.title_source = parent.title_source.or(Some(TitleSource::User));
+                    return;
+                }
+            }
+        }
+        let derived = session_display_title(parent);
+        if !derived.is_empty() {
+            self.title = Some(derived);
+            self.title_source = Some(TitleSource::Auto);
+        }
+    }
+
+    /// Explicitly set a user-authored display title. Overwrites any previous
+    /// title and marks [`Session::title_source`] as [`TitleSource::User`] so
+    /// [`Self::ensure_title`] will never replace it. Blank input is ignored.
+    pub fn set_user_title(&mut self, title: &str) {
+        let trimmed = title.trim();
         if !trimmed.is_empty() {
             self.title = Some(truncate_title(trimmed));
+            self.title_source = Some(TitleSource::User);
+            self.updated_ms = ocean_protocol::now_ms();
+        }
+    }
+
+    /// Adopt `original` as the session's display [`Session::title`] if unset,
+    /// stripping any leading continuation preamble (HTML comment blocks such as
+    /// `<!--earlier-->` and `"This chat moved to a fresh session"` notices) and
+    /// recording [`TitleSource::Auto`]. First write wins for auto titles, and a
+    /// title whose [`Session::title_source`] is [`TitleSource::User`] is never
+    /// overwritten. Blank or preamble-only input is ignored.
+    pub fn ensure_title(&mut self, original: &str) {
+        if self.title_source == Some(TitleSource::User) || self.title.is_some() {
+            return;
+        }
+        let cleaned = strip_continuation_preamble(original);
+        let trimmed = cleaned.trim();
+        if !trimmed.is_empty() {
+            self.title = Some(truncate_title(trimmed));
+            self.title_source = Some(TitleSource::Auto);
         }
     }
 }
@@ -1394,19 +1572,135 @@ fn strip_injected_turn_prep(text: &str) -> &str {
     }
 }
 
+/// Find the byte offset immediately after a matching closing HTML comment tag
+/// (`<!--/tag-->`, tolerating inner whitespace and ASCII case).
+fn find_closing_html_tag(text: &str, tag: &str) -> Option<usize> {
+    let mut offset = 0;
+    while let Some(rel) = text[offset..].find("<!--") {
+        let start = offset + rel;
+        let body = &text[start + 4..];
+        let close = body.find("-->")?;
+        let inner = body[..close].trim();
+        if inner
+            .strip_prefix('/')
+            .is_some_and(|name| name.trim().eq_ignore_ascii_case(tag))
+        {
+            return Some(start + 4 + close + 3);
+        }
+        offset = start + 4 + close + 3;
+    }
+    None
+}
+
+/// Strip a single leading HTML comment (`<!-- ... -->`) or paired comment block
+/// (such as `<!--earlier-->...<!--/earlier-->`). Unclosed comments and unclosed
+/// `<!--earlier-->` blocks (for example, legacy titles truncated mid-preamble)
+/// consume the remainder of `text`.
+fn strip_leading_html_comment(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix("<!--")?;
+    let Some(close) = rest.find("-->") else {
+        return Some("");
+    };
+    let tag = rest[..close].trim();
+    let after_open = &rest[close + 3..];
+    let is_simple_tag = !tag.is_empty()
+        && !tag.starts_with('/')
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if is_simple_tag {
+        if let Some(end) = find_closing_html_tag(after_open, tag) {
+            return Some(after_open[end..].trim_start());
+        }
+        if tag.eq_ignore_ascii_case("earlier") {
+            return Some("");
+        }
+    }
+    Some(after_open.trim_start())
+}
+
+fn starts_with_continuation_notice(text: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "this chat moved to a fresh session",
+        "this chat never ends; it moved to a fresh session",
+    ];
+    PREFIXES.iter().any(|prefix| {
+        text.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    })
+}
+
+/// Strip a leading rollover notice (`"This chat moved to a fresh session..."`
+/// or `"This chat never ends; it moved to a fresh session..."`). Drops through
+/// the first blank line when present, else through the first newline, else the
+/// entire line (e.g. a legacy title truncated inside the notice).
+fn strip_leading_continuation_notice(text: &str) -> Option<&str> {
+    if !starts_with_continuation_notice(text) {
+        return None;
+    }
+    let blank_end = text
+        .find("\n\n")
+        .map(|i| i + 2)
+        .into_iter()
+        .chain(text.find("\r\n\r\n").map(|i| i + 4))
+        .min();
+    if let Some(end) = blank_end {
+        return Some(text[end..].trim_start());
+    }
+    if let Some(nl) = text.find('\n') {
+        return Some(text[nl + 1..].trim_start());
+    }
+    Some("")
+}
+
+/// Strip leading continuation preambles before deriving or displaying a session
+/// title: HTML comment blocks (such as `<!--earlier-->...<!--/earlier-->` or
+/// standalone `<!-- ... -->` comments) and `"This chat moved to a fresh
+/// session"` rollover notices. Returns `text` unchanged when no preamble leads
+/// the input.
+pub fn strip_continuation_preamble(text: &str) -> &str {
+    let mut cur = text;
+    loop {
+        let trimmed = cur.trim_start();
+        let next = strip_leading_html_comment(trimmed)
+            .or_else(|| strip_leading_continuation_notice(trimmed));
+        match next {
+            Some(rest) if rest.len() < cur.len() => cur = rest,
+            _ => return cur,
+        }
+    }
+}
+
 /// The switcher/label title for a session: the explicit [`Session::title`]
-/// captured from the original prompt when present (new sessions), otherwise the
-/// first user message with the surface flag and any legacy Longhouse advisory
-/// prefix stripped, then truncated (legacy sessions predating the field).
+/// captured from the original prompt when present (with any legacy continuation
+/// preamble stripped), otherwise the first user message with injected turn-prep
+/// layers and continuation preambles stripped, then truncated.
 pub(crate) fn session_display_title(session: &Session) -> String {
     if let Some(title) = session.title.as_deref() {
         let trimmed = title.trim();
         if !trimmed.is_empty() {
-            return trimmed.to_string();
+            let cleaned = strip_continuation_preamble(trimmed).trim();
+            if !cleaned.is_empty() {
+                return if cleaned.len() == trimmed.len() {
+                    trimmed.to_string()
+                } else {
+                    truncate_title(cleaned)
+                };
+            }
         }
     }
     match first_user_raw(&session.messages) {
-        Some(raw) => truncate_title(strip_longhouse_block(strip_surface_flag(&raw))),
+        Some(raw) => {
+            let mut cur = raw.as_str();
+            loop {
+                let next = strip_continuation_preamble(strip_injected_turn_prep(cur));
+                if next.len() == cur.len() {
+                    break;
+                }
+                cur = next;
+            }
+            truncate_title(cur)
+        }
         None => String::new(),
     }
 }
@@ -1836,6 +2130,7 @@ mod history_search_tests {
             git_commit: None,
             client_type: None,
             title: None,
+            title_source: None,
             requested_model: None,
             reroute_reason: None,
             effective_model: None,
@@ -2169,7 +2464,212 @@ mod title_tests {
         s.ensure_title(&long);
         let expected = truncate_title(&long);
         assert_eq!(s.title.as_deref(), Some(expected.as_str()));
+        assert_eq!(s.title_source, Some(TitleSource::Auto));
         assert!(expected.ends_with('…'));
+    }
+
+    #[test]
+    fn strip_continuation_preamble_removes_html_comments_and_rollover_notice() {
+        let earlier_block = "<!--earlier-->\n\
+            This chat never ends; it moved to a fresh session. The last things said, oldest first:\n\n\
+            John: old topic\n\n\
+            You: old reply\n\
+            <!--/earlier-->\n\n\
+            fix the flaky parser test";
+        assert_eq!(
+            strip_continuation_preamble(earlier_block),
+            "fix the flaky parser test"
+        );
+
+        let plain_notice =
+            "This chat moved to a fresh session. Summary of prior work.\n\nship the patch";
+        assert_eq!(strip_continuation_preamble(plain_notice), "ship the patch");
+
+        let single_line_notice = "This chat moved to a fresh session.\nwire up the endpoint";
+        assert_eq!(
+            strip_continuation_preamble(single_line_notice),
+            "wire up the endpoint"
+        );
+
+        let standalone_comment = "<!-- continuation: parent-123 -->\nThis chat moved to a fresh session.\n\nactual prompt";
+        assert_eq!(
+            strip_continuation_preamble(standalone_comment),
+            "actual prompt"
+        );
+
+        let truncated_earlier = "<!--earlier--> This chat moved to a fresh session. The last…";
+        assert_eq!(strip_continuation_preamble(truncated_earlier), "");
+
+        let normal = "fix bug <!-- keep inline comment -->";
+        assert_eq!(strip_continuation_preamble(normal), normal);
+    }
+
+    #[test]
+    fn ensure_title_strips_preamble_and_marks_auto_source() {
+        let mut s = Session::new_with_id(
+            SessionId::new_v4(),
+            &ocean_protocol::Model::anthropic_claude_sonnet_4_6(),
+        );
+        assert_eq!(s.title_source, None);
+
+        // Preamble-only input leaves title and title_source unset.
+        s.ensure_title("<!--earlier-->\nThis chat moved to a fresh session.\n<!--/earlier-->\n");
+        assert_eq!(s.title, None);
+        assert_eq!(s.title_source, None);
+
+        s.ensure_title(
+            "<!--earlier-->\nThis chat moved to a fresh session.\n<!--/earlier-->\n\n\
+             investigate memory leak",
+        );
+        assert_eq!(s.title.as_deref(), Some("investigate memory leak"));
+        assert_eq!(s.title_source, Some(TitleSource::Auto));
+
+        // First-write-wins for auto titles.
+        s.ensure_title("second turn prompt");
+        assert_eq!(s.title.as_deref(), Some("investigate memory leak"));
+        assert_eq!(s.title_source, Some(TitleSource::Auto));
+    }
+
+    #[test]
+    fn ensure_title_never_overwrites_user_title() {
+        let mut s = Session::new_with_id(
+            SessionId::new_v4(),
+            &ocean_protocol::Model::anthropic_claude_sonnet_4_6(),
+        );
+        s.set_user_title("Pinned release checklist");
+        assert_eq!(s.title.as_deref(), Some("Pinned release checklist"));
+        assert_eq!(s.title_source, Some(TitleSource::User));
+
+        s.ensure_title("some new prompt");
+        assert_eq!(s.title.as_deref(), Some("Pinned release checklist"));
+        assert_eq!(s.title_source, Some(TitleSource::User));
+
+        // Even if title were absent while title_source is User, ensure_title
+        // respects the User source and does not overwrite.
+        let mut user_owned_empty = Session::new_with_id(
+            SessionId::new_v4(),
+            &ocean_protocol::Model::anthropic_claude_sonnet_4_6(),
+        );
+        user_owned_empty.title_source = Some(TitleSource::User);
+        user_owned_empty.ensure_title("auto candidate");
+        assert_eq!(user_owned_empty.title, None);
+        assert_eq!(user_owned_empty.title_source, Some(TitleSource::User));
+    }
+
+    #[test]
+    fn continuation_session_inherits_parent_title_and_source() {
+        let model = ocean_protocol::Model::anthropic_claude_sonnet_4_6();
+
+        // Auto-titled parent.
+        let mut auto_parent = Session::new_with_id(SessionId::new_v4(), &model);
+        auto_parent.ensure_title("refactor scheduler loop");
+        let mut auto_child = Session::new_continuation(SessionId::new_v4(), &auto_parent);
+        assert_eq!(auto_child.title.as_deref(), Some("refactor scheduler loop"));
+        assert_eq!(auto_child.title_source, Some(TitleSource::Auto));
+        auto_child.ensure_title(
+            "<!--earlier-->\nThis chat moved to a fresh session.\n<!--/earlier-->\n\ncontinue",
+        );
+        assert_eq!(auto_child.title.as_deref(), Some("refactor scheduler loop"));
+        assert_eq!(auto_child.title_source, Some(TitleSource::Auto));
+
+        // User-titled parent.
+        let mut user_parent = Session::new_with_id(SessionId::new_v4(), &model);
+        user_parent.set_user_title("Q4 launch blockers");
+        let mut user_child = Session::new_continuation(SessionId::new_v4(), &user_parent);
+        assert_eq!(user_child.title.as_deref(), Some("Q4 launch blockers"));
+        assert_eq!(user_child.title_source, Some(TitleSource::User));
+        user_child.ensure_title("follow up");
+        assert_eq!(user_child.title.as_deref(), Some("Q4 launch blockers"));
+        assert_eq!(user_child.title_source, Some(TitleSource::User));
+
+        // Untitled empty parent leaves child untitled.
+        let empty_parent = Session::new_with_id(SessionId::new_v4(), &model);
+        let empty_child = Session::new_continuation(SessionId::new_v4(), &empty_parent);
+        assert_eq!(empty_child.title, None);
+        assert_eq!(empty_child.title_source, None);
+    }
+
+    #[test]
+    fn session_display_title_strips_preamble_from_legacy_titles_and_messages() {
+        // Legacy persisted title that captured the preamble before stripping existed.
+        let s = session_with(
+            Some("<!--earlier-->\nThis chat moved to a fresh session.\n<!--/earlier-->\n\nfix the build"),
+            "ignored",
+        );
+        assert_eq!(session_display_title(&s), "fix the build");
+
+        // Legacy persisted title truncated inside the preamble falls back to the
+        // full first user message and recovers the real user text.
+        let truncated_legacy = session_with(
+            Some("<!--earlier--> This chat never ends; it moved to a fresh session. The…"),
+            "[WEB] <!--earlier-->\nThis chat never ends; it moved to a fresh session.\n\nJohn: hi\n<!--/earlier-->\n\nfix the build",
+        );
+        assert_eq!(session_display_title(&truncated_legacy), "fix the build");
+
+        // Legacy untitled session with a continuation-prefixed first user message.
+        let untitled_legacy = session_with(
+            None,
+            "[TUI] This chat moved to a fresh session.\n\nship the hotfix",
+        );
+        assert_eq!(session_display_title(&untitled_legacy), "ship the hotfix");
+    }
+
+    #[test]
+    fn title_source_round_trips_and_defaults_for_legacy_sessions() {
+        let model = ocean_protocol::Model::anthropic_claude_sonnet_4_6();
+
+        // Auto source round-trips as `"auto"`.
+        let mut auto_session = Session::new_with_id(SessionId::new_v4(), &model);
+        auto_session.ensure_title("auto label");
+        let auto_json = serde_json::to_string(&auto_session).expect("serialize auto");
+        assert!(auto_json.contains(r#""title_source":"auto""#));
+        let auto_back: Session = serde_json::from_str(&auto_json).expect("deserialize auto");
+        assert_eq!(auto_back.title.as_deref(), Some("auto label"));
+        assert_eq!(auto_back.title_source, Some(TitleSource::Auto));
+
+        // User source round-trips as `"user"`.
+        let mut user_session = Session::new_with_id(SessionId::new_v4(), &model);
+        user_session.set_user_title("user label");
+        let user_json = serde_json::to_string(&user_session).expect("serialize user");
+        assert!(user_json.contains(r#""title_source":"user""#));
+        let user_back: Session = serde_json::from_str(&user_json).expect("deserialize user");
+        assert_eq!(user_back.title.as_deref(), Some("user label"));
+        assert_eq!(user_back.title_source, Some(TitleSource::User));
+
+        // Legacy JSON with a title and no title_source reads as `user` and is
+        // protected from `ensure_title`.
+        let legacy_titled = serde_json::json!({
+            "id": SessionId::new_v4(),
+            "created_ms": 1,
+            "updated_ms": 2,
+            "model": "m",
+            "provider": "p",
+            "messages": [],
+            "title": "Legacy saved title"
+        });
+        let mut parsed_titled: Session =
+            serde_json::from_value(legacy_titled).expect("parse legacy titled");
+        assert_eq!(parsed_titled.title.as_deref(), Some("Legacy saved title"));
+        assert_eq!(parsed_titled.title_source, Some(TitleSource::User));
+        parsed_titled.ensure_title("overwrite attempt");
+        assert_eq!(parsed_titled.title.as_deref(), Some("Legacy saved title"));
+        assert_eq!(parsed_titled.title_source, Some(TitleSource::User));
+
+        // Legacy JSON with no title and no title_source leaves title_source unset.
+        let legacy_untitled = serde_json::json!({
+            "id": SessionId::new_v4(),
+            "created_ms": 1,
+            "updated_ms": 2,
+            "model": "m",
+            "provider": "p",
+            "messages": []
+        });
+        let parsed_untitled: Session =
+            serde_json::from_value(legacy_untitled).expect("parse legacy untitled");
+        assert_eq!(parsed_untitled.title, None);
+        assert_eq!(parsed_untitled.title_source, None);
+        let reencoded = serde_json::to_string(&parsed_untitled).expect("re-serialize untitled");
+        assert!(!reencoded.contains("title_source"));
     }
 }
 

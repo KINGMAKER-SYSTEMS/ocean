@@ -500,14 +500,8 @@ fn log_readiness_summary(longhouse_mode: LonghouseMode) {
     let livekit_tokens_ready =
         is_set("LIVEKIT_URL") && is_set("LIVEKIT_API_KEY") && is_set("LIVEKIT_API_SECRET");
 
-    // STT: streaming (Deepgram, feature-gated) preferred; batch (xAI) fallback.
-    let stt = if cfg!(feature = "deepgram-stt") && is_set("DEEPGRAM_API_KEY") {
-        "deepgram-streaming"
-    } else if is_set("XAI_API_KEY") {
-        "xai-batch"
-    } else {
-        "none"
-    };
+    // STT: the lane the voice handlers will actually use (see `stt_readiness`).
+    let stt = stt_readiness();
 
     // TTS: the active lane speaks via xAI (feature-gated) using XAI_API_KEY.
     let tts = if is_set("XAI_API_KEY") { "xai" } else { "none" };
@@ -528,7 +522,9 @@ fn log_readiness_summary(longhouse_mode: LonghouseMode) {
         } else {
             "unconfigured"
         },
-        stt,
+        stt = stt.provider,
+        stt_ready = stt.ready,
+        stt_reason = stt.reason.unwrap_or("ready"),
         tts,
         providers = if providers.is_empty() {
             "<none with creds>".to_string()
@@ -539,6 +535,46 @@ fn log_readiness_summary(longhouse_mode: LonghouseMode) {
         live_audio_loop = cfg!(feature = "livekit-tap"),
         "startup config validated; optional-feature readiness summary"
     );
+}
+
+/// Which speech-to-text lane the voice handlers will use, and whether it has a
+/// credential. Mirrors the runtime order: the Deepgram streaming lane first
+/// (only when the `deepgram-stt` feature is built), then the xAI batch lane.
+/// The xAI key is resolved exactly as `/v1/voice/stt` resolves it (env first,
+/// then the Ocean auth file), so the boot log names the real cause when voice
+/// breaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SttReadiness {
+    provider: &'static str,
+    ready: bool,
+    reason: Option<&'static str>,
+}
+
+fn stt_readiness() -> SttReadiness {
+    if cfg!(feature = "deepgram-stt") && is_set("DEEPGRAM_API_KEY") {
+        return SttReadiness {
+            provider: "deepgram-streaming",
+            ready: true,
+            reason: None,
+        };
+    }
+    if ocean_providers::resolve_xai_api_key().is_some() {
+        return SttReadiness {
+            provider: "xai-batch",
+            ready: true,
+            reason: None,
+        };
+    }
+    let reason = if is_set("DEEPGRAM_API_KEY") {
+        "DEEPGRAM_API_KEY set but deepgram-stt feature is off; no xAI key"
+    } else {
+        "no XAI_API_KEY in env or Ocean auth file"
+    };
+    SttReadiness {
+        provider: "none",
+        ready: false,
+        reason: Some(reason),
+    }
 }
 
 /// The `longhouse=` field of the readiness summary for a boot mode. Pure, so
@@ -1079,6 +1115,76 @@ mod tests {
                 "unsupported"
             );
         }
+    }
+
+    /// Startup STT readiness reports the lane the voice handler will use, and
+    /// an xAI key kept only in the Ocean auth file counts as ready.
+    #[test]
+    fn stt_readiness_resolves_xai_key_from_env_or_auth_file() {
+        let _g = crate::tests::process_env_guard();
+        let _restore = crate::tests::TestEnvRestore::capture(ALL_VARS);
+        let _auth = crate::tests::TestEnvRestore::capture(&["OCEAN_AUTH_FILE"]);
+        clear_all();
+        let tmp = tempfile::tempdir().unwrap();
+        let auth = tmp.path().join("auth.json");
+        std::fs::write(
+            &auth,
+            r#"{"providers":{"xai":{"api_key":"synthetic-xai"}}}"#,
+        )
+        .unwrap();
+        env::set_var("OCEAN_AUTH_FILE", &auth);
+
+        // Auth-file-only xAI key: the handler resolves it, so the log must too.
+        assert_eq!(
+            stt_readiness(),
+            SttReadiness {
+                provider: "xai-batch",
+                ready: true,
+                reason: None,
+            }
+        );
+
+        // Env key is also honoured.
+        env::set_var("OCEAN_AUTH_FILE", tmp.path().join("missing.json"));
+        env::set_var("XAI_API_KEY", "synthetic-env");
+        assert_eq!(stt_readiness().provider, "xai-batch");
+        env::remove_var("XAI_API_KEY");
+
+        // No key anywhere: none, not ready, with a reason.
+        assert_eq!(
+            stt_readiness(),
+            SttReadiness {
+                provider: "none",
+                ready: false,
+                reason: Some("no XAI_API_KEY in env or Ocean auth file"),
+            }
+        );
+        clear_all();
+    }
+
+    /// Deepgram is the first lane only when the feature is built. Without it a
+    /// Deepgram key alone must not report streaming STT as ready.
+    #[test]
+    fn stt_readiness_prefers_deepgram_only_when_feature_is_built() {
+        let _g = crate::tests::process_env_guard();
+        let _restore = crate::tests::TestEnvRestore::capture(ALL_VARS);
+        let _auth = crate::tests::TestEnvRestore::capture(&["OCEAN_AUTH_FILE"]);
+        clear_all();
+        env::set_var("OCEAN_AUTH_FILE", "/nonexistent/ocean-auth.json");
+        env::set_var("DEEPGRAM_API_KEY", "synthetic-deepgram");
+        let readiness = stt_readiness();
+        if cfg!(feature = "deepgram-stt") {
+            assert_eq!(readiness.provider, "deepgram-streaming");
+            assert!(readiness.ready);
+        } else {
+            assert_eq!(readiness.provider, "none");
+            assert!(!readiness.ready);
+            assert!(readiness
+                .reason
+                .unwrap()
+                .contains("deepgram-stt feature is off"));
+        }
+        clear_all();
     }
 
     /// The consult switch accepts the same spellings the turn gate does, and
