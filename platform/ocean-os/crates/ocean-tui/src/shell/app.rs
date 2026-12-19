@@ -61,7 +61,7 @@ use super::{
     event::{Event, EventHandler},
     git,
     herdr::Reporter as HerdrReporter,
-    kitty,
+    kitty, restart,
     resume::Reporter as ResumeReporter,
     status::{self, StatusData, Tone},
     theme::{self, g},
@@ -674,6 +674,10 @@ pub struct App {
     /// blocks new submissions until a fenced sync or TurnFinished resolves it.
     sessions_with_unknown_turn_outcome: HashSet<AgentSessionId>,
     should_quit: bool,
+    /// Idle `/restart`. `App::run` does the blocking work, then stores a plan
+    /// and leaves the loop. `should_quit` stays false so OSC 7577 is kept.
+    restart_requested: bool,
+    restart_plan: Option<RestartPlan>,
     actions_tx: mpsc::UnboundedSender<Action>,
     actions_rx: mpsc::UnboundedReceiver<Action>,
     /// Hold-Space is enabled only when the terminal reports real key releases.
@@ -843,12 +847,58 @@ pub struct App {
     launch_open: bool,
     launch_sel: usize,
     launch_hit: Vec<(Rect, usize)>,
-    /// Flat, current-workspace session list opened from the launch chooser.
+    /// Flat session list opened from the launch chooser.
     resume_open: bool,
     resume_loading: bool,
+    /// `include_all` of the discovery request currently in flight.
+    resume_inflight_include_all: bool,
+    /// When false, discovery keeps interactive clients only.
+    resume_show_all: bool,
+    /// Last applied discovery searched outside this workspace.
+    resume_fallback_global: bool,
     resume_sel: usize,
+    /// Type-to-filter query. Empty matches every loaded session.
+    resume_query: String,
     resume_sessions: Vec<crate::shell::sessions::Session>,
     resume_hit: Vec<(Rect, usize)>,
+}
+
+/// Bound chat a clean exit may offer to reopen.
+///
+/// [`App::run`] returns this only when the loop finishes without error. A
+/// panic never produces it, and a draw or startup failure returns `Err`, so
+/// neither path can print a resume command for a chat that did not exit cleanly.
+pub(crate) struct CleanExit {
+    pub(crate) session_id: Option<AgentSessionId>,
+    pub(crate) daemon_url: String,
+}
+
+/// How [`App::run`] left the event loop.
+pub(crate) enum RunOutcome {
+    /// Operator quit, or the terminal closed. OSC 7577 is cleared only when
+    /// `should_quit` was set (`Ctrl-Q` or `/quit`).
+    Exited(CleanExit),
+    /// Re-exec the installed `ocean` after the terminal guard drops.
+    Restart(RestartPlan),
+}
+
+/// Installed launcher, resume argv, and workspace cwd for `/restart`.
+pub(crate) struct RestartPlan {
+    pub(crate) binary: PathBuf,
+    pub(crate) argv: Vec<String>,
+    /// Workspace root. Not canonicalized, and not `current_exe`.
+    pub(crate) cwd: String,
+}
+
+fn restart_failure_label(outcome: &daemon_boot::RestartDaemonOutcome) -> String {
+    match outcome {
+        daemon_boot::RestartDaemonOutcome::AlreadyCurrent => "daemon already current".into(),
+        daemon_boot::RestartDaemonOutcome::Started => "daemon restarted".into(),
+        daemon_boot::RestartDaemonOutcome::SupervisionUnknown => "supervision unknown".into(),
+        daemon_boot::RestartDaemonOutcome::SupervisionMaintenance => "launchd maintenance".into(),
+        daemon_boot::RestartDaemonOutcome::BinaryNotFound => "daemon binary not found".into(),
+        daemon_boot::RestartDaemonOutcome::Failed(error) => format!("restart failed: {error}"),
+    }
 }
 
 /// A title-bar button — the clickable icon toggles on the right of the title
@@ -922,6 +972,8 @@ impl App {
             sessions_requiring_sync: HashSet::new(),
             sessions_with_unknown_turn_outcome: HashSet::new(),
             should_quit: false,
+            restart_requested: false,
+            restart_plan: None,
             actions_tx,
             actions_rx,
             hold_to_dictate: false,
@@ -1028,7 +1080,11 @@ impl App {
             launch_hit: Vec::new(),
             resume_open: false,
             resume_loading: false,
+            resume_inflight_include_all: false,
+            resume_show_all: false,
+            resume_fallback_global: false,
             resume_sel: 0,
+            resume_query: String::new(),
             resume_sessions: Vec::new(),
             resume_hit: Vec::new(),
         };
@@ -1084,7 +1140,7 @@ impl App {
         self.resume.sync(self.session_id, &self.workspace_root);
     }
 
-    pub async fn run(mut self, terminal: &mut tui::Tui) -> anyhow::Result<()> {
+    pub async fn run(mut self, terminal: &mut tui::Tui) -> anyhow::Result<RunOutcome> {
         self.sync_resume();
         self.request_git_status();
         // One-shot startup fetch of the model registry so the status row can
@@ -1225,7 +1281,7 @@ impl App {
         // unconditionally at render_hz and never on input, so a keypress waited a
         // frame and, if a draw ran long, input backed up behind the timer.
         let mut dirty = true; // paint the first frame
-        while !self.should_quit {
+        while !self.should_quit && self.restart_plan.is_none() {
             let Some(event) = events.next().await else {
                 break;
             };
@@ -1351,15 +1407,119 @@ impl App {
                 self.previous_placements.clear();
             }
             self.image_view_was_open = self.image_view.is_some();
+            if self.restart_requested && !self.should_quit {
+                self.restart_requested = false;
+                self.finish_restart(terminal).await?;
+                if self.restart_plan.is_some() {
+                    break;
+                }
+                dirty = true;
+            }
         }
+        // Captured before the OSC clear below. `clear()` drops the terminal's
+        // resume record; it does not unbind the chat this process just left.
+        let exit = CleanExit {
+            session_id: self.session_id,
+            daemon_url: self.client.base_url().to_string(),
+        };
         // Only clear the OSC 7577 resume record on an explicit operator quit
         // (`Ctrl-Q` or `/quit`). If the loop ended because the terminal closed
         // (`events.next() == None`), keep the record so the terminal can resume
-        // this exact session after a restart.
+        // this exact session after a restart. `/restart` leaves `should_quit`
+        // false so Rex keeps the pane record across the re-exec.
         if self.should_quit {
             self.resume.clear();
         }
+        if let Some(plan) = self.restart_plan.take() {
+            return Ok(RunOutcome::Restart(plan));
+        }
+        Ok(RunOutcome::Exited(exit))
+    }
+
+    /// Daemon currency, optional restart, then the installed-ocean plan.
+    ///
+    /// Blocking process work runs on `spawn_blocking`. The health wait sleeps
+    /// with `tokio::time::sleep` between `poll_until` attempts.
+    async fn finish_restart(&mut self, terminal: &mut tui::Tui) -> anyhow::Result<()> {
+        let running_revision = self
+            .client
+            .health()
+            .await
+            .ok()
+            .and_then(|health| health.revision);
+        let installed_version = tokio::task::spawn_blocking(|| {
+            let Some(binary) = daemon_boot::discover_binary() else {
+                return String::new();
+            };
+            match std::process::Command::new(binary).arg("--version").output() {
+                Ok(output) => String::from_utf8_lossy(&output.stdout).into_owned(),
+                Err(_) => String::new(),
+            }
+        })
+        .await
+        .unwrap_or_default();
+        if !restart::daemon_is_current(running_revision.as_deref(), &installed_version) {
+            self.set_notice("restarting ocean-daemon; waiting for /health".to_string());
+            terminal.draw(|frame| self.draw(frame))?;
+            let outcome = tokio::task::spawn_blocking(move || {
+                daemon_boot::restart_daemon_prod(running_revision.as_deref(), &installed_version)
+            })
+            .await
+            .unwrap_or_else(|_| {
+                daemon_boot::RestartDaemonOutcome::Failed("restart task panicked".into())
+            });
+            match outcome {
+                daemon_boot::RestartDaemonOutcome::AlreadyCurrent => {}
+                daemon_boot::RestartDaemonOutcome::Started => {
+                    if !self.daemon_answers_health().await {
+                        self.notice_restart_error("ocean-daemon did not answer /health");
+                        return Ok(());
+                    }
+                }
+                other => {
+                    self.notice_restart_error(&restart_failure_label(&other));
+                    return Ok(());
+                }
+            }
+        }
+        let path_env = std::env::var("PATH").ok();
+        let home = Self::home_dir();
+        let binary = tokio::task::spawn_blocking(move || {
+            restart::resolve_ocean_binary(path_env.as_deref(), &home)
+        })
+        .await
+        .ok()
+        .flatten();
+        let argv = restart::restart_argv(self.session_id, self.client.base_url());
+        let Some(binary) = binary else {
+            self.set_notice(format!("ocean binary not found {}", argv.join(" ")));
+            return Ok(());
+        };
+        self.restart_plan = Some(RestartPlan {
+            binary,
+            argv,
+            cwd: self.workspace_root.clone(),
+        });
         Ok(())
+    }
+
+    /// Up to 30 health probes. Sleep sits outside `poll_until`.
+    async fn daemon_answers_health(&self) -> bool {
+        for attempt in 0..30 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            let up = self.client.health().await.is_ok();
+            if daemon_boot::poll_until(|| up, 1) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn notice_restart_error(&mut self, detail: &str) {
+        let argv = restart::restart_argv(self.session_id, self.client.base_url());
+        self.set_notice(format!("{detail} {}", argv.join(" ")));
     }
 
     fn is_dictation_toggle_key(key: &crossterm::event::KeyEvent) -> bool {
@@ -1494,6 +1654,14 @@ impl App {
             match evt {
                 CrosstermEvent::Key(k) => self.resume_key(k),
                 CrosstermEvent::Mouse(m) => self.resume_mouse(m),
+                // Keep the paste in the filter. Control characters are dropped
+                // so a multiline paste cannot leak into the composer.
+                CrosstermEvent::Paste(text) => {
+                    for c in text.chars().filter(|c| !c.is_control()) {
+                        self.resume_query.push(c);
+                    }
+                    self.resume_sel = 0;
+                }
                 _ => {}
             }
             return;
@@ -1973,7 +2141,7 @@ impl App {
 
     /// Record an ephemeral status notice and stamp it for expiry. Every writer
     /// of `status` goes through here so the TTL clock always restarts.
-    fn set_notice(&mut self, s: String) {
+    pub(super) fn set_notice(&mut self, s: String) {
         self.status = s;
         self.status_at = Instant::now();
     }
@@ -2345,6 +2513,14 @@ impl App {
                 self.herdr.release();
                 self.resume.clear();
                 self.should_quit = true;
+                return;
+            }
+            Action::Restart => {
+                if let Some(text) = restart::turn_blocks_restart(self.chat.is_busy()) {
+                    self.set_notice(text.to_string());
+                    return;
+                }
+                self.restart_requested = true;
                 return;
             }
             Action::Status(s) => self.set_notice(s.clone()),
@@ -3390,15 +3566,17 @@ impl App {
             }
             Action::ResumeSessionsLoaded {
                 workspace_root,
+                include_all,
+                fell_back_global,
                 sessions,
             } => {
-                if *workspace_root == self.workspace_root {
+                if *workspace_root == self.workspace_root && *include_all == self.resume_show_all {
                     self.resume_loading = false;
+                    self.resume_fallback_global = *fell_back_global;
                     if self.resume_open {
                         self.resume_sessions = sessions.clone();
-                        self.resume_sel = self
-                            .resume_sel
-                            .min(self.resume_sessions.len().saturating_sub(1));
+                        let visible = self.resume_filtered().len();
+                        self.resume_sel = self.resume_sel.min(visible.saturating_sub(1));
                     }
                 }
             }
@@ -4014,6 +4192,7 @@ impl App {
             }
             // `/memory`: open the retained-memory browser and fetch the store
             // off-thread (read-only). Overlay shows "loading…" until it lands.
+            Action::OpenResume => self.open_resume_picker(),
             Action::OpenMemory => {
                 self.memory_open = true;
                 self.memory_loading = true;
@@ -5112,12 +5291,7 @@ impl App {
                 self.launch_open = false;
                 self.dispatch(Action::NewSession);
             }
-            1 => {
-                self.resume_sel = 0;
-                self.resume_sessions.clear();
-                self.resume_open = true;
-                self.request_resume_sessions();
-            }
+            1 => self.open_resume_picker(),
             2 => {
                 self.launch_open = false;
                 self.set_tree_visible_by_operator(true);
@@ -5134,47 +5308,98 @@ impl App {
         }
     }
 
+    fn open_resume_picker(&mut self) {
+        self.resume_sel = 0;
+        self.resume_query.clear();
+        self.resume_show_all = false;
+        self.resume_fallback_global = false;
+        self.resume_sessions.clear();
+        self.resume_open = true;
+        self.request_resume_sessions();
+    }
+
     fn request_resume_sessions(&mut self) {
-        if self.resume_loading {
+        let show_all = self.resume_show_all;
+        // A same-mode refresh waits. A show-all toggle must start a new load
+        // even while the previous mode's discovery is still in flight; the
+        // completion fence drops the stale `include_all`.
+        if self.resume_loading && show_all == self.resume_inflight_include_all {
             return;
         }
         self.resume_loading = true;
+        self.resume_inflight_include_all = show_all;
         let workspace_root = self.workspace_root.clone();
         let root = PathBuf::from(&workspace_root);
         let tx = self.actions_tx.clone();
         tokio::task::spawn_blocking(move || {
-            let sessions = crate::shell::sessions::discover(&root)
-                .into_iter()
-                .filter(|session| uuid::Uuid::parse_str(&session.id).is_ok())
-                .collect();
+            let found = crate::shell::sessions::discover_for_resume(&root, show_all);
             let _ = tx.send(Action::ResumeSessionsLoaded {
                 workspace_root,
-                sessions,
+                include_all: show_all,
+                fell_back_global: found.fell_back_global,
+                sessions: found.sessions,
             });
         });
     }
 
+    /// Sessions matching `resume_query` (title, cwd, or id prefix), in load order.
+    fn resume_filtered(&self) -> Vec<&crate::shell::sessions::Session> {
+        self.resume_sessions
+            .iter()
+            .filter(|session| {
+                crate::shell::sessions::matches_resume_query(session, &self.resume_query)
+            })
+            .collect()
+    }
+
     fn resume_key(&mut self, k: crossterm::event::KeyEvent) {
+        let n = self.resume_filtered().len();
         match k.code {
-            KeyCode::Esc | KeyCode::Char('q') => self.resume_open = false,
-            KeyCode::Up | KeyCode::Char('k') => self.resume_sel = self.resume_sel.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => {
-                if !self.resume_sessions.is_empty() {
-                    self.resume_sel = (self.resume_sel + 1).min(self.resume_sessions.len() - 1);
+            KeyCode::Esc => {
+                if self.resume_query.is_empty() {
+                    self.resume_open = false;
+                } else {
+                    self.resume_query.clear();
+                    self.resume_sel = 0;
                 }
             }
-            KeyCode::Enter | KeyCode::Char(' ') => self.resume_apply(),
-            KeyCode::Char('r') => self.request_resume_sessions(),
+            KeyCode::Up => self.resume_sel = self.resume_sel.saturating_sub(1),
+            KeyCode::Down => {
+                if n > 0 {
+                    self.resume_sel = (self.resume_sel + 1).min(n - 1);
+                }
+            }
+            KeyCode::Enter => self.resume_apply(),
+            KeyCode::Char('a') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.resume_show_all = !self.resume_show_all;
+                self.resume_sel = 0;
+                self.request_resume_sessions();
+            }
+            KeyCode::Char('r') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.request_resume_sessions();
+            }
+            KeyCode::Backspace => {
+                self.resume_query.pop();
+                self.resume_sel = 0;
+            }
+            KeyCode::Char(c)
+                if !k.modifiers.contains(KeyModifiers::CONTROL)
+                    && !k.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                self.resume_query.push(c);
+                self.resume_sel = 0;
+            }
             _ => {}
         }
     }
 
     fn resume_mouse(&mut self, m: crossterm::event::MouseEvent) {
+        let n = self.resume_filtered().len();
         match m.kind {
             MouseEventKind::ScrollUp => self.resume_sel = self.resume_sel.saturating_sub(1),
             MouseEventKind::ScrollDown => {
-                if !self.resume_sessions.is_empty() {
-                    self.resume_sel = (self.resume_sel + 1).min(self.resume_sessions.len() - 1);
+                if n > 0 {
+                    self.resume_sel = (self.resume_sel + 1).min(n - 1);
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
@@ -5194,7 +5419,11 @@ impl App {
     }
 
     fn resume_apply(&mut self) {
-        let Some(session) = self.resume_sessions.get(self.resume_sel).cloned() else {
+        let Some(session) = self
+            .resume_filtered()
+            .get(self.resume_sel)
+            .map(|session| (*session).clone())
+        else {
             return;
         };
         let Ok(id) = uuid::Uuid::parse_str(&session.id) else {
@@ -6940,12 +7169,24 @@ impl App {
         );
     }
 
+    fn resume_overlay_title(&self) -> String {
+        let mut title = String::from(" RESUME SESSION");
+        if self.resume_show_all {
+            title.push_str(" / all");
+        }
+        if self.resume_fallback_global {
+            title.push_str(" / recent");
+        }
+        title.push(' ');
+        title
+    }
+
     fn draw_resume(&mut self, frame: &mut ratatui::Frame) {
         use ratatui::widgets::{Block, Borders, Clear};
         self.resume_hit.clear();
         let full = frame.area();
-        let width = 56u16.min(full.width.saturating_sub(4));
-        let height = 14u16.min(full.height.saturating_sub(2));
+        let width = 76u16.min(full.width.saturating_sub(4));
+        let height = 18u16.min(full.height.saturating_sub(2));
         let area = Rect::new(
             full.x + (full.width.saturating_sub(width)) / 2,
             full.y + (full.height.saturating_sub(height)) / 2,
@@ -6958,7 +7199,7 @@ impl App {
             .border_style(Style::default().fg(theme::EDGE).bg(theme::SLATE))
             .style(Style::default().bg(theme::SLATE))
             .title(Span::styled(
-                " RESUME SESSION ",
+                self.resume_overlay_title(),
                 Style::default()
                     .fg(theme::CYAN)
                     .add_modifier(Modifier::BOLD),
@@ -6969,67 +7210,118 @@ impl App {
             return;
         }
 
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(" filter ", Style::default().fg(theme::COMMENT)),
+                Span::styled(
+                    format!("{}{}", self.resume_query, g("▏", "_")),
+                    Style::default().fg(theme::FG),
+                ),
+            ]))
+            .style(Style::default().bg(theme::BG_HL)),
+            Rect::new(inner.x, inner.y, inner.width, 1),
+        );
+        let list_top = inner.y + 1;
         if self.resume_sessions.is_empty() {
-            let message = if self.resume_loading {
-                " loading sessions… "
-            } else {
-                " no resumable Ocean sessions in this workspace "
-            };
-            frame.render_widget(
-                Paragraph::new(Span::styled(
-                    truncate_cells(message, inner.width as usize),
-                    Style::default().fg(theme::COMMENT),
-                ))
-                .style(Style::default().bg(theme::SLATE)),
-                Rect::new(inner.x, inner.y, inner.width, 1),
-            );
-        } else {
-            let visible = inner.height.saturating_sub(1) as usize;
-            let start =
-                selection_window_start(self.resume_sel, self.resume_sessions.len(), visible);
-            for (slot, (index, session)) in self
-                .resume_sessions
-                .iter()
-                .enumerate()
-                .skip(start)
-                .take(visible)
-                .enumerate()
-            {
-                let selected = index == self.resume_sel;
-                let marker = if selected { g("▎", ">") } else { " " };
-                let title = sanitize_line(&session.title);
-                let age = sanitize_line(&crate::shell::sessions::ago(session.mtime));
-                let label =
-                    truncate_cells(&format!("{marker} {title}  {age}"), inner.width as usize);
-                let rect = Rect::new(inner.x, inner.y + slot as u16, inner.width, 1);
+            if inner.height >= 2 {
+                let message = if self.resume_loading {
+                    " loading sessions… "
+                } else if self.resume_fallback_global {
+                    " no resumable Ocean sessions "
+                } else {
+                    " no resumable Ocean sessions in this workspace "
+                };
                 frame.render_widget(
                     Paragraph::new(Span::styled(
-                        label,
-                        Style::default()
-                            .fg(if selected { theme::FG } else { theme::COMMENT })
-                            .add_modifier(if selected {
-                                Modifier::BOLD
-                            } else {
-                                Modifier::empty()
-                            }),
+                        truncate_cells(message, inner.width as usize),
+                        Style::default().fg(theme::COMMENT),
                     ))
-                    .style(Style::default().bg(if selected {
-                        theme::BG_HL
-                    } else {
-                        theme::SLATE
-                    })),
-                    rect,
+                    .style(Style::default().bg(theme::SLATE)),
+                    Rect::new(inner.x, list_top, inner.width, 1),
                 );
-                self.resume_hit.push((rect, index));
+            }
+        } else {
+            let visible = inner.height.saturating_sub(2) as usize;
+            // Own the painted rows before touching `resume_hit`. `resume_filtered`
+            // borrows `self`, so the hit list cannot be filled inside that loop.
+            let rows: Vec<(usize, String, String, String)> = {
+                let filtered = self.resume_filtered();
+                if filtered.is_empty() || visible == 0 {
+                    Vec::new()
+                } else {
+                    let start = selection_window_start(self.resume_sel, filtered.len(), visible);
+                    let home = Self::home_dir();
+                    filtered
+                        .iter()
+                        .enumerate()
+                        .skip(start)
+                        .take(visible)
+                        .map(|(index, session)| {
+                            (
+                                index,
+                                sanitize_line(&session.title),
+                                sanitize_line(&crate::shell::sessions::short_cwd(
+                                    &session.cwd,
+                                    Some(home.as_path()),
+                                )),
+                                sanitize_line(&crate::shell::sessions::ago(session.mtime)),
+                            )
+                        })
+                        .collect()
+                }
+            };
+            if rows.is_empty() && self.resume_filtered().is_empty() {
+                if inner.height >= 2 {
+                    frame.render_widget(
+                        Paragraph::new(Span::styled(
+                            truncate_cells(" no matching sessions ", inner.width as usize),
+                            Style::default().fg(theme::COMMENT),
+                        ))
+                        .style(Style::default().bg(theme::SLATE)),
+                        Rect::new(inner.x, list_top, inner.width, 1),
+                    );
+                }
+            } else {
+                for (slot, (index, title, cwd, age)) in rows.into_iter().enumerate() {
+                    let selected = index == self.resume_sel;
+                    let marker = if selected { g("▎", ">") } else { " " };
+                    // Title stays first so a narrow terminal still shows it after truncation.
+                    let label = truncate_cells(
+                        &format!("{marker} {title}  {cwd}  {age}"),
+                        inner.width as usize,
+                    );
+                    let rect = Rect::new(inner.x, list_top + slot as u16, inner.width, 1);
+                    frame.render_widget(
+                        Paragraph::new(Span::styled(
+                            label,
+                            Style::default()
+                                .fg(if selected { theme::FG } else { theme::COMMENT })
+                                .add_modifier(if selected {
+                                    Modifier::BOLD
+                                } else {
+                                    Modifier::empty()
+                                }),
+                        ))
+                        .style(Style::default().bg(if selected {
+                            theme::BG_HL
+                        } else {
+                            theme::SLATE
+                        })),
+                        rect,
+                    );
+                    self.resume_hit.push((rect, index));
+                }
             }
         }
         let footer_y = inner.y + inner.height.saturating_sub(1);
+        let hint = if self.resume_show_all {
+            " ↑↓ select · enter resume · ^r refresh · ^a interactive · esc back "
+        } else {
+            " ↑↓ select · enter resume · ^r refresh · ^a all · esc back "
+        };
         frame.render_widget(
-            Paragraph::new(Span::styled(
-                " ↑↓ select · enter resume · r refresh · esc back ",
-                Style::default().fg(theme::COMMENT),
-            ))
-            .style(Style::default().bg(theme::SLATE)),
+            Paragraph::new(Span::styled(hint, Style::default().fg(theme::COMMENT)))
+                .style(Style::default().bg(theme::SLATE)),
             Rect::new(inner.x, footer_y, inner.width, 1),
         );
     }
@@ -10894,6 +11186,7 @@ mod tests {
             cwd: root.clone(),
             worktree: "main".into(),
             branch: Some("main".into()),
+            client_type: None,
             mtime: index as u64,
             path: root.join("session.json"),
         }
@@ -11018,6 +11311,18 @@ mod tests {
             Some(want_str),
         );
         assert!(app.herdr.is_ever_bound());
+    }
+
+    #[test]
+    fn startup_notice_keeps_launch_chooser_open_and_unbound() {
+        let mut app = launch_app();
+        let notice = "no previous interactive session found";
+
+        app.set_notice(notice.into());
+
+        assert!(app.launch_open);
+        assert!(app.session_id.is_none());
+        assert_eq!(app.status_data().error, Some(notice));
     }
 
     #[tokio::test]
@@ -11287,9 +11592,369 @@ mod tests {
             .await
             .expect("bounded discovery")
             .expect("discovery action");
-        assert!(matches!(action, Action::ResumeSessionsLoaded { .. }));
+        assert!(matches!(
+            &action,
+            Action::ResumeSessionsLoaded {
+                include_all: false,
+                workspace_root,
+                ..
+            } if workspace_root == &app.workspace_root
+        ));
         app.dispatch(action);
         assert!(!app.resume_loading);
+    }
+
+    #[test]
+    fn resume_rows_show_title_age_and_short_cwd_sanitized() {
+        let mut app = launch_app();
+        app.launch_open = false;
+        app.resume_open = true;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut session = resumable_session(4, "alpha\t\u{1b}beta");
+        session.cwd = App::home_dir().join("ocean-resume-row\t\u{1b}name");
+        session.mtime = now;
+        app.resume_sessions = vec![session];
+
+        let screen = render_app_to_string(&mut app, 96, 24);
+        let row = screen
+            .lines()
+            .find(|line| line.contains("alpha"))
+            .expect("title stays visible");
+        let title_at = row.find("alpha").unwrap();
+        let cwd_at = row.find("ocean-resume-row").expect("short cwd");
+        let age_at = row.rfind("now").expect("relative age");
+        assert!(title_at < cwd_at && cwd_at < age_at, "{row}");
+        assert!(row.contains("beta"), "{row}");
+        assert!(row.contains("name"), "{row}");
+        assert!(!screen.contains('\t') && !screen.contains('\u{1b}'));
+        assert!(screen.contains("^a all"), "{screen}");
+    }
+
+    #[tokio::test]
+    async fn resume_ctrl_a_toggles_show_all_and_drops_stale_discovery() {
+        let mut app = launch_app();
+        app.launch_open = false;
+        app.resume_open = true;
+        let filtered = render_app_to_string(&mut app, 96, 24);
+        assert!(filtered.contains("^a all"), "{filtered}");
+        assert!(!filtered.contains("RESUME SESSION / all"), "{filtered}");
+
+        app.resume_key(crossterm::event::KeyEvent::new(
+            KeyCode::Char('a'),
+            KeyModifiers::NONE,
+        ));
+        assert!(
+            !app.resume_show_all,
+            "plain a stays free for type-to-filter"
+        );
+
+        while app.actions_rx.try_recv().is_ok() {}
+        app.resume_loading = true;
+        app.resume_sel = 4;
+        app.resume_key(crossterm::event::KeyEvent::new(
+            KeyCode::Char('a'),
+            KeyModifiers::CONTROL,
+        ));
+        assert!(app.resume_show_all);
+        assert_eq!(app.resume_sel, 0);
+        assert!(app.resume_loading);
+
+        app.dispatch(Action::ResumeSessionsLoaded {
+            workspace_root: app.workspace_root.clone(),
+            include_all: false,
+            fell_back_global: false,
+            sessions: vec![resumable_session(7, "stale-hidden")],
+        });
+        app.dispatch(Action::ResumeSessionsLoaded {
+            workspace_root: "not-the-open-workspace".into(),
+            include_all: true,
+            fell_back_global: true,
+            sessions: vec![resumable_session(8, "wrong-root")],
+        });
+        assert!(
+            app.resume_sessions
+                .iter()
+                .all(|session| session.title != "stale-hidden" && session.title != "wrong-root"),
+            "stale include_all and workspace results must be ignored"
+        );
+        assert!(app.resume_loading);
+        assert!(!app.resume_fallback_global);
+
+        let action = tokio::time::timeout(Duration::from_secs(60), app.actions_rx.recv())
+            .await
+            .expect("show-all toggle requests discovery while a load is in flight")
+            .expect("discovery action");
+        assert!(matches!(
+            &action,
+            Action::ResumeSessionsLoaded {
+                include_all: true,
+                workspace_root,
+                ..
+            } if workspace_root == &app.workspace_root
+        ));
+
+        app.dispatch(Action::ResumeSessionsLoaded {
+            workspace_root: app.workspace_root.clone(),
+            include_all: true,
+            fell_back_global: false,
+            sessions: vec![resumable_session(9, "shown-all")],
+        });
+        assert_eq!(app.resume_sessions[0].title, "shown-all");
+        assert!(!app.resume_loading);
+
+        let showing_all = render_app_to_string(&mut app, 96, 24);
+        assert!(showing_all.contains("^a interactive"), "{showing_all}");
+        assert!(
+            showing_all.contains("RESUME SESSION / all"),
+            "{showing_all}"
+        );
+        assert!(showing_all.contains("shown-all"), "{showing_all}");
+
+        app.resume_loading = true;
+        app.resume_key(crossterm::event::KeyEvent::new(
+            KeyCode::Char('r'),
+            KeyModifiers::CONTROL,
+        ));
+        app.resume_key(crossterm::event::KeyEvent::new(
+            KeyCode::Char('r'),
+            KeyModifiers::NONE,
+        ));
+        assert!(app.resume_show_all);
+        assert_eq!(app.resume_sessions[0].title, "shown-all");
+    }
+
+    #[test]
+    fn resume_global_fallback_lists_sessions_without_workspace_empty_notice() {
+        let mut app = launch_app();
+        app.launch_open = false;
+        app.resume_open = true;
+        app.resume_show_all = false;
+        app.resume_loading = true;
+        app.dispatch(Action::ResumeSessionsLoaded {
+            workspace_root: app.workspace_root.clone(),
+            include_all: false,
+            fell_back_global: true,
+            sessions: vec![resumable_session(5, "from-elsewhere")],
+        });
+        assert!(app.resume_fallback_global);
+        assert!(!app.resume_loading);
+
+        let screen = render_app_to_string(&mut app, 96, 24);
+        assert!(screen.contains("from-elsewhere"), "{screen}");
+        assert!(screen.contains("RESUME SESSION / recent"), "{screen}");
+        assert!(!screen.contains("in this workspace"), "{screen}");
+
+        app.resume_sessions.clear();
+        let empty = render_app_to_string(&mut app, 96, 24);
+        assert!(empty.contains("no resumable Ocean sessions"), "{empty}");
+        assert!(!empty.contains("in this workspace"), "{empty}");
+    }
+
+    fn resume_type(app: &mut App, text: &str) {
+        for c in text.chars() {
+            app.resume_key(crossterm::event::KeyEvent::new(
+                KeyCode::Char(c),
+                KeyModifiers::NONE,
+            ));
+        }
+    }
+
+    fn filter_resume_session(id: &str, title: &str, cwd: &str) -> crate::shell::sessions::Session {
+        let mut session = resumable_session(1, title);
+        session.id = id.to_string();
+        session.cwd = PathBuf::from(cwd);
+        session
+    }
+
+    fn filtered_titles(app: &App) -> Vec<String> {
+        app.resume_filtered()
+            .iter()
+            .map(|session| session.title.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn open_resume_action_opens_the_picker() {
+        let mut app = offline_app();
+        app.resume_query = "stale".into();
+        app.resume_show_all = true;
+        app.dispatch(Action::OpenResume);
+        assert!(app.resume_open);
+        assert!(app.resume_query.is_empty());
+        assert!(!app.resume_show_all);
+        assert_eq!(app.resume_sel, 0);
+    }
+
+    #[tokio::test]
+    async fn resume_type_to_filter_narrows_rows_and_resumes_the_match() {
+        let mut app = offline_app();
+        app.resume_open = true;
+        let alpha = filter_resume_session(
+            "11111111-1111-4111-8111-111111111111",
+            "alpha notes",
+            "/tmp/alpha-cwd",
+        );
+        let beta_id = "22222222-2222-4222-8222-222222222222";
+        let beta = filter_resume_session(beta_id, "other work", "/tmp/src/cwd-filter");
+        let gamma = filter_resume_session(
+            "33333333-3333-4333-8333-333333333333",
+            "gamma plan",
+            "/tmp/gamma-cwd",
+        );
+        app.resume_sel = 9;
+        app.resume_query = "alpha".into();
+        app.dispatch(Action::ResumeSessionsLoaded {
+            workspace_root: app.workspace_root.clone(),
+            include_all: false,
+            fell_back_global: false,
+            sessions: vec![alpha.clone(), beta.clone(), gamma.clone()],
+        });
+        assert_eq!(app.resume_sel, 0, "selection clamps to the filtered list");
+        assert_eq!(filtered_titles(&app), vec!["alpha notes".to_string()]);
+
+        app.resume_query.clear();
+        resume_type(&mut app, "a");
+        assert!(
+            !app.resume_show_all,
+            "plain a filters and does not toggle show-all"
+        );
+        assert_eq!(app.resume_query, "a");
+        assert_eq!(
+            filtered_titles(&app),
+            vec!["alpha notes".to_string(), "gamma plan".to_string()]
+        );
+        app.resume_key(crossterm::event::KeyEvent::new(
+            KeyCode::Down,
+            KeyModifiers::NONE,
+        ));
+        assert_eq!(app.resume_sel, 1);
+        app.resume_key(crossterm::event::KeyEvent::new(
+            KeyCode::Down,
+            KeyModifiers::NONE,
+        ));
+        assert_eq!(app.resume_sel, 1, "down stops on the last filtered row");
+        app.resume_mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.resume_sel, 0);
+
+        resume_type(&mut app, "lpha");
+        assert_eq!(app.resume_query, "alpha");
+        assert_eq!(filtered_titles(&app), vec!["alpha notes".to_string()]);
+        for _ in 0..4 {
+            app.resume_key(crossterm::event::KeyEvent::new(
+                KeyCode::Backspace,
+                KeyModifiers::NONE,
+            ));
+        }
+        assert_eq!(app.resume_query, "a");
+        assert_eq!(
+            filtered_titles(&app),
+            vec!["alpha notes".to_string(), "gamma plan".to_string()],
+            "backspace widens the filtered rows"
+        );
+
+        app.resume_key(crossterm::event::KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        ));
+        assert!(app.resume_query.is_empty());
+        assert!(app.resume_open, "esc clears a query before closing");
+        assert_eq!(filtered_titles(&app).len(), 3);
+
+        resume_type(&mut app, "cwd-filter");
+        assert_eq!(filtered_titles(&app), vec!["other work".to_string()]);
+        app.resume_key(crossterm::event::KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        ));
+        resume_type(&mut app, "2222");
+        assert_eq!(
+            filtered_titles(&app),
+            vec!["other work".to_string()],
+            "id prefix matches, a mid-id fragment would not"
+        );
+
+        let query_before = app.resume_query.clone();
+        app.resume_key(crossterm::event::KeyEvent::new(
+            KeyCode::Char('r'),
+            KeyModifiers::CONTROL,
+        ));
+        assert_eq!(
+            app.resume_query, query_before,
+            "ctrl+r refreshes, it does not type"
+        );
+        assert!(app.resume_loading);
+        app.resume_key(crossterm::event::KeyEvent::new(
+            KeyCode::Char('a'),
+            KeyModifiers::CONTROL,
+        ));
+        assert!(app.resume_show_all);
+        assert_eq!(app.resume_query, query_before);
+        assert_eq!(app.resume_sel, 0);
+
+        app.resume_query = "zzzz-nope".into();
+        let none = render_app_to_string(&mut app, 96, 24);
+        assert!(none.contains("no matching sessions"), "{none}");
+        assert!(none.contains("zzzz-nope"), "{none}");
+        assert!(app.resume_hit.is_empty());
+
+        app.resume_show_all = false;
+        app.resume_query = "cwd-filter".into();
+        app.resume_sel = 0;
+        let screen = render_app_to_string(&mut app, 96, 24);
+        assert!(screen.contains("other work"), "{screen}");
+        assert!(!screen.contains("alpha notes"), "{screen}");
+        let row = app
+            .resume_hit
+            .iter()
+            .find(|(_, index)| *index == 0)
+            .expect("filtered row")
+            .0;
+        let want = AgentSessionId(uuid::Uuid::parse_str(beta_id).unwrap());
+        app.on_crossterm(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            row.x + 1,
+            row.y,
+        ));
+        assert!(!app.resume_open);
+        assert_eq!(app.session_id, Some(want));
+
+        app.resume_open = true;
+        app.resume_sessions = vec![alpha, beta, gamma];
+        app.resume_query = "2222".into();
+        app.resume_sel = 0;
+        app.resume_key(crossterm::event::KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        ));
+        assert!(!app.resume_open);
+        assert_eq!(app.session_id, Some(want));
+
+        app.resume_open = true;
+        app.resume_query.clear();
+        app.on_crossterm(CrosstermEvent::Paste("/mod\n".into()));
+        assert!(
+            !app.chat.wants_tab(),
+            "paste must not leak into the composer"
+        );
+        assert_eq!(app.resume_query, "/mod");
+        app.resume_key(crossterm::event::KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        ));
+        assert!(app.resume_query.is_empty() && app.resume_open);
+        app.resume_key(crossterm::event::KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        ));
+        assert!(!app.resume_open);
     }
 
     #[test]
@@ -12350,6 +13015,21 @@ mod tests {
         idle.on_crossterm(ctrl_c);
         assert!(!idle.should_quit);
         assert!(idle.status.contains("Ctrl-Q"));
+    }
+
+    #[test]
+    fn restart_while_a_turn_is_running_stays_in_the_tui() {
+        let mut app = offline_app();
+        app.chat.adopt_active_turn();
+        assert!(app.chat.is_busy());
+        app.dispatch(Action::Restart);
+        assert_eq!(app.status, "turn running, /stop first or wait");
+        assert!(!app.should_quit);
+        assert!(!app.restart_requested);
+        assert!(app.restart_plan.is_none());
+        assert!(!app.resume.is_cleared());
+        assert!(!app.interrupt_pending);
+        assert!(app.chat.is_busy());
     }
 
     #[test]

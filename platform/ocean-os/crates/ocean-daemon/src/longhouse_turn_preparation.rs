@@ -425,3 +425,48 @@ mod task21_tests {
         assert!(prep.is_none(), "an empty prompt must inject nothing");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_one_line_collapses_whitespace_strips_newlines_and_appends() {
+        let mut block = String::new();
+        push_one_line(&mut block, "");
+        push_one_line(&mut block, "   \t\r\n  ");
+        assert!(block.is_empty());
+
+        push_one_line(&mut block, "  first\t\tsecond\n\nthird\r\nfourth  ");
+        assert_eq!(block, "first second third fourth");
+        assert!(!block.contains('\n') && !block.contains('\r'));
+
+        let mut prefixed = String::from("- summary: ");
+        push_one_line(&mut prefixed, "\n  line one\n\n  line two \t");
+        assert_eq!(prefixed, "- summary: line one line two");
+
+        push_one_line(&mut prefixed, "   \n\t  ");
+        assert_eq!(prefixed, "- summary: line one line two");
+    }
+
+    #[test]
+    fn push_one_line_truncates_at_max_char_boundary_with_ellipsis() {
+        let exact = "a".repeat(CONSULT_DESCRIPTION_MAX_CHARS);
+        let mut block = String::from("prefix: ");
+        push_one_line(&mut block, &exact);
+        assert_eq!(block, format!("prefix: {exact}"));
+
+        let over_word = "é".repeat(CONSULT_DESCRIPTION_MAX_CHARS + 1);
+        let mut truncated = String::new();
+        push_one_line(&mut truncated, &over_word);
+        assert_eq!(
+            truncated,
+            format!("{}…", "é".repeat(CONSULT_DESCRIPTION_MAX_CHARS))
+        );
+
+        let exact_then_word = format!("{exact} next");
+        let mut boundary = String::new();
+        push_one_line(&mut boundary, &exact_then_word);
+        assert_eq!(boundary, format!("{exact}…"));
+    }
+}
