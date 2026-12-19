@@ -67,6 +67,9 @@ pub enum Action {
     Render,
     /// Quit the app.
     Quit,
+    /// `/restart` — reopen this chat on the installed ocean binary and daemon.
+    /// The run loop performs it; chat does not check busy or cancel the turn.
+    Restart,
     /// A streamed agent event arrived from the daemon SSE. Boxed — it's much
     /// larger than the other variants and rides a hot channel.
     AgentEvent(Box<AgentTurnEvent>),
@@ -320,6 +323,8 @@ pub enum Action {
     /// `/memory` — open the retained-memory browser (fetched from the daemon's
     /// long-term store). Read/search view of what the agent has remembered.
     OpenMemory,
+    /// `/resume` — open the resume picker. `/sessions` still focuses the rail.
+    OpenResume,
     /// The async `GET /v1/memory` fetch for the browser came back.
     MemoryLoaded {
         entries: Vec<crate::shell::client::MemoryEntry>,
@@ -410,9 +415,13 @@ pub enum Action {
         status: crate::shell::git::Status,
     },
     /// Blocking session discovery for the startup resume picker completed.
-    /// The workspace key prevents a late result from replacing a newer root.
+    /// `workspace_root` and `include_all` discard a late result from an
+    /// earlier root or show-all toggle. `fell_back_global` is set when the
+    /// list is recent sessions outside the current workspace.
     ResumeSessionsLoaded {
         workspace_root: String,
+        include_all: bool,
+        fell_back_global: bool,
         sessions: Vec<crate::shell::sessions::Session>,
     },
     /// Resume a session natively in the chat: load its transcript from `path`,

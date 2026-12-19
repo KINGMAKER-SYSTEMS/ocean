@@ -34,7 +34,7 @@ use serde_json::Value;
 /// The stored session record, re-exported so callers of
 /// [`AgentRuntime::interrupted_turn_sessions`] can read a candidate without a
 /// dependency on the private `session` module.
-pub use session::Session as StoredSession;
+pub use session::{Session as StoredSession, TitleSource};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;

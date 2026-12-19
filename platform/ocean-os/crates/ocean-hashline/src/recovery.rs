@@ -416,4 +416,130 @@ mod tests {
 
         assert_eq!(replay_remapped_anchors(snapshot, current, &ops), None);
     }
+
+    // ── Strategy 1: apply_to_snapshot (zero-fuzz transplant) ───────────────────
+
+    fn numbered_lines(count: usize) -> Vec<String> {
+        (1..=count).map(|n| format!("line{n:02}")).collect()
+    }
+
+    fn swap(line: usize, body: &str) -> Op {
+        Op::Swap {
+            start: line,
+            end: line,
+            body: vec![body.into()],
+        }
+    }
+
+    #[test]
+    fn apply_to_snapshot_transplants_a_hunk_around_external_changes() {
+        // External writes changed lines 1 and 11, both outside the hunk's
+        // 3-line context, so the transplant must preserve both.
+        let snapshot = numbered_lines(12).join("\n");
+        let ops = [swap(6, "line06-edited")];
+        let mut current = numbered_lines(12);
+        current[0] = "line01-external".into();
+        current[10] = "line11-external".into();
+        let current_text = current.join("\n");
+        let mut expected = current;
+        expected[5] = "line06-edited".into();
+
+        assert_eq!(
+            apply_to_snapshot(&snapshot, &current_text, &ops),
+            Some(expected.join("\n"))
+        );
+    }
+
+    #[test]
+    fn apply_to_snapshot_refuses_a_no_op_edit() {
+        // Swapping line 1 for its own content leaves the snapshot unchanged.
+        let snapshot = "alpha\nbeta";
+        let ops = [swap(1, "alpha")];
+
+        assert_eq!(apply_to_snapshot(snapshot, snapshot, &ops), None);
+    }
+
+    #[test]
+    fn apply_to_snapshot_refuses_when_the_hunk_context_is_absent_from_current() {
+        let snapshot = numbered_lines(12).join("\n");
+        let ops = [swap(6, "line06-edited")];
+        // The external write landed inside the hunk, so the context block
+        // no longer appears in current.
+        let mut current = numbered_lines(12);
+        current[5] = "line06-external".into();
+        let current = current.join("\n");
+
+        assert_eq!(apply_to_snapshot(&snapshot, &current, &ops), None);
+    }
+
+    #[test]
+    fn apply_to_snapshot_refuses_an_ambiguous_hunk_match() {
+        let snapshot = numbered_lines(12).join("\n");
+        let ops = [swap(6, "line06-edited")];
+        // An external write duplicated the hunk's context block (lines 3-9):
+        // it matches twice, and zero fuzz refuses rather than slides.
+        let mut current = numbered_lines(12);
+        current.extend_from_slice(&numbered_lines(12)[2..9]);
+        let current = current.join("\n");
+
+        assert_eq!(apply_to_snapshot(&snapshot, &current, &ops), None);
+    }
+
+    // ── Strategy 3: replay_session_chain ──────────────────────────────────────
+
+    #[test]
+    fn replay_session_chain_applies_ops_when_anchored_rows_are_identical() {
+        // Line 1 (unanchored) differs; every anchored row is identical,
+        // so the ops replay directly onto the current text.
+        let snapshot = "alpha\nbeta\ngamma\ndelta";
+        let current = "alpha-ext\nbeta\ngamma\ndelta";
+        let ops = [
+            swap(2, "beta-new"),
+            Op::Ins {
+                pos: Post(4),
+                body: vec!["epsilon".into()],
+            },
+        ];
+
+        assert_eq!(
+            replay_session_chain(snapshot, current, &ops),
+            Some("alpha-ext\nbeta-new\ngamma\ndelta\nepsilon".to_string())
+        );
+    }
+
+    #[test]
+    fn replay_session_chain_refuses_when_line_counts_differ() {
+        let snapshot = "alpha\nbeta\ngamma\ndelta";
+        // In bounds everywhere, so only the equal-line-count gate can refuse.
+        let ops = [Op::Del { start: 2, end: 3 }];
+        let longer = "alpha\nbeta\ngamma\ndelta\nepsilon";
+        let shorter = "alpha\nbeta\ngamma";
+
+        assert_eq!(replay_session_chain(snapshot, longer, &ops), None);
+        assert_eq!(replay_session_chain(snapshot, shorter, &ops), None);
+    }
+
+    #[test]
+    fn replay_session_chain_refuses_when_an_anchored_row_differs() {
+        // Equal line counts, but the swap's anchor (line 2) was rewritten.
+        let snapshot = "alpha\nbeta\ngamma\ndelta";
+        let current = "alpha\nbeta-ext\ngamma\ndelta";
+        let ops = [swap(2, "beta-new")];
+
+        assert_eq!(replay_session_chain(snapshot, current, &ops), None);
+    }
+
+    #[test]
+    fn replay_session_chain_refuses_an_anchor_past_eof() {
+        let text = "alpha\nbeta\ngamma\ndelta";
+        // A range span and an insert anchor both run past the 4-line file.
+        let del_past_eof = Op::Del { start: 4, end: 9 };
+        let ins_past_eof = Op::Ins {
+            pos: Pre(5),
+            body: vec!["x".into()],
+        };
+
+        assert_eq!(replay_session_chain(text, text, &[del_past_eof]), None);
+        assert_eq!(replay_session_chain(text, text, &[ins_past_eof]), None);
+    }
 }

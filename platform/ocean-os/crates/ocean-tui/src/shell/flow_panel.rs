@@ -758,4 +758,65 @@ mod tests {
         assert_eq!(elapsed_label(125), "2m05");
         assert_eq!(elapsed_label(3_720), "1h02");
     }
+
+    #[test]
+    fn sort_by_summary_orders_live_then_newest_then_execution_id() {
+        let nodes = vec![
+            node("b-idle-new", None, ExecutionPhase::Finished, 50),
+            node("a-idle-new", None, ExecutionPhase::Finished, 50),
+            node("c-idle-old", None, ExecutionPhase::Finished, 10),
+            node("d-live-old", None, ExecutionPhase::Running, 5),
+            node("e-live-new", None, ExecutionPhase::Running, 40),
+        ];
+        let summary = vec![
+            Some((true, false, 50)),
+            Some((true, false, 50)),
+            Some((true, false, 10)),
+            Some((true, true, 5)),
+            Some((true, true, 40)),
+        ];
+        let mut order: Vec<usize> = (0..nodes.len()).collect();
+        sort_by_summary(&mut order, &nodes, &summary);
+        let ids: Vec<&str> = order
+            .iter()
+            .map(|i| nodes[*i].execution_id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "e-live-new",
+                "d-live-old",
+                "a-idle-new",
+                "b-idle-new",
+                "c-idle-old"
+            ]
+        );
+    }
+
+    #[test]
+    fn sort_by_summary_treats_missing_summaries_as_idle_and_oldest() {
+        let nodes = vec![
+            node("missing", None, ExecutionPhase::Finished, 0),
+            node("known", None, ExecutionPhase::Finished, -100),
+        ];
+        let summary = vec![None, Some((false, false, -100))];
+        let mut order = vec![0, 1];
+        sort_by_summary(&mut order, &nodes, &summary);
+        assert_eq!(order, vec![1, 0]);
+
+        let mut empty: Vec<usize> = Vec::new();
+        sort_by_summary(&mut empty, &nodes, &summary);
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn gib_formats_kib_with_one_decimal() {
+        assert_eq!(gib(0), "0.0");
+        assert_eq!(gib(1_048_576), "1.0");
+        assert_eq!(gib(524_288), "0.5");
+        assert_eq!(gib(1_048), "0.0");
+        assert_eq!(gib(209_716), "0.2");
+        assert_eq!(gib(16 * 1_048_576), "16.0");
+        assert_eq!(gib(3 * 1_048_576 + 524_288), "3.5");
+    }
 }
