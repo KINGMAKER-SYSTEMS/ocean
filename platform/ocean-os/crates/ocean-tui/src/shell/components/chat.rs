@@ -2790,6 +2790,7 @@ impl ChatComponent {
         let args = args.trim();
         match name {
             "/quit" => Some(Action::Quit),
+            "/restart" => Some(Action::Restart),
             "/stop" | "/abort" => {
                 let cleared = self.discard_queued_prompts();
                 if self.busy {
@@ -2925,7 +2926,8 @@ impl ChatComponent {
             },
             // Pane/center navigation — the app owns Focus/Center, so emit a
             // targeted Navigate and let it move there.
-            "/sessions" | "/resume" => Some(Action::Navigate(Nav::Sessions)),
+            "/sessions" => Some(Action::Navigate(Nav::Sessions)),
+            "/resume" => Some(Action::OpenResume),
             // Surface handoff — the app owns the bound session id and the OS
             // open; it answers with an honest notice when nothing is bound yet.
             "/web" => Some(Action::OpenInSurface(SurfaceTarget::Web)),
@@ -6046,6 +6048,20 @@ mod tests {
     }
 
     #[test]
+    fn restart_slash_yields_restart_even_when_busy() {
+        let mut chat = ChatComponent {
+            busy: true,
+            ..ChatComponent::default()
+        };
+        assert!(chat.is_busy());
+        assert!(matches!(
+            chat.run_slash("/restart", ""),
+            Some(Action::Restart)
+        ));
+        assert!(chat.is_busy(), "restart must not cancel the turn");
+    }
+
+    #[test]
     fn enter_on_quit_command_emits_quit() {
         let mut chat = chat_with("/quit");
         let act = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -6198,6 +6214,19 @@ mod tests {
         let act = chat.run_slash("/providers", "");
 
         assert!(matches!(act, Some(Action::OpenProviders)));
+    }
+
+    #[test]
+    fn slash_resume_opens_picker_and_sessions_focuses_the_rail() {
+        let mut chat = ChatComponent::default();
+        assert!(matches!(
+            chat.run_slash("/resume", ""),
+            Some(Action::OpenResume)
+        ));
+        assert!(matches!(
+            chat.run_slash("/sessions", ""),
+            Some(Action::Navigate(Nav::Sessions))
+        ));
     }
 
     #[test]

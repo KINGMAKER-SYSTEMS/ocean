@@ -957,6 +957,284 @@ impl DaemonClient {
                 .unwrap_or_else(|| "daemon rejected permission mode save".into()))
         }
     }
+
+    /// `POST /v1/component/event` — deliver a user interaction event for a
+    /// rendered component to a waiting `component_wait` tool call.
+    #[allow(dead_code)]
+    pub async fn post_component_event(
+        &self,
+        session_id: AgentSessionId,
+        component_id: &str,
+        event: serde_json::Value,
+    ) -> Result<(), String> {
+        let body = component_event_body(session_id, component_id, event);
+        let response = self
+            .http
+            .post(format!("{}/v1/component/event", self.base))
+            .timeout(Duration::from_secs(10))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|error| {
+                format!(
+                    "component event request failed: {}",
+                    sanitize_error_text(&error.without_url().to_string())
+                )
+            })?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let body_text = response.text().await.unwrap_or_default();
+        let detail = extract_component_event_error(&body_text);
+        Err(match detail {
+            Some(reason) => format!("component event failed ({status}): {reason}"),
+            None => format!("component event failed ({status})"),
+        })
+    }
+
+    /// Convenience wrapper around [`Self::post_component_event`] for `confirm`
+    /// component responses.
+    #[allow(dead_code)]
+    pub async fn post_confirm_event(
+        &self,
+        session_id: AgentSessionId,
+        component_id: &str,
+        confirmed: bool,
+    ) -> Result<(), String> {
+        self.post_component_event(session_id, component_id, confirm_event_payload(confirmed))
+            .await
+    }
+}
+
+fn confirm_event_payload(confirmed: bool) -> serde_json::Value {
+    serde_json::json!({
+        "type": "confirm_response",
+        "payload": { "confirmed": confirmed },
+    })
+}
+
+/// Build the JSON payload expected by `POST /v1/component/event`.
+#[allow(dead_code)]
+pub fn component_event_body(
+    session_id: AgentSessionId,
+    component_id: &str,
+    event: serde_json::Value,
+) -> serde_json::Value {
+    serde_json::json!({
+        "session_id": session_id.to_string(),
+        "component_id": component_id,
+        "event": event,
+    })
+}
+
+/// Build the `POST /v1/component/event` JSON payload for a `confirm`
+/// component response.
+#[allow(dead_code)]
+pub fn confirm_component_event_body(
+    session_id: AgentSessionId,
+    component_id: &str,
+    confirmed: bool,
+) -> serde_json::Value {
+    component_event_body(session_id, component_id, confirm_event_payload(confirmed))
+}
+
+fn extract_component_event_error(body: &str) -> Option<String> {
+    let raw = if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
+        value
+            .get("error")
+            .or_else(|| value.get("status"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    } else {
+        let trimmed = body.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }?;
+    let sanitized = sanitize_error_text(&raw);
+    (!sanitized.is_empty()).then_some(sanitized)
+}
+
+/// Strip credentials, signed URL components, and long secret-like tokens from
+/// HTTP/transport error text before surfacing it to callers.
+fn sanitize_error_text(raw: &str) -> String {
+    const MAX_CHARS: usize = 200;
+    let normalized: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let step1 = strip_url_secrets(&normalized);
+    let step2 = strip_auth_and_kv_secrets(&step1);
+    let step3 = strip_long_key_runs(&step2);
+    let collapsed = step3.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = collapsed.chars().take(MAX_CHARS).collect();
+    if collapsed.chars().count() > MAX_CHARS {
+        out.push('…');
+    }
+    out
+}
+
+fn is_url_delimiter(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b')' | b']' | b'}' | b'>' | b',' | b';')
+}
+
+fn strip_url_secrets(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let scheme_len = if bytes[i..].starts_with(b"https://") {
+            Some(8)
+        } else if bytes[i..].starts_with(b"http://") {
+            Some(7)
+        } else {
+            None
+        };
+        if let Some(len) = scheme_len {
+            let mut end = i + len;
+            while end < bytes.len() && !is_url_delimiter(bytes[end]) {
+                end += 1;
+            }
+            out.push_str(&input[i..i + len]);
+            let rest = &input[i + len..end];
+            let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            let authority = &rest[..authority_end];
+            let after_authority = &rest[authority_end..];
+            let host = match authority.rfind('@') {
+                Some(at) => &authority[at + 1..],
+                None => authority,
+            };
+            out.push_str(host);
+            let path_end = after_authority
+                .find(['?', '#'])
+                .unwrap_or(after_authority.len());
+            out.push_str(&after_authority[..path_end]);
+            i = end;
+        } else {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn is_value_delimiter(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b'&' | b';' | b',' | b')' | b']' | b'}' | b'"' | b'\'')
+}
+
+fn strip_auth_and_kv_secrets(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some((prefix_end, redact_end)) = match_sensitive_span(input, i) {
+            out.push_str(&input[i..prefix_end]);
+            out.push_str("[redacted]");
+            i = redact_end;
+        } else {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn match_sensitive_span(input: &str, start: usize) -> Option<(usize, usize)> {
+    let bytes = input.as_bytes();
+    if start > 0 {
+        let prev = bytes[start - 1];
+        if prev.is_ascii_alphanumeric() || prev == b'_' {
+            return None;
+        }
+    }
+    let rest = &input[start..];
+    // Bearer / Basic auth scheme followed by whitespace and a credential value.
+    for scheme in ["bearer", "basic"] {
+        if rest.len() > scheme.len()
+            && rest.as_bytes()[..scheme.len()].eq_ignore_ascii_case(scheme.as_bytes())
+            && rest.as_bytes()[scheme.len()].is_ascii_whitespace()
+        {
+            let mut val_start = start + scheme.len();
+            while val_start < bytes.len() && bytes[val_start].is_ascii_whitespace() {
+                val_start += 1;
+            }
+            let mut val_end = val_start;
+            while val_end < bytes.len() && !is_value_delimiter(bytes[val_end]) {
+                val_end += 1;
+            }
+            if val_end > val_start {
+                return Some((val_start, val_end));
+            }
+        }
+    }
+    // Identifier followed by '=' or ':' (token=, *_key=, secret, password, signature, cookie).
+    let mut key_end = start;
+    while key_end < bytes.len()
+        && (bytes[key_end].is_ascii_alphanumeric() || matches!(bytes[key_end], b'_' | b'-'))
+    {
+        key_end += 1;
+    }
+    if key_end == start || key_end >= bytes.len() {
+        return None;
+    }
+    let sep = bytes[key_end];
+    if sep != b'=' && sep != b':' {
+        return None;
+    }
+    let key_lower = input[start..key_end].to_ascii_lowercase();
+    let is_sensitive_key = key_lower == "token"
+        || key_lower.ends_with("_key")
+        || key_lower == "secret"
+        || key_lower == "password"
+        || key_lower == "signature"
+        || key_lower == "cookie";
+    if !is_sensitive_key {
+        return None;
+    }
+    let mut val_start = key_end + 1;
+    while val_start < bytes.len() && bytes[val_start].is_ascii_whitespace() {
+        val_start += 1;
+    }
+    if val_start < bytes.len() && matches!(bytes[val_start], b'"' | b'\'') {
+        val_start += 1;
+    }
+    let mut val_end = val_start;
+    while val_end < bytes.len() && !is_value_delimiter(bytes[val_end]) {
+        val_end += 1;
+    }
+    (val_end > val_start).then_some((val_start, val_end))
+}
+
+fn is_key_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'/' | b'=' | b'-')
+}
+
+fn strip_long_key_runs(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if is_key_char(bytes[i]) {
+            let mut end = i;
+            while end < bytes.len() && is_key_char(bytes[end]) {
+                end += 1;
+            }
+            if end - i >= 32 {
+                out.push_str("[redacted]");
+            } else {
+                out.push_str(&input[i..end]);
+            }
+            i = end;
+        } else {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
 }
 
 /// Remove one complete SSE frame from a byte buffer. Keeping the bytes until
@@ -2936,5 +3214,236 @@ mod tests {
             ok_or_payload_error(&payload),
             Err("no such room".to_string())
         );
+    }
+
+    async fn read_http_request(socket: &mut tokio::net::TcpStream) -> (String, serde_json::Value) {
+        use tokio::io::AsyncReadExt;
+
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let n = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut chunk))
+                .await
+                .expect("timed out reading request headers")
+                .expect("read request headers");
+            assert!(n > 0, "unexpected EOF before HTTP headers completed");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers = String::from_utf8(buf[..header_end].to_vec()).expect("utf8 headers");
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_length {
+            let n = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut chunk))
+                .await
+                .expect("timed out reading request body")
+                .expect("read request body");
+            assert!(n > 0, "unexpected EOF before HTTP body completed");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let request_line = headers.lines().next().unwrap_or_default().to_string();
+        let body: serde_json::Value =
+            serde_json::from_slice(&buf[header_end..header_end + content_length])
+                .expect("valid JSON request body");
+        (request_line, body)
+    }
+
+    #[test]
+    fn confirm_component_event_body_matches_daemon_contract() {
+        let session_id = AgentSessionId(uuid::Uuid::from_u128(0x1730));
+        let expected_session = session_id.to_string();
+
+        for confirmed in [true, false] {
+            let body = confirm_component_event_body(session_id, "confirm-deploy", confirmed);
+            assert_eq!(
+                body,
+                serde_json::json!({
+                    "session_id": expected_session,
+                    "component_id": "confirm-deploy",
+                    "event": {
+                        "type": "confirm_response",
+                        "payload": { "confirmed": confirmed }
+                    }
+                })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn post_component_event_sends_expected_request_and_accepts_200() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock component event server");
+        let address = listener.local_addr().expect("mock address");
+        let session_id = AgentSessionId(uuid::Uuid::from_u128(0x1730_0001));
+        let event = serde_json::json!({
+            "type": "confirm_response",
+            "payload": { "confirmed": true }
+        });
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener
+                .accept()
+                .await
+                .expect("accept component event request");
+            let captured = read_http_request(&mut socket).await;
+            let body = serde_json::json!({ "status": "delivered" }).to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket
+                .write_all(response.as_bytes())
+                .await
+                .expect("write 200 response");
+            captured
+        });
+
+        let client = DaemonClient::new(&format!("http://{address}")).expect("client");
+        client
+            .post_component_event(session_id, "cmp-confirm-1", event)
+            .await
+            .expect("200 OK should succeed");
+
+        let (request_line, body) = server.await.expect("mock server completed");
+        assert_eq!(request_line, "POST /v1/component/event HTTP/1.1");
+        assert_eq!(
+            body,
+            confirm_component_event_body(session_id, "cmp-confirm-1", true)
+        );
+    }
+
+    #[tokio::test]
+    async fn post_confirm_component_event_sends_confirm_payload_and_accepts_200() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock confirm event server");
+        let address = listener.local_addr().expect("mock address");
+        let session_id = AgentSessionId(uuid::Uuid::from_u128(0x1730_0002));
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener
+                .accept()
+                .await
+                .expect("accept confirm event request");
+            let captured = read_http_request(&mut socket).await;
+            let body = serde_json::json!({ "status": "delivered" }).to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket
+                .write_all(response.as_bytes())
+                .await
+                .expect("write 200 response");
+            captured
+        });
+
+        let client = DaemonClient::new(&format!("http://{address}")).expect("client");
+        client
+            .post_confirm_event(session_id, "cmp-confirm-2", false)
+            .await
+            .expect("200 OK should succeed");
+
+        let (request_line, body) = server.await.expect("mock server completed");
+        assert_eq!(request_line, "POST /v1/component/event HTTP/1.1");
+        assert_eq!(
+            body,
+            confirm_component_event_body(session_id, "cmp-confirm-2", false)
+        );
+    }
+
+    #[tokio::test]
+    async fn post_component_event_propagates_non_2xx_errors() {
+        use tokio::io::AsyncWriteExt;
+
+        let cases = [
+            (
+                "404 Not Found",
+                serde_json::json!({
+                    "error": "no pending wait for component",
+                    "session_id": "00000000-0000-0000-0000-000000001730",
+                    "component_id": "cmp-missing"
+                })
+                .to_string(),
+                "404",
+                "no pending wait for component",
+            ),
+            (
+                "500 Internal Server Error",
+                serde_json::json!({ "error": "registry lock: poisoned" }).to_string(),
+                "500",
+                "registry lock: poisoned",
+            ),
+        ];
+
+        for (status_line, response_body, expected_code, expected_message) in cases {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock error server");
+            let address = listener.local_addr().expect("mock address");
+            let session_id = AgentSessionId(uuid::Uuid::from_u128(0x1730_0003));
+            let body_for_server = response_body.clone();
+
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener
+                    .accept()
+                    .await
+                    .expect("accept component event request");
+                let _ = read_http_request(&mut socket).await;
+                let response = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_for_server}",
+                    body_for_server.len()
+                );
+                socket
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("write error response");
+            });
+
+            let client = DaemonClient::new(&format!("http://{address}")).expect("client");
+            let err = client
+                .post_confirm_event(session_id, "cmp-missing", true)
+                .await
+                .expect_err("non-2xx status must return Err");
+            assert!(
+                err.contains(expected_code),
+                "expected status {expected_code} in error: {err}"
+            );
+            assert!(
+                err.contains(expected_message),
+                "expected message {expected_message:?} in error: {err}"
+            );
+            server.await.expect("mock server completed");
+        }
+    }
+
+    #[test]
+    fn component_event_error_sanitizer_strips_secrets_and_signed_urls() {
+        let raw = "upstream failed for https://alice:s3cr3t@example.com/upload?sig=abc#frag with Bearer topsecret123 and api_key=hunter2 and key=abcdefghijklmnopqrstuvwxyz0123456789";
+        let cleaned = sanitize_error_text(raw);
+        assert!(!cleaned.contains("alice:s3cr3t"), "{cleaned}");
+        assert!(!cleaned.contains("sig=abc"), "{cleaned}");
+        assert!(!cleaned.contains("#frag"), "{cleaned}");
+        assert!(!cleaned.contains("topsecret123"), "{cleaned}");
+        assert!(!cleaned.contains("hunter2"), "{cleaned}");
+        assert!(
+            !cleaned.contains("abcdefghijklmnopqrstuvwxyz0123456789"),
+            "{cleaned}"
+        );
+        assert!(cleaned.contains("https://example.com/upload"), "{cleaned}");
     }
 }

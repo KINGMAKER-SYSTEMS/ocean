@@ -474,6 +474,136 @@ mod tests {
     }
 
     #[test]
+    fn apply_ops_rejects_range_ops_ending_past_eof() {
+        // "a\nb\nc\n" counts 4 entries: 3 real lines plus the phantom sentinel.
+        for (op, line) in [
+            (Op::Del { start: 2, end: 9 }, 9),
+            (
+                Op::Swap {
+                    start: 3,
+                    end: 10,
+                    body: split_lines("x"),
+                },
+                10,
+            ),
+        ] {
+            assert_eq!(
+                apply_ops("a\nb\nc\n", std::slice::from_ref(&op)),
+                Err(ApplyError::LineOutOfBounds {
+                    line,
+                    file_lines: 4
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn apply_ops_rejects_a_huge_range_before_lowering_it() {
+        // The EOF bound check must run before lower_ops expands `start..=end`
+        // one edit per line; otherwise this allocates ~usize::MAX edits and
+        // never returns.
+        assert_eq!(
+            apply_ops(
+                "a\nb\n",
+                &[Op::Del {
+                    start: 1,
+                    end: usize::MAX,
+                }]
+            ),
+            Err(ApplyError::LineOutOfBounds {
+                line: usize::MAX,
+                file_lines: 3
+            })
+        );
+    }
+
+    #[test]
+    fn apply_ops_rejects_inserts_anchored_past_eof() {
+        for (pos, line) in [(InsertPos::Pre(5), 5), (InsertPos::Post(99), 99)] {
+            assert_eq!(
+                apply_ops(
+                    "a\nb",
+                    &[Op::Ins {
+                        pos,
+                        body: vec!["x".into()],
+                    }]
+                ),
+                Err(ApplyError::LineOutOfBounds {
+                    line,
+                    file_lines: 2
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn apply_ops_applies_a_valid_swap_delete_and_head_tail_inserts() {
+        assert_eq!(
+            apply_ops(
+                "a\nb\nc\nd\n",
+                &[Op::Swap {
+                    start: 2,
+                    end: 3,
+                    body: split_lines("x\ny"),
+                }]
+            ),
+            Ok("a\nx\ny\nd\n".to_string())
+        );
+        assert_eq!(
+            apply_ops("a\nb\nc\n", &[Op::Del { start: 1, end: 2 }]),
+            Ok("c\n".to_string())
+        );
+        assert_eq!(
+            apply_ops(
+                "a\nb\n",
+                &[Op::Ins {
+                    pos: InsertPos::Head,
+                    body: split_lines("h"),
+                }]
+            ),
+            Ok("h\na\nb\n".to_string())
+        );
+        assert_eq!(
+            apply_ops(
+                "a\nb\n",
+                &[Op::Ins {
+                    pos: InsertPos::Tail,
+                    body: split_lines("t"),
+                }]
+            ),
+            Ok("a\nb\nt\n".to_string())
+        );
+    }
+
+    #[test]
+    fn apply_ops_applies_mixed_ops_in_one_pass() {
+        // Swap + delete + head/tail inserts together: the head insert lands
+        // before and the tail insert after the swapped/deleted body.
+        assert_eq!(
+            apply_ops(
+                "a\nb\nc\nd\ne\n",
+                &[
+                    Op::Swap {
+                        start: 2,
+                        end: 3,
+                        body: split_lines("x\ny"),
+                    },
+                    Op::Del { start: 5, end: 5 },
+                    Op::Ins {
+                        pos: InsertPos::Head,
+                        body: split_lines("h"),
+                    },
+                    Op::Ins {
+                        pos: InsertPos::Tail,
+                        body: split_lines("t"),
+                    },
+                ]
+            ),
+            Ok("h\na\nx\ny\nd\nt\n".to_string())
+        );
+    }
+
+    #[test]
     fn insert_positions_lower_to_non_replacement_cursors() {
         for (pos, expected) in [
             (InsertPos::Head, Cursor::Bof),
