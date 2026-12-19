@@ -140,6 +140,70 @@ fn daemon_origin_is_numeric_loopback_without_credentials_or_url_overrides() {
     );
 }
 
+#[test]
+fn room_path_validates_room_ids_and_percent_encodes_one_segment() {
+    assert_eq!(
+        room_path("abc", "snapshot").unwrap(),
+        "/v1/rooms/persistent/abc/snapshot"
+    );
+    assert_eq!(
+        room_path("a b/c", "snapshot").unwrap(),
+        "/v1/rooms/persistent/a%20b%2Fc/snapshot"
+    );
+    let full = "x".repeat(256);
+    assert_eq!(
+        room_path(&full, "snapshot").unwrap(),
+        format!("/v1/rooms/persistent/{full}/snapshot")
+    );
+    for room in ["", " abc", "abc ", ".", "..", "a\nb"] {
+        assert!(room_path(room, "snapshot").is_err(), "{room:?}");
+    }
+    assert!(room_path(&"x".repeat(257), "snapshot").is_err());
+}
+
+#[test]
+fn page_query_bounds_limit_and_appends_cursor() {
+    assert_eq!(
+        page_query(&Page::default(), 50).unwrap(),
+        vec![("limit", "20".to_string())]
+    );
+    for limit in [0, 51] {
+        assert!(
+            page_query(
+                &Page {
+                    limit: Some(limit),
+                    cursor: None
+                },
+                50
+            )
+            .is_err(),
+            "limit {limit}"
+        );
+    }
+    assert_eq!(
+        page_query(
+            &Page {
+                limit: Some(50),
+                cursor: None
+            },
+            50
+        )
+        .unwrap(),
+        vec![("limit", "50".to_string())]
+    );
+    assert_eq!(
+        page_query(
+            &Page {
+                limit: Some(3),
+                cursor: Some("page+2".into())
+            },
+            50
+        )
+        .unwrap(),
+        vec![("limit", "3".to_string()), ("cursor", "page+2".to_string())]
+    );
+}
+
 #[tokio::test]
 async fn list_keeps_pagination_and_partial_failures_without_inventing_empty_rosters() {
     let f = fixture().await;

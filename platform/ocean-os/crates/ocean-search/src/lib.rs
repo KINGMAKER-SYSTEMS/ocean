@@ -1453,10 +1453,12 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::{
-        compile_globs, mentions_node_modules, path_output_saturated, text_line, trim_line_ending,
-        OutputMode, PathOptions, SearchError, SearchLimits, SearchOptions, SearchSummary,
-        Truncation,
+        compile_globs, content_text_bytes, display_path, mentions_node_modules,
+        path_output_saturated, text_line, trim_line_ending, ContentMatch, OutputMode, PathOptions,
+        SearchError, SearchLimits, SearchOptions, SearchSummary, TextLine, Truncation,
     };
 
     #[test]
@@ -1651,5 +1653,66 @@ mod tests {
         assert!(!path_output_saturated(&files, &saturated_text));
         let content = SearchOptions::default();
         assert!(path_output_saturated(&content, &saturated_text));
+    }
+
+    fn content_line(line_number: u64, text: &str) -> TextLine {
+        TextLine {
+            line_number,
+            text: text.to_string(),
+            truncation: None,
+        }
+    }
+
+    #[test]
+    fn content_text_bytes_without_context_counts_only_the_match_line() {
+        let matched = ContentMatch {
+            line: content_line(2, "needle in the line"),
+            context_before: Vec::new(),
+            context_after: Vec::new(),
+            match_position: 0,
+        };
+        assert_eq!(content_text_bytes(&matched), "needle in the line".len());
+    }
+
+    #[test]
+    fn content_text_bytes_sums_before_match_and_after_lines() {
+        let matched = ContentMatch {
+            line: content_line(2, "match"),
+            context_before: vec![content_line(1, "before")],
+            context_after: vec![content_line(3, "after")],
+            match_position: 0,
+        };
+        assert_eq!(
+            content_text_bytes(&matched),
+            "before".len() + "match".len() + "after".len()
+        );
+    }
+
+    #[test]
+    fn content_text_bytes_counts_utf8_bytes_not_chars() {
+        // Four characters, but 2 + 4 + 2 + 1 = 9 UTF-8 bytes.
+        let text = "é\u{1f680}éz";
+        assert_eq!(text.chars().count(), 4);
+        assert_eq!(text.len(), 9);
+        let matched = ContentMatch {
+            line: content_line(1, text),
+            context_before: Vec::new(),
+            context_after: Vec::new(),
+            match_position: 0,
+        };
+        assert_eq!(content_text_bytes(&matched), 9);
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn display_path_keeps_relative_and_absolute_unix_paths() {
+        assert_eq!(
+            display_path(Path::new("crates/ocean-search/src/lib.rs")),
+            "crates/ocean-search/src/lib.rs"
+        );
+        assert_eq!(
+            display_path(Path::new("/tmp/ocean/needle.txt")),
+            "/tmp/ocean/needle.txt"
+        );
     }
 }

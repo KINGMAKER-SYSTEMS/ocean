@@ -69,7 +69,12 @@ participant retirement. One database file (`rooms.db`), one owning crate.
   the full positive u64 ID range. Validate with
   `cargo test --locked -p ocean-store room_profile`.
 - `src/room_resources.rs` owns `room_resource_grants`, immutable
-  `room_resource_decisions` and content-free `room_resource_audit`.
+  `room_resource_decisions` and content-free `room_resource_audit`. Pure grant
+  checks are unit-tested without a database: exact (not prefix, superstring or
+  case-folded) `authorized_agent_member_ids` membership including empty-list
+  denial, and `effective_status` treating `expires_at == now` as Revoked while
+  terminal Revoked survives a future expiry. Verify with
+  `cargo test --locked -p ocean-store --lib room_resources`.
 - `src/room_retirement.rs` owns `room_participant_aliases` and immutable
   `room_retirement_decisions`; aliases preserve frozen historical bindings.
 - `src/room_mail_drafts.rs` owns immutable draft versions, decisions and mail
