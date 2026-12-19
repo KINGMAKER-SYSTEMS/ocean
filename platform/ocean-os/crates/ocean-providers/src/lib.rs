@@ -2366,6 +2366,7 @@ pub fn known_models() -> Vec<KnownModel> {
         m("gemini-4-neon", "google", "Gemini 4 Neon"),
         m("gemini-4-hydrogen", "google", "Gemini 4 Hydrogen"),
         m("gemini-4-carbon", "google", "Gemini 4 Carbon"),
+        m("gemini-4-helium", "google", "Gemini 4 Helium"),
         m("gemini-3.8-flash", "google", "Gemini 3.8 Flash"),
     ];
     // Models the Codex CLI's own catalog knows about join the Codex menu after
@@ -2703,7 +2704,10 @@ pub fn model_effort_levels(id: &str) -> &'static [&'static str] {
         // only the three distinct settings are offered (see
         // `glm_reasoning_effort` in ocean-protocol's OpenAI encoder).
         &["off", "medium", "high"]
-    } else if id.starts_with("gemini-3") || id.starts_with("gemini-4") {
+    } else if id.starts_with("gemini-3")
+        || id.starts_with("gemini-4")
+        || id.starts_with("gemini-helium")
+    {
         // Gemini 3+ thinks by `thinkingLevel` and cannot switch thinking off
         // (see `gemini_thinking_level` in ocean-protocol's Google encoder).
         &["low", "medium", "high"]
@@ -3617,13 +3621,17 @@ fn resolve_model_selection_inner(env: &ProviderEnv) -> Result<ModelSelection, Pr
             8_192,
         )),
         "gemini-4-neon" | "gemini-4-hydrogen" | "gemini-4-carbon" | "gemini-4-argon"
-        | "gemini-3.8-flash" | "gemini-3-8-flash" => Ok(model_selection(
-            ProviderId::Google,
-            model.replace("gemini-3-8-", "gemini-3.8-"),
-            GOOGLE_BASE_URL,
-            1_000_000,
-            8_192,
-        )),
+        | "gemini-4-helium" | "gemini-helium" | "gemini-3.8-flash" | "gemini-3-8-flash" => {
+            Ok(model_selection(
+                ProviderId::Google,
+                model
+                    .replace("gemini-3-8-", "gemini-3.8-")
+                    .replace("gemini-helium", "gemini-4-helium"),
+                GOOGLE_BASE_URL,
+                1_000_000,
+                8_192,
+            ))
+        }
         "gemini-2.0-flash" | "gemini-2-0-flash" => Ok(model_selection(
             ProviderId::Google,
             "gemini-2.0-flash",
@@ -3982,10 +3990,10 @@ fn model_for_explicit_provider(
         }
         "google" | "gemini" => Ok(model_selection(
             ProviderId::Google,
-            if model == "gemini" {
-                "gemini-4-hydrogen"
-            } else {
-                model
+            match model {
+                "gemini" => "gemini-4-hydrogen".to_string(),
+                "gemini-helium" => "gemini-4-helium".to_string(),
+                other => other.to_string(),
             },
             GOOGLE_BASE_URL,
             1_000_000,
@@ -4509,6 +4517,41 @@ mod tests {
     }
 
     #[test]
+    fn gemini_helium_resolves_and_canonicalizes_to_gemini_4_helium() {
+        for spec in [
+            "gemini-4-helium",
+            "google/gemini-4-helium",
+            "gemini-helium",
+            "google/gemini-helium",
+        ] {
+            let selection = resolve_model_selection(&env(&[("OCEAN_MODEL", spec)])).unwrap();
+            assert_eq!(selection.provider, ProviderId::Google, "{spec}");
+            assert_eq!(selection.model, "gemini-4-helium", "{spec}");
+            assert_eq!(selection.base_url, GOOGLE_BASE_URL, "{spec}");
+            assert_eq!(selection.context_window, 1_000_000, "{spec}");
+            assert_eq!(selection.max_output_tokens, 8_192, "{spec}");
+        }
+        // Effort levels key off the bare id (qualified specs strip to the same
+        // bare id at selection time).
+        for id in ["gemini-4-helium", "gemini-helium"] {
+            assert_eq!(model_effort_levels(id), &["low", "medium", "high"], "{id}");
+        }
+
+        // Explicit provider pins canonicalize the bare alias too.
+        for pin in ["google", "gemini"] {
+            let pinned = resolve_model_selection(&env(&[
+                ("OCEAN_MODEL", "gemini-helium"),
+                ("OCEAN_PROVIDER", pin),
+            ]))
+            .unwrap();
+            assert_eq!(pinned.provider, ProviderId::Google, "{pin}");
+            assert_eq!(pinned.model, "gemini-4-helium", "{pin}");
+            assert_eq!(pinned.context_window, 1_000_000, "{pin}");
+            assert_eq!(pinned.max_output_tokens, 8_192, "{pin}");
+        }
+    }
+
+    #[test]
     fn gemini_neon_routes_with_hydrogen_limits() {
         for id in ["gemini-4-neon", "google/gemini-4-neon"] {
             let selection = resolve_model_selection(&env(&[("OCEAN_MODEL", id)])).unwrap();
@@ -4532,6 +4575,7 @@ mod tests {
                 "gemini-4-neon",
                 "gemini-4-hydrogen",
                 "gemini-4-carbon",
+                "gemini-4-helium",
                 "gemini-3.8-flash"
             ]
         );
@@ -6755,6 +6799,7 @@ mod tests {
             "gemini-4-neon",
             "gemini-4-hydrogen",
             "gemini-4-carbon",
+            "gemini-4-helium",
             "gemini-3.8-flash",
         ];
         let listed: std::collections::BTreeSet<String> =
