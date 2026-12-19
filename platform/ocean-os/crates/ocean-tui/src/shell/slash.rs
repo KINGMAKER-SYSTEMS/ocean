@@ -539,4 +539,40 @@ mod tests {
         // Bare "/" — filter matches everything (score 0), below threshold → None.
         assert_eq!(nearest("/"), None);
     }
+
+    #[test]
+    fn subseq_score_empty_query_is_zero() {
+        assert_eq!(subseq_score("", "anything"), Some(0));
+        assert_eq!(subseq_score("", ""), Some(0));
+    }
+
+    #[test]
+    fn subseq_score_non_subsequence_is_none() {
+        assert_eq!(subseq_score("xz", "model"), None);
+        // Letters present but out of order.
+        assert_eq!(subseq_score("dm", "model"), None);
+        assert_eq!(subseq_score("ldo", "model"), None);
+    }
+
+    #[test]
+    fn subseq_score_prefix_and_contiguity_bonuses() {
+        // 3 chars * 2 + 8 (hit at index 0) + 6 * 2 (contiguous) + 12 (prefix).
+        assert_eq!(subseq_score("mod", "model"), Some(2 * 3 + 8 + 6 * 2 + 12));
+        assert_eq!(subseq_score("mod", "model"), Some(38));
+        // Non-prefix, non-contiguous: only the base 2 per char.
+        assert_eq!(subseq_score("oe", "model"), Some(4));
+    }
+
+    #[test]
+    fn subseq_score_is_case_insensitive() {
+        assert_eq!(subseq_score("MOD", "model"), subseq_score("mod", "model"));
+        assert_eq!(subseq_score("mod", "MODEL"), subseq_score("mod", "model"));
+    }
+
+    #[test]
+    fn subseq_score_prefix_outranks_scattered_match() {
+        let prefix = subseq_score("md", "md-file").unwrap();
+        let scattered = subseq_score("md", "model").unwrap();
+        assert!(prefix > scattered, "{prefix} should beat {scattered}");
+    }
 }
