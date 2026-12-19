@@ -1832,7 +1832,7 @@ impl DaemonClient {
             .trim()
             .to_string();
         if text.is_empty() {
-            Err("no speech heard — try again".into())
+            Err("didn't catch that".into())
         } else {
             Ok(text)
         }
