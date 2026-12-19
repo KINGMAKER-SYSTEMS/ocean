@@ -52,6 +52,8 @@ single-threaded measurement only.
 
 ## Verification
 
+- For direct candidate execution, run
+  `cargo test -p ocean-walker --test execute_candidates`.
 - For glob and path helpers, run `cargo test -p ocean-walker --test path_helpers`.
 - `cargo test -p ocean-walker`
 - `cargo clippy -p ocean-walker --all-targets -- -D warnings`
