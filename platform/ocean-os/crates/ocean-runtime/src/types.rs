@@ -1035,4 +1035,61 @@ mod tests {
             AgentConfig::DEFAULT_TURN_TIMEOUT_SECS
         );
     }
+
+    /// The counter is process-wide and shared with other tests, so every check
+    /// below is relative (ordering, distinctness, equality) — never an absolute
+    /// id value.
+    #[test]
+    fn next_mutation_id_strictly_increases() {
+        let first = next_mutation_id();
+        let second = next_mutation_id();
+        assert!(
+            second > first,
+            "second mint {second} must exceed first {first}"
+        );
+    }
+
+    #[test]
+    fn file_mutation_effect_copies_path_and_mints_distinct_ids() {
+        let path = Path::new("/tmp/ocean/file_mutated_probe.rs");
+        let ToolSideEffect::FileMutation {
+            path: first_path,
+            mutation_id: first_id,
+        } = file_mutated(path)
+        else {
+            panic!("file_mutated must return a FileMutation");
+        };
+        let ToolSideEffect::FileMutation {
+            path: second_path,
+            mutation_id: second_id,
+        } = file_mutated(path)
+        else {
+            panic!("file_mutated must return a FileMutation");
+        };
+        assert_eq!(first_path, path, "effect must carry the given path");
+        assert_eq!(second_path, path, "each call copies the path again");
+        assert_ne!(first_id, second_id, "two calls must mint distinct ids");
+    }
+
+    #[test]
+    fn mutation_ids_minted_across_threads_are_all_distinct() {
+        const THREADS: usize = 4;
+        const PER_THREAD: usize = 64;
+        let mut handles = Vec::with_capacity(THREADS);
+        for _ in 0..THREADS {
+            handles.push(std::thread::spawn(|| {
+                (0..PER_THREAD)
+                    .map(|_| next_mutation_id())
+                    .collect::<Vec<_>>()
+            }));
+        }
+        let mut ids = Vec::with_capacity(THREADS * PER_THREAD);
+        for handle in handles {
+            ids.extend(handle.join().expect("minting thread must not panic"));
+        }
+        let total = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), total, "concurrent mints must never share an id");
+    }
 }
