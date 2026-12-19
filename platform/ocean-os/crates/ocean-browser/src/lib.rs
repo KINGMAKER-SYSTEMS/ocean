@@ -24,7 +24,7 @@ pub use downloads::{DownloadInfo, DownloadState};
 #[cfg(feature = "legacy-chromium")]
 pub use error::BrowserError;
 #[cfg(feature = "legacy-chromium")]
-pub use launch::{launch, LaunchConfig, LaunchedChrome};
+pub use launch::{launch, launch_isolated, LaunchConfig, LaunchedChrome};
 #[cfg(feature = "legacy-chromium")]
 pub use netcap::{CapturedResponse, NetCapture};
 #[cfg(feature = "legacy-chromium")]
@@ -37,10 +37,15 @@ pub use shell::{BrowserContext, TabId, TabInfo};
 pub type Result<T> = std::result::Result<T, BrowserError>;
 
 #[cfg(feature = "legacy-chromium")]
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 #[cfg(feature = "legacy-chromium")]
 use chromiumoxide::page::Page;
+#[cfg(feature = "legacy-chromium")]
+use futures::{
+    future::{BoxFuture, Shared},
+    FutureExt,
+};
 #[cfg(feature = "legacy-chromium")]
 use tokio::sync::Mutex;
 
@@ -50,7 +55,9 @@ use tokio::sync::Mutex;
 #[cfg(feature = "legacy-chromium")]
 #[derive(Clone)]
 pub struct BrowserHandle {
-    inner: Arc<Mutex<LaunchedChrome>>,
+    inner: Arc<Mutex<Option<LaunchedChrome>>>,
+    profile_dir: Arc<PathBuf>,
+    closing: Arc<Mutex<Option<Shared<BoxFuture<'static, ()>>>>>,
     page: Arc<Mutex<Option<Page>>>,
     /// Active network capture (opt-in via `start_netcap`). None until started.
     netcap: Arc<Mutex<Option<netcap::NetCapture>>>,
@@ -62,12 +69,56 @@ pub struct BrowserHandle {
 impl BrowserHandle {
     pub async fn launch(cfg: LaunchConfig) -> Result<Self> {
         let chrome = launch(&cfg).await?;
-        Ok(Self {
-            inner: Arc::new(Mutex::new(chrome)),
+        Ok(Self::from_chrome(chrome))
+    }
+
+    pub async fn launch_isolated(
+        cfg: LaunchConfig,
+        temp_root: Option<PathBuf>,
+        seed_profile: Option<PathBuf>,
+    ) -> Result<Self> {
+        let chrome = launch_isolated(&cfg, temp_root.as_deref(), seed_profile.as_deref()).await?;
+        Ok(Self::from_chrome(chrome))
+    }
+
+    fn from_chrome(chrome: LaunchedChrome) -> Self {
+        Self {
+            profile_dir: Arc::new(chrome.profile_dir().to_path_buf()),
+            inner: Arc::new(Mutex::new(Some(chrome))),
+            closing: Arc::new(Mutex::new(None)),
             page: Arc::new(Mutex::new(None)),
             netcap: Arc::new(Mutex::new(None)),
             downloads: Arc::new(Mutex::new(None)),
-        })
+        }
+    }
+
+    pub fn profile_dir(&self) -> PathBuf {
+        self.profile_dir.as_ref().clone()
+    }
+
+    /// Every caller awaits the same teardown, even if another caller cancels.
+    pub async fn close(&self) {
+        let completion = self
+            .closing
+            .lock()
+            .await
+            .get_or_insert_with(|| {
+                let session = self.clone();
+                tokio::spawn(async move {
+                    let chrome = session.inner.lock().await.take();
+                    if let Some(chrome) = chrome {
+                        chrome.close().await;
+                    }
+                    *session.page.lock().await = None;
+                    *session.netcap.lock().await = None;
+                    *session.downloads.lock().await = None;
+                })
+                .map(|_| ())
+                .boxed()
+                .shared()
+            })
+            .clone();
+        completion.await;
     }
 
     /// Quick health check: can we reach the browser over CDP?
@@ -75,19 +126,23 @@ impl BrowserHandle {
     /// drop this handle and re-launch fresh.
     pub async fn is_alive(&self) -> bool {
         let chrome = self.inner.lock().await;
-        chrome.browser.pages().await.is_ok()
+        match chrome.as_ref() {
+            Some(chrome) => chrome.browser.pages().await.is_ok(),
+            None => false,
+        }
     }
 
     /// Get (or create) the active page.
     async fn active_page(&self) -> Result<Page> {
         let mut guard = self.page.lock().await;
+        let chrome = self.inner.lock().await;
+        let chrome = chrome.as_ref().ok_or(BrowserError::NoPage)?;
         // Reuse our cached page only if it's still alive (the tab wasn't closed).
         if let Some(p) = guard.as_ref() {
             if p.url().await.is_ok() {
                 return Ok(p.clone());
             }
         }
-        let chrome = self.inner.lock().await;
         // Prefer an EXISTING real tab — the window the user is actually looking
         // at — over spawning a fresh blank one. This is what stops the agent
         // from opening a brand-new window every turn: when you chat from the
@@ -286,6 +341,7 @@ impl BrowserHandle {
     /// operations work off that snapshot.
     pub(crate) async fn snapshot_pages(&self) -> Result<Vec<Page>> {
         let chrome = self.inner.lock().await;
+        let chrome = chrome.as_ref().ok_or(BrowserError::NoPage)?;
         chrome
             .browser
             .pages()
@@ -296,6 +352,7 @@ impl BrowserHandle {
     /// Open a new page at `url` (locks `inner` briefly). Returns the page.
     pub(crate) async fn new_page(&self, url: &str) -> Result<Page> {
         let chrome = self.inner.lock().await;
+        let chrome = chrome.as_ref().ok_or(BrowserError::NoPage)?;
         chrome
             .browser
             .new_page(url)
@@ -306,6 +363,8 @@ impl BrowserHandle {
     /// The CDP target id of the currently cached active page, if any is live.
     pub(crate) async fn active_target_id(&self) -> Option<shell::TabId> {
         let guard = self.page.lock().await;
+        let chrome = self.inner.lock().await;
+        chrome.as_ref()?;
         let p = guard.as_ref()?;
         // Only report it if the tab is still alive.
         if p.url().await.is_ok() {

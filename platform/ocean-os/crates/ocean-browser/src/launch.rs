@@ -1,10 +1,11 @@
 //! Chrome discovery + launch flag assembly. The flag list is pure and unit
 //! tested; the actual spawn is delegated to chromiumoxide.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use chromiumoxide::browser::{Browser, BrowserConfig};
 use futures::StreamExt;
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 use crate::error::BrowserError;
 
@@ -44,7 +45,7 @@ impl LaunchConfig {
         if self.headless {
             args.push("--headless=new".to_string());
         }
-        if let Some(ext) = &self.extension_dir {
+        if let Some(ext) = self.extension_dir.as_ref().filter(|_| !self.headless) {
             args.push(format!("--load-extension={}", ext.display()));
             // Extensions are disabled in headless; only meaningful headful.
             args.push(format!("--disable-extensions-except={}", ext.display()));
@@ -53,40 +54,307 @@ impl LaunchConfig {
     }
 }
 
-/// A launched Chrome plus its CDP handler task. Dropping this kills Chrome.
+/// An owned, session-only Chrome user-data directory, removed on drop.
+#[derive(Debug)]
+pub struct TempProfileDir {
+    path: PathBuf,
+}
+
+impl TempProfileDir {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempProfileDir {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(%error, "could not remove temporary Chrome profile");
+            }
+        }
+    }
+}
+
+fn profile_io(error: std::io::Error) -> BrowserError {
+    BrowserError::Launch(format!("temporary Chrome profile: {error}"))
+}
+
+// Resolve missing paths without creating anything (including symlink ancestors).
+fn canonical_location(path: &Path) -> std::io::Result<PathBuf> {
+    if path.exists() {
+        return path.canonicalize();
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    Ok(
+        canonical_location(parent)?.join(path.file_name().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid profile path")
+        })?),
+    )
+}
+
+fn everyday_profile(path: &Path) -> bool {
+    let roots: Vec<_> = ["CHROME_CONFIG_HOME", "XDG_CONFIG_HOME", "LOCALAPPDATA"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .collect();
+    everyday_profile_in(path, &roots)
+}
+
+fn everyday_profile_in(path: &Path, roots: &[PathBuf]) -> bool {
+    let normalized = path.to_string_lossy().replace('\\', "/").to_lowercase();
+    let normalized = format!("/{}/", normalized.trim_matches('/'));
+    let linux = [
+        "google-chrome",
+        "google-chrome-beta",
+        "google-chrome-unstable",
+        "chromium",
+        "chromium-browser",
+    ];
+    let standard = linux
+        .iter()
+        .any(|name| normalized.contains(&format!("/.config/{name}/")))
+        || ["chrome", "chrome beta", "chrome dev", "chrome canary"]
+            .iter()
+            .any(|name| {
+                normalized.contains(&format!("/library/application support/google/{name}/"))
+            })
+        || ["chrome", "chrome beta", "chrome dev", "chrome sxs"]
+            .iter()
+            .any(|name| normalized.contains(&format!("/appdata/local/google/{name}/user data/")));
+    standard
+        || roots.iter().any(|root| {
+            linux
+                .iter()
+                .map(|name| root.join(name))
+                .chain(
+                    ["Chrome", "Chrome Beta", "Chrome Dev", "Chrome SxS"]
+                        .iter()
+                        .map(|name| root.join("Google").join(name).join("User Data")),
+                )
+                .any(|candidate| {
+                    path.starts_with(&candidate)
+                        || canonical_location(&candidate)
+                            .is_ok_and(|candidate| path.starts_with(candidate))
+                })
+        })
+}
+
+fn copy_profile(src: &Path, dest: &Path) -> Result<(), BrowserError> {
+    for entry in std::fs::read_dir(src).map_err(profile_io)? {
+        let entry = entry.map_err(profile_io)?;
+        if matches!(
+            entry.file_name().to_str(),
+            Some(
+                "SingletonLock"
+                    | "SingletonSocket"
+                    | "SingletonCookie"
+                    | "DevToolsActivePort"
+                    | "LOCK"
+                    | "RunningChromeVersion"
+            )
+        ) {
+            continue;
+        }
+        // Never follow symlinks, even valid ones: a seed must not lead us into
+        // another user's profile or create shared mutable state.
+        let kind = entry.file_type().map_err(profile_io)?;
+        let target = dest.join(entry.file_name());
+        if kind.is_dir() {
+            std::fs::create_dir(&target).map_err(profile_io)?;
+            copy_profile(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), target).map_err(profile_io)?;
+        }
+    }
+    Ok(())
+}
+
+/// Copy an optional dedicated seed into a unique, owned temporary profile.
+/// Everyday Chrome profiles and symlinks inside seeds are never imported.
+pub fn prepare_isolated_profile(
+    temp_root: Option<&Path>,
+    seed_profile: Option<&Path>,
+) -> Result<TempProfileDir, BrowserError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let seed = seed_profile
+        .map(|src| {
+            let canonical = src.canonicalize().map_err(profile_io)?;
+            if !canonical.is_dir() || everyday_profile(src) || everyday_profile(&canonical) {
+                return Err(BrowserError::Launch(
+                    "seed must be a dedicated directory, not an everyday Chrome profile".into(),
+                ));
+            }
+            Ok(canonical)
+        })
+        .transpose()?;
+    let root = temp_root
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    let root = canonical_location(&root).map_err(profile_io)?;
+    if seed.as_ref().is_some_and(|src| root.starts_with(src)) {
+        return Err(BrowserError::Launch(
+            "temporary root must be outside the seed".into(),
+        ));
+    }
+    std::fs::create_dir_all(&root).map_err(profile_io)?;
+    let root = root.canonicalize().map_err(profile_io)?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    loop {
+        let path = root.join(format!(
+            "ocean-chrome-{}-{stamp:x}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&path) {
+            Ok(()) => {
+                let profile = TempProfileDir { path };
+                if let Some(src) = &seed {
+                    copy_profile(src, profile.path())?;
+                }
+                return Ok(profile);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(profile_io(error)),
+        }
+    }
+}
+
+/// A browser connection and the process/profile resources owned by this session.
 pub struct LaunchedChrome {
     pub browser: Browser,
+    profile_dir: PathBuf,
+    process: ProcessProfile,
+    handler: tokio::task::JoinHandle<()>,
+}
+
+// Own the child BEFORE the CDP handshake, so cancelling startup and close use
+// the same backstop. Drop only transfers ownership to a reaper: it never waits
+// on termination. If the OS cannot kill/reap yet, retain the profile there rather
+// than deleting live data or blocking the caller/runtime shutdown indefinitely.
+#[derive(Default)]
+struct ProcessProfile {
+    child: Option<tokio::process::Child>,
+    temp_profile: Option<TempProfileDir>,
+}
+
+impl ProcessProfile {
+    fn cleanup(&mut self) -> tokio::sync::oneshot::Receiver<()> {
+        let (done, completion) = tokio::sync::oneshot::channel();
+        let child = self.child.take();
+        let profile = self.temp_profile.take();
+        std::thread::spawn(move || {
+            if let Some(mut child) = child {
+                let mut killed = false;
+                loop {
+                    if !killed {
+                        killed = child.start_kill().is_ok();
+                        if !killed {
+                            tracing::warn!(
+                                "Chrome termination failed; retaining profile and retrying"
+                            );
+                        }
+                    }
+                    match child.try_wait() {
+                        Ok(Some(_)) => break,
+                        _ => std::thread::sleep(std::time::Duration::from_millis(if killed {
+                            10
+                        } else {
+                            1000
+                        })),
+                    }
+                }
+            }
+            drop(profile);
+            let _ = done.send(());
+        });
+        completion
+    }
+}
+
+impl Drop for ProcessProfile {
+    fn drop(&mut self) {
+        if self.child.is_some() || self.temp_profile.is_some() {
+            self.cleanup();
+        }
+    }
+}
+
+impl LaunchedChrome {
+    pub fn profile_dir(&self) -> &Path {
+        &self.profile_dir
+    }
+
+    /// Disconnect CDP, then kill/reap only our process and remove its profile.
+    pub async fn close(mut self) {
+        self.handler.abort();
+        let _ = (&mut self.handler).await;
+        // The cleanup thread retains ownership even if this await is cancelled.
+        let _ = self.process.cleanup().await;
+    }
+}
+
+impl Drop for LaunchedChrome {
+    fn drop(&mut self) {
+        self.handler.abort();
+    }
 }
 
 /// Spawn the CDP handler-polling task that keeps a Browser making progress.
-pub(crate) fn spawn_handler(mut handler: chromiumoxide::Handler) {
+pub(crate) fn spawn_handler(mut handler: chromiumoxide::Handler) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(ev) = handler.next().await {
             if ev.is_err() {
                 break;
             }
         }
-    });
+    })
 }
 
-/// If a Chrome is already running on this profile, return its CDP HTTP endpoint
-/// (e.g. "http://127.0.0.1:NNNN"). Chrome writes the live port to
-/// `<user-data-dir>/DevToolsActivePort` (first line). We verify it actually
-/// responds before trusting it — a stale file from a dead Chrome is common.
+/// Return the exact live CDP WebSocket recorded in DevToolsActivePort. Verify
+/// both the port and browser identity: a stale port can belong to another session.
 pub(crate) async fn running_cdp_endpoint(cfg: &LaunchConfig) -> Option<String> {
     let port_file = cfg.profile_dir.join("DevToolsActivePort");
     let contents = std::fs::read_to_string(&port_file).ok()?;
-    let port: u16 = contents.lines().next()?.trim().parse().ok()?;
+    let mut lines = contents.lines();
+    let port: u16 = lines.next()?.trim().parse().ok()?;
+    let recorded_path = lines.next()?.trim();
+    if !recorded_path.starts_with("/devtools/browser/") {
+        return None;
+    }
     let url = format!("http://127.0.0.1:{port}");
-    // Probe /json/version — only return the endpoint if Chrome answers.
-    let ok = reqwest::Client::new()
+    let version: serde_json::Value = reqwest::Client::new()
         .get(format!("{url}/json/version"))
         .timeout(std::time::Duration::from_secs(2))
         .send()
         .await
-        .map(|r| r.status().is_success())
-        .unwrap_or(false);
-    ok.then_some(url)
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    let live = reqwest::Url::parse(version.get("webSocketDebuggerUrl")?.as_str()?).ok()?;
+    if live.scheme() != "ws" || live.port() != Some(port) || live.path() != recorded_path {
+        return None;
+    }
+    // Connect to the verified identity directly; a second HTTP discovery would
+    // reintroduce the port-reuse race. Never trust the advertised hostname.
+    Some(format!("ws://127.0.0.1:{port}{recorded_path}"))
 }
 
 /// Attach as a SECOND CDP client to an already-running Chrome on this profile,
@@ -124,20 +392,83 @@ pub async fn launch(cfg: &LaunchConfig) -> Result<LaunchedChrome, BrowserError> 
     if let Some(endpoint) = running_cdp_endpoint(cfg).await {
         match Browser::connect(endpoint.clone()).await {
             Ok((browser, handler)) => {
-                spawn_handler(handler);
+                let handler = spawn_handler(handler);
                 tracing::info!(%endpoint, "attached to already-running Chrome");
-                return Ok(LaunchedChrome { browser });
+                return Ok(LaunchedChrome {
+                    browser,
+                    profile_dir: cfg.profile_dir.clone(),
+                    process: ProcessProfile::default(),
+                    handler,
+                });
             }
             Err(e) => {
                 tracing::warn!(error = %e, "attach to running Chrome failed; launching fresh");
             }
         }
     }
-    launch_fresh(cfg).await
+    launch_fresh(cfg, None).await
+}
+
+/// Launch a fresh process in a per-session copy, never probing or attaching
+/// to Chrome on the persistent profile in `cfg`.
+pub async fn launch_isolated(
+    cfg: &LaunchConfig,
+    temp_root: Option<&Path>,
+    seed_profile: Option<&Path>,
+) -> Result<LaunchedChrome, BrowserError> {
+    let temp_root = temp_root.map(Path::to_path_buf);
+    let seed_profile = seed_profile.map(Path::to_path_buf);
+    let profile = tokio::task::spawn_blocking(move || {
+        prepare_isolated_profile(temp_root.as_deref(), seed_profile.as_deref())
+    })
+    .await
+    .map_err(|_| BrowserError::Launch("profile worker failed".into()))??;
+    let mut isolated = cfg.clone();
+    isolated.profile_dir = profile.path().to_path_buf();
+    isolated.port = 0;
+    launch_fresh(&isolated, Some(profile)).await
+}
+
+/// Attach to one session's directory without owning its process or profile.
+pub async fn attach_running_dir(profile_dir: &Path) -> Option<Browser> {
+    attach_running(&LaunchConfig {
+        profile_dir: profile_dir.to_path_buf(),
+        profile_directory: None,
+        extension_dir: None,
+        chrome_executable: None,
+        headless: false,
+        port: 0,
+    })
+    .await
 }
 
 /// Launch a brand-new Chrome via chromiumoxide using our flag set.
-async fn launch_fresh(cfg: &LaunchConfig) -> Result<LaunchedChrome, BrowserError> {
+async fn launch_fresh(
+    cfg: &LaunchConfig,
+    temp_profile: Option<TempProfileDir>,
+) -> Result<LaunchedChrome, BrowserError> {
+    let mut process = ProcessProfile {
+        child: None,
+        temp_profile,
+    };
+    match connect_fresh(cfg, &mut process).await {
+        Ok((browser, handler)) => Ok(LaunchedChrome {
+            browser,
+            profile_dir: cfg.profile_dir.clone(),
+            process,
+            handler: spawn_handler(handler),
+        }),
+        Err(error) => {
+            let _ = process.cleanup().await;
+            Err(error)
+        }
+    }
+}
+
+async fn connect_fresh(
+    cfg: &LaunchConfig,
+    process: &mut ProcessProfile,
+) -> Result<(Browser, chromiumoxide::Handler), BrowserError> {
     // NOTE: chromiumoxide's `.arg()` parses a bare flag (no leading `--`); it
     // adds the dashes itself. And it injects `--disable-extensions` UNLESS you
     // register extensions via `.extension()`, which also emits `--load-extension`.
@@ -161,11 +492,11 @@ async fn launch_fresh(cfg: &LaunchConfig) -> Result<LaunchedChrome, BrowserError
         builder = builder.arg(format!("profile-directory={profile}"));
     }
     if cfg.headless {
-        builder = builder.arg("headless=new");
+        builder = builder.new_headless_mode();
     } else {
         builder = builder.with_head();
     }
-    if let Some(ext) = &cfg.extension_dir {
+    if let Some(ext) = cfg.extension_dir.as_ref().filter(|_| !cfg.headless) {
         builder = builder.extension(ext.display().to_string());
         // Recent Chrome (127+) ignores --load-extension unless this feature
         // kill-switch is set. Without it the extension silently never loads.
@@ -175,17 +506,38 @@ async fn launch_fresh(cfg: &LaunchConfig) -> Result<LaunchedChrome, BrowserError
         .build()
         .map_err(|e| BrowserError::Launch(e.to_string()))?;
 
-    let (browser, handler) = Browser::launch(config)
+    process.child = Some(config.launch().map_err(profile_io)?.into_inner());
+    let stderr = process
+        .child
+        .as_mut()
+        .unwrap()
+        .stderr
+        .take()
+        .ok_or_else(|| BrowserError::Launch("Chrome stderr unavailable".into()))?;
+    let mut lines = BufReader::new(stderr).lines();
+    let startup = async {
+        while let Some(line) = lines.next_line().await.map_err(profile_io)? {
+            if let Some(endpoint) = line.strip_prefix("DevTools listening on ") {
+                return Browser::connect(endpoint.trim())
+                    .await
+                    .map_err(|_| BrowserError::Launch("Chrome CDP connection failed".into()));
+            }
+        }
+        Err(BrowserError::Launch(
+            "Chrome exited before CDP startup".into(),
+        ))
+    };
+    let (browser, handler) = tokio::time::timeout(std::time::Duration::from_secs(20), startup)
         .await
-        .map_err(|e| BrowserError::Launch(e.to_string()))?;
-    spawn_handler(handler);
-    Ok(LaunchedChrome { browser })
+        .map_err(|_| BrowserError::Launch("Chrome startup timed out".into()))??;
+    // Preserve the stderr pipe for Chrome's lifetime, as Browser::launch does.
+    process.child.as_mut().unwrap().stderr = Some(lines.into_inner().into_inner());
+    Ok((browser, handler))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     #[cfg(unix)]
     struct AbortTaskOnDrop<T> {
@@ -355,11 +707,11 @@ mod tests {
     }
 
     #[test]
-    fn headless_adds_flag() {
+    fn headless_adds_flag_and_omits_extensions() {
         let cfg = LaunchConfig {
             profile_dir: Path::new("/tmp/p").to_path_buf(),
             profile_directory: None,
-            extension_dir: None,
+            extension_dir: Some(PathBuf::from("/tmp/extension")),
             chrome_executable: None,
             headless: true,
             port: 9333,
@@ -367,7 +719,7 @@ mod tests {
         let args = cfg.to_args();
         assert!(args.iter().any(|a| a == "--headless=new"));
         assert!(args.iter().any(|a| a == "--remote-debugging-port=9333"));
-        assert!(!args.iter().any(|a| a.starts_with("--load-extension")));
+        assert!(!args.iter().any(|a| a.contains("extension")));
     }
 
     #[test]
@@ -385,15 +737,511 @@ mod tests {
         assert!(args.iter().any(|a| a == "--profile-directory=Default"));
     }
 
-    /// Chromiumoxide owns a kill-on-drop child from the moment it spawns the
-    /// executable. Cancelling Ocean's launch future must therefore terminate a
-    /// process that stalls before publishing its DevTools websocket endpoint.
+    fn test_root() -> TempProfileDir {
+        prepare_isolated_profile(None, None).expect("create test root")
+    }
+
+    #[test]
+    fn isolated_profiles_copy_seed_skip_runtime_files_and_cleanup() {
+        let root = test_root();
+        let seed = root.path().join("seed");
+        std::fs::create_dir_all(seed.join("Default")).unwrap();
+        std::fs::write(seed.join("Default/Preferences"), "original").unwrap();
+        let runtime_files = [
+            "SingletonLock",
+            "SingletonSocket",
+            "SingletonCookie",
+            "DevToolsActivePort",
+            "LOCK",
+            "RunningChromeVersion",
+        ];
+        for name in runtime_files {
+            std::fs::write(seed.join(name), "stale").unwrap();
+            std::fs::write(seed.join("Default").join(name), "stale").unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(seed.join("missing"), seed.join("broken-link")).unwrap();
+            symlink(seed.join("Default"), seed.join("linked-dir")).unwrap();
+            symlink(seed.join("Default/Preferences"), seed.join("linked-file")).unwrap();
+            assert!(std::process::Command::new("mkfifo")
+                .arg(seed.join("other-pipe"))
+                .status()
+                .unwrap()
+                .success());
+        }
+        let profile = prepare_isolated_profile(Some(root.path()), Some(&seed)).unwrap();
+        let other = prepare_isolated_profile(Some(root.path()), None).unwrap();
+        assert_ne!(profile.path(), other.path());
+        assert_eq!(
+            std::fs::read_to_string(profile.path().join("Default/Preferences")).unwrap(),
+            "original"
+        );
+        for name in runtime_files {
+            assert!(!profile.path().join(name).exists());
+            assert!(!profile.path().join("Default").join(name).exists());
+            assert_eq!(std::fs::read_to_string(seed.join(name)).unwrap(), "stale");
+        }
+        #[cfg(unix)]
+        for name in ["broken-link", "linked-dir", "linked-file", "other-pipe"] {
+            assert!(std::fs::symlink_metadata(profile.path().join(name)).is_err());
+        }
+        std::fs::write(profile.path().join("Default/Preferences"), "changed").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(seed.join("Default/Preferences")).unwrap(),
+            "original"
+        );
+        let path = profile.path().to_path_buf();
+        drop(profile);
+        assert!(!path.exists());
+        assert!(seed.exists());
+    }
+
+    #[test]
+    fn isolated_profiles_reject_user_profiles_and_invalid_seeds() {
+        let root = test_root();
+        for standard in [
+            "Library/Application Support/Google/Chrome",
+            ".config/google-chrome",
+            ".config/google-chrome-beta",
+            ".config/google-chrome-unstable",
+            "Library/Application Support/Google/Chrome Beta",
+            "Library/Application Support/Google/Chrome Dev",
+            "Library/Application Support/Google/Chrome Canary",
+            "AppData/Local/Google/Chrome Beta/User Data",
+            "AppData/Local/Google/Chrome Dev/User Data",
+            "AppData/Local/Google/Chrome SxS/User Data",
+            "AppData/Local/Google/Chrome/User Data",
+        ] {
+            let src = root.path().join(standard);
+            std::fs::create_dir_all(src.join("Default")).unwrap();
+            for path in [&src, &src.join("Default")] {
+                assert!(matches!(
+                    prepare_isolated_profile(Some(root.path()), Some(path)),
+                    Err(BrowserError::Launch(_))
+                ));
+            }
+            #[cfg(unix)]
+            {
+                let alias = root.path().join("alias");
+                std::os::unix::fs::symlink(&src, &alias).unwrap();
+                assert!(matches!(
+                    prepare_isolated_profile(Some(root.path()), Some(&alias)),
+                    Err(BrowserError::Launch(_))
+                ));
+                std::fs::remove_file(alias).unwrap();
+            }
+        }
+        let file = root.path().join("file");
+        std::fs::write(&file, "not a directory").unwrap();
+        for src in [file, root.path().join("missing")] {
+            assert!(matches!(
+                prepare_isolated_profile(Some(root.path()), Some(&src)),
+                Err(BrowserError::Launch(_))
+            ));
+        }
+        let nested = root.path().join("nested/sessions");
+        assert!(prepare_isolated_profile(Some(&nested), Some(root.path())).is_err());
+        assert!(
+            !root.path().join("nested").exists(),
+            "rejection must not mutate seed"
+        );
+        #[cfg(unix)]
+        {
+            let outside = test_root();
+            let alias = outside.path().join("seed-link");
+            std::os::unix::fs::symlink(root.path(), &alias).unwrap();
+            assert!(
+                prepare_isolated_profile(Some(&alias.join("nested")), Some(root.path())).is_err()
+            );
+            assert!(!root.path().join("nested").exists());
+        }
+    }
+
+    async fn wait_for_removal(path: &Path) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while path.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("temporary profile cleanup completed");
+    }
+
+    #[test]
+    fn custom_config_roots_reject_everyday_seeds() {
+        // A child test process lets us configure platform roots without racing
+        // other tests or touching the operator's environment/profiles.
+        if let Some(root) = std::env::var_os("OCEAN_BROWSER_PROFILE_TEST_ROOT") {
+            let root = PathBuf::from(root);
+            for suffix in [
+                "xdg/google-chrome",
+                "chrome/google-chrome-beta",
+                "chrome/google-chrome-unstable",
+                "local/Google/Chrome Dev/User Data",
+            ] {
+                let seed = root.join(suffix);
+                std::fs::create_dir_all(seed.join("Default")).unwrap();
+                for path in [&seed, &seed.join("Default")] {
+                    assert!(prepare_isolated_profile(Some(&root), Some(path)).is_err());
+                }
+                #[cfg(unix)]
+                {
+                    let alias = root.join("alias");
+                    std::os::unix::fs::symlink(&seed, &alias).unwrap();
+                    assert!(prepare_isolated_profile(Some(&root), Some(&alias)).is_err());
+                    std::fs::remove_file(alias).unwrap();
+                }
+            }
+            return;
+        }
+        let root = test_root();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "launch::tests::custom_config_roots_reject_everyday_seeds",
+            ])
+            .env("OCEAN_BROWSER_PROFILE_TEST_ROOT", root.path())
+            .env("XDG_CONFIG_HOME", root.path().join("xdg"))
+            .env("CHROME_CONFIG_HOME", root.path().join("chrome"))
+            .env("LOCALAPPDATA", root.path().join("local"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[cfg(unix)]
+    async fn cdp_fixture(
+        root: &Path,
+    ) -> (
+        LaunchConfig,
+        AbortTaskOnDrop<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::fs::write(
+            root.join("DevToolsActivePort"),
+            format!("{port}\n/devtools/browser/live\n"),
+        )
+        .unwrap();
+        let (closed, disconnected) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                let header_len = loop {
+                    let count = stream.peek(&mut request).await.unwrap();
+                    assert!(count > 0);
+                    if let Some(end) = request[..count]
+                        .windows(4)
+                        .position(|part| part == b"\r\n\r\n")
+                    {
+                        break end + 4;
+                    }
+                    tokio::task::yield_now().await;
+                };
+                if request.starts_with(b"GET /json/version") {
+                    stream.read_exact(&mut request[..header_len]).await.unwrap();
+                    let body = format!(
+                        r#"{{"webSocketDebuggerUrl":"ws://127.0.0.1:{port}/devtools/browser/live"}}"#
+                    );
+                    stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                } else {
+                    let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    while let Some(Ok(_)) = socket.next().await {}
+                    let _ = closed.send(());
+                    break;
+                }
+            }
+        });
+        (
+            LaunchConfig {
+                profile_dir: root.into(),
+                profile_directory: None,
+                extension_dir: None,
+                chrome_executable: None,
+                headless: true,
+                port: 9333,
+            },
+            AbortTaskOnDrop::new(server),
+            disconnected,
+        )
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn attachment_verifies_browser_identity_and_disconnects_on_close() {
+        let root = test_root();
+        let (cfg, _server, disconnected) = cdp_fixture(root.path()).await;
+        let file = root.path().join("DevToolsActivePort");
+        let live = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, live.replace("/live", "/stale")).unwrap();
+        assert!(attach_running_dir(root.path()).await.is_none());
+        std::fs::write(&file, live).unwrap();
+        let chrome = launch(&cfg).await.unwrap();
+        assert!(
+            chrome.process.child.is_none(),
+            "attach-first must not own the browser"
+        );
+        let handle = crate::BrowserHandle::from_chrome(chrome);
+        handle.close().await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), disconnected)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(file.exists(), "external browser profile must be preserved");
+    }
+
+    #[test]
+    fn cancelled_profile_preparation_cleans_abandoned_worker_result() {
+        let root = test_root();
+        let sessions = root.path().join("sessions");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (release, blocked) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || blocked.recv().unwrap());
+            let cfg = LaunchConfig {
+                profile_dir: root.path().join("unused"),
+                profile_directory: None,
+                extension_dir: None,
+                chrome_executable: Some(root.path().join("missing")),
+                headless: true,
+                port: 0,
+            };
+            let task_root = sessions.clone();
+            let task =
+                tokio::spawn(async move { launch_isolated(&cfg, Some(&task_root), None).await });
+            tokio::task::yield_now().await;
+            assert!(
+                !sessions.exists(),
+                "profile preparation must run on the blocking worker"
+            );
+            task.abort();
+            assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            // The queued preparation finishes before this sentinel; its abandoned
+            // JoinHandle result must drop the RAII profile on the blocking worker.
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert!(sessions.exists());
+            assert_eq!(std::fs::read_dir(&sessions).unwrap().count(), 0);
+        });
+    }
+
+    #[tokio::test]
+    async fn failed_isolated_launch_removes_temporary_profile() {
+        let root = test_root();
+        let cfg = LaunchConfig {
+            profile_dir: root.path().join("unused-persistent"),
+            profile_directory: None,
+            extension_dir: None,
+            chrome_executable: Some(root.path().join("missing-browser")),
+            headless: true,
+            port: 0,
+        };
+        assert!(matches!(
+            launch_isolated(&cfg, Some(root.path()), None).await,
+            Err(BrowserError::Launch(_))
+        ));
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    async fn fake_isolated_browser(root: &Path) -> (LaunchedChrome, PidCleanup) {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio_tungstenite::accept_async;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            while socket.next().await.is_some() {}
+        });
+        let _server = AbortTaskOnDrop::new(server);
+        let pid_file = root.join("browser.pid");
+        let args_file = root.join("browser.args");
+        let executable = root.join("fake-browser");
+        let fifo = root.join("block.fifo");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(&executable, format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"{}\"\nprintf '%s\\n' \"$@\" > \"{}\"\nprintf 'DevTools listening on ws://{address}/devtools/browser/test\\n' >&2\nread _ < \"{}\"\n",
+            pid_file.display(), args_file.display(), fifo.display())).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = LaunchConfig {
+            profile_dir: root.join("unused-persistent"),
+            profile_directory: None,
+            extension_dir: Some(root.join("extension")),
+            chrome_executable: Some(executable.clone()),
+            headless: true,
+            port: 9333,
+        };
+        let sessions = root.join("sessions");
+        let task = tokio::spawn(async move { launch_isolated(&cfg, Some(&sessions), None).await });
+        let mut task = AbortTaskOnDrop::new(task);
+        let pid = wait_for_pid(&pid_file).await;
+        let cleanup = PidCleanup {
+            pid,
+            identity: executable
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            armed: true,
+        };
+        let chrome = tokio::time::timeout(std::time::Duration::from_secs(5), task.join())
+            .await
+            .expect("fake CDP handshake completed")
+            .unwrap()
+            .unwrap();
+        assert!(process_is_running(pid));
+        assert!(chrome
+            .profile_dir()
+            .starts_with(root.join("sessions").canonicalize().unwrap()));
+        assert!(chrome.profile_dir().is_dir());
+        let args = std::fs::read_to_string(args_file).unwrap();
+        assert!(args.lines().any(|arg| arg == "--headless=new"));
+        assert!(args.lines().any(|arg| arg == "--remote-debugging-port=0"));
+        assert!(!args.lines().any(|arg| arg == "--headless"));
+        assert!(!args.contains("load-extension"));
+        assert!(!args.contains("unused-persistent"));
+        assert!(args.contains(&format!(
+            "--user-data-dir={}",
+            chrome.profile_dir().display()
+        )));
+        (chrome, cleanup)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn isolated_close_and_drop_remove_process_and_profile() {
+        for explicit_close in [true, false] {
+            let root = test_root();
+            let (chrome, mut cleanup) = fake_isolated_browser(root.path()).await;
+            let profile = chrome.profile_dir().to_path_buf();
+            if explicit_close {
+                chrome.close().await;
+            } else {
+                drop(chrome);
+            }
+            assert!(wait_until_not_running(cleanup.pid).await);
+            wait_for_removal(&profile).await;
+            cleanup.disarm();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn isolated_handle_close_guards_all_clones_and_page_calls() {
+        let root = test_root();
+        let (chrome, mut cleanup) = fake_isolated_browser(root.path()).await;
+        let handle = crate::BrowserHandle::from_chrome(chrome);
+        let clone = handle.clone();
+        let profile = handle.profile_dir();
+        tokio::join!(
+            async {
+                handle.close().await;
+                assert!(!profile.exists());
+            },
+            async {
+                clone.close().await;
+                assert!(!profile.exists());
+            },
+        );
+        assert!(wait_until_not_running(cleanup.pid).await);
+        assert!(!profile.exists());
+        assert!(!clone.is_alive().await);
+        assert!(matches!(
+            clone.active_page().await,
+            Err(BrowserError::NoPage)
+        ));
+        assert!(matches!(
+            clone.snapshot_pages().await,
+            Err(BrowserError::NoPage)
+        ));
+        assert!(matches!(
+            clone.new_page("about:blank").await,
+            Err(BrowserError::NoPage)
+        ));
+        assert!(clone.active_target_id().await.is_none());
+        clone.close().await;
+        cleanup.disarm();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_handle_close_still_completes_shared_teardown() {
+        let root = test_root();
+        let (chrome, mut cleanup) = fake_isolated_browser(root.path()).await;
+        let handle = crate::BrowserHandle::from_chrome(chrome);
+        let profile = handle.profile_dir();
+        let guard = handle.inner.lock().await;
+        let clone = handle.clone();
+        let caller = tokio::spawn(async move { clone.close().await });
+        tokio::task::yield_now().await;
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        drop(guard);
+        handle.close().await;
+        assert!(!profile.exists());
+        assert!(wait_until_not_running(cleanup.pid).await);
+        cleanup.disarm();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drop_after_runtime_shutdown_is_bounded_and_reaps_before_cleanup() {
+        let root = test_root();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (chrome, mut cleanup) = runtime.block_on(fake_isolated_browser(root.path()));
+        let profile = chrome.profile_dir().to_path_buf();
+        drop(runtime);
+        let start = std::time::Instant::now();
+        drop(chrome);
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while profile.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!profile.exists());
+        assert!(!process_is_running(cleanup.pid));
+        cleanup.disarm();
+    }
+
+    /// The process/profile guard must own the child before the handshake, so
+    /// cancelling startup reaps even a browser that never publishes CDP.
     #[cfg(unix)]
     #[tokio::test]
     async fn cancelled_browser_launch_does_not_orphan_spawned_process() {
+        cancelled_launch(false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_isolated_launch_removes_process_and_profile() {
+        cancelled_launch(true).await;
+    }
+
+    #[cfg(unix)]
+    async fn cancelled_launch(isolated: bool) {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = scratch_dir();
+        let _root = TempProfileDir { path: dir.clone() };
         let pid_file = dir.join("browser.pid");
         let executable = dir.join("fake-browser");
         let fifo = dir.join("block.fifo");
@@ -428,7 +1276,15 @@ mod tests {
             headless: true,
             port: 0,
         };
-        let mut task = AbortTaskOnDrop::new(tokio::spawn(async move { launch(&cfg).await }));
+        let temp_root = dir.join("sessions");
+        let task_root = temp_root.clone();
+        let mut task = AbortTaskOnDrop::new(tokio::spawn(async move {
+            if isolated {
+                launch_isolated(&cfg, Some(&task_root), None).await
+            } else {
+                launch(&cfg).await
+            }
+        }));
         let pid = wait_for_pid(&pid_file).await;
         let identity = executable
             .canonicalize()
@@ -449,6 +1305,14 @@ mod tests {
             "PID {pid} must still identify the fake browser before cancellation"
         );
 
+        let isolated_profile = isolated.then(|| {
+            std::fs::read_dir(&temp_root)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path()
+        });
         task.abort();
         let join_result = tokio::time::timeout(std::time::Duration::from_secs(1), task.join())
             .await
@@ -462,6 +1326,10 @@ mod tests {
             wait_until_not_running(pid).await,
             "fake browser process {pid} survived cancellation"
         );
+        if let Some(profile) = isolated_profile {
+            wait_for_removal(&profile).await;
+            assert_eq!(std::fs::read_dir(&temp_root).unwrap().count(), 0);
+        }
         cleanup.disarm();
     }
 }
