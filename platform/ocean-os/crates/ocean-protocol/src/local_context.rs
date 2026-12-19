@@ -219,6 +219,57 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn llama_cpp_props_builds_get_with_model_and_no_autoload() {
+        let request = llama_cpp_props(
+            &Client::new(),
+            Url::parse("http://127.0.0.1:1/props").unwrap(),
+            "qwen 3/x",
+        )
+        .build()
+        .unwrap();
+        let query = request
+            .url()
+            .query_pairs()
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect::<Vec<_>>();
+
+        assert_eq!(request.method(), reqwest::Method::GET);
+        assert_eq!(request.url().path(), "/props");
+        assert_eq!(
+            query,
+            [
+                ("model".to_owned(), "qwen 3/x".to_owned()),
+                ("autoload".to_owned(), "false".to_owned())
+            ]
+        );
+    }
+
+    #[test]
+    fn llama_cpp_props_preserves_existing_query_params() {
+        let request = llama_cpp_props(
+            &Client::new(),
+            Url::parse("http://127.0.0.1:1/props?slot=2").unwrap(),
+            "qwen 3/x",
+        )
+        .build()
+        .unwrap();
+        let query = request
+            .url()
+            .query_pairs()
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            query,
+            [
+                ("slot".to_owned(), "2".to_owned()),
+                ("model".to_owned(), "qwen 3/x".to_owned()),
+                ("autoload".to_owned(), "false".to_owned())
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn llama_cpp_reads_the_selected_slot_without_autoload() {
         for (base, endpoint) in [
