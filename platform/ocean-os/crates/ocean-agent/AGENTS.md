@@ -645,3 +645,7 @@ execution context while retaining the original durable prompt.
   the parent's title and source; `session_display_title` applies the same
   preamble stripping to legacy titles and first-user fallback text. Validate
   with `cargo test --locked -p ocean-agent --lib session::title_tests`.
+- Auto-title prompt tests pin the system instruction to an unquoted,
+  punctuation-free 3-7 word title and preserve multiline or empty conversation
+  excerpts verbatim. Validate with
+  `cargo test --locked -p ocean-agent session::autotitle::`.
