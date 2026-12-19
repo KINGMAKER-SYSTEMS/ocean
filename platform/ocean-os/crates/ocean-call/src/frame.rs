@@ -139,6 +139,32 @@ mod tests {
     }
 
     #[test]
+    fn window_samples_per_channel_locks_to_first_sample_rate() {
+        let mut chunker = FrameChunker::new_20ms();
+        assert_eq!(chunker.window_samples_per_channel(), 0);
+
+        chunker.push(&PcmFrame::new(vec![0; 160], 16_000, 1));
+        assert_eq!(chunker.window_samples_per_channel(), 320);
+
+        chunker.push(&PcmFrame::new(vec![0; 480], 48_000, 1));
+        assert_eq!(chunker.window_samples_per_channel(), 320);
+    }
+
+    #[test]
+    fn window_samples_per_channel_at_48k_stereo() {
+        let mut chunker = FrameChunker::new_20ms();
+        chunker.push(&PcmFrame::new(vec![0; 1920], 48_000, 2));
+        assert_eq!(chunker.window_samples_per_channel(), 960);
+    }
+
+    #[test]
+    fn window_samples_per_channel_clamps_zero_ms_to_one_ms() {
+        let mut chunker = FrameChunker::new(0);
+        chunker.push(&PcmFrame::new(vec![0; 16], 16_000, 1));
+        assert_eq!(chunker.window_samples_per_channel(), 16);
+    }
+
+    #[test]
     fn chunker_emits_exact_20ms_windows_at_16k_mono() {
         // 16kHz mono → 20ms window = 320 samples.
         let mut chunker = FrameChunker::new_20ms();

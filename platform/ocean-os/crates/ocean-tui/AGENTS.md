@@ -447,7 +447,10 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   typing in every terminal. Esc cancels an active capture or transcription.
   The Kitty keyboard disambiguation protocol remains enabled where supported so
   modifier chords arrive distinctly.
-  macOS capture is a bounded 30s mono WAV path in `shell/dictation.rs`; other
+  macOS capture is a bounded mono WAV path in `shell/dictation.rs` (default
+  300s / 5m, configurable via `OCEAN_DICTATION_MAX_SECS`, preserving captured
+  audio when the cap is hit and rejecting too-short/empty/near-silent captures
+  with `"didn't catch that"`); other
   platforms fail visibly without audio build dependencies. The live RMS history
   replaces the prompt box with a btop-style meter, while the draft/cursor remain
   untouched. `/v1/voice/stt` returns one final transcript, so word-by-word paint
@@ -632,6 +635,7 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 - Shell app helper regressions (pane geometry, truncation, memory badges,
   attachment MIME, and model ranking and preload names): `cargo test --locked -p ocean-tui app_helpers_`.
 - Room URL path-segment guards and encoding: `cargo test --locked -p ocean-tui --bin ocean-tui shell::client::tests::room_url_`.
+- Component event POST client helper and confirm payload contract: `cargo test -p ocean-tui component_event`.
 - SSE readers in `shell/client.rs` frame on raw bytes and decode only complete
   frames, preserving UTF-8 characters split across network chunks.
 - Daemon health/autostart policy: `cargo test --locked -p ocean-tui --bin ocean-tui shell::daemon_boot::tests`.
