@@ -46,3 +46,33 @@ pub trait Provider: Send + Sync {
         false
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::unterminated_stream_error;
+    use crate::error::Error;
+
+    #[test]
+    fn unterminated_stream_error_names_provider_and_missing_terminal_frame() {
+        let Error::StreamDropped(message) = unterminated_stream_error("Gemini", "finishReason")
+        else {
+            panic!("expected Error::StreamDropped");
+        };
+        assert_eq!(
+            message,
+            "Gemini stream ended without its terminal frame (finishReason)"
+        );
+    }
+
+    #[test]
+    fn unterminated_stream_error_interpolates_provider_and_terminal_frame() {
+        let Error::StreamDropped(message) = unterminated_stream_error("Ocean Hub", "Done/Error")
+        else {
+            panic!("expected Error::StreamDropped");
+        };
+        assert_eq!(
+            message,
+            "Ocean Hub stream ended without its terminal frame (Done/Error)"
+        );
+    }
+}
