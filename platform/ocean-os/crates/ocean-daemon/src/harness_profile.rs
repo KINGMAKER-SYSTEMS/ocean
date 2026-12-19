@@ -397,4 +397,51 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn command_minimization_disabled_handles_none_falsy_truthy_case_and_whitespace() {
+        assert!(!command_minimization_disabled(None));
+
+        for falsy in [
+            "0",
+            "false",
+            "FALSE",
+            "False",
+            "off",
+            "OFF",
+            "no",
+            "No",
+            "disabled",
+            "DISABLED",
+            "  0  ",
+            "\tfalse\n",
+            "  OFF\r\n",
+            "  Disabled ",
+        ] {
+            assert!(
+                command_minimization_disabled(Some(falsy)),
+                "expected disabled for {falsy:?}"
+            );
+        }
+
+        for enabled in [
+            "",
+            "   ",
+            "1",
+            "true",
+            "TRUE",
+            "on",
+            "yes",
+            "enabled",
+            "disable",
+            "falsehood",
+            "00",
+            "off please",
+        ] {
+            assert!(
+                !command_minimization_disabled(Some(enabled)),
+                "expected enabled for {enabled:?}"
+            );
+        }
+    }
 }

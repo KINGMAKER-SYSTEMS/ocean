@@ -629,3 +629,15 @@ Issue #655 allows first-turn admission under a reserved session lease before
 provider selection. Dispatch fills the inherited model route when it first
 checkpoints the transcript. That same admission lease lets the daemon compose
 execution context while retaining the original durable prompt.
+
+- Persisted `Session::title_source` (`TitleSource::Auto` / `TitleSource::User`,
+  serde-defaulted on deserialize via `SessionWire` so legacy titled sessions
+  read as `user` and untitled sessions stay `None`). `Session::ensure_title`
+  strips leading continuation preambles (`strip_continuation_preamble`: HTML
+  comment blocks such as `<!--earlier-->...<!--/earlier-->` and `"This chat
+  moved to a fresh session"` notices), records `TitleSource::Auto`, keeps
+  first-write-wins for auto titles, and never overwrites a `TitleSource::User`
+  title. `Session::new_continuation` / `Session::inherit_title_from` inherit
+  the parent's title and source; `session_display_title` applies the same
+  preamble stripping to legacy titles and first-user fallback text. Validate
+  with `cargo test --locked -p ocean-agent --lib session::title_tests`.
