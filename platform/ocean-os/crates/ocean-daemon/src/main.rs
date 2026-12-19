@@ -8739,6 +8739,8 @@ async fn agent_session(
 /// session's pinned model (`"session"`) or the daemon's global selection
 /// (`"global"`). `config_revision` is the persisted monotonic model-authority
 /// fence shared with scoped config events and synchronized snapshots.
+/// `title`/`title_source` carry the persisted session label and its
+/// provenance (`auto`/`user`, `null` while untitled).
 fn session_config_json(
     state: &AppState,
     session_id: AgentSessionId,
@@ -8757,6 +8759,8 @@ fn session_config_json(
         "provider": &config.provider,
         "config_revision": config.config_revision,
         "client_type": config.client_type.as_deref(),
+        "title": &config.title,
+        "title_source": config.title_source,
         "permission_mode": {
             "persisted": ocean_agent::load_permission_mode(&config_dir),
             "effective": effective_permission_mode(),
@@ -8794,13 +8798,15 @@ async fn agent_session_config_get(
     }
 }
 
-/// Body for `PATCH /v1/agent/sessions/{id}/config`. v1 accepts ONLY `model`;
-/// permission_mode / skills / mcp are daemon-global state today and their
-/// per-session versions are v2 scope.
+/// Body for `PATCH /v1/agent/sessions/{id}/config`. v1 accepts `model` and
+/// an optional `title`; permission_mode / skills / mcp are daemon-global
+/// state today and their per-session versions are v2 scope.
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AgentSessionConfigPatchRequest {
     model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
 }
 
 /// `PATCH /v1/agent/sessions/{id}/config` — session-config RPC v1 (write).
@@ -8878,6 +8884,37 @@ async fn agent_session_config_patch(
             );
         }
     };
+    // A user title is validated and persisted before the model pin so a
+    // rejected title (empty/blank) mutates nothing, and a valid one cannot be
+    // lost if the model write fails mid-way. `title_source: "user"` keeps
+    // automatic titling from ever replacing it, and `set_user_title` trims.
+    if let Some(title) = req.title.as_deref() {
+        if title.trim().is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "title must not be empty" })),
+            );
+        }
+        match state
+            .runtime
+            .set_session_title_with_lease(&session_lease, title)
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "ok": false, "error": "session not found" })),
+                );
+            }
+            Err(error) => {
+                tracing::warn!(%session_id, %error, "agent_session_config_patch: title persist failed");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": "internal server error" })),
+                );
+            }
+        }
+    }
     // Model changes have their own scoped `SessionConfigChanged` event below.
     // Do not also emit the generic transcript-invalidation signal: model
     // metadata does not mutate transcript history, and forcing `/sync` here can
@@ -8889,11 +8926,23 @@ async fn agent_session_config_patch(
     ) {
         Ok(Some(detail)) => {
             let config_revision = detail.config_revision;
+            // Re-read the persisted session so the projection reports the
+            // stored title (this PATCH's or a previous one's), not a
+            // pre-patch snapshot.
+            let (title, title_source) = match state
+                .runtime
+                .session_model_config_optional(core_sid(session_id))
+            {
+                Ok(Some(fresh)) => (fresh.title, fresh.title_source),
+                _ => (None, None),
+            };
             let config = ocean_agent::SessionModelConfig {
                 model: detail.model,
                 provider: detail.provider,
                 config_revision,
                 client_type: detail.client_type,
+                title,
+                title_source,
             };
             emit_agent(
                 &state.events,
@@ -21228,6 +21277,139 @@ esac
             &envelope.event,
             AgentTurnEvent::SessionConfigChanged { .. }
         )));
+    }
+
+    /// `PATCH .../config` accepts an optional `title`: it persists with
+    /// `title_source: "user"` (so it survives restart and automatic
+    /// titling never replaces it), replaces an auto title, refuses an empty
+    /// title without mutation, and a model-only PATCH leaves the title
+    /// alone. GET reports both fields from the same persisted projection.
+    #[tokio::test]
+    async fn session_config_http_patch_persists_user_title_and_source() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _env = TestEnvRestore::capture(&[
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_MODEL",
+            "OCEAN_YOLO",
+            "OCEAN_LONGHOUSE_PREPARE",
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let state = fake_convene_state(&tmp);
+        let (session_id, _, _) = state
+            .runtime
+            .create_session(tmp.path().to_str().unwrap(), Some("surface-web".into()))
+            .unwrap();
+        let core_id = session_id;
+        let uri = format!("/v1/agent/sessions/{session_id}/config");
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), true)
+            .with_state(state.clone());
+        let known = ocean_agent::known_models()
+            .into_iter()
+            .next()
+            .expect("public model catalog must not be empty");
+
+        // Untitled session: GET reports a null title with no source.
+        let (status, raw) =
+            session_config_http_request(app.clone(), Method::GET, uri.clone(), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let initial = session_config_response_json(&raw);
+        assert_eq!(initial["title"], serde_json::Value::Null);
+        assert_eq!(initial["title_source"], serde_json::Value::Null);
+
+        // Give the session an auto title, then PATCH a user title over it.
+        let mut stored = state.runtime.session_write_for_test(core_id);
+        stored.ensure_title("auto derived label");
+        assert_eq!(stored.title_source, Some(ocean_agent::TitleSource::Auto));
+        state.runtime.save_session_for_test(stored);
+        let (status, raw) = session_config_http_request(
+            app.clone(),
+            Method::PATCH,
+            uri.clone(),
+            Some(json!({ "model": known.id, "title": "  handpicked label  " })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let patched = session_config_response_json(&raw);
+        assert_eq!(patched["title"], "handpicked label");
+        assert_eq!(patched["title_source"], "user");
+
+        // The write is durable with user provenance and survives a restart:
+        // re-load straight from the session store, not the runtime cache.
+        let persisted = state
+            .runtime
+            .session_model_config_optional(core_id)
+            .unwrap()
+            .expect("persisted session config");
+        assert_eq!(persisted.title.as_deref(), Some("handpicked label"));
+        assert_eq!(persisted.title_source, Some(ocean_agent::TitleSource::User));
+        let reread = state.runtime.session_write_for_test(core_id);
+        assert_eq!(reread.title.as_deref(), Some("handpicked label"));
+        assert_eq!(reread.title_source, Some(ocean_agent::TitleSource::User));
+
+        // A model-only PATCH leaves the title untouched.
+        let other = ocean_agent::known_models()
+            .into_iter()
+            .find(|model| model.id != known.id)
+            .expect("a second catalog model");
+        let (status, raw) = session_config_http_request(
+            app.clone(),
+            Method::PATCH,
+            uri.clone(),
+            Some(json!({ "model": other.id })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let model_only = session_config_response_json(&raw);
+        assert_eq!(model_only["title"], "handpicked label");
+        assert_eq!(model_only["title_source"], "user");
+
+        // An empty title is refused without mutation.
+        let (status, raw) = session_config_http_request(
+            app.clone(),
+            Method::PATCH,
+            uri.clone(),
+            Some(json!({ "model": known.id, "title": "   " })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            session_config_response_json(&raw),
+            json!({ "ok": false, "error": "title must not be empty" })
+        );
+        let refused = state
+            .runtime
+            .session_model_config_optional(core_id)
+            .unwrap()
+            .expect("persisted session config");
+        assert_eq!(refused.title.as_deref(), Some("handpicked label"));
+        assert_eq!(refused.title_source, Some(ocean_agent::TitleSource::User));
+
+        // A title-only PATCH (same model) still records the user title.
+        let (status, raw) = session_config_http_request(
+            app.clone(),
+            Method::PATCH,
+            uri.clone(),
+            Some(json!({ "model": known.id, "title": "renamed once more" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let renamed = session_config_response_json(&raw);
+        assert_eq!(renamed["title"], "renamed once more");
+        assert_eq!(renamed["title_source"], "user");
+
+        // The extra-key rule still holds for keys other than model/title.
+        let (status, raw) = session_config_http_request(
+            app,
+            Method::PATCH,
+            uri,
+            Some(json!({ "model": known.id, "skills": [] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            session_config_response_json(&raw),
+            json!({ "ok": false, "error": "invalid_request" })
+        );
     }
 
     #[tokio::test]

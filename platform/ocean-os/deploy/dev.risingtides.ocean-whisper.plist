@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Template rendered by ops/install-whisper-server.sh; never copy directly.
+       Homebrew whisper-cpp enables Metal automatically on Apple Silicon. -->
+  <key>Label</key>
+  <string>dev.risingtides.ocean-whisper</string>
+  <key>ProgramArguments</key>
+  <array>
+    <!-- Clean abandoned conversions before each start, then exec for launchd supervision. -->
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>umask 077; [ ! -L "$1" ] || exit 1; mkdir -p -- "$1" || exit 1; [ -d "$1" ] || exit 1; [ -O "$1" ] || exit 1; chmod 700 "$1" || exit 1; rm -f -- "$1"/whisper-server-* || exit 1; shift; exec "$@"</string>
+    <string>ocean-whisper</string>
+    <string>__OCEAN_HOME__/Library/Caches/ocean-whisper</string>
+    <string>__WHISPER_SERVER_BIN__</string>
+    <string>--host</string>
+    <string>127.0.0.1</string>
+    <string>--port</string>
+    <string>__WHISPER_PORT__</string>
+    <string>-m</string>
+    <string>__WHISPER_MODEL_PATH__</string>
+    <string>--convert</string>
+    <string>--tmp-dir</string>
+    <string>__OCEAN_HOME__/Library/Caches/ocean-whisper</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>__OCEAN_HOME__</string>
+  <key>KeepAlive</key>
+  <true/>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>StandardOutPath</key>
+  <string>__OCEAN_HOME__/Library/Logs/ocean-whisper/stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>__OCEAN_HOME__/Library/Logs/ocean-whisper/stderr.log</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+</dict>
+</plist>
