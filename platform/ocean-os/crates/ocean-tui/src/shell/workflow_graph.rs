@@ -781,6 +781,73 @@ mod tests {
     }
 
     #[test]
+    fn move_selection_on_an_empty_graph_stays_at_zero() {
+        let mut graph = WorkflowGraph::default();
+        assert!(graph.nodes.is_empty());
+        graph.apply_command(WorkflowGraphCommand::MoveSelection(3));
+        assert_eq!(graph.selected, 0);
+        graph.apply_command(WorkflowGraphCommand::MoveSelection(-1));
+        assert_eq!(graph.selected, 0);
+    }
+
+    #[test]
+    fn move_selection_wraps_negative_and_oversized_deltas() {
+        let mut graph = WorkflowGraph::default();
+        graph.replace_snapshot(snapshot(vec![
+            node("c", ExecutionPhase::Finished),
+            node("a", ExecutionPhase::Finished),
+            node("b", ExecutionPhase::Finished),
+        ]));
+        assert_eq!(graph.selected, 0);
+        graph.apply_command(WorkflowGraphCommand::MoveSelection(-1));
+        assert_eq!(graph.selected, 2);
+        assert_eq!(graph.nodes[graph.selected].execution_id, "c");
+        graph.selected = 0;
+        graph.apply_command(WorkflowGraphCommand::MoveSelection(4));
+        assert_eq!(graph.selected, 1);
+        assert_eq!(graph.nodes[graph.selected].execution_id, "b");
+    }
+
+    #[test]
+    fn camera_reset_view_restores_the_default_camera() {
+        let mut graph = WorkflowGraph::default();
+        let before = graph.camera;
+        graph.apply_command(WorkflowGraphCommand::Orbit {
+            yaw: 0.75,
+            pitch: -0.5,
+        });
+        graph.apply_command(WorkflowGraphCommand::Pan {
+            right: 1.25,
+            up: -0.75,
+        });
+        graph.apply_command(WorkflowGraphCommand::Zoom(1.6));
+        assert_ne!(graph.camera.theta, before.theta);
+        assert_ne!(graph.camera.phi, before.phi);
+        assert_ne!(graph.camera.distance, before.distance);
+        assert_ne!(graph.camera.target, before.target);
+        graph.apply_command(WorkflowGraphCommand::ResetView);
+        assert_eq!(graph.camera.theta, before.theta);
+        assert_eq!(graph.camera.phi, before.phi);
+        assert_eq!(graph.camera.distance, before.distance);
+        assert_eq!(graph.camera.target, before.target);
+    }
+
+    #[test]
+    fn has_active_is_false_until_a_node_is_active() {
+        let mut graph = WorkflowGraph::default();
+        graph.replace_snapshot(snapshot(vec![
+            node("a", ExecutionPhase::Finished),
+            node("b", ExecutionPhase::Finished),
+        ]));
+        assert!(!graph.has_active());
+        graph.replace_snapshot(snapshot(vec![
+            node("a", ExecutionPhase::Finished),
+            node("b", ExecutionPhase::Running),
+        ]));
+        assert!(graph.has_active());
+    }
+
+    #[test]
     fn parse_time_accepts_zulu_timestamp() {
         let expected = Utc.with_ymd_and_hms(2026, 12, 17, 10, 0, 0).unwrap();
         assert_eq!(parse_time("2026-12-17T10:00:00Z"), Some(expected));

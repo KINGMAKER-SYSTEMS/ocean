@@ -1,5 +1,38 @@
 # Ocean OS — Ops
 
+## Local Whisper transcription server (macOS)
+
+From `platform/ocean-os`, run `ops/install-whisper-server.sh` to install
+Homebrew `whisper-cpp`, download the checksum-verified `large-v3-turbo-q5_0`
+model, and supervise `whisper-server` on `127.0.0.1:8178`. Homebrew is required;
+FFmpeg must be installed on the service PATH (`brew install ffmpeg`); the
+installer checks this and requires the selected server to advertise `--tmp-dir`
+before publication (upgrade `whisper-cpp` if it does not). Metal is enabled
+automatically on Apple Silicon. Use `--model small.en` for a smaller model, `--port 8179` to change the port, or `--sha256 <64-hex>` to supply
+an expected checksum. The default model checksum is pinned; other models use
+the official HuggingFace Git LFS pointer. Matching existing models are reused.
+
+The installer renders `deploy/dev.risingtides.ocean-whisper.plist`; never copy
+this template directly into `~/Library/LaunchAgents`. Logs are under
+`~/Library/Logs/ocean-whisper/`, and models under `~/.local/share/ocean/whisper/`.
+`ops/install-whisper-server.sh --uninstall` unloads supervision and retains
+models; add `--purge` to remove that model directory too. Both installation and
+uninstallation operate live launchd; do not use them as smoke tests.
+Install and uninstall share an owner-only `~/.local/share/ocean/.whisper-install-lock`
+directory through recovery; concurrent operations fail without changing managed state.
+Do not remove a live lock. Failed or interrupted reloads restore the previous
+plist and loaded state; failed recovery reports unproven supervision and retains an owner-only plist backup.
+Conversion recordings use private `~/Library/Caches/ocean-whisper/`, never the
+home working directory. Each server start recreates the cache if absent, rejects
+symlinks or foreign ownership, enforces mode 700, and removes abandoned
+`whisper-server-*` files before execution. Uninstall removes the cache.
+
+Offline verification: `bash -n ops/install-whisper-server.sh` and
+`PYTHONDONTWRITEBYTECODE=1 python3 ops/test_install_whisper_server.py`.
+These fixtures redirect the copied script's home token and mock all network,
+Homebrew, and launchd commands. HTTP `/inference` readiness is a follow-up,
+not an installer success guarantee.
+
 ## Automatic patch releases
 
 `auto_release.py` evaluates the exact main commit and job results from its
