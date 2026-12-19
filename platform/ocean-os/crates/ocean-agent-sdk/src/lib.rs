@@ -1912,6 +1912,7 @@ pub const NATIVE_SLASH_NAMES: &[&str] = &[
     "/new",
     "/stop",
     "/abort",
+    "/restart",
     "/resume",
     "/sessions",
     "/web",
