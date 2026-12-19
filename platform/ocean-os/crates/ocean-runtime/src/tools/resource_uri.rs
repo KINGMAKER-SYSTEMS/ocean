@@ -555,6 +555,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn from_bytes_stores_valid_utf8_as_text() {
+        let uri = parse("artifact://a1", ResourceKind::Artifact).unwrap();
+        let resource = ResolvedResource::from_bytes(uri.clone(), b"hello".to_vec());
+
+        assert_eq!(resource.content, "hello");
+        assert_eq!(resource.bytes, None);
+        assert_eq!(resource.exact_bytes(), b"hello");
+        assert_eq!(resource, ResolvedResource::text(uri, "hello".to_string()));
+    }
+
+    #[test]
+    fn from_bytes_preserves_invalid_utf8_verbatim() {
+        let uri = parse("artifact://a1", ResourceKind::Artifact).unwrap();
+        let bytes = vec![0xff, 0xfe, b'a'];
+        let resource = ResolvedResource::from_bytes(uri, bytes.clone());
+
+        assert_eq!(resource.content, "");
+        assert_eq!(resource.bytes.as_ref(), Some(&bytes));
+        assert_eq!(resource.exact_bytes(), bytes.as_slice());
+    }
+
+    #[test]
+    fn from_bytes_treats_empty_input_as_text() {
+        let uri = parse("artifact://a1", ResourceKind::Artifact).unwrap();
+        let resource = ResolvedResource::from_bytes(uri, Vec::new());
+
+        assert_eq!(resource.content, "");
+        assert_eq!(resource.bytes, None);
+        assert_eq!(resource.exact_bytes(), b"");
+    }
+
+    #[test]
     fn split_scheme_requires_a_letter_and_allows_scheme_punctuation() {
         for raw in ["1abc://x", "://x", "artifact:x"] {
             assert_eq!(split_scheme(raw), None, "{raw}");
