@@ -94,6 +94,20 @@ mod tests {
     }
 
     #[test]
+    fn is_admitted_only_for_admit_variant() {
+        assert!(Admission::Admit.is_admitted());
+        assert!(!Admission::Reject.is_admitted());
+    }
+
+    #[test]
+    fn is_admitted_for_matching_but_not_stale_capture() {
+        let capture = cap(5, VoiceMode::Dictate);
+
+        assert!(admit(capture, cur(5, VoiceMode::Dictate)).is_admitted());
+        assert!(!admit(capture, cur(6, VoiceMode::Dictate)).is_admitted());
+    }
+
+    #[test]
     fn dictate_to_push_to_talk_switch_mid_upload_rejected() {
         // A Dictate upload started at gen 1 must not auto-send after the user
         // switched to push-to-talk (gen 2).

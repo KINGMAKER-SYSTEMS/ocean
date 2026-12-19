@@ -534,7 +534,9 @@ body)` with an `OperatorRoute`.
    update route exists (§8 gap 6) this step gains checkboxes.
 4. Review — a `<dl>` of exactly the body that will be sent (`agent_member_id`,
    `agent_package_id`, `owner_member_id` = the resolved identity, the three
-   policies, `room_capability_grants: []`). `decision_id` is minted here with
+   policies, `room_capability_grants` = the checked subset of
+   `grantable_capabilities`, empty while the daemon grants none). `decision_id`
+   is minted here with
    `crypto.randomUUID` and held so a retry replays safely. Primary
    "Authorize", ghost "Back", one status line above the buttons.
 5. Submit — Local room: ALWAYS `POST .../agents/bootstrap {owner_member_id,
@@ -1228,7 +1230,9 @@ Acceptance:
 - The daemon trust model: the browser never sees the operator key; operator
   routes fail closed; the extension has no authority transport.
 - Phase 1 and Phase 2 daemon semantics: bootstrap, authorize, narrowing-only
-  grants, decision ids, the cwd rule, `grantable_capabilities == []`,
+  grants, decision ids, the cwd rule, `grantable_capabilities` empty until the
+  daemon offers grants (the Tauri consent bridge then sends only the entries
+  the operator chose from that set),
   `installed: "unknown"`, keychain resolvers reporting resolver_not_open,
   admission refusals landing as transcript rows. The surface explains these;
   it does not work around them.
