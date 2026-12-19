@@ -9488,11 +9488,20 @@ async fn voice_stt(
             .get(header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok()),
     );
-    match voice_speech::transcribe(&key, &body, audio_format).await {
+    match voice_speech::transcribe(
+        &key,
+        &body,
+        audio_format,
+        voice_speech::XAI_STT_URL,
+        voice_speech::stt_timeout_for_clip_len(body.len()),
+    )
+    .await
+    {
         Ok(text) => (StatusCode::OK, Json(json!({ "text": text }))),
         Err(err) => {
-            tracing::warn!(error = %err, "stt upstream failed");
-            (StatusCode::BAD_GATEWAY, Json(json!({ "error": err })))
+            let message = err.describe(voice_speech::SttProviderId::Xai);
+            tracing::warn!(error = %message, "stt upstream failed");
+            (StatusCode::BAD_GATEWAY, Json(json!({ "error": message })))
         }
     }
 }

@@ -1,5 +1,14 @@
 # ocean-daemon — HTTP Daemon
 
+## Voice STT upstream core (#1783)
+
+`voice_speech.rs` owns typed, sanitized STT provider errors, provider/local-kind
+selection, duration-scaled request timeouts, multipart builders, and the
+injectable-URL `transcribe`/shared `stt_post` path. The production route remains
+xAI-only and supplies `XAI_STT_URL`. Verify with
+`cargo test --locked -p ocean-daemon --bin ocean-daemon voice_speech`.
+
+
 ## Purpose
 
 This crate owns the long-running Ocean HTTP service on `:4780`, including API routes, SSE event streaming, daemon runtime authority, and client-facing turn orchestration.
