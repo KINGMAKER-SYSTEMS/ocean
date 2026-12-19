@@ -1630,6 +1630,27 @@ impl DaemonClient {
         }
     }
 
+    /// Send an operator message into a session's open turn. Returns the
+    /// daemon's `steer_id` on acceptance. Callers fall back to a new turn on
+    /// any error; `Unsupported` means the daemon predates the steer route.
+    #[allow(dead_code, reason = "wired into the chat in a follow-up change")]
+    pub async fn steer_session(&self, session_id: &str, text: &str) -> Result<String, SteerError> {
+        let response = self
+            .http
+            .post(format!(
+                "{}/v1/agent/sessions/{}/steer",
+                self.base, session_id
+            ))
+            .timeout(Duration::from_secs(10))
+            .json(&serde_json::json!({ "text": text }))
+            .send()
+            .await
+            .map_err(|_| SteerError::Transport)?;
+        let status = response.status();
+        let body = response.text().await.map_err(|_| SteerError::Transport)?;
+        classify_steer_response(status, &body)
+    }
+
     pub async fn model_pull_status(&self, job: uuid::Uuid) -> Result<ModelPullStatus, String> {
         self.http
             .get(format!("{}/v1/models/pull/{}", self.base, job.simple()))
@@ -1828,7 +1849,7 @@ impl DaemonClient {
             .trim()
             .to_string();
         if text.is_empty() {
-            Err("no speech heard — try again".into())
+            Err("didn't catch that".into())
         } else {
             Ok(text)
         }
@@ -2205,6 +2226,55 @@ fn parse_sse_data<T: serde::de::DeserializeOwned>(frame: &str) -> Option<T> {
 
 /// Pull the `data:` payload(s) out of one SSE frame and decode the JSON
 /// `AgentTurnEvent`. Ignores `id:`/`event:`/comment lines.
+/// Why a mid-turn steer did not land. Variants carry no daemon text, so
+/// callers can log them without leaking response bodies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code, reason = "wired into the chat in a follow-up change")]
+pub enum SteerError {
+    /// The daemon has no steer route (404), so the message should queue as a
+    /// new turn instead.
+    Unsupported,
+    /// The session has no open turn to receive the message (409).
+    NoActiveTurn,
+    /// The turn's steering inbox is full (429).
+    Full,
+    /// The message exceeds the daemon's steer size limit (413).
+    TooLong,
+    /// The daemon refused the message (400) or answered with another status.
+    Rejected,
+    /// The request never completed, or the daemon's acceptance was unreadable.
+    Transport,
+}
+
+/// Map a steer response to its `steer_id` or a typed refusal. Pure so the
+/// status and body contract is testable without a daemon.
+#[allow(dead_code, reason = "wired into the chat in a follow-up change")]
+fn classify_steer_response(status: reqwest::StatusCode, body: &str) -> Result<String, SteerError> {
+    let json: Option<serde_json::Value> = serde_json::from_str(body).ok();
+    let error = json
+        .as_ref()
+        .and_then(|value| value.get("error"))
+        .and_then(serde_json::Value::as_str);
+    match status {
+        reqwest::StatusCode::ACCEPTED => json
+            .as_ref()
+            .and_then(|value| value.get("steer_id"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .ok_or(SteerError::Transport),
+        reqwest::StatusCode::NOT_FOUND => Err(SteerError::Unsupported),
+        reqwest::StatusCode::CONFLICT if error == Some("no_active_turn") => {
+            Err(SteerError::NoActiveTurn)
+        }
+        reqwest::StatusCode::TOO_MANY_REQUESTS if error == Some("steering_full") => {
+            Err(SteerError::Full)
+        }
+        reqwest::StatusCode::PAYLOAD_TOO_LARGE => Err(SteerError::TooLong),
+        _ => Err(SteerError::Rejected),
+    }
+}
+
 fn status_proves_turn_rejection(status: reqwest::StatusCode) -> bool {
     status.is_client_error() && status != reqwest::StatusCode::REQUEST_TIMEOUT
 }
@@ -2225,6 +2295,90 @@ fn parse_sse_frame(frame: &str) -> Option<AgentTurnEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steer_accepted_returns_the_daemon_steer_id() {
+        let body = r#"{"ok":true,"steer_id":"steer-1"}"#;
+        assert_eq!(
+            classify_steer_response(reqwest::StatusCode::ACCEPTED, body),
+            Ok("steer-1".to_string())
+        );
+    }
+
+    #[test]
+    fn steer_accepted_without_a_usable_id_is_transport() {
+        for body in ["", "not json", r#"{"ok":true}"#, r#"{"steer_id":""}"#] {
+            assert_eq!(
+                classify_steer_response(reqwest::StatusCode::ACCEPTED, body),
+                Err(SteerError::Transport),
+                "body {body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn steer_not_found_is_unsupported_for_an_older_daemon() {
+        assert_eq!(
+            classify_steer_response(reqwest::StatusCode::NOT_FOUND, ""),
+            Err(SteerError::Unsupported)
+        );
+        assert_eq!(
+            classify_steer_response(reqwest::StatusCode::NOT_FOUND, r#"{"error":"x"}"#),
+            Err(SteerError::Unsupported)
+        );
+    }
+
+    #[test]
+    fn steer_conflict_no_active_turn_is_classified() {
+        let body = r#"{"ok":false,"error":"no_active_turn"}"#;
+        assert_eq!(
+            classify_steer_response(reqwest::StatusCode::CONFLICT, body),
+            Err(SteerError::NoActiveTurn)
+        );
+        assert_eq!(
+            classify_steer_response(reqwest::StatusCode::CONFLICT, r#"{"error":"other"}"#),
+            Err(SteerError::Rejected)
+        );
+    }
+
+    #[test]
+    fn steer_too_many_requests_steering_full_is_full() {
+        let body = r#"{"ok":false,"error":"steering_full"}"#;
+        assert_eq!(
+            classify_steer_response(reqwest::StatusCode::TOO_MANY_REQUESTS, body),
+            Err(SteerError::Full)
+        );
+        assert_eq!(
+            classify_steer_response(reqwest::StatusCode::TOO_MANY_REQUESTS, ""),
+            Err(SteerError::Rejected)
+        );
+    }
+
+    #[test]
+    fn steer_payload_too_large_is_too_long() {
+        assert_eq!(
+            classify_steer_response(reqwest::StatusCode::PAYLOAD_TOO_LARGE, ""),
+            Err(SteerError::TooLong)
+        );
+    }
+
+    #[test]
+    fn steer_bad_request_is_rejected() {
+        let body = r#"{"ok":false,"error":"text must not be empty"}"#;
+        assert_eq!(
+            classify_steer_response(reqwest::StatusCode::BAD_REQUEST, body),
+            Err(SteerError::Rejected)
+        );
+    }
+
+    #[tokio::test]
+    async fn steer_unreachable_daemon_is_transport() {
+        let client = DaemonClient::new("http://127.0.0.1:1").expect("client");
+        assert_eq!(
+            client.steer_session("session-1", "use tabs").await,
+            Err(SteerError::Transport)
+        );
+    }
 
     #[test]
     fn room_url_rejects_empty_whitespace_and_dot_segments() {

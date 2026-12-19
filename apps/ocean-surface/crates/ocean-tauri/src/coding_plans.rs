@@ -214,6 +214,38 @@ mod tests {
     }
 
     #[test]
+    fn parse_accepts_a_64_byte_alphabet_id_and_refuses_off_alphabet_ids() {
+        // 64 bytes spanning every allowed character: the widest legal id.
+        const ALPHABET: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        assert_eq!(ALPHABET.len(), 64);
+        let route = PlanRoute::parse("login_poll", Some(ALPHABET), Some(ALPHABET)).unwrap();
+        assert_eq!(
+            route,
+            PlanRoute::LoginPoll {
+                provider: ALPHABET.to_string(),
+                attempt: ALPHABET.to_string()
+            }
+        );
+        assert_eq!(route.method(), Method::Get);
+        assert_eq!(
+            route.path(),
+            format!("/v1/auth/providers/{ALPHABET}/login/{ALPHABET}")
+        );
+
+        let overlong = format!("{ALPHABET}x");
+        for bad in ["", "a/b", ".", "..", "a%2Fb", "a b", "é", overlong.as_str()] {
+            assert!(
+                PlanRoute::parse("login_start", Some(bad), None).is_err(),
+                "accepted provider {bad:?}"
+            );
+            assert!(
+                PlanRoute::parse("login_poll", Some("claude"), Some(bad)).is_err(),
+                "accepted attempt {bad:?}"
+            );
+        }
+    }
+
+    #[test]
     fn coding_plan_requests_carry_the_operator_key_and_nothing_page_supplied() {
         let dir = tempfile::tempdir().unwrap();
         let key = key_file(dir.path(), 0o600);
