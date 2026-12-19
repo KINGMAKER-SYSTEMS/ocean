@@ -1761,4 +1761,60 @@ mod tests {
             "expected the seed to change the winner, got one winner across 64 seeds"
         );
     }
+
+    // ---- accessors: evidence_config, proposal_count, proposer_of -------------
+
+    // NetWeight is the legacy rule and carries no evidence policy; the
+    // sequential rule hands back exactly the config it was built with.
+    #[test]
+    fn evidence_config_is_none_for_net_weight_and_some_for_sequential() {
+        let net = QuorumRule::NetWeight {
+            cutoff: 3.0,
+            margin: 1.0,
+        };
+        assert_eq!(net.evidence_config(), None);
+
+        let cfg = SequentialEvidenceConfig::default();
+        assert_eq!(
+            QuorumRule::SequentialEvidence(cfg).evidence_config(),
+            Some(cfg)
+        );
+    }
+
+    // A fresh engine tracks nothing; each distinct proposal id adds one entry,
+    // and re-proposing an already-tracked id is deduped, not a third proposal.
+    #[test]
+    fn proposal_count_tracks_distinct_proposals_only() {
+        let mut eng = QuorumEngine::new(QuorumConfig {
+            rule: QuorumRule::NetWeight {
+                cutoff: 3.0,
+                margin: 1.0,
+            },
+            mark_ttl_ms: 60_000,
+            tie_break_seed: 1,
+        });
+        assert_eq!(eng.proposal_count(), 0);
+
+        let (p1, p2) = (uid(1), uid(2));
+        let (a, b) = (uid(10), uid(11));
+        eng.propose(p1, a, 0);
+        eng.propose(p2, b, 0);
+        assert_eq!(eng.proposal_count(), 2);
+
+        // Re-proposing a tracked id refreshes the stance but adds no entry.
+        eng.propose(p1, a, 1);
+        assert_eq!(eng.proposal_count(), 2);
+    }
+
+    // proposer_of binds a tracked proposal to its original proposer and stays
+    // None for ids the engine has never seen.
+    #[test]
+    fn proposer_of_returns_author_for_tracked_only() {
+        let mut eng = QuorumEngine::with_defaults();
+        let (p1, a) = (uid(1), uid(10));
+        eng.propose(p1, a, 0);
+
+        assert_eq!(eng.proposer_of(p1), Some(a));
+        assert_eq!(eng.proposer_of(uid(99)), None);
+    }
 }
