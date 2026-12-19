@@ -1919,6 +1919,7 @@ pub const NATIVE_SLASH_NAMES: &[&str] = &[
     "/desk",
     "/beam",
     "/models",
+    "/rename",
     "/model",
     "/thinking",
     "/advisor",

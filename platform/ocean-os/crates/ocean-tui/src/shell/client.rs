@@ -1421,6 +1421,13 @@ pub struct SessionConfigResponse {
     pub config_revision: u64,
 }
 
+/// Authoritative title returned by the daemon after `PATCH /v1/agent/sessions/{id}/config`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct SessionTitleResponse {
+    pub session_id: AgentSessionId,
+    pub title: String,
+}
+
 /// The daemon's stated reason in a rejected request's JSON body (`error`),
 /// bounded so a long "valid ids" listing cannot flood the transcript notice.
 fn rejection_reason(body: &str) -> Option<String> {
@@ -1756,13 +1763,15 @@ impl DaemonClient {
             .map_err(|error| error.to_string())
     }
 
-    /// Persist a title on the daemon-owned session.
+    /// Persist a title on the daemon-owned session and return the authoritative
+    /// persisted title (normalized/truncated by the daemon).
     pub async fn set_session_title(
         &self,
         session_id: AgentSessionId,
         title: &str,
-    ) -> Result<(), String> {
-        self.http
+    ) -> Result<SessionTitleResponse, String> {
+        let response = self
+            .http
             .patch(format!(
                 "{}/v1/agent/sessions/{session_id}/config",
                 self.base
@@ -1770,10 +1779,49 @@ impl DaemonClient {
             .json(&SessionTitlePatch { title })
             .send()
             .await
-            .map_err(|error| error.to_string())?
-            .error_for_status()
-            .map_err(|error| error.to_string())?;
-        Ok(())
+            .map_err(|_| "could not reach daemon".to_string())?;
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .map_err(|_| "invalid session title response".to_string())?;
+        if !status.is_success() {
+            return Err(
+                rejection_reason(&body).unwrap_or_else(|| "daemon rejected session title".into())
+            );
+        }
+        let decoded: SessionTitleResponse = serde_json::from_str(&body)
+            .map_err(|_| "invalid session title response".to_string())?;
+        if decoded.session_id != session_id {
+            return Err("daemon returned mismatched session id".into());
+        }
+        if decoded.title.trim().is_empty() {
+            return Err("daemon returned empty session title".into());
+        }
+        Ok(decoded)
+    }
+
+    /// Persist a title once the daemon's session operation lease is idle,
+    /// retrying 409 active-operation conflicts so a rename is not lost.
+    pub async fn set_session_title_when_idle(
+        &self,
+        session_id: AgentSessionId,
+        title: &str,
+        mut on_wait: impl FnMut(),
+    ) -> Result<SessionTitleResponse, String> {
+        let mut announced_wait = false;
+        loop {
+            match self.set_session_title(session_id, title).await {
+                Err(error) if error == SESSION_ACTIVE_OPERATION => {
+                    if !announced_wait {
+                        announced_wait = true;
+                        on_wait();
+                    }
+                    tokio::time::sleep(SESSION_MODEL_RETRY_DELAY).await;
+                }
+                result => return result,
+            }
+        }
     }
 
     /// Persist a model selection on the daemon-owned session and return the
@@ -2322,7 +2370,7 @@ fn parse_sse_frame(frame: &str) -> Option<AgentTurnEvent> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -3395,7 +3443,9 @@ mod tests {
         );
     }
 
-    async fn read_http_request(socket: &mut tokio::net::TcpStream) -> (String, serde_json::Value) {
+    pub(crate) async fn read_http_request(
+        socket: &mut tokio::net::TcpStream,
+    ) -> (String, serde_json::Value) {
         use tokio::io::AsyncReadExt;
 
         let mut buf = Vec::new();

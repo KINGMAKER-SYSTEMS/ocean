@@ -283,10 +283,14 @@ pub enum Action {
     /// the daemon's session-config authority when a session is bound.
     SetModel(String),
     SetSessionTitle(String),
+    SessionTitleWaiting {
+        session_id: AgentSessionId,
+        generation: u64,
+    },
     SessionTitleResolved {
         session_id: AgentSessionId,
-        title: String,
-        result: Result<(), String>,
+        generation: u64,
+        result: Result<crate::shell::client::SessionTitleResponse, String>,
     },
     /// Authoritative completion of a session model GET/PATCH. Generation guards
     /// prevent a late load or save from overwriting a newer selection/session.
@@ -432,12 +436,20 @@ pub enum Action {
     },
     /// Blocking session discovery for the startup resume picker completed.
     /// `workspace_root` and `include_all` discard a late result from an
-    /// earlier root or show-all toggle. `fell_back_global` is set when the
+    /// earlier root or show-all toggle; `title_epoch` reconciles titles
+    /// confirmed after the scan started. `fell_back_global` is set when the
     /// list is recent sessions outside the current workspace.
     ResumeSessionsLoaded {
         workspace_root: String,
         include_all: bool,
+        title_epoch: u64,
         fell_back_global: bool,
+        sessions: Vec<crate::shell::sessions::Session>,
+    },
+    /// Blocking session discovery for the left session rail completed.
+    RailSessionsLoaded {
+        generation: u64,
+        title_epoch: u64,
         sessions: Vec<crate::shell::sessions::Session>,
     },
     /// Resume a session natively in the chat: load its transcript from `path`,
