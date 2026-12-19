@@ -9,12 +9,36 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::action::Action;
 
-#[cfg(target_os = "macos")]
+/// Default maximum voice dictation capture duration (5 minutes).
+pub const DEFAULT_MAX_CAPTURE_SECS: u64 = 300;
+/// Hard upper bound for `OCEAN_DICTATION_MAX_SECS` (1 hour) to keep
+/// sample buffers and WAV headers bounded.
+const MAX_CAPTURE_SECS_LIMIT: u64 = 3_600;
+
+#[cfg(any(target_os = "macos", test))]
 const OUTPUT_SAMPLE_RATE: u32 = 16_000;
-#[cfg(target_os = "macos")]
-const MAX_CAPTURE_SECS: u64 = 30;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 const MIN_CAPTURE_MS: u64 = 120;
+#[cfg(any(target_os = "macos", test))]
+const SILENCE_RMS_FLOOR: f32 = 0.002;
+#[cfg(any(target_os = "macos", test))]
+const DIDNT_CATCH_THAT: &str = "didn't catch that";
+
+fn max_capture_secs_from(raw: Option<&str>) -> u64 {
+    match raw.and_then(|value| value.trim().parse::<u64>().ok()) {
+        Some(secs) if secs > 0 => secs.min(MAX_CAPTURE_SECS_LIMIT),
+        _ => DEFAULT_MAX_CAPTURE_SECS,
+    }
+}
+
+/// Effective maximum voice dictation capture duration in seconds, reading
+/// `OCEAN_DICTATION_MAX_SECS` and falling back to [`DEFAULT_MAX_CAPTURE_SECS`]
+/// on unset, invalid, or zero values (and clamping excessive values).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn max_capture_secs() -> u64 {
+    let raw = std::env::var("OCEAN_DICTATION_MAX_SECS").ok();
+    max_capture_secs_from(raw.as_deref())
+}
 
 #[derive(Clone, Copy)]
 enum CaptureCommand {
@@ -104,8 +128,10 @@ fn capture(
         let config: cpal::StreamConfig = supported.into();
         let sample_rate = config.sample_rate.0;
         let channels = usize::from(config.channels.max(1));
-        let max_samples = (sample_rate as usize).saturating_mul(MAX_CAPTURE_SECS as usize);
-        let samples = Arc::new(Mutex::new(Vec::<i16>::with_capacity(max_samples)));
+        let max_secs = max_capture_secs();
+        let max_samples = (sample_rate as usize).saturating_mul(max_secs as usize);
+        let initial_capacity = (sample_rate as usize).saturating_mul(4).min(max_samples);
+        let samples = Arc::new(Mutex::new(Vec::<i16>::with_capacity(initial_capacity)));
         let stream_error = Arc::new(Mutex::new(None::<String>));
         let error_slot = Arc::clone(&stream_error);
         let error_callback = move |error| {
@@ -145,6 +171,7 @@ fn capture(
             .map_err(|error| microphone_error("microphone permission denied", error))?;
         let _ = actions.send(Action::DictationCaptureStarted { id });
 
+        let max_duration = Duration::from_secs(max_secs);
         let started = Instant::now();
         let finish = loop {
             match commands.recv_timeout(Duration::from_millis(25)) {
@@ -152,9 +179,7 @@ fn capture(
                 Ok(CaptureCommand::Cancel) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                     break false;
                 }
-                Err(mpsc::RecvTimeoutError::Timeout)
-                    if started.elapsed() >= Duration::from_secs(MAX_CAPTURE_SECS) =>
-                {
+                Err(mpsc::RecvTimeoutError::Timeout) if started.elapsed() >= max_duration => {
                     break true;
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -167,18 +192,11 @@ fn capture(
         if let Some(error) = stream_error.lock().ok().and_then(|mut slot| slot.take()) {
             return Err(error);
         }
-        if started.elapsed() < Duration::from_millis(MIN_CAPTURE_MS) {
-            return Err("recording too short — speak a little longer".into());
-        }
-
+        let elapsed = started.elapsed();
         let input = samples
             .lock()
             .map_err(|_| "microphone sample buffer failed".to_string())?;
-        let pcm = resample_mono(&input, sample_rate, OUTPUT_SAMPLE_RATE);
-        if pcm.is_empty() {
-            return Err("no microphone audio captured".into());
-        }
-        let wav = pcm16_wav(&pcm, OUTPUT_SAMPLE_RATE)?;
+        let wav = finalize_capture(&input, sample_rate, elapsed, max_secs)?;
         let _ = actions.send(Action::DictationCaptured { id, audio: Ok(wav) });
         Ok(())
     })();
@@ -346,6 +364,45 @@ fn resample_mono(samples: &[i16], input_rate: u32, output_rate: u32) -> Vec<i16>
 }
 
 #[cfg(any(target_os = "macos", test))]
+fn pcm_rms(samples: &[i16]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f64 = samples
+        .iter()
+        .map(|&sample| {
+            let norm = f64::from(sample) / f64::from(i16::MAX);
+            norm * norm
+        })
+        .sum();
+    (sum_sq / samples.len() as f64).sqrt() as f32
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn finalize_capture(
+    samples: &[i16],
+    input_rate: u32,
+    elapsed: std::time::Duration,
+    max_secs: u64,
+) -> Result<Vec<u8>, String> {
+    if elapsed < std::time::Duration::from_millis(MIN_CAPTURE_MS) {
+        return Err(DIDNT_CATCH_THAT.into());
+    }
+    let max_samples = (input_rate as usize).saturating_mul(max_secs as usize);
+    let bounded = if samples.len() > max_samples {
+        &samples[..max_samples]
+    } else {
+        samples
+    };
+    let pcm = resample_mono(bounded, input_rate, OUTPUT_SAMPLE_RATE);
+    let rms = pcm_rms(&pcm);
+    if pcm.is_empty() || !rms.is_finite() || rms < SILENCE_RMS_FLOOR {
+        return Err(DIDNT_CATCH_THAT.into());
+    }
+    pcm16_wav(&pcm, OUTPUT_SAMPLE_RATE)
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn pcm16_wav(samples: &[i16], sample_rate: u32) -> Result<Vec<u8>, String> {
     let data_len = samples
         .len()
@@ -407,6 +464,133 @@ mod tests {
         assert_eq!(&wav[36..40], b"data");
         assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()), 6);
         assert_eq!(wav.len(), 50);
+    }
+
+    #[test]
+    fn max_capture_secs_defaults_overrides_and_clamps() {
+        assert_eq!(DEFAULT_MAX_CAPTURE_SECS, 300);
+        assert_eq!(max_capture_secs_from(None), DEFAULT_MAX_CAPTURE_SECS);
+        assert_eq!(max_capture_secs_from(Some("")), DEFAULT_MAX_CAPTURE_SECS);
+        assert_eq!(max_capture_secs_from(Some("   ")), DEFAULT_MAX_CAPTURE_SECS);
+        assert_eq!(max_capture_secs_from(Some("0")), DEFAULT_MAX_CAPTURE_SECS);
+        assert_eq!(max_capture_secs_from(Some("-10")), DEFAULT_MAX_CAPTURE_SECS);
+        assert_eq!(max_capture_secs_from(Some("abc")), DEFAULT_MAX_CAPTURE_SECS);
+        assert_eq!(
+            max_capture_secs_from(Some("99999999999999999999999999")),
+            DEFAULT_MAX_CAPTURE_SECS
+        );
+        assert_eq!(max_capture_secs_from(Some("1")), 1);
+        assert_eq!(max_capture_secs_from(Some("60")), 60);
+        assert_eq!(max_capture_secs_from(Some(" 450 ")), 450);
+        assert_eq!(
+            max_capture_secs_from(Some("100000")),
+            MAX_CAPTURE_SECS_LIMIT
+        );
+    }
+
+    #[test]
+    fn finalize_capture_retains_60s_and_300s_cap_hits_as_16k_wav() {
+        use std::time::Duration;
+
+        // 60s capture at 48 kHz resamples to a full 60s 16 kHz mono WAV.
+        let speech_60s_48k: Vec<i16> = (0..(48_000 * 60))
+            .map(|i| if i % 64 < 32 { 3_000 } else { -3_000 })
+            .collect();
+        let wav_60s = finalize_capture(
+            &speech_60s_48k,
+            48_000,
+            Duration::from_secs(60),
+            DEFAULT_MAX_CAPTURE_SECS,
+        )
+        .expect("60s capture should encode into a WAV");
+        let expected_60s_data = 60u32 * OUTPUT_SAMPLE_RATE * 2;
+        assert_eq!(&wav_60s[0..4], b"RIFF");
+        assert_eq!(&wav_60s[8..12], b"WAVE");
+        assert_eq!(
+            u32::from_le_bytes(wav_60s[24..28].try_into().unwrap()),
+            OUTPUT_SAMPLE_RATE
+        );
+        assert_eq!(
+            u32::from_le_bytes(wav_60s[40..44].try_into().unwrap()),
+            expected_60s_data
+        );
+        assert_eq!(wav_60s.len(), 44 + expected_60s_data as usize);
+
+        // Full 300s cap hit preserves the full 5-minute capture.
+        let speech_300s_16k: Vec<i16> = (0..(16_000 * 300))
+            .map(|i| if i % 32 < 16 { 2_500 } else { -2_500 })
+            .collect();
+        let wav_300s = finalize_capture(
+            &speech_300s_16k,
+            16_000,
+            Duration::from_secs(300),
+            DEFAULT_MAX_CAPTURE_SECS,
+        )
+        .expect("300s cap hit should retain audio");
+        let expected_300s_data = 300u32 * OUTPUT_SAMPLE_RATE * 2;
+        assert_eq!(
+            u32::from_le_bytes(wav_300s[40..44].try_into().unwrap()),
+            expected_300s_data
+        );
+        assert_eq!(wav_300s.len(), 44 + expected_300s_data as usize);
+    }
+
+    #[test]
+    fn finalize_capture_truncates_oversized_buffer_to_cap_without_discarding() {
+        use std::time::Duration;
+
+        // 5 seconds of audible samples with a 3-second cap keeps the first 3 seconds.
+        let speech_5s: Vec<i16> = (0..(16_000 * 5))
+            .map(|i| if i % 32 < 16 { 4_000 } else { -4_000 })
+            .collect();
+        let wav = finalize_capture(&speech_5s, 16_000, Duration::from_secs(5), 3)
+            .expect("cap truncation should preserve capped audio");
+        let expected_data = 3u32 * OUTPUT_SAMPLE_RATE * 2;
+        assert_eq!(
+            u32::from_le_bytes(wav[40..44].try_into().unwrap()),
+            expected_data
+        );
+        assert_eq!(wav.len(), 44 + expected_data as usize);
+    }
+
+    #[test]
+    fn finalize_capture_rejects_too_short_empty_and_silent_audio() {
+        use std::time::Duration;
+
+        let audible = vec![4_000i16; 16_000];
+        assert_eq!(
+            finalize_capture(&audible, 16_000, Duration::from_millis(0), 300),
+            Err("didn't catch that".into())
+        );
+        assert_eq!(
+            finalize_capture(
+                &audible,
+                16_000,
+                Duration::from_millis(MIN_CAPTURE_MS - 1),
+                300,
+            ),
+            Err("didn't catch that".into())
+        );
+
+        assert_eq!(
+            finalize_capture(&[], 16_000, Duration::from_secs(1), 300),
+            Err("didn't catch that".into())
+        );
+
+        let zeros = vec![0i16; 16_000];
+        assert_eq!(
+            finalize_capture(&zeros, 16_000, Duration::from_secs(1), 300),
+            Err("didn't catch that".into())
+        );
+
+        // Near-silent noise floor (~-70 dB) is rejected as silence.
+        let near_silent: Vec<i16> = (0..16_000)
+            .map(|i| if i & 1 == 0 { 10 } else { -10 })
+            .collect();
+        assert_eq!(
+            finalize_capture(&near_silent, 16_000, Duration::from_secs(1), 300),
+            Err("didn't catch that".into())
+        );
     }
 
     #[cfg(target_os = "macos")]

@@ -13,6 +13,8 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use ocean_core::is_interactive_session;
+
 #[derive(Clone, Debug)]
 pub struct Session {
     pub id: String,
@@ -27,6 +29,10 @@ pub struct Session {
     /// Client surface that created/drove the session (e.g. `"tui"`, `"factory"`).
     /// `None` means the file was written before the field existed.
     pub client_type: Option<String>,
+    /// Real user entries (`is_real_message`) in the persisted transcript.
+    /// Legacy records without `client_type` count as interactive only when
+    /// this reaches 2 (shared `ocean_core::is_interactive_session` rule).
+    pub user_messages: usize,
     pub mtime: u64, // unix seconds
     pub path: PathBuf,
 }
@@ -61,6 +67,22 @@ fn is_real_message(s: &str) -> bool {
     !NOISE.iter().any(|n| t.starts_with(n))
 }
 
+/// Count the persisted user entries whose cleaned text is a real operator
+/// message; the shared interactive-session rule uses this for legacy records
+/// with no `client_type`.
+fn count_real_user_messages(v: &serde_json::Value) -> usize {
+    v.get("messages")
+        .and_then(|m| m.as_array())
+        .map(|messages| {
+            messages
+                .iter()
+                .filter(|m| json_str(m, "role") == Some("user"))
+                .filter(|m| is_real_message(&message_text(m)))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
 fn trim_title(s: &str) -> String {
     let s = s.trim().replace('\n', " ");
     if s.chars().count() > 60 {
@@ -70,27 +92,6 @@ fn trim_title(s: &str) -> String {
     }
 }
 
-/// Allow-list of human-facing client types (`ocean_agent::system_prompt::surface_flag`)
-/// plus legacy records written before `client_type` existed (`None`).
-/// Every other client string (workers, subagents, unknown names, empty string) is hidden.
-pub fn is_interactive_client(client_type: Option<&str>) -> bool {
-    matches!(
-        client_type,
-        None | Some(
-            "tui"
-                | "surface-web"
-                | "surface-tauri"
-                | "surface-extension"
-                | "surface-mobile"
-                | "surface-canvas"
-                | "surface-slack"
-                | "cli"
-                | "leo-voice"
-                | "acp-zed"
-        )
-    )
-}
-
 fn discover_ocean(root: &Path, out: &mut Vec<Session>) {
     discover_in(root, &sessions_dir(), out);
 }
@@ -98,7 +99,11 @@ fn discover_ocean(root: &Path, out: &mut Vec<Session>) {
 fn discover_in(root: &Path, base: &Path, out: &mut Vec<Session>) {
     walk_ocean_sessions(base, |session| {
         if let Some(session) = session_under_root(root, session) {
-            if is_interactive_client(session.client_type.as_deref()) {
+            if is_interactive_session(
+                session.client_type.as_deref(),
+                session.user_messages,
+                &session.cwd.to_string_lossy(),
+            ) {
                 out.push(session);
             }
         }
@@ -167,6 +172,7 @@ fn parse_ocean_session(path: &Path, v: &serde_json::Value) -> Option<Session> {
         worktree,
         branch: json_str(v, "git_branch").map(str::to_string),
         client_type: json_str(v, "client_type").map(str::to_string),
+        user_messages: count_real_user_messages(v),
         mtime,
         path: path.to_path_buf(),
     })
@@ -268,7 +274,13 @@ pub(crate) fn discover_for_resume_in(
         if uuid::Uuid::parse_str(&session.id).is_err() {
             return;
         }
-        if !include_all && !is_interactive_client(session.client_type.as_deref()) {
+        if !include_all
+            && !is_interactive_session(
+                session.client_type.as_deref(),
+                session.user_messages,
+                &session.cwd.to_string_lossy(),
+            )
+        {
             return;
         }
         if let Some(worktree) = worktree_label(root, &session.cwd) {
@@ -366,11 +378,12 @@ fn resolve_in(base: &Path, query: &str) -> Result<Session, String> {
     }
 }
 
-/// Newest interactive TUI session for `root`.
+/// Newest interactive session for `root`.
 ///
-/// Only records whose `client_type` is exactly `"tui"` qualify. The newest
-/// match whose `workspace_root` (else `cwd`) falls under `root` wins; when
-/// none do, the newest `tui` session anywhere in the store is returned.
+/// Records qualify through the shared `ocean_core::is_interactive_session`
+/// rule. The newest match whose `workspace_root` (else `cwd`) falls under
+/// `root` wins; when none do, the newest interactive session anywhere in the
+/// store is returned.
 /// Order is `updated_ms` (file mtime in milliseconds when that field is
 /// absent), then session id, then path.
 pub fn latest_interactive(root: &Path) -> Option<Session> {
@@ -418,9 +431,6 @@ fn latest_interactive_in(base: &Path, root: &Path) -> Option<Session> {
             let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
                 continue;
             };
-            if json_str(&value, "client_type") != Some("tui") {
-                continue;
-            }
             let Some(session_root) = json_str(&value, "workspace_root")
                 .or_else(|| json_str(&value, "cwd"))
                 .map(PathBuf::from)
@@ -430,6 +440,13 @@ fn latest_interactive_in(base: &Path, root: &Path) -> Option<Session> {
             let Some(session) = ocean_session_from_value(&session_root, &path, &value) else {
                 continue;
             };
+            if !is_interactive_session(
+                session.client_type.as_deref(),
+                session.user_messages,
+                &session.cwd.to_string_lossy(),
+            ) {
+                continue;
+            }
             let updated_ms = value
                 .get("updated_ms")
                 .and_then(|ms| ms.as_u64())
@@ -878,10 +895,10 @@ mod tests {
             "provider": "fake",
             "workspace_root": workspace,
             "cwd": workspace,
-            "messages": [{
-                "role": "user",
-                "content": [{ "type": "text", "text": title }]
-            }]
+            "messages": [
+                {"role": "user", "content": [{ "type": "text", "text": title }]},
+                {"role": "user", "content": [{ "type": "text", "text": "follow-up" }]}
+            ]
         });
         fs::write(
             base.join("bucket").join(file),
@@ -1078,11 +1095,8 @@ mod tests {
             "agentsworld/worker",
             "ocean-subagent",
             "ocean-daemon-restart",
-            "cli",
-            "surface-web",
-            "surface-tauri",
             "room",
-            "acp-zed",
+            "",
         ]
         .into_iter()
         .enumerate()
@@ -1126,19 +1140,56 @@ mod tests {
     }
 
     #[test]
-    fn resolver_latest_interactive_returns_none_without_a_tui_session() {
+    fn resolver_latest_interactive_accepts_every_allow_listed_surface() {
+        let base = resolver_fixture("latest-allow");
+        let root = base.join("project");
+        for (index, kind) in [
+            "cli",
+            "surface-web",
+            "surface-tauri",
+            "surface-extension",
+            "surface-mobile",
+            "surface-canvas",
+            "surface-slack",
+            "leo-voice",
+            "acp-zed",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            write_client_session(
+                &base,
+                &format!("allowed-{index}.json"),
+                &format!("allowed-{index}"),
+                Some(1_000 + index as u64),
+                Some(&root),
+                Some(&root),
+                Some(kind),
+                kind,
+            );
+        }
+        // Each allow-listed surface qualifies; the newest stamp wins.
+        let resolved = latest_interactive_in(&base, &root).expect("allow-listed surfaces");
+        assert_eq!(resolved.id, "allowed-8");
+        assert_eq!(resolved.client_type.as_deref(), Some("acp-zed"));
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn resolver_latest_interactive_returns_none_without_an_interactive_session() {
         let base = resolver_fixture("latest-none");
         let root = base.join("project");
         write_client_session(
             &base,
-            "cli.json",
-            "cli-only",
+            "factory.json",
+            "factory-only",
             Some(5_000),
             Some(&root),
             Some(&root),
-            Some("cli"),
-            "cli only",
+            Some("factory"),
+            "factory only",
         );
+        // Legacy record with a single real user message stays headless.
         write_client_session(
             &base,
             "legacy.json",
@@ -1653,8 +1704,12 @@ mod tests {
     }
 
     #[test]
-    fn is_interactive_client_allow_lists_human_surfaces_and_legacy_none() {
-        assert!(is_interactive_client(None));
+    fn is_interactive_session_allow_lists_human_surfaces_and_counts_legacy_user_messages() {
+        // Legacy records (no client_type) are interactive only with 2+ real
+        // user messages (0/1 stay headless).
+        assert!(!is_interactive_session(None, 0, "/tmp/project"));
+        assert!(!is_interactive_session(None, 1, "/tmp/project"));
+        assert!(is_interactive_session(None, 2, "/tmp/project"));
         for client in [
             "tui",
             "surface-web",
@@ -1668,7 +1723,7 @@ mod tests {
             "acp-zed",
         ] {
             assert!(
-                is_interactive_client(Some(client)),
+                is_interactive_session(Some(client), 0, "/tmp/project"),
                 "expected interactive client {client:?} to be allowed"
             );
         }
@@ -1683,10 +1738,85 @@ mod tests {
             "",
         ] {
             assert!(
-                !is_interactive_client(Some(client)),
+                !is_interactive_session(Some(client), 2, "/tmp/project"),
                 "expected non-interactive client {client:?} to be hidden"
             );
         }
+    }
+
+    #[test]
+    fn is_interactive_session_rejects_factory_worktree_cwd_regardless_of_client() {
+        // factory cwd with an allow-listed client and a full transcript.
+        assert!(!is_interactive_session(
+            Some("tui"),
+            3,
+            "/Users/ada/factory/worktrees/ocean/1712"
+        ));
+        // ... and with a legacy None client.
+        assert!(!is_interactive_session(
+            None,
+            3,
+            "/Users/ada/factory/worktrees/ocean/1712"
+        ));
+        // Only the exact `factory/worktrees` component pair matches; look-alikes
+        // outside it stay interactive.
+        assert!(is_interactive_session(
+            Some("tui"),
+            3,
+            "/Users/ada/myfactory/worktrees/ocean"
+        ));
+        assert!(is_interactive_session(
+            Some("tui"),
+            3,
+            "/Users/ada/factoryx/worktrees/ocean"
+        ));
+        assert!(is_interactive_session(
+            Some("tui"),
+            3,
+            "/Users/ada/factory/other/ocean"
+        ));
+    }
+
+    #[test]
+    fn ocean_session_carries_real_user_message_count() {
+        let path = Path::new("/tmp/s.json");
+        let counted = json!({
+            "id": "s-count",
+            "workspace_root": "/tmp/project",
+            "messages": [
+                {"role": "user", "content": "[TUI] first real question"},
+                {"role": "assistant", "content": "answer"},
+                {"role": "user", "content": "<system>injected</system>"},
+                {"role": "user", "content": ""},
+                {"role": "user", "content": [{"type": "text", "text": "second real question"}]},
+                {"role": "assistant", "content": "answer 2"}
+            ]
+        });
+        let s = parse_ocean_session(path, &counted).expect("valid session");
+        assert_eq!(s.user_messages, 2);
+        assert!(is_interactive_session(
+            s.client_type.as_deref(),
+            s.user_messages,
+            &s.cwd.to_string_lossy()
+        ));
+
+        let one = json!({
+            "id": "s-one",
+            "workspace_root": "/tmp/project",
+            "client_type": "factory",
+            "messages": [{"role": "user", "content": "only prompt"}]
+        });
+        let s = parse_ocean_session(path, &one).expect("valid session");
+        assert_eq!(s.user_messages, 1);
+
+        let none = json!({"id": "s-none", "workspace_root": "/tmp/project", "messages": []});
+        let s = parse_ocean_session(path, &none).expect("valid session");
+        assert_eq!(s.user_messages, 0);
+        assert!(!is_interactive_session(
+            s.client_type.as_deref(),
+            s.user_messages,
+            &s.cwd.to_string_lossy()
+        ));
     }
 
     #[test]
@@ -1778,7 +1908,8 @@ mod tests {
             .expect("write session");
         };
 
-        // Legacy session without client_type (older mtime).
+        // Legacy session without client_type (older mtime). Two real user
+        // messages keep it interactive under the shared rule.
         write_raw(
             "legacy.json",
             json!({
@@ -1786,7 +1917,10 @@ mod tests {
                 "updated_ms": 1_000_000u64,
                 "workspace_root": workspace,
                 "title": "Legacy session",
-                "messages": []
+                "messages": [
+                    {"role": "user", "content": "first question"},
+                    {"role": "user", "content": "second question"}
+                ]
             }),
         );
         // Interactive tui session (newer mtime).
@@ -1876,6 +2010,7 @@ mod tests {
         let id_subagent = "10000000-0000-4000-8000-000000000006";
         let id_restart = "10000000-0000-4000-8000-000000000007";
         let id_other_tui = "10000000-0000-4000-8000-000000000008";
+        let id_factory_worktree = "10000000-0000-4000-8000-000000000009";
 
         write_raw(
             "legacy.json",
@@ -1884,7 +2019,10 @@ mod tests {
                 "updated_ms": 1_000_000u64,
                 "workspace_root": &root,
                 "title": "Legacy in-root",
-                "messages": []
+                "messages": [
+                    {"role": "user", "content": "first question"},
+                    {"role": "user", "content": "second question"}
+                ]
             }),
         );
         write_raw(
@@ -1954,6 +2092,21 @@ mod tests {
             }),
         );
         write_raw(
+            "factory-worktree.json",
+            json!({
+                "id": id_factory_worktree,
+                "updated_ms": 8_500_000u64,
+                "client_type": "tui",
+                "cwd": "/Users/ada/factory/worktrees/ocean/1712",
+                "workspace_root": &other_workspace,
+                "title": "Agent worktree tui session",
+                "messages": [
+                    {"role": "user", "content": "first"},
+                    {"role": "user", "content": "second"}
+                ]
+            }),
+        );
+        write_raw(
             "bad-id.json",
             json!({
                 "id": "not-a-uuid",
@@ -1980,10 +2133,14 @@ mod tests {
         assert!(!interactive.fell_back_global);
         let interactive_ids: Vec<&str> =
             interactive.sessions.iter().map(|s| s.id.as_str()).collect();
+        // The factory-worktree tui session (2 real user messages) is headless
+        // by cwd, so only the tui and legacy in-root sessions remain.
         assert_eq!(interactive_ids, vec![id_tui, id_legacy]);
         assert_eq!(interactive.sessions[0].worktree, "trees/feature");
         assert_eq!(interactive.sessions[1].worktree, "main");
 
+        // `include_all` bypasses the interactive filter but not the cwd rule:
+        // the factory-worktree session stays headless and out of this list.
         let all = discover_for_resume_in(&root, &base, true);
         assert!(!all.fell_back_global);
         let all_ids: Vec<&str> = all.sessions.iter().map(|s| s.id.as_str()).collect();
@@ -2138,6 +2295,7 @@ mod tests {
             worktree: "main".to_string(),
             branch: Some("feat/resume".to_string()),
             client_type: Some("tui".to_string()),
+            user_messages: 2,
             mtime: 1_700_000_000,
             path: PathBuf::from("/tmp/session.json"),
         };
