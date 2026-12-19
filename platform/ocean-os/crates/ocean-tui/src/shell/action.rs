@@ -442,6 +442,19 @@ pub enum Action {
         permission_id: ocean_core::PermissionId,
         allow: bool,
     },
+    /// The operator answered a confirm. App posts `/v1/component/event` and
+    /// reports [`Action::ComponentConfirmResult`].
+    ComponentConfirm {
+        component_id: String,
+        confirmed: bool,
+    },
+    /// `Ok` means the daemon accepted the confirm event. `Err` carries the
+    /// failure string.
+    ComponentConfirmResult {
+        component_id: String,
+        confirmed: bool,
+        result: Result<(), String>,
+    },
     /// `/board <room-key>` — open a persistent room's Kanban board projection
     /// in the center surface. `None` re-enters the last opened board.
     OpenBoard {
