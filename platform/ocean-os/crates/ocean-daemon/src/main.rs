@@ -9456,25 +9456,23 @@ where
     ))
 }
 
-/// Transcribe raw audio bytes via xAI STT (voice phase 4). The daemon holds
-/// the xAI key; the surface proxy forwards `/api/stt` here so the browser
-/// never touches the provider credential.
+/// Transcribe raw audio bytes via xAI STT (voice phase 4), falling back to
+/// OpenAI transcription when xAI has no credential or fails with a transport
+/// error or 5xx (#1718). The daemon holds both keys; the surface proxy
+/// forwards `/api/stt` here so the browser never touches a provider
+/// credential. The OpenAI key is the dedicated voice credential, never the
+/// agent `openai` provider block.
 async fn voice_stt(
     State(_state): State<AppState>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> (StatusCode, Json<Value>) {
-    let key = match ocean_providers::resolve_xai_api_key() {
-        Some(k) => k,
-        None => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({
-                    "error": "no xAI credential configured (XAI_API_KEY / auth.json xai block)"
-                })),
-            );
-        }
-    };
+    let xai_key = ocean_providers::resolve_xai_api_key();
+    let openai_key = ocean_providers::resolve_openai_realtime_api_key();
+    if xai_key.is_none() && openai_key.is_none() {
+        let (status, payload) = voice_speech::stt_response(voice_speech::SttOutcome::NoCredential);
+        return (status, Json(payload));
+    }
 
     if body.is_empty() {
         return (
@@ -9488,13 +9486,16 @@ async fn voice_stt(
             .get(header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok()),
     );
-    match voice_speech::transcribe(&key, &body, audio_format).await {
-        Ok(text) => (StatusCode::OK, Json(json!({ "text": text }))),
-        Err(err) => {
-            tracing::warn!(error = %err, "stt upstream failed");
-            (StatusCode::BAD_GATEWAY, Json(json!({ "error": err })))
-        }
-    }
+    let audio: &[u8] = &body;
+    let outcome = voice_speech::transcribe_with_fallback(
+        xai_key,
+        openai_key,
+        move |key| async move { voice_speech::transcribe(&key, audio, audio_format).await },
+        move |key| async move { voice_speech::transcribe_openai(&key, audio, audio_format).await },
+    )
+    .await;
+    let (status, payload) = voice_speech::stt_response(outcome);
+    (status, Json(payload))
 }
 
 /// Synthesize text to speech via xAI TTS (voice phase 4). The daemon holds

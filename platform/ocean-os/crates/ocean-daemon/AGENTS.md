@@ -543,6 +543,16 @@ target.
   The route carries a route-specific `DefaultBodyLimit` of
   `voice_speech::MAX_STT_AUDIO_BYTES` (12 MiB) so a 5-minute 16 kHz mono WAV
   (~9.6 MB) is accepted; larger bodies return `413 Payload Too Large`.
+- `POST /v1/voice/stt` tries xAI first and falls back to OpenAI
+  transcription (`whisper-1`, #1718) when no xAI key resolves or xAI fails with
+  a transport error or 5xx; a 4xx or malformed success does not fall back. The
+  OpenAI key comes only from `resolve_openai_realtime_api_key` (never the agent
+  `openai` block). No key at all returns 503 naming both credentials; failures
+  return 502 with each tried provider's error. The response stays
+  `{"text": ...}` and the answering provider is logged. The order lives in
+  `voice_speech::transcribe_with_fallback` with injected upstream calls; verify
+  with `cargo test -p ocean-daemon voice` (request-form tests use a local
+  fixture server, never a real provider).
 - `POST /v1/voice/realtime/client-secret` resolves only the dedicated Realtime
   voice credential (`OCEAN_OPENAI_REALTIME_API_KEY`,
   `OPENAI_REALTIME_API_KEY`, or auth-file `openai-realtime.api_key`). It must
