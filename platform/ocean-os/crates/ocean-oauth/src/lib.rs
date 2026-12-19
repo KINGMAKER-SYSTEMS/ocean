@@ -509,6 +509,34 @@ mod tests {
         (TempDir(dir), auth)
     }
 
+    #[tokio::test]
+    async fn as_backup_account_checks_provider_and_label() {
+        use super::OAuthProvider;
+
+        let (_dir, path) = fresh();
+        let plan = super::begin(OAuthProvider::ChatGptPlan, Some(path.clone()))
+            .await
+            .unwrap();
+        let error = plan.as_backup_account("work").err().expect("plan refused");
+        assert!(error.to_string().contains("does not take backup accounts"));
+
+        let too_long = "a".repeat(33);
+        for label in ["", "has space", &too_long, ocean_providers::PRIMARY_ACCOUNT] {
+            let session = super::begin(OAuthProvider::Claude, Some(path.clone()))
+                .await
+                .unwrap();
+            let error = session.as_backup_account(label).err().expect("bad label");
+            assert_eq!(error.to_string(), "invalid account label", "{label:?}");
+        }
+
+        let session = super::begin(OAuthProvider::Claude, Some(path))
+            .await
+            .unwrap()
+            .as_backup_account("work-2")
+            .unwrap();
+        assert_eq!(session.account.as_deref(), Some("work-2"));
+    }
+
     #[cfg(unix)]
     fn mode_is_0600(path: &std::path::Path) -> bool {
         use std::os::unix::fs::PermissionsExt;
