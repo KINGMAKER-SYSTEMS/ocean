@@ -702,6 +702,26 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_collapses_gemini_helium_efforts_without_the_4() {
+        // The helium ids carry no `-4-`; they still collapse to one route
+        // whose default is the highest standard effort (high, not xhigh).
+        let listed = [
+            ("gemini-helium-low", "Gemini Helium (Low)"),
+            ("gemini-helium-medium", "Gemini Helium (Medium)"),
+            ("gemini-helium-high", "Gemini Helium (High)"),
+            ("gemini-helium-xhigh", "Gemini Helium (XHigh)"),
+        ]
+        .map(|(id, label)| (id.to_owned(), label.to_owned()))
+        .to_vec();
+        let routes = collapse_antigravity_efforts(listed);
+        assert_eq!(routes.len(), 1);
+        let route = &routes[0];
+        assert_eq!(route.id, "antigravity/gemini-helium-high");
+        assert_eq!(route.provider, "antigravity");
+        assert_eq!(route.effort_levels, ["low", "medium", "high", "xhigh"]);
+    }
+
+    #[test]
     fn chatgpt_picker_only_marks_models_listed_for_the_account() {
         let response: OpenAiModelsResponse = serde_json::from_value(json!({
             "models": [

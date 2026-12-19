@@ -540,6 +540,9 @@ target.
   historical WebM multipart metadata; `audio/wav`/`audio/x-wav`/`audio/wave`
   selects bounded native WAV metadata for TUI dictation. Unknown content types
   fail soft to WebM for wire compatibility; no client receives the xAI key.
+  The route carries a route-specific `DefaultBodyLimit` of
+  `voice_speech::MAX_STT_AUDIO_BYTES` (12 MiB) so a 5-minute 16 kHz mono WAV
+  (~9.6 MB) is accepted; larger bodies return `413 Payload Too Large`.
 - `POST /v1/voice/realtime/client-secret` resolves only the dedicated Realtime
   voice credential (`OCEAN_OPENAI_REALTIME_API_KEY`,
   `OPENAI_REALTIME_API_KEY`, or auth-file `openai-realtime.api_key`). It must

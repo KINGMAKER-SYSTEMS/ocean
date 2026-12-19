@@ -111,6 +111,8 @@ enum Turn {
     ErrorNotice { note: String },
     /// Operator-requested cancellation is control flow, not a turn failure.
     Interrupted,
+    /// Operator interrupted the running turn and sent this prompt next.
+    InterruptedSent(String),
     /// A gated tool waiting on the operator (OCEAN-185). `resolved` is `None`
     /// while waiting, then Some(allowed).
     Permission {
@@ -2114,6 +2116,40 @@ impl ChatComponent {
         }
     }
 
+    /// Drain the composer into an `InterruptAndSend` action, recording history.
+    fn take_interrupt_and_send(&mut self) -> Action {
+        let prompt = self.input.trim().to_string();
+        self.history.push(&prompt);
+        self.reset_history_nav();
+        self.input.clear();
+        self.cursor = None;
+        self.menu_sel = 0;
+        self.mention_sel = 0;
+        self.scroll_back = 0;
+        Action::InterruptAndSend { prompt }
+    }
+
+    /// Record the interrupted-then-sent turn and start the replacement
+    /// submission. Existing queued prompts stay queued and visible.
+    #[allow(dead_code)] // Follow-up App wiring task removes this once App::dispatch calls it.
+    pub fn begin_interrupt_send_submission(&mut self, prompt: String) -> Action {
+        match self.turns.last_mut() {
+            Some(last @ Turn::Interrupted) => *last = Turn::InterruptedSent(prompt.clone()),
+            _ => self.turns.push(Turn::InterruptedSent(prompt.clone())),
+        }
+        self.turns.push(Turn::User(prompt.clone()));
+        self.clear_non_model_queue_pause();
+        self.busy = true;
+        self.scroll_back = 0;
+        self.next_submission_id = self.next_submission_id.wrapping_add(1);
+        let submission_id = self.next_submission_id;
+        self.pending_submission_id = Some(submission_id);
+        Action::SubmitPrompt {
+            submission_id,
+            prompt,
+        }
+    }
+
     fn discard_queued_prompts(&mut self) -> usize {
         let count = self.queued_prompts.len();
         self.queued_prompts.clear();
@@ -3690,11 +3726,21 @@ impl Component for ChatComponent {
                 _ => {}
             }
         }
-        if matches!(key.code, KeyCode::Esc) && self.busy {
-            return Some(Action::InterruptTurn);
-        }
         match (key.code, key.modifiers) {
+            // Interrupt-and-send: Ctrl+Enter, with Esc as the fallback for
+            // terminals that cannot send Ctrl+Enter.
+            (KeyCode::Enter, m)
+                if self.busy
+                    && m.contains(KeyModifiers::CONTROL)
+                    && !self.input.trim().is_empty() =>
+            {
+                Some(self.take_interrupt_and_send())
+            }
+            (KeyCode::Esc, _) if self.busy && !self.input.trim().is_empty() => {
+                Some(self.take_interrupt_and_send())
+            }
             (KeyCode::Esc, _) if self.busy => Some(Action::InterruptTurn),
+            (KeyCode::Enter, m) if self.busy && m.contains(KeyModifiers::CONTROL) => None,
             (KeyCode::PageUp, _) => {
                 self.scroll_back += 10;
                 None
@@ -4053,7 +4099,10 @@ impl Component for ChatComponent {
             _ => {}
         }
 
-        if matches!(action, Action::InterruptTurn) {
+        if matches!(
+            action,
+            Action::InterruptTurn | Action::InterruptAndSend { .. }
+        ) {
             // A stop request is an operator control barrier. App creates the
             // model-change barrier directly so it can retain the exact
             // generation that a later successful save is allowed to release.
@@ -5140,6 +5189,16 @@ impl Component for ChatComponent {
                         .fg(theme::COMMENT)
                         .add_modifier(Modifier::DIM),
                 ))),
+                Turn::InterruptedSent(prompt) => {
+                    let sane = sanitize_line(prompt);
+                    let line = format!("  {} interrupted — sent: {}", g("⏹", "[]"), sane);
+                    lines.push(Line::from(Span::styled(
+                        clamp_line(&line, (body.width as usize).saturating_sub(2)),
+                        Style::default()
+                            .fg(theme::COMMENT)
+                            .add_modifier(Modifier::DIM),
+                    )));
+                }
             }
             // Grouped tool bursts own their spacing: a closed burst already
             // emitted one parent row + separator; an open burst keeps its nested
@@ -9652,5 +9711,161 @@ mod tests {
         assert_eq!(unique.len(), colors.len());
         // Index zero is never the background black used for unmarked cells.
         assert_ne!(link_mask_color(0), Color::Rgb(0, 0, 0));
+    }
+
+    // ── interrupt-and-send ────────────────────────────────────────────────────
+
+    fn busy_chat_with(input: &str) -> ChatComponent {
+        ChatComponent {
+            busy: true,
+            input: input.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn busy_ctrl_enter_and_esc_with_text_interrupt_and_send() {
+        let ctrl_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL);
+        for event in [ctrl_enter, key(KeyCode::Esc)] {
+            let mut chat = busy_chat_with("  do the other thing  ");
+            chat.cursor = Some(3);
+            chat.scroll_back = 7;
+            let action = chat.handle_key(event);
+            assert!(
+                matches!(&action, Some(Action::InterruptAndSend { prompt }) if prompt == "do the other thing"),
+                "got {action:?}"
+            );
+            assert!(chat.input.is_empty());
+            assert_eq!(chat.cursor, None);
+            assert_eq!(chat.scroll_back, 0);
+            assert_eq!(chat.menu_sel, 0);
+            assert_eq!(chat.mention_sel, 0);
+            assert_eq!(
+                chat.history.entries().last().map(String::as_str),
+                Some("do the other thing")
+            );
+        }
+    }
+
+    #[test]
+    fn busy_esc_with_blank_composer_still_interrupts_and_ctrl_enter_is_inert() {
+        for input in ["", "   "] {
+            let mut chat = busy_chat_with(input);
+            assert!(matches!(
+                chat.handle_key(key(KeyCode::Esc)),
+                Some(Action::InterruptTurn)
+            ));
+            assert!(chat
+                .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL))
+                .is_none());
+            assert_eq!(chat.input, input);
+        }
+    }
+
+    #[test]
+    fn idle_ctrl_enter_submits_like_enter() {
+        let mut chat = chat_with("hello");
+        let action = chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+        assert!(matches!(
+            action,
+            Some(Action::SubmitPrompt { ref prompt, .. }) if prompt == "hello"
+        ));
+        assert!(chat.busy);
+    }
+
+    #[test]
+    fn busy_esc_keeps_palette_mention_and_search_first_claim() {
+        // Slash palette.
+        let mut chat = busy_chat_with("/mo");
+        assert!(chat.handle_key(key(KeyCode::Esc)).is_none());
+        assert!(chat.input.is_empty());
+
+        // Mention picker: Esc drops the sigil and keeps the text.
+        let mut chat = busy_chat_with("look at @");
+        if chat.mention_query().is_some() && !chat.mention_matches().is_empty() {
+            assert!(chat.handle_key(key(KeyCode::Esc)).is_none());
+            assert_eq!(chat.input, "look at ");
+        }
+
+        // Ctrl+R history search.
+        let mut chat = busy_chat_with("draft");
+        chat.handle_key(ctrl('r'));
+        assert!(chat.search.is_some());
+        let action = chat.handle_key(key(KeyCode::Esc));
+        assert!(!matches!(
+            action,
+            Some(Action::InterruptTurn | Action::InterruptAndSend { .. })
+        ));
+        assert!(chat.search.is_none());
+    }
+
+    #[test]
+    fn update_interrupt_and_send_keeps_queued_prompts_paused_and_visible() {
+        let mut chat = busy_chat_with("");
+        chat.queued_prompts.push_back("later".to_string());
+        chat.turns.push(Turn::Queued("later".to_string()));
+        chat.update(&Action::InterruptAndSend {
+            prompt: "now".to_string(),
+        });
+        assert!(chat.queued_prompts_paused);
+        assert_eq!(chat.queued_prompts.len(), 1);
+        assert!(chat
+            .turns
+            .iter()
+            .any(|t| matches!(t, Turn::Queued(text) if text == "later")));
+        // A paused queue is not drained while idle.
+        chat.busy = false;
+        assert!(chat.submit_next_queued_prompt().is_none());
+    }
+
+    #[test]
+    fn begin_interrupt_send_submission_upgrades_marker_and_submits() {
+        let mut chat = ChatComponent::default();
+        chat.queued_prompts.push_back("later".to_string());
+        chat.turns.push(Turn::Queued("later".to_string()));
+        chat.turns.push(Turn::Interrupted);
+        chat.scroll_back = 4;
+        let action = chat.begin_interrupt_send_submission("go\tnow \x1b[31mred".to_string());
+        let Action::SubmitPrompt {
+            submission_id,
+            prompt,
+        } = action
+        else {
+            panic!("expected SubmitPrompt");
+        };
+        assert_eq!(prompt, "go\tnow \x1b[31mred");
+        assert_eq!(chat.pending_submission_id, Some(submission_id));
+        assert!(chat.busy);
+        assert_eq!(chat.scroll_back, 0);
+        assert!(!chat.turns.iter().any(|t| matches!(t, Turn::Interrupted)));
+        assert!(matches!(
+            chat.turns.as_slice(),
+            [Turn::Queued(q), Turn::InterruptedSent(sent), Turn::User(user)]
+                if q == "later" && sent == &prompt && user == &prompt
+        ));
+        assert_eq!(chat.queued_prompts.len(), 1);
+
+        let rendered = render_chat_to_string(&mut chat, 60, 12);
+        assert!(rendered.contains(&format!("{} interrupted — sent: go", g("⏹", "[]"))));
+        assert!(!rendered.contains('\u{1b}'));
+        assert!(!rendered.contains('\t'));
+        assert!(rendered.contains("later"));
+    }
+
+    #[test]
+    fn begin_interrupt_send_submission_without_marker_pushes_one_and_clamps() {
+        let mut chat = ChatComponent::default();
+        chat.begin_interrupt_send_submission("x".repeat(200));
+        assert!(matches!(
+            chat.turns.as_slice(),
+            [Turn::InterruptedSent(_), Turn::User(_)]
+        ));
+        let rendered = render_chat_to_string(&mut chat, 40, 24);
+        let marker = rendered
+            .lines()
+            .find(|l| l.contains("interrupted — sent:"))
+            .expect("marker row");
+        assert!(marker.contains(g("…", "...")), "{marker:?}");
+        assert!(rendered.lines().all(|l| l.chars().count() <= 40));
     }
 }

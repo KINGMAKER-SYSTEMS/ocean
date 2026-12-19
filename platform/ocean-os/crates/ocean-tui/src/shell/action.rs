@@ -159,6 +159,12 @@ pub enum Action {
     /// Esc while a turn is active — cancel the daemon request identified by
     /// the bound stream's authoritative `TurnStarted.turn_id`.
     InterruptTurn,
+    /// Ctrl+Enter (or Esc as fallback) while a turn is active with composer
+    /// text: cancel the running turn, then submit `prompt` as the next turn.
+    #[allow(dead_code)] // Follow-up App wiring task reads `prompt` in App::dispatch.
+    InterruptAndSend {
+        prompt: String,
+    },
     /// Async completion of an interrupt request. Busy remains authoritative
     /// until the daemon emits `TurnFinished`.
     InterruptFinished(Result<String, String>),
