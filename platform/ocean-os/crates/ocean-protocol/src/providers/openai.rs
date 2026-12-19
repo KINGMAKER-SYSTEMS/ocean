@@ -3938,4 +3938,120 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn glm_reasoning_effort_maps_every_thinking_level() {
+        for (level, expected) in [
+            (ThinkingLevel::Off, None),
+            (ThinkingLevel::Minimal, Some("low")),
+            (ThinkingLevel::Low, Some("low")),
+            (ThinkingLevel::Medium, Some("medium")),
+            (ThinkingLevel::High, Some("high")),
+            (ThinkingLevel::Xhigh, Some("high")),
+            (ThinkingLevel::Max, Some("high")),
+        ] {
+            assert_eq!(glm_reasoning_effort(level), expected, "{level:?}");
+        }
+    }
+
+    #[test]
+    fn normalize_glm_messages_blanks_assistant_tool_call_text() {
+        let calls = json!([{"id": "c1", "type": "function",
+            "function": {"name": "t", "arguments": "{}"}}]);
+        let mut messages = vec![
+            json!({"role": "user", "content": "hi"}),
+            json!({"role": "assistant", "content": "visible text", "tool_calls": calls}),
+        ];
+        normalize_glm_messages(&mut messages);
+        assert_eq!(
+            messages,
+            vec![
+                json!({"role": "user", "content": "hi"}),
+                json!({"role": "assistant", "content": " ", "tool_calls": calls}),
+            ]
+        );
+    }
+
+    #[test]
+    fn normalize_glm_messages_fills_empty_content_and_keeps_text() {
+        let mut messages = vec![
+            json!({"role": "user", "content": ""}),
+            json!({"role": "assistant", "content": "answer"}),
+            json!({"role": "assistant"}),
+        ];
+        normalize_glm_messages(&mut messages);
+        assert_eq!(
+            messages,
+            vec![
+                json!({"role": "user", "content": " "}),
+                json!({"role": "assistant", "content": "answer"}),
+                json!({"role": "assistant", "content": " "}),
+            ]
+        );
+    }
+
+    #[test]
+    fn normalize_glm_messages_keeps_image_part_arrays() {
+        let parts = json!([
+            {"type": "text", "text": "look"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+        ]);
+        let mut messages = vec![json!({"role": "user", "content": parts})];
+        normalize_glm_messages(&mut messages);
+        assert_eq!(messages, vec![json!({"role": "user", "content": parts})]);
+    }
+
+    #[test]
+    fn normalize_glm_messages_strips_reasoning_fields() {
+        let mut messages = vec![
+            json!({"role": "user", "content": "hi"}),
+            json!({"role": "assistant", "content": "ok",
+                "reasoning": "r", "reasoning_content": "rc"}),
+            json!({"role": "assistant", "reasoning_content": "only"}),
+        ];
+        normalize_glm_messages(&mut messages);
+        assert_eq!(
+            messages,
+            vec![
+                json!({"role": "user", "content": "hi"}),
+                json!({"role": "assistant", "content": "ok"}),
+                json!({"role": "assistant", "content": " "}),
+            ]
+        );
+    }
+
+    #[test]
+    fn normalize_glm_messages_appends_user_message_when_none_remains() {
+        let mut messages = vec![json!({"role": "assistant", "content": "done"})];
+        normalize_glm_messages(&mut messages);
+        assert_eq!(
+            messages,
+            vec![
+                json!({"role": "assistant", "content": "done"}),
+                json!({"role": "user", "content": "Continue from the preceding context."}),
+            ]
+        );
+        // A user message already present means nothing is appended.
+        let mut with_user = vec![json!({"role": "user", "content": "hi"})];
+        normalize_glm_messages(&mut with_user);
+        assert_eq!(with_user, vec![json!({"role": "user", "content": "hi"})]);
+    }
+
+    #[test]
+    fn normalize_glm_messages_skips_non_object_entries() {
+        let mut messages = vec![
+            json!("stray"),
+            json!(7),
+            json!({"role": "user", "content": "hi"}),
+        ];
+        normalize_glm_messages(&mut messages);
+        assert_eq!(
+            messages,
+            vec![
+                json!("stray"),
+                json!(7),
+                json!({"role": "user", "content": "hi"})
+            ]
+        );
+    }
 }

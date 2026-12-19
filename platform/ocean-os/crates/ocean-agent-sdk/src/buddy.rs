@@ -267,4 +267,22 @@ mod tests {
         assert!(action.requires_confirmation);
         assert_eq!(action.target_device, BuddyDevice::IPhone);
     }
+
+    #[test]
+    fn phone_unavailable_error_card_has_the_exact_first_failure_contract() {
+        let id = Uuid::parse_str("0f1e2d3c-4b5a-4978-8976-a5b4c3d2e1f0").unwrap();
+        let card = BuddyCard::phone_unavailable_error(id);
+        assert_eq!(card.id, id);
+        assert_eq!(card.kind, BuddyComponentKind::ErrorCard);
+        assert_eq!(card.title, "Photo was not attached.");
+        assert!(card
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("iPhone")));
+        assert!(card.actions.is_empty());
+
+        let json = serde_json::to_string(&card).unwrap();
+        let round_trip: BuddyCard = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_trip, card);
+    }
 }
