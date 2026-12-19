@@ -282,6 +282,12 @@ pub enum Action {
     /// `/model <id>` — optimistically select a model, then persist it through
     /// the daemon's session-config authority when a session is bound.
     SetModel(String),
+    SetSessionTitle(String),
+    SessionTitleResolved {
+        session_id: AgentSessionId,
+        title: String,
+        result: Result<(), String>,
+    },
     /// Authoritative completion of a session model GET/PATCH. Generation guards
     /// prevent a late load or save from overwriting a newer selection/session.
     SessionModelResolved {

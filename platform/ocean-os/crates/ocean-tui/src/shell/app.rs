@@ -2523,6 +2523,42 @@ impl App {
                 self.restart_requested = true;
                 return;
             }
+            Action::SetSessionTitle(title) => {
+                if let Some(session_id) = self.session_id {
+                    let title = title.clone();
+                    let client = self.client.clone();
+                    let tx = self.actions_tx.clone();
+                    tokio::spawn(async move {
+                        let result = client.set_session_title(session_id, &title).await;
+                        let _ = tx.send(Action::SessionTitleResolved {
+                            session_id,
+                            title,
+                            result,
+                        });
+                    });
+                } else {
+                    self.set_notice("no session yet — send a message first".into());
+                }
+            }
+            Action::SessionTitleResolved {
+                session_id,
+                title,
+                result,
+            } => {
+                if self.session_id == Some(*session_id) {
+                    match result {
+                        Ok(()) => {
+                            for session in &mut self.resume_sessions {
+                                if session.id == session_id.to_string() {
+                                    session.title.clone_from(title);
+                                }
+                            }
+                            self.set_notice(format!("session renamed · {title}"));
+                        }
+                        Err(_) => self.set_notice("could not rename session".into()),
+                    }
+                }
+            }
             Action::Status(s) => self.set_notice(s.clone()),
             Action::Error(s) => self.set_notice(errfmt::humanize(s)),
             // Typed health: each source clears independently; the effective

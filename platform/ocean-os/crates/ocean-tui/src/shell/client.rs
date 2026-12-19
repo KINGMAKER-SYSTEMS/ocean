@@ -1510,6 +1510,11 @@ struct SessionModelPatch<'a> {
     model: &'a str,
 }
 
+#[derive(serde::Serialize)]
+struct SessionTitlePatch<'a> {
+    title: &'a str,
+}
+
 const HOST_PATH: &str = "/v1/host";
 const HOST_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// Where the `aw` console reaches AgentsWorld's control API by default.
@@ -1749,6 +1754,26 @@ impl DaemonClient {
             .json::<SessionConfigResponse>()
             .await
             .map_err(|error| error.to_string())
+    }
+
+    /// Persist a title on the daemon-owned session.
+    pub async fn set_session_title(
+        &self,
+        session_id: AgentSessionId,
+        title: &str,
+    ) -> Result<(), String> {
+        self.http
+            .patch(format!(
+                "{}/v1/agent/sessions/{session_id}/config",
+                self.base
+            ))
+            .json(&SessionTitlePatch { title })
+            .send()
+            .await
+            .map_err(|error| error.to_string())?
+            .error_for_status()
+            .map_err(|error| error.to_string())?;
+        Ok(())
     }
 
     /// Persist a model selection on the daemon-owned session and return the
