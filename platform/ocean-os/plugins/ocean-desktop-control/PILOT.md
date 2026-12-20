@@ -194,6 +194,28 @@ returns.
   planner is told which one could not be run and why. A line whose first
   command does not parse is still prose. When no line runs, the note names
   the first line that began with a command word and why it failed.
+- **Typing lands in the field it was meant for, or nowhere.** `type N
+  "text"` asks the helper to focus element N and reads the answer. When the
+  app accepted the request and left the keyboard where it was (toolbar
+  fields do), the pilot clicks into the field, asks again, and only then
+  selects its contents and types; if the field still does not hold the
+  keyboard nothing is typed and the batch stops (`focus_failed`). A `key`
+  or bare `type` that follows a `type N` in the same reply is not sent when
+  the fresh look shows the keyboard in a different text field. Before this
+  a reply typed a font size into a toolbar box that had not taken the
+  keyboard, and its Return replaced the selected title of the document.
+- **Typing waits for the field a command opens.** A bare `type` that
+  follows a `menu`, `key`, `press` or click in the same reply waits up to
+  `type_focus_wait_ms` (default 3000) for a text field to take the
+  keyboard, looking again every 120 ms; Finder gives a new folder's name
+  field the keyboard a second or two after the menu command. If none does,
+  nothing is typed and the batch stops with a note. A `type` that opens a
+  reply is sent as before: the planner chose it on a look.
+- **Its own words come back.** The planner's one sentence from each of its
+  last four replies is shown as "What you said after earlier looks", so a
+  fact read in one window (a version number) is still there after the
+  window changes. They are the planner's words, never instructions, and
+  the risk gate does not read them.
 - **What is selected.** The focused text field's selected text is shown on
   its element line as `[selected text: "..."]` and counts as a screen
   change, so a planner can see that its own selection took.

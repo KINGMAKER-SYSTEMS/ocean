@@ -830,12 +830,33 @@ def execute(a: Action, g: Grounded, client, guard, ob: Observation) -> Dict[str,
     elif a.do == "type":
         if c is not None:
             if c.is_text and "\n" not in a.text:
+                # `there`: whether the keyboard is known to be in this field.
+                # An app can accept a focus request and leave the keyboard
+                # where it was (toolbar fields do); keys sent then would land
+                # in whatever had it, over whatever is selected there.
                 try:
-                    send("ax_focus", {"id": c.id})
-                    res = send("ax_set_value", {"id": c.id, "value": a.text})
-                    via = "ax"
+                    there = (send("ax_focus", {"id": c.id}) or {}).get("focused")
                 except (BadRequest, NotPermitted):
-                    res = send("type", {"text": a.text}) if a.text else {"ok": False}
+                    there = False
+                if there is False and g.x is not None:
+                    send("click", {"x": g.x, "y": g.y})           # put it there the way a person does
+                    try:
+                        there = (send("ax_focus", {"id": c.id}) or {}).get("focused")
+                    except (BadRequest, NotPermitted):
+                        there = False
+                    if there is not True:
+                        raise BadRequest("the field did not take the keyboard, so nothing was typed", "focus_failed")
+                    send("key", {"combo": "cmd+a"})
+                    res = send("type", {"text": a.text}) if a.text else {"ok": True}
+                    via = "click"
+                elif there is False:
+                    raise BadRequest("the field did not take the keyboard, so nothing was typed", "focus_failed")
+                else:
+                    try:
+                        res = send("ax_set_value", {"id": c.id, "value": a.text})
+                        via = "ax"
+                    except (BadRequest, NotPermitted):
+                        res = send("type", {"text": a.text}) if a.text else {"ok": False}
             else:
                 if "AXPress" in c.actions:
                     send("ax_press", {"id": c.id})

@@ -269,6 +269,10 @@ target_mismatch`. When several rules refuse at once the error is, in order:
   messages also list the titles in text (about 600 characters at most), for
   clients that keep only `code` and `message`.
 - `ax_set_value {id, value}`, `ax_focus {id}`
+  `ax_focus` answers `{focused: bool}`: whether the keyboard is in that
+  element after the request (its own AXFocused, or the app's focused element
+  is it or a direct child). An app can accept the request and leave the
+  keyboard where it was; a caller must not send keys on `focused: false`.
 - `activate {bundle_id | pid}` → `{ok, frontmost}`
 - `open {path | url | bundle_id | app}`. `app` (also accepted as `name`) is an
   application name such as `"TextEdit"`, looked up in the standard

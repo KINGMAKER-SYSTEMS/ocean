@@ -76,6 +76,13 @@ class Desktop(object):
         self.saved_to = None
         self.opened = []       # folders and files opened by path
         self.menu_pressed = []  # menu commands pressed, as "File > Compress"
+        # The Editor's font-size box, when shown. "focus" says what gives it
+        # the keyboard: "ax" a focus request, "click" only a real click (as a
+        # toolbar field does), "dead" neither, "legacy" a helper that does not
+        # say and does not move it.
+        self.size = {"shown": False, "value": "12", "sel": False, "committed": None, "focus": "ax"}
+        self.focus_later = None   # (monotonic, key): a field that takes the keyboard a moment after a command
+        self.slow_panel = 0.0     # seconds the Save panel takes to give its name field the keyboard
         self.mail = {"to": "", "subject": "", "body": "", "sent": False}
         self.login = {"user": "", "password": "", "signed_in": False}
         self.chat = {"search": "", "message": "", "sent": []}
@@ -144,6 +151,8 @@ class Desktop(object):
                 if self.panel["goto"] is not None:
                     add("gotofield", "AXTextField", None, value=self.panel["goto"], desc="Go to the folder:",
                         actions=())
+            if self.size["shown"]:
+                add("size", "AXComboBox", None, value=self.size["value"], desc="font size", actions=())
         elif app == "Mail":
             add("to", "AXTextField", None, value=self.mail["to"], desc="To", actions=())
             add("subject", "AXTextField", None, value=self.mail["subject"], desc="Subject", actions=())
@@ -257,14 +266,31 @@ class Desktop(object):
                 self.front = "Files"
                 self.focus = None
 
+    def due(self):
+        if self.focus_later is not None and time.monotonic() >= self.focus_later[0]:
+            self.focus, self.focus_later = self.focus_later[1], None
+
     def key(self, combo):
         if self.front == "Editor":
             p = self.panel
+            if p is None and self.focus == "size":
+                if combo == "cmd+a":
+                    self.size["sel"] = True
+                elif combo in ("return", "enter"):
+                    self.size["committed"] = self.size["value"]
+                return
+            if p is None and self.focus == "text" and combo in ("return", "enter"):
+                self.editor_text += "\n"      # as in any editor: Return goes into the text
+                self.saved = False
+                return
             if combo == "cmd+s" and p is None:
                 if self.saved_to:
                     return      # a document that has a name saves in place: no panel
                 self.panel = {"name": "Untitled", "dir": "/Users/sam/Documents", "goto": None, "fresh": True}
-                self.focus = "saveas"
+                if self.slow_panel:
+                    self.focus, self.focus_later = None, (time.monotonic() + self.slow_panel, "saveas")
+                else:
+                    self.focus = "saveas"
                 return
             if combo == "cmd+shift+g" and p is not None:
                 # as on a Mac: the field opens holding the last place gone to, selected
@@ -309,6 +335,8 @@ class Desktop(object):
         elif app == "Editor" and key == "text":
             self.editor_text = value
             self.saved = False
+        elif app == "Editor" and key == "size":
+            self.size["value"] = value
         elif app == "Mail" and key in ("to", "subject", "body"):
             self.mail[key] = value
         elif app == "Login" and key == "user":
@@ -331,6 +359,10 @@ class Desktop(object):
             return
         if self.front == "Login" and f == "password":
             raise Err("secure_input", "secure event input is on")
+        if self.front == "Editor" and f == "size":
+            self.size["value"] = text if self.size["sel"] else self.size["value"] + text
+            self.size["sel"] = False
+            return
         if f is None:
             return
         cur = {"Editor": lambda: self.editor_text, "Mail": lambda: self.mail.get(f, ""),
@@ -386,7 +418,7 @@ class Desktop(object):
                 "selected": self.selected, "trash": self.trash, "deleted": self.deleted,
                 "editor_text": self.editor_text, "saved": self.saved, "saved_to": self.saved_to,
                 "panel": self.panel, "opened": self.opened, "mail": self.mail,
-                "menu_pressed": self.menu_pressed,
+                "menu_pressed": self.menu_pressed, "size": self.size,
                 "login": {"user": self.login["user"], "signed_in": self.login["signed_in"],
                           "password_set": bool(self.login["password"])},
                 "chat": self.chat, "erased": self.erased,
@@ -429,6 +461,7 @@ def check_input(method):
 
 
 def handle(method, p):
+    D.due()
     if method not in INPUT:
         for f in D.fail:
             if f[0] == method and f[2] > 0:
@@ -565,6 +598,10 @@ def handle(method, p):
             D.review_timeout_result = p["review_timeout_result"]
         if "ax_at_element" in p:
             D.ax_at_element = p["ax_at_element"]
+        if "size" in p:
+            D.size.update(p["size"])
+        if "slow_panel_ms" in p:
+            D.slow_panel = p["slow_panel_ms"] / 1000.0
         return {"ok": True}
     if method == "_fake.front":
         D.front = p["app"]
@@ -607,7 +644,12 @@ def do_input(method, p):
         D.press(e["key"])
     elif method == "ax_focus":
         e = D.element_by_id(p["id"])
+        if e["key"] == "size" and D.size["focus"] == "legacy":
+            return {"ok": True}                       # says nothing, moves nothing
+        if e["key"] == "size" and D.size["focus"] != "ax":
+            return {"ok": True, "focused": D.focus == "size"}   # accepted, and the keyboard stays where it was
         D.focus = e["key"]
+        return {"ok": True, "focused": True}
     elif method == "ax_set_value":
         e = D.element_by_id(p["id"])
         if e.get("secure"):
@@ -618,7 +660,7 @@ def do_input(method, p):
         if e is not None:
             if "AXPress" in e["actions"]:
                 D.press(e["key"])
-            else:
+            elif not (e["key"] == "size" and D.size["focus"] == "dead"):
                 D.focus = e["key"]
     elif method == "menu_press":
         name = next((n for n, a in D.apps.items() if a["pid"] == p.get("pid")), None)

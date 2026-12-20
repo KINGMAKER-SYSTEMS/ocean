@@ -103,6 +103,7 @@ class Task(object):
         self.seeded = False        # other apps' window locations noted once, before the first look
         self.instant = None        # rule name, once the request was answered without the planner
         self.invalid = 0
+        self.said = []             # type: List[str]   # the planner's own remarks, carried as its working memory
         self.acted = []            # type: List[Tuple[str, str]]   # each action that ran: its key, and the screen it was chosen on
         self.repeat_warned = 0
         self.model_failures = 0
@@ -186,6 +187,8 @@ class Pilot(object):
         self._batch_focus = None
         self._menu_names = {}  # type: Dict[Any, List[str]]   # pid -> menu names, read once
         self._batch_moved = False
+        self._batch_typed_into = None   # type: Optional[Candidate]
+        self._batch_prev = None         # type: Optional[str]
         self._all_selected = False
         self.overhead_ms = collections.deque(maxlen=OVERHEAD_KEEP)  # type: Deque[float]
 
@@ -1010,6 +1013,8 @@ class Pilot(object):
         guard = self._guard_factory(task, epoch_box)
         self._batch_focus = None
         self._batch_moved = False
+        self._batch_typed_into = None   # the field the last action of this reply typed into
+        self._batch_prev = None         # the kind of the last action of this reply that ran
         t_last = t_plan0
         retried = False
         tars_call = self._tars_call and not instant
@@ -1161,6 +1166,13 @@ class Pilot(object):
             task.model_failures = 0
             self.journal.write(task.id, "model_reply", {**call.stats(), "say": say,
                                                         "actions": len(raw_seen)})
+            if isinstance(say, str) and say.strip():
+                # What it read or decided is gone once the window changes,
+                # unless its own words come back to it.
+                s1 = one_line(say, 200)
+                if not task.said or task.said[-1] != s1:
+                    task.said.append(s1)
+                del task.said[:-4]
         if task.invalid >= 3 and not end:
             self._ask(task, "I could not work out the next step. What should I do?")
             end = True
@@ -1213,7 +1225,7 @@ class Pilot(object):
         here = ob.window.get("document") if isinstance(ob.window, dict) else None
         places = ["%s is at %s" % (n, p) for n, p in task.places.items() if p != here]
         obs_text = ob.to_text(task.recent, show_apps=True, note=" ".join(notes) if notes else None,
-                              places=places, menus=self._menu_tops(ob))
+                              places=places, menus=self._menu_tops(ob), said=task.said)
         use_vision = ob.image_b64 is not None and self.vision is not None
         client = self.vision if use_vision else self.planner
         self._tars_call = bool(use_vision and tars.is_tars(self.vision.model, self.cfg.vision_style))
@@ -1464,6 +1476,45 @@ class Pilot(object):
             self._batch_moved = False
             if bare_type and fresh.focused() is not None:
                 self._batch_focus = None   # the fresh look says where focus is now
+            # A command that opens a field (a menu, a shortcut, a press) takes a
+            # moment to hand it the keyboard: Finder names a new folder a second
+            # or two after the menu. Typing before that goes nowhere useful, and
+            # Return then confirms the wrong thing. Wait for a text field.
+            if bare_type and self._batch_prev in OPENS_A_FIELD and self.cfg.type_focus_wait_ms > 0:
+                t_w = time.monotonic()
+                deadline = t_w + self.cfg.type_focus_wait_ms / 1000.0
+                while True:
+                    f = cur.focused()
+                    if f is not None and f.is_text:
+                        break
+                    if time.monotonic() >= deadline:
+                        self.journal.write(task.id, "type_wait", {"ok": False,
+                                                                  "ms": round((time.monotonic() - t_w) * 1000)})
+                        task.notes.append("Nothing was typed: after %s no text field took the keyboard. "
+                                          "Look at the screen and click the field first." % self._batch_prev)
+                        return "stop"
+                    with self._cv:
+                        if self.epoch != epoch_box[0] or self.stopped:
+                            return "abandon"
+                        self._cv.wait(0.12)
+                    fresh = self._fresh_look(task, ob)
+                    if isinstance(fresh, str):
+                        return fresh
+                    cur = cur_box[0] = fresh
+                waited = round((time.monotonic() - t_w) * 1000)
+                if waited > 50:
+                    self.journal.write(task.id, "type_wait", {"ok": True, "ms": waited})
+            # The reply typed into a field and now sends keys: they must land in
+            # that field. If the keyboard is demonstrably somewhere else, the
+            # keys would act on what is selected there.
+            if self._batch_typed_into is not None and (bare_type or a.do == "key"):
+                want = match_candidate(self._batch_typed_into, cur)
+                f = cur.focused()
+                if want is not None and f is not None and f.is_text and not _same_spot(f, want):
+                    self.journal.write(task.id, "dropped", {"action": desc, "reason": "keyboard elsewhere"})
+                    task.notes.append("%s was not sent: the keyboard is not in the field you typed into, it is in "
+                                      "another one. Click the field first." % desc)
+                    return "stop"
         if a.do not in ("type", "wait"):
             self._batch_moved = True       # a key, a click or an open may move focus
         a_run = a
@@ -1681,6 +1732,8 @@ class Pilot(object):
                   via=res.get("via", g.via), preempted=bool(res.get("preempted")))
         if err is None:
             task.acted.append((a.key(), ob.signature or ""))
+            self._batch_prev = a.do
+            self._batch_typed_into = g.cand if (a.do == "type" and g.cand is not None and g.cand.is_text) else None
         if err is not None or not raw.get("_of"):
             # the keys the pilot wrote for a goto are one line of history (the
             # goto itself), unless one of them failed
@@ -1951,6 +2004,24 @@ def _ms(observe, plan, ground, act, settle, total=None):
         total = observe + plan + ground + act + settle
     return {"observe": round(observe, 1), "plan": round(plan, 1), "ground": round(ground, 2),
             "act": round(act, 1), "settle": round(settle, 1), "total": round(total, 1)}
+
+
+# Kinds of action after which a field may be about to take the keyboard.
+OPENS_A_FIELD = frozenset(["menu", "key", "press", "click", "double_click"])
+
+
+def _same_spot(a: Candidate, b: Candidate) -> bool:
+    """Whether two elements of one look are the same field: the same element,
+    or one drawn inside the other (a combo box and its editor)."""
+    if a.idx == b.idx:
+        return True
+    fa, fb = a.frame, b.frame
+    if not (isinstance(fa, (list, tuple)) and isinstance(fb, (list, tuple)) and len(fa) == 4 and len(fb) == 4):
+        return False
+    def inside(p, q):
+        cx, cy = p[0] + p[2] / 2.0, p[1] + p[3] / 2.0
+        return q[0] <= cx <= q[0] + q[2] and q[1] <= cy <= q[1] + q[3]
+    return inside(fa, fb) or inside(fb, fa)
 
 
 _NAV_KEYS = frozenset(["up", "down", "left", "right", "pageup", "pagedown", "tab", "space", "home", "end"])

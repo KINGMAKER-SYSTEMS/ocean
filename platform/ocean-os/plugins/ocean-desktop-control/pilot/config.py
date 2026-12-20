@@ -53,6 +53,7 @@ class Config:
     place_roots: Optional[List[str]] = None   # where that lookup starts; the home folder when unset
     place_index: bool = True           # keep this Mac's folder names in memory, read in the background
     place_index_refresh_s: int = 1800
+    type_focus_wait_ms: int = 3000     # how long a `type` that follows a menu, key or press waits for a text field
     goto_panel_wait_ms: int = 1500     # how long goto waits for a Save or Open panel to appear
     menu_commands: bool = True         # `menu "File > Save"`, and the app's menu names in the planner's view
     goto_field_wait_ms: int = 400      # for the go-to-folder field to open before typing into it

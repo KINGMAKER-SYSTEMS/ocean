@@ -292,5 +292,108 @@ class Stuck(unittest.TestCase):
         self.assertNotIn("hunter2", text)
 
 
+class Typing(unittest.TestCase):
+    """Keys land in the field the reply meant, or nowhere. A reply once typed
+    a size into a toolbar box that had not taken the keyboard, and its Return
+    replaced the selected title of the document."""
+
+    def tearDown(self):
+        h = getattr(self, "h", None)
+        if h is not None:
+            h.close()
+
+    def _editor(self, size_focus, text=None, **cfg):
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            if n == 1:
+                return chunks(text or 'type %d "16" ; key return' % find(body, "font size"))
+            return chunks('done "ok"')
+        self.h = h = Harness(rule, **cfg)
+        h.fake("_fake.config", {"size": {"shown": True, "focus": size_focus}})
+        h.fake("_fake.front", {"app": "Editor", "focus": "text"})
+        return h
+
+    def _sent(self, h):
+        return [x["method"] + (":" + x["params"].get("combo", "") if x["method"] == "key" else "")
+                for x in h.input_log() if x.get("status") != "refused"]
+
+    def test_a_field_that_ignores_a_focus_request_is_clicked_into(self):
+        h = self._editor("click")
+        r = h.pilot.say("make the text size 16")
+        self.assertTrue(h.wait_done(r["task_id"], timeout=20)["ok"])
+        w = h.world()
+        self.assertEqual(w["size"]["committed"], "16")
+        self.assertEqual(w["editor_text"], "")              # Return went to the box, not into the document
+        sent = self._sent(h)
+        self.assertLess(sent.index("click"), sent.index("type"))
+        self.assertNotIn("ax_set_value", sent)
+
+    def test_if_the_click_does_not_give_it_the_keyboard_nothing_is_typed(self):
+        h = self._editor("dead")
+        r = h.pilot.say("make the text size 16")
+        h.wait_done(r["task_id"], timeout=20)
+        w = h.world()
+        self.assertEqual((w["size"]["value"], w["size"]["committed"], w["editor_text"]), ("12", None, ""))
+        sent = self._sent(h)
+        self.assertNotIn("type", sent)
+        self.assertNotIn("key:return", sent)
+        self.assertNotIn("key:cmd+a", sent)
+        self.assertIn("did not take the keyboard", last_user_text(h.model.requests[1]["body"]))
+
+    def test_keys_after_typing_into_a_field_are_not_sent_when_the_keyboard_is_elsewhere(self):
+        # a helper that does not say whether the focus request took
+        h = self._editor("legacy")
+        r = h.pilot.say("make the text size 16")
+        h.wait_done(r["task_id"], timeout=20)
+        w = h.world()
+        self.assertEqual(w["editor_text"], "")              # the Return never reached the document
+        self.assertNotIn("key:return", self._sent(h))
+        self.assertIn("the keyboard is not in the field you typed into",
+                      last_user_text(h.model.requests[1]["body"]))
+
+    def test_a_field_that_takes_a_focus_request_gets_its_value_and_its_keys(self):
+        h = self._editor("ax")
+        r = h.pilot.say("make the text size 16")
+        self.assertTrue(h.wait_done(r["task_id"], timeout=20)["ok"])
+        w = h.world()
+        self.assertEqual((w["size"]["committed"], w["editor_text"]), ("16", ""))
+        self.assertIn("ax_set_value", self._sent(h))
+
+    def test_typing_waits_for_the_field_a_command_opens(self):
+        h = self._editor("ax", text='key cmd+s ; type "Report" ; key return')
+        h.fake("_fake.config", {"slow_panel_ms": 500})
+        h.fake("_fake.front", {"app": "Editor", "focus": "text"})
+        r = h.pilot.say("save this as Report")
+        self.assertTrue(h.wait_done(r["task_id"], timeout=20)["ok"])
+        self.assertTrue(h.world()["saved_to"].endswith("/Report"), h.world()["saved_to"])
+
+    def test_typing_is_held_when_no_field_ever_takes_the_keyboard(self):
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            if n == 1:
+                return chunks('press %d ; type "zzz" ; key return' % find(body, "Sort by Name"))
+            return chunks('done "ok"')
+        self.h = h = Harness(rule, type_focus_wait_ms=300)
+        h.fake("_fake.front", {"app": "Files"})
+        r = h.pilot.say("sort the files by name")
+        h.wait_done(r["task_id"], timeout=20)
+        sent = self._sent(h)
+        self.assertNotIn("type", sent)
+        self.assertNotIn("key:return", sent)
+        self.assertIn("Nothing was typed", last_user_text(h.model.requests[1]["body"]))
+
+    def test_the_planners_own_words_come_back_to_it(self):
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            if n == 1:
+                return chunks("The version shown here is 26.5.2.\nactivate Editor")
+            return chunks('done "ok"')
+        self.h = h = Harness(rule)
+        h.fake("_fake.front", {"app": "Files"})
+        r = h.pilot.say("note the version in the editor")
+        h.wait_done(r["task_id"], timeout=20)
+        self.assertIn("The version shown here is 26.5.2.", last_user_text(h.model.requests[1]["body"]))
+
+
 if __name__ == "__main__":
     unittest.main()

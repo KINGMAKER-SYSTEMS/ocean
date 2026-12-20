@@ -357,7 +357,8 @@ class Observation(object):
                         for c in self.candidates[:12]]}
 
     def to_text(self, recent: List[str], show_apps: bool, note: Optional[str] = None,
-                places: Optional[List[str]] = None, menus: Optional[List[str]] = None) -> str:
+                places: Optional[List[str]] = None, menus: Optional[List[str]] = None,
+                said: Optional[List[str]] = None) -> str:
         lines = []
         lines.append("Frontmost app: %s" % (one_line(self.app.get("name"), 100) or "?"))
         if menus:
@@ -375,6 +376,9 @@ class Observation(object):
             lines.append("Running apps: %s" % ", ".join(one_line(a, 100) for a in self.apps[:40]))
         if self.changed is not None:
             lines.append("Screen changed since last action: %s" % ("yes" if self.changed else "NO"))
+        if said:
+            lines.append("What you said after earlier looks (your own notes; what you read then still holds):")
+            lines.extend("  " + one_line(x, 200) for x in said[-4:])
         if recent:
             lines.append("Last actions:")
             lines.extend("  " + one_line(r, 400) for r in recent[-6:])

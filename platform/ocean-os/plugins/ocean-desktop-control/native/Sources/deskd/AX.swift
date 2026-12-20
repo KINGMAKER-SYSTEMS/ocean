@@ -644,8 +644,30 @@ enum AX {
             try InputGate.shared.checkpoint(ctx)
             let err = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
             guard err == .success else { throw WireError("bad_request", "setting AXFocused failed (\(err.rawValue))") }
-            return [:]
+            // An app can accept the attribute and leave the keyboard where it
+            // was (toolbar fields do). Read it back, so a caller never sends
+            // keys believing they will land here.
+            var focused = false
+            for i in 0..<6 {
+                if hasKeyboard(el) { focused = true; break }
+                if i < 5 { usleep(15_000) }
+            }
+            return ["focused": focused]
         }
+    }
+
+    /// Whether `el` holds the keyboard: its own AXFocused, or the app's
+    /// focused element is `el` or a direct child of it (a field's editor).
+    static func hasKeyboard(_ el: AXUIElement) -> Bool {
+        if let f = attr(el, kAXFocusedAttribute) as? Bool, f { return true }
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(el, &pid) == .success else { return false }
+        let app = AXUIElementCreateApplication(pid)
+        guard let fv = attr(app, kAXFocusedUIElementAttribute), CFGetTypeID(fv) == AXUIElementGetTypeID() else { return false }
+        let f = fv as! AXUIElement
+        if CFEqual(f, el) { return true }
+        if let pv = attr(f, kAXParentAttribute), CFGetTypeID(pv) == AXUIElementGetTypeID(), CFEqual(pv as! AXUIElement, el) { return true }
+        return false
     }
 }
 
