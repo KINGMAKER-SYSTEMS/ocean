@@ -15,7 +15,8 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   atomic writes. Refusals expire at the supplied reset or after six hours,
   whichever comes first; each publication prunes expired scopes and accounts.
   Refusal-store tests cover concurrent writes, credential redaction, missing and
-  unreadable files, and expiry pruning across reopening. Verify with
+  unreadable files, expiry pruning across reopening, and injected config-directory
+  selection without process environment mutation. Verify with
   `cargo test -p ocean-providers refusals`.
 - `RefusalProjection` overlays remembered availability on configuration-ready
   catalog rows and hosted fallbacks using the selected credential and wire id.
