@@ -464,6 +464,19 @@ enum OpenPolicy {
 
 // MARK: - Menu commands (menus, menu_press)
 
+/// When a snapshot adds the field that has the keyboard (pure).
+enum FocusPolicy {
+    static func isTextRole(_ role: String?) -> Bool {
+        guard let r = role else { return false }
+        return ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(r)
+    }
+    /// One window or one app is being read; a menu bar or every app is not
+    /// a place a single keyboard focus belongs to.
+    static func addsKeyboardField(scope: String) -> Bool {
+        return scope == "focused_window" || scope == "frontmost_app"
+    }
+}
+
 /// Finding named text in a field's value (pure). Ranges are in UTF-16 units,
 /// as accessibility text ranges are. Exact first; if the text is not there,
 /// ignoring case.

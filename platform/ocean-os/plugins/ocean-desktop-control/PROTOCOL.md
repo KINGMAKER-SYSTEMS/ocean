@@ -134,10 +134,17 @@ These hold no matter what a client asks. A client cannot switch them off.
   `{snapshot_id, app: {name, bundle_id, pid}, window: {title, frame,
   document?} | null, elements: [{id, parent, role, subrole, title, value,
   description, placeholder, frame: [x,y,w,h], enabled, focused, selected,
-  selection?, actions: [..], secure, path?}], truncated, ms, timed_out?, unresponsive?,
+  selection?, actions: [..], secure, path?, keyboard_field?}], truncated, ms, timed_out?, unresponsive?,
   blocked_in?, blocked_ms?, system_prompt: {owner} | null}`. `selection` is the
   text selected in the focused text field or text area (first 200
   characters), never for a secure field; absent when nothing is selected.
+  - Where the keyboard is. When the walk of a `focused_window` or
+    `frontmost_app` scope emitted no focused text field, the helper asks the
+    app for its focused element. A text field the walk already has is marked
+    `focused`; one it does not have (Finder edits an item's name in a field
+    that is not among the window's children) is appended last with
+    `parent: null`, `focused: true` and `keyboard_field: true`. Cells and
+    other non-text elements an app marks focused do not count.
   - In Finder, an element that stands for a file or folder carries `path`
     (its `AXURL`, or that of an item directly inside a row or cell), so a
     client can rate opening it by what it is and not by the name shown. At

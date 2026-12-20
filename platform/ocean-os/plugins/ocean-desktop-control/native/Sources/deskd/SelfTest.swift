@@ -376,6 +376,10 @@ enum SelfTest {
     private static func menuMatch() {
         typealias M = MenuPolicy.Match
         let file = ["New Finder Window", "New Folder", "Open", "Compress \"Logs\"", "Move to Trash", "Get Info…", "Duplicate"]
+        check(FocusPolicy.isTextRole("AXTextField") && FocusPolicy.isTextRole("AXComboBox") && !FocusPolicy.isTextRole("AXRow")
+              && !FocusPolicy.isTextRole(nil), "focus: which roles are text fields")
+        check(FocusPolicy.addsKeyboardField(scope: "focused_window") && FocusPolicy.addsKeyboardField(scope: "frontmost_app")
+              && !FocusPolicy.addsKeyboardField(scope: "menu_bar") && !FocusPolicy.addsKeyboardField(scope: "all"), "focus: scopes that add the keyboard field")
         let doc = "Launch notes\nThe colour is final. Colour tokens next.\nLaunch review \u{1F680} soon"
         check(TextFind.ranges(of: "Launch notes", in: doc) == [NSRange(location: 0, length: 12)], "text: found once")
         check(TextFind.ranges(of: "Launch", in: doc).count == 2, "text: every exact match")

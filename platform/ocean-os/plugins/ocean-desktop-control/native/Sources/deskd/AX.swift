@@ -515,6 +515,34 @@ enum AX {
         var count = 0
         var truncated = false
         defer { w.lock.lock(); w.truncated = w.truncated || truncated || head < queue.count; w.lock.unlock() }
+        // Where the keyboard is. An app can edit in place in a field that is
+        // not among its window's children (Finder renaming an item does):
+        // the walk then shows no focused element at all and a caller cannot
+        // tell that typing would land in a text field. That field is added.
+        // (Finder also marks many of its cells focused; only a text field counts.)
+        var sawFocus = false
+        var textEls: [(el: AXUIElement, at: Int)] = []   // text fields the walk emitted, by place in w.elements
+        defer {
+            if !sawFocus, FocusPolicy.addsKeyboardField(scope: scope), !w.isAbandoned(),
+               let fv = attr(appEl, kAXFocusedUIElementAttribute), CFGetTypeID(fv) == AXUIElementGetTypeID() {
+                let fel = fv as! AXUIElement
+                if let known = textEls.first(where: { CFEqual($0.el, fel) }) {
+                    // the walk has it but the field did not say it was focused
+                    w.lock.lock()
+                    if !w.abandoned, known.at < w.elements.count { w.elements[known.at]["focused"] = true }
+                    w.lock.unlock()
+                } else if let r = read(fel), FocusPolicy.isTextRole(r.role), let f = r.frame, f.width >= 1, f.height >= 1,
+                          screens.contains(where: { $0.intersects(f) }) {
+                    let id = AXRegistry.shared.add(fel, client: client)
+                    var e = element(id, fel, parent: nil, raw: r, actions: actions(fel))
+                    e["focused"] = true
+                    e["keyboard_field"] = true   // found by asking the app, not by walking the window
+                    w.lock.lock()
+                    if !w.abandoned { w.elements.append(e) }
+                    w.lock.unlock()
+                }
+            }
+        }
         while head < queue.count {
             if w.isAbandoned() { truncated = true; return }
             if count >= maxNodes { truncated = true; return }
@@ -541,8 +569,13 @@ enum AX {
                         e["path"] = p   // the file or folder this Finder item stands for
                     }
                     w.lock.lock()
+                    let place = w.elements.count
                     if !w.abandoned { w.elements.append(e) }
                     w.lock.unlock()
+                    if FocusPolicy.isTextRole(r.role) {
+                        if r.focused == true { sawFocus = true }
+                        textEls.append((el: n.el, at: place))
+                    }
                     count += 1
                     emitId = id
                 }

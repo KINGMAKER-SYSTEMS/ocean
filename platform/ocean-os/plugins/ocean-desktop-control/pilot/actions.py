@@ -799,6 +799,25 @@ def ground(a: Action, ob: Observation) -> Grounded:
     return Grounded(None, None, None, "key")
 
 
+def _editing_inside(c: Candidate, ob: Optional[Observation]) -> Optional[Candidate]:
+    """The text field that has the keyboard, when it is `c` itself as found
+    by asking the app, or lies inside `c` (the name field of a row being
+    renamed). None otherwise."""
+    if ob is None or c is None:
+        return None
+    if c.keyboard and c.is_text and not c.secure:
+        return c
+    if c.is_text:
+        return None
+    fx, fy, fw, fh = c.frame
+    for f in ob.candidates:
+        if f.focused and f.is_text and not f.secure and f.idx != c.idx:
+            x, y = f.center
+            if fx <= x <= fx + fw and fy <= y <= fy + fh:
+                return f
+    return None
+
+
 def _find_app(client, name: str) -> Optional[Dict[str, Any]]:
     try:
         apps = client.call("apps", {}) or []
@@ -885,7 +904,25 @@ def execute(a: Action, g: Grounded, client, guard, ob: Observation) -> Dict[str,
         else:
             res = send("click", {"x": g.x, "y": g.y, "button": "right"})
     elif a.do == "type":
-        if c is not None:
+        inner = _editing_inside(c, ob) if c is not None else None
+        if inner is not None and "\n" not in a.text:
+            # A name is being edited in place (a Finder rename): the keyboard
+            # is already in that field, which is not part of the row. Pressing
+            # the row would end the edit and the text would go nowhere, so the
+            # text goes in at the keyboard, over what the field holds.
+            try:
+                there = (send("ax_focus", {"id": inner.id}) or {}).get("focused")
+            except (BadRequest, NotPermitted):
+                there = False
+            if there is False:
+                raise BadRequest("the name field no longer has the keyboard, so nothing was typed", "focus_failed")
+            send("key", {"combo": "cmd+a"})
+            res = send("type", {"text": a.text}) if a.text else {"ok": True}
+            via = "key"
+        elif c is not None and not c.is_text and c.role in ("AXRow", "AXCell", "AXOutline", "AXTable"):
+            raise BadRequest('element %d is a row, not a text field, so nothing was typed. To rename it: press it ; '
+                             'key return ; type "Name" ; key return' % c.idx, "not_a_field")
+        elif c is not None:
             if c.is_text and "\n" not in a.text:
                 # `there`: whether the keyboard is known to be in this field.
                 # An app can accept a focus request and leave the keyboard

@@ -81,6 +81,8 @@ class Desktop(object):
         # toolbar field does), "dead" neither, "legacy" a helper that does not
         # say and does not move it.
         self.size = {"shown": False, "value": "12", "sel": False, "committed": None, "focus": "ax"}
+        self.renaming = None      # Files: {"name", "text", "all"} while an item's name is being edited in place
+        self.folders = {}         # Files: folder name -> the items moved into it
         self.selection = None     # the text selected in the Editor's document
         self.bold = []            # stretches of the Editor's document made bold
         self.focus_later = None   # (monotonic, key): a field that takes the keyboard a moment after a command
@@ -135,12 +137,25 @@ class Desktop(object):
         if app == "Files":
             add("sort_size", "AXButton", "Sort by Size")
             add("sort_name", "AXButton", "Sort by Name")
+            field = None
             for name, kb in self.files:
-                add("row:" + name, "AXRow", "%s  %s" % (name, _size(kb)), actions=("AXPress",))
+                editing = self.renaming is not None and self.renaming["name"] == name
+                # as in Finder: a row whose name is being edited does not show the name
+                add("row:" + name, "AXRow", ("%s  Folder" % _size(kb)) if editing else "%s  %s" % (name, _size(kb)),
+                    actions=("AXPress",))
                 if self.selected == name:
                     els[-1]["selected"] = True
+                if editing:
+                    fr = els[-1]["frame"]
+                    field = {"key": "rename", "role": "AXTextField", "value": self.renaming["text"],
+                             "frame": [fr[0] + 20.0, fr[1] + 4.0, 120.0, 16.0], "enabled": True, "actions": [],
+                             "focused": True, "keyboard_field": True}
+                    if self.renaming.get("all"):
+                        field["selection"] = self.renaming["text"]
             add("trash", "AXButton", "Move to Trash", enabled=self.selected is not None)
             add("delete", "AXButton", "Delete permanently", enabled=self.selected is not None)
+            if field is not None:
+                els.append(field)     # last, with no parent: the helper adds it after the window walk
         elif app == "Editor":
             add("text", "AXTextArea", None, value=self.editor_text, desc="document body",
                 actions=(), w=600, h=300)
@@ -237,7 +252,8 @@ class Desktop(object):
                 self.sort = "name"
                 self.files.sort(key=lambda f: f[0])
             elif key.startswith("row:"):
-                self.selected = key[4:]
+                self.end_rename(True)        # pressing a row ends an edit in place, as in Finder
+                self.selected = key[4:] if any(f[0] == key[4:] for f in self.files) else self.selected
             elif key == "trash" and self.selected:
                 self.trash.append(self.selected)
                 self.files = [f for f in self.files if f[0] != self.selected]
@@ -274,7 +290,38 @@ class Desktop(object):
         if self.focus_later is not None and time.monotonic() >= self.focus_later[0]:
             self.focus, self.focus_later = self.focus_later[1], None
 
+    def end_rename(self, commit):
+        r, self.renaming = self.renaming, None
+        if r is None:
+            return
+        self.focus = None
+        new = r["text"].strip()
+        if commit and new and new != r["name"]:
+            self.files = [((new, kb) if n == r["name"] else (n, kb)) for n, kb in self.files]
+            if r["name"] in self.folders:
+                self.folders[new] = self.folders.pop(r["name"])
+            if self.selected == r["name"]:
+                self.selected = new
+
+    def menu_did(self, path):
+        if self.front == "Files" and path == ["File", "New Folder with Selection"] and self.selected:
+            moved = self.selected
+            kb = dict(self.files).get(moved, 0)
+            self.files = [f for f in self.files if f[0] != moved] + [("New Folder With Items", kb)]
+            self.folders["New Folder With Items"] = [moved]
+            self.selected = "New Folder With Items"
+            self.renaming = {"name": "New Folder With Items", "text": "New Folder With Items", "all": True}
+            self.focus = "rename"
+
     def key(self, combo):
+        if self.front == "Files" and self.renaming is not None:
+            if combo == "cmd+a":
+                self.renaming["all"] = True
+            elif combo in ("return", "enter"):
+                self.end_rename(True)
+            elif combo == "escape":
+                self.end_rename(False)
+            return
         if self.front == "Editor":
             p = self.panel
             if p is None and self.focus == "size":
@@ -357,6 +404,11 @@ class Desktop(object):
 
     def type_text(self, text):
         f = self.focus
+        if self.front == "Files":
+            r = self.renaming
+            if r is not None:
+                r["text"] = text if r.pop("all", False) else r["text"] + text
+            return      # with no name being edited, typing in a file list goes nowhere
         if self.front == "Editor" and self.panel is not None and f in ("saveas", "gotofield"):
             p = self.panel
             if f == "gotofield":
@@ -431,6 +483,7 @@ class Desktop(object):
                 "panel": self.panel, "opened": self.opened, "mail": self.mail,
                 "menu_pressed": self.menu_pressed, "size": self.size,
                 "selection": self.selection, "bold": self.bold,
+                "folders": self.folders, "renaming": self.renaming,
                 "login": {"user": self.login["user"], "signed_in": self.login["signed_in"],
                           "password_set": bool(self.login["password"])},
                 "chat": self.chat, "erased": self.erased,
@@ -705,6 +758,7 @@ def do_input(method, p):
         if item is None or item.get("submenu") or not item.get("enabled", True):
             raise Err("disabled", "that item cannot be pressed now")
         D.menu_pressed.append(" > ".join(p["path"]))
+        D.menu_did(list(p["path"]))
         return {"ok": True, "title": item["title"], "path": list(p["path"])}
     elif method == "type":
         if len(p.get("text", "")) > 2000:

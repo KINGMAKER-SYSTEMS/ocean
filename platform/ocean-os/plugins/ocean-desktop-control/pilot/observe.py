@@ -98,7 +98,7 @@ def _clip(s: str, n: int = LABEL_MAX) -> str:
 class Candidate(object):
     __slots__ = ("idx", "id", "role", "subrole", "label", "value", "enabled", "focused",
                  "selected", "secure", "frame", "center", "actions", "long_value", "in_dialog", "path",
-                 "selection")
+                 "selection", "keyboard")
 
     def __init__(self, idx, el, label=None, long_value=False):
         self.idx = idx
@@ -111,6 +111,9 @@ class Candidate(object):
         self.long_value = long_value
         self.enabled = el.get("enabled", True) is not False
         self.focused = bool(el.get("focused"))
+        # a text field the helper found by asking the app where the keyboard
+        # is (an in-place edit, such as a Finder rename), not in the window walk
+        self.keyboard = bool(el.get("keyboard_field"))
         sel = el.get("selection")
         self.selection = one_line(sel, 200) if isinstance(sel, str) and sel and not is_secure(el) else None
         self.selected = bool(el.get("selected"))
@@ -399,7 +402,7 @@ class Observation(object):
             if not c.enabled:
                 flags.append("disabled")
             if c.focused:
-                flags.append("focused")
+                flags.append("has the keyboard: a name being edited, type goes here" if c.keyboard else "focused")
             if c.selected:
                 flags.append("selected")
             if c.secure:

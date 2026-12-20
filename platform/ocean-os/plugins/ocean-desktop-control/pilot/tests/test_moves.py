@@ -479,5 +479,71 @@ class SelectText(unittest.TestCase):
         self.assertIn("You sent exactly that before", third)
 
 
+class Renaming(unittest.TestCase):
+    """A name being edited in place, as Finder does after New Folder with
+    Selection: the field with the keyboard is not part of the row."""
+
+    def tearDown(self):
+        h = getattr(self, "h", None)
+        if h is not None:
+            h.close()
+
+    def _run(self, replies, say="put the notes in a folder called Receipts"):
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            r = replies[min(n, len(replies)) - 1]
+            return chunks(r(body) if callable(r) else r)
+        self.h = h = Harness(rule)
+        h.fake("_fake.front", {"app": "Files"})
+        r = h.pilot.say(say)
+        return h, h.wait_done(r["task_id"], timeout=20)
+
+    NEW = staticmethod(lambda b: 'press %d ; menu "File > New Folder with Selection"' % find(b, "notes.txt"))
+
+    @staticmethod
+    def _field(body):
+        import re
+        return int(re.search(r"^(\d+) textfield =New Folder With Items", last_user_text(body), re.M).group(1))
+
+    def _after_menu(self, h):
+        log = h.input_log()
+        at = next(i for i, x in enumerate(log) if x["method"] == "menu_press")
+        return [x["method"] for x in log[at + 1:]]
+
+    def test_the_field_with_the_keyboard_is_shown_to_the_planner(self):
+        h, done = self._run([self.NEW, 'done "ok"'])
+        text = last_user_text(h.model.requests[1]["body"])
+        self.assertIn("=New Folder With Items", text)
+        self.assertIn("has the keyboard", text)
+        self.assertIn('[selected text: "New Folder With Items"]', text)
+
+    def test_typing_at_the_row_goes_into_the_name_being_edited(self):
+        h, done = self._run([self.NEW, lambda b: 'type %d "Receipts" ; key return' % find(b, "Folder"), 'done "ok"'])
+        self.assertTrue(done["ok"], done)
+        w = h.world()
+        self.assertIn("Receipts", w["files"])
+        self.assertEqual(w["folders"], {"Receipts": ["notes.txt"]})
+        self.assertEqual(self._after_menu(h), ["ax_focus", "key", "type", "key"])   # the row is never pressed
+
+    def test_typing_at_the_field_by_number(self):
+        h, done = self._run([self.NEW, lambda b: 'type %d "Receipts" ; key return' % self._field(b), 'done "ok"'])
+        self.assertEqual(h.world()["folders"], {"Receipts": ["notes.txt"]})
+        self.assertNotIn("ax_set_value", self._after_menu(h))   # at the keyboard, as a person renames
+
+    def test_the_whole_thing_in_one_reply(self):
+        h, done = self._run([lambda b: self.NEW(b) + ' ; type "Receipts" ; key return', 'done "ok"'])
+        self.assertTrue(done["ok"], done)
+        self.assertEqual(h.world()["folders"], {"Receipts": ["notes.txt"]})
+        self.assertEqual(len(h.model.requests), 2)
+
+    def test_typing_at_a_plain_row_types_nothing_and_says_how_to_rename(self):
+        h, done = self._run([lambda b: 'type %d "Receipts"' % find(b, "notes.txt"), 'done "ok"'], "rename the notes")
+        self.assertNotIn("type", [x["method"] for x in h.input_log()])
+        self.assertNotIn("ax_press", [x["method"] for x in h.input_log()])
+        note = last_user_text(h.model.requests[1]["body"])
+        self.assertIn("is a row, not a text field", note)
+        self.assertIn("key return", note)
+
+
 if __name__ == "__main__":
     unittest.main()

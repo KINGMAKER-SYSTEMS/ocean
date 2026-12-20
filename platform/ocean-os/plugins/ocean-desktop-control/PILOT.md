@@ -203,6 +203,15 @@ returns.
   sent. Checked live in TextEdit: 17 ms, selection read back. A JSON
   action `{"do": "select", "target": N}` without text is still the click
   some planners mean by it.
+- **A name being edited in place.** After New Folder with Selection, or
+  Return on a selected item, Finder puts the keyboard in a name field that
+  is not part of the row; the list used to show no focused element, the
+  planner typed at the row, the pilot pressed the row (which ends the edit)
+  and the text went nowhere. The helper now reports that field
+  (`keyboard_field`), the list marks it "has the keyboard", and `type N`
+  at the row or at the field goes in at the keyboard over what the field
+  holds. `type N` at a row with no name being edited types nothing and says
+  how to rename. Checked live on a scratch folder.
 - **A report in place of `done`.** A planner that finishes sometimes writes
   "# Goal Achieved" and a summary and never sends the command; on a slow
   host the pilot then sat a minute reading it. A short line that says only

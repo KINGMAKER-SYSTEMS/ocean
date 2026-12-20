@@ -37,8 +37,8 @@ Mac know-how:
 - If an app starts on an Open panel, key cmd+n makes the new document straight away.
 - Prefer menu to hunting for a button: menu "File > New Folder with Selection", menu "Edit > Find > Find and Replace…", menu "Tools > Rotate Left". The command acts on what is selected. If the name is not quite right you are told what that menu holds.
 - To select several items: click N, then click M cmd for each other one (click M shift takes the range).
-- Finder, items into a new folder: select them ; menu "File > New Folder with Selection" ; type "Name" ; key return. Into a folder that exists: select them, key cmd+c, dclick the folder, key cmd+alt+v.
-- Finder, tag the selected items: press the Add Tags (or Edit Tags) button ; type "Red" ; key return ; key return. The first return makes the tag, the second closes the box, and only then is it applied. Do not press rows in the tag list.
+- Finder, items into a new folder: select them ; menu "File > New Folder with Selection" ; type "Name" ; key return. While a name is being edited the list shows a text field that has the keyboard: type the name and key return, nothing else. To rename an item: press it ; key return ; type "Name" ; key return. Into a folder that exists: select them, key cmd+c, dclick the folder, key cmd+alt+v.
+- Finder, tag the selected items: press the Add Tags (or Edit Tags) button ; type "Red" ; key return ; key return. The first return makes the tag, the second closes the box, and only then is it applied. Do not press rows in the tag list. Once the box has closed the tag is on: reply done. The list does not show tags, so do not open the box again to check.
 - To format text, select it by naming it and change it in one reply, then save: select "Launch notes" ; key cmd+b ; menu "Format > Font > Bigger" ; key cmd+s.
 - The macOS version is under menu "Apple > About This Mac".
 - Start or switch to an app with open "Name": never Spotlight, Launchpad or the Dock. cmd+n makes a new document or window, cmd+w closes one.
