@@ -102,7 +102,7 @@ Fifth batch (2026-12-20 07:28, downloads and the PDF merge): 0 of 2. Downloads (
 
 What changed in answer: a list row is found again by its full text when the list has scrolled or re-sorted (only rows; a button elsewhere is still another button); a command's identity includes what it opens, activates or drags onto.
 
-What the fifth batch says about the planner: asked for an up-front plan for five hard goals, with and without 12 s of thinking, it gives the same wrong Mac know-how (copy and paste to move files, invented Automator actions). The gap is knowledge of the Mac, not the shape of the loop. Given Apple's own help text for the task it plans the PDF merge correctly (thumbnails, drag the PDF into the sidebar, delete the blank pages). The help index for every Apple app (92 books, Logic Pro and Numbers included) is already on the Mac under the user's help cache; the step text is on Apple's support site by topic id. `pilot/helpbook.py` (in progress) reads that.
+What the fifth batch says about the planner: asked for an up-front plan for five hard goals, with and without 12 s of thinking, it gives the same wrong Mac know-how (copy and paste to move files, invented Automator actions). The gap is knowledge of the Mac, not the shape of the loop. Given Apple's own help text for the task it plans the PDF merge correctly (thumbnails, drag the PDF into the sidebar, delete the blank pages). The help index for every Apple app (92 books, Logic Pro and Numbers included) is already on the Mac under the user's help cache; the step text is on Apple's support site by topic id. `pilot/helpbook.py` and `pilot/guide.py` (built, off by default behind `--help-lookup`; see `pilot/HELPBOOK.md`) reads that.
 
 Not verified: the fixes after the fourth batch on the real apps, the one-row double click and the forced quit and disk-image detach in cleanup (unit tests and fakes only; the slower drag and drop and the window cleanup did run live in the fourth batch), the hard tier beyond those three batches, the other 14 easy real-app tasks, the easy tasks again without the recipes, any comparison with another assistant, vision or voice live, whether Finder list rows report `AXURL` on this macOS (desktop icons do), reading a Finder window's folder when its path bar is hidden and the folder is empty (the disk lookup by name is the fallback), the helper's on-screen review-card checks (`--visible-review`, written, not run), loading by a running Ocean daemon, any CI build, and whether a copied `bin/deskd` keeps its macOS permission grants.
 
@@ -121,3 +121,14 @@ Owned by bench/README.md
 ## Child devlog Index
 
 No child devlogs.
+
+### Sixth and seventh live hard batches (2026-12-20), and what they changed
+
+Both batches were 0 of 2 (hard tier so far: 3 passes in 18 cold runs). What the journals showed, and the general fix for each, all unit-tested and none yet proven live:
+
+- It read nine documents, found the three right ones, then forgot and started again: it now keeps its last twelve sentences in view, not four (`SAID_KEPT`).
+- A reply that described the next step in words and stopped was asked for again from scratch and came back word for word. Two changes: its own reply is shown back to it once (`Task.unread_reply`), and a short second call writes the command for what it said (`Pilot._restate`, `prompts.restate_system`; 8 of 10 real ones in 0.5 to 1.2 s). What the second call writes is parsed, checked and reviewed like any reply.
+- A false `done`: a task that took eight looks or more is asked once, with time to think, to match each part of the goal to the screen (`Pilot._check_done`, `prompts.DONE_CHECK`). Replayed on two real endings it confirmed the finished one and went to look at the unfinished one.
+- The planner does not know the Mac. `pilot/guide.py` has it write the help-article titles it would look for, finds candidates in this Mac's own help books (`pilot/helpbook.py`), has it pick, and shows it those steps with the goal. On six goals across Preview, Finder, Logic Pro, Numbers and QuickTime it picked the right articles in about a second. Text is the copy already on this Mac unless `--help-fetch` is given.
+- Still open: Finder's content search finds nothing on this Mac because Spotlight indexing is off, and the planner then opens Terminal to grep, which stops at a high review card. Turning indexing on is the owner's call.
+

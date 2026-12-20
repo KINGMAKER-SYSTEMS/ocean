@@ -23,6 +23,7 @@ from . import tars
 from .actions import (Action, InvalidAction, execute, ground, parse_reply, parse_uitars,
                       split_reply, validate, why_not_a_command)
 from . import discover
+from . import guide
 from . import grounders
 from . import menus as menu_names
 from . import notebook as notes_mod
@@ -187,6 +188,8 @@ class Task(object):
         self.last_invalid = None   # type: Optional[str]   # the last reply that had no command, to spot it sent again
         self.unread_reply = None   # type: Optional[str]   # a reply with no command, shown back once so it can be put right
         self.done_checked = False  # a long task's "done" is checked against the goal once
+        self.last_look = ""        # the look the planner was last shown, for the second pass on a reply with no command
+        self.restated = 0
         self.said = []             # type: List[str]   # the planner's own remarks, carried as its working memory
         self.acted = []            # type: List[Tuple[str, str]]   # each action that ran: its key, and the screen it was chosen on
         self.repeat_warned = 0
@@ -1208,7 +1211,14 @@ class Pilot(object):
                                     if s2:
                                         self._caption(s2, "assistant", 4000)
                                 else:
-                                    s2, acts = parse_reply(val)
+                                    try:
+                                        s2, acts = parse_reply(val)
+                                    except InvalidAction:
+                                        # it said what it would do and gave no command: one short
+                                        # second call writes the command for what it said
+                                        s2, acts = self._restate(task, val)
+                                        if not acts:
+                                            raise
                                 if s2 and not say:
                                     say = s2
                                 raw_seen.extend(acts)
@@ -1388,6 +1398,7 @@ class Pilot(object):
                               changes=changes_between(task.prev_items, items_now),
                               kept=_keep_text(task.seen_text, ob))
         task.prev_items = items_now
+        task.last_look = obs_text
         use_vision = ob.image_b64 is not None and self.vision is not None
         client = self.vision if use_vision else self.planner
         self._tars_call = bool(use_vision and tars.is_tars(self.vision.model, self.cfg.vision_style))
@@ -1716,6 +1727,36 @@ class Pilot(object):
             return None
         return self._keep_commands(app, listing)
 
+    def _side_ask(self, system: str, user: str, max_tokens: int) -> str:
+        """One short question to the planner outside the task's own exchange."""
+        text, _ = self.planner.complete_text([{"role": "system", "content": system},
+                                              {"role": "user", "content": user}], max_tokens=max_tokens)
+        return text or ""
+
+    def _restate(self, task: Task, reply: str) -> Tuple[Optional[str], List[Dict[str, Any]]]:
+        """A reply that describes the next step in words and stops. Asked
+        again from scratch the planner writes the same words; asked only to
+        put the passage's first step as a command, against the elements it
+        was shown, it does (8 of 10 real ones, 0.5 to 1.2 s). What comes back
+        is parsed and checked like any reply. (None, []) when that fails."""
+        passage = (reply or "").strip()
+        at = task.last_look.find("Elements (")
+        if not self.cfg.restate or len(passage) < 40 or at < 0 or task.restated >= RESTATE_MAX or self.planner is None:
+            return None, []
+        task.restated += 1
+        t0 = time.monotonic()
+        try:
+            line = self._side_ask(prompts.restate_system(),
+                                  task.last_look[at:at + 6000] + "\n\nThe passage:\n" + passage[:700], 120)
+            _, acts = parse_reply(line.strip())
+        except (InvalidAction, ModelError, OSError) as e:
+            self.journal.write(task.id, "restate", {"ok": False, "error": one_line(e, 160)})
+            return None, []
+        self.journal.write(task.id, "restate", {"ok": True, "line": one_line(line, 200),
+                                                "ms": round((time.monotonic() - t0) * 1000, 1)})
+        first = re.split(r"(?<=[.!?])\s", passage, 1)[0]
+        return one_line(first, 200), acts
+
     def _check_done(self, task: Task, a: Action) -> bool:
         """A long task that says it is finished is asked once, with time to
         think, to match each part of the goal to what the screen shows.
@@ -1746,13 +1787,18 @@ class Pilot(object):
 
         def work():
             t0 = time.monotonic()
+            asked, read = [], []   # type: List[str], List[str]
             try:
-                text = hb.brief(goal, bundle_id=bundle, app_name=name, max_chars=1400, k=2)
+                text = None
+                if self.planner is not None and hasattr(hb, "search"):
+                    text, asked, read = guide.build(hb, self._side_ask, goal, bundle, name)
+                if not text:
+                    text = hb.brief(goal, bundle_id=bundle, app_name=name, max_chars=1400, k=2)
             except Exception as e:   # an aid: a bad index or a dead network must not stop the task
                 self.journal.write(task.id, "guide", {"app": key, "error": one_line(e, 200)})
                 return
-            lines = _guide_lines(text, 1500)
-            self.journal.write(task.id, "guide", {"app": key, "chars": len(lines),
+            lines = _guide_lines(text, 2200)
+            self.journal.write(task.id, "guide", {"app": key, "chars": len(lines), "asked": asked, "read": read,
                                                   "ms": round((time.monotonic() - t0) * 1000, 1)})
             if lines:
                 _keep_guide(task.guides, key, lines)
@@ -2637,6 +2683,7 @@ KEPT_DOCS, KEPT_CHARS, KEPT_TOTAL = 6, 1500, 5000
 # mentions what, which page is blank). Four of them were gone before a search
 # through nine documents was over, and it started the search again.
 SAID_KEPT = 12
+RESTATE_MAX = 12      # second passes on replies with no command, per task
 KEPT_GUIDES = 3
 
 

@@ -1482,3 +1482,52 @@ class DoneIsChecked(unittest.TestCase):
     def test_it_can_be_turned_off(self):
         h = self.run_task(8, 'done "all of it"', done_check_after=0)
         self.assertEqual(len(h.model.requests), 9)
+
+
+class SaidButNoCommand(unittest.TestCase):
+    """A reply that describes the next step and stops gets one short second
+    call that writes the command for it."""
+    PROSE = ("I can see the folder. There is still an untitled folder that needs a new name. "
+             "Let me rename it first, then move the files into it.")
+
+    def tearDown(self):
+        self.h.close()
+
+    def run_task(self, second, **cfg):
+        def rule(body, idx, srv):
+            sysmsg = body["messages"][0]["content"]
+            if sysmsg.startswith("You write one command line"):
+                srv.state["restate"] = srv.state.get("restate", 0) + 1
+                srv.state["restate_user"] = body["messages"][-1]["content"]
+                return chunks(second)
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            return chunks(self.PROSE if n == 1 else 'done "ok"')
+        self.h = h = Harness(rule, restate=True, **cfg)
+        r = h.pilot.say("tidy up")
+        h.wait_done(r["task_id"], timeout=20)
+        return h, r
+
+    def test_the_command_for_what_it_said_runs(self):
+        h, r = self.run_task("key return")
+        self.assertEqual(h.model.state["restate"], 1)
+        self.assertIn("Elements (", h.model.state["restate_user"])
+        self.assertIn("Let me rename it first", h.model.state["restate_user"])
+        keys = [x["params"]["combo"] for x in h.input_log() if x["method"] == "key" and x["status"] == "ok"]
+        self.assertEqual(keys, ["return"])
+        j = [x for x in h.pilot.journal.history(r["task_id"]) if x.get("kind") == "restate"]
+        self.assertEqual([x["ok"] for x in j], [True])
+        # the look after it carries no complaint about a reply with no command
+        self.assertNotIn("had no command", last_user_text(h.model.requests[-1]["body"]))
+
+    def test_a_second_pass_that_is_not_a_command_changes_nothing(self):
+        h, r = self.run_task("I would rename the folder.")
+        self.assertEqual([x for x in h.input_log() if x["method"] in ("key", "click", "type")], [])
+        notes = [last_user_text(q["body"]) for q in h.model.requests
+                 if not q["body"]["messages"][0]["content"].startswith("You write one command line")]
+        self.assertTrue(any("Your last reply had no command" in n for n in notes))
+
+    def test_what_it_writes_is_still_reviewed(self):
+        # the second pass has no way round the review of a risky command
+        h, r = self.run_task('type "rm -rf ~/Documents" !high', high_review_ms=300)
+        self.assertEqual([x for x in h.input_log() if x["method"] == "type" and x["status"] == "ok"], [])
+        self.assertTrue([e for e in h.events if e["event"] == "review"])

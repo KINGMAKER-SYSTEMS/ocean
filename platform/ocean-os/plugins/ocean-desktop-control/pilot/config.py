@@ -50,6 +50,7 @@ class Config:
     max_steps: int = 150
     max_batch: int = 12
     max_declines: int = 2          # the review that ends a task: the first decline lets it try another way
+    restate: bool = True          # a reply with no command gets one short second call that writes the command for what it said
     done_check_after: int = 8     # a task that took this many looks or more is asked once to check its "done" against the goal (0: never)
     nudge_after_steps: int = 10   # from this many steps on, each look reminds the planner how long it has been at it
     place_search: bool = True          # goto may look a folder up on disk by name
@@ -63,7 +64,7 @@ class Config:
     menu_commands: bool = True         # `menu "File > Save"`, and the app's menu names in the planner's view
     name_wait_ms: int = 900            # how long a later command of a reply waits for the element it names to appear
     help_lookup: bool = False          # read this Mac's own help books for how an app does a task (helpbook.py)
-    help_fetch: bool = True            # fetch a topic's steps from Apple's help site when not cached (only the topic id goes out)
+    help_fetch: bool = False           # also fetch a topic's page from Apple's help site (only the book and topic id go out); off: the text already on this Mac
     notebook: bool = True              # learn from finished tasks on this Mac and recall what fits (notebook.py)
     goto_field_wait_ms: int = 400      # for the go-to-folder field to open before typing into it
     # A request that is one plain command (open an app, scroll, press a key,

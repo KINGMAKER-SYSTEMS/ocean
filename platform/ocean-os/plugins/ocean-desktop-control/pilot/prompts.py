@@ -75,6 +75,16 @@ DONE_CHECK = ("Before this is finished: go through the goal part by part. For ea
               "commands for that part, or to look at it, instead.")
 
 
+def restate_system() -> str:
+    """For the second look at a reply that said what to do but gave no
+    command: the same command list the planner has, and nothing else."""
+    cmds = SYSTEM.split("Commands (", 1)[1].split("\n\nRules:", 1)[0]
+    return ("You write one command line for an assistant that controls a Mac. You are given the elements on the screen and "
+            "a passage saying what should be done next. Reply with exactly one line: the command, or commands joined by "
+            "\" ; \", for the first thing the passage says to do, using numbers or names from the element list. No other "
+            "words, no explanation, no markdown.\n\nCommands (" + cmds)
+
+
 MERGE_SYSTEM = """An assistant is carrying out a goal on the user's computer. While it works the user says something new. Decide whether the new words correct or refine the current goal ("merge") or start a different task ("replace"). Reply with one JSON object only:
 {"mode":"merge"|"replace","goal":"<the complete goal to pursue from now on>"}"""
 
