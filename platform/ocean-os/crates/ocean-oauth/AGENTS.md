@@ -97,3 +97,8 @@ This crate owns browser OAuth 2.0 + PKCE login for provider subscriptions: bind 
   orphan saved logins; the test also asserts the keys stay pairwise distinct and
   every provider still round-trips `label()`/`from_label()`. Validation:
   `cargo test -p ocean-oauth --lib auth_json_key` (from `platform/ocean-os`).
+
+- 2026-12-19 — codex-rt (codex), issue #1838. Six direct store tests cover
+  missing and present provider blocks, selective removal, ChatGPT host ID reuse,
+  and logout retaining only the five registration fields. All 12 tests passed
+  with `cargo test -p ocean-oauth store::`.

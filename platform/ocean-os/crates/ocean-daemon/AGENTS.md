@@ -543,6 +543,14 @@ target.
   The route carries a route-specific `DefaultBodyLimit` of
   `voice_speech::MAX_STT_AUDIO_BYTES` (12 MiB) so a 5-minute 16 kHz mono WAV
   (~9.6 MB) is accepted; larger bodies return `413 Payload Too Large`.
+- `src/voice_speech.rs` classifies STT request, transport, HTTP status and
+  malformed-success errors. Only transport failures and 5xx warrant fallback.
+  Deferred request-builder failures stay local request errors; successful JSON
+  must be valid UTF-8. Redact the supplied credential from HTTP error details
+  before Unicode-safe truncation, so echoed keys never reach logs or clients.
+  Its OpenAI multipart client uses `whisper-1`, English and JSON with format-specific
+  MIME metadata; `/v1/voice/stt` remains xAI-only until fallback policy is wired.
+  Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon voice`.
 - `POST /v1/voice/realtime/client-secret` resolves only the dedicated Realtime
   voice credential (`OCEAN_OPENAI_REALTIME_API_KEY`,
   `OPENAI_REALTIME_API_KEY`, or auth-file `openai-realtime.api_key`). It must
@@ -1295,6 +1303,8 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
 - `cargo test -p ocean-daemon bus::tests::`
 - `cargo test -p ocean-daemon fulfillment -- --nocapture`
 - `cargo test -p ocean-daemon cors::tests:: -- --nocapture`
+  covers `BrowserOrigins::trusts` directly for built-in origins, lookalike
+  hosts, and case-insensitive operator allowlist entries.
 - `cargo test -p ocean-daemon host_guard:: --locked -- --test-threads=1`
 - `cargo test -p ocean-daemon cross_site_write:: --locked -- --test-threads=1`
 - `cargo test -p ocean-daemon startup::tests::allowed_hosts_ --locked -- --test-threads=1`
@@ -1348,6 +1358,10 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
 - Manual daemon health check when route/startup behavior changes: `curl http://127.0.0.1:4780/health`
 
 ## Child devlog Index
+
+- `tests/voice_speech/openai_client.rs` — OpenAI STT multipart, loopback HTTP
+  and structured failure classification fixtures, including credential redaction,
+  deferred builder failures and invalid UTF-8 → `src/voice_speech.rs`.
 
 - [Call HTTP adapters](../../docs/specs/2026-12-15-ocean-daemon-calls-extraction-manifest.md) and
   [call sessions](../../docs/specs/2026-12-15-ocean-daemon-call-session-extraction-manifest.md) → `src/calls.rs`.
