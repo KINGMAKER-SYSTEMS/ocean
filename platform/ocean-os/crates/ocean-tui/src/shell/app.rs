@@ -523,6 +523,14 @@ struct ModelConfigTask {
     handle: tokio::task::JoinHandle<()>,
 }
 
+#[derive(Default)]
+struct SessionTitleSaveState {
+    latest_generation: u64,
+    in_flight_generation: Option<u64>,
+    queued: Option<(u64, String)>,
+    last_confirmed: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PendingModelPin {
     /// `None` only while the first session is still being created.
@@ -630,6 +638,18 @@ pub struct App {
     /// Latest session model read/save. Same-session saves serialize so an older
     /// already-admitted PATCH cannot commit after a newer selection.
     model_config_task: Option<ModelConfigTask>,
+    /// Monotonic local rename generation fencing delayed `/rename` completions.
+    session_title_generation: u64,
+    /// Per-session serialized rename queue so rapid `/rename` commands and
+    /// A→B→A switches never race or let an older rename overwrite a newer one.
+    session_title_saves: HashMap<AgentSessionId, SessionTitleSaveState>,
+    /// Monotonic epoch advanced whenever a daemon-confirmed title is applied,
+    /// reconciling in-flight discovery scans started before that confirmation.
+    session_title_epoch: u64,
+    confirmed_session_titles: HashMap<String, (u64, String)>,
+    rail_dirty: bool,
+    rail_loading: bool,
+    rail_refresh_generation: u64,
     /// Local selection awaiting durable session authority. Revisioned events
     /// remain observable while this optimistic selection is pending; the PATCH
     /// response/event revision decides which authority is newest.
@@ -962,6 +982,13 @@ impl App {
             model_config_revision: None,
             authoritative_model: None,
             model_config_task: None,
+            session_title_generation: 0,
+            session_title_saves: HashMap::new(),
+            session_title_epoch: 0,
+            confirmed_session_titles: HashMap::new(),
+            rail_dirty: false,
+            rail_loading: false,
+            rail_refresh_generation: 0,
             pending_model_pin: None,
             stream_task: None,
             health_task: None,
@@ -2313,7 +2340,7 @@ impl App {
     fn press(&mut self, btn: Btn) {
         match btn {
             Btn::Sessions => {
-                self.show_sessions = !self.show_sessions;
+                self.set_sessions_visible(!self.show_sessions);
                 if !self.show_sessions && self.focus == Focus::Sessions {
                     self.focus_to(Focus::Center);
                 }
@@ -2539,6 +2566,98 @@ impl App {
                 }
                 self.restart_requested = true;
                 return;
+            }
+            Action::SetSessionTitle(title) => {
+                if let Some(session_id) = self.session_id {
+                    self.session_title_generation = self.session_title_generation.wrapping_add(1);
+                    let generation = self.session_title_generation;
+                    let state = self.session_title_saves.entry(session_id).or_default();
+                    state.latest_generation = generation;
+                    let already_running = state.in_flight_generation.is_some();
+                    if already_running {
+                        state.queued = Some((generation, title.clone()));
+                    } else {
+                        state.in_flight_generation = Some(generation);
+                        state.queued = None;
+                        self.start_session_title_save(session_id, generation, title.clone());
+                    }
+                    self.set_notice(
+                        if self.chat.is_busy() || self.compacting_session == Some(session_id) {
+                            "rename queued · waiting for active session operation".into()
+                        } else if already_running {
+                            "rename queued · waiting for prior rename".into()
+                        } else {
+                            "renaming session…".into()
+                        },
+                    );
+                } else {
+                    self.set_notice("no session yet — send a message first".into());
+                }
+            }
+            Action::SessionTitleWaiting {
+                session_id,
+                generation,
+            } => {
+                if self.session_id == Some(*session_id)
+                    && self.session_title_saves.get(session_id).is_some_and(|s| {
+                        s.in_flight_generation == Some(*generation)
+                            && s.latest_generation == *generation
+                    })
+                {
+                    self.set_notice("rename queued · waiting for active session operation".into());
+                }
+            }
+            Action::SessionTitleResolved {
+                session_id,
+                generation,
+                result,
+            } => {
+                let Some(state) = self.session_title_saves.get_mut(session_id) else {
+                    return;
+                };
+                if state.in_flight_generation != Some(*generation) {
+                    return;
+                }
+                state.in_flight_generation = None;
+                let confirmed = result
+                    .as_ref()
+                    .ok()
+                    .filter(|s| s.session_id == *session_id && !s.title.trim().is_empty())
+                    .map(|s| s.title.clone());
+                if let Some(title) = confirmed.as_ref() {
+                    state.last_confirmed = Some(title.clone());
+                }
+                if state.latest_generation != *generation {
+                    if let Some((next_gen, next_title)) = state.queued.take() {
+                        state.in_flight_generation = Some(next_gen);
+                        self.start_session_title_save(*session_id, next_gen, next_title);
+                        return;
+                    }
+                }
+                let fallback = state.last_confirmed.take();
+                self.session_title_saves.remove(session_id);
+                match (confirmed, result) {
+                    (Some(title), _) => {
+                        self.apply_confirmed_session_title(*session_id, &title);
+                        if self.session_id == Some(*session_id) {
+                            self.set_notice(format!("session renamed · {title}"));
+                        }
+                    }
+                    (None, other) => {
+                        if let Some(title) = fallback {
+                            self.apply_confirmed_session_title(*session_id, &title);
+                        }
+                        if self.session_id == Some(*session_id) {
+                            let msg = match other {
+                                Err(e) => {
+                                    format!("could not rename session · {}", errfmt::humanize(e))
+                                }
+                                Ok(_) => "could not rename session".into(),
+                            };
+                            self.set_notice(msg);
+                        }
+                    }
+                }
             }
             Action::Status(s) => self.set_notice(s.clone()),
             Action::Error(s) => self.set_notice(errfmt::humanize(s)),
@@ -3616,6 +3735,7 @@ impl App {
             Action::ResumeSessionsLoaded {
                 workspace_root,
                 include_all,
+                title_epoch,
                 fell_back_global,
                 sessions,
             } => {
@@ -3623,9 +3743,29 @@ impl App {
                     self.resume_loading = false;
                     self.resume_fallback_global = *fell_back_global;
                     if self.resume_open {
-                        self.resume_sessions = sessions.clone();
+                        let mut sessions = sessions.clone();
+                        let missing = self.reconcile_confirmed_titles(&mut sessions, *title_epoch);
+                        self.resume_sessions = sessions;
                         let visible = self.resume_filtered().len();
                         self.resume_sel = self.resume_sel.min(visible.saturating_sub(1));
+                        if missing {
+                            self.request_resume_sessions();
+                        }
+                    }
+                }
+            }
+            Action::RailSessionsLoaded {
+                generation,
+                title_epoch,
+                sessions,
+            } => {
+                if *generation == self.rail_refresh_generation {
+                    self.rail_loading = false;
+                    let mut sessions = sessions.clone();
+                    let _ = self.reconcile_confirmed_titles(&mut sessions, *title_epoch);
+                    self.rail.replace_sessions(sessions);
+                    if self.rail_dirty && self.show_sessions {
+                        self.request_rail_sessions();
                     }
                 }
             }
@@ -3693,7 +3833,7 @@ impl App {
             }
             Action::Navigate(nav) => match *nav {
                 Nav::Sessions => {
-                    self.show_sessions = true;
+                    self.set_sessions_visible(true);
                     self.focus_to(Focus::Sessions);
                 }
                 Nav::Files => {
@@ -4753,6 +4893,101 @@ impl App {
             .map(|pending| pending.model.as_str())
     }
 
+    fn apply_confirmed_session_title(&mut self, session_id: AgentSessionId, title: &str) {
+        let id = session_id.to_string();
+        self.session_title_epoch = self.session_title_epoch.wrapping_add(1);
+        self.confirmed_session_titles
+            .insert(id.clone(), (self.session_title_epoch, title.to_string()));
+        for session in &mut self.resume_sessions {
+            if session.id == id {
+                session.title = title.to_string();
+            }
+        }
+        if !self.rail.set_session_title(&id, title) {
+            if self.show_sessions {
+                self.request_rail_sessions();
+            } else {
+                self.rail_dirty = true;
+            }
+        }
+    }
+
+    fn reconcile_confirmed_titles(
+        &self,
+        sessions: &mut [crate::shell::sessions::Session],
+        scan_epoch: u64,
+    ) -> bool {
+        if scan_epoch == self.session_title_epoch {
+            return false;
+        }
+        for s in sessions.iter_mut() {
+            if let Some((e, title)) = self.confirmed_session_titles.get(&s.id) {
+                if *e > scan_epoch {
+                    s.title.clone_from(title);
+                }
+            }
+        }
+        self.confirmed_session_titles
+            .iter()
+            .any(|(id, (e, _))| *e > scan_epoch && !sessions.iter().any(|s| s.id == *id))
+    }
+
+    fn set_sessions_visible(&mut self, visible: bool) {
+        self.show_sessions = visible;
+        if visible && self.rail_dirty {
+            self.request_rail_sessions();
+        }
+    }
+
+    fn request_rail_sessions(&mut self) {
+        if self.rail_loading {
+            self.rail_dirty = true;
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.rail_dirty = true;
+            return;
+        };
+        self.rail_loading = true;
+        self.rail_dirty = false;
+        self.rail_refresh_generation = self.rail_refresh_generation.wrapping_add(1);
+        let generation = self.rail_refresh_generation;
+        let title_epoch = self.session_title_epoch;
+        let root = self.rail.root().to_path_buf();
+        let tx = self.actions_tx.clone();
+        handle.spawn_blocking(move || {
+            let sessions = crate::shell::sessions::discover(&root);
+            let _ = tx.send(Action::RailSessionsLoaded {
+                generation,
+                title_epoch,
+                sessions,
+            });
+        });
+    }
+
+    fn start_session_title_save(&self, session_id: AgentSessionId, generation: u64, title: String) {
+        let (client, tx, wait_tx) = (
+            self.client.clone(),
+            self.actions_tx.clone(),
+            self.actions_tx.clone(),
+        );
+        tokio::spawn(async move {
+            let result = client
+                .set_session_title_when_idle(session_id, &title, move || {
+                    let _ = wait_tx.send(Action::SessionTitleWaiting {
+                        session_id,
+                        generation,
+                    });
+                })
+                .await;
+            let _ = tx.send(Action::SessionTitleResolved {
+                session_id,
+                generation,
+                result,
+            });
+        });
+    }
+
     fn start_session_model_save(
         &mut self,
         session_id: AgentSessionId,
@@ -5468,6 +5703,7 @@ impl App {
         self.resume_loading = true;
         self.resume_inflight_include_all = show_all;
         let workspace_root = self.workspace_root.clone();
+        let title_epoch = self.session_title_epoch;
         let root = PathBuf::from(&workspace_root);
         let tx = self.actions_tx.clone();
         tokio::task::spawn_blocking(move || {
@@ -5475,6 +5711,7 @@ impl App {
             let _ = tx.send(Action::ResumeSessionsLoaded {
                 workspace_root,
                 include_all: show_all,
+                title_epoch,
                 fell_back_global: found.fell_back_global,
                 sessions: found.sessions,
             });
@@ -5659,7 +5896,7 @@ impl App {
             KeyCode::Left if self.settings_sel == 3 => self.resize_term(-2),
             KeyCode::Right if self.settings_sel == 3 => self.resize_term(2),
             KeyCode::Enter | KeyCode::Char(' ') => match self.settings_sel {
-                0 => self.show_sessions = !self.show_sessions,
+                0 => self.set_sessions_visible(!self.show_sessions),
                 1 => self.set_tree_visible_by_operator(!self.show_tree),
                 2 => self.show_term = !self.show_term,
                 3 => {} // height adjusts with ←/→
@@ -10486,6 +10723,7 @@ mod tests {
     }
 
     mod model_pull;
+    mod rename;
 
     #[tokio::test]
     async fn models_picker_confirms_what_the_endpoint_may_unload() {
@@ -11854,12 +12092,14 @@ mod tests {
         app.dispatch(Action::ResumeSessionsLoaded {
             workspace_root: app.workspace_root.clone(),
             include_all: false,
+            title_epoch: 0,
             fell_back_global: false,
             sessions: vec![resumable_session(7, "stale-hidden")],
         });
         app.dispatch(Action::ResumeSessionsLoaded {
             workspace_root: "not-the-open-workspace".into(),
             include_all: true,
+            title_epoch: 0,
             fell_back_global: true,
             sessions: vec![resumable_session(8, "wrong-root")],
         });
@@ -11888,6 +12128,7 @@ mod tests {
         app.dispatch(Action::ResumeSessionsLoaded {
             workspace_root: app.workspace_root.clone(),
             include_all: true,
+            title_epoch: 0,
             fell_back_global: false,
             sessions: vec![resumable_session(9, "shown-all")],
         });
@@ -11925,6 +12166,7 @@ mod tests {
         app.dispatch(Action::ResumeSessionsLoaded {
             workspace_root: app.workspace_root.clone(),
             include_all: false,
+            title_epoch: 0,
             fell_back_global: true,
             sessions: vec![resumable_session(5, "from-elsewhere")],
         });
@@ -11998,6 +12240,7 @@ mod tests {
         app.dispatch(Action::ResumeSessionsLoaded {
             workspace_root: app.workspace_root.clone(),
             include_all: false,
+            title_epoch: 0,
             fell_back_global: false,
             sessions: vec![alpha.clone(), beta.clone(), gamma.clone()],
         });

@@ -96,7 +96,7 @@ fn discover_ocean(root: &Path, out: &mut Vec<Session>) {
     discover_in(root, &sessions_dir(), out);
 }
 
-fn discover_in(root: &Path, base: &Path, out: &mut Vec<Session>) {
+pub(crate) fn discover_in(root: &Path, base: &Path, out: &mut Vec<Session>) {
     walk_ocean_sessions(base, |session| {
         if let Some(session) = session_under_root(root, session) {
             if is_interactive_session(
@@ -155,9 +155,10 @@ fn parse_ocean_session(path: &Path, v: &serde_json::Value) -> Option<Session> {
         .and_then(|x| x.as_u64())
         .map(|ms| ms / 1000)
         .unwrap_or_else(|| mtime_secs(path));
+    let is_user_title = json_str(v, "title_source") == Some("user");
     let title = json_str(v, "title")
         .map(str::trim)
-        .filter(|t| is_real_message(t))
+        .filter(|t| !t.is_empty() && (is_user_title || is_real_message(t)))
         .map(trim_title)
         .or_else(|| ocean_title(v))
         .unwrap_or_else(|| {
