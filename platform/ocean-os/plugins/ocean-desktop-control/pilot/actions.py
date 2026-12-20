@@ -265,8 +265,11 @@ def _cmd_tokens(line: str) -> List[List[Tuple[str, Any]]]:
                 if line[j] == "\\":
                     j += 2
                     continue
-                if line[j] == '"':
+                if line[j] == '"' and (j + 1 >= n or line[j + 1].isspace() or line[j + 1] == ";"):
                     break
+                if line[j] == '"' and '"' not in line[j + 1:]:
+                    break   # the last quote on the line closes it whatever follows
+                # any other quote is part of the name: press "Compress "Images""
                 j += 1
             if j >= n:
                 raise InvalidAction("unterminated string")
@@ -352,7 +355,30 @@ def _one_command(toks: List[Tuple[str, Any]]) -> Dict[str, Any]:
             num_hint, args = n, args[1:]
         elif br:
             args[0] = ("w", args[0][1][1:-1])
+    drag_names = {}  # type: Dict[str, Any]
+    if do == "drag" and any(t[0] == "s" for t in args):
+        # `drag [29] "contract.pdf" to [33] "Documents"`, the way the history
+        # prints one, or `drag "contract.pdf" to "Documents"`. The names are
+        # the ends (numbers move, names do not); a number says which one was
+        # meant when the name is not enough.
+        cleaned, past_to = [], False
+        for t in args:
+            if t[0] == "w" and _BRACKET_NUM.match(t[1]):
+                t = ("w", t[1][1:-1])
+            if t[0] == "w" and t[1].lower() == "to":
+                past_to = True
+            if t[0] == "s":
+                k = "to_name" if past_to else "target_name"
+                if k in drag_names or not str(t[1]).strip():
+                    raise InvalidAction("drag needs 'N to M'")
+                drag_names[k] = t[1]
+                if not (cleaned and cleaned[-1][0] == "w" and _int_tok(cleaned[-1]) is not None):
+                    cleaned.append(("w", "-1"))   # no number given: the name alone finds it
+                continue
+            cleaned.append(t)
+        args = cleaned
     raw = {"do": do}  # type: Dict[str, Any]
+    raw.update(drag_names)
     if args and args[-1][0] == "w" and args[-1][1].lower() in _RISK_MARK:
         raw["risk"] = _RISK_MARK[args.pop()[1].lower()]
     if do in _CLICK_KINDS + ("press",) and len(args) >= 2 and args[-1][0] == "w" and \
@@ -745,6 +771,11 @@ def validate(raw: Dict[str, Any], ob: Observation) -> Action:
                 any(m not in ("cmd", "shift", "alt", "ctrl") for m in mods):
             raise InvalidAction("a held key goes on a click: click N cmd")
         a.mods = tuple(mods)
+    if do == "drag":
+        for k_name, k_idx in (("target_name", "target"), ("to_name", "to")):
+            if isinstance(raw.get(k_name), str):
+                raw = dict(raw)
+                raw[k_idx] = _named_idx(ob, raw[k_name], raw.get(k_idx))
     tgt = raw.get("target", raw.get("element", raw.get("index")))
     if tgt is not None and tgt != "":
         if isinstance(tgt, bool):
@@ -864,6 +895,26 @@ def validate(raw: Dict[str, Any], ob: Observation) -> Action:
 # ---------------------------------------------------------------------------
 # execution
 # ---------------------------------------------------------------------------
+
+def _named_idx(ob: Observation, name: str, hint: Any) -> int:
+    """The element a drag names. The number given with it stands when it still
+    carries that name; otherwise the name finds it."""
+    from .observe import _norm_name, find_named
+    want = _norm_name(name)
+    h = hint if isinstance(hint, int) and not isinstance(hint, bool) and hint in ob.by_idx else None
+    if h is not None:
+        lab = _norm_name(ob.by_idx[h].label)
+        if want and (lab.startswith(want) or want.startswith(lab.split(" | ")[0]) and lab):
+            return h
+    one, same = find_named(ob, name)
+    if one is not None:
+        return one.idx
+    if h is not None and any(c.idx == h for c in same):
+        return h
+    if same:
+        raise InvalidAction('%d elements are named "%s": use the number of the one you mean' % (len(same), one_line(name, 60)))
+    raise InvalidAction('nothing on the screen is named "%s"' % one_line(name, 60))
+
 
 class Grounded(object):
     __slots__ = ("cand", "x", "y", "via")

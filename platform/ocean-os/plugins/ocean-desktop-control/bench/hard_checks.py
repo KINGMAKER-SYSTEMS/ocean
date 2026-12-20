@@ -1882,7 +1882,9 @@ def setup(name, bench):
     elif name == "messy_downloads":
         cats = {"Images": ["holiday.jpg", "logo.png", "scan.tiff", "meme.gif", "portrait.heic"],
                 "Documents": ["contract.pdf", "cv.docx", "minutes.txt", "letter.rtf", "proposal.pages"],
-                "Other": ["installer.dmg", "backup.zip", "song.mp3", "clip.mov"]}
+                # nothing here that changes the person's Mac if it is opened by mistake: an .mp3
+                # goes into the Music library and a .dmg is attached as a disk
+                "Other": ["archive.tar", "backup.zip", "trailer.mp4", "clip.mov"]}
         for cat, fns in cats.items():
             for fn in fns:
                 if fn.endswith(".png"):

@@ -561,9 +561,14 @@ def match_candidate(orig: "Candidate", ob: "Observation", tol: float = 6.0) -> O
     return found[0] if len(found) == 1 else None
 
 
+_PLAIN_QUOTES = {0x201c: '"', 0x201d: '"', 0x201e: '"', 0x2018: "'", 0x2019: "'", 0x00ab: '"', 0x00bb: '"'}
+
+
 def _norm_name(s: Any) -> str:
     s = unicodedata.normalize("NFKC", s if isinstance(s, str) else "").replace("\u2026", "...")
-    s = re.sub(r"\s+", " ", s).strip().strip("\"'\u201c\u201d\u2018\u2019").strip().casefold()
+    # a menu shows Compress \u201cImages\u201d; a planner types Compress "Images"
+    s = s.translate(_PLAIN_QUOTES)
+    s = re.sub(r"\s+", " ", s).strip().strip("\"'").strip().casefold()
     while s.endswith("..."):
         s = s[:-3].rstrip()
     return s.rstrip(":").rstrip()

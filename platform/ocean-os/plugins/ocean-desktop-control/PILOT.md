@@ -522,8 +522,12 @@ running.
 Drag and drop. A `drag` from one element onto another (`drag 35 to 37`) is sent
 with `hold_ms: 150` and `dwell_ms: 250`: the button is held before the pointer
 moves and the pointer rests on the target before release, which is what an app
-needs to pick an item up and take the drop. A drag by a distance (`drag 12 40
-0`, a slider or a resize) stays quick. When both ends are list rows, the next
+needs to pick an item up and take the drop. A drag by a distance (`dx`, `dy`: a slider or a resize) stays quick. A drag can be written by number
+(`drag 35 to 37`), the way the history prints one (`drag [35] "holiday.jpg" to [37] "Images"`) or by
+names alone (`drag "holiday.jpg" to "Images"`); a name stands when the number has moved.
+After a drop onto a list row the pilot waits up to `drop_wait_ms` (2500) for a dragged row to leave the
+list before it looks: Finder redraws about a second after the drop, and a look taken sooner reads a
+drag that worked as one that did not. When both ends are list rows, the next
 look carries one line on the outcome: the dragged rows (every selected row,
 when the dragged one was selected) left the list, some did, or none did.
 

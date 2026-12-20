@@ -1211,7 +1211,8 @@ class Pilot(object):
                                      "Your last reply had no command. ") +
                                     ("You sent exactly that before. It will never run: use a different command "
                                      "from the list in your instructions. " if again else "") +
-                                    "Reply with the command line only.")
+                                    "Reply with the command line only. If everything asked for is finished, "
+                                    'that line is: done "one sentence on what you did".')
                                 self.journal.write(task.id, "model_reply", {
                                     **call.stats(), "invalid": str(e), "raw": val[:500]})
                     while pending and not stop_batch and not end:
@@ -2226,6 +2227,7 @@ class Pilot(object):
             if g.cand is not None and g.cand.is_text and a.do in ("press", "click", "double_click", "type"):
                 self._batch_focus = g.cand
             task.drag_check = _drag_names(a, g.cand, cur) if err is None else None
+            self._await_drop(task)
             task.last_key = key
             if task.same >= 1:
                 task.force_vision = True
@@ -2263,6 +2265,28 @@ class Pilot(object):
         if a.do == "key":
             return not is_nav_combo(a.combo or "")
         return True
+
+    def _await_drop(self, task: Task) -> None:
+        """A list takes a moment to redraw after a drop (about a second in
+        Finder). Wait, briefly, until one of the dragged rows has left it: a
+        look taken sooner reads a drag that worked as one that did not, and
+        the same drag sent again picks up whatever is under the pointer now."""
+        dc = task.drag_check
+        if not dc:
+            return
+        before = dc.get("before") or {}
+        end = time.monotonic() + self.cfg.drop_wait_ms / 1000.0
+        while time.monotonic() < end:
+            try:
+                ob = observe(self.deskd, "ax", self.cfg.max_candidates, 0, False, False, None,
+                             None, self.cfg.capture_max_width)
+            except (Stopped, DeskdError):
+                return
+            title = ob.window.get("title") if isinstance(ob.window, dict) else None
+            now = _row_names(ob)
+            if title != dc.get("window") or any(now.get(n, 0) < before.get(n, 1) for n in dc["names"]):
+                return
+            time.sleep(0.2)
 
     def _fresh_look(self, task: Task, ob: Observation):
         """One accessibility snapshot, no screenshot and no app list: the

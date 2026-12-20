@@ -1380,3 +1380,29 @@ class HeldBackOnce(AfterANo):
         self.assertEqual(len([e for e in h.events if e["event"] == "review"]), 1)
         self.assertEqual(h.world()["trash"], ["notes.txt"])
         self.assertEqual([e for e in h.events if e["event"] == "state" and "stuck" in str(e.get("detail") or "")], [])
+
+
+class AsWritten(unittest.TestCase):
+    """Commands are read in the forms the element list and the history print them."""
+
+    def test_a_name_with_quotes_inside_it(self):
+        self.assertEqual(parse_command_line('press "Compress "Images""'), [{"do": "press", "name": 'Compress "Images"'}])
+        self.assertEqual(parse_command_line('press "Save";key return'),
+                         [{"do": "press", "name": "Save"}, {"do": "key", "combo": "return"}])
+        from pilot.observe import Candidate, Observation, find_named
+        ob = Observation()
+        ob.candidates = [Candidate(1, {"id": "m", "role": "AXMenuItem", "title": "Compress \u201cImages\u201d",
+                                       "frame": [0, 0, 80, 20], "actions": ["AXPress"]})]
+        ob.by_idx = {1: ob.candidates[0]}
+        self.assertEqual(find_named(ob, 'Compress "Images"')[0].idx, 1)
+
+    def test_a_drag_as_the_history_prints_it_or_by_names(self):
+        ob = _rows_ob(["contract.pdf", "cv.docx", "Documents"])
+        for line in ('drag [1] "contract.pdf | Today | 2 KB" to [3] "Documents | Today"',
+                     'drag 1 "contract.pdf" to 3 "Documents"', 'drag "contract.pdf" to "Documents"',
+                     'drag [2] "contract.pdf" to [1] "Documents"',      # the numbers have moved: the names stand
+                     "drag 1 to 3"):
+            a = validate(parse_command_line(line)[0], ob)
+            self.assertEqual((a.target, a.to), (1, 3), line)
+        with self.assertRaises(InvalidAction):
+            validate(parse_command_line('drag "nothing.txt" to "Documents"')[0], ob)
