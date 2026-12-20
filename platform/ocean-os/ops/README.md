@@ -3,14 +3,15 @@
 ## Local Whisper transcription server (macOS)
 
 From `platform/ocean-os`, run `ops/install-whisper-server.sh` to install
-Homebrew `whisper-cpp`, download the checksum-verified `large-v3-turbo-q5_0`
-model, and supervise `whisper-server` on `127.0.0.1:8178`. Homebrew is required;
+Homebrew `whisper-cpp`, download the checksum-verified default model
+`ggml-large-v3-turbo-q5_0.bin`, and supervise `whisper-server` on `127.0.0.1:8178`. Homebrew is required;
 FFmpeg must be installed on the service PATH (`brew install ffmpeg`); the
 installer checks this and requires the selected server to advertise `--tmp-dir`
 before publication (upgrade `whisper-cpp` if it does not). Metal is enabled
 automatically on Apple Silicon. Use `--model small.en` for a smaller model, `--port 8179` to change the port, or `--sha256 <64-hex>` to supply
 an expected checksum. The default model checksum is pinned; other models use
-the official HuggingFace Git LFS pointer. Matching existing models are reused.
+the official HuggingFace Git LFS pointer. Re-runs are idempotent: matching
+existing models are reused and the managed LaunchAgent is reloaded, not duplicated.
 
 The installer renders `deploy/dev.risingtides.ocean-whisper.plist`; never copy
 this template directly into `~/Library/LaunchAgents`. Logs are under
@@ -18,6 +19,37 @@ this template directly into `~/Library/LaunchAgents`. Logs are under
 `ops/install-whisper-server.sh --uninstall` unloads supervision and retains
 models; add `--purge` to remove that model directory too. Both installation and
 uninstallation operate live launchd; do not use them as smoke tests.
+
+Run from `platform/ocean-os` on the macOS host to supervise:
+
+```bash
+ops/install-whisper-server.sh
+```
+
+Optional: replace the selected model with a smaller English-only model:
+
+```bash
+ops/install-whisper-server.sh --model small.en
+```
+
+Inspect server errors (`stdout.log` is in the same directory):
+
+```bash
+tail -n 60 ~/Library/Logs/ocean-whisper/stderr.log
+```
+
+Remove supervision, keeping downloaded models for a later reinstall:
+
+```bash
+ops/install-whisper-server.sh --uninstall
+```
+
+Alternatively, remove supervision **and delete all downloaded models**:
+
+```bash
+ops/install-whisper-server.sh --uninstall --purge
+```
+
 Install and uninstall share an owner-only `~/.local/share/ocean/.whisper-install-lock`
 directory through recovery; concurrent operations fail without changing managed state.
 Do not remove a live lock. Failed or interrupted reloads restore the previous
@@ -30,8 +62,11 @@ symlinks or foreign ownership, enforces mode 700, and removes abandoned
 Offline verification: `bash -n ops/install-whisper-server.sh` and
 `PYTHONDONTWRITEBYTECODE=1 python3 ops/test_install_whisper_server.py`.
 These fixtures redirect the copied script's home token and mock all network,
-Homebrew, and launchd commands. HTTP `/inference` readiness is a follow-up,
-not an installer success guarantee.
+Homebrew, and launchd commands; they never download models or operate live launchd.
+A real install verifies managed listener ownership and HTTP 200 from a silent-WAV
+POST to `http://127.0.0.1:8178/inference` before reporting success, then prints
+that URL for `voice.stt.local_url`. See the [voice setup note](../docs/OCEAN_RUNTIME_OPERATOR_GUIDE.md#local-whispercpp-stt-server-macos)
+for the daemon configuration boundary.
 
 ## Automatic patch releases
 
