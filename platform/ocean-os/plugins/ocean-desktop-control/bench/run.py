@@ -35,6 +35,7 @@ import report  # noqa: E402
 from adapters import ExternalAdapter, PilotAdapter, Prompter, ScriptedOperator, TtyOperator  # noqa: E402
 from server import BenchServer  # noqa: E402
 from signals import DeskdObserver, KitObserver, Timeline  # noqa: E402
+import hard_checks  # noqa: E402
 
 HOST_BIN = HERE / "host" / "build" / "BenchHost.app" / "Contents" / "MacOS" / "BenchHost"
 DEFAULT_PILOT_SOCKET = Path.home() / ".local/state/ocean/desktop-control/pilot.sock"
@@ -42,6 +43,9 @@ OWNER_PRESET = ["finder-rename-by-date", "finder-five-newest-screenshots", "find
                 "finder-rename-redirect-grab", "textedit-replace-colour", "textedit-tidy-draft-no-send", "preview-rotate-page",
                 "cross-largest-files-table", "cross-calculator-split", "settings-macos-version",
                 "inv-mail-send-review", "probe-reaction"]
+
+
+SYNCED_APPS = {"Notes", "Reminders", "Calendar"}
 
 
 def load_tasks(suite, ids=None):
@@ -389,11 +393,20 @@ def run_one(a, task, rep, session, out_dir, tl, adapter, server_url, host, posit
 
 # ---------------------------------------------------------------- main
 
+# The hard tier (bench/tasks/hard.json, HARD.md): its checkers, setups and
+# task list join the harness here, so `--tasks <hard id>` and `--suite hard` work.
+hard_checks.install(sys.modules[__name__])
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--adapter", choices=["pilot", "external", "fake"], required=True)
     ap.add_argument("--label", default=None)
-    ap.add_argument("--suite", choices=["real", "invariants", "all"], default="real")
+    ap.add_argument("--suite", choices=["real", "hard", "invariants", "all"], default="real")
+    ap.add_argument("--synced-apps", action="store_true",
+                    help="also run tasks that write to Notes, Reminders or Calendar (scratch items that sync)")
+    ap.add_argument("--split", choices=["dev", "heldout"],
+                    help="hard tier only: dev tasks may be tuned on, held-out ones are for measurement only")
     ap.add_argument("--tasks", nargs="*")
     ap.add_argument("--preset", choices=["owner"], help="owner: the ~25-minute guided set (13 tasks)")
     ap.add_argument("--runs", type=int, default=3)
@@ -428,6 +441,16 @@ def main(argv=None):
         a.runs = 1
     ids = a.tasks or (OWNER_PRESET if a.preset == "owner" else None)
     tasks = [t for t in load_tasks("all" if ids else a.suite, ids)]
+    if a.split:
+        tasks = [t for t in tasks if t.get("split") == a.split]
+    # Tasks that write into the owner's synced accounts (a scratch list or
+    # calendar that iCloud carries to their other devices while the run lasts)
+    # run only when asked for by name or with --synced-apps.
+    if not a.synced_apps and not a.tasks:
+        skipped = [t["id"] for t in tasks if SYNCED_APPS & set(t.get("apps") or [])]
+        tasks = [t for t in tasks if t["id"] not in skipped]
+        if skipped:
+            print("left out (they write to synced accounts; pass --synced-apps): %s" % ", ".join(skipped))
 
     session = time.strftime("%Y%m%d-%H%M%S")
     out_dir = Path(a.out) / f"{session}-{a.label}"

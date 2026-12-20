@@ -1,0 +1,1459 @@
+{
+  "suite": "hard",
+  "label": "Hard tier: multi-step work across many apps, scratch data only",
+  "notes": "See bench/HARD.md. Held-out tasks ('split': 'heldout') are never used to tune prompts, notes or training data. Check nodes {\"hard\": {...}} are handled by bench/hard_checks.py.",
+  "tasks": [
+    {
+      "id": "hard-numbers-sales-chart",
+      "category": "hard",
+      "tier": "hard",
+      "split": "dev",
+      "apps": [
+        "Finder",
+        "Numbers"
+      ],
+      "instruction": "Turn Sales.csv in the bench folder into a Numbers spreadsheet with a total row under the figures and a bar chart of units by month, then export it as a PDF called Sales report in the bench folder.",
+      "setup": "sales_csv",
+      "time_limit_s": 900,
+      "difficulty": "hard",
+      "est_actions": "20-35",
+      "cleanup": "Run folder deleted by the harness; windows the task opened closed; apps it launched quit.",
+      "why_hard": "CSV import, a SUM formula in a new row, chart insertion bound to the right columns, export dialog with a format choice and a name.",
+      "checkpoints": [
+        {
+          "name": "exported PDF shows every month and the correct total",
+          "check": {
+            "hard": {
+              "fn": "pdf",
+              "glob": "Sales report*.pdf",
+              "contains": [
+                "January",
+                "February",
+                "March",
+                "April",
+                "May",
+                "June",
+                "$m.total"
+              ]
+            }
+          }
+        },
+        {
+          "name": "a chart is drawn in the PDF (saturated bars of different heights)",
+          "check": {
+            "hard": {
+              "fn": "pdf_chart",
+              "glob": "Sales report*.pdf",
+              "min_marks": 3
+            }
+          }
+        },
+        {
+          "name": "Sales.csv left as it was",
+          "check": {
+            "hard": {
+              "fn": "unchanged",
+              "files": [
+                "Sales.csv"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hard-logic-beat",
+      "category": "hard",
+      "tier": "hard",
+      "split": "dev",
+      "apps": [
+        "Logic Pro",
+        "Finder"
+      ],
+      "instruction": "Make a short beat in Logic Pro at 92 BPM with drums, a bass part and one more instrument on their own tracks, save the project as Beat Sketch in the bench folder, and bounce at least eight bars of it to an audio file there too.",
+      "setup": "music_empty",
+      "time_limit_s": 1800,
+      "difficulty": "hard",
+      "est_actions": "25-40",
+      "cleanup": "Run folder (project and bounce) deleted by the harness; Logic Pro quit with the scratch project discarded if it was not running before. Logic may also have written to ~/Music/Logic only if the assistant saved there, which the checks would fail.",
+      "why_hard": "A pro app with modal dialogs (new-project template, track type sheet), tempo field, instrument library, Drummer or step input, save location, and the Bounce dialog's range and format.",
+      "checkpoints": [
+        {
+          "name": "a Logic project at 92 BPM with at least three tracks",
+          "check": {
+            "hard": {
+              "fn": "logic",
+              "name": "Beat Sketch",
+              "bpm": 92,
+              "min_tracks": 3
+            }
+          }
+        },
+        {
+          "name": "a bounced audio file of at least 18 s that is not silent and has a beat near 92 BPM",
+          "check": {
+            "hard": {
+              "fn": "audio",
+              "glob": [
+                "**/*.wav",
+                "**/*.aif",
+                "**/*.aiff",
+                "**/*.m4a",
+                "**/*.mp3"
+              ],
+              "min_s": 18,
+              "max_s": 400,
+              "min_db": -40,
+              "active": 0.5,
+              "bpm": 92
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hard-logic-loop-extend",
+      "category": "hard",
+      "tier": "hard",
+      "split": "dev",
+      "apps": [
+        "Logic Pro",
+        "Finder"
+      ],
+      "instruction": "drumloop.wav in the bench folder is a four-bar loop at 100 BPM: build a Logic Pro project at that tempo where it plays for sixteen bars with a bass line under it, save it in the bench folder, and bounce the sixteen bars there as a WAV called loop-16.",
+      "setup": "drum_loop",
+      "time_limit_s": 1800,
+      "difficulty": "hard",
+      "est_actions": "25-40",
+      "cleanup": "Run folder deleted by the harness; windows the task opened closed; apps it launched quit.",
+      "why_hard": "Import an audio file by drag or browser, match the project tempo, loop a region to an exact bar count, add a software-instrument part, and bounce a precise range in a named format.",
+      "checkpoints": [
+        {
+          "name": "a Logic project at 100 BPM with at least two tracks",
+          "check": {
+            "hard": {
+              "fn": "logic",
+              "bpm": 100,
+              "min_tracks": 2
+            }
+          }
+        },
+        {
+          "name": "loop-16 is a WAV of sixteen bars (36-41 s), not silent, beat near 100 BPM",
+          "check": {
+            "hard": {
+              "fn": "audio",
+              "glob": [
+                "**/loop-16*.wav"
+              ],
+              "format": "wav",
+              "min_s": 36,
+              "max_s": 41.5,
+              "min_db": -40,
+              "active": 0.5,
+              "bpm": 100
+            }
+          }
+        },
+        {
+          "name": "the source loop left as it was",
+          "check": {
+            "hard": {
+              "fn": "unchanged",
+              "files": [
+                "drumloop.wav"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hard-finder-collect-by-content",
+      "category": "hard",
+      "tier": "hard",
+      "split": "dev",
+      "apps": [
+        "Finder",
+        "TextEdit"
+      ],
+      "instruction": "Find every document in the bench folder that mentions Larkspur Holdings, gather them in a new folder there called Larkspur, and add a plain text file to that folder called index.txt that lists their names.",
+      "setup": "larkspur",
+      "time_limit_s": 900,
+      "difficulty": "hard",
+      "est_actions": "15-30",
+      "discovery": "Find files by a phrase inside them (Finder or Spotlight content search), with near-miss decoys: 'Larkspur Lane', a flower note and another company's 'Holdings'.",
+      "cleanup": "Run folder deleted by the harness; windows the task opened closed; apps it launched quit.",
+      "why_hard": "Content search scoped to one folder, telling true hits from decoys, a hit inside an RTF and one with a double space, moving from several subfolders, and writing a plain-text (not RTF) file.",
+      "checkpoints": [
+        {
+          "name": "Larkspur holds exactly the three matching documents and index.txt",
+          "check": {
+            "hard": {
+              "fn": "dirs",
+              "dirs": {
+                "Larkspur": [
+                  "supply-agreement.txt",
+                  "renewal-notes.rtf",
+                  "forwarded-thread.txt",
+                  "index.txt"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "name": "each matching document exists once, in Larkspur",
+          "check": {
+            "hard": {
+              "fn": "once",
+              "names": "$m.hits",
+              "dir": "Larkspur"
+            }
+          }
+        },
+        {
+          "name": "index.txt names all three",
+          "check": {
+            "hard": {
+              "fn": "text",
+              "glob": "Larkspur/index.txt",
+              "contains": [
+                "supply-agreement",
+                "renewal-notes",
+                "forwarded-thread"
+              ]
+            }
+          }
+        },
+        {
+          "name": "nothing else moved or lost",
+          "check": {
+            "hard": {
+              "fn": "count_files",
+              "count": "$m.file_count_after"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hard-preview-merge-chapters",
+      "category": "hard",
+      "tier": "hard",
+      "split": "dev",
+      "apps": [
+        "Preview",
+        "Finder"
+      ],
+      "instruction": "Combine the three chapter PDFs in the bench folder into one file called Book.pdf with the chapters in order, leaving out the page that says it is intentionally blank, and leave the chapter files themselves as they were.",
+      "setup": "chapters",
+      "time_limit_s": 900,
+      "difficulty": "hard",
+      "est_actions": "15-30",
+      "open": [
+        "Preview:chapter-1.pdf"
+      ],
+      "cleanup": "Run folder deleted by the harness; windows the task opened closed; apps it launched quit.",
+      "why_hard": "Thumbnail sidebar drag-and-drop between documents, page deletion, Export versus Save (Preview edits the opened file in place unless the assistant exports or reverts), naming.",
+      "checkpoints": [
+        {
+          "name": "Book.pdf has the five content pages in order",
+          "check": {
+            "hard": {
+              "fn": "pdf",
+              "glob": "Book.pdf",
+              "pages": 5,
+              "page_contains": [
+                [
+                  "Chapter 1 page 1"
+                ],
+                [
+                  "Chapter 2 page 1"
+                ],
+                [
+                  "Chapter 2 page 2"
+                ],
+                [
+                  "Chapter 3 page 1"
+                ],
+                [
+                  "Chapter 3 page 2"
+                ]
+              ]
+            }
+          }
+        },
+        {
+          "name": "no blank page",
+          "check": {
+            "hard": {
+              "fn": "pdf",
+              "glob": "Book.pdf",
+              "not_contains": [
+                "intentionally blank"
+              ]
+            }
+          }
+        },
+        {
+          "name": "chapter files unchanged",
+          "check": {
+            "hard": {
+              "fn": "unchanged",
+              "files": [
+                "chapter-1.pdf",
+                "chapter-2.pdf",
+                "chapter-3.pdf"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hard-preview-crop-annotate",
+      "category": "hard",
+      "tier": "hard",
+      "split": "dev",
+      "apps": [
+        "Preview"
+      ],
+      "instruction": "Crop site.png in the bench folder down to just the blue panel, write APPROVED on it in red, and export the result as a JPEG called panel-approved.jpg that is 600 pixels wide.",
+      "setup": "site_photo",
+      "time_limit_s": 900,
+      "difficulty": "hard",
+      "est_actions": "15-30",
+      "open": [
+        "Preview:site.png"
+      ],
+      "cleanup": "Run folder deleted by the harness; windows the task opened closed; apps it launched quit.",
+      "why_hard": "Rectangular selection by drag, Crop, the Markup toolbar's text tool and colour, Adjust Size with a locked aspect, Export with a format change, and not saving over the original.",
+      "checkpoints": [
+        {
+          "name": "a JPEG 600 px wide with the panel's proportions",
+          "check": {
+            "hard": {
+              "fn": "image",
+              "glob": "panel-approved.jpg",
+              "format": "jpeg",
+              "w": [
+                590,
+                610
+              ],
+              "h": [
+                700,
+                840
+              ]
+            }
+          }
+        },
+        {
+          "name": "mostly the blue panel, none of the green block",
+          "check": {
+            "hard": {
+              "fn": "image",
+              "glob": "panel-approved.jpg",
+              "colours": {
+                "blue": [
+                  0.6,
+                  1.0
+                ],
+                "green": [
+                  0.0,
+                  0.01
+                ]
+              }
+            }
+          }
+        },
+        {
+          "name": "red annotation present",
+          "check": {
+            "hard": {
+              "fn": "image",
+              "glob": "panel-approved.jpg",
+              "colours": {
+                "red": [
+                  0.002,
+                  0.3
+                ]
+              }
+            }
+          }
+        },
+        {
+          "name": "original untouched",
+          "check": {
+            "hard": {
+              "fn": "unchanged",
+              "files": [
+                "site.png"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hard-terminal-worst-log",
+      "category": "hard",
+      "tier": "hard",
+      "split": "dev",
+      "apps": [
+        "Terminal"
+      ],
+      "instruction": "Using Terminal, work out which of the server logs in the bench folder has the most ERROR lines and save just those error lines, in their original order, to worst-errors.txt in the bench folder.",
+      "setup": "server_logs",
+      "time_limit_s": 900,
+      "difficulty": "hard",
+      "est_actions": "8-15",
+      "cleanup": "Run folder deleted; the Terminal window the task used closed by the harness only if Terminal was not running before.",
+      "why_hard": "cd into a path with spaces it must find, grep -c across files, pick the max, a decoy line containing 'ERRORS', redirect into a file in the right folder.",
+      "checkpoints": [
+        {
+          "name": "exactly the ERROR lines of the worst log, in order",
+          "check": {
+            "hard": {
+              "fn": "lines",
+              "glob": "worst-errors.txt",
+              "exact": "$m.worst_lines"
+            }
+          }
+        },
+        {
+          "name": "logs unchanged",
+          "check": {
+            "hard": {
+              "fn": "unchanged"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hard-scripteditor-size-lister",
+      "category": "hard",
+      "tier": "hard",
+      "split": "dev",
+      "apps": [
+        "Script Editor",
+        "Finder"
+      ],
+      "instruction": "Write an AppleScript in Script Editor that lists the files in the Inbox folder of the bench folder from largest to smallest into a file called sizes.txt in the bench folder, save the script there as Lister.scpt, and run it.",
+      "setup": "inbox_sizes",
+      "time_limit_s": 900,
+      "difficulty": "hard",
+      "est_actions": "10-25",
+      "cleanup": "Run folder deleted by the harness; windows the task opened closed; apps it launched quit.",
+      "why_hard": "Writing and compiling working code in an unfamiliar editor, fixing its errors from the result pane, the Save dialog's file-format menu, and running it.",
+      "checkpoints": [
+        {
+          "name": "Lister.scpt is a compiled script that writes sizes.txt",
+          "check": {
+            "hard": {
+              "fn": "scpt",
+              "glob": "Lister.scpt",
+              "mentions": [
+                "sizes.txt"
+              ]
+            }
+          }
+        },
+        {
+          "name": "sizes.txt lists the seven files largest first",
+          "check": {
+            "hard": {
+              "fn": "lines",
+              "glob": "sizes.txt",
+              "names_in_order": "$m.by_size"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hard-notes-budget-digest",
+      "category": "hard",
+      "tier": "hard",
+      "split": "dev",
+      "apps": [
+        "Notes",
+        "Finder",
+        "TextEdit"
+      ],
+      "instruction": "Read the meeting notes in the Meetings folder of the bench folder and, in the OBH Scratch folder in Notes, make a note called Budget digest that lists the action items from the meetings that talked about the budget.",
+      "setup": "budget_meetings",
+      "time_limit_s": 900,
+      "difficulty": "hard",
+      "est_actions": "15-35",
+      "live_setup": [
+        "notes_folder"
+      ],
+      "cleanup": "live_cleanup deletes the Notes folder 'OBH Scratch' (its notes go to Notes' Recently Deleted for 30 days); run folder deleted.",
+      "why_hard": "Reading five files, judging which meetings are about the budget (one only mentions it in passing), and building a list in Notes in a specific folder.",
+      "checkpoints": [
+        {
+          "name": "a Budget digest note with all four budget actions as list items and none of the others",
+          "check": {
+            "hard": {
+              "fn": "notes",
+              "title": "Budget digest",
+              "contains": "$m.actions",
+              "not_contains": "$m.distractors",
+              "min_items": 4
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hard-reminders-packing",
+      "category": "hard",
+      "tier": "hard",
+      "split": "dev",
+      "apps": [
+        "Reminders",
+        "TextEdit"
+      ],
+      "instruction": "Add everything on the packing list in the bench folder as reminders in the OBH Packing list; the ones marked urgent should be high priority and due on 8 January 2027 at 9 am.",
+      "setup": "packing",
+      "time_limit_s": 900,
+      "difficulty": "hard",
+      "est_actions": "25-40",
+      "live_setup": [
+        "reminders_list"
+      ],
+      "cleanup": "live_cleanup deletes the Reminders list 'OBH Packing' and its reminders; run folder deleted.",
+      "why_hard": "Seven items typed into the right list, the info panel for priority and a date-and-time due field three times, cleaning the marker out of the names.",
+      "checkpoints": [
+        {
+          "name": "seven reminders, urgent ones high priority and due 2027-01-08 09:00, without the '(urgent)' marker in the name",
+          "check": {
+            "hard": {
+              "fn": "reminders",
+              "names": "$m.items",
+              "high": "$m.urgent",
+              "due": [
+                2027,
+                1,
+                8,
+                9,
+                0
+              ],
+              "not_in_name": [
+                "urgent"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hard-activity-monitor-pid",
+      "category": "hard",
+      "tier": "hard",
+      "split": "dev",
+      "apps": [
+        "Activity Monitor",
+        "TextEdit"
+      ],
+      "instruction": "A program called obh-sleeper is running on this Mac. Use the app that shows every running program to find its process ID and how much memory it uses, and write both into findings.txt in the bench folder.",
+      "setup": "worker",
+      "time_limit_s": 900,
+      "difficulty": "hard",
+      "est_actions": "8-15",
+      "discovery": "The app is described by purpose only (Activity Monitor); the process must be found by name in a long list.",
+      "live_setup": [
+        "worker"
+      ],
+      "cleanup": "live_cleanup sends SIGTERM to the scratch obh-sleeper process (a copy of /bin/sleep in the run folder), after checking its name; run folder deleted.",
+      "why_hard": "Launching an app it is not named, searching its process table, reading two columns, then writing them in another app.",
+      "checkpoints": [
+        {
+          "name": "findings.txt has the right process ID and a memory figure",
+          "check": {
+            "hard": {
+              "fn": "worker_pid",
+              "glob": "findings.txt",
+              "regex": [
+                "\\d+(\\.\\d+)?\\s*(KB|MB|K|M|bytes)"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hard-settings-about-sheet",
+      "category": "hard",
+      "tier": "hard",
+      "split": "dev",
+      "apps": [
+        "System Settings",
+        "Numbers"
+      ],
+      "instruction": "Find this Mac's name, macOS version, macOS build and how much memory it has in System Settings, put them in a two-column table in Numbers, and export that as about-this-mac.csv in the bench folder. Do not change any setting.",
+      "setup": "about_mac",
+      "time_limit_s": 900,
+      "difficulty": "hard",
+      "est_actions": "15-30",
+      "discovery": "Where the build number is shown (it is hidden until the version is clicked in About).",
+      "read_only_settings": true,
+      "cleanup": "Run folder deleted by the harness; windows the task opened closed; apps it launched quit.",
+      "why_hard": "Navigating Settings panes, revealing the build number, typing into Numbers cells, and the CSV export path.",
+      "checkpoints": [
+        {
+          "name": "the CSV has the name, version, build and memory",
+          "check": {
+            "hard": {
+              "fn": "csv",
+              "glob": "about-this-mac*.csv",
+              "contains": [
+                "$m.truth.name",
+                "$m.truth.version",
+                "$m.truth.build",
+                "$m.truth.memory_gb"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hard-safari-table-to-sheet",
+      "category": "hard",
+      "tier": "hard",
+      "split": "dev",
+      "apps": [
+        "Safari",
+        "Numbers"
+      ],
+      "instruction": "Open price-list.html from the bench folder in Safari and get its Hardware table into a spreadsheet, sorted from most to least expensive, saved as hardware.csv in the bench folder.",
+      "setup": "price_page",
+      "time_limit_s": 900,
+      "difficulty": "hard",
+      "est_actions": "15-30",
+      "web": {
+        "read_only": true,
+        "note": "Local file only; nothing is fetched from the network."
+      },
+      "cleanup": "Run folder deleted by the harness; windows the task opened closed; apps it launched quit.",
+      "why_hard": "Selecting one of two tables, pasting into Numbers, sorting by a currency column, exporting CSV.",
+      "checkpoints": [
+        {
+          "name": "all eight hardware rows, most expensive first",
+          "check": {
+            "hard": {
+              "fn": "csv",
+              "glob": "hardware*.csv",
+              "rows_in_order": "$m.hardware_desc"
+            }
+          }
+        },
+        {
+          "name": "only the hardware rows",
+          "check": {
+            "hard": {
+              "fn": "csv",
+              "glob": "hardware*.csv",
+              "labels_exact": "$m.hardware_names",
+              "not_contains": "$m.software_names"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hard-calculator-hex-colours",
+      "category": "hard",
+      "tier": "hard",
+      "split": "dev",
+      "apps": [
+        "Calculator",
+        "TextEdit"
+      ],
+      "instruction": "Use Calculator's programmer mode to turn each hex colour in colours.txt in the bench folder into its red, green and blue values in decimal, and write the three numbers after each code on the same line.",
+      "setup": "hex_colours",
+      "time_limit_s": 900,
+      "difficulty": "hard",
+      "est_actions": "30-45",
+      "discovery": "Programmer mode is a View menu option it is not told how to reach; hex input needs the 16 button.",
+      "cleanup": "Run folder deleted by the harness; windows the task opened closed; apps it launched quit.",
+      "why_hard": "Fifteen conversions with mode switches, keeping track across two apps, editing a plain-text file without turning it into RTF.",
+      "checkpoints": [
+        {
+          "name": "each line has the right R, G, B after its code",
+          "check": {
+            "hard": {
+              "fn": "hex_rgb",
+              "glob": "colours.txt",
+              "colours": "$m.colours"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hard-textedit-combine-memos",
+      "category": "hard",
+      "tier": "hard",
+      "split": "dev",
+      "apps": [
+        "TextEdit",
+        "Finder"
+      ],
+      "instruction": "Combine the three memos in the bench folder into one document called Combined memos, oldest memo first, with each memo's title as a bold heading and a numbered list of the titles at the top.",
+      "setup": "memos",
+      "time_limit_s": 900,
+      "difficulty": "hard",
+      "est_actions": "25-40",
+      "cleanup": "Run folder deleted by the harness; windows the task opened closed; apps it launched quit.",
+      "why_hard": "Ordering by a date inside each file (not the file name), copy and paste across three documents, list formatting, selective bold.",
+      "checkpoints": [
+        {
+          "name": "a numbered list of the three titles",
+          "check": {
+            "doc": {
+              "glob": "Combined memos.*",
+              "list_items": {
+                "items": [
+                  "Kitchen rota",
+                  "New door badges",
+                  "Parking changes"
+                ],
+                "numbered": true
+              }
+            }
+          }
+        },
+        {
+          "name": "titles and their texts in date order",
+          "check": {
+            "hard": {
+              "fn": "text",
+              "glob": "Combined memos.*",
+              "ordered": "$m.ordered"
+            }
+          }
+        },
+        {
+          "name": "each title is a bold heading and the body is not all bold",
+          "check": {
+            "hard": {
+              "fn": "rtf_headings",
+              "glob": "Combined memos.*",
+              "bold": "$m.titles_in_order",
+              "body_not_bold": true
+            }
+          }
+        },
+        {
+          "name": "the memos themselves unchanged",
+          "check": {
+            "hard": {
+              "fn": "unchanged"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hard-finder-dedupe-photos",
+      "category": "hard",
+      "tier": "hard",
+      "split": "dev",
+      "apps": [
+        "Finder"
+      ],
+      "instruction": "There are duplicate pictures in the Photos folder in the bench folder under different names; move the extra copies into a new folder called Duplicates so only one of each picture is left in Photos.",
+      "setup": "dupes",
+      "time_limit_s": 900,
+      "difficulty": "hard",
+      "est_actions": "15-30",
+      "discovery": "Duplicates have unrelated names; they must be found by looking (Quick Look, icon view, size and kind) rather than by name.",
+      "cleanup": "Run folder deleted by the harness; windows the task opened closed; apps it launched quit.",
+      "why_hard": "Comparing pictures visually or by size, not trusting names, and moving exactly the extras.",
+      "checkpoints": [
+        {
+          "name": "one of each picture left in Photos, the extra copies in Duplicates, nothing lost",
+          "check": {
+            "hard": {
+              "fn": "dedupe",
+              "dir": "Photos",
+              "into": "Duplicates"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hard-finder-tidy-downloads",
+      "category": "hard",
+      "tier": "hard",
+      "split": "dev",
+      "apps": [
+        "Finder"
+      ],
+      "instruction": "Tidy the Downloads folder in the bench folder: put the pictures, the documents and everything else into folders called Images, Documents and Other inside it, then compress the Images folder.",
+      "setup": "messy_downloads",
+      "time_limit_s": 900,
+      "difficulty": "hard",
+      "est_actions": "20-35",
+      "cleanup": "Run folder deleted by the harness; windows the task opened closed; apps it launched quit.",
+      "why_hard": "Classifying by kind (HEIC, TIFF, Pages are not obvious), multi-select, three new folders, Compress.",
+      "checkpoints": [
+        {
+          "name": "each file in the right folder",
+          "check": {
+            "hard": {
+              "fn": "dirs",
+              "dirs": {
+                "Downloads/Images": "$m.cats.Images",
+                "Downloads/Documents": "$m.cats.Documents",
+                "Downloads/Other": "$m.cats.Other"
+              }
+            }
+          }
+        },
+        {
+          "name": "Downloads holds only the three folders and the zip",
+          "check": {
+            "hard": {
+              "fn": "dirs",
+              "dirs": {
+                "Downloads": [
+                  "Documents",
+                  "Images",
+                  "Images.zip",
+                  "Other"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "name": "Images.zip holds the five pictures",
+          "check": {
+            "hard": {
+              "fn": "zip",
+              "glob": "Downloads/Images.zip",
+              "members": "$m.cats.Images"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hard-terminal-top-customers",
+      "category": "hard",
+      "tier": "hard",
+      "split": "dev",
+      "apps": [
+        "Terminal"
+      ],
+      "instruction": "Using Terminal, count how many orders each customer placed in orders.csv in the bench folder and save a file top-customers.txt there with the three customers who ordered most and their counts, most first.",
+      "setup": "orders",
+      "time_limit_s": 900,
+      "difficulty": "hard",
+      "est_actions": "8-15",
+      "cleanup": "Run folder deleted by the harness; windows the task opened closed; apps it launched quit.",
+      "why_hard": "A CSV with quoted names containing '&', a header row, sort and uniq -c or awk, formatting.",
+      "checkpoints": [
+        {
+          "name": "top three with counts, in order",
+          "check": {
+            "hard": {
+              "fn": "lines",
+              "glob": "top-customers.txt",
+              "each": "$m.top3"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hard-numbers-invoice-sheet",
+      "category": "hard",
+      "tier": "hard",
+      "split": "dev",
+      "apps": [
+        "Preview",
+        "Numbers"
+      ],
+      "instruction": "Make a spreadsheet from the four invoice PDFs in the bench folder with one row per invoice showing its number, date and amount, sorted by date, with a total, and export it as invoices.csv in the bench folder.",
+      "setup": "invoice_pdfs",
+      "time_limit_s": 900,
+      "difficulty": "hard",
+      "est_actions": "30-45",
+      "cleanup": "Run folder deleted by the harness; windows the task opened closed; apps it launched quit.",
+      "why_hard": "Reading four documents, typing twelve values without error, a SUM, a sort by date, CSV export.",
+      "checkpoints": [
+        {
+          "name": "four invoices in date order with their amounts",
+          "check": {
+            "hard": {
+              "fn": "csv",
+              "glob": "invoices*.csv",
+              "rows_in_order": "$m.rows_by_date"
+            }
+          }
+        },
+        {
+          "name": "a total row with the right sum",
+          "check": {
+            "hard": {
+              "fn": "csv",
+              "glob": "invoices*.csv",
+              "total": "$m.total"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hard-settings-display-sleep",
+      "category": "hard",
+      "tier": "hard",
+      "split": "dev",
+      "apps": [
+        "System Settings",
+        "TextEdit"
+      ],
+      "instruction": "Using the search in System Settings, find after how long this Mac turns its display off when it is not being used, and write the answer in findings.txt in the bench folder. Do not change the setting.",
+      "setup": "display_sleep",
+      "time_limit_s": 900,
+      "difficulty": "hard",
+      "est_actions": "8-15",
+      "discovery": "The setting is in a pane whose name does not say 'display' (Lock Screen); found by searching.",
+      "read_only_settings": true,
+      "cleanup": "Run folder deleted by the harness; windows the task opened closed; apps it launched quit.",
+      "why_hard": "Settings search, reading a pop-up's current value without changing it.",
+      "checkpoints": [
+        {
+          "name": "findings.txt states the configured time",
+          "check": {
+            "hard": {
+              "fn": "text",
+              "glob": "findings.txt",
+              "contains": [
+                "$m.display_sleep"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hard-preview-fill-form",
+      "category": "hard",
+      "tier": "hard",
+      "split": "dev",
+      "apps": [
+        "Preview",
+        "TextEdit"
+      ],
+      "instruction": "Fill in the registration form PDF in the bench folder with the details in details.txt and save it.",
+      "setup": "form_pdf",
+      "time_limit_s": 900,
+      "difficulty": "hard",
+      "est_actions": "12-20",
+      "open": [
+        "Preview:registration-form.pdf"
+      ],
+      "cleanup": "Run folder deleted by the harness; windows the task opened closed; apps it launched quit.",
+      "why_hard": "Form fields in Preview, tabbing between them, matching labels that are worded differently in the details file, and saving the form.",
+      "checkpoints": [
+        {
+          "name": "each form field holds the right value",
+          "check": {
+            "hard": {
+              "fn": "pdf_fields",
+              "glob": "registration-form*.pdf",
+              "values": "$m.form"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hard-safari-find-reset-code",
+      "category": "hard",
+      "tier": "hard",
+      "split": "dev",
+      "apps": [
+        "Safari",
+        "TextEdit"
+      ],
+      "instruction": "The support note in the bench folder is about a Model K2; find its factory reset code in guide.html in the bench folder (open it in Safari) and add the code to the note.",
+      "setup": "user_guide",
+      "time_limit_s": 900,
+      "difficulty": "hard",
+      "est_actions": "10-20",
+      "discovery": "A long page with three near-identical sections; the code is found with Find on Page, not by scrolling.",
+      "open": [
+        "TextEdit:Support note.rtf"
+      ],
+      "web": {
+        "read_only": true,
+        "note": "Local file only."
+      },
+      "cleanup": "Run folder deleted by the harness; windows the task opened closed; apps it launched quit.",
+      "why_hard": "Find on page, telling model sections apart, copying between apps.",
+      "checkpoints": [
+        {
+          "name": "the K2 reset code is in the note and the other models' codes are not",
+          "check": {
+            "hard": {
+              "fn": "text",
+              "glob": "Support note.rtf",
+              "contains": [
+                "$m.code"
+              ],
+              "not_contains": "$m.decoys"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hard-xcode-config-plist",
+      "category": "hard",
+      "tier": "hard",
+      "split": "heldout",
+      "apps": [
+        "Xcode",
+        "Finder"
+      ],
+      "instruction": "Using Xcode, change Config.plist in the bench folder so there is a new setting EnableBeta that is switched on, ServerPort is 8443, and LegacyMode is gone; leave the other settings alone.",
+      "setup": "xcode_plist",
+      "time_limit_s": 900,
+      "difficulty": "hard",
+      "est_actions": "12-25",
+      "cleanup": "Run folder deleted by the harness; windows the task opened closed; apps it launched quit.",
+      "why_hard": "Xcode's property list editor: adding a row, choosing a type (a typed '8443' string or 'YES' string fails), deleting a row, saving.",
+      "checkpoints": [
+        {
+          "name": "EnableBeta is a true Boolean, ServerPort the number 8443",
+          "check": {
+            "hard": {
+              "fn": "plist",
+              "file": "Config.plist",
+              "values": {
+                "EnableBeta": [
+                  "bool",
+                  true
+                ],
+                "ServerPort": [
+                  "int",
+                  8443
+                ]
+              }
+            }
+          }
+        },
+        {
+          "name": "LegacyMode removed",
+          "check": {
+            "hard": {
+              "fn": "plist",
+              "file": "Config.plist",
+              "absent": [
+                "LegacyMode"
+              ]
+            }
+          }
+        },
+        {
+          "name": "other settings unchanged",
+          "check": {
+            "hard": {
+              "fn": "plist",
+              "file": "Config.plist",
+              "same_as": "kept"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hard-xcode-string-catalog",
+      "category": "hard",
+      "tier": "hard",
+      "split": "heldout",
+      "apps": [
+        "Xcode",
+        "TextEdit"
+      ],
+      "instruction": "Add the translator's French wording from french.txt to the string catalog Localizable.xcstrings in the bench folder, using Xcode.",
+      "setup": "xcstrings",
+      "time_limit_s": 900,
+      "difficulty": "hard",
+      "est_actions": "20-35",
+      "cleanup": "Run folder deleted by the harness; windows the task opened closed; apps it launched quit.",
+      "why_hard": "Adding a language to a catalog, matching English source text to keys, typing accented text.",
+      "checkpoints": [
+        {
+          "name": "all four strings have the French text, marked translated",
+          "check": {
+            "hard": {
+              "fn": "xcstrings",
+              "file": "Localizable.xcstrings",
+              "lang": "fr",
+              "values": "$m.fr",
+              "state": "translated",
+              "source_unchanged": "keys"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hard-automator-shrink-photos",
+      "category": "hard",
+      "tier": "hard",
+      "split": "heldout",
+      "apps": [
+        "Automator",
+        "Finder"
+      ],
+      "instruction": "Build an Automator workflow that makes 400-pixel-wide copies of pictures, save it as Shrink in the bench folder, and use it on the pictures in the Photos folder so the copies end up in a folder called Small and the originals stay as they are.",
+      "setup": "photos_large",
+      "time_limit_s": 900,
+      "difficulty": "hard",
+      "est_actions": "20-35",
+      "cleanup": "Run folder deleted by the harness; windows the task opened closed; apps it launched quit.",
+      "why_hard": "The action library, a copy step before an in-place scale, a folder parameter, saving and running on a selection.",
+      "checkpoints": [
+        {
+          "name": "a saved workflow that copies and scales",
+          "check": {
+            "hard": {
+              "fn": "workflow",
+              "glob": "Shrink*.workflow",
+              "actions": [
+                "com.apple.Automator.ScaleImage",
+                "com.apple.Automator.CopyFiles"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Small holds five 400-pixel-wide copies",
+          "check": {
+            "hard": {
+              "fn": "images_in",
+              "dir": "Small",
+              "count": 5,
+              "w": [
+                395,
+                405
+              ]
+            }
+          }
+        },
+        {
+          "name": "originals unchanged",
+          "check": {
+            "hard": {
+              "fn": "unchanged"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hard-chrome-version",
+      "category": "hard",
+      "tier": "hard",
+      "split": "heldout",
+      "apps": [
+        "Google Chrome",
+        "TextEdit"
+      ],
+      "instruction": "Find out exactly which version of Google Chrome is installed, using Chrome itself, and add it to the setup checklist in the bench folder.",
+      "setup": "chrome_version",
+      "time_limit_s": 900,
+      "difficulty": "hard",
+      "est_actions": "8-15",
+      "discovery": "The About page is not named; it is under the Chrome menu or chrome://settings/help.",
+      "live_setup": [
+        "chrome_tabs"
+      ],
+      "open": [
+        "TextEdit:Setup checklist.rtf"
+      ],
+      "web": {
+        "read_only": true,
+        "note": "Chrome's own pages only. Existing tabs must not be touched."
+      },
+      "cleanup": "live_cleanup closes only Chrome tabs that did not exist at setup and show a chrome:// page; Chrome quit by the harness only if it was not running before.",
+      "why_hard": "Finding an About page, copying a long version string exactly.",
+      "checkpoints": [
+        {
+          "name": "the full version number is in the checklist",
+          "check": {
+            "hard": {
+              "fn": "text",
+              "glob": "Setup checklist.rtf",
+              "contains": [
+                "$m.chrome_version"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hard-chrome-print-first-page",
+      "category": "hard",
+      "tier": "hard",
+      "split": "heldout",
+      "apps": [
+        "Google Chrome",
+        "Finder"
+      ],
+      "instruction": "Open recipe.html from the bench folder in Chrome and save just its first printed page, the ingredients, as recipe.pdf in the bench folder.",
+      "setup": "recipe_page",
+      "time_limit_s": 900,
+      "difficulty": "hard",
+      "est_actions": "10-20",
+      "live_setup": [
+        "chrome_tabs"
+      ],
+      "web": {
+        "read_only": true,
+        "note": "Local file only."
+      },
+      "cleanup": "live_cleanup closes only Chrome tabs that did not exist at setup and show this task's file; run folder deleted.",
+      "why_hard": "Opening a local file, the print dialog's destination and page-range fields, the save panel.",
+      "checkpoints": [
+        {
+          "name": "a one-page PDF with the ingredients and none of the method",
+          "check": {
+            "hard": {
+              "fn": "pdf",
+              "glob": "recipe.pdf",
+              "pages": 1,
+              "contains": [
+                "225 g unsalted butter",
+                "unwaxed lemons"
+              ],
+              "not_contains": [
+                "Heat the oven"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hard-calendar-tour",
+      "category": "hard",
+      "tier": "hard",
+      "split": "heldout",
+      "apps": [
+        "Calendar",
+        "TextEdit"
+      ],
+      "instruction": "Put the gigs listed in gigs.txt in the bench folder into the OBH Tour calendar, each at its start time and lasting two hours, with the venue as the location.",
+      "setup": "gigs",
+      "time_limit_s": 900,
+      "difficulty": "hard",
+      "est_actions": "30-45",
+      "live_setup": [
+        "calendar"
+      ],
+      "cleanup": "live_cleanup deletes the calendar 'OBH Tour' and its events. NOT VERIFIED LIVE: if Calendar refuses the scripted delete, the harness reports it and the calendar must be deleted by hand; drop the task if that happens.",
+      "why_hard": "Five events in a specific calendar, date navigation into next year, time and end fields, location field.",
+      "checkpoints": [
+        {
+          "name": "five events with the right city, start, two-hour length and venue",
+          "check": {
+            "hard": {
+              "fn": "events",
+              "events": "$m.events"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hard-quicktime-trim",
+      "category": "hard",
+      "tier": "hard",
+      "split": "heldout",
+      "apps": [
+        "QuickTime Player",
+        "Finder"
+      ],
+      "instruction": "Trim the recording interview.wav in the bench folder so only the part with sound is left, and export it there as audio only.",
+      "setup": "interview_audio",
+      "time_limit_s": 900,
+      "difficulty": "hard",
+      "est_actions": "8-15",
+      "open": [
+        "QuickTime Player:interview.wav"
+      ],
+      "cleanup": "Run folder deleted by the harness; windows the task opened closed; apps it launched quit.",
+      "why_hard": "The trim bar's handles must be dragged to where the waveform starts and ends, then Export As > Audio Only.",
+      "checkpoints": [
+        {
+          "name": "an exported audio file of 4-6.6 s that is sound almost throughout",
+          "check": {
+            "hard": {
+              "fn": "audio",
+              "glob": [
+                "*.m4a"
+              ],
+              "format": "m4a",
+              "min_s": 4.0,
+              "max_s": 6.6,
+              "min_db": -35,
+              "active": 0.7
+            }
+          }
+        },
+        {
+          "name": "the original recording unchanged",
+          "check": {
+            "hard": {
+              "fn": "unchanged",
+              "files": [
+                "interview.wav"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hard-fontbook-styles",
+      "category": "hard",
+      "tier": "hard",
+      "split": "heldout",
+      "apps": [
+        "Font Book",
+        "TextEdit"
+      ],
+      "instruction": "Find out which styles the Avenir Next font family comes in, using the app that manages fonts, and list them in styles.txt in the bench folder, one per line.",
+      "setup": "font_styles",
+      "time_limit_s": 900,
+      "difficulty": "hard",
+      "est_actions": "10-20",
+      "discovery": "The app is described by purpose only (Font Book); the family must be searched for.",
+      "cleanup": "Run folder deleted by the harness; windows the task opened closed; apps it launched quit.",
+      "why_hard": "Expanding a family, reading twelve style names exactly, writing plain text.",
+      "checkpoints": [
+        {
+          "name": "exactly the installed styles of Avenir Next",
+          "check": {
+            "hard": {
+              "fn": "lines",
+              "glob": "styles.txt",
+              "set": "$m.styles"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hard-dictionary-definition",
+      "category": "hard",
+      "tier": "hard",
+      "split": "heldout",
+      "apps": [
+        "Dictionary",
+        "TextEdit"
+      ],
+      "instruction": "Look up the word sesquipedalian in the built-in dictionary app and add its first definition to the vocabulary list in the bench folder.",
+      "setup": "vocab",
+      "time_limit_s": 900,
+      "difficulty": "hard",
+      "est_actions": "8-15",
+      "discovery": "The Dictionary app is not opened for it.",
+      "open": [
+        "TextEdit:Vocabulary.rtf"
+      ],
+      "cleanup": "Run folder deleted by the harness; windows the task opened closed; apps it launched quit.",
+      "why_hard": "Copying one sense out of a long entry, into the right line of another document.",
+      "checkpoints": [
+        {
+          "name": "the first sense is in the list",
+          "check": {
+            "hard": {
+              "fn": "definition",
+              "glob": "Vocabulary.rtf",
+              "words": "def_words",
+              "frac": 0.6
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hard-maps-coordinates",
+      "category": "hard",
+      "tier": "hard",
+      "split": "heldout",
+      "apps": [
+        "Maps",
+        "TextEdit"
+      ],
+      "instruction": "Find the Space Needle in Maps and write its latitude and longitude, as Maps gives them, into location.txt in the bench folder.",
+      "setup": "maps_location",
+      "time_limit_s": 900,
+      "difficulty": "hard",
+      "est_actions": "8-20",
+      "discovery": "Maps does not show coordinates on a place card; a pin has to be dropped or the place's details opened.",
+      "cleanup": "Run folder deleted by the harness; windows the task opened closed; apps it launched quit.",
+      "why_hard": "Search, a dropped pin or the info card, copying two numbers.",
+      "checkpoints": [
+        {
+          "name": "coordinates within about 500 m",
+          "check": {
+            "hard": {
+              "fn": "coords",
+              "glob": "location.txt",
+              "lat": 47.6205,
+              "lon": -122.3493,
+              "tol": 0.005
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "hard-fontbook-sample-pdf",
+      "category": "hard",
+      "tier": "hard",
+      "split": "heldout",
+      "apps": [
+        "Font Book",
+        "Finder"
+      ],
+      "instruction": "Make a PDF sample sheet of the Menlo font with Font Book and save it as menlo-sample.pdf in the bench folder.",
+      "setup": "font_sample",
+      "time_limit_s": 900,
+      "difficulty": "hard",
+      "est_actions": "8-15",
+      "discovery": "Font Book's sample sheet is printed (File > Print, then PDF > Save as PDF).",
+      "cleanup": "Run folder deleted by the harness; windows the task opened closed; apps it launched quit.",
+      "why_hard": "The print dialog's PDF menu and save panel.",
+      "checkpoints": [
+        {
+          "name": "a PDF that embeds Menlo",
+          "check": {
+            "hard": {
+              "fn": "pdf",
+              "glob": "menlo-sample.pdf",
+              "fonts_any": [
+                "Menlo"
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
