@@ -1,4 +1,5 @@
 """Replies the planner really wrote, that the pilot used to throw away."""
+import os
 import time
 import unittest
 
@@ -616,6 +617,73 @@ class Changes(unittest.TestCase):
         self.assertIn("What changed since your last reply", second)
         self.assertIn('Appeared: row "Receipts', second)
         self.assertIn('Gone: row "notes.txt', second)
+
+
+class FindCommands(unittest.TestCase):
+    """`find "words"` answers from the app's own menus and touches nothing."""
+
+    def tearDown(self):
+        h = getattr(self, "h", None)
+        if h is not None:
+            h.close()
+
+    def _run(self, replies, front="Editor", say="make the heading stand out more"):
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            r = replies[min(n, len(replies)) - 1]
+            return chunks(r(body) if callable(r) else r)
+        self.h = h = Harness(rule)
+        h.fake("_fake.front", {"app": front})
+        r = h.pilot.say(say)
+        return h, h.wait_done(r["task_id"], timeout=20)
+
+    def test_find_lists_matching_commands_with_shortcuts(self):
+        h, done = self._run(['find "replace text"', 'done "ok"'])
+        text = last_user_text(h.model.requests[1]["body"])
+        self.assertIn('Editor menu commands like "replace text"', text)
+        self.assertIn("Edit > Find > Find and Replace", text)
+        self.assertIn("cmd+alt+f", text)
+        self.assertEqual(h.world()["menu_pressed"], [])          # nothing was pressed
+        self.assertIn('find "replace text" -> ', text)
+
+    def test_find_then_run_what_it_found(self):
+        h, done = self._run(['find "bold"', 'menu "Format > Font > Bold"', 'done "ok"'])
+        self.assertTrue(done["ok"], done)
+        self.assertEqual(h.world()["menu_pressed"], ["Format > Font > Bold"])
+
+    def test_commands_after_find_in_the_same_reply_wait_for_the_answer(self):
+        h, done = self._run(['find "bold" ; key cmd+q', 'done "ok"'])
+        log = h.fake("_fake.log")
+        log = log.get("log", log) if isinstance(log, dict) else log
+        self.assertEqual([e for e in log if e.get("method") == "key"], [])   # nothing after find ran
+        self.assertIn("menu commands like", last_user_text(h.model.requests[1]["body"]))
+
+    def test_nothing_like_it_says_where_else_to_look(self):
+        h, done = self._run(['find "zzqx frobnicate"', 'done "ok"'])
+        text = last_user_text(h.model.requests[1]["body"])
+        self.assertIn('no menu command like "zzqx frobnicate"', text)
+        self.assertIn("cmd+space", text)
+
+    def test_the_same_question_twice_is_called_out(self):
+        h, done = self._run(['find "bold"', 'find "bold"', 'done "ok"'])
+        self.assertIn("You asked this before", last_user_text(h.model.requests[2]["body"]))
+
+    def test_a_wrong_menu_name_gets_the_closest_by_meaning(self):
+        h, done = self._run(['menu "Edit > Replace"', 'done "ok"'])
+        text = last_user_text(h.model.requests[1]["body"])
+        self.assertIn('no menu command "Edit > Replace"', text)
+        self.assertIn("Closest by meaning: Edit > Find > Find and Replace", text)
+
+    def test_the_index_is_kept_under_the_state_folder_only(self):
+        h, done = self._run(['find "bold"', 'done "ok"'])
+        d = os.path.join(h.pilot.cfg.state_dir, "discover")
+        self.assertTrue(os.path.isdir(d) and os.listdir(d), "no cached index")
+
+    def test_find_needs_words(self):
+        from pilot.actions import InvalidAction, parse_reply
+        self.assertEqual(parse_reply('find "export as pdf"')[1], [{"do": "find", "query": "export as pdf"}])
+        with self.assertRaises(InvalidAction):
+            parse_reply('find ""')
 
 
 class SearchPanel(unittest.TestCase):

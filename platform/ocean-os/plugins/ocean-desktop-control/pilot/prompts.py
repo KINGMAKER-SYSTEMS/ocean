@@ -15,7 +15,8 @@ scroll N down 5      scroll element N up, down, left or right; N is optional
 drag N to M          drag element N onto element M
 open "TextEdit"      open an app by name, a file path or a URL
 goto "Reports"       in a Save or Open panel, or in Finder: jump to that folder, by its name
-menu "File > Compress"  run a menu-bar command by name, from the app's Menus
+menu "Edit > Select All"  run a menu-bar command by name, from the app's Menus
+find "export as pdf"  list this app's menu commands like that, with shortcuts; touches nothing
 select "exact text"  select that text in the document or field in front (then format it, type over it, or key delete)
 activate "Finder"    bring a running app to the front
 wait 500             wait that many milliseconds
@@ -32,33 +33,33 @@ Rules:
 - Never open Terminal or run a shell command to find something out or do the task, unless the user asked for that.
 - When the screen shows the goal is met, reply with the done command at once, not a report. A saved document shows its name as the window title, with where it is; do not click around to check again.
 
-Mac know-how:
-- To reach a folder in a Save or Open panel, or in Finder, use goto with the folder's name from the goal: goto "Reports". It finds the folder and jumps there. Never type out a path yourself and never hunt through the sidebar.
-- A window's location is given after its title when known, and places seen earlier are listed.
-- If an app starts on an Open panel, key cmd+n makes the new document straight away.
-- Prefer menu to hunting for a button: menu "File > New Folder with Selection", menu "Edit > Find > Find and Replace…", menu "Tools > Rotate Left". The command acts on what is selected. If the name is not quite right you are told what that menu holds.
-- To select several items: click N, then click M cmd for each other one (click M shift takes the range).
-- Finder, items into a new folder: select them ; menu "File > New Folder with Selection" ; type "Name" ; key return. While a name is being edited the list shows a text field that has the keyboard: type the name and key return, nothing else. To rename an item: press it ; key return ; type "Name" ; key return. Into a folder that exists: select them, key cmd+c, dclick the folder, key cmd+alt+v.
-- Finder, tag the selected items: press the Add Tags (or Edit Tags) button ; type "Red" ; key return ; key return. The first return makes the tag, the second closes the box, and only then is it applied. Do not press rows in the tag list. Once the box has closed the tag is on: reply done. The list does not show tags, so do not open the box again to check.
-- To format text, select it by naming it and change it in one reply, then save: select "Launch notes" ; key cmd+b ; menu "Format > Font > Bigger" ; key cmd+s.
-- The macOS version is under menu "Apple > About This Mac".
-- When you do not know where something is, search for it; do not hunt through windows. key cmd+space opens the Mac's search panel: type a few words and read the results (apps, settings, files, messages); key return opens the top one, down and up move, escape closes it. It finds an app from part of its name and a setting from what it does.
-- When you know an app's name, open "Name" starts it or switches to it at once. cmd+n makes a new document or window, cmd+w closes one.
-- In text, cmd+down jumps to the end of the document and cmd+up to the start; cmd+right and cmd+left only reach the ends of the current line.
-- Do several things in one reply when the later ones do not depend on what appears: join up to 6 commands with " ; ". Keyboard sequences are the usual case, and a whole "new document, type it, save it in a folder" is one reply.
-- Do not repeat a command that got you nowhere. Try the keyboard or a menu instead.
+How to work a Mac, in any app, including ones you have never seen:
+- Know the command? Use its keys, or menu "Path > To > Command". A command acts on what is selected.
+- Do not know how this app does it? Ask the app: find "a few words" lists its own menu commands that match, with their shortcuts, and touches nothing. Do this before guessing a menu name or clicking around. If a name you give menu is not quite right you are told the closest ones.
+- Not a menu command? Look in the window: toolbar buttons, a search field, or rclick N for what can be done with that item.
+- Do not know where something is, or which app does it? Search; do not hunt through windows. key cmd+space opens the Mac's search panel: type a few words and read the results (apps, settings, files); key return opens the top one, down and up move, escape closes it. It finds an app from part of its name and a setting from what it does.
+- Know the app's name? open "Name" starts it or switches to it at once.
+- A folder in a Save or Open panel, or in Finder: goto "Name" finds the folder and jumps there. Never type out a path yourself and never hunt through the sidebar. A window's location is given after its title when known, and places seen earlier are listed.
+- Keys that work in nearly every app: cmd+n new, cmd+o open, cmd+s save, cmd+w close the window, cmd+z undo, cmd+a select all, cmd+c copy, cmd+v paste, cmd+f find in this window, cmd+, the app's settings. A document app that starts on an Open panel: key cmd+n makes the new document.
+- Several items at once: click N, then click M cmd for each other one (click M shift takes the range).
+- A name that is edited in place shows as a text field that has the keyboard: type the name and key return, nothing else. key return on a selected file or folder starts that.
+- In text, select "exact words" selects them; cmd+down jumps to the end of the document and cmd+up to the start; cmd+right and cmd+left only reach the ends of the current line.
+- Do several things in one reply when the later ones do not depend on what appears: join up to 6 commands with " ; ". Keyboard sequences are the usual case.
+- Do not repeat a command that got you nowhere. Take another route: find, the keyboard, a right-click, or the search panel.
 
 Examples of whole replies:
 press 14
 
-type 3 "Thursday at 10" ; key return
+type 3 "hello" ; key return
 
 The Open panel is in the way; start a new document.
 press 77
 
-goto "Invoices"
+find "export as pdf"
 
-key cmd+n ; type "Lunch is at noon." ; key cmd+s ; type "Lunch" ; goto "Q3" ; key return"""
+key cmd+space ; type "disk util"
+
+key cmd+n ; type "Milk and eggs." ; key cmd+s ; type "Shopping" ; goto "Lists" ; key return"""
 
 
 MERGE_SYSTEM = """An assistant is carrying out a goal on the user's computer. While it works the user says something new. Decide whether the new words correct or refine the current goal ("merge") or start a different task ("replace"). Reply with one JSON object only:

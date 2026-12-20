@@ -21,6 +21,7 @@ from . import prompts
 from . import tars
 from .actions import (Action, InvalidAction, execute, ground, parse_reply, parse_uitars,
                       split_reply, validate, why_not_a_command)
+from . import discover
 from . import menus as menu_names
 from .deskd_client import (BadRequest, DeskdError, DeskdGone, DeskdTimeout, NotFound,
                            NotPermitted, SecureInput, Stopped, SystemPrompt, UserActive)
@@ -92,6 +93,7 @@ class Task(object):
         self.notes = []            # type: List[str]
         self.prev_signature = None
         self.prev_items = None       # what the look the planner last saw showed (observe.items_of)
+        self.found = set()           # find questions already answered in this task
         self.force_vision = False
         self.last_key = None
         self.same = 0
@@ -188,6 +190,7 @@ class Pilot(object):
         self._tars_call = False
         self._batch_focus = None
         self._menu_names = {}  # type: Dict[Any, List[str]]   # pid -> menu names, read once
+        self._commands = {}    # type: Dict[Any, Any]         # pid -> discover.Index of the app's menu commands
         self._batch_moved = False
         self._batch_typed_into = None   # type: Optional[Candidate]
         self._batch_prev = None         # type: Optional[str]
@@ -1117,6 +1120,12 @@ class Pilot(object):
                                     **call.stats(), "invalid": str(e), "raw": val[:500]})
                     while pending and not stop_batch and not end:
                         raw = pending.pop(0)
+                        if raw.get("do") == "find":
+                            # a question about the app, answered from its menus: nothing is touched,
+                            # and the planner reads the answer before it does anything else
+                            self._find_commands(task, cur_box[0], raw)
+                            stop_batch = True
+                            break
                         if raw.get("do") == "goto":
                             # a folder by name: the pilot finds it and writes the keys
                             steps = self._expand_goto(task, ob, raw, batch, cur_box)
@@ -1294,6 +1303,81 @@ class Pilot(object):
                 self._menu_names.pop(next(iter(self._menu_names)))
         return self._menu_names[pid] or None
 
+    def _discover_dir(self) -> Optional[str]:
+        return os.path.join(self.cfg.state_dir, "discover") if self.cfg.state_dir else None
+
+    def _keep_commands(self, app: Dict[str, Any], listing: Dict[str, Any]):
+        """The app's menu commands as a searchable index, remembered for this
+        run and (when the whole menu bar was read) on disk for later ones."""
+        try:
+            ix = discover.get_index(listing, app, None if listing.get("truncated") else self._discover_dir())
+        except (OSError, ValueError, TypeError, KeyError):
+            try:
+                ix = discover.build_index(listing, app)
+            except (ValueError, TypeError, KeyError):
+                return None
+        self._commands[app.get("pid")] = ix
+        if len(self._commands) > 20:
+            self._commands.pop(next(iter(self._commands)))
+        return ix
+
+    def _command_index(self, app: Dict[str, Any], read: bool = True):
+        """The index for this app: from this run, else from disk, else (when
+        `read`) by reading its menu bar now. None when it cannot be had."""
+        pid = app.get("pid")
+        if pid is None:
+            return None
+        ix = self._commands.get(pid)
+        if ix is not None:
+            return ix
+        d = self._discover_dir()
+        tops = self._menu_names.get(pid)
+        if d and tops:
+            try:
+                ix = discover.cached_index(d, app, tops)
+            except (OSError, ValueError, TypeError, KeyError):
+                ix = None
+            if ix is not None:
+                self._commands[pid] = ix
+                return ix
+        if not read:
+            return None
+        try:
+            listing = self.deskd.call("menus", {"pid": pid, "max_items": 2000, "max_ms": 2000}, timeout=5.0) or {}
+        except DeskdError:
+            return None
+        return self._keep_commands(app, listing)
+
+    def _find_commands(self, task: Task, cur: Observation, raw: Dict[str, Any]) -> None:
+        """`find "export as pdf"`: the app's menu commands that match, with
+        their shortcuts, as a note for the planner's next look. Nothing on the
+        screen is touched. `menu` still resolves against a fresh listing, so
+        what this index says never decides what gets pressed."""
+        q = one_line(raw.get("query"), 120)
+        app = cur.behind or cur.app or {}
+        name = one_line(app.get("name"), 60) or "this app"
+        t0 = time.monotonic()
+        ix = self._command_index(app)
+        hits = discover.search(ix, q, 6) if ix is not None else []
+        self.journal.write(task.id, "find", {"query": q, "app": name, "hits": len(hits),
+                                             "commands": len(ix) if ix is not None else None,
+                                             "ms": round((time.monotonic() - t0) * 1000, 1)})
+        key = "find %s|%s" % (name, q.lower())
+        again = key in task.found
+        task.found.add(key)
+        if ix is None:
+            task.notes.append("I could not read %s's menus. Look at the window, or search with key cmd+space." % name)
+        elif not hits:
+            task.notes.append('%s has no menu command like "%s". Try other words, look in the window itself '
+                              "(buttons, a right-click), or search the Mac with key cmd+space." % (name, q))
+        else:
+            task.notes.append('%s menu commands like "%s": %s. Run one with menu "Path > To > Command" or its keys.%s'
+                              % (name, q, " | ".join(discover.render_hits(hits, 700).split("\n")),
+                                 " You asked this before: act on it now." if again else ""))
+        task.recent.append('find "%s" -> %d commands' % (q[:60], len(hits)))
+        if again:
+            task.invalid += 1
+
     def _resolve_menu(self, task: Task, cur: Observation, raw: Dict[str, Any]):
         """`menu "File > Compress"` as the same command with the item's real
         path, or "stop" with a note that says what the menu holds.
@@ -1315,6 +1399,7 @@ class Pilot(object):
             return "stop"
         r = menu_names.resolve(listing.get("menus") or [], path[:3])
         asked = " > ".join(path)[:120]
+        ix = self._keep_commands(cur.app or {}, listing) if isinstance(listing.get("menus"), list) else None
         self.journal.write(task.id, "menu", {"asked": path, "found": r.get("path"), "error": r.get("error"),
                                              "enabled": r.get("enabled"),
                                              "ms": round((time.monotonic() - t0) * 1000, 1)})
@@ -1330,8 +1415,11 @@ class Pilot(object):
             return "stop"
         if r.get("error"):
             task.invalid += 1
-            task.notes.append('%s has no menu command "%s". Where it looked there is: %s.'
-                              % (app, asked, one_line(", ".join(r.get("candidates") or []) or "nothing", 700)))
+            near = discover.search(ix, " ".join(path), 4) if ix is not None else []
+            task.notes.append('%s has no menu command "%s". Where it looked there is: %s.%s'
+                              % (app, asked, one_line(", ".join(r.get("candidates") or []) or "nothing", 700),
+                                 (" Closest by meaning: %s." % " | ".join(discover.render_hits(near, 500).split("\n")))
+                                 if near else ""))
             return "stop"
         if not r.get("enabled"):
             task.notes.append('"%s" is greyed out in %s right now. Select what it should act on first, '

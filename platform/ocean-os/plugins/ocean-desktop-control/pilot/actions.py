@@ -210,7 +210,9 @@ _CMD_WORDS = {"press": "press", "click": "click", "dclick": "double_click",
               # text in a field by naming it; the helper finds it and selects it
               "select": "select", "select_text": "select", "highlight": "select",
               # expanded by the loop into the go-to-folder keys before anything runs
-              "goto": "goto", "go_to": "goto"}
+              "goto": "goto", "go_to": "goto",
+              # answered by the loop from the app's own menus; touches nothing
+              "find": "find", "commands": "find"}
 _RISK_MARK = {"!high": "high", "!medium": "medium", "!low": "low"}
 _CLICK_KINDS = ("click", "double_click", "right_click")
 _MOD_WORDS = {"cmd": "cmd", "command": "cmd", "shift": "shift", "alt": "alt", "option": "alt",
@@ -362,7 +364,7 @@ def _one_command(toks: List[Tuple[str, Any]]) -> Dict[str, Any]:
             raw["target"] = ints[0]
             k = 1
         if len(args) != k + 1 or args[k][0] != "s" or not args[k][1].strip():
-            raise InvalidAction('select needs the exact text in quotes: select "Launch notes"')
+            raise InvalidAction('select needs the exact text in quotes: select "the words"')
         raw["text"] = args[k][1]
     elif do == "menu":
         from .menus import split_path
@@ -415,6 +417,11 @@ def _one_command(toks: List[Tuple[str, Any]]) -> Dict[str, Any]:
         if not name or len(name) > 400 or any(ch in name for ch in "\n\r\t"):
             raise InvalidAction("goto needs a folder name")
         raw["place"] = name
+    elif do == "find":
+        q = " ".join(str(t[1]) for t in args).strip()
+        if not q or len(q) > 120 or any(ch in q for ch in "\n\r\t"):
+            raise InvalidAction('find needs a few words in quotes: find "export as pdf"')
+        raw["query"] = q
     elif do == "wait":
         if len(args) != 1 or ints[0] is None:
             raise InvalidAction("wait needs milliseconds")
