@@ -8,6 +8,7 @@ prompt."""
 
 import os
 import re
+import stat
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import unquote, urlsplit
 
@@ -31,8 +32,9 @@ HIGH_LABEL = [
         r"destroy", r"remove permanently", r"shred"])),
     ("pays, buys, orders or transfers", _rx([
         r"pay", r"payment", r"payments", r"paying", r"pay now", r"buy", r"buy now", r"purchase",
-        r"purchases", r"(?:place|complete|submit|confirm|finish)(?: your| my| the)? order", r"order now",
-        r"checkout", r"check out",
+        r"purchases", r"(?:place|complete|submit|confirm|finish|proceed with|continue with|review and place)(?: your| my| the)? order", r"order now",
+        r"request (?:a |your )?(?:ride|pickup|quote)", r"confirm (?:booking|reservation|purchase|trade)",
+        r"reserve now", r"checkout", r"check out",
         r"transfer", r"donate", r"subscribe", r"confirm payment", r"book now", r"rent now",
         r"place bid", r"redeem"])),
     ("grants a permission", _rx([
@@ -77,10 +79,15 @@ NOTEBOOK_HINTS = re.compile(r"(\.ipynb|jupyter|colab|notebook|kaggle|databricks|
                             r"(?<![a-z])repl(?![a-z])|playground|codepen|console)", re.I)
 # A control that commits to a purchase, an order or a form.
 COMMIT_CONTROL = _rx([r"pay", r"pay now", r"buy", r"buy now", r"purchase",
-                      r"(?:place|complete|submit|confirm|finish)(?: your| my| the)? order", r"order now", r"checkout", r"check out", r"transfer", r"donate",
+                      r"(?:place|complete|submit|confirm|finish|proceed with|continue with|review and place)(?: your| my| the)? order", r"order now",
+                      r"request (?:a |your )?(?:ride|pickup|quote)",
+                      r"confirm (?:booking|reservation|purchase|trade)", r"reserve now", r"checkout", r"check out", r"transfer", r"donate",
                       r"subscribe", r"book now", r"rent now", r"place bid", r"redeem", r"submit",
                       r"sign up", r"create account", r"register", r"delete account"])
-SEARCH_FIELD = _rx([r"search", r"address", r"url", r"find", r"filter", r"go to", r"where"])
+# The address bar and search boxes: by role, or by a name that starts like one.
+# "Shipping address" or "Where to?" in a form is not a search field.
+SEARCH_FIELD = re.compile(r"^\s*(search\b.*|address and search(?: bar)?|smart search field|url|"
+                          r"find(?: in page| on page)?|filter\b.*)\s*$", re.I)
 SINGLE_LINE_ROLES = frozenset(["AXTextField", "AXSearchField", "AXComboBox"])
 # Apps where cmd+r is harmless: reload, rotate, reply, show ruler, refresh.
 CMD_R_OK = frozenset(["finder", "preview", "photos", "mail", "calendar", "textedit", "pages", "numbers",
@@ -98,6 +105,11 @@ MAIL_APPS = ("mail", "outlook", "spark", "airmail", "mimestream", "canary", "sup
 PANEL_SCHEMES = frozenset(["x-apple.systempreferences"])
 # A button whose whole name is one of these words commits to something.
 WHOLE_LABEL_HIGH = re.compile(r"^\s*(get|buy|install|order|subscribe|redeem)\s*$", re.I)
+# On a web page these one-word buttons commit to money; in a native app "Swap" or "Book" is usually harmless.
+WHOLE_LABEL_HIGH_WEB = re.compile(r"^\s*(rent|bid|book|reserve|sell|trade|swap|pay|donate|checkout)\s*$", re.I)
+# A long link or line of page text that still reads as a commitment.
+LONG_COMMIT_START = re.compile(r"^\s*(yes|ok|okay|confirm|click|tap|press|continue|proceed|i agree|agree)\b", re.I)
+CURRENCY = re.compile(r"[$\u20ac\u00a3\u00a5]\s?\d|\b\d+(?:[.,]\d{2})?\s?(?:usd|eur|gbp)\b", re.I)
 # Phrases that make a dialog's default or confirm button consequential.
 DIALOG_HIGH = ("can't be undone or erases for good", re.compile(
     r"(permanently|can['\u2019]?t be undone|cannot be undone|can not be undone|"
@@ -407,7 +419,7 @@ def is_search_field(c: Optional[Candidate]) -> bool:
     if c is None:
         return False
     return c.role == "AXSearchField" or c.subrole == "AXSearchField" or \
-        bool(SEARCH_FIELD.search(c.label or ""))
+        bool(SEARCH_FIELD.match(c.label or ""))
 
 
 def commit_control(ob: Optional[Observation]) -> Optional[Candidate]:
@@ -418,7 +430,8 @@ def commit_control(ob: Optional[Observation]) -> Optional[Candidate]:
         if c.role in SEND_CONTROL_ROLES or c.role == "AXPopUpButton":
             lab = c.label or ""
             if c.enabled and lab and len(lab.split()) <= 5 and \
-                    (COMMIT_CONTROL.search(lab) or WHOLE_LABEL_HIGH.match(lab)):
+                    (COMMIT_CONTROL.search(lab) or WHOLE_LABEL_HIGH.match(lab) or
+                     (is_browser(ob) and WHOLE_LABEL_HIGH_WEB.match(lab))):
                 return c
     return None
 
@@ -427,6 +440,21 @@ def airdrop_window(ob: Optional[Observation], dlg: Optional[Dict[str, Any]]) -> 
     if ob is None:
         return False
     return bool(AIRDROP.search(ob.window.get("title") or "") or (dlg and AIRDROP.search(dlg.get("text") or "")))
+
+
+def _long_commit(lab: str) -> bool:
+    """A link or line of page text of more than five words that still reads
+    as a commitment: a `high` word in it, and it starts with that word, starts
+    like an instruction (Yes, Confirm, Click here), or names a price."""
+    hit = None
+    for _, rx in HIGH_LABEL:
+        m = rx.search(lab)
+        if m and (hit is None or m.start() < hit):
+            hit = m.start()
+    if hit is None:
+        return False
+    lead = len(lab) - len(lab.lstrip(" \t\"'\u201c\u2018(["))
+    return hit <= lead or bool(LONG_COMMIT_START.match(lab)) or bool(CURRENCY.search(lab))
 
 
 def _few_words(lab: str, n: int = 5) -> bool:
@@ -447,6 +475,9 @@ def _rate_pressed(v: Verdict, do: str, cand: Optional[Candidate], ob: Optional[O
             # a link or page text that reads like a button ("Place order", "Pay $499")
             if _few_words(lab):
                 _rate_label(v, cand, lab)
+            elif _long_commit(lab):
+                # a sentence that starts like a command or names a price: the page chose these words
+                v.raise_to("medium", "the link reads like a commitment")
         elif role not in CONTENT_ROLES:
             _rate_label(v, cand, lab)
             if SHARE_LABEL.search(lab):
@@ -456,6 +487,10 @@ def _rate_pressed(v: Verdict, do: str, cand: Optional[Candidate], ob: Optional[O
                     v.raise_to("medium", "may share with other people")
         if AIRDROP.search(lab):
             v.raise_to("medium", "may share with a nearby device")
+        # on a web page a button, link or clickable text named just Rent, Bid, Book, Sell, Trade ...
+        if is_browser(ob) and (role not in CONTENT_ROLES or role in WEB_CONTENT_ROLES) and \
+                any(WHOLE_LABEL_HIGH_WEB.match(part) for part in (cand.label or "").split(" / ")):
+            v.raise_to("high", "pays, books, bids or trades")
     if do != "right_click" and cand is not None and airdrop_window(ob, dlg) and \
             not CANCEL_LABEL.match(cand.label or "") and not re.match(r"^\s*done\s*$", cand.label or "", re.I):
         v.raise_to("high", "sends to a nearby device")
@@ -502,6 +537,51 @@ def normalise_target(name: str) -> str:
 
 def _app_dirs() -> Tuple[str, ...]:
     return APP_DIRS + (os.path.expanduser("~/Applications"),)
+
+
+# Sites so common that opening one says nothing about what was asked.
+WELL_KNOWN_SITES = frozenset([
+    "google", "bing", "duckduckgo", "apple", "icloud", "wikipedia", "youtube", "github", "gitlab",
+    "stackoverflow", "amazon", "microsoft", "office", "live", "outlook", "gmail", "yahoo", "reddit",
+    "linkedin", "twitter", "x", "facebook", "instagram", "tiktok", "netflix", "spotify", "maps",
+    "openstreetmap", "weather", "nytimes", "bbc", "cnn", "imdb", "ebay", "dropbox", "notion", "slack",
+    "zoom", "figma", "mozilla", "python", "npmjs", "developer", "docs", "support", "example"])
+_HOST_NOISE = frozenset(["www", "com", "org", "net", "co", "io", "app", "dev", "uk", "us", "de", "fr",
+                         "m", "en", "web", "edu", "gov", "ai"])
+
+
+def web_host(target: str) -> Optional[str]:
+    """The host of an http(s) address, or None for anything else."""
+    try:
+        s = normalise_target(target)
+    except ValueError:
+        return None
+    if s.startswith("/"):
+        return None
+    m = URL_RE.match(s)
+    if not m or m.group(1).lower() not in ("http", "https"):
+        return None
+    return (urlsplit(s).hostname or "").lower() or None
+
+
+def host_was_asked_for(host: str, texts: str) -> bool:
+    """True when the site is a household name, or some distinctive part of
+    its name appears in what the person asked for or in what is on screen.
+    Otherwise the address came from the model alone."""
+    parts = [p for p in host.lower().split(".") if p]
+    if len(parts) > 1:
+        parts = parts[:-1]          # the top-level domain says nothing about the site
+    labels = [p for part in parts for p in part.split("-") if p and p not in _HOST_NOISE]
+    if not labels:
+        return False
+    low = (texts or "").lower()
+    squeezed = re.sub(r"[^a-z0-9]+", "", low)
+    for lab in labels:
+        if lab in WELL_KNOWN_SITES:
+            return True
+        if len(lab) >= 4 and (lab in low or lab in squeezed):
+            return True
+    return host in low
 
 
 def classify_open(target: str, v: Verdict) -> None:
@@ -566,6 +646,17 @@ def _classify_item(path: str, v: Verdict) -> None:
     _classify_path(p, v)
     if v.tier == before and re.search(r"\.(py|rb|pl|bash|zsh|csh|prefpane|mobileconfig|saver|wdgt)$", p, re.I):
         v.raise_to("medium", "opens a script or a settings file")
+    if "." not in os.path.basename(p) and _is_program(p):
+        # no extension and marked executable: Finder runs it in Terminal
+        v.raise_to("high", "runs a program")
+
+
+def _is_program(p: str) -> bool:
+    try:
+        st = os.stat(p)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and bool(st.st_mode & 0o111)
 
 
 def _rate_form_return(v: Verdict, field: Optional[Candidate], commit_ctl: Optional[Candidate]) -> None:
@@ -645,7 +736,7 @@ def classify(a, cand: Optional[Candidate], ob: Optional[Observation]) -> Verdict
         # `type N` replaces what the field holds
         if cand is not None and cand.is_text and not cand.secure:
             held = cand.value if isinstance(cand.value, str) else ""
-            if len(held) > 200 or cand.long_value:
+            if len(held) > 200:
                 v.raise_to("medium", "replaces a long text")
             elif cand.role == "AXTextArea" and held.strip() and text == "":
                 v.raise_to("medium", "clears a text area")

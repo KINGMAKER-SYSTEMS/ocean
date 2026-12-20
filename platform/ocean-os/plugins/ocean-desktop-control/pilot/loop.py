@@ -27,11 +27,15 @@ from .journal import Journal
 from .model import ModelCall, ModelCancelled, ModelClient, ModelError, ModelTimeout, ModelUnavailable
 from .observe import (DIALOG_SUBROLES, Candidate, Frame, Observation, match_candidate, observe,
                       one_line, same_element)
-from .risk import ORDER, classify, is_nav_combo, review_text
+from .risk import (ORDER, canon_combo, classify, host_was_asked_for, is_nav_combo, review_text,
+                   web_host)
 
 # Actions that can land on a point; a point with no element under it in the
 # snapshot is resolved with the helper's ax_at before it is classified.
 POINTER_KINDS = frozenset(["press", "click", "double_click", "right_click", "type", "drag"])
+SELECT_ALL = canon_combo("cmd+a")
+# After select-all, these replace or remove everything selected.
+REPLACE_KEYS = frozenset(canon_combo(k) for k in ("delete", "forwarddelete", "forward_delete", "cmd+x", "cmd+v"))
 OVERHEAD_KEEP = 1000   # cycle overhead samples kept for the session (500 per task)
 
 STOP_WORDS = {"stop", "stop it", "stop now", "halt", "abort", "emergency stop", "stop stop"}
@@ -168,6 +172,7 @@ class Pilot(object):
         self._tars_call = False
         self._batch_focus = None
         self._batch_moved = False
+        self._all_selected = False
         self.overhead_ms = collections.deque(maxlen=OVERHEAD_KEEP)  # type: Deque[float]
 
     # ------------------------------------------------------------------
@@ -1203,6 +1208,12 @@ class Pilot(object):
         v = classify(a_run, risk_cand, cur)
         if at_failed:
             v.raise_to("medium", "cannot tell what is under the pointer")
+        if a.do == "open":
+            host = web_host(a.app or "")
+            if host and not host_was_asked_for(host, self._asked_text(task, cur)):
+                v.raise_to("medium", "opens a web address nobody asked for")
+        if self._all_selected and (bare_type or (a.do == "key" and canon_combo(a.combo or "") in REPLACE_KEYS)):
+            v.raise_to("medium", "replaces everything that is selected")
         cf = cur.focused()
         # a bare `type` goes to whatever holds focus now
         secure = bool(risk_cand is not None and risk_cand.secure) or \
@@ -1385,6 +1396,13 @@ class Pilot(object):
                   via=res.get("via", g.via), preempted=bool(res.get("preempted")))
         task.recent.append("%s -> %s" % (desc, "ok" if err is None else err))
         if err is None:
+            # select-all in a long text: what comes next may replace all of it
+            if a.do == "key" and canon_combo(a.combo or "") == SELECT_ALL:
+                f = cur.focused()
+                self._all_selected = bool(f is not None and f.role == "AXTextArea" and not f.secure and
+                                          len(f.value if isinstance(f.value, str) else "") > 200)
+            else:
+                self._all_selected = False
             if g.cand is not None and g.cand.is_text and a.do in ("press", "click", "double_click", "type"):
                 self._batch_focus = g.cand
             task.last_key = key
@@ -1402,6 +1420,15 @@ class Pilot(object):
     # ------------------------------------------------------------------
     # fresh looks within a batch and after a review
     # ------------------------------------------------------------------
+    @staticmethod
+    def _asked_text(task: Task, ob: Observation) -> str:
+        """What the person asked for in this task, plus the names on screen."""
+        parts = [task.goal or ""] + [str(c) for c in (getattr(task, "corrections", None) or [])]
+        parts.append(str(ob.window.get("title") or ""))
+        parts.extend((c.label or "") for c in ob.candidates[:400])
+        parts.extend(c.value for c in ob.candidates[:400] if isinstance(c.value, str))
+        return " ".join(parts)[:60000]
+
     @staticmethod
     def _needs_fresh_look(a: Action) -> bool:
         """A follow-up in a batch is classified against a fresh look unless it

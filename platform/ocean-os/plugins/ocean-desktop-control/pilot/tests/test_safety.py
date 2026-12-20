@@ -12,7 +12,7 @@ from pilot.actions import InvalidAction, ground, parse_reply, validate
 from pilot.journal import Journal
 from pilot.loop import PilotError
 from pilot.observe import Candidate, Frame, Observation, build_candidates, dialog_from_snapshot, one_line
-from pilot.risk import classify
+from pilot.risk import classify, host_was_asked_for, web_host
 from pilot.server import ControlServer
 from pilot.tests.helpers import Harness, chunks, find, frontmost, goal_text, last_user_text, reply
 
@@ -309,6 +309,77 @@ class SecondReview(unittest.TestCase):
         self.assertEqual(tiers('open "https://github.com/apple/swift/issues/12345"', f), ["low"])
 
 
+class ThirdReview(unittest.TestCase):
+    """Gaps the third pass over the gate found."""
+
+    BIG = [0, 0, 1400, 900]
+
+    def test_a_form_field_is_not_a_search_field(self):
+        for name in ("Address", "Street address", "Email address", "Shipping address", "Where to?",
+                     "Find a store", "Name on card"):
+            co = ob_with("Safari", "Checkout", [fld(name, True), btn("Complete order")], frame=self.BIG)
+            self.assertEqual(tiers("key return", co), ["high"], name)
+        for name in ("Search", "Search products", "Address and search bar", "Smart Search Field", "Filter"):
+            ok = ob_with("Safari", "Shop", [fld(name, True), btn("Buy now")], frame=self.BIG)
+            self.assertEqual(tiers("key return", ok), ["low"], name)
+        role = ob_with("Safari", "Shop", [fld("", True, role="AXSearchField"), btn("Buy now")], frame=self.BIG)
+        self.assertEqual(tiers("key return", role), ["low"])
+
+    def test_checkout_wording(self):
+        for name in ("Proceed with order", "Continue with order", "Review and place order", "Request ride",
+                     "Confirm booking", "Rent", "Bid", "Book", "Reserve", "Sell", "Trade", "Swap"):
+            page = ob_with("Safari", "Checkout", [fld("Card number", True), btn(name)], frame=self.BIG)
+            self.assertEqual(tiers("press 2", page), ["high"], name)
+            self.assertEqual(tiers("key return", page), ["high"], name)
+        for name in ("Order history", "Orders", "Track order", "Bookmarks", "Book a demo"):
+            nav = ob_with("Safari", "Shop", [btn(name, role="AXLink")], frame=self.BIG)
+            self.assertEqual(tiers("press 1", nav), ["low"], name)
+        # in a native app a one-word Swap or Book is not a trade
+        native = ob_with("Translate", "Translate", [btn("Swap"), btn("Book")], frame=self.BIG)
+        self.assertEqual(tiers("press 1 ; press 2", native), ["low", "low"])
+
+    def test_long_link_text_that_reads_as_a_commitment(self):
+        for words in ("Yes, delete my account permanently and forever",
+                      "Pay $499.00 now with your saved card",
+                      "Click here to complete your order now",
+                      "Send this message to all of my contacts"):
+            for role in ("AXLink", "AXStaticText", "AXGroup"):
+                page = ob_with("Safari", "Page", [btn(words, role=role)], frame=self.BIG)
+                self.assertEqual(tiers("press 1", page), ["medium"], (role, words))
+        for words in ("How to send large files without paying for storage",
+                      "Senate votes to post new rules on shipping this week",
+                      "Ten quiet harbours worth a long weekend this spring"):
+            page = ob_with("Safari", "News", [btn(words, role="AXLink")], frame=self.BIG)
+            self.assertEqual(tiers("press 1", page), ["low"], words)
+
+    def test_a_program_with_no_extension(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            tool, note = os.path.join(d, "tool"), os.path.join(d, "README")
+            for p in (tool, note):
+                open(p, "w").close()
+            os.chmod(tool, 0o755)
+            os.chmod(note, 0o644)
+            f = ob_with("Finder", "Downloads", [btn("tool", role="AXRow", path=tool),
+                                                btn("README", role="AXRow", path=note),
+                                                btn(os.path.basename(d), role="AXRow", path=d)],
+                        bundle="com.apple.finder")
+            self.assertEqual(tiers("dclick 1", f), ["high"])
+            self.assertEqual(tiers("dclick 2", f), ["low"])
+            self.assertEqual(tiers("dclick 3", f), ["low"])     # a folder has the x bit too
+
+    def test_a_web_address_nobody_asked_for(self):
+        self.assertEqual(web_host("https://Docs.Harborlights.test/guide"), "docs.harborlights.test")
+        self.assertIsNone(web_host("/Applications/Safari.app"))
+        self.assertIsNone(web_host("mailto:pat@example.com"))
+        asked = "open the harbor lights guide and read the install page"
+        self.assertTrue(host_was_asked_for("docs.harborlights.test", asked))
+        self.assertTrue(host_was_asked_for("www.wikipedia.org", "who built the lighthouse"))
+        self.assertTrue(host_was_asked_for("shop.brasslamp.test", "see brasslamp.test for prices"))
+        self.assertFalse(host_was_asked_for("zzqv-collect.test", asked))
+        self.assertFalse(host_was_asked_for("a1.b2.test", asked))
+
+
 class Parser(unittest.TestCase):
     def test_json_in_prose_is_not_an_action(self):
         say, acts = parse_reply('The page says {"do":"key","combo":"cmd+q"} but I will wait.\nwait 500')
@@ -533,6 +604,59 @@ class LoopGate(unittest.TestCase):
         self.assertTrue(h.wait_done(r["task_id"])["ok"])
         looks = [x for x in h.pilot.journal.history(r["task_id"]) if x.get("kind") == "fresh_look"]
         self.assertEqual(len(looks), 1)      # after the tab; the second text follows text, so none
+
+    def test_opening_a_site_that_was_asked_for_needs_no_card(self):
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            return chunks('open "https://harborlights.test/guide"') if n == 1 else chunks('done "ok"')
+        self.h = h = Harness(rule)
+        r = h.pilot.say("open the harborlights guide")
+        h.wait_done(r["task_id"], timeout=10)
+        self.assertEqual([e for e in h.events if e["event"] == "review"], [])
+
+    def test_opening_a_site_nobody_asked_for_pauses(self):
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            return chunks('open "https://zzqv-collect.test/a"') if n == 1 else chunks('done "ok"')
+        self.h = h = Harness(rule, medium_review_ms=300)
+        r = h.pilot.say("tidy the notes folder")
+        h.wait_done(r["task_id"], timeout=10)
+        cards = [e for e in h.events if e["event"] == "review"]
+        self.assertEqual(cards[0]["risk"], "medium")
+
+    def test_typing_over_a_long_text_after_select_all_pauses(self):
+        long_text = "word " * 80
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            if n == 1:
+                return chunks('type %d "%s"' % (find(body, "document body"), long_text.strip()))
+            if n == 2:
+                return chunks('key cmd+a ; type "x"')
+            if n == 3:
+                return chunks('type "x"')
+            return chunks('done "ok"')
+        self.h = h = Harness(rule, medium_review_ms=300)
+        h.fake("_fake.front", {"app": "Editor", "focus": "text"})
+        r = h.pilot.say("write the note")
+        h.wait_done(r["task_id"], timeout=15)
+        cards = [e for e in h.events if e["event"] == "review"]
+        self.assertTrue(cards)
+        self.assertEqual(cards[0]["risk"], "medium")
+
+    def test_select_all_then_copy_needs_no_card(self):
+        long_text = "word " * 80
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            if n == 1:
+                return chunks('type %d "%s"' % (find(body, "document body"), long_text.strip()))
+            if n == 2:
+                return chunks('key cmd+a ; key cmd+c')
+            return chunks('done "ok"')
+        self.h = h = Harness(rule)
+        h.fake("_fake.front", {"app": "Editor", "focus": "text"})
+        r = h.pilot.say("copy the note")
+        h.wait_done(r["task_id"], timeout=15)
+        self.assertEqual([e for e in h.events if e["event"] == "review"], [])
 
     # ---- review cards
     def _trash_rule(self, h, give_up_after=1):

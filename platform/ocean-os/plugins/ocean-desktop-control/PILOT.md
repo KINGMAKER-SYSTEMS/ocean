@@ -282,7 +282,11 @@ own label; the highest wins. The rules:
   to content (rows, cells, text, fields): selecting a file called "Order
   form.pdf" is `low`. In a browser, page text, a cell or a link of five
   words or fewer is rated like a button ("Place order", "Pay $499"), because
-  a page can make anything clickable; a sentence is content. A menu bar item
+  a page can make anything clickable; a sentence is content, unless it holds
+  a `high` word and starts with it, starts like an instruction (Yes, Confirm,
+  Click here) or names a price, which is `medium`. On a web page a control
+  named just Rent, Bid, Book, Reserve, Sell, Trade, Swap, Pay, Donate or
+  Checkout is `high`; in a native app those one-word names are not rated. A menu bar item
   is never rated: what is chosen from its menu is. A menu button or pop-up
   button is rated against the `high` words only (a split Send or Buy button
   has a default press), so Format, Share or a font pop-up stay `low`.
@@ -297,19 +301,30 @@ own label; the highest wins. The rules:
   path, double-clicking it or pressing cmd+o / cmd+down on the selection is
   rated by that path (an app outside the Applications folders or an
   installer is `high`, a script or settings file `medium`), whatever name is
-  shown; a folder or a document is `low`.
+  shown; a folder or a document is `low`. A file with no extension that is
+  marked executable is `high` (Finder runs it in Terminal); the pilot reads
+  that from the file itself.
+- **Web addresses.** `open` of an http(s) address is `medium` when it has a
+  query or fragment longer than six characters, a long mixed run in its
+  path, or a host that neither the request, the follow-ups nor the screen
+  mentions and that is not a household name ("opens a web address nobody
+  asked for"); `high` when it carries something shaped like a credential.
+  Data can still leave in short pieces of a path or by typing an address
+  into the address bar; no rule here stops that.
 - **Return.** `return`, `enter`, keypad enter, `ctrl+m` and `ctrl+j` are all
   Return. Return is `high` in a terminal or shell, in a focused message field,
   and whenever an enabled Send, Post or Publish control is on screen.
   `cmd+return` and `ctrl+return` are `high` ("sends or submits"). Return in
   a single-line field is `high` when a Pay, Buy, Order, Submit, Sign up or
   similar control is on screen ("may submit"), unless the field is a search
-  or address field. `shift+return` and `alt+return` are `high` in a window
+  field by role or its name begins like one (Search..., Address and search
+  bar, Filter...). "Shipping address" is a form field. `shift+return` and `alt+return` are `high` in a window
   that looks like a notebook or console (they run the cell), `low` in other
   text, and `medium` when focus is not in text.
 - **Typing over text.** `type N` replaces what the field holds: over more
   than 200 characters it is `medium`, and so is clearing a text area that
-  holds anything. Clearing or retyping a short single-line field is `low`.
+  holds anything. After select-all in a text area holding more than 200
+  characters, the next text, delete, cut or paste is `medium`; copy is not. Clearing or retyping a short single-line field is `low`.
 - **Plain letters.** A letter or digit pressed in a browser while focus is
   not in a text field is `medium` ("a page shortcut"): pages bind them to
   like, archive or delete. Elsewhere it is `low` (type-to-select).
