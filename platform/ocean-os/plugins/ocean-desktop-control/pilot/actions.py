@@ -1031,7 +1031,11 @@ def execute(a: Action, g: Grounded, client, guard, ob: Observation) -> Dict[str,
             p["button"] = "right"
         res = send("click", p)
     elif a.do in ("press", "click"):
-        if c is not None and "AXPress" in c.actions and c.enabled:
+        if c is not None and c.grid and g.x is not None:
+            # a spreadsheet cell: its press action is taken and selects nothing (Numbers); a click does
+            res = send("click", {"x": g.x, "y": g.y})
+            via = "click"
+        elif c is not None and "AXPress" in c.actions and c.enabled:
             try:
                 res = send("ax_press", {"id": c.id})
                 via = "ax"
@@ -1040,6 +1044,11 @@ def execute(a: Action, g: Grounded, client, guard, ob: Observation) -> Dict[str,
         elif c is not None and c.is_text and "AXPress" not in c.actions:
             try:
                 res = send("ax_focus", {"id": c.id})
+                if (res or {}).get("focused") is False and g.x is not None:
+                    # the app took the request and left the keyboard where it was (form fields in a
+                    # PDF do): what is typed next would land in the field before. Click it as a person would.
+                    res = send("click", {"x": g.x, "y": g.y})
+                    via = "click"
             except (BadRequest, NotPermitted):
                 res = send("click", {"x": g.x, "y": g.y})
         else:
@@ -1077,6 +1086,10 @@ def execute(a: Action, g: Grounded, client, guard, ob: Observation) -> Dict[str,
             send("key", {"combo": "cmd+a"})
             res = send("type", {"text": a.text}) if a.text else {"ok": True}
             via = "key"
+        elif c is not None and c.grid and g.x is not None:
+            send("click", {"x": g.x, "y": g.y})                   # choose the cell, then type into it
+            res = send("type", {"text": a.text}) if a.text else {"ok": True}
+            via = "click"
         elif c is not None and not c.is_text and c.role in ("AXRow", "AXCell", "AXOutline", "AXTable"):
             raise BadRequest('element %d is a row, not a text field, so nothing was typed. To rename it: press it ; '
                              'key return ; type "Name" ; key return' % c.idx, "not_a_field")

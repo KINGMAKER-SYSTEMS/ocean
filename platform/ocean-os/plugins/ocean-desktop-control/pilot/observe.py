@@ -101,7 +101,7 @@ def _clip(s: str, n: int = LABEL_MAX) -> str:
 class Candidate(object):
     __slots__ = ("idx", "id", "role", "subrole", "label", "value", "enabled", "focused",
                  "selected", "secure", "frame", "center", "actions", "long_value", "in_dialog", "path",
-                 "selection", "keyboard", "styles", "styles_more")
+                 "selection", "keyboard", "styles", "styles_more", "grid")
 
     def __init__(self, idx, el, label=None, long_value=False):
         self.idx = idx
@@ -110,6 +110,7 @@ class Candidate(object):
         self.subrole = el.get("subrole")
         self.label = one_line(label, 300) if label is not None else label_of(el)
         self.in_dialog = False   # set for an element resolved under a sheet or dialog (ax_at)
+        self.grid = False        # a spreadsheet cell, named by its place
         self.value = value_of(el)
         self.long_value = long_value
         self.enabled = el.get("enabled", True) is not False
@@ -193,6 +194,11 @@ def _descendant_text(el_id, children: Dict[Any, List[Dict[str, Any]]], used: set
 GRID_EMPTY_ROWS = 2      # empty rows shown below the last row that holds something
 GRID_EMPTY_COLS = 1      # empty columns shown to the right of the last column that holds something
 GRID_CELLS_MAX = 80
+GRID_EXTRA_MAX = 600     # empty cells kept out of the list but reachable by name
+# Words an app adds to a cell's name that say what kind of cell it is, not what is in it
+# (iWork: "January, Row header cell"; a header cell with nothing in it is just those words).
+CELL_NOISE = re.compile(r",?\s*(?:(?:column|row) header cell|is editing)", re.I)
+CELL_EDITING = re.compile(r"(?:^|,\s*)is editing(?:,|$)", re.I)
 
 
 def _col_name(i: int) -> str:
@@ -244,40 +250,66 @@ def grid_cells(els: List[Dict[str, Any]], by_id: Dict[Any, Dict[str, Any]]):
         if hops == 0:
             direct.add(anc.get("id"))
     names, skip = {}, set()   # type: Dict[Any, Optional[str]], set
+    unlisted = {}             # type: Dict[Any, str]
     for tid, cells in tables.items():
         if tid not in direct:
-            continue      # rows of cells: the rows already say it
+            # rows of cells: the rows already say it. A web table also lists every cell
+            # again under its columns; those say nothing new and double the list.
+            parents = [(by_id.get(c.get("parent")) or {}).get("role") for c in cells]
+            if "AXRow" in parents and "AXColumn" in parents:
+                for c, pr in zip(cells, parents):
+                    if pr == "AXColumn":
+                        names[c.get("id")] = None
+                skip.update(el.get("id") for el in els if el.get("role") == "AXColumn" and el.get("parent") == tid)
+            continue
         xs = _cluster([c["frame"][0] for c in cells])
         ys = _cluster([c["frame"][1] for c in cells])
         letters = {}
+        tops = []
         for el in els:
             if el.get("role") in ("AXColumn", "AXRow") and el.get("parent") == tid:
                 skip.add(el.get("id"))
                 t = (el.get("title") or "").strip()
                 f = el.get("frame")
-                if el.get("role") == "AXColumn" and f and len(f) >= 4 and 1 <= len(t) <= 2 and t.isalpha() and t.isupper():
-                    letters[_slot(f[0], xs)] = t
+                if el.get("role") == "AXColumn" and f and len(f) >= 4 and f[2] > 0 and f[3] > 0:
+                    tops.append(f[1])
+                    k = _slot(f[0], xs)
+                    if 1 <= len(t) <= 2 and t.isalpha() and t.isupper() and xs and abs(xs[k] - f[0]) <= 3.0:
+                        letters[k] = t
+        # Rows are counted from the top of the table, not from the first row that happens to
+        # be listed: an app can leave its header row out of the cells (Numbers does once the
+        # table has the keyboard), and a column still starts where row 1 starts.
+        heights = sorted(c["frame"][3] for c in cells)
+        height = heights[len(heights) // 2] if heights else 0
+        above = int(round((ys[0] - min(tops)) / height)) if tops and ys and height > 0 else 0
+        above = max(0, min(above, 50))
         placed = []
         for c in cells:
-            col, row = _slot(c["frame"][0], xs), _slot(c["frame"][1], ys)
-            text = label_of(c) or (value_of(c) or "")
-            placed.append((row, col, c, one_line(text, 80)))
-        filled = [(r, k) for r, k, _, t in placed if t]
-        last_r = max([r for r, _ in filled] or [-1])
+            col, row = _slot(c["frame"][0], xs), _slot(c["frame"][1], ys) + above
+            raw = label_of(c) or (value_of(c) or "")
+            text = one_line(CELL_NOISE.sub("", raw).strip(" ,"), 80)
+            placed.append((row, col, c, text, bool(CELL_EDITING.search(raw))))
+        filled = [(r, k) for r, k, _, t, _e in placed if t]
+        last_r = max([r for r, _ in filled] or [above - 1])
         last_c = max([k for _, k in filled] or [-1])
         kept = 0
-        for row, col, c, text in sorted(placed, key=lambda t: (0 if t[3] else 1, t[0], t[1])):
+        for row, col, c, text, editing in sorted(placed, key=lambda t: (0 if t[3] else 1, t[0], t[1])):
             near = row <= last_r + GRID_EMPTY_ROWS and col <= max(last_c, 0) + (GRID_EMPTY_COLS if last_c >= 0 else 0)
-            if not (text or near or c.get("focused") or c.get("selected")) or kept >= GRID_CELLS_MAX:
+            place = "%s%d" % (letters.get(col) or _col_name(col), row + 1)
+            if not (text or editing or near or c.get("focused") or c.get("selected")) or kept >= GRID_CELLS_MAX:
                 names[c.get("id")] = None
+                if not text:
+                    unlisted[c.get("id")] = place
                 continue
             kept += 1
-            place = "%s%d" % (letters.get(col) or _col_name(col), row + 1)
-            names[c.get("id")] = "%s: %s" % (place, text) if text else "%s (empty)" % place
-    return names, skip
+            if editing:
+                names[c.get("id")] = "%s (being edited: what you type goes here)" % place
+            else:
+                names[c.get("id")] = "%s: %s" % (place, text) if text else "%s (empty)" % place
+    return names, skip, unlisted
 
 
-def build_candidates(snapshot: Dict[str, Any], cap: int = 120) -> List[Candidate]:
+def build_candidates(snapshot: Dict[str, Any], cap: int = 120, extra: Optional[List["Candidate"]] = None) -> List[Candidate]:
     """The numbered list the planner chooses from: controls with a name, rows
     and cells named by their text, text fields, and free-standing readable
     text. Unnamed containers and duplicates are left out, because every extra
@@ -291,7 +323,7 @@ def build_candidates(snapshot: Dict[str, Any], cap: int = 120) -> List[Candidate
     used = set()   # text consumed as the name of an element above it
     picked = []    # (order, el, label)
     kept_ids = set()
-    grid, grid_skip = grid_cells(els, by_id)
+    grid, grid_skip, grid_unlisted = grid_cells(els, by_id)
     for order, el in enumerate(els):
         f = el.get("frame")
         if not f or len(f) < 4 or f[2] <= 0 or f[3] <= 0:
@@ -381,8 +413,21 @@ def build_candidates(snapshot: Dict[str, Any], cap: int = 120) -> List[Candidate
     main_area = None
     if areas:
         main_area = max(areas, key=lambda e: (1 if e.get("focused") else 0, e["frame"][2] * e["frame"][3]))
-    return [Candidate(i + 1, el, label=label, long_value=(el is main_area))
-            for i, (order, el, label) in enumerate(uniq)]
+    out = [Candidate(i + 1, el, label=label, long_value=(el is main_area))
+           for i, (order, el, label) in enumerate(uniq)]
+    for c in out:
+        c.grid = bool(grid.get(c.id))
+    if isinstance(extra, list):
+        # the empty cells left out of the list: not shown, still there to be named by place
+        n = len(out)
+        for el in els:
+            place = grid_unlisted.get(el.get("id"))
+            if place and len(extra) < GRID_EXTRA_MAX:
+                n += 1
+                c = Candidate(n, el, label="%s (empty)" % place)
+                c.grid = True
+                extra.append(c)
+    return out
 
 
 FOLD_MIN = 6
@@ -452,6 +497,7 @@ class Observation(object):
         self.window = {}         # type: Dict[str, Any]
         self.snapshot_id = None
         self.candidates = []     # type: List[Candidate]
+        self.extra = []          # type: List[Candidate]   # a table's unlisted empty cells, named by place
         self.by_idx = {}         # type: Dict[int, Candidate]
         self.apps = []           # type: List[str]
         self.image_b64 = None    # type: Optional[str]
@@ -539,6 +585,9 @@ class Observation(object):
         fr = self.frame if self.image_b64 else None
         lines.append("Elements (number role \"name\" =value flags%s):"
                      % (" @x,y in 0-1000 screenshot coords" if fr is not None else ""))
+        if self.extra:
+            lines.append("The table has more empty cells than are listed: use any by its place, e.g. click \"%s\"."
+                         % (self.extra[len(self.extra) // 2].label or "").split(" ", 1)[0])
         reading = READING_BUDGET
         folded = fold_runs(self.candidates)
         for pos, c in enumerate(self.candidates):
@@ -766,7 +815,15 @@ def find_named(ob: "Observation", name: str, role: Optional[str] = None
         if len(t) > 1 and all(_inside(c.center, t[0].frame) or _inside(t[0].center, c.frame) for c in t[1:]):
             t = t[:1]
         return (t[0] if len(t) == 1 else None), t
+    if CELL_PLACE.match(name.strip()):
+        place = name.strip().upper()
+        for c in getattr(ob, "extra", None) or []:
+            if (c.label or "").split(" ", 1)[0] == place:
+                return c, [c]
     return None, []
+
+
+CELL_PLACE = re.compile(r"^[A-Za-z]{1,2}[0-9]{1,4}$")
 
 
 def _inside(pt: Tuple[float, float], fr: List[float]) -> bool:
@@ -906,9 +963,11 @@ def observe(client, mode: str, cap: int, sparse_threshold: int, want_image: bool
         ob.behind = clean_app(snap.get("behind"))
     ob.window = clean_window(snap.get("window"))
     ob.truncated = bool(snap.get("truncated"))
-    ob.candidates = build_candidates(snap, cap)
+    ob.extra = []
+    ob.candidates = build_candidates(snap, cap, ob.extra)
     ob.dialog = dialog_from_snapshot(snap)
     ob.by_idx = {c.idx: c for c in ob.candidates}
+    ob.by_idx.update((c.idx, c) for c in ob.extra)
     ob.labelled = sum(1 for c in ob.candidates if c.label)
     ob.signature = signature_of(snap)
     if prev_signature is not None:

@@ -22,13 +22,18 @@ def _rx(words):
     return re.compile(r"(?<![a-z])(?:" + "|".join(words) + r")(?![a-z])", re.I)
 
 
+# "Empty" on its own is Finder's button that empties the Trash. In front of the thing that
+# is empty it describes it: a table style called "Empty column headers", an "Empty cell".
+EMPTY_AS_COMMAND = (r"empty(?!\s+(?:column|columns|row|rows|cell|cells|table|header|headers|footer|footers|"
+                    r"line|lines|page|field|fields|slot|space|state|string|value|list)(?![a-z]))")
+
 HIGH_LABEL = [
     ("sends or posts to other people", _rx([
         r"send", r"send now", r"send message", r"post", r"publish", r"tweet", r"submit",
         r"share now", r"share with", r"share to", r"comment", r"broadcast", r"invite"])),
     ("deletes permanently", _rx([
         r"delete", r"delete permanently", r"permanently delete", r"delete forever",
-        r"delete immediately", r"empty trash", r"empty bin", r"empty", r"erase", r"wipe",
+        r"delete immediately", r"empty trash", r"empty bin", EMPTY_AS_COMMAND, r"erase", r"wipe",
         r"destroy", r"remove permanently", r"shred"])),
     ("pays, buys, orders or transfers", _rx([
         r"pay", r"payment", r"payments", r"paying", r"pay now", r"buy", r"buy now", r"purchase",

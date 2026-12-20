@@ -305,6 +305,110 @@ class TableGrid(unittest.TestCase):
         roles = [c.role for c in build_candidates({"elements": self.sheet(4, 2, {(0, 0): "x"})}, 120)]
         self.assertNotIn("AXColumn", roles)
 
+    def test_a_header_row_left_out_of_the_cells_still_counts(self):
+        # Numbers, once its table has the keyboard: the header row's cells are gone, the columns still start at row 1
+        els = [g(1, "AXTable", title="Table 1, 4 rows, 2 columns", frame=[100, 100, 100, 80]),
+               g(2, "AXColumn", title="A", parent=1, frame=[100, 100, 50, 80]),
+               g(3, "AXColumn", title="B", parent=1, frame=[150, 100, 50, 80])]
+        n = 4
+        for r, row in enumerate((("Pen, Row header cell", "4"), ("Row header cell", ""), ("Is Editing, Row header cell", ""))):
+            for c, text in enumerate(row):
+                els.append(g(n, "AXCell", title=text, parent=1, frame=[100 + c * 50, 120 + r * 20, 50, 20])); n += 1
+        got = self.names(els)
+        self.assertIn("A2: Pen", got)                      # not A1, and without the words about its kind
+        self.assertIn("B2: 4", got)
+        self.assertIn("A3 (empty)", got)                   # a header cell with nothing in it is empty
+        self.assertIn("A4 (being edited: what you type goes here)", got)
+
+    def test_a_table_said_twice_is_listed_once(self):
+        from pilot.observe import build_candidates
+        els = [g(1, "AXTable", title="Hardware", frame=[0, 0, 200, 60]),
+               g(2, "AXColumn", parent=1, frame=[0, 0, 100, 60]),
+               g(3, "AXCell", title="Desk", parent=2, frame=[0, 20, 100, 20]),
+               g(4, "AXColumn", parent=1, frame=[100, 0, 100, 60]),
+               g(5, "AXCell", title="$489.00", parent=4, frame=[100, 20, 100, 20]),
+               g(6, "AXRow", parent=1, frame=[0, 20, 200, 20]),
+               g(7, "AXCell", parent=6, frame=[0, 20, 100, 20]),
+               g(8, "AXStaticText", value="Desk", parent=7, frame=[0, 20, 100, 20], actions=()),
+               g(9, "AXCell", parent=6, frame=[100, 20, 100, 20]),
+               g(10, "AXStaticText", value="$489.00", parent=9, frame=[100, 20, 100, 20], actions=())]
+        cands = build_candidates({"elements": els}, 120)
+        self.assertEqual([c.role for c in cands if c.role in ("AXRow", "AXCell", "AXColumn")], ["AXRow"])
+        row = next(c for c in cands if c.role == "AXRow")
+        self.assertIn("Desk", row.label)
+        self.assertIn("$489.00", row.label)
+
+    def test_what_a_table_says_is_kept_for_the_next_window(self):
+        import collections
+        from pilot.loop import _keep_text
+        from pilot.observe import Observation, build_candidates
+        def look(els, app, title):
+            ob = Observation()
+            ob.app, ob.window, ob.behind = {"name": app}, {"title": title}, None
+            ob.candidates = build_candidates({"elements": els}, 120)
+            return ob
+        seen = collections.OrderedDict()
+        page = [g(1, "AXTable", title="Hardware", frame=[0, 0, 200, 80])]
+        n = 2
+        for r, (name, price) in enumerate((("Standing desk", "$489.00"), ("Monitor arm", "$129.50"), ("Office chair", "$342.00"))):
+            row = n
+            page.append(g(row, "AXRow", parent=1, frame=[0, r * 20, 200, 20])); n += 1
+            for k, text in enumerate((name, price)):
+                page.append(g(n, "AXCell", parent=row, frame=[k * 100, r * 20, 100, 20])); n += 1
+                page.append(g(n, "AXStaticText", value=text, parent=n - 1, frame=[k * 100, r * 20, 100, 20], actions=())); n += 1
+        self.assertEqual(_keep_text(seen, look(page, "Safari", "Price list")), [])
+        kept = _keep_text(seen, look(self.sheet(4, 2, {}), "Numbers", "Untitled"))
+        self.assertEqual(len(kept), 1)
+        self.assertIn("Office chair", kept[0][1])
+        self.assertIn("$129.50", kept[0][1])
+        self.assertNotIn("(empty)", kept[0][1])
+
+    def test_a_cell_is_chosen_with_a_click_and_typed_into(self):
+        from pilot.observe import Observation, build_candidates, find_named, Frame
+        from pilot.actions import execute, ground, validate, parse_reply
+        ob = Observation()
+        ob.app, ob.window, ob.behind = {"name": "Numbers"}, {"title": "Untitled"}, None
+        ob.candidates = build_candidates({"elements": self.sheet(4, 2, {(0, 0): "Month"})}, 120)
+        ob.by_idx = {c.idx: c for c in ob.candidates}
+        ob.frame = Frame(0, 0, 1000, 1000)
+
+        class Client(object):
+            def __init__(self): self.sent = []
+            def call(self, method, params, timeout=None):
+                self.sent.append((method, dict(params))); return {"ok": True}
+        for line, want in (('press "A2 (empty)"', ["click"]),
+                           ('type "A2 (empty)" "Jan\\t120\\nFeb\\t95"', ["click", "type"])):
+            cl = Client()
+            _, raws = parse_reply(line)
+            raw = dict(raws[0])
+            raw["target"] = find_named(ob, raw.pop("name"))[0].idx      # as the loop resolves a name
+            a = validate(raw, ob)
+            r = execute(a, ground(a, ob), cl, lambda: None, ob)
+            self.assertTrue(r["ok"], line)
+            self.assertEqual([m for m, _ in cl.sent], want, line)
+            self.assertEqual((cl.sent[0][1]["x"], cl.sent[0][1]["y"]), (125.0, 130.0))    # the middle of A2
+        self.assertEqual(cl.sent[1][1]["text"], "Jan\t120\nFeb\t95")
+
+    def test_an_unlisted_empty_cell_is_still_reached_by_its_place(self):
+        from pilot.observe import Observation, build_candidates, find_named
+        ob = Observation()
+        ob.app, ob.window, ob.behind = {"name": "Numbers"}, {"title": "Untitled"}, None
+        ob.candidates = build_candidates({"elements": self.sheet(22, 7, {(0, 0): "Month"})}, 120, ob.extra)
+        ob.by_idx = {c.idx: c for c in ob.candidates}
+        ob.by_idx.update((c.idx, c) for c in ob.extra)
+        self.assertNotIn("D9 (empty)", [c.label for c in ob.candidates])
+        c, same = find_named(ob, "D9")
+        self.assertIsNotNone(c)
+        self.assertEqual((c.label, c.grid), ("D9 (empty)", True))
+        self.assertIs(ob.by_idx[c.idx], c)
+        self.assertEqual(len(set(ob.by_idx)), len(ob.candidates) + len(ob.extra))     # no number is used twice
+        self.assertIsNone(find_named(ob, "ZZ9")[0])
+        listed, _ = find_named(ob, "A1")
+        self.assertEqual(listed.label, "A1: Month")
+        text = ob.to_text([], False)
+        self.assertIn("use any by its place", text)
+        self.assertNotIn("D9 (empty)", text)
+
     def test_rows_of_cells_in_a_list_are_unchanged(self):
         from pilot.observe import build_candidates
         els = [g(1, "AXTable", title="Files", frame=[0, 0, 400, 200]),

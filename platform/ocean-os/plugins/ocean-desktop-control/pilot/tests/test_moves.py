@@ -321,6 +321,8 @@ class Typing(unittest.TestCase):
         def rule(body, idx, srv):
             n = srv.state["n"] = srv.state.get("n", 0) + 1
             if n == 1:
+                if text and "%d" in text:
+                    return chunks(text % find(body, "font size"))
                 return chunks(text or 'type %d "16" ; key return' % find(body, "font size"))
             return chunks('done "ok"')
         self.h = h = Harness(rule, **cfg)
@@ -342,6 +344,18 @@ class Typing(unittest.TestCase):
         sent = self._sent(h)
         self.assertLess(sent.index("click"), sent.index("type"))
         self.assertNotIn("ax_set_value", sent)
+
+    def test_pressing_such_a_field_then_typing_lands_in_it(self):
+        # press N ; type "..." with no field named: the press must really move the keyboard
+        h = self._editor("click", text='press %d ; key cmd+a ; type "16" ; key return')
+        r = h.pilot.say("make the text size 16")
+        self.assertTrue(h.wait_done(r["task_id"], timeout=20)["ok"])
+        w = h.world()
+        self.assertEqual(w["size"]["committed"], "16")
+        self.assertEqual(w["editor_text"], "")              # nothing went into the document
+        sent = self._sent(h)
+        self.assertLess(sent.index("ax_focus"), sent.index("click"))
+        self.assertLess(sent.index("click"), sent.index("type"))
 
     def test_if_the_click_does_not_give_it_the_keyboard_nothing_is_typed(self):
         h = self._editor("dead")

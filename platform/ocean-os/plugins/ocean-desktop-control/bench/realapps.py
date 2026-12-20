@@ -254,7 +254,8 @@ LEAVE_RUNNING = frozenset(["com.apple.finder", "com.apple.dock", "com.apple.syst
 SWEEP_UNSAVED = ("TextEdit", "Preview", "Numbers", "Script Editor", "Notes")
 # places outside the scratch folder a task can change by accident (a double click that
 # imports a song into Music, a save dialog left on Desktop); only ever read, never changed
-AUDIT_DIRS = ("Music/Music/Media.localized", "Desktop", "Documents", "Downloads")
+# "Library/Mobile Documents" is iCloud Drive: iWork saves a new document there on its own
+AUDIT_DIRS = ("Music/Music/Media.localized", "Desktop", "Documents", "Downloads", "Library/Mobile Documents")
 AUDIT_DEPTH = 3          # folder levels below each audited folder
 AUDIT_MAX_ENTRIES = 20000   # stop walking a folder after this many entries (keeps the audit cheap)
 # apps whose windows are never closed by document: Finder has its own rule below; a
@@ -407,6 +408,25 @@ class RealAppSession:
             elif r.get("error") and b not in self.before:
                 self.notes.append("could not close %s windows (%s); close them by hand" % (a.get("name") or b, r["error"]))
 
+    def _close_documents_born_in_task(self, apps_now):
+        """Close, discarding, the windows of documents that an app the task launched saved
+        on its own during the task (Numbers puts a new sheet in iCloud Drive without being
+        asked). Left open, such a document blocks a polite quit, the app is then forced to
+        quit, and it brings every one of them back the next time it starts: later tasks
+        would begin with earlier tasks' sheets on screen. Only a document whose file was
+        created after the task began, in an app that was not running before it, and only
+        when nobody touched the Mac meanwhile: then the task made it."""
+        if getattr(self, "person_was_here", False):
+            return
+        for a in apps_now:
+            b = a.get("bundle")
+            if not b or b in self.before or b in NO_DOC_CLOSE:
+                continue
+            r = kit("ax-close", b, "--born-after", "%.0f" % self.t_start, "--discard", benchkit=self.benchkit)
+            if r.get("closed"):
+                self.notes.append("discarded %s documents the task created outside the scratch folder: %s"
+                                  % (a.get("name") or b, ", ".join(r["closed"])))
+
     def _close_finder_windows(self):
         """Finder windows the task left on the run folder, closed before the folder is
         removed (a window on a deleted folder moves to its parent and stays open).
@@ -525,6 +545,7 @@ class RealAppSession:
             # 2. scratch documents in every app (one `apps` call, then only apps with windows)
             apps_now = kit("apps", benchkit=self.benchkit).get("apps", [])
             self._close_scratch_documents(apps_now)
+            self._close_documents_born_in_task(apps_now)
             # 3. Finder windows on the run folder, before it is removed
             self._close_finder_windows()
             # 4. the task's own apps that were not running before: quit politely

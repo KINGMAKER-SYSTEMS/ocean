@@ -2768,6 +2768,9 @@ def _keep_guide(guides: "collections.OrderedDict", key: str, lines: str) -> None
         guides.popitem(last=False)
 
 
+KEPT_TABLE_ROLES = ("AXRow", "AXCell")     # a table's rows and cells are what it says
+
+
 def _keep_text(seen: "collections.OrderedDict", ob: Observation) -> List[Tuple[str, str]]:
     """The planner's memory for what it has read: the main text of each
     window it has been shown in this task, so it need not go back to look,
@@ -2782,10 +2785,12 @@ def _keep_text(seen: "collections.OrderedDict", ob: Observation) -> List[Tuple[s
     if main is None:
         # no one text area: a web page, a PDF. What it says is in its text elements.
         parts = [one_line(c.label or c.value, 300) for c in ob.candidates
-                 if c.role in READABLE_ROLES and not c.secure and isinstance(c.label or c.value, str)
-                 and (c.label or c.value).strip()]
+                 if (c.role in READABLE_ROLES or c.role in KEPT_TABLE_ROLES) and not c.secure
+                 and isinstance(c.label or c.value, str) and (c.label or c.value).strip()
+                 and not (c.grid and (c.label or "").endswith("(empty)"))]
         joined = "\n".join(parts)
-        text = joined if len(joined) >= 200 else ""
+        table = any(c.role in KEPT_TABLE_ROLES for c in ob.candidates)
+        text = joined if len(joined) >= (60 if table else 200) else ""
     if here and len(text) >= 12:
         seen.pop(here, None)
         seen[here] = text[:KEPT_CHARS]

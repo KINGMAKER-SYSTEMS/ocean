@@ -10,7 +10,9 @@
 //   ax-windows <bundle>           AX windows of an app: title, document, frame
 //   ax-dump <bundle> [--title T] [--max N]   flat AX tree of matching windows
 //   ax-menu <bundle> <menu> <item>           mark character of a menu item (read-only)
-//   ax-close <bundle> (--document-prefix P | --title T [--frame x,y,w,h]) [--discard]
+//   ax-close <bundle> (--document-prefix P | --title T [--frame x,y,w,h] | --born-after EPOCH) [--discard]
+//       --born-after: windows whose document is a file created at or after that time
+//       (a new document an app saved on its own, such as iWork into iCloud Drive)
 //                                 P matches a document at or under folder P (never a sibling
 //                                 whose name only starts the same); with --frame a title
 //                                 match also needs that window frame (within 2 points)
@@ -148,6 +150,16 @@ func findButton(_ root: AXUIElement, titles: [String], depth: Int = 0) -> AXUIEl
         if axString(c, kAXRoleAttribute) == "AXButton",
            let t = axString(c, kAXTitleAttribute), titles.contains(where: { t.hasPrefix($0) }) { return c }
         if let f = findButton(c, titles: titles, depth: depth + 1) { return f }
+    }
+    return nil
+}
+
+/// The button that discards, looked for only inside a sheet or dialog attached to the
+/// window: a toolbar button that happens to be called "Delete" is never pressed.
+func findDiscardButton(_ window: AXUIElement) -> AXUIElement? {
+    let titles = ["Don\u{2019}t Save", "Don't Save", "Delete"]
+    for c in axChildren(window) where ["AXSheet", "AXDialog"].contains(axString(c, kAXRoleAttribute) ?? "") {
+        if let b = findButton(c, titles: titles) { return b }
     }
     return nil
 }
@@ -428,6 +440,7 @@ case "ax-close":
         if raw.hasPrefix("file://"), let u = URL(string: raw) { return u.path }
         return raw.removingPercentEncoding ?? raw
     }
+    let bornAfter = opt("--born-after").flatMap { Double($0) }
     var root = prefix.map { docPath($0) } ?? ""
     while root.count > 1 && root.hasSuffix("/") { root.removeLast() }
     var closed: [String] = []
@@ -442,6 +455,9 @@ case "ax-close":
                    zip(have, f).allSatisfy({ abs($0 - $1) <= 2 }) { match = true }
             } else { match = true }
         }
+        if let t0 = bornAfter, !doc.isEmpty,
+           let attrs = try? FileManager.default.attributesOfItem(atPath: doc),
+           let made = attrs[.creationDate] as? Date, made.timeIntervalSince1970 >= t0 { match = true }
         if !match { continue }
         if let btn = axAttr(w, kAXCloseButtonAttribute) {
             _ = press(btn as! AXUIElement)
@@ -451,7 +467,7 @@ case "ax-close":
                 for _ in 0..<20 {
                     usleep(100_000)
                     if axAttr(w, kAXRoleAttribute) == nil { break }   // the window is gone: no sheet
-                    if let b = findButton(w, titles: ["Don\u{2019}t Save", "Don't Save", "Delete"]) { _ = press(b); break }
+                    if let b = findDiscardButton(w) { _ = press(b); break }
                 }
             }
         }

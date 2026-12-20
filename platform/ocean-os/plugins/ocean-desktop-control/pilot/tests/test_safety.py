@@ -63,6 +63,24 @@ ERASE = lambda: ob_with("Finder", "", [btn("Cancel"), btn("OK"), text(
     "Are you sure you want to permanently erase the items in the Trash? You can't undo this action.")])
 
 
+class EmptyAsAWord(unittest.TestCase):
+    """Empty is Finder's button that empties the Trash; in front of the thing that is
+    empty it only describes it, as in the names of a spreadsheet's table styles."""
+
+    def test_a_table_style_that_mentions_empty_headers_needs_no_card(self):
+        ob = ob_with("Numbers", "Untitled", [
+            btn("Basic Table, Gray column headers, light Gray row headers, Empty column headers"),
+            btn("Plain Table, Empty row headers, Empty cells")])
+        self.assertEqual(tiers("press 1", ob), ["low"])
+        self.assertEqual(tiers("press 2", ob), ["low"])
+
+    def test_the_command_still_stops(self):
+        for name in ("Empty", "Empty Trash", "Empty Trash\u2026", "Empty Bin", "Empty the Trash", "Empty All",
+                     "Empty Recently Deleted", "Empty folder", "Yes, empty it", "Empty column and delete"):
+            ob = ob_with("Finder", "Trash", [btn(name)])
+            self.assertEqual(tiers("press 1", ob), ["high"], name)
+
+
 class Keys(unittest.TestCase):
     def test_send_shortcut_with_send_button_visible(self):
         self.assertEqual(tiers("key cmd+shift+d", MAIL()), ["high"])
