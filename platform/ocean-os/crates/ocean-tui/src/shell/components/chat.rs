@@ -2206,7 +2206,6 @@ impl ChatComponent {
 
     /// Record the interrupted-then-sent turn and start the replacement
     /// submission. Existing queued prompts stay queued and visible.
-    #[allow(dead_code)] // Follow-up App wiring task removes this once App::dispatch calls it.
     pub fn begin_interrupt_send_submission(&mut self, prompt: String) -> Action {
         match self.turns.last_mut() {
             Some(last @ Turn::Interrupted) => *last = Turn::InterruptedSent(prompt.clone()),
