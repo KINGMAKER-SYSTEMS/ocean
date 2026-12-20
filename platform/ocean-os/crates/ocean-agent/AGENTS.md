@@ -32,8 +32,10 @@ transcripts by session id.
   was completely enumerated. Missing optional source directories remain valid;
   read, canonicalization, or bounded-enumeration failures retain diagnostics but
   clear combined commands and bodies, so unknown cross-source duplicates cannot
-  reach daemon session admission. Native source precedence and workspace trust
-  remain enforced. Verify with `cargo test --locked -p ocean-agent project_command::tests`.
+  reach daemon session admission. The public expansion wrapper reloads grants
+  from daemon configuration and surfaces configuration and argument-bound errors.
+  Native source precedence and workspace trust remain enforced. Verify with
+  `cargo test --locked -p ocean-agent project_command::tests`.
 - `run_prompt` derives model identity from the effective provider attempt, including
   retries after a reroute. The turn system prompt names the wire
   model, provider route, and endpoint hostname or configured mesh peer when
@@ -510,7 +512,8 @@ transcripts by session id.
   it is refused. Every switch emits `AgentEvent::AccountSwitched` (labels only) and a
   log line. When every login is refused the last refusal reaches the turn and
   cross-provider failover applies as before. Native CLI routes and single
-  logins are untouched. Verify with
+  logins are untouched. Cooling-list tests pin soonest-reset ordering, expiry,
+  sub-second rounding, and daemon-wide shared-state reporting. Verify with
   `cargo test --locked -p ocean-agent --lib account_pool`.
 - Turn-time OAuth refresh covers backup blocks (`<block>#<label>`) with the same
   expiry, single-flight, cooldown and compare-before-publish rules.

@@ -401,6 +401,47 @@ mod tests {
     }
 
     #[test]
+    fn auth_file_check_publishable_writable_dir_ok_without_auth_file_or_temps() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let guard = lock_auth_file(&path).unwrap();
+        // Windows refuses the probe on a missing target; the readonly metadata
+        // check needs an existing file there before publishability can be probed.
+        #[cfg(windows)]
+        guard.publish(b"{}").unwrap();
+        guard.check_publishable().unwrap();
+        #[cfg(unix)]
+        assert!(!path.exists(), "the probe must not create the auth file");
+        #[cfg(windows)]
+        assert!(guard.read().unwrap() == b"{}");
+        assert!(no_temps(dir.path()));
+        assert!(dir.path().join(".auth.json.lock").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auth_file_check_publishable_read_only_dir_fails_without_temps() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::getuid() } == 0 {
+            // Root writes through 0o500, so the refusal is unobservable.
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        // Custody first: acquiring it creates the lock file and needs write access.
+        let guard = lock_auth_file(&path).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let refused = guard.check_publishable().is_err();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            refused,
+            "must refuse to probe publication without directory write"
+        );
+        assert!(!path.exists());
+        assert!(no_temps(dir.path()));
+    }
+
+    #[test]
     fn auth_file_cross_process_contention_and_release() {
         use std::process::{Command, Stdio};
         let dir = tempfile::tempdir().unwrap();

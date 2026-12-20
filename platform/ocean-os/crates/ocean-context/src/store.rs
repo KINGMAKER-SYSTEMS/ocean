@@ -528,4 +528,30 @@ The old prose narrative.
             .unwrap()
             .is_none());
     }
+
+    /// The handoff location contract: `<repo_root>/.ocean/handoffs`.
+    #[test]
+    fn default_dir_is_repo_root_dot_ocean_handoffs() {
+        assert_eq!(
+            default_dir(Path::new("/repo")),
+            PathBuf::from("/repo/.ocean/handoffs")
+        );
+    }
+
+    /// Writing into `default_dir(root)` creates the nested directory, lands
+    /// the file directly inside it, and `read_freshest` finds it there.
+    #[test]
+    fn write_handoff_into_default_dir_creates_it_and_reads_back() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = default_dir(root.path());
+        assert!(!dir.exists(), "nested handoff dir must not exist yet");
+        let h = sample_handoff();
+        let path = write_handoff(&dir, &h).unwrap();
+        assert!(dir.is_dir(), "write_handoff must create the nested dir");
+        assert_eq!(path.parent(), Some(dir.as_path()));
+        let got = read_freshest(&dir, "ocean-os", "main")
+            .unwrap()
+            .expect("freshest read finds the handoff in default_dir");
+        assert_eq!(got, h);
+    }
 }
