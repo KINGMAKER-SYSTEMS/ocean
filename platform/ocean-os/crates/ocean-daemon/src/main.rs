@@ -2255,13 +2255,13 @@ struct HealthEnvelope {
 }
 
 /// The additive `stt` object of `GET /health` (issue #1717). `provider` is
-/// `"deepgram"`, `"xai"`, or `"none"`; `reason` appears only when `ready` is
+/// `"deepgram"`, `"xai"`, `"openai"`, or `"none"`; `reason` appears only when `ready` is
 /// false and names the missing credential, which the TUI surfaces verbatim.
-/// `ready` is dictation readiness: it tracks the xAI batch lane that
-/// `POST /v1/voice/stt` — the transcription seam every first-party surface
-/// uses — actually requires. A Deepgram key alone means the live-call
-/// streaming loop can run, but `ready` stays false while no xAI credential
-/// resolves, so the TUI never gets a false-positive dictation preflight.
+/// `ready` is dictation readiness: it tracks the xAI batch lane or the
+/// dedicated OpenAI voice fallback that `POST /v1/voice/stt` — the
+/// transcription seam every first-party surface uses — actually requires. A
+/// Deepgram key alone means the live-call streaming loop can run, but `ready`
+/// stays false while neither credential resolves, so the TUI never gets a false-positive dictation preflight.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct SttHealth {
     provider: String,
@@ -9553,25 +9553,20 @@ where
     ))
 }
 
-/// Transcribe raw audio bytes via xAI STT (voice phase 4). The daemon holds
-/// the xAI key; the surface proxy forwards `/api/stt` here so the browser
+/// Transcribe raw audio bytes via xAI STT with OpenAI fallback (voice phase 4).
+/// The daemon holds the provider keys; the surface proxy forwards `/api/stt` here so the browser
 /// never touches the provider credential.
 async fn voice_stt(
     State(_state): State<AppState>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> (StatusCode, Json<Value>) {
-    let key = match ocean_providers::resolve_xai_api_key() {
-        Some(k) => k,
-        None => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({
-                    "error": "no xAI credential configured (XAI_API_KEY / auth.json xai block)"
-                })),
-            );
-        }
-    };
+    let xai_key = ocean_providers::resolve_xai_api_key();
+    let openai_key = ocean_providers::resolve_openai_realtime_api_key();
+    if xai_key.is_none() && openai_key.is_none() {
+        let (status, body) = voice_speech::stt_response(voice_speech::SttOutcome::NoCredential);
+        return (status, Json(body));
+    }
 
     if body.is_empty() {
         return (
@@ -9585,16 +9580,16 @@ async fn voice_stt(
             .get(header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok()),
     );
-    match voice_speech::transcribe(&key, &body, audio_format).await {
-        Ok(text) => (StatusCode::OK, Json(json!({ "text": text }))),
-        Err(err) => {
-            tracing::warn!(error = %err, "stt upstream failed");
-            (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({ "error": err.to_string() })),
-            )
-        }
-    }
+    let audio = &body[..];
+    let outcome = voice_speech::transcribe_with_fallback(
+        xai_key,
+        openai_key,
+        |key| async move { voice_speech::transcribe(&key, audio, audio_format).await },
+        |key| async move { voice_speech::transcribe_openai(&key, audio, audio_format).await },
+    )
+    .await;
+    let (status, body) = voice_speech::stt_response(outcome);
+    (status, Json(body))
 }
 
 /// Synthesize text to speech via xAI TTS (voice phase 4). The daemon holds
