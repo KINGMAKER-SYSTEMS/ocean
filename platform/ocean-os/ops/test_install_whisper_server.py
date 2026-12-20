@@ -52,13 +52,31 @@ if name == "whisper-server":
         end(state.get("help_status", 0), state.get("help_text", "  --tmp-dir PATH"))
     end(99)  # The installer must never hand-launch the server.
 if name == "curl":
+    if args[-1].endswith("/inference"):
+        import io, wave
+        wav_bytes = sys.stdin.buffer.read()
+        with wave.open(io.BytesIO(wav_bytes)) as w:
+            frames = w.readframes(w.getnframes())
+            state["inference_wav"] = [w.getnchannels(), w.getsampwidth(),
+                                      w.getframerate(), w.getnframes(),
+                                      len(wav_bytes),
+                                      frames == b"\x00\x00" * 16000]
+        state["inference_url"] = args[-1]
+        state["inference_args"] = args
+        state["inference_calls"] = state.get("inference_calls", 0) + 1
+        if state.get("mutate_pid_on_inference"):
+            state["job_pid"] = state.get("job_pid", 4100) + 100
+        if state["inference_calls"] <= state.get("inference_failures", 0):
+            end(7, "000")
+        end(0, str(state.get("inference_status", 200)))
     if "/raw/main/" in args[-1]:
         end(22 if state.get("pointer_failure") else 0,
             state.get("pointer", "version https://git-lfs.github.com/spec/v1\n"
                       "oid sha256:" + os.environ["WHISPER_FIXTURE_SHA"] + "\nsize 20"))
     if "/resolve/main/" in args[-1] and "-o" in args:
         target = pathlib.Path(args[args.index("-o") + 1])
-        target.write_bytes(b"bad bytes" if state.get("bad_download") else b"fixture model bytes\n")
+        payload = state.get("download_text", "fixture model bytes\n").encode("utf-8")
+        target.write_bytes(b"bad bytes" if state.get("bad_download") else payload)
         # A download must not replace the destination until verification.
         destination = pathlib.Path(os.environ["OCEAN_WHISPER_FIXTURE_HOME"]) / ".local/share/ocean/whisper/ggml-small.en.bin"
         state["during_download"] = destination.read_text() if destination.exists() else None
@@ -80,7 +98,16 @@ if name == "launchctl":
                 state["pending"] -= 1
                 if state["pending"] == 0:
                     state["loaded"] = False
-        end(0 if state.get("loaded") else 113)
+                    state.pop("job_pid", None)
+        if state.get("loaded"):
+            job_state = state.get("job_state", "running")
+            job_pid = state.get("job_pid", 4100)
+            lines = [f"{args[1]} = {{", f"\tstate = {job_state}"]
+            if job_state == "running" and job_pid is not None:
+                lines.append(f"\tpid = {job_pid}")
+            lines.append("}")
+            end(0, "\n".join(lines))
+        end(113)
     if action == "bootout":
         state["pending"] = 3
         end()
@@ -103,12 +130,43 @@ if name == "launchctl":
         if (state.get("bootstrap_failure") and port == state.get("failure_port", port)) or (state.get("bootstrap_retry") and state["bootstrap_attempts"] < 3):
             end(5)
         plistlib.loads(pathlib.Path(args[-1]).read_bytes())
+        model_path = pathlib.Path(argv[argv.index("-m") + 1])
+        state.setdefault("bootstrapped_models", []).append(
+            model_path.read_text() if model_path.exists() else None
+        )
         state["loaded"] = True
         state["active_port"] = port
+        state["next_pid"] = state.get("next_pid", 4100) + 1
+        state["job_pid"] = state["next_pid"]
         end()
     end(98)
+if name == "lsof":
+    assert len(args) == 5 and args[0] == "-nP" and args[1].startswith("-i4TCP:")
+    assert args[2:] == ["-sTCP:LISTEN", "-F", "pn"]
+    port = args[1].split(":", 1)[1]
+    if "listener_entries" in state:
+        entries = list(state["listener_entries"])
+    elif "listener_pids" in state:
+        entries = [[p, "127.0.0.1"] for p in state["listener_pids"]]
+    elif state.get("loaded") and state.get("active_port") == port and state.get("job_pid"):
+        entries = [[state["job_pid"], "127.0.0.1"]]
+    else:
+        entries = []
+    if state.get("extra_listener_pid") is not None:
+        entries.append([state["extra_listener_pid"], state.get("extra_listener_addr", "127.0.0.1")])
+    if not entries:
+        end(1)
+    lines = []
+    for pid, addr in entries:
+        lines.extend([f"p{pid}", "f3", f"n{addr}:{port}"])
+    end(0, "\n".join(lines))
 if name == "sleep":
-    phase = "unload" if state.get("pending", 0) else "bootstrap"
+    if state.get("pending", 0):
+        phase = "unload"
+    elif state.get("loaded"):
+        phase = "health"
+    else:
+        phase = "bootstrap"
     if state.get("signal_phase") == phase:
         state.pop("signal_phase")
         path.write_text(json.dumps(state))
@@ -156,7 +214,7 @@ class WhisperInstaller(unittest.TestCase):
         mock = self.bin / "mock"
         mock.write_text(f"#!{sys.executable}\n" + MOCK)
         mock.chmod(0o755)
-        for name in ("uname", "brew", "curl", "shasum", "launchctl", "sleep",
+        for name in ("uname", "brew", "curl", "shasum", "launchctl", "lsof", "sleep",
                      "whisper-server", "plutil"):
             (self.bin / name).symlink_to(mock)
         formula = self.root / "formula/bin"
@@ -165,7 +223,10 @@ class WhisperInstaller(unittest.TestCase):
         self.ffmpeg = self.root / "homebrew/bin/ffmpeg"
         self.ffmpeg.parent.mkdir(parents=True)
         self.ffmpeg.symlink_to(mock)
+        self.tmpdir = self.root / "tmp,comma;semi"
+        self.tmpdir.mkdir()
         self.env = dict(os.environ, PATH=f"{self.bin}:/usr/bin:/bin:/usr/sbin:/sbin",
+                        TMPDIR=str(self.tmpdir),
                         WHISPER_FIXTURE_ROOT=str(self.root),
                         OCEAN_WHISPER_FIXTURE_HOME=str(self.home),
                         WHISPER_FIXTURE_SHA=SHA)
@@ -201,7 +262,8 @@ class WhisperInstaller(unittest.TestCase):
 
     def calls(self, name, action=None):
         return [c for c in self.state()["calls"]
-                if c[0] == name and (action is None or c[1] == action)]
+                if c[0] == name and (action is None or c[1] == action)
+                and not c[-1].endswith("/inference")]  # health probes are counted separately
 
     def seed(self, content=b"previous model"):
         self.models.mkdir(parents=True, exist_ok=True)
@@ -210,6 +272,7 @@ class WhisperInstaller(unittest.TestCase):
     def assert_no_staging(self):
         self.assertEqual(list(self.home.rglob(".download.*")), [])
         self.assertEqual(list(self.home.rglob(".ocean-whisper.*")), [])
+        self.assertEqual(list(self.tmpdir.glob("ocean-whisper-health.*")), [])
         self.assertFalse((self.home / ".local/share/ocean/.whisper-install-lock").exists())
 
     def test_help_and_argument_errors_have_no_side_effects(self):
@@ -554,6 +617,186 @@ class WhisperInstaller(unittest.TestCase):
         self.assertFalse(self.plist.exists())
         self.assertFalse(self.state()["loaded"])
         self.assert_no_staging()
+
+    def test_silent_wav_health_check_reports_endpoint(self):
+        result = self.install("--port", "8179")
+        state = self.state()
+        self.assertEqual(state["inference_wav"], [1, 2, 16000, 16000, 32044, True])
+        self.assertEqual(state["inference_url"], "http://127.0.0.1:8179/inference")
+        self.assertEqual(state["inference_args"][0], "-q")
+        self.assertIn("file=@-;filename=silence.wav;type=audio/wav", state["inference_args"])
+        self.assertIn("response_format=json", state["inference_args"])
+        self.assert_no_staging()
+        self.assertIn("voice.stt.local_url", result.stdout)
+        self.assertIn("http://127.0.0.1:8179/inference", result.stdout)
+
+    def test_health_check_retries_until_ready(self):
+        self.env["OCEAN_WHISPER_HEALTH_ATTEMPTS"] = "5"
+        self.configure(inference_failures=2)
+        self.install()
+        self.assertEqual(self.state()["inference_calls"], 3)
+
+    def test_health_check_failure_is_bounded_and_points_to_log(self):
+        self.env["OCEAN_WHISPER_HEALTH_ATTEMPTS"] = "3"
+        self.configure(inference_status=503)
+        result = self.install(ok=False)
+        self.assertEqual(self.state()["inference_calls"], 3)
+        self.assertIn(str(self.home / "Library/Logs/ocean-whisper/stderr.log"), result.stderr)
+        self.assertNotIn("voice.stt.local_url", result.stdout)
+        self.assertFalse(self.plist.exists())
+        self.assertFalse(self.model.exists())
+        self.assertFalse(self.state()["loaded"])
+        self.assert_no_staging()
+
+    def test_failed_health_check_restores_previous_plist_and_supervision(self):
+        self.install()
+        previous = self.plist.read_bytes()
+        self.env["OCEAN_WHISPER_HEALTH_ATTEMPTS"] = "2"
+        self.configure(inference_status=503)
+        result = self.install("--port", "8179", ok=False)
+        self.assertIn(str(self.home / "Library/Logs/ocean-whisper/stderr.log"), result.stderr)
+        self.assertNotIn("voice.stt.local_url", result.stdout)
+        self.assertEqual(self.plist.read_bytes(), previous)
+        self.assertTrue(self.state()["loaded"])
+        self.assertEqual(self.state()["active_port"], "8178")
+        self.assert_no_staging()
+
+    def test_failed_health_check_restores_replaced_model_bytes(self):
+        self.install()
+        previous_plist = self.plist.read_bytes()
+        candidate_text = "candidate replacement model bytes\n"
+        candidate_sha = hashlib.sha256(candidate_text.encode("utf-8")).hexdigest()
+        self.env["OCEAN_WHISPER_HEALTH_ATTEMPTS"] = "2"
+        self.configure(download_text=candidate_text, inference_status=503,
+                       bootstrapped_models=[])
+        result = self.run_script("--model", "small.en", "--sha256", candidate_sha, ok=False)
+        self.assertIn(str(self.home / "Library/Logs/ocean-whisper/stderr.log"), result.stderr)
+        self.assertEqual(self.model.read_bytes(), MODEL)
+        self.assertEqual(self.plist.read_bytes(), previous_plist)
+        self.assertTrue(self.state()["loaded"])
+        self.assertEqual(self.state()["bootstrapped_models"],
+                         [candidate_text, MODEL.decode("utf-8")])
+        self.assert_no_staging()
+
+    def test_interrupted_health_probe_restores_previous_state_and_status(self):
+        self.install()
+        previous = self.plist.read_bytes()
+        self.env["OCEAN_WHISPER_HEALTH_ATTEMPTS"] = "3"
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(sig=sig):
+                self.configure(signal_phase="health", signal_number=int(sig),
+                               inference_failures=3, inference_calls=0)
+                result = self.install("--port", "8179", ok=False)
+                self.assertEqual(result.returncode, 128 + sig)
+                self.assertEqual(self.plist.read_bytes(), previous)
+                self.assertTrue(self.state()["loaded"])
+                self.assertEqual(self.state()["active_port"], "8178")
+                self.assert_no_staging()
+
+    def test_health_check_rejects_foreign_or_unowned_listener(self):
+        self.install()
+        previous = self.plist.read_bytes()
+        self.env["OCEAN_WHISPER_HEALTH_ATTEMPTS"] = "2"
+        cases = [
+            ("foreign_pid", {"listener_pids": [9999]}),
+            ("shared_loopback_listener", {"extra_listener_pid": 9999,
+                                          "extra_listener_addr": "127.0.0.1"}),
+            ("shared_wildcard_listener", {"extra_listener_pid": 9999,
+                                          "extra_listener_addr": "*"}),
+            ("not_running", {"job_state": "spawn scheduled", "listener_pids": [9999]}),
+            ("pid_changed_mid_probe", {"mutate_pid_on_inference": True}),
+        ]
+        for label, overrides in cases:
+            with self.subTest(case=label):
+                state = self.state()
+                for key in ("listener_pids", "listener_entries", "extra_listener_pid",
+                            "extra_listener_addr", "job_state", "mutate_pid_on_inference"):
+                    state.pop(key, None)
+                state.update(inference_status=200, inference_calls=0, **overrides)
+                self.state_file.write_text(json.dumps(state))
+                result = self.install("--port", "8179", ok=False)
+                self.assertIn(str(self.home / "Library/Logs/ocean-whisper/stderr.log"),
+                              result.stderr)
+                self.assertNotIn("voice.stt.local_url", result.stdout)
+                self.assertEqual(self.plist.read_bytes(), previous)
+                self.assertTrue(self.state()["loaded"])
+                self.assertEqual(self.state()["active_port"], "8178")
+                self.assert_no_staging()
+
+    def test_health_check_ignores_unrelated_ipv4_listener(self):
+        self.configure(extra_listener_pid=9999, extra_listener_addr="192.168.1.50")
+        result = self.install("--port", "8179")
+        self.assertIn("http://127.0.0.1:8179/inference", result.stdout)
+        self.assert_no_staging()
+
+    def test_real_curl_probe_ignores_curlrc_and_special_tmpdir(self):
+        real_curl = shutil.which("curl")
+        if not real_curl:
+            self.skipTest("curl is not available")
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+
+        seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length)
+                seen.append((self.command, self.path, body))
+                self.send_response(200)
+                self.end_headers()
+
+            def do_GET(self):
+                seen.append((self.command, self.path, b""))
+                self.send_response(405)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        self.seed(MODEL)  # Avoid any external download; curl is only used for /inference.
+        (self.bin / "curl").unlink()
+        (self.bin / "curl").symlink_to(real_curl)
+        curl_home = self.root / "curl-home"
+        curl_home.mkdir()
+        (curl_home / ".curlrc").write_text('request = "GET"\n')
+        self.env["CURL_HOME"] = str(curl_home)
+        self.env["OCEAN_WHISPER_HEALTH_ATTEMPTS"] = "2"
+
+        result = self.install("--port", str(port))
+        self.assertIn(f"http://127.0.0.1:{port}/inference", result.stdout)
+        self.assertEqual(len(seen), 1)
+        method, path, body = seen[0]
+        self.assertEqual((method, path), ("POST", "/inference"))
+        self.assertIn(b'filename="silence.wav"', body)
+        self.assertIn(b"RIFF", body)
+        self.assert_no_staging()
+
+    def test_health_attempts_must_be_positive_integer(self):
+        for value in ("0", "abc", "-1", ""):
+            with self.subTest(value=value):
+                self.env["OCEAN_WHISPER_HEALTH_ATTEMPTS"] = value
+                if value == "":
+                    self.install()  # empty falls back to the default
+                else:
+                    self.assertEqual(self.install(ok=False).returncode, 64)
+
+    def test_uninstall_ignores_invalid_health_attempts(self):
+        self.install()
+        self.env["OCEAN_WHISPER_HEALTH_ATTEMPTS"] = "not-a-number"
+        self.run_script("--uninstall")
+        self.assertFalse(self.plist.exists())
+        self.assertFalse(self.state()["loaded"])
+        self.assertTrue(self.model.exists())
+        self.run_script("--uninstall", "--purge")
+        self.assertFalse(self.models.exists())
 
     def test_uninstall_retains_models_then_purge_removes_them(self):
         self.install()
