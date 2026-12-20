@@ -8,9 +8,21 @@ review, and speaking back. It reaches the machine only through `deskd`
 Models: local models are called at the OpenAI-compatible endpoints named in
 Ocean's mesh configuration (`OCEAN_MESH_PEERS` or `~/.config/ocean-rs/mesh.env`),
 read at start and never written. The Ocean daemon cannot yet pass images to
-local models, which is why the pilot calls those endpoints itself. A hosted
-model is used only when explicitly selected, and then only through the Ocean
-daemon.
+local models, which is why the pilot calls those endpoints itself. It calls
+whatever OpenAI-compatible endpoint it is started with (`--model-url`, or a
+mesh peer) and has no route through the Ocean daemon yet. It is meant for local
+endpoints; pointing it at a hosted model is possible only as an explicit choice
+by whoever starts it, and either way the direct call is a known deviation from
+Ocean's rule that model calls go through the daemon (see [AGENTS.md](AGENTS.md)).
+
+The endpoint is resolved in this order: `--model-url` / `--model`, then
+`DESKTOP_PILOT_MODEL_URL` / `DESKTOP_PILOT_MODEL` (with optional
+`DESKTOP_PILOT_VISION_MODEL_URL` / `DESKTOP_PILOT_VISION_MODEL`), then a mesh
+peer named by `--model-peer` or `DESKTOP_PILOT_MODEL_PEER`. Each request
+carries `reasoning_effort: "none"`, so reasoning models answer without a
+thinking phase. `DESKTOP_PILOT_MODEL_EXTRA`, a JSON object, replaces that
+default and is merged into every request; set to something that is not a JSON
+object, it adds nothing.
 
 Clients (the Ocean plugin, the benchmark runner, the command line, a future
 Surface entry) drive the pilot through this contract.
@@ -21,7 +33,9 @@ Start it with `python3 -m pilot serve` from the plugin directory.
 
 Newline-delimited JSON over a Unix domain socket, default
 `~/.local/state/ocean/desktop-control/pilot.sock` (mode 0600, directory 0700),
-overridable with `--socket` or `DESKTOP_PILOT_SOCKET`. Same request / response /
+overridable with `--socket` or `DESKTOP_PILOT_SOCKET`; it is `pilot.sock` in
+the state directory, which `--state-dir` or `DESKTOP_PILOT_STATE_DIR` moves.
+Same request / response /
 event framing as `deskd`. Every connected client receives every event. Times are
 unix seconds as floats unless a field name ends in `ms`.
 
@@ -49,6 +63,14 @@ unix seconds as floats unless a field name ends in `ms`.
   (`source: "agent"`) while a review is open is refused with error
   `review_open` and changes nothing: an agent may not cancel what the person is
   looking at.
+- When the planner asks the person a question (`ask`), the state goes to
+  `idle` with detail `waiting for your answer`, and the next utterance is
+  taken as the answer to that task.
+- A few short utterances are handled without the planner, from any source:
+  a stop word (`stop`, `halt`, `abort`, ...) sets the stop latch; a pause word
+  (`pause`, `wait`, `hold on`, ...) pauses the running task until a continue
+  word (`continue`, `go on`, ...); a cancel word (`cancel`, `never mind`, ...)
+  ends the running task.
 
 ## Who may do what
 
@@ -64,23 +86,31 @@ not a boundary against other programs running as the same user.
 
 ## Methods
 
-- `say {text, source?: "text"|"voice"|"agent"}` → `{turn_id, task_id}`.
+- `say {text, source?: "text"|"voice"|"agent", fresh?: bool}` →
+  `{turn_id, task_id}`.
   Injects an utterance as if it had been heard. `task_id` is the task it was
-  routed to, new or existing. Errors: `stopped`, `review_open` (agent source
-  only), `bad_request`.
+  routed to, new or existing. A new task carries the previous task's goal,
+  steps and outcome as context when that task ended less than 15 minutes ago;
+  `fresh: true` starts it without that context. `fresh` has no effect on an
+  utterance that goes to a running task. Errors: `stopped`, `review_open`
+  (agent source only), `bad_request`.
 - `stop {}` → `{state: "stopped", already: bool}`. Always answers at once.
 - `resume {}` → `{state}`.
 - `decide {decision: "allow"|"deny"}` → `{decision}`; error `no_review` when
   none is open.
 - `status {}` → `{state, stopped_by?: "hotkey"|"overlay"|"esc"|"api"|"voice",
-  task: {id, goal, step, state} | null,
+  task: {id, goal, step, state, parent} | null,
   review: {task_id, title, detail, risk, opened, timeout_ms} | null,
   last_error: {message, ts, task_id?} | null, session_id,
-  models: {planner, vision}, deskd: {version, permissions}}`. `task.step` is the
-  number of steps finished so far.
-- `history {task_id?, limit?}` → `{task_id, entries: [...]}`. Entries use the
-  same framing as live events, each with `ts`. Default: the current or most
-  recent task, last 200 entries; `limit` at most 1000.
+  models: {planner, vision}, deskd: {version, permissions}, epoch}`.
+  `task.step` is the number of steps finished so far. `epoch` counts
+  interruptions (utterances, stops, the user's own input); an action planned
+  under an older epoch is dropped.
+- `history {task_id?, limit?}` → `{task_id, entries: [...]}`. Event entries use
+  the same framing as live events, each with `ts`. The other journal records
+  (observations, model requests and replies, cycle timings) are included with
+  a `record` field naming their kind instead of `event`. Default: the current
+  or most recent task, last 200 entries; `limit` at most 1000.
 - `tasks {limit?}` → `{tasks: [{id, parent?, goal, state: "running"|"done"|
   "failed"|"stopped"|"interrupted", ok, steps, started, ended, ms,
   session_id}]}`, newest first; default 20, at most 200.
@@ -98,14 +128,51 @@ Every event has `ts`. Every event that belongs to a task has `task_id`.
 - `heard {text, source, final}`
 - `plan {steps: [{text, state}]}`
 - `step {n, action, target?, risk, ok, error?, ms: {observe, plan, ground, act,
-  settle, total}, via: "ax"|"vision"|"key"}`
+  settle, total}, via: "ax"|"vision"|"key", preempted?}`
 - `review {title, detail, risk, timeout_ms}` / `review_result {decision, via:
   "key"|"overlay"|"voice"|"api"|"timeout"|"superseded"}`
 - `spoke {text}` / `caption {text, role}`
-- `interrupted {by: "voice"|"text"|"agent"|"user_input"|"stop", ms}`: `ms` is
-  the time from the trigger to the last input event the pilot posted.
+- `interrupted {by: "voice"|"text"|"agent"|"user_input"|"stop", ms,
+  abandon_ms}`: `ms` is the time from the trigger to the last input event the
+  pilot posted (0 if it posted none after the trigger); `abandon_ms` is the
+  time from the trigger until the pilot reported the interruption.
 - `task_done {ok, summary, steps, ms, first_action_ms}`
 - `error {message}`
+
+## Planning
+
+Each cycle observes the screen, asks the planner once, and runs what it
+returns.
+
+- **Observation.** The focused window's accessibility tree as a numbered list
+  of elements, with a screenshot when the mode is `vision`, when `auto` finds
+  too few labelled elements, or when the pilot wants a fresh look (after the
+  user's own input outside `ax` mode, or after an action that changed nothing).
+  An app with no
+  open window is an ordinary observation: the list is built from the app's
+  menu bar and the model is told the app has no window. When the helper
+  reports the file or folder a window shows (`window.document`), its path is
+  given after the window title. Every such location seen during the task is
+  remembered, and the last five other than the current one are listed as
+  places seen earlier.
+- **Reply format.** The model replies with one line of short commands joined
+  by ` ; ` (`press 14`, `type 3 "Thursday" ; key return`, `open "TextEdit"`,
+  `done "summary"`, `ask "question"`, ...), optionally after one line of prose
+  that is shown as a caption. A command may end in ` !medium` or ` !high`, the
+  planner's own risk label. A JSON object with `say` and `actions`, a single
+  action object, and UI-TARS style strings are still accepted. Actions start
+  as soon as their command line (or, in JSON, their object) has streamed in.
+- **Batching.** At most `max_batch` (default 5) actions of one reply run
+  before the next look. A medium or high action never runs as the second or
+  later action of a batch: the batch ends and the planner must propose it again
+  after a fresh look.
+- **No progress.** The same action twice in a row with no change on screen
+  makes the pilot ask the person what to do. An action chosen 3 times among
+  the last 6 gets a note telling the planner to try something else; at 5 the
+  pilot stops and asks the person. Three rejected or unusable commands in a
+  row also end in a question. A task ends as failed after `max_steps`
+  (default 40) input actions, or after 3 failed observations or model calls in
+  a row.
 
 ## Journal
 
@@ -115,7 +182,9 @@ line is one of the events above plus what was sent to and returned from the
 models (prompts without image bytes; images are referenced by hash). The journal
 is the evidence for every benchmark number and the source for continuity: a
 follow-up loads the last task's goal, steps and outcome. Screen images are not
-kept after the task ends unless `--keep-frames` is set. Text typed into a
+kept unless `--keep-frames` is set; with it, one JPEG per step is written under
+`frames/<task id>/` in the state directory (a `frame` journal row names the
+file), including steps where no image was sent to a model. Text typed into a
 secure field is never attempted, so never recorded; other typed text is
 truncated to 200 characters.
 

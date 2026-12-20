@@ -62,5 +62,44 @@ class StuckTests(unittest.TestCase):
         self.assertIn("low", h.model.state["effort"])  # it was given a chance to think first
 
 
+class KeepFramesTests(unittest.TestCase):
+    def test_frames_are_kept_only_when_asked(self):
+        import os
+
+        def rule(body, idx, srv):
+            return reply({"actions": [{"do": "done", "summary": "ok"}]})
+        for keep in (False, True):
+            h = Harness(rule, mode="ax", keep_frames=keep)
+            try:
+                r = h.pilot.say("look and finish")
+                h.wait_done(r["task_id"])
+                d = os.path.join(h.cfg.state_dir, "frames", r["task_id"])
+                self.assertEqual(os.path.isdir(d) and len(os.listdir(d)) >= 1, keep)
+            finally:
+                h.close()
+
+    def test_agent_text_during_a_review_changes_nothing(self):
+        from pilot.loop import PilotError
+
+        def rule(body, idx, srv):
+            e = [x for x in elements(body) if "delete" in x["label"].lower() or "send" in x["label"].lower()]
+            if e:
+                return reply({"actions": [{"do": "press", "target": e[0]["idx"], "risk": "high"}]})
+            return reply({"actions": [{"do": "key", "combo": "cmd+shift+delete", "risk": "high"}]})
+        h = Harness(rule, mode="ax")
+        try:
+            h.pilot.say("do the risky thing")
+            h.wait_event(lambda e: e["event"] == "review", timeout=10.0)
+            n_events = len(h.events)
+            turns = h.pilot._turns
+            with self.assertRaises(PilotError) as cm:
+                h.pilot.say("go ahead", source="agent")
+            self.assertEqual(cm.exception.code, "review_open")
+            self.assertEqual(h.pilot._turns, turns)
+            self.assertEqual([e for e in h.events[n_events:] if e["event"] in ("heard", "caption")], [])
+        finally:
+            h.close()
+
+
 if __name__ == "__main__":
     unittest.main()

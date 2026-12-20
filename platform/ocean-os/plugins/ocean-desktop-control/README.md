@@ -3,6 +3,11 @@
 An Ocean tool plugin that lets an Ocean agent (in the TUI, the CLI or Surface)
 hand a goal to the desktop assistant on this Mac and follow its progress.
 
+**Status: prototype.** It has not passed a live run against real apps, it has
+not been loaded into the Ocean daemon, and CI does not build or test it. What
+is verified is listed under [Verify](#verify): unit tests against stand-ins for
+the pilot, the helper and the model.
+
 ## How the pieces fit
 
 ```
@@ -76,12 +81,15 @@ Every result is short text followed by one line of JSON, bounded to about 6 KB.
   pilot's configuration. Those belong to the person at the screen. This matters
   because a daemon may run with every tool auto-approved.
 - Everything the plugin says to the pilot is sent as `source: "agent"`. The
-  pilot never takes agent text as an answer to a review and refuses it while
-  stopped.
+  pilot never takes agent text as an answer to a review, refuses it while a
+  review is open (`review_open`) and refuses it while stopped. If a review
+  opens between the plugin's status check and its request, the tool result
+  says a review is open and only the person at the screen can answer it.
 - `desktop_task` refuses while another task runs or after a stop.
-  `desktop_redirect` refuses while a review card is open: the pilot would treat
-  the correction as a denial of the action under review, and cancelling what
-  the person is looking at is their decision. The agent is told to ask them.
+  `desktop_redirect` refuses while a review card is open: a correction from
+  the person would deny the action under review, and cancelling what the
+  person is looking at is their decision, not an agent's. The agent is told to
+  ask them.
 - Consequential steps (medium and high risk in PILOT.md) open a review card on
   screen. The plugin only reports it and tells the agent to send the user there.
 
@@ -94,6 +102,15 @@ Every result is short text followed by one line of JSON, bounded to about 6 KB.
 
 ## Verify
 
+From this directory:
+
 ```bash
-cd plugins/ocean-desktop-control && /usr/bin/python3 -m unittest -v
+/usr/bin/python3 -m unittest test_ocean_desktop_control test_wire   # plugin and stdio wire
+/usr/bin/python3 -m unittest discover -s pilot/tests -t . -p "test_*.py"   # pilot
+/usr/bin/python3 -m unittest bench/test_bench.py   # benchmark harness
+sh native/test/run.sh   # builds the helper and runs its headless checks
 ```
+
+The Python tests use a fake pilot, a fake helper and a fake model server; they
+never touch the desktop. `native/test/run.sh` needs Screen Recording,
+Accessibility and Input Monitoring for the terminal that runs it.

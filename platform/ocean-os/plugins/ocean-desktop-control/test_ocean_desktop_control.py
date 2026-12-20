@@ -298,6 +298,9 @@ class FakePilot:
             if self.state == "stopped" or self.say_error:
                 code, self.say_error = self.say_error or "stopped", None
                 return {"id": rid, "error": {"code": code, "message": "refused"}}
+            if self.review and not self.legacy and (method == "continue" or params.get("source") == "agent"):
+                # PILOT.md: agent text while a review is open is refused and changes nothing.
+                return {"id": rid, "error": {"code": "review_open", "message": "a review is open; only the person can answer it"}}
             self.counter += 1
             if self.on_say:
                 self.on_say(self, params)
@@ -530,6 +533,35 @@ class ActingToolTests(PilotTestCase):
         result = self.invoke("desktop_task", {"goal": "x", "wait_s": 1})
         self.assertEqual(self.data(result)["refused"], "stopped")
         self.assertIn("Only the person at the screen", result)
+
+    def test_review_opening_between_status_and_say_is_reported_plainly(self):
+        # desktop_task: status said idle, then a review opened before `say` arrived.
+        self.pilot.say_error = "review_open"
+        result = self.invoke("desktop_task", {"goal": "x", "wait_s": 1})
+        data = self.data(result)
+        self.assertEqual((data["ok"], data["refused"]), (False, "review_open"))
+        self.assertEqual(data["pilot_error"]["code"], "review_open")
+        self.assertIn("only the person at the screen can answer it", result)
+        self.assertNotIn("Traceback", result)
+        # desktop_redirect: status said acting with no review, then one opened.
+        start_task(self.pilot, "t6", "sort")
+        self.pilot.state = "acting"
+        self.pilot.say_error = "review_open"
+        result = self.invoke("desktop_redirect", {"text": "sort by name"})
+        self.assertEqual(self.data(result)["refused"], "review_open")
+        self.assertIn("only the person at the screen can answer it", result)
+        self.assertFalse(set(self.pilot.methods()) & FORBIDDEN_METHODS, self.pilot.methods())
+
+    def test_continue_while_review_open_is_refused_by_the_pilot(self):
+        # The fake pilot refuses agent text while a review is open, as PILOT.md says.
+        start_task(self.pilot, "r3", "post")
+        self.pilot.broadcast({"event": "review", "task_id": "r3", "title": "Send", "detail": "", "risk": "high", "timeout_ms": 30000})
+        self.pilot.task = None  # the review outlives the plugin's view of a running task
+        result = self.invoke("desktop_task", {"goal": "go on", "continue_task_id": "r3", "wait_s": 1})
+        data = self.data(result)
+        self.assertEqual(data["refused"], "review_open")
+        self.assertIsNotNone(self.pilot.review)  # nothing was answered or cancelled
+        self.assertFalse(set(self.pilot.methods()) & FORBIDDEN_METHODS, self.pilot.methods())
 
     def test_task_outlives_wait_then_desktop_wait_picks_it_up(self):
         self.pilot.on_say = lambda p, params: quick_script(p, params, task_id="slow", delay=0.4)

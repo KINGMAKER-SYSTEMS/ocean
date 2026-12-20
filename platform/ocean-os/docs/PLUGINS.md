@@ -71,6 +71,22 @@ session files, and binds every child to a fixed folder-agent profile that omits
 the subagent plugin to prevent recursive fan-out. Install and validation commands
 are in [`../plugins/ocean-subagents/README.md`](../plugins/ocean-subagents/README.md).
 
+## Prototype plugin: Ocean desktop control
+
+`plugins/ocean-desktop-control/` is a prototype, not a shipped plugin. It
+exposes permission-gated tools that hand a goal to a local desktop assistant
+on macOS and follow its progress: read-only `desktop_status`, `desktop_tasks`,
+`desktop_history` and `desktop_wait`; acting `desktop_task` and
+`desktop_redirect`; and `desktop_stop` on its own, so stop can be allowed
+without allowing action. The plugin is a thin client of a separately started
+pilot process, which plans each step with a local model and acts only through
+a native helper (`deskd`) that enforces user-input priority, a stop latch and
+an on-screen review for consequential actions. No tool approves a review or
+resumes after a stop; those belong to the person at the screen. It has not
+passed a live run against real apps, has not been loaded into the Ocean
+daemon, and is not built by CI. Contracts, install and test commands are in
+[`../plugins/ocean-desktop-control/README.md`](../plugins/ocean-desktop-control/README.md).
+
 ---
 
 ## 1. The `plugin.toml` manifest

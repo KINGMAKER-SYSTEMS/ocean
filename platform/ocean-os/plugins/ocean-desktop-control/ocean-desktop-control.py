@@ -58,7 +58,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "desktop_tasks",
-        "description": "Read-only. List recent desktop assistant tasks, newest first: id, goal, state, outcome, steps, and duration. Use the id with desktop_history, desktop_wait, or desktop_task continue_task_id.'",
+        "description": "Read-only. List recent desktop assistant tasks, newest first: id, goal, state, outcome, steps, and duration. Use the id with desktop_history, desktop_wait, or desktop_task continue_task_id.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -691,6 +691,23 @@ class DesktopControl:
                 # The pilot refuses utterances while the stop latch is set; our
                 # own check comes first, this covers a stop that landed between.
                 return stopped_reply("nothing")
+            if error.code == "review_open":
+                # PILOT.md: agent text while a review is open is refused and
+                # changes nothing. Our own status check comes first; this covers
+                # a review that opened between the check and the request.
+                return render(
+                    [
+                        "A review card is open on screen; only the person at the screen can answer it. "
+                        "The request was refused and the action under review was not changed.",
+                        "Ask the person to answer the card, then try again. " + HUMAN_ONLY,
+                    ],
+                    {
+                        "ok": False,
+                        "refused": "review_open",
+                        "state": "review",
+                        "pilot_error": {"code": error.code, "message": error.message},
+                    },
+                )
             if error.code == "no_review":
                 return render(
                     ["No review card is open any more; nothing was answered or cancelled."],
@@ -975,13 +992,14 @@ class DesktopControl:
             if state == "stopped":
                 return stopped_reply("the correction", status.get("stopped_by"))
             if state == "review" or status.get("review"):
-                # The pilot would deny the pending action and then redirect.
+                # The pilot refuses agent text while a review is open (review_open);
+                # refusing here first keeps the request from reaching it at all.
                 # Cancelling what the person is looking at is their call, not an agent's.
                 review = review_from(status.get("review"))
                 title = f": {review['title']}" if review and review["title"] else ""
                 return render(
                     [
-                        f"A review card is open on screen{title}. The correction was not sent: sending it now would cancel the action the person is reviewing.",
+                        f"A review card is open on screen{title}. The correction was not sent: an agent may not cancel or answer the action the person is reviewing.",
                         "Ask the person to answer the card at the screen, then redirect. " + HUMAN_ONLY,
                     ],
                     {"ok": False, "refused": "review_open", "state": state, "task_id": task.get("id"), "review_waiting": review},

@@ -17,7 +17,7 @@ input_schema = { type = "object", properties = {}, additionalProperties = false 
 
 [[tool]]
 name = "desktop_tasks"
-description = "Read-only. List recent desktop assistant tasks, newest first: id, goal, state, outcome, steps, and duration. Use the id with desktop_history, desktop_wait, or desktop_task continue_task_id.'"
+description = "Read-only. List recent desktop assistant tasks, newest first: id, goal, state, outcome, steps, and duration. Use the id with desktop_history, desktop_wait, or desktop_task continue_task_id."
 input_schema = { type = "object", properties = { limit = { type = "integer", minimum = 1, maximum = 50, description = "Rows to return; default 10." } }, additionalProperties = false }
 
 [[tool]]

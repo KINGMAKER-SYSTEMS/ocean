@@ -1,31 +1,35 @@
-# ocean-desktop-control — Ocean Tool Plugin
+# ocean-desktop-control — Ocean Tool Plugin (prototype)
 
 ## Purpose
 
-Let an Ocean agent hand a goal to the local desktop assistant on macOS and follow its progress, through permission-gated plugin tools that talk to the pilot's control socket.
+Prototype for consent-bound desktop automation on macOS (issue #466): an Ocean agent hands a goal to a local desktop assistant and follows its progress through permission-gated plugin tools. The assistant plans each step with a local model and acts through the accessibility tree, with the person at the screen able to interrupt, stop, and answer every consequential action.
+
+Status: a prototype. It has not passed a live run against real apps, it has not been loaded into the Ocean daemon, and CI does not build or test it. Everything below is verified only by the unit tests and stand-ins listed under Verification.
 
 ## Ownership
 
-- `ocean-desktop-control.py` owns plugin JSON-RPC, argument validation, the pilot socket client, event folding into task snapshots, the start hint and output bounding.
+- `ocean-desktop-control.py` owns plugin JSON-RPC, argument validation, the pilot socket client, event folding into task snapshots, the mapping of pilot errors to tool results, the start hint and output bounding.
 - `plugin.toml` owns the model-visible tool contract.
 - `install.sh` owns the self-contained install: manifest, entry script, the `pilot/` package (no tests, no caches) and, once built, `native/.build/release/deskd` as `bin/deskd`.
-- `test_ocean_desktop_control.py` owns the fake pilot used by the tests; `test_wire.py` owns the real stdio smoke test.
-- `PILOT.md` (pilot control socket) and `PROTOCOL.md` (`deskd` wire) are contracts owned by the lead. This plugin reads them and never edits them.
-- `native/`, `pilot/` and `bench/` are owned by their own sections below.
+- `test_ocean_desktop_control.py` owns the fake pilot used by the plugin tests; `test_wire.py` owns the real stdio smoke test.
+- `PROTOCOL.md` is the wire contract of the helper (`deskd`); `PILOT.md` is the control contract of the pilot. Change a contract first, then the code on both sides.
+- `PARITY.md` defines the benchmark's comparison target.
+- `native/` (the Swift helper, the only process with device authority), `pilot/` (the Python control loop) and `bench/` (the benchmark harness) are owned by their own sections below.
 
 ## Local Contracts
 
-- Client only: one short-lived Unix socket connection per tool call (connect timeout 1 s) to `$DESKTOP_PILOT_SOCKET`, else `~/.local/state/ocean/desktop-control/pilot.sock`. The plugin never touches the screen, never calls a model provider, and keeps no durable state.
+- The plugin is a client only: one short-lived Unix socket connection per tool call (connect timeout 1 s) to `$DESKTOP_PILOT_SOCKET`, else `~/.local/state/ocean/desktop-control/pilot.sock`. The plugin never touches the screen, never calls a model, and keeps no durable state.
+- The pilot is a separate process started by the person (`python3 -m pilot serve`). It calls the configured OpenAI-compatible model endpoint itself and reaches the machine only through `deskd`. The direct model call is a known deviation from the plugins-level rule that plugins do not call providers: the plugin process itself makes no model call, but the pilot it fronts does, because the daemon cannot yet pass images to local models. Routing those calls through the daemon is required before this is more than a prototype.
 - Three groups of tool names, because Ocean's permission gate is per tool name and a plugin cannot mark a tool read-only. Read-only: `desktop_status`, `desktop_tasks`, `desktop_history`, `desktop_wait`. Acting: `desktop_task`, `desktop_redirect`. Stop: `desktop_stop`, so a user can allow stop without allowing action.
-- No tool approves a review (`decide`), clears the stop latch (`resume`), shuts the pilot down, or changes its configuration. Approval and resume belong to the human at the screen. The daemon may auto-approve every tool, so this plugin must never become a way around the assistant's own safety. Tests assert none of those methods is ever sent.
-- Every `say` and `continue` carries `source: "agent"`. PILOT.md: agent text is never an answer to a review and is refused while stopped.
-- `deskd` enforces user-input priority, the stop latch and secure-input refusal itself; consequential actions (medium and high risk) go to an on-screen review card. The plugin only reports a waiting review and tells the agent to send the user to the screen.
-- `desktop_task` refuses in `stopped` and in busy states (`thinking`, `acting`, `paused`, `review`); `idle` and `listening` are resting states. `desktop_redirect` refuses in `stopped`, when no task runs, and while a review is open: the pilot would deny the pending action and then redirect, and cancelling what the person is looking at is not an agent's call. The pilot's own `stopped` and `no_review` errors are reported as plain messages.
+- No tool approves a review (`decide`), clears the stop latch (`resume`), shuts the pilot down, or changes its configuration. Approval and resume belong to the person at the screen. The daemon may auto-approve every tool, so this plugin must never become a way around the assistant's own safety. Tests assert none of those methods is ever sent.
+- Every `say` and `continue` carries `source: "agent"`. PILOT.md: agent text is never an answer to a review, is refused with `review_open` while a review is open, and is refused with `stopped` while stopped.
+- `deskd` enforces user-input priority, the stop latch, secure-input refusal and the open review card itself; consequential actions (medium and high risk) go to an on-screen review card. The plugin only reports a waiting review and tells the agent to send the user to the screen.
+- `desktop_task` refuses in `stopped` and in busy states (`thinking`, `acting`, `paused`, `review`); `idle` and `listening` are resting states. `desktop_redirect` refuses in `stopped`, when no task runs, and while a review is open: the pilot would refuse it, and cancelling what the person is looking at is not an agent's call. When the pilot itself answers `stopped`, `review_open` or `no_review` (a change between the plugin's status check and its request), the tool returns a plain refusal (`refused: "stopped"` or `refused: "review_open"`), never a stack trace.
 - `say` returns the `task_id`; `continue {task_id, text}` is one call that starts a new task and returns `{turn_id, task_id, parent}`. Events are filtered by `task_id`. Inferring the task id from the first event, then from `status`, is kept only as a fallback for an older pilot.
 - Status reads `review`, `last_error` and `stopped_by` from `status`; history and tasks use the `{task_id, entries}` and `{tasks}` shapes. Older loose shapes (bare lists, no review in status) are still accepted.
 - Every call returns within `wait_s + 2 s` (`wait_s` at most 25, default 20), well inside the 30 s plugin timeout. `desktop_stop` is bounded to 2 s, never waits for a task, and reports `already`. `invoke_tool` runs on its own thread so a stop is never queued behind a long wait; stdout writes are serialized.
 - Results are text followed by one compact JSON line, bounded to `MAX_RESULT_CHARS` (6000). Journal entries other than step, review, review_result, interrupted, error and task_done (model inputs and outputs) are never returned.
-- Pilot not running (missing socket, stale socket, refused, timeout, hang-up) yields a clear message with the start command for the directory the script runs from (`cd <dir> && python3 -m pilot serve`, with `DESKD_BIN=<dir>/bin/deskd` in an install that has the helper), never a stack trace. Partial lines, garbage lines, unknown events and pilot restarts are tolerated.
+- Pilot not running (missing socket, stale socket, refused, timeout, hang-up) yields a clear message with the start command for the directory the script runs from (`cd <dir> && python3 -m pilot serve`, with `DESKD_BIN=<dir>/bin/deskd` in an install that has the helper). Partial lines, garbage lines, unknown events and pilot restarts are tolerated.
 - Goals and corrections are at most 2000 characters; arguments are validated against the declared schemas with unknown keys rejected (`-32602`); unknown tools and methods return `-32601`.
 - `install.sh` never restarts the daemon, never starts the pilot, and refuses to overwrite a different plugin in its target directory.
 
@@ -34,19 +38,23 @@ Let an Ocean agent hand a goal to the local desktop assistant on macOS and follo
 - Python standard library only; must run on `/usr/bin/python3` 3.9 (no `tomllib`, no `match`).
 - Stdout is exclusively JSON-RPC; diagnostics go to stderr.
 - Keep names, descriptions and schemas identical between `plugin.toml` and `TOOLS` (the manifest test enforces it), with the group headings in `plugin.toml`.
-- The fake pilot mirrors PILOT.md; its `legacy` mode keeps the older shapes covered. Change it alongside PILOT.md.
-- Tests and manual checks never use the real pilot socket, the Ocean daemon (127.0.0.1:4780) or the real plugins directory. The install test runs a copy of `install.sh` against a stand-in checkout and a temporary `OCEAN_PLUGINS_DIR`.
+- The fake pilot mirrors PILOT.md, including the `stopped` and `review_open` refusals; its `legacy` mode keeps the older shapes covered. Change it alongside PILOT.md.
+- Tests and manual checks never use the real pilot socket, the Ocean daemon or the real plugins directory. The install test runs a copy of `install.sh` against a stand-in checkout and a temporary `OCEAN_PLUGINS_DIR`.
+- Do not run the pilot, `deskd`, the benchmark or `native/test/run.sh` on a machine someone is using: they take the screen, open windows or post input.
 
 ## Verification
 
-- `cd plugins/ocean-desktop-control && /usr/bin/python3 -m unittest -v` (runs the unit tests and, through discovery, `test_wire.py`)
-- `python3 plugins/ocean-desktop-control/test_wire.py`
-- `python3 -m py_compile plugins/ocean-desktop-control/ocean-desktop-control.py`
-- `sh -n plugins/ocean-desktop-control/install.sh`
+Run from this directory:
 
-Verified: the plugin against a fake pilot that follows the amended PILOT.md (and its older shapes), the stdio wire through a real subprocess, manifest parity with the live tool list (parsed with `tomllib` when available and a subset parser on 3.9), and `install.sh` with and without a built helper into a temporary `OCEAN_PLUGINS_DIR`.
+- `/usr/bin/python3 -m unittest test_ocean_desktop_control test_wire` (plugin, fake pilot, manifest parity, install, real stdio wire)
+- `/usr/bin/python3 -m unittest discover -s pilot/tests -t . -p "test_*.py"` (pilot against a fake helper and a fake model server on 127.0.0.1)
+- `/usr/bin/python3 -m unittest bench/test_bench.py` (benchmark harness)
+- `sh native/test/run.sh` (release build of the helper, then its headless checks against a disposable fixture; needs Screen Recording, Accessibility and Input Monitoring for the launching terminal)
+- `python3 -m py_compile ocean-desktop-control.py` and `sh -n install.sh`
 
-Not verified: a real pilot, a real `deskd`, loading by a running Ocean daemon, the `swift build -c release` command (no `native/README.md` yet), and whether a copied `bin/deskd` keeps its macOS permission grants.
+Verified: the plugin against a fake pilot that follows PILOT.md (and its older shapes), the stdio wire through a real subprocess, manifest parity with the live tool list (parsed with `tomllib` when available and a subset parser on 3.9), `install.sh` with and without a built helper into a temporary `OCEAN_PLUGINS_DIR`, and the pilot loop against stand-ins.
+
+Not verified: a live run of the pilot and `deskd` against real apps, loading by a running Ocean daemon, any CI build, and whether a copied `bin/deskd` keeps its macOS permission grants.
 
 ## Native helper
 

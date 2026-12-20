@@ -6,9 +6,11 @@ an action planned under an older epoch is dropped, never replayed. Every input
 request to the helper goes through a guard that checks the epoch and the stop
 latch immediately before it is written."""
 
+import base64
 import collections
 import hashlib
 import json
+import os
 import re
 import threading
 import time
@@ -336,6 +338,10 @@ class Pilot(object):
         with self._cv:
             if self.stopped:
                 raise PilotError("stopped", "the pilot is stopped; only resume clears it")
+            rv = self._review
+            if source == "agent" and rv is not None and not rv.event.is_set():
+                # refused before anything is shown or counted
+                raise PilotError("review_open", "a review is open; only the person can answer it")
             self._turns += 1
             turn_id = "t%d" % self._turns
             # visible sign of life first
@@ -792,6 +798,8 @@ class Pilot(object):
             task.places[name] = where
         if ob.image_b64:
             task.captured = True
+        if self.cfg.keep_frames:
+            self._keep_frame(task, ob)
         task.last_obs_summary = ob.summary()
         self.journal.write(task.id, "observation", {"summary": task.last_obs_summary, "ms": round(ob.ms, 1),
                                                     "signature": ob.signature})
@@ -971,6 +979,31 @@ class Pilot(object):
                                               "model_ms": round(model_wait * 1000, 2),
                                               "overhead_ms": round(overhead, 2), "executed": executed})
         return "end" if end else "again"
+
+    def _keep_frame(self, task: Task, ob: Observation):
+        """--keep-frames: save what the screen looked like at this step, next to
+        the journal, so a run can be replayed against screen models later. Takes
+        its own screenshot when the step did not need one. Never raises."""
+        try:
+            b64, sent = ob.image_b64, bool(ob.image_b64)
+            w = int(ob.frame.w) if (sent and ob.frame) else None
+            h = int(ob.frame.h) if (sent and ob.frame) else None
+            if not b64:
+                cap = self.deskd.call("capture", {"max_width": self.cfg.capture_max_width,
+                                                  "format": "jpeg", "quality": 0.6,
+                                                  "out": "b64"}) or {}
+                b64, w, h = cap.get("b64"), cap.get("w"), cap.get("h")
+            if not b64:
+                return
+            d = os.path.join(self.cfg.state_dir, "frames", task.id)
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            name = "%03d.jpg" % task.cycles
+            with open(os.path.join(d, name), "wb") as fh:
+                fh.write(base64.b64decode(b64))
+            self.journal.write(task.id, "frame", {"file": "frames/%s/%s" % (task.id, name),
+                                                  "w": w, "h": h, "sent_to_model": sent})
+        except Exception as e:   # a record-keeping failure must not stop a task
+            self.journal.write(task.id, "frame", {"error": str(e)[:200]})
 
     def _messages(self, task: Task, ob: Observation):
         goal_text = prompts.goal_message(task.goal, task.corrections, task.context)
