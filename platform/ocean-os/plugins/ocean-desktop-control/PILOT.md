@@ -194,6 +194,19 @@ returns.
   planner is told which one could not be run and why. A line whose first
   command does not parse is still prose. When no line runs, the note names
   the first line that began with a command word and why it failed.
+- **Text by naming it (`select`).** `select "Launch notes"` (or `select N
+  "text"`) selects that exact text in the field with the keyboard, or in
+  the one text area there is. The helper finds it over the field's whole
+  value and selects it, or selects nothing and says why: not there, or
+  there several times ("give more of the words around it"). Selecting is
+  rated low; what is then done with the selection is rated when it is
+  sent. Checked live in TextEdit: 17 ms, selection read back. A JSON
+  action `{"do": "select", "target": N}` without text is still the click
+  some planners mean by it.
+- **The same unreadable reply twice.** At temperature 0 a planner that is
+  told its reply cannot run sends it again. The second time the note says
+  so in different words and the next call may reason, so the prompt it
+  answers is not the one that produced the bad reply.
 - **Typing lands in the field it was meant for, or nowhere.** `type N
   "text"` asks the helper to focus element N and reads the answer. When the
   app accepted the request and left the keyboard where it was (toolbar

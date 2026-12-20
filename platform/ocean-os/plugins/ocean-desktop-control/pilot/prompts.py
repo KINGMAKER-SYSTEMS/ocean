@@ -16,6 +16,7 @@ drag N to M          drag element N onto element M
 open "TextEdit"      open an app by name, a file path or a URL
 goto "Reports"       in a Save or Open panel, or in Finder: jump to that folder, by its name
 menu "File > Compress"  run a menu-bar command by name, from the app's Menus
+select "exact text"  select that text in the document or field in front (then format it, type over it, or key delete)
 activate "Finder"    bring a running app to the front
 wait 500             wait that many milliseconds
 done "summary"       the goal is achieved; the summary says what was done, or gives the answer
@@ -37,7 +38,7 @@ Mac know-how:
 - Prefer menu to hunting for a button: menu "File > New Folder with Selection", menu "Edit > Find > Find and Replace…", menu "Tools > Rotate Left". The command acts on what is selected. If the name is not quite right you are told what that menu holds.
 - To select several items: click N, then click M cmd for each other one (click M shift takes the range).
 - Finder, items into a new folder: select them ; menu "File > New Folder with Selection" ; type "Name" ; key return. Into a folder that exists: select them, key cmd+c, dclick the folder, key cmd+alt+v.
-- To format text, select and change it in one reply, then save: key cmd+up ; key shift+down ; key cmd+b ; key cmd+plus ; key cmd+s.
+- To format text, select it by naming it and change it in one reply, then save: select "Launch notes" ; key cmd+b ; menu "Format > Font > Bigger" ; key cmd+s.
 - The macOS version is under menu "Apple > About This Mac".
 - Start or switch to an app with open "Name": never Spotlight, Launchpad or the Dock. cmd+n makes a new document or window, cmd+w closes one.
 - In text, cmd+down jumps to the end of the document and cmd+up to the start; cmd+right and cmd+left only reach the ends of the current line.

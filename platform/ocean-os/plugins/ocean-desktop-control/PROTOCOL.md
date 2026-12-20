@@ -77,7 +77,7 @@ These hold no matter what a client asks. A client cannot switch them off.
    a call queued behind a long `drag` or `type` can take longer in total.
 7. **No answering the system.** While a macOS system prompt is on screen
    (a password, permission or security dialog) every acting method (`move
-   click drag scroll key type ax_press menu_press ax_set_value ax_focus activate
+   click drag scroll key type ax_press menu_press ax_set_value ax_focus ax_select_text activate
    open`)
    fails with `system_prompt` and posts nothing; an action under way stops
    (`preempted: true, reason: "system_prompt"`). Only the person answers the
@@ -273,6 +273,14 @@ target_mismatch`. When several rules refuse at once the error is, in order:
   element after the request (its own AXFocused, or the app's focused element
   is it or a direct child). An app can accept the request and leave the
   keyboard where it was; a caller must not send keys on `focused: false`.
+- `ax_select_text {id, text, occurrence?}` → `{selected, matches, focused}`.
+  Selects that text in a text field or text area. The search runs in the
+  helper over the element's whole value (a snapshot shows only the first
+  500 characters): the exact text first, and ignoring case only if the
+  exact text is absent. It selects nothing unless the text is there once or
+  `occurrence` (1-based) says which: `no_match`, `ambiguous` (the message
+  says how many times), `secure_input` for a secure field. `selected` is
+  the selection read back; `focused` as for `ax_focus`.
 - `activate {bundle_id | pid}` → `{ok, frontmost}`
 - `open {path | url | bundle_id | app}`. `app` (also accepted as `name`) is an
   application name such as `"TextEdit"`, looked up in the standard

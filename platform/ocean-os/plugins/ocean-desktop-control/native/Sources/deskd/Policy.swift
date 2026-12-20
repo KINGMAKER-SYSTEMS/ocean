@@ -464,6 +464,27 @@ enum OpenPolicy {
 
 // MARK: - Menu commands (menus, menu_press)
 
+/// Finding named text in a field's value (pure). Ranges are in UTF-16 units,
+/// as accessibility text ranges are. Exact first; if the text is not there,
+/// ignoring case.
+enum TextFind {
+    static func ranges(of want: String, in full: String, limit: Int = 50) -> [NSRange] {
+        let ns = full as NSString
+        for opts in [NSString.CompareOptions(), NSString.CompareOptions.caseInsensitive] {
+            var out: [NSRange] = []
+            var from = 0
+            while from < ns.length && out.count < limit {
+                let r = ns.range(of: want, options: opts, range: NSRange(location: from, length: ns.length - from))
+                if r.location == NSNotFound { break }
+                out.append(r)
+                from = r.location + max(1, r.length)
+            }
+            if !out.isEmpty { return out }
+        }
+        return []
+    }
+}
+
 enum MenuPolicy {
     enum Match: Equatable {
         case one(Int)

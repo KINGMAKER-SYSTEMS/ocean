@@ -2,7 +2,8 @@
 import time
 import unittest
 
-from pilot.actions import InvalidAction, normalise_combo, parse_reply, validate, why_not_a_command
+from pilot.actions import (InvalidAction, normalise_combo, parse_command_line, parse_reply, validate,
+                           why_not_a_command)
 from pilot.menus import resolve, split_path, top_titles
 from pilot.observe import Observation
 from pilot.risk import classify
@@ -393,6 +394,77 @@ class Typing(unittest.TestCase):
         r = h.pilot.say("note the version in the editor")
         h.wait_done(r["task_id"], timeout=20)
         self.assertIn("The version shown here is 26.5.2.", last_user_text(h.model.requests[1]["body"]))
+
+
+class SelectText(unittest.TestCase):
+    """`select "text"`: the planner names the text, the helper finds it."""
+
+    DOC = "Launch notes\nThe colour is final.\nColour tokens come next."
+
+    def tearDown(self):
+        h = getattr(self, "h", None)
+        if h is not None:
+            h.close()
+
+    def _run(self, first, goal="make the title bold"):
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            return chunks(first if n == 1 else 'done "ok"')
+        self.h = h = Harness(rule)
+        h.fake("_fake.config", {"editor_text": self.DOC})
+        h.fake("_fake.front", {"app": "Editor", "focus": "text"})
+        r = h.pilot.say(goal)
+        return h, h.wait_done(r["task_id"], timeout=20)
+
+    def test_spellings(self):
+        ok = lambda line: parse_command_line(line)
+        self.assertEqual(ok('select "Launch notes"'), [{"do": "select", "text": "Launch notes"}])
+        self.assertEqual(ok('select 3 "Launch notes"'), [{"do": "select", "target": 3, "text": "Launch notes"}])
+        self.assertEqual(ok('highlight "a b" ; key cmd+b')[0], {"do": "select", "text": "a b"})
+        for prose in ("select all", "Select the title first", 'select ""', "select 3"):
+            with self.assertRaises(InvalidAction, msg=prose):
+                ok(prose)
+        self.assertIn("select needs the exact text", why_not_a_command("select the title"))
+        self.assertIn('select "the exact text"', why_not_a_command("click 1 1 1 100"))
+
+    def test_select_then_format_in_one_reply(self):
+        h, done = self._run('select "Launch notes" ; key cmd+b')
+        self.assertTrue(done["ok"], done)
+        w = h.world()
+        self.assertEqual(w["bold"], ["Launch notes"])
+        self.assertEqual(w["editor_text"], self.DOC)                  # nothing was typed over
+        self.assertEqual([e for e in h.events if e.get("event") == "review"], [])
+        self.assertIn('[selected text: "Launch notes"]', last_user_text(h.model.requests[1]["body"]))
+
+    def test_select_then_type_replaces_only_that_text(self):
+        h, done = self._run('select "The colour is final." ; type "Colours are settled."', "fix that sentence")
+        self.assertTrue(done["ok"], done)
+        self.assertEqual(h.world()["editor_text"], "Launch notes\nColours are settled.\nColour tokens come next.")
+
+    def test_text_that_is_not_there_selects_nothing_and_says_so(self):
+        h, _ = self._run('select "Launch plan" ; key cmd+b')
+        w = h.world()
+        self.assertEqual((w["selection"], w["bold"]), (None, []))
+        self.assertIn("that text is not in the field", last_user_text(h.model.requests[1]["body"]))
+
+    def test_text_that_is_there_twice_selects_nothing_and_says_so(self):
+        h, _ = self._run('select "olour" ; key delete', "tidy the spelling")
+        w = h.world()
+        self.assertEqual((w["selection"], w["editor_text"]), (None, self.DOC))
+        self.assertIn("there 2 times", last_user_text(h.model.requests[1]["body"]))
+
+    def test_the_same_unreadable_reply_twice_is_named_as_a_repeat(self):
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            return chunks("click 1 1 1 100" if n <= 2 else 'done "ok"')
+        self.h = h = Harness(rule)
+        h.fake("_fake.front", {"app": "Editor", "focus": "text"})
+        r = h.pilot.say("make the title bold")
+        h.wait_done(r["task_id"], timeout=20)
+        second, third = (last_user_text(h.model.requests[i]["body"]) for i in (1, 2))
+        self.assertIn("takes one element number", second)
+        self.assertNotIn("You sent exactly that before", second)
+        self.assertIn("You sent exactly that before", third)
 
 
 if __name__ == "__main__":

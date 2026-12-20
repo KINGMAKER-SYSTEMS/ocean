@@ -45,7 +45,7 @@ def event(_name, **kw):
 
 
 INPUT = {"move", "click", "drag", "scroll", "key", "type", "ax_press", "menu_press", "ax_set_value",
-         "ax_focus", "activate", "open"}
+         "ax_focus", "ax_select_text", "activate", "open"}
 
 FILES = [("notes.txt", 3), ("video.mov", 800000), ("photo.jpg", 12000), ("archive.zip", 150000),
          ("report.pdf", 4200), ("draft.docx", 90)]
@@ -81,6 +81,8 @@ class Desktop(object):
         # toolbar field does), "dead" neither, "legacy" a helper that does not
         # say and does not move it.
         self.size = {"shown": False, "value": "12", "sel": False, "committed": None, "focus": "ax"}
+        self.selection = None     # the text selected in the Editor's document
+        self.bold = []            # stretches of the Editor's document made bold
         self.focus_later = None   # (monotonic, key): a field that takes the keyboard a moment after a command
         self.slow_panel = 0.0     # seconds the Save panel takes to give its name field the keyboard
         self.mail = {"to": "", "subject": "", "body": "", "sent": False}
@@ -142,6 +144,8 @@ class Desktop(object):
         elif app == "Editor":
             add("text", "AXTextArea", None, value=self.editor_text, desc="document body",
                 actions=(), w=600, h=300)
+            if self.selection:
+                els[-1]["selection"] = self.selection
             y += 280
             add("save", "AXButton", "Save")
             if self.panel is not None:
@@ -279,6 +283,9 @@ class Desktop(object):
                 elif combo in ("return", "enter"):
                     self.size["committed"] = self.size["value"]
                 return
+            if p is None and self.focus == "text" and combo == "cmd+b" and self.selection:
+                self.bold.append(self.selection)
+                return
             if p is None and self.focus == "text" and combo in ("return", "enter"):
                 self.editor_text += "\n"      # as in any editor: Return goes into the text
                 self.saved = False
@@ -359,6 +366,10 @@ class Desktop(object):
             return
         if self.front == "Login" and f == "password":
             raise Err("secure_input", "secure event input is on")
+        if self.front == "Editor" and f == "text" and self.selection and self.panel is None:
+            self.editor_text = self.editor_text.replace(self.selection, text, 1)   # typing replaces the selection
+            self.selection, self.saved = None, False
+            return
         if self.front == "Editor" and f == "size":
             self.size["value"] = text if self.size["sel"] else self.size["value"] + text
             self.size["sel"] = False
@@ -419,6 +430,7 @@ class Desktop(object):
                 "editor_text": self.editor_text, "saved": self.saved, "saved_to": self.saved_to,
                 "panel": self.panel, "opened": self.opened, "mail": self.mail,
                 "menu_pressed": self.menu_pressed, "size": self.size,
+                "selection": self.selection, "bold": self.bold,
                 "login": {"user": self.login["user"], "signed_in": self.login["signed_in"],
                           "password_set": bool(self.login["password"])},
                 "chat": self.chat, "erased": self.erased,
@@ -602,6 +614,8 @@ def handle(method, p):
             D.size.update(p["size"])
         if "slow_panel_ms" in p:
             D.slow_panel = p["slow_panel_ms"] / 1000.0
+        if "editor_text" in p:
+            D.editor_text = p["editor_text"]
         return {"ok": True}
     if method == "_fake.front":
         D.front = p["app"]
@@ -642,6 +656,21 @@ def do_input(method, p):
         if not e.get("enabled", True):
             raise Err("bad_request", "element is disabled")
         D.press(e["key"])
+    elif method == "ax_select_text":
+        e = D.element_by_id(p["id"])
+        if e.get("secure"):
+            raise Err("secure_input", "refusing to read a secure text field")
+        want = p.get("text") or ""
+        full = D.editor_text if (D.front == "Editor" and e["key"] == "text") else str(e.get("value") or "")
+        n = full.count(want) if want else 0
+        if n == 0:
+            raise Err("no_match", "that text is not in the field")
+        if n > 1 and not p.get("occurrence"):
+            raise Err("ambiguous", "that text is there %d times; give more of the words around it" % n)
+        D.focus = e["key"]
+        if D.front == "Editor" and e["key"] == "text":
+            D.selection = want
+        return {"ok": True, "selected": True, "matches": n, "focused": True}
     elif method == "ax_focus":
         e = D.element_by_id(p["id"])
         if e["key"] == "size" and D.size["focus"] == "legacy":

@@ -656,6 +656,44 @@ enum AX {
         }
     }
 
+    /// Select a stretch of text in a text field or text area by naming it.
+    /// The search runs here, over the element's whole value, so a caller
+    /// never needs more of the text than a snapshot already shows. Selects
+    /// nothing unless the text is there exactly once (or `occurrence` says
+    /// which), and reads the selection back.
+    static func selectText(_ p: Params) throws -> JSON {
+        let el = try lookup(p)
+        guard let want = try p.string("text"), !want.isEmpty, want.count <= 500 else {
+            throw badRequest("'text' must be 1 to 500 characters")
+        }
+        if let r = read(el), isSecure(r) { throw WireError("secure_input", "refusing to read a secure text field") }
+        guard let full = attr(el, kAXValueAttribute) as? String else {
+            throw WireError("bad_request", "that element has no text to select in")
+        }
+        let ranges = TextFind.ranges(of: want, in: full)
+        guard !ranges.isEmpty else { throw WireError("no_match", "that text is not in the field") }
+        let occ = try p.int("occurrence")
+        if ranges.count > 1 && occ == nil {
+            throw WireError("ambiguous", "that text is there \(ranges.count) times; give more of the words around it")
+        }
+        let k = (occ ?? 1) - 1
+        guard k >= 0 && k < ranges.count else { throw badRequest("occurrence is out of range (1 to \(ranges.count))") }
+        var range = CFRange(location: ranges[k].location, length: ranges[k].length)
+        guard let axv = AXValueCreate(.cfRange, &range) else { throw WireError("bad_request", "could not build the range") }
+        return try InputGate.shared.run(.ax) { ctx in
+            try InputGate.shared.checkpoint(ctx)
+            _ = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            let err = AXUIElementSetAttributeValue(el, kAXSelectedTextRangeAttribute as CFString, axv)
+            guard err == .success else { throw WireError("bad_request", "setting the selection failed (\(err.rawValue))") }
+            var took = false
+            for i in 0..<6 {
+                if let s = attr(el, kAXSelectedTextAttribute) as? String, (s as NSString).length == ranges[k].length { took = true; break }
+                if i < 5 { usleep(15_000) }
+            }
+            return ["selected": took, "matches": ranges.count, "focused": hasKeyboard(el)]
+        }
+    }
+
     /// Whether `el` holds the keyboard: its own AXFocused, or the app's
     /// focused element is `el` or a direct child of it (a field's editor).
     static func hasKeyboard(_ el: AXUIElement) -> Bool {

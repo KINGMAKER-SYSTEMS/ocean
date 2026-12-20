@@ -103,6 +103,7 @@ class Task(object):
         self.seeded = False        # other apps' window locations noted once, before the first look
         self.instant = None        # rule name, once the request was answered without the planner
         self.invalid = 0
+        self.last_invalid = None   # type: Optional[str]   # the last reply that had no command, to spot it sent again
         self.said = []             # type: List[str]   # the planner's own remarks, carried as its working memory
         self.acted = []            # type: List[Tuple[str, str]]   # each action that ran: its key, and the screen it was chosen on
         self.repeat_warned = 0
@@ -1100,9 +1101,16 @@ class Pilot(object):
                             except InvalidAction as e:
                                 task.invalid += 1
                                 why = why_not_a_command(val)
+                                again = task.last_invalid == val.strip()
+                                task.last_invalid = val.strip()
+                                if again:
+                                    task.think_next = True   # the same words at temperature 0: change the question
                                 task.notes.append(
                                     ("Your last reply had no command I can run: %s. " % why if why else
-                                     "Your last reply had no command. ") + "Reply with the command line only.")
+                                     "Your last reply had no command. ") +
+                                    ("You sent exactly that before. It will never run: use a different command "
+                                     "from the list in your instructions. " if again else "") +
+                                    "Reply with the command line only.")
                                 self.journal.write(task.id, "model_reply", {
                                     **call.stats(), "invalid": str(e), "raw": val[:500]})
                     while pending and not stop_batch and not end:

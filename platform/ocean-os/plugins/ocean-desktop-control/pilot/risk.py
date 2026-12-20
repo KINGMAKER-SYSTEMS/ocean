@@ -870,6 +870,10 @@ def classify(a, cand: Optional[Candidate], ob: Optional[Observation]) -> Verdict
     focused = ob.focused() if ob is not None else None
     if do in ("done", "ask", "wait"):
         return _model_raise(v, a)
+    if do == "select":
+        # Selecting text changes nothing. What is done with the selection
+        # (type over it, delete, a menu command) is rated when it is sent.
+        return _model_raise(v, a)
     if do == "menu":
         # A menu command is a press on that menu item, rated by its real
         # title: the loop resolved the path against the app's menu bar, and

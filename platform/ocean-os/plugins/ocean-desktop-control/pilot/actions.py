@@ -12,9 +12,9 @@ from typing import Any, Dict, List, Optional, Tuple
 from .deskd_client import NotFound, BadRequest, NotPermitted
 from .observe import Candidate, Observation, one_line
 
-KINDS = ("press", "click", "double_click", "right_click", "type", "key", "scroll", "drag",
+KINDS = ("press", "click", "double_click", "right_click", "type", "select", "key", "scroll", "drag",
          "open", "activate", "menu", "wait", "done", "ask")
-INPUT_KINDS = frozenset(["press", "click", "double_click", "right_click", "type", "key",
+INPUT_KINDS = frozenset(["press", "click", "double_click", "right_click", "type", "select", "key",
                          "scroll", "drag", "open", "activate", "menu"])
 ALIASES = {"tap": "click", "left_click": "click", "doubleclick": "double_click",
            "double": "double_click", "rightclick": "right_click", "hotkey": "key",
@@ -84,6 +84,8 @@ class Action(object):
             t = " @%d,%d" % (self.point[0], self.point[1])
         if self.do == "type":
             return "type%s %s" % (t, json.dumps(redact_text(self.text or "", 40)))
+        if self.do == "select":
+            return "select%s %s" % (t, json.dumps(redact_text(self.text or "", 40)))
         if self.do == "key":
             return "key %s" % self.combo
         if self.do in ("open", "activate"):
@@ -205,6 +207,8 @@ _CMD_WORDS = {"press": "press", "click": "click", "dclick": "double_click",
               "activate": "activate", "wait": "wait", "done": "done", "ask": "ask",
               # a menu-bar command by name; the loop finds the real item first
               "menu": "menu",
+              # text in a field by naming it; the helper finds it and selects it
+              "select": "select", "select_text": "select", "highlight": "select",
               # expanded by the loop into the go-to-folder keys before anything runs
               "goto": "goto", "go_to": "goto"}
 _RISK_MARK = {"!high": "high", "!medium": "medium", "!low": "low"}
@@ -341,7 +345,8 @@ def _one_command(toks: List[Tuple[str, Any]]) -> Dict[str, Any]:
     elif do in ("press", "click", "double_click", "right_click"):
         k = target_from(0)
         if k == 0 or k != len(args):
-            raise InvalidAction("%s needs an element number" % word)
+            raise InvalidAction('%s takes one element number, like %s 12 (to select text: select "the exact text")'
+                                % (word, word))
     elif do == "type":
         k = 0
         if args and ints[0] is not None and len(args) >= 2:
@@ -350,6 +355,14 @@ def _one_command(toks: List[Tuple[str, Any]]) -> Dict[str, Any]:
         # `type N ""` clears field N; a bare `type ""` does nothing and is rejected
         if len(args) != k + 1 or args[k][0] != "s" or (args[k][1] == "" and k == 0):
             raise InvalidAction("type needs quoted text")
+        raw["text"] = args[k][1]
+    elif do == "select":
+        k = 0
+        if args and ints[0] is not None and len(args) >= 2:
+            raw["target"] = ints[0]
+            k = 1
+        if len(args) != k + 1 or args[k][0] != "s" or not args[k][1].strip():
+            raise InvalidAction('select needs the exact text in quotes: select "Launch notes"')
         raw["text"] = args[k][1]
     elif do == "menu":
         from .menus import split_path
@@ -605,7 +618,10 @@ def validate(raw: Dict[str, Any], ob: Observation) -> Action:
     if not isinstance(do, str):
         raise InvalidAction("missing 'do'")
     do = do.strip().lower()
-    do = ALIASES.get(do, do)
+    # `select` with text names text to select; without it, it is the old
+    # word some planners use for a click on an element.
+    if not (do == "select" and isinstance(raw.get("text"), str)):
+        do = ALIASES.get(do, do)
     if do == "_rejected":
         raise InvalidAction("%s (%s)" % (raw.get("text") or "that command", raw.get("why") or "not a command"))
     if do not in KINDS:
@@ -650,6 +666,22 @@ def validate(raw: Dict[str, Any], ob: Observation) -> Action:
     elif do in ("press", "click", "double_click", "right_click"):
         if a.target is None and a.point is None:
             raise InvalidAction("%s needs a target" % do)
+    elif do == "select":
+        t = raw.get("text")
+        if not isinstance(t, str) or not t.strip() or len(t) > 500 or a.point is not None:
+            raise InvalidAction('select needs the exact text in quotes, up to 500 characters')
+        a.text = t
+        if a.target is None:
+            # the field with the keyboard, or the one text area there is
+            f = ob.focused()
+            areas = [c for c in ob.candidates if c.role == "AXTextArea" and not c.secure]
+            pick = f if (f is not None and f.is_text and not f.secure) else (areas[0] if len(areas) == 1 else None)
+            if pick is None:
+                raise InvalidAction('select needs a text field: select N "the exact text"')
+            a.target = pick.idx
+        c = ob.by_idx[a.target]
+        if not c.is_text or c.secure:
+            raise InvalidAction("select works in a text field or document, not on element %d" % a.target)
     elif do == "type":
         t = raw.get("text", raw.get("content"))
         if not isinstance(t, str) or (t == "" and a.target is None):
@@ -872,6 +904,13 @@ def execute(a: Action, g: Grounded, client, guard, ob: Observation) -> Dict[str,
         else:
             res = send("type", {"text": a.text})
             via = "key"
+    elif a.do == "select":
+        # The helper finds the text in the field's whole value and selects it,
+        # or selects nothing and says why (not there, there several times).
+        res = send("ax_select_text", {"id": c.id, "text": a.text})
+        if isinstance(res, dict) and res.get("selected") is False:
+            raise BadRequest("the app did not take the selection", "select_failed")
+        via = "ax"
     elif a.do == "menu":
         # The loop resolved the path against the app's menu bar and the gate
         # rated the real title; `exact` makes the helper press that item or

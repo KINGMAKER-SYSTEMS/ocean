@@ -163,6 +163,7 @@ final class Router {
         case "menu_press": return try Menus.press(p)
         case "ax_set_value": return try AX.setValue(p)
         case "ax_focus": return try AX.focus(p)
+        case "ax_select_text": return try AX.selectText(p)
         case "activate": return try Apps.activate(p)
         case "open": return try Apps.open(p)
 

@@ -376,6 +376,14 @@ enum SelfTest {
     private static func menuMatch() {
         typealias M = MenuPolicy.Match
         let file = ["New Finder Window", "New Folder", "Open", "Compress \"Logs\"", "Move to Trash", "Get Info…", "Duplicate"]
+        let doc = "Launch notes\nThe colour is final. Colour tokens next.\nLaunch review \u{1F680} soon"
+        check(TextFind.ranges(of: "Launch notes", in: doc) == [NSRange(location: 0, length: 12)], "text: found once")
+        check(TextFind.ranges(of: "Launch", in: doc).count == 2, "text: every exact match")
+        check(TextFind.ranges(of: "colour", in: doc) == [NSRange(location: 17, length: 6)], "text: exact case wins over the other spelling")
+        check(TextFind.ranges(of: "COLOUR", in: doc).count == 2, "text: ignoring case only when the exact text is absent")
+        check(TextFind.ranges(of: "soon", in: doc) == [NSRange(location: 71, length: 4)], "text: ranges count UTF-16 units past an emoji")
+        check(TextFind.ranges(of: "absent", in: doc).isEmpty, "text: not there")
+        check(TextFind.ranges(of: "aa", in: "aaaa").count == 2, "text: matches do not overlap")
         check(MenuPolicy.match(want: "New Folder", titles: file, last: true) == M.one(1), "menu: exact")
         check(MenuPolicy.match(want: "new folder", titles: file, last: true) == M.one(1), "menu: case-insensitive")
         check(MenuPolicy.match(want: "  Duplicate ", titles: file, last: true) == M.one(6), "menu: surrounding whitespace")
