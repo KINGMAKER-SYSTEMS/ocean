@@ -1141,4 +1141,25 @@ mod tests {
             "a write that loses to revocation must leave no profile row"
         );
     }
+
+    #[test]
+    fn tool_ref_kind_parse_round_trips_as_str_and_serde() {
+        for kind in [ToolRefKind::Mcp, ToolRefKind::Plugin, ToolRefKind::Builtin] {
+            assert_eq!(ToolRefKind::parse(kind.as_str()), Some(kind));
+            assert_eq!(
+                serde_json::to_string(&kind).unwrap(),
+                format!("\"{}\"", kind.as_str())
+            );
+        }
+        assert_eq!(ToolRefKind::parse("mcp"), Some(ToolRefKind::Mcp));
+        assert_eq!(ToolRefKind::parse("plugin"), Some(ToolRefKind::Plugin));
+        assert_eq!(ToolRefKind::parse("builtin"), Some(ToolRefKind::Builtin));
+    }
+
+    #[test]
+    fn tool_ref_kind_parse_rejects_unknown_input() {
+        for raw in ["MCP", "", " mcp", "tool"] {
+            assert_eq!(ToolRefKind::parse(raw), None, "{raw:?} must be rejected");
+        }
+    }
 }

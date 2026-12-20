@@ -1171,4 +1171,98 @@ mod tests {
         assert!(!is_markdown("txt"));
         assert!(!is_markdown("rs"));
     }
+
+    #[test]
+    fn crumb_is_no_file_then_the_root_relative_path() {
+        let root = std::env::temp_dir().join(format!("ocean-editor-crumb-{}", std::process::id()));
+        let mut editor = EditorComponent::new(root.clone());
+        assert_eq!(editor.crumb(), "no file");
+
+        // A file under the root crumbs to its root-relative path.
+        editor.open(root.join("docs").join("guide.md"));
+        assert_eq!(
+            editor.crumb(),
+            PathBuf::from("docs").join("guide.md").display().to_string()
+        );
+
+        // A file from outside the root keeps its full path.
+        let outside = std::env::temp_dir()
+            .join(format!("ocean-editor-crumb-out-{}", std::process::id()))
+            .join("loose.rs");
+        editor.open(outside.clone());
+        assert_eq!(editor.crumb(), outside.display().to_string());
+    }
+
+    #[test]
+    fn row_mappers_return_none_without_tabs() {
+        let editor = EditorComponent::new(PathBuf::from("."));
+        assert_eq!(editor.selection_row_for_screen(0), None);
+        assert_eq!(editor.selection_row_for_screen(7), None);
+        assert_eq!(editor.nearest_selection_row(0), None);
+        assert_eq!(editor.nearest_selection_row(7), None);
+    }
+
+    /// A committed tab with the cursor deep in a long file, painted full-frame,
+    /// so `selection_body`/`selection_top` come from the real draw path.
+    fn drawn_scrolled_editor() -> EditorComponent {
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let mut editor = focused_editor("missing.rs");
+        editor.handle_key(press(KeyCode::Enter, KeyModifiers::NONE));
+        let tab = &mut editor.tabs[0];
+        tab.lines = (0..60).map(|i| format!("line {i}")).collect();
+        tab.highlighted.resize(tab.lines.len(), Vec::new());
+        tab.cursor_row = 40;
+
+        let backend = TestBackend::new(72, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| editor.draw(frame, frame.area()))
+            .unwrap();
+        editor
+    }
+
+    #[test]
+    fn selection_row_for_screen_maps_only_rows_inside_the_body() {
+        let editor = drawn_scrolled_editor();
+        let body = editor.selection_body;
+        let top = editor.selection_top;
+        assert!(body.y > 0 && body.height >= 2, "no painted body: {body:?}");
+        assert!(top > 0, "a deep cursor must scroll the body: {top}");
+
+        // In-body rows map onto the stable row stream starting at selection_top.
+        assert_eq!(editor.selection_row_for_screen(body.y), Some(top));
+        assert_eq!(editor.selection_row_for_screen(body.y + 2), Some(top + 2));
+        assert_eq!(
+            editor.selection_row_for_screen(body.bottom() - 1),
+            Some(top + usize::from(body.height - 1))
+        );
+        // Panel chrome above and below the body is not a content row.
+        assert_eq!(editor.selection_row_for_screen(body.y - 1), None);
+        assert_eq!(editor.selection_row_for_screen(body.bottom()), None);
+    }
+
+    #[test]
+    fn nearest_selection_row_clamps_chrome_rows_to_the_body_edges() {
+        let editor = drawn_scrolled_editor();
+        let body = editor.selection_body;
+        let top = editor.selection_top;
+        assert!(body.y > 0 && body.height >= 2, "no painted body: {body:?}");
+        assert!(top > 0, "a deep cursor must scroll the body: {top}");
+
+        // In-body drags keep the same stable rows as selection_row_for_screen.
+        assert_eq!(editor.nearest_selection_row(body.y), Some(top));
+        assert_eq!(editor.nearest_selection_row(body.y + 3), Some(top + 3));
+        // Chrome-edge drags saturate to the first/last painted content row.
+        assert_eq!(editor.nearest_selection_row(0), Some(top));
+        assert_eq!(editor.nearest_selection_row(body.y - 1), Some(top));
+        assert_eq!(
+            editor.nearest_selection_row(body.bottom()),
+            Some(top + usize::from(body.height - 1))
+        );
+        assert_eq!(
+            editor.nearest_selection_row(u16::MAX),
+            Some(top + usize::from(body.height - 1))
+        );
+    }
 }
