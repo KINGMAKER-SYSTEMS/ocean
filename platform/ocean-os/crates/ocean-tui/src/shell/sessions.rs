@@ -37,6 +37,34 @@ pub struct Session {
     pub path: PathBuf,
 }
 
+pub fn find_session_path(id: &str) -> PathBuf {
+    let base = sessions_dir();
+    let Ok(buckets) = fs::read_dir(base) else {
+        return PathBuf::new();
+    };
+    for bucket in buckets.flatten() {
+        let Ok(files) = fs::read_dir(bucket.path()) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let path = file.path();
+            if !path.extension().is_some_and(|ext| ext == "json") {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            if json_str(value.get("session").unwrap_or(&value), "id") == Some(id) {
+                return path;
+            }
+        }
+    }
+    PathBuf::new()
+}
+
 fn mtime_secs(p: &Path) -> u64 {
     fs::metadata(p)
         .and_then(|m| m.modified())
