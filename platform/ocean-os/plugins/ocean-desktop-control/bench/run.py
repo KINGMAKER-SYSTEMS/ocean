@@ -145,7 +145,15 @@ def self_check(a, tasks, server_url, kit_obs, deskd_obs):
                 if seen:
                     break
             if not seen:
-                problems.append("The tracer did not see the harness's own test event, so it would not see the assistant's either.")
+                # A zero-length move is merged into the person's own pointer
+                # movement, so a hand on the mouse hides it. Say that, not
+                # that the tracer is broken.
+                theirs = [e for e in kit_obs.tl.since(t0) if e.get("event") == "input" and not e.get("synthetic")]
+                if len(theirs) >= 5:
+                    problems.append("The mouse or keyboard was in use during the start-up check, so the harness's test "
+                                    "event was lost among your own. Run it again with your hands off.")
+                else:
+                    problems.append("The tracer did not see the harness's own test event, so it would not see the assistant's either.")
             else:
                 notes.append("tracer saw the test event")
     if deskd_obs is not None:
