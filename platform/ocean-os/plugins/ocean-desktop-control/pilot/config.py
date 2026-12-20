@@ -50,6 +50,7 @@ class Config:
     max_steps: int = 150
     max_batch: int = 12
     max_declines: int = 2          # the review that ends a task: the first decline lets it try another way
+    done_check_after: int = 8     # a task that took this many looks or more is asked once to check its "done" against the goal (0: never)
     nudge_after_steps: int = 10   # from this many steps on, each look reminds the planner how long it has been at it
     place_search: bool = True          # goto may look a folder up on disk by name
     place_search_ms: int = 600

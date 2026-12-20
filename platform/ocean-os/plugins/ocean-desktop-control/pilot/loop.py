@@ -186,6 +186,7 @@ class Task(object):
         self.invalid = 0
         self.last_invalid = None   # type: Optional[str]   # the last reply that had no command, to spot it sent again
         self.unread_reply = None   # type: Optional[str]   # a reply with no command, shown back once so it can be put right
+        self.done_checked = False  # a long task's "done" is checked against the goal once
         self.said = []             # type: List[str]   # the planner's own remarks, carried as its working memory
         self.acted = []            # type: List[Tuple[str, str]]   # each action that ran: its key, and the screen it was chosen on
         self.repeat_warned = 0
@@ -1715,6 +1716,22 @@ class Pilot(object):
             return None
         return self._keep_commands(app, listing)
 
+    def _check_done(self, task: Task, a: Action) -> bool:
+        """A long task that says it is finished is asked once, with time to
+        think, to match each part of the goal to what the screen shows.
+        Replayed on real endings, the planner then confirms a finished task
+        and goes to look at an unfinished one; asked without time to think
+        it does neither. True when the check was started: the done waits."""
+        n = self.cfg.done_check_after
+        if not n or task.done_checked or task.cycles < n:     # looks, not key presses: one long reply is not a long task
+            return False
+        task.done_checked = True
+        task.think_next = True
+        task.unread_reply = "done \"%s\"" % one_line(a.summary or "", 400).replace('"', "'")
+        task.notes.append(prompts.DONE_CHECK)
+        self.journal.write(task.id, "done_check", {"summary": one_line(a.summary, 200), "steps": task.steps})
+        return True
+
     def _guide(self, task: Task, ob: Observation) -> None:
         """Ask the help book of the app in front about this goal, once per
         app per task, off the loop's thread: the first reply never waits for
@@ -1985,6 +2002,8 @@ class Pilot(object):
             return "stop"
         task.invalid = 0
         if a.do == "done":
+            if self._check_done(task, a):
+                return "stop"
             if task.plan:
                 self._overlay("overlay.plan", steps=[{"text": p, "state": "done"} for p in task.plan])
             self._finish(task, True, a.summary or "Done.", "done")

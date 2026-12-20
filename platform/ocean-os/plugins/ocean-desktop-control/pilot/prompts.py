@@ -69,6 +69,12 @@ key cmd+space ; type "disk util"
 key cmd+n ; type "Milk and eggs." ; key cmd+s ; type "Shopping" ; goto "Lists" ; key return"""
 
 
+DONE_CHECK = ("Before this is finished: go through the goal part by part. For each part, name what in this look's element "
+              "list, or in \"What changed\", shows it is finished. If every part is shown finished, send the same done line "
+              "again. If a part is not shown finished, or you cannot tell from this look, do not send done: send the "
+              "commands for that part, or to look at it, instead.")
+
+
 MERGE_SYSTEM = """An assistant is carrying out a goal on the user's computer. While it works the user says something new. Decide whether the new words correct or refine the current goal ("merge") or start a different task ("replace"). Reply with one JSON object only:
 {"mode":"merge"|"replace","goal":"<the complete goal to pursue from now on>"}"""
 

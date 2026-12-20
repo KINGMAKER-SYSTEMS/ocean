@@ -1440,3 +1440,45 @@ class WorkingMemory(unittest.TestCase):
         seen = last_user_text(h.model.requests[9]["body"])
         for n in range(1, 10):
             self.assertIn("File %d mentions Larkspur." % n, seen)
+
+
+class DoneIsChecked(unittest.TestCase):
+    def tearDown(self):
+        self.h.close()
+
+    def run_task(self, steps, after, **cfg):
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            if n <= steps:
+                return chunks("key %s" % "abcdefghijkl"[n - 1])
+            if n == steps + 1:
+                return chunks('done "all of it"')
+            later = after if isinstance(after, list) else [after]
+            return chunks(later[min(n - steps - 2, len(later) - 1)])
+        self.h = h = Harness(rule, **cfg)
+        r = h.pilot.say("do the long thing")
+        h.wait_done(r["task_id"], timeout=20)
+        return h
+
+    def test_a_long_task_is_asked_once_to_match_done_to_the_goal(self):
+        h = self.run_task(8, 'done "all of it"')
+        check = h.model.requests[9]["body"]
+        self.assertIn("Before this is finished", last_user_text(check))
+        self.assertEqual([m["role"] for m in check["messages"]], ["system", "user", "assistant", "user"])
+        self.assertEqual(check["messages"][2]["content"], 'done "all of it"')
+        self.assertEqual(len(h.model.requests), 10)                    # the second done is taken
+        self.assertEqual([e["ok"] for e in h.events if e["event"] == "task_done"], [True])
+
+    def test_the_check_can_send_it_back_to_work(self):
+        h = self.run_task(8, ["key z", 'done "now it is"'])
+        # after the check it worked on (key z), and its next done is not checked again
+        self.assertEqual(len(h.model.requests), 11)
+        self.assertEqual(sum("Before this is finished" in last_user_text(q["body"]) for q in h.model.requests), 1)
+
+    def test_a_short_task_is_not_held_up(self):
+        h = self.run_task(3, 'done "all of it"')
+        self.assertEqual(len(h.model.requests), 4)
+
+    def test_it_can_be_turned_off(self):
+        h = self.run_task(8, 'done "all of it"', done_check_after=0)
+        self.assertEqual(len(h.model.requests), 9)
