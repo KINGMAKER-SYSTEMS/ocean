@@ -912,6 +912,15 @@ class AfterANo(unittest.TestCase):
         self.assertEqual(h.world()["trash"], [])
         self.assertEqual(len([e for e in h.events if e["event"] == "review"]), 1)
 
+    def test_sent_once_more_it_is_refused_unasked_and_the_task_gets_one_more_reply(self):
+        h, done = self._run([self.SEL, self.TRASH, self.TRASH, 'done "Left it where it was."'],
+                            "get rid of notes.txt", decide="deny")
+        self.assertTrue(done["ok"], done)                                # one slip does not end the task
+        self.assertEqual(h.world()["trash"], [])
+        self.assertEqual(len([e for e in h.events if e["event"] == "review"]), 1)   # the person is asked once
+        self.assertIn("The person said no to it and it will never run",
+                      last_user_text(h.model.requests[3]["body"]))
+
     def test_after_a_no_nothing_risky_runs_on_a_countdown(self):
         # a different risky step after the no: it would have run by itself when its
         # countdown ended; now it waits for a yes, gets none, and the task ends

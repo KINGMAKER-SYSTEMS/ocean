@@ -182,6 +182,9 @@ class Task(object):
         self.same = 0
         self.think_next = False    # let the model reason on the next plan call (stuck)
         self.thought = 0           # plan calls made with reasoning on
+        self.declined_again = 0    # times a step the person declined was sent again
+        self.outline = None        # type: Optional[List[str]]   # the plan thought through before the first step
+        self.planned = False       # that was tried (once per task, whatever came of it)
         self.keys = []             # type: List[str]  recent action keys, for the loop guard
         self.places = {}           # type: Dict[str, str]  "App window 'Title'" -> path
         self.goto_misses = 0       # goto commands in a row that found no such folder
@@ -866,6 +869,8 @@ class Pilot(object):
             t = self._new_task(goal, it["source"], it["turn_id"], it["t"])
             t.ack_ms = None
         else:
+            task.outline = None    # the plan was for the goal as it stood: the person's new words win
+            task.prefix_hash = None
             task.corrections.append(it["text"] if it["source"] != "agent"
                                     else "(from an Ocean agent, not the person) " + it["text"])
             task.goal = goal
@@ -1118,6 +1123,11 @@ class Pilot(object):
             if instant:
                 task.instant = instant[0]
                 self.journal.write(task.id, "instant", {"rule": instant[0], "line": instant[1]})
+        if not instant and not task.planned and task.cycles == 0 and self.cfg.plan_first and client is self.planner \
+                and len(task.goal.split()) >= self.cfg.plan_min_words and isinstance(messages[-1].get("content"), str):
+            task.planned = True
+            if self._plan_first(task, messages, epoch0) == "again":
+                return "again"
         note = task.notes[:]
         task.notes = []
         call = ModelCall()
@@ -1403,8 +1413,10 @@ class Pilot(object):
 
     def _messages(self, task: Task, ob: Observation):
         self._guide(task, ob)
+        self._finder_search_seen(task, ob)
         goal_text = prompts.goal_message(task.goal, task.corrections, task.context,
-                                         guides=list(task.guides.values()), manual=self.help is not None)
+                                         guides=list(task.guides.values()), manual=self.help is not None,
+                                         plan=task.outline)
         if task.prefix_hash is None:
             task.prefix_hash = hashlib.sha256((prompts.SYSTEM + goal_text).encode()).hexdigest()[:16]
             self.journal.write(task.id, "prompt_prefix", {"hash": task.prefix_hash,
@@ -1813,6 +1825,60 @@ class Pilot(object):
             return None
         return self._keep_commands(app, listing)
 
+    def _plan_first(self, task: Task, messages: List[Dict[str, Any]], epoch0: int) -> str:
+        """A goal of several parts is thought through once before the first step, with the
+        first look in hand: what is already there, the steps, and what done means. Taking
+        one step at a time without thought, the planner opened a blank document beside the
+        file it was asked to fill in, and reached for a shell to compare pictures; asked
+        for a plan first (3 to 6 s) it did neither. The plan joins the goal text for every
+        later look. The person's Stop or input cancels it like any reply. Returns "again"
+        when the task moved on while it thought, else "ok"."""
+        call = ModelCall()
+        with self._cv:
+            if self.epoch != epoch0:
+                return "again"
+            self._call = call
+        self._caption("Thinking it through.", "status", 8000)
+        t0 = time.monotonic()
+        timer = threading.Timer(self.cfg.plan_timeout_s, call.cancel)
+        timer.daemon = True
+        timer.start()
+        text, err = "", None
+        try:
+            ask = messages[:-1] + [{"role": "user", "content": messages[-1]["content"] + "\n\n" + prompts.PLAN_ASK}]
+            for _ in self.planner.stream(ask, call, self.cfg.plan_max_tokens,
+                                         {"reasoning_effort": self.cfg.plan_reasoning}):
+                pass
+            text = call.text or ""
+        except (ModelError, ModelCancelled, ModelTimeout, ModelUnavailable, OSError) as e:
+            err = one_line(e, 160) or type(e).__name__
+        finally:
+            timer.cancel()
+            with self._cv:
+                if self._call is call:
+                    self._call = None
+        lines = prompts.plan_lines(text) if not err else []
+        ms = round((time.monotonic() - t0) * 1000, 1)
+        self.journal.write(task.id, "plan", {"ok": bool(lines), "ms": ms, "error": err, "lines": len(lines),
+                                             "text": text[:2000]})
+        if self.epoch != epoch0:
+            return "again"
+        if len(lines) >= 2:
+            task.outline = lines
+            task.prefix_hash = None        # the goal text has changed: journal the new prefix
+            messages[1]["content"] = prompts.goal_message(
+                task.goal, task.corrections, task.context, guides=list(task.guides.values()),
+                manual=self.help is not None, plan=task.outline)
+            self.emit("outline", lines=[l.strip() for l in lines], ms=ms)
+            numbered = [l.strip()[:80] for l in lines if l.strip()[:1].isdigit()][:8]
+            if numbered and task.plan is None:
+                # the person sees what it means to do, as they do for a plan a reply carries
+                task.plan = numbered
+                steps = [{"text": t, "state": "todo"} for t in numbered]
+                self.emit("plan", steps=steps)
+                self._overlay("overlay.plan", steps=steps)
+        return "ok"
+
     def _side_ask(self, system: str, user: str, max_tokens: int) -> str:
         """One short question to the planner outside the task's own exchange."""
         text, _ = self.planner.complete_text([{"role": "system", "content": system},
@@ -1853,7 +1919,9 @@ class Pilot(object):
         and goes to look at an unfinished one; asked without time to think
         it does neither. True when the check was started: the done waits."""
         n = self.cfg.done_check_after
-        empty = task.steps == 0 and not (a.summary or "").strip()   # nothing done and nothing reported
+        # `done` with nothing said is not a report: one such reply ended a task whose own sentence
+        # said what it still had to do. It is checked against the goal like a long task's done.
+        empty = not (a.summary or "").strip()
         if not n or task.done_checked or (task.cycles < n and not empty):   # looks, not key presses: one long reply is not a long task
             return False
         task.done_checked = True
@@ -1957,7 +2025,21 @@ class Pilot(object):
         if again:
             task.invalid += 1
 
-    def _search_files(self, task: Task, cur: Observation, raw: Dict[str, Any]) -> None:
+    def _finder_search_seen(self, task: Task, ob: Observation) -> None:
+        """Finder is showing a search for some words: say what the disk has for them. Finder
+        answers from the Spotlight index, and with that off it lists nothing; a planner that
+        believes the empty list goes looking folder by folder, or for a shell."""
+        if (ob.app or {}).get("bundle_id") != "com.apple.finder":
+            return
+        for c in ob.candidates:
+            if c.role in ("AXSearchField", "AXTextField") and (c.label or "").strip().lower() == "search" \
+                    and isinstance(c.value, str) and len(c.value.strip()) >= 3 and not c.secure:
+                q = one_line(c.value.strip(), 120)
+                if "search %s" % q.lower() not in task.found:
+                    self._search_files(task, ob, {"query": q}, seen_in_finder=True)
+                return
+
+    def _search_files(self, task: Task, cur: Observation, raw: Dict[str, Any], seen_in_finder: bool = False) -> None:
         """`search "words"`: the files with those words in their name or text, read from
         the disk, as a note for the planner's next look. Finder and the search panel answer
         from the Spotlight index and find nothing by content where it is off. Looks under
@@ -1986,6 +2068,12 @@ class Pilot(object):
         for path, _, _ in res.hits[:12]:
             d = os.path.dirname(path)
             task.places.setdefault('folder "%s"' % os.path.basename(d), d)
+        if seen_in_finder:
+            if res.roots:
+                task.notes.append("Finder's own search answers from an index that can be off, so an empty or short "
+                                  "list there proves nothing. Read from the disk instead: " +
+                                  file_search.render(res, q, home))
+            return
         task.notes.append(file_search.render(res, q, home) +
                           (" You asked this before: act on it now." if again else ""))
         task.recent.append('search "%s" -> %d files' % (q[:60], len(res.hits)))
@@ -2365,8 +2453,15 @@ class Pilot(object):
             # the person already said no to exactly this: it is not put to them again
             self.emit("step", n=task.steps + 1, action=pub, target=target, risk=v.tier, ok=False,
                       error="declined (already)", ms=_ms(observe_ms, plan_ms, t_ground, 0, 0), via=g.via)
-            self._finish(task, False, "Not done: %s was declined." % (a.summary or desc), "interrupted")
-            return "end"
+            task.declined_again += 1
+            if task.declined_again >= 2:
+                self._finish(task, False, "Not done: %s was declined." % (a.summary or desc), "interrupted")
+                return "end"
+            task.think_next = True
+            task.notes.append("You sent %s again. The person said no to it and it will never run. Reach the goal "
+                              "another way, in the apps' own windows and menus; if there is none, say what could "
+                              "not be done with done." % desc)
+            return "stop"
         if v.tier == "medium" and task.declined:
             # once the person has said no in a task, nothing risky in it runs on a countdown
             v.raise_to("high", "a step was declined earlier in this task")
@@ -2404,6 +2499,7 @@ class Pilot(object):
                                   "with done." % (desc, "got no answer from the person" if via == "timeout" else
                                                   "was declined by the person"))
                 self.journal.write(task.id, "declined", {"action": desc, "n": task.declined})
+                task.think_next = True     # another way has to be found: worth a moment's thought
                 return "stop"
             # input during the review belonged to the person answering it
             with self._cv:

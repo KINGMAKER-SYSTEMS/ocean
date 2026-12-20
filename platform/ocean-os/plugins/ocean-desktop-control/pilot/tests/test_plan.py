@@ -1,0 +1,126 @@
+"""A goal of several parts is thought through once, before the first step; an empty `done` is
+not a report; Finder's search is answered from the disk; a declined step sent again gets one
+more reply."""
+import os
+import shutil
+import tempfile
+import unittest
+
+from pilot import prompts
+from pilot.loop import Task
+from pilot.observe import Candidate, Observation
+from pilot.tests.helpers import Harness, chunks, goal_text, last_user_text
+
+LONG = ("gather the three quarterly notes into one new document, put a heading over each one, "
+        "and save the result as Summary in the reports folder")
+PLAN = ("Already there: an Editor window with a document in it.\n\nPlan:\n1. Editor: key cmd+a to select the text.\n"
+        "2. Editor: `menu \"Format > Font > Bold\"` to make it bold.\n3. Editor: key cmd+s.\n\n"
+        "Done when: the document is saved under the name Summary.")
+
+
+class PlanFirst(unittest.TestCase):
+    def tearDown(self):
+        h = getattr(self, "h", None)
+        if h is not None:
+            h.close()
+
+    def _run(self, replies, say=LONG, **cfg):
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            return chunks(replies[min(n, len(replies)) - 1])
+        self.h = h = Harness(rule, **cfg)
+        h.fake("_fake.front", {"app": "Editor"})
+        r = h.pilot.say(say)
+        return h, h.wait_done(r["task_id"], timeout=20)
+
+    def test_a_long_goal_is_planned_once_and_the_plan_stays_with_the_goal(self):
+        h, done = self._run([PLAN, "key cmd+a", 'done "ok"'], plan_first=True)
+        self.assertTrue(done["ok"], done)
+        first, second, third = (r["body"] for r in h.model.requests[:3])
+        self.assertIn(prompts.PLAN_ASK, last_user_text(first))           # asked for with the first look in hand
+        self.assertEqual(first.get("reasoning_effort"), "low")           # and with time to think
+        self.assertNotIn(prompts.PLAN, goal_text(first))
+        for body in (second, third):
+            g = goal_text(body)
+            self.assertIn(prompts.PLAN, g)
+            self.assertIn("  1. Editor: key cmd+a to select the text.", g)
+            self.assertIn('  2. Editor: menu "Format > Font > Bold" to make it bold.', g)   # no code marks
+            self.assertIn("  Done when: the document is saved under the name Summary.", g)
+            self.assertNotIn(prompts.PLAN_ASK, last_user_text(body))
+        self.assertEqual(len(h.model.requests), 3)                       # one planning call, not one per look
+        log = h.fake("_fake.log")
+        log = log.get("log", log) if isinstance(log, dict) else log
+        self.assertEqual([e["params"].get("combo") for e in log if e.get("method") == "key"], ["cmd+a"])
+
+    def test_a_short_goal_acts_at_once(self):
+        h, done = self._run(["key cmd+a", 'done "ok"'], say="select everything here", plan_first=True)
+        self.assertTrue(done["ok"], done)
+        self.assertNotIn(prompts.PLAN_ASK, last_user_text(h.model.requests[0]["body"]))
+        self.assertEqual(len(h.model.requests), 2)
+
+    def test_no_plan_worth_the_name_and_the_task_goes_on_without_one(self):
+        h, done = self._run(["Sure.", "key cmd+a", 'done "ok"'], plan_first=True)
+        self.assertTrue(done["ok"], done)
+        self.assertNotIn(prompts.PLAN, goal_text(h.model.requests[1]["body"]))
+
+    def test_plan_lines_cannot_pass_as_headings_or_commands(self):
+        lines = prompts.plan_lines("## Plan\n**1.** `key cmd+s`\n\n- Done when: saved\n" + "x" * 5000)
+        self.assertEqual(lines[:2], ["  1. key cmd+s", "  Done when: saved"])
+        self.assertTrue(all(l.startswith("  ") and "\n" not in l and len(l) <= 302 for l in lines))
+        self.assertLessEqual(sum(len(l) for l in lines), 1400 + 2 * len(lines))
+
+
+class EmptyDone(unittest.TestCase):
+    def tearDown(self):
+        h = getattr(self, "h", None)
+        if h is not None:
+            h.close()
+
+    def test_done_with_nothing_said_is_checked_against_the_goal(self):
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            return chunks(["key cmd+a", "I still need to look at the other windows.\ndone", 'done "all selected"'][min(n, 3) - 1])
+        self.h = h = Harness(rule)
+        h.fake("_fake.front", {"app": "Editor"})
+        r = h.pilot.say("select everything here")
+        done = h.wait_done(r["task_id"], timeout=20)
+        self.assertEqual(len(h.model.requests), 3)                       # the empty done did not end the task
+        self.assertIn(prompts.DONE_CHECK, last_user_text(h.model.requests[2]["body"]))
+        self.assertEqual(done["summary"], "all selected")
+
+
+class FinderSearchSeen(unittest.TestCase):
+    def setUp(self):
+        self.dir = os.path.realpath(tempfile.mkdtemp(prefix="pilot-seen-"))
+        os.makedirs(os.path.join(self.dir, "Mail"))
+        with open(os.path.join(self.dir, "Mail", "thread.txt"), "w") as f:
+            f.write("Forwarded: the Quillfeather Partners renewal.")
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+        h = getattr(self, "h", None)
+        if h is not None:
+            h.close()
+
+    def _look(self, bundle, value):
+        ob = Observation()
+        ob.app = {"name": "Files", "bundle_id": bundle}
+        ob.window = {"title": "Searching", "document": self.dir}
+        ob.candidates = [Candidate(1, {"id": "s", "role": "AXTextField", "title": "search", "value": value,
+                                       "frame": [0, 0, 200, 20], "actions": [], "enabled": True})]
+        return ob
+
+    def test_a_search_showing_in_finder_is_answered_from_the_disk_once(self):
+        self.h = h = Harness(lambda body, idx, srv: chunks('done "ok"'))
+        task = Task("gather the papers", "text", "t1", 0.0)
+        h.pilot._finder_search_seen(task, self._look("com.apple.finder", "Quillfeather Partners"))
+        self.assertEqual(len(task.notes), 1)
+        self.assertIn("an index that can be off", task.notes[0])
+        self.assertIn("Mail/thread.txt", task.notes[0])
+        self.assertEqual(task.recent, [])                                # nothing the planner did
+        h.pilot._finder_search_seen(task, self._look("com.apple.finder", "Quillfeather Partners"))
+        self.assertEqual(len(task.notes), 1)                             # said once
+        other = Task("gather the papers", "text", "t2", 0.0)
+        h.pilot._finder_search_seen(other, self._look("com.example.browser", "Quillfeather Partners"))
+        h.pilot._finder_search_seen(other, self._look("com.apple.finder", "Qu"))
+        self.assertEqual(other.notes, [])                                # another app's search field, or two letters

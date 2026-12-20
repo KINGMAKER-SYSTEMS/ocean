@@ -36,6 +36,11 @@ class Config:
     # the next plan call lets the model reason first. Slower (seconds), so it
     # is used only then. Empty string turns it off.
     stuck_reasoning: str = "low"
+    plan_first: bool = True             # a goal of several parts is thought through once, before the first step
+    plan_min_words: int = 12            # shorter goals are one or two steps: act at once
+    plan_reasoning: str = "low"
+    plan_max_tokens: int = 1500
+    plan_timeout_s: float = 20.0        # no plan by then: go on without one
     think_always: bool = False          # let the planner reason before every reply, not only when stuck (slower; for measuring)
     stuck_max_tokens: int = 1500
     # Screen models that answer in the UI-TARS format (see pilot/tars.py).

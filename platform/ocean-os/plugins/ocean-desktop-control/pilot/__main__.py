@@ -41,6 +41,8 @@ def cmd_serve(a) -> int:
         cfg.instant = False
     if getattr(a, "think_always", False):
         cfg.think_always = True
+    if getattr(a, "no_plan", False):
+        cfg.plan_first = False
     if getattr(a, "owl_image_turns", None) is not None:
         cfg.owl_image_turns = max(0, min(5, a.owl_image_turns))
     if getattr(a, "help_lookup", False):
@@ -239,6 +241,8 @@ def main(argv=None) -> int:
                    help="read this Mac's own help books for how an app does a task, as hints for the planner")
     s.add_argument("--help-fetch", action="store_true",
                    help="with --help-lookup: also fetch a help topic's page from Apple's help site (sends only the book and topic id)")
+    s.add_argument("--no-plan", action="store_true",
+                   help="do not think a long goal through before the first step (faster to start, worse at long tasks)")
     s.add_argument("--no-instant", action="store_true",
                    help="ask the planner even for one plain command (open an app, scroll, press a key)")
     s.add_argument("--listen", action="store_true", help="open the microphone through the helper")

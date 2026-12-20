@@ -98,7 +98,30 @@ GUIDES = ("From this Mac's own manual, for this goal. It says how the apps work;
           "the screen differ the screen is right:")
 
 
-def goal_message(goal, corrections, context, guides=None, manual=False):
+PLAN_ASK = ("Do not act yet. Think the whole goal through, then write the plan you will follow: at most 8 short "
+            "numbered steps. For each step name the app and the exact command, menu or key you will use. Before the "
+            "steps, write one line starting 'Already there:' that names anything in this look the goal refers to "
+            "(a file, a folder, an open window). After the steps, write one line starting 'Done when:' that says "
+            "what must be true at the end. Use only the commands in your instructions. Plan only: no command lines.")
+PLAN = ("Your plan for this goal. You wrote it at the start, with time to think: follow it step by step. Where the "
+        "screen shows a step is wrong, change that step, say so in your sentence, and carry on with the rest.")
+
+
+def plan_lines(text, max_chars=1400):
+    """The planner's plan as indented single lines, so none can pass itself off as a heading or a command."""
+    from .observe import one_line
+    out, used = [], 0
+    for raw in (text or "").replace("`", "").split("\n"):
+        line = one_line(raw.strip().lstrip("#*- ").replace("**", ""), 300)
+        if not line or line.lower().rstrip(":") == "plan":
+            continue
+        if used + len(line) > max_chars:
+            break
+        out.append("  " + line); used += len(line)
+    return out
+
+
+def goal_message(goal, corrections, context, guides=None, manual=False, plan=None):
     from .observe import one_line
     # every item is one line, so none can pass itself off as a heading
     parts = ["Goal: " + one_line(goal, 2000)]
@@ -113,6 +136,9 @@ def goal_message(goal, corrections, context, guides=None, manual=False):
     if guides:
         parts.append(GUIDES)
         parts.extend(guides)     # each line already cut to one line and marked (loop._guide_lines)
+    if plan:
+        parts.append(PLAN)
+        parts.extend(plan)       # indented single lines (plan_lines)
     return "\n".join(parts)
 
 

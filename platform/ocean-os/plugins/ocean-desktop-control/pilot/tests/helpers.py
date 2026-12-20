@@ -178,6 +178,7 @@ class Harness(object):
         cfg.place_search = False     # tests never walk the real home folder
         cfg.open_wait_ms = 150
         cfg.restate = False          # one model call per look unless a test asks for the second pass
+        cfg.plan_first = False       # nor a planning call before the first look's reply
         cfg.place_index = False
         cfg.goto_panel_wait_ms = 300
         cfg.goto_field_wait_ms = 10
