@@ -39,6 +39,8 @@ def cmd_serve(a) -> int:
         cfg.notebook = False
     if getattr(a, "no_instant", False):
         cfg.instant = False
+    if getattr(a, "think_always", False):
+        cfg.think_always = True
     if getattr(a, "help_lookup", False):
         cfg.help_lookup = True
     if getattr(a, "help_fetch", False):
@@ -227,6 +229,8 @@ def main(argv=None) -> int:
     s.add_argument("--keep-frames", action="store_true")
     s.add_argument("--no-notebook", action="store_true",
                    help="neither recall what earlier tasks on this Mac taught nor learn from this run")
+    s.add_argument("--think-always", action="store_true",
+                   help="let the planner reason before every reply, not only when stuck (slower)")
     s.add_argument("--help-lookup", action="store_true",
                    help="read this Mac's own help books for how an app does a task, as hints for the planner")
     s.add_argument("--help-fetch", action="store_true",

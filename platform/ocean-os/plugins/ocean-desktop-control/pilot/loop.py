@@ -1138,7 +1138,7 @@ class Pilot(object):
         tars_call = self._tars_call and not instant
         # reasoning is for the text planner; a screen model taking the stuck
         # step is itself the escalation
-        think = task.think_next and bool(self.cfg.stuck_reasoning) and client is self.planner \
+        think = (task.think_next or self.cfg.think_always) and bool(self.cfg.stuck_reasoning) and client is self.planner \
             and not instant
         task.think_next = False
         think_extra = {"reasoning_effort": self.cfg.stuck_reasoning} if think else None
@@ -1749,6 +1749,9 @@ class Pilot(object):
             line = self._side_ask(prompts.restate_system(),
                                   task.last_look[at:at + 6000] + "\n\nThe passage:\n" + passage[:700], 120)
             _, acts = parse_reply(line.strip())
+            if any(a.get("do") in ("done", "ask") for a in acts):
+                # "let me look at the picture" came back as done: only the planner's own reply ends a task
+                raise InvalidAction("the second pass may not end the task")
         except (InvalidAction, ModelError, OSError) as e:
             self.journal.write(task.id, "restate", {"ok": False, "error": one_line(e, 160)})
             return None, []

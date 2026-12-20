@@ -1526,6 +1526,14 @@ class SaidButNoCommand(unittest.TestCase):
                  if not q["body"]["messages"][0]["content"].startswith("You write one command line")]
         self.assertTrue(any("Your last reply had no command" in n for n in notes))
 
+    def test_the_second_pass_cannot_end_the_task(self):
+        h, r = self.run_task('done "nothing to do"')
+        notes = [last_user_text(q["body"]) for q in h.model.requests
+                 if not q["body"]["messages"][0]["content"].startswith("You write one command line")]
+        self.assertTrue(any("Your last reply had no command" in n for n in notes))
+        j = [x for x in h.pilot.journal.history(r["task_id"]) if x.get("kind") == "restate"]
+        self.assertEqual([x["ok"] for x in j], [False])
+
     def test_what_it_writes_is_still_reviewed(self):
         # the second pass has no way round the review of a risky command
         h, r = self.run_task('type "rm -rf ~/Documents" !high', high_review_ms=300)

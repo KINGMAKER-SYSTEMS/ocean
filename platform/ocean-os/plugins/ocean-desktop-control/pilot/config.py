@@ -36,6 +36,7 @@ class Config:
     # the next plan call lets the model reason first. Slower (seconds), so it
     # is used only then. Empty string turns it off.
     stuck_reasoning: str = "low"
+    think_always: bool = False          # let the planner reason before every reply, not only when stuck (slower; for measuring)
     stuck_max_tokens: int = 1500
     # Screen models that answer in the UI-TARS format (see pilot/tars.py).
     vision_style: str = "auto"          # auto (by model name) | generic | tars
