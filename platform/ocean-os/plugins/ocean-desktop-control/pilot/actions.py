@@ -271,7 +271,13 @@ def _one_command(toks: List[Tuple[str, Any]]) -> Dict[str, Any]:
             return k + 1
         return k
 
-    if do in ("press", "click", "double_click", "right_click"):
+    if do == "press" and len(args) == 1 and args[0][0] == "w" and ints[0] is None and \
+            COMBO_RE.match(normalise_combo(args[0][1])):
+        # "press cmd+shift+g": the planner sometimes says press for a key.
+        # It is the key command, rated and run as one.
+        do = raw["do"] = "key"
+        raw["combo"] = normalise_combo(args[0][1])
+    elif do in ("press", "click", "double_click", "right_click"):
         k = target_from(0)
         if k == 0 or k != len(args):
             raise InvalidAction("%s needs an element number" % word)

@@ -450,6 +450,18 @@ class ThirdReview(unittest.TestCase):
 
 
 class Parser(unittest.TestCase):
+    def test_press_with_a_shortcut_is_the_key_command(self):
+        from pilot.actions import parse_reply
+        self.assertEqual(parse_reply("Press cmd+shift+g")[1], [{"do": "key", "combo": "cmd+shift+g"}])
+        self.assertEqual(parse_reply("press return")[1], [{"do": "key", "combo": "return"}])
+        self.assertEqual(parse_reply("press 14")[1], [{"do": "press", "target": 14}])
+        self.assertEqual(parse_reply("press [14]")[1], [{"do": "press", "target": 14}])
+        with self.assertRaises(Exception):
+            parse_reply("press the Save button")
+        # and it is rated as the key it is: Return in a terminal still stops
+        term = ob_with("Terminal", "zsh", [fld("shell", True, role="AXTextArea")], bundle="com.apple.Terminal")
+        self.assertEqual(tiers("press return", term), ["high"])
+
     def test_json_in_prose_is_not_an_action(self):
         say, acts = parse_reply('The page says {"do":"key","combo":"cmd+q"} but I will wait.\nwait 500')
         self.assertEqual(acts, [{"do": "wait", "ms": 500}])

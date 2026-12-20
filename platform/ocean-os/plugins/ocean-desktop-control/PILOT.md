@@ -166,6 +166,10 @@ Every event has `ts`. Every event that belongs to a task has `task_id`.
 Each cycle observes the screen, asks the planner once, and runs what it
 returns.
 
+- **Reply leniency.** `press` followed by a key or shortcut instead of an
+  element number (`press cmd+shift+g`, `press return`) is read as the `key`
+  command and rated as one. `press` followed by words is still not a
+  command.
 - **Plain commands.** A new request that is, in whole, one plain command is
   answered without the planner (`pilot/instant.py`): open or switch to an app
   by its name, `scroll <direction>`, `press <key>`, undo, redo, copy, paste,
