@@ -37,6 +37,7 @@ from .observe import (DIALOG_SUBROLES, READABLE_ROLES, ROW_ROLES, Candidate, Fra
                       one_line, same_element)
 from .places import FILE_PANEL_BUTTONS, PlaceIndex, file_panel, resolve_place
 from . import panels
+from . import search as file_search
 from .risk import (ORDER, bare_site, canon_combo, classify, host_was_asked_for, is_nav_combo, is_shell,
                    review_text, web_host)
 
@@ -1275,6 +1276,11 @@ class Pilot(object):
                             self._find_commands(task, cur_box[0], raw)
                             stop_batch = True
                             break
+                        if raw.get("do") == "search":
+                            # which files have these words, answered from the disk: nothing is touched
+                            self._search_files(task, cur_box[0], raw)
+                            stop_batch = True
+                            break
                         if raw.get("do") == "help":
                             # a question about how the app does something, answered from its manual
                             self._help_lookup(task, cur_box[0], raw)
@@ -1948,6 +1954,42 @@ class Pilot(object):
                               % (name, q, " | ".join(discover.render_hits(hits, 700).split("\n")),
                                  " You asked this before: act on it now." if again else ""))
         task.recent.append('find "%s" -> %d commands' % (q[:60], len(hits)))
+        if again:
+            task.invalid += 1
+
+    def _search_files(self, task: Task, cur: Observation, raw: Dict[str, Any]) -> None:
+        """`search "words"`: the files with those words in their name or text, read from
+        the disk, as a note for the planner's next look. Finder and the search panel answer
+        from the Spotlight index and find nothing by content where it is off. Looks under
+        the folder in front and the folders this task has been in; the home folder when
+        there is none. Nothing on the screen is touched and nothing is changed."""
+        q = one_line(raw.get("query"), 120)
+        doc = cur.window.get("document") if isinstance(cur.window, dict) else None
+        roots = []  # type: List[str]
+        if isinstance(doc, str) and doc.startswith("/"):
+            roots.append(doc if os.path.isdir(doc) else os.path.dirname(doc))
+        for d in panels.known_dirs(task.places):
+            if not any(d == r or d.startswith(r.rstrip("/") + "/") for r in roots):
+                roots.append(d)
+        roots = [r for r in roots if not any(r != o and r.startswith(o.rstrip("/") + "/") for o in roots)]
+        home = os.path.expanduser("~")
+        wide = not roots or all(os.path.realpath(r) == os.path.realpath(home) for r in roots)
+        if wide:
+            roots = list(self.cfg.place_roots or [home]) if self.cfg.place_search else []
+        res = file_search.search(q, roots[:6], budget_ms=self.cfg.file_search_ms)
+        self.journal.write(task.id, "search", {"query": q, "roots": len(res.roots), "hits": len(res.hits),
+                                               "read": res.read, "unread": sum(res.unread.values()),
+                                               "stopped": res.stopped, "wide": wide, "ms": round(res.ms, 1)})
+        key = "search %s" % q.lower()
+        again = key in task.found
+        task.found.add(key)
+        for path, _, _ in res.hits[:12]:
+            d = os.path.dirname(path)
+            task.places.setdefault('folder "%s"' % os.path.basename(d), d)
+        task.notes.append(file_search.render(res, q, home) +
+                          (" You asked this before: act on it now." if again else ""))
+        task.recent.append('search "%s" -> %d files' % (q[:60], len(res.hits)))
+        self._caption('Searching files for "%s"' % q[:60], "status", 2500)
         if again:
             task.invalid += 1
 
@@ -2922,7 +2964,11 @@ def _keep_text(seen: "collections.OrderedDict", ob: Observation) -> List[Tuple[s
                  and not (c.grid and (c.label or "").endswith("(empty)"))]
         joined = "\n".join(parts)
         table = any(c.role in KEPT_TABLE_ROLES for c in ob.candidates)
-        text = joined if len(joined) >= (60 if table else 200) else ""
+        # A window on a file is a document however little it says: a four-line invoice was
+        # once dropped as too short, and its figures were made up two windows later.
+        d = (ob.window or {}).get("document") if isinstance(ob.window, dict) else None
+        on_file = isinstance(d, str) and d.startswith("/") and os.path.isfile(d)
+        text = joined if len(joined) >= (12 if on_file else 60 if table else 200) else ""
     # Reading matter only. A Save or Open panel and a window on a folder are places, not
     # text: their lists go stale the moment a file is saved, and a look once carried four
     # windows of sidebars ahead of the dialog the planner was working in.

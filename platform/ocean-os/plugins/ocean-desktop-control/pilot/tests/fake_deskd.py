@@ -723,6 +723,8 @@ def handle(method, p):
             D.slow_panel = p["slow_panel_ms"] / 1000.0
         if "editor_text" in p:
             D.editor_text = p["editor_text"]
+        if "documents" in p:
+            D.documents.update(p["documents"])     # app -> the path its window is on
         return {"ok": True}
     if method == "_fake.front":
         D.front = p["app"]

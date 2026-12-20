@@ -57,6 +57,7 @@ class Config:
     nudge_after_steps: int = 10   # from this many steps on, each look reminds the planner how long it has been at it
     place_search: bool = True          # goto may look a folder up on disk by name
     place_search_ms: int = 600
+    file_search_ms: int = 2500         # `search "words"`: how long the disk is read for names and text
     place_roots: Optional[List[str]] = None   # where that lookup starts; the home folder when unset
     place_index: bool = True           # keep this Mac's folder names in memory, read in the background
     place_index_refresh_s: int = 1800

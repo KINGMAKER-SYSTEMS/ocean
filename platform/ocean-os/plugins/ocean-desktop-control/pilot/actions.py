@@ -223,6 +223,8 @@ _CMD_WORDS = {"press": "press", "click": "click", "dclick": "double_click",
               "goto": "goto", "go_to": "goto",
               # answered by the loop from the app's own menus; touches nothing
               "find": "find", "commands": "find",
+              # answered by the loop from the disk (file names and the text of plain documents); touches nothing
+              "search": "search", "files": "search", "locate": "search", "grep": "search",
               # answered by the loop from this Mac's own help books; touches nothing
               "help": "help", "howto": "help", "manual": "help"}
 _RISK_MARK = {"!high": "high", "!medium": "medium", "!low": "low"}
@@ -507,6 +509,11 @@ def _one_command(toks: List[Tuple[str, Any]]) -> Dict[str, Any]:
         q = " ".join(str(t[1]) for t in args).strip()
         if not q or len(q) > 120 or any(ch in q for ch in "\n\r\t"):
             raise InvalidAction('find needs a few words in quotes: find "export as pdf"')
+        raw["query"] = q
+    elif do == "search":
+        q = " ".join(str(t[1]) for t in args).strip()
+        if not q or len(q) > 120 or any(ch in q for ch in "\n\r\t"):
+            raise InvalidAction('search needs the words to look for in quotes: search "quarterly report"')
         raw["query"] = q
     elif do == "help":
         q = " ".join(str(t[1]) for t in args).strip()

@@ -1099,6 +1099,29 @@ class KeptText(unittest.TestCase):
         _keep_text(seen, twice)
         self.assertEqual(seen["Browser: Twice"].count("Standing desk | 489.00"), 1)
 
+    def test_a_short_document_is_kept_too(self):
+        import collections, tempfile
+        from pilot.observe import Candidate
+        from pilot.loop import _keep_text
+        def page(app, title, text, doc=None):
+            ob = self._look(app, title, "")
+            ob.window = {"title": title}
+            if doc:
+                ob.window["document"] = doc
+            ob.candidates = [Candidate(1, {"id": "s", "role": "AXStaticText", "title": "", "value": text,
+                                           "frame": [0, 0, 400, 300], "actions": [], "enabled": False})]
+            return ob
+        seen = collections.OrderedDict()
+        with tempfile.NamedTemporaryFile(suffix=".pdf") as f:
+            _keep_text(seen, page("Viewer", "INV-7.pdf", "Invoice INV-7\nDate: 2031-04-02\nAmount due: $925.50", f.name))
+            kept = _keep_text(seen, page("Files", "Elsewhere", "Name"))
+        self.assertEqual([w for w, _ in kept], ["Viewer: INV-7.pdf"])
+        self.assertIn("925.50", kept[0][1])
+        # the same few words in a window that is not on a file are chrome, as before
+        seen = collections.OrderedDict()
+        _keep_text(seen, page("Settings", "General", "About\nSoftware Update\nStorage"))
+        self.assertEqual(_keep_text(seen, page("Files", "Elsewhere", "Name")), [])
+
     def test_other_windows_text_is_carried(self):
         import collections
         from pilot.loop import _keep_text
@@ -1755,3 +1778,79 @@ class EmptyDone(unittest.TestCase):
         r = h.pilot.say("is safari open")
         h.wait_done(r["task_id"], timeout=20)
         self.assertEqual(len(h.model.requests), 1)
+
+
+class FileSearch(unittest.TestCase):
+    """`search "words"` answers from the disk (names and the text of plain documents) and touches nothing."""
+
+    def setUp(self):
+        import tempfile
+        self.dir = os.path.realpath(tempfile.mkdtemp(prefix="pilot-search-"))
+        os.makedirs(os.path.join(self.dir, "Contracts", "2031"))
+        os.makedirs(os.path.join(self.dir, "Notes"))
+        os.makedirs(os.path.join(self.dir, ".hidden"))
+        def put(rel, text, mode="w"):
+            with open(os.path.join(self.dir, rel), mode) as f:
+                f.write(text)
+        put("Contracts/2031/supply.txt", "This agreement is between Quillfeather\nPartners and the supplier.")
+        put("Contracts/2031/renewal.rtf", r"{\rtf1\ansi{\fonttbl\f0\fswiss Helvetica;}\f0\fs24 Renewal for \b Quillfeather Partners\b0  next year.\par}")
+        put("Notes/quillfeather-pen.txt", "A quill is a feather. Partners in ink.")
+        put("Notes/scan.pdf", b"%PDF-1.4 Quillfeather Partners", "wb")
+        put(".hidden/x.txt", "Quillfeather Partners")
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.dir, ignore_errors=True)
+        h = getattr(self, "h", None)
+        if h is not None:
+            h.close()
+
+    def test_phrase_in_text_and_words_in_names(self):
+        from pilot import search
+        r = search.search("quillfeather  PARTNERS", [self.dir])
+        self.assertEqual(sorted(os.path.relpath(p, self.dir) for p, _, _ in r.hits),
+                         ["Contracts/2031/renewal.rtf", "Contracts/2031/supply.txt"])   # the phrase, across a line break and RTF marks
+        self.assertEqual(r.unread, {"pdf": 1})          # said, not counted as a miss
+        self.assertEqual(r.read, 3)                     # the hidden folder is not entered
+        said = search.render(r, "Quillfeather Partners")
+        self.assertIn("2 found", said)
+        self.assertIn("1 .pdf", said)
+        self.assertNotIn("quillfeather-pen", said)      # both words, but not the phrase and not both in the name
+        r = search.search("pen quillfeather", [self.dir])
+        self.assertEqual([(os.path.basename(p), k) for p, k, _ in r.hits], [("quillfeather-pen.txt", "name")])
+        r = search.search("nothing like this", [self.dir])
+        self.assertIn("No file under", search.render(r, "nothing like this"))
+        self.assertIn("No folder is in front", search.render(search.search("x", []), "x"))
+
+    def test_the_budget_running_out_is_said(self):
+        from pilot import search
+        r = search.search("quillfeather partners", [self.dir], max_files=1)
+        self.assertTrue(r.stopped)
+        self.assertIn("ran out of time", search.render(r, "quillfeather partners"))
+
+    def test_the_loop_answers_from_the_folder_in_front_and_touches_nothing(self):
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            return chunks(['search "Quillfeather Partners" ; key cmd+q', 'done "ok"'][min(n, 2) - 1])
+        self.h = h = Harness(rule)
+        h.fake("_fake.config", {"documents": {"Files": self.dir}})
+        h.fake("_fake.front", {"app": "Files"})
+        r = h.pilot.say("gather the Quillfeather Partners papers")
+        done = h.wait_done(r["task_id"], timeout=20)
+        text = last_user_text(h.model.requests[1]["body"])
+        self.assertIn("2 found", text)
+        self.assertIn("Contracts/2031/supply.txt", text)
+        self.assertIn('search "Quillfeather Partners" -> 2 files', text)
+        log = h.fake("_fake.log")
+        log = log.get("log", log) if isinstance(log, dict) else log
+        self.assertEqual([e for e in log if e.get("method") in ("key", "click", "type", "ax_press")], [])
+
+    def test_with_no_folder_in_front_tests_never_walk_the_home_folder(self):
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            return chunks(['search "anything"', 'done "ok"'][min(n, 2) - 1])
+        self.h = h = Harness(rule)
+        h.fake("_fake.front", {"app": "Editor"})
+        r = h.pilot.say("find my notes")
+        h.wait_done(r["task_id"], timeout=20)
+        self.assertIn("No folder is in front", last_user_text(h.model.requests[1]["body"]))

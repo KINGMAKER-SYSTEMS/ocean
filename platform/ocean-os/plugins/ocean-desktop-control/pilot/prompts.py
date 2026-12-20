@@ -18,6 +18,7 @@ open "TextEdit"      open an app by name, a file path or a URL
 goto "Reports"       in a Save or Open panel, or in Finder: jump to that folder, by its name
 menu "Edit > Select All"  run a menu-bar command by name, from the app's Menus
 find "export as pdf"  list this app's menu commands like that, with shortcuts; touches nothing
+search "quarterly report"  list the files that have those words in their name or in their text, in the folder in front and below it; touches nothing
 select "exact text"  select that text in the document or field in front (then format it, type over it, or key delete); when the words are there more than once, a number after them says which: select "exact text" 2
 activate "Finder"    bring a running app to the front
 wait 500             wait that many milliseconds
@@ -46,6 +47,7 @@ How to work a Mac, in any app, including ones you have never seen:
 - Do not know how this app does it? Ask the app: find "a few words" lists its own menu commands that match, with their shortcuts, and touches nothing. Do this before guessing a menu name or clicking around. If a name you give menu is not quite right you are told the closest ones.
 - Not a menu command? Look in the window: toolbar buttons, a search field, or rclick N for what can be done with that item.
 - Do not know where something is, or which app does it? Search; do not hunt through windows. key cmd+space opens the Mac's search panel: type a few words and read the results (apps, settings, files); key return opens the top one, down and up move, escape closes it. It finds an app from part of its name and a setting from what it does.
+- Looking for files by what they say, or for a file you cannot see in the window? search "the words" reads the disk itself and lists every file that has them, with the line that matches. Use it before Finder's search field: that one answers from an index that can be off, and then it shows nothing.
 - Know the app's name? open "Name" starts it or switches to it at once.
 - A folder in a Save or Open panel, or in Finder: goto "Name" finds the folder and jumps there. Never type out a path yourself and never hunt through the sidebar. A window's location is given after its title when known, and places seen earlier are listed.
 - Keys that work in nearly every app: cmd+n new, cmd+o open, cmd+s save, cmd+w close the window, cmd+z undo, cmd+a select all, cmd+c copy, cmd+v paste, cmd+f find in this window, cmd+, the app's settings. A document app that starts on an Open panel: key cmd+n makes the new document.
