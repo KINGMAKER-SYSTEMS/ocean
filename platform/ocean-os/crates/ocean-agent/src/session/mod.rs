@@ -1343,6 +1343,9 @@ pub fn list(
                 workspace_root: session.workspace_root,
                 git_branch: session.git_branch,
                 updated_ms: Some(session.updated_ms),
+                client_type: None,
+                cwd: None,
+                user_messages: None,
             });
         }
     }

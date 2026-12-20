@@ -960,7 +960,6 @@ impl DaemonClient {
 
     /// `POST /v1/component/event` — deliver a user interaction event for a
     /// rendered component to a waiting `component_wait` tool call.
-    #[allow(dead_code)]
     pub async fn post_component_event(
         &self,
         session_id: AgentSessionId,
@@ -995,7 +994,6 @@ impl DaemonClient {
 
     /// Convenience wrapper around [`Self::post_component_event`] for `confirm`
     /// component responses.
-    #[allow(dead_code)]
     pub async fn post_confirm_event(
         &self,
         session_id: AgentSessionId,
@@ -1015,7 +1013,6 @@ fn confirm_event_payload(confirmed: bool) -> serde_json::Value {
 }
 
 /// Build the JSON payload expected by `POST /v1/component/event`.
-#[allow(dead_code)]
 pub fn component_event_body(
     session_id: AgentSessionId,
     component_id: &str,
@@ -1030,7 +1027,6 @@ pub fn component_event_body(
 
 /// Build the `POST /v1/component/event` JSON payload for a `confirm`
 /// component response.
-#[allow(dead_code)]
 pub fn confirm_component_event_body(
     session_id: AgentSessionId,
     component_id: &str,
@@ -1647,9 +1643,10 @@ impl DaemonClient {
     }
 
     /// Send an operator message into a session's open turn. Returns the
-    /// daemon's `steer_id` on acceptance. Callers fall back to a new turn on
-    /// any error; `Unsupported` means the daemon predates the steer route.
-    #[allow(dead_code, reason = "wired into the chat in a follow-up change")]
+    /// daemon's `steer_id` on acceptance. Callers queue the text as a
+    /// follow-up turn when steering is unavailable and keep it in the composer
+    /// when the daemon refuses it; `Unsupported` means the daemon predates the
+    /// steer route.
     pub async fn steer_session(&self, session_id: &str, text: &str) -> Result<String, SteerError> {
         let response = self
             .http
@@ -2306,7 +2303,6 @@ fn parse_sse_data<T: serde::de::DeserializeOwned>(frame: &str) -> Option<T> {
 /// Why a mid-turn steer did not land. Variants carry no daemon text, so
 /// callers can log them without leaking response bodies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code, reason = "wired into the chat in a follow-up change")]
 pub enum SteerError {
     /// The daemon has no steer route (404), so the message should queue as a
     /// new turn instead.
@@ -2325,8 +2321,10 @@ pub enum SteerError {
 
 /// Map a steer response to its `steer_id` or a typed refusal. Pure so the
 /// status and body contract is testable without a daemon.
-#[allow(dead_code, reason = "wired into the chat in a follow-up change")]
-fn classify_steer_response(status: reqwest::StatusCode, body: &str) -> Result<String, SteerError> {
+pub(crate) fn classify_steer_response(
+    status: reqwest::StatusCode,
+    body: &str,
+) -> Result<String, SteerError> {
     let json: Option<serde_json::Value> = serde_json::from_str(body).ok();
     let error = json
         .as_ref()

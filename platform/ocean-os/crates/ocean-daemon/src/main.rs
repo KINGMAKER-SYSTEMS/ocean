@@ -28,12 +28,13 @@ use ocean_agent_sdk::{
     ToolCallId, ToolResult, CONTEXT_SOURCE_FINAL_ROUND, CONTEXT_SOURCE_LAST_COMPLETED_ROUND,
 };
 use ocean_core::{
-    CompactResponse, EventEnvelope, HealthResponse, OceanEvent, PermissionControlResponse,
-    PermissionDecision as PermissionDecisionBody, PermissionDecisionRequest, PermissionId,
-    PermissionMode, PermissionStatus, PermissionsResponse, ProjectRef, PromptRequest,
-    RequestControlResponse, RequestCreateResponse, RequestId, RequestState, RequestStatus,
-    RequestsResponse, RoomKey, RoomMessageKind, RoomParticipantKind, SessionDetail, SessionId,
-    SessionResponse, SessionRunState, SteeringOutcome, SteeringOutcomeStatus,
+    is_interactive_session, CompactResponse, EventEnvelope, HealthResponse, OceanEvent,
+    PermissionControlResponse, PermissionDecision as PermissionDecisionBody,
+    PermissionDecisionRequest, PermissionId, PermissionMode, PermissionStatus, PermissionsResponse,
+    ProjectRef, PromptRequest, RequestControlResponse, RequestCreateResponse, RequestId,
+    RequestState, RequestStatus, RequestsResponse, RoomKey, RoomMessageKind, RoomParticipantKind,
+    SessionDetail, SessionId, SessionResponse, SessionRunState, SteeringOutcome,
+    SteeringOutcomeStatus,
 };
 use ocean_runtime::{AgentEvent, PermissionDecision as AgentPermissionDecision, PermissionPolicy};
 // Brings the `RoomStore` trait methods (create/get/list/append_message/…) into
@@ -217,6 +218,8 @@ mod turn_continuation;
 /// Ephemeral OpenAI Realtime client-secret mint (voice phases 2/3) — the
 /// pure pieces behind `POST /v1/voice/realtime/client-secret`.
 mod voice_realtime;
+/// Experimental Codex app-server realtime client.
+mod voice_realtime_codex;
 /// xAI STT + TTS endpoints (voice phase 4) — the daemon holds the xAI key
 /// so the surface proxy never needs it.
 mod voice_speech;
@@ -2246,6 +2249,27 @@ struct HealthEnvelope {
     /// retention window that never got set looks exactly like a healthy
     /// daemon with nothing to collect.
     room_maintenance: room_maintenance::RoomMaintenanceReport,
+    /// Speech-to-text readiness (issue #1717), additive so existing
+    /// `HealthResponse` clients keep parsing. Lets a voice client show
+    /// "voice unavailable: <reason>" before the user speaks instead of
+    /// failing at first use.
+    stt: SttHealth,
+}
+
+/// The additive `stt` object of `GET /health` (issue #1717). `provider` is
+/// `"deepgram"`, `"xai"`, or `"none"`; `reason` appears only when `ready` is
+/// false and names the missing credential, which the TUI surfaces verbatim.
+/// `ready` is dictation readiness: it tracks the xAI batch lane that
+/// `POST /v1/voice/stt` — the transcription seam every first-party surface
+/// uses — actually requires. A Deepgram key alone means the live-call
+/// streaming loop can run, but `ready` stays false while no xAI credential
+/// resolves, so the TUI never gets a false-positive dictation preflight.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct SttHealth {
+    provider: String,
+    ready: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
 }
 
 async fn health(State(state): State<AppState>) -> Json<HealthEnvelope> {
@@ -2276,6 +2300,22 @@ async fn health(State(state): State<AppState>) -> Json<HealthEnvelope> {
         rev: short_revision().into(),
         revision: env!("OCEAN_BUILD_REVISION").into(),
         release: release_version().map(str::to_owned),
+        // STT readiness (issue #1717): dictation readiness — the xAI batch
+        // lane `/v1/voice/stt` (the transcription seam every first-party
+        // surface uses) actually needs — resolved per request exactly as that
+        // handler resolves its key, so a credential added after boot is
+        // reflected on the next scrape without a restart. Resolution is
+        // bounded (`stt_readiness_bounded`): the auth-file read rides a
+        // blocking worker under a timeout, so a stalled credential filesystem
+        // degrades this field instead of stalling the health probe.
+        stt: {
+            let stt = startup::stt_readiness_bounded().await;
+            SttHealth {
+                provider: startup::stt_wire_provider(stt.provider).to_string(),
+                ready: stt.ready,
+                reason: stt.reason.map(str::to_owned),
+            }
+        },
     })
 }
 
@@ -3436,6 +3476,9 @@ struct SessionListQuery {
     /// fetch the following page.
     #[serde(default)]
     cursor: Option<String>,
+    /// Return only human-facing sessions.
+    #[serde(default)]
+    interactive: Option<bool>,
 }
 
 impl SessionListQuery {
@@ -3518,6 +3561,28 @@ impl SessionDetailQuery {
     }
 }
 
+fn paginate_sessions(
+    items: Vec<ocean_core::SessionSummary>,
+    cursor: Option<&str>,
+    limit: Option<usize>,
+) -> ocean_agent::Page<ocean_core::SessionSummary> {
+    let effective_limit = ocean_agent::clamp_list_limit(limit);
+    let start = cursor
+        .and_then(|cursor| items.iter().position(|item| item.id.to_string() == cursor))
+        .map_or(0, |index| index + 1);
+    let take = effective_limit.min(items.len().saturating_sub(start));
+    let has_more = items.len().saturating_sub(start) > take;
+    let page_items = items.into_iter().skip(start).take(take).collect::<Vec<_>>();
+    let next_cursor = has_more
+        .then(|| page_items.last().map(|item| item.id.to_string()))
+        .flatten();
+    ocean_agent::Page {
+        items: page_items,
+        next_cursor,
+        has_more,
+    }
+}
+
 async fn sessions(
     State(state): State<AppState>,
     Query(q): Query<SessionListQuery>,
@@ -3526,10 +3591,44 @@ async fn sessions(
     // Bounded + paginated (OCEAN-250): a daemon with thousands of historical
     // sessions no longer pours every one into a multi-MB response per poll. The
     // `sessions` array shape is unchanged; `next_cursor`/`has_more` are additive.
-    match state
-        .runtime
-        .list_sessions_page(scope.as_deref(), q.cursor.as_deref(), q.limit)
-    {
+    let page = if q.interactive == Some(true) {
+        state
+            .runtime
+            .list_sessions(scope.as_deref())
+            .map(|sessions| {
+                let filtered = sessions
+                    .into_iter()
+                    .filter(|summary| {
+                        state
+                            .runtime
+                            .session_detail_optional(summary.id)
+                            .is_ok_and(|detail| {
+                                detail.is_some_and(|detail| {
+                                    let user_messages = detail
+                                        .messages
+                                        .iter()
+                                        .filter(|message| {
+                                            message.get("role").and_then(Value::as_str)
+                                                == Some("user")
+                                        })
+                                        .count();
+                                    is_interactive_session(
+                                        detail.client_type.as_deref(),
+                                        user_messages,
+                                        detail.cwd.as_deref().unwrap_or_default(),
+                                    )
+                                })
+                            })
+                    })
+                    .collect::<Vec<_>>();
+                paginate_sessions(filtered, q.cursor.as_deref(), q.limit)
+            })
+    } else {
+        state
+            .runtime
+            .list_sessions_page(scope.as_deref(), q.cursor.as_deref(), q.limit)
+    };
+    match page {
         Ok(page) => Json(json!({
             "ok": true,
             "sessions": page.items,
@@ -9575,7 +9674,10 @@ async fn voice_stt(
         Ok(text) => (StatusCode::OK, Json(json!({ "text": text }))),
         Err(err) => {
             tracing::warn!(error = %err, "stt upstream failed");
-            (StatusCode::BAD_GATEWAY, Json(json!({ "error": err })))
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": err.to_string() })),
+            )
         }
     }
 }
@@ -26928,6 +27030,67 @@ esac
         std::env::remove_var("OCEAN_YOLO");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sessions_interactive_filter_precedes_pagination() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let state = fake_convene_state(&tmp);
+        state
+            .runtime
+            .create_session("/tmp/project", Some("headless".into()))
+            .unwrap();
+        state
+            .runtime
+            .create_session("/tmp/project", Some("factory".into()))
+            .unwrap();
+        state
+            .runtime
+            .create_session("/tmp/project", Some("tui".into()))
+            .unwrap();
+        let expected_tui = state
+            .runtime
+            .list_sessions(None)
+            .unwrap()
+            .into_iter()
+            .find(|summary| {
+                state
+                    .runtime
+                    .session_detail_optional(summary.id)
+                    .unwrap()
+                    .unwrap()
+                    .client_type
+                    .as_deref()
+                    == Some("tui")
+            })
+            .unwrap()
+            .id
+            .to_string();
+        let unfiltered = sessions(
+            State(state.clone()),
+            Query(SessionListQuery {
+                limit: Some(2),
+                ..Default::default()
+            }),
+        )
+        .await
+        .0;
+        assert_eq!(unfiltered["sessions"].as_array().unwrap().len(), 2);
+        assert_eq!(unfiltered["has_more"], json!(true));
+        let filtered = sessions(
+            State(state),
+            Query(SessionListQuery {
+                interactive: Some(true),
+                limit: Some(2),
+                ..Default::default()
+            }),
+        )
+        .await
+        .0;
+        assert_eq!(filtered["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(filtered["sessions"][0]["id"], json!(expected_tui));
+        assert_eq!(filtered["has_more"], json!(false));
+    }
+
     /// `GET /v1/sessions` pages: capped page + cursor, paging covers every
     /// session once, default cap applies with no limit.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -31068,6 +31231,92 @@ esac
         assert!(
             !rev.is_empty(),
             "/health must surface a non-empty build `rev` (got: {health_json})"
+        );
+    }
+
+    /// `/health` exposes STT readiness (issue #1717): with an xAI key present
+    /// only in the Ocean auth file, the additive `stt` field reports the xAI
+    /// provider as ready — and the shared `HealthResponse` fields still parse.
+    #[tokio::test]
+    async fn health_surfaces_stt_readiness_from_auth_file_key() {
+        use http_body_util::BodyExt;
+        use tower::ServiceExt; // for `oneshot`
+
+        let _g = process_env_guard_async().await;
+        let _restore = crate::tests::TestEnvRestore::capture(&[
+            "XAI_API_KEY",
+            "DEEPGRAM_API_KEY",
+            "OCEAN_AUTH_FILE",
+            "OCEAN_MODEL",
+        ]);
+        std::env::remove_var("XAI_API_KEY");
+        std::env::remove_var("DEEPGRAM_API_KEY");
+        let auth = tempfile::tempdir().expect("auth dir");
+        let auth_file = auth.path().join("auth.json");
+        std::fs::write(
+            &auth_file,
+            r#"{"providers":{"xai":{"api_key":"synthetic-xai"}}}"#,
+        )
+        .expect("write auth file");
+        std::env::set_var("OCEAN_AUTH_FILE", &auth_file);
+
+        let app = Router::new()
+            .route("/health", get(health))
+            .with_state(permission_test_state());
+        let req = axum::http::Request::builder()
+            .method(axum::http::Method::GET)
+            .uri("/health")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let health: Value = serde_json::from_slice(&bytes).expect("health body is JSON");
+        assert_eq!(health["stt"]["provider"], json!("xai"));
+        assert_eq!(health["stt"]["ready"], json!(true));
+        // Additive field: existing clients still parse the flattened payload.
+        let parsed: ocean_core::HealthResponse =
+            serde_json::from_slice(&bytes).expect("health body parses");
+        assert!(parsed.ok);
+    }
+
+    /// With no credential anywhere (env or auth file), `stt` reports the
+    /// `none` provider, `ready: false`, and a non-empty `reason` — the string
+    /// the TUI will render as "voice unavailable: <reason>".
+    #[tokio::test]
+    async fn health_reports_stt_unavailable_with_reason_when_no_key() {
+        use http_body_util::BodyExt;
+        use tower::ServiceExt; // for `oneshot`
+
+        let _g = process_env_guard_async().await;
+        let _restore = crate::tests::TestEnvRestore::capture(&[
+            "XAI_API_KEY",
+            "DEEPGRAM_API_KEY",
+            "OCEAN_AUTH_FILE",
+            "OCEAN_MODEL",
+        ]);
+        std::env::remove_var("XAI_API_KEY");
+        std::env::remove_var("DEEPGRAM_API_KEY");
+        std::env::set_var("OCEAN_AUTH_FILE", "/nonexistent/ocean-auth.json");
+
+        let app = Router::new()
+            .route("/health", get(health))
+            .with_state(permission_test_state());
+        let req = axum::http::Request::builder()
+            .method(axum::http::Method::GET)
+            .uri("/health")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let health: Value = serde_json::from_slice(&bytes).expect("health body is JSON");
+        assert_eq!(health["stt"]["provider"], json!("none"));
+        assert_eq!(health["stt"]["ready"], json!(false));
+        let reason = health["stt"]["reason"].as_str().expect("reason present");
+        assert!(
+            !reason.is_empty(),
+            "reason must name the missing credential"
         );
     }
 
