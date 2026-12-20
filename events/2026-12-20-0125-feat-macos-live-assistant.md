@@ -1,0 +1,8 @@
+time:      [01:25] [12-20-26]
+agent:     [claude] [fable 5.2]
+worktree:  feat/macos-live-assistant
+type:      [review]
+area:      [agent-building]
+
+Two independent reviews of the desktop-control prototype's review gate (issue #466), and the fixes for what they found, all as local commits on this branch with nothing pushed. The first review showed fifteen ways to send, pay, erase or run code with no review card; the second, run against the fixes, showed eleven more, most of them opened by rules I had loosened so that ordinary steps would not pause. Both sets are closed in pilot/risk.py and pilot/loop.py and in the helper's Policy.swift, and each is now a test in pilot/tests/test_safety.py. The constraint from the owner is that the assistant must not ask for approval step by step, so the same change carries tables of ordinary steps (443 across TextEdit, Finder, Safari, Preview, Calculator, Notes and plain web pages) that must raise no card, as tests that fail if one does. The helper also learned a second way to tell which folder a Finder window shows (the folder its items share, from their AXURL), because Spotlight indexing is off on the test Mac and searching a save panel by name finds nothing there; that was the cause of the one failed live attempt. Task journals are now pruned at start-up. Checked: pilot 128 tests, plugin 45 plus the wire test, bench 33, replay 21, helper self-test 223 cases, repo docs check. Not checked: anything on a real screen since the first failed attempt, and whether Finder list rows report AXURL.
+_________________________________________________________________________________

@@ -49,12 +49,14 @@ Run from this directory:
 - `/usr/bin/python3 -m unittest test_ocean_desktop_control test_wire` (plugin, fake pilot, manifest parity, install, real stdio wire)
 - `/usr/bin/python3 -m unittest discover -s pilot/tests -t . -p "test_*.py"` (pilot against a fake helper and a fake model server on 127.0.0.1)
 - `/usr/bin/python3 -m unittest bench/test_bench.py` (benchmark harness)
-- `sh native/test/run.sh` (release build of the helper, then its headless checks against a disposable fixture; needs Screen Recording, Accessibility and Input Monitoring for the launching terminal)
+- `native/.build/release/deskd --selftest-pure` (the helper's pure rules: review keys and clicks, system prompts, what may be opened, a window's folder; shows nothing on screen)
+- `/usr/bin/python3 -m unittest discover -s bench/replay -t . -p "test_*.py"` (offline planner scorecard)
+- `sh native/test/run.sh` (release build of the helper, then its headless checks against a disposable fixture; needs Screen Recording, Accessibility and Input Monitoring for the launching terminal; it opens a small window and posts input, so run it only when the person is not using the machine)
 - `python3 -m py_compile ocean-desktop-control.py` and `sh -n install.sh`
 
-Verified: the plugin against a fake pilot that follows PILOT.md (and its older shapes), the stdio wire through a real subprocess, manifest parity with the live tool list (parsed with `tomllib` when available and a subset parser on 3.9), `install.sh` with and without a built helper into a temporary `OCEAN_PLUGINS_DIR`, and the pilot loop against stand-ins.
+Verified: the plugin against a fake pilot that follows PILOT.md (and its older shapes), the stdio wire through a real subprocess, manifest parity with the live tool list (parsed with `tomllib` when available and a subset parser on 3.9), `install.sh` with and without a built helper into a temporary `OCEAN_PLUGINS_DIR`, and the pilot loop against stand-ins. The review gate has had two independent reviews; each way round it that they found is a test in `pilot/tests/test_safety.py`, and `pilot/tests/test_no_step_cards.py` and `test_no_step_cards_web.py` fail if an ordinary step would raise a review card.
 
-Not verified: a live run of the pilot and `deskd` against real apps, loading by a running Ocean daemon, any CI build, and whether a copied `bin/deskd` keeps its macOS permission grants.
+Not verified: a live run of the pilot and `deskd` against real apps (the one attempt, before the location memory, failed its task), whether Finder list rows report `AXURL` on this macOS (desktop icons do), the helper's on-screen review-card checks (`--visible-review`, written, not run), loading by a running Ocean daemon, any CI build, and whether a copied `bin/deskd` keeps its macOS permission grants.
 
 ## Native helper
 
