@@ -1195,6 +1195,39 @@ fn target_proof(
     }))
 }
 
+/// Whether `agent_member_id` is a locally runnable agent the credential-owning
+/// human owns in a non-Local room. Matches the federated branch of
+/// `target_proof`, keyed by member id instead of package id, so per-agent
+/// routes can resolve it without a package. Local rooms answer `false`; their
+/// callers resolve the roster instead.
+pub(super) fn federated_owned_agent_member(
+    store: &mut ocean_store::SqliteRoomStore,
+    room: &RoomKey,
+    agent_member_id: &str,
+) -> Result<bool, RoomStoreError> {
+    let access = store.room_access(room)?;
+    if access.state == RoomAccessState::Local {
+        return Ok(false);
+    }
+    let Some(member) = access.members.iter().find(|member| {
+        member.member_id == agent_member_id
+            && member.actor_type == FederatedActorType::Agent
+            && member.local_binding_available == Some(true)
+    }) else {
+        return Ok(false);
+    };
+    // The roster's `local_binding_available` is a projection; the private
+    // binding is the authority that a removed binding must not keep alive.
+    if store.resolve_room_agent(room, agent_member_id)?.is_none() {
+        return Ok(false);
+    }
+    let Some(owner_member_id) = member.owner_member_id.as_deref() else {
+        return Ok(false);
+    };
+    Ok(room_owner_proof(store, room)?
+        .is_some_and(|owner| owner.member_id == owner_member_id && owner.eligible))
+}
+
 fn prove_owner_and_target(
     store: &mut ocean_store::SqliteRoomStore,
     room: &RoomKey,
