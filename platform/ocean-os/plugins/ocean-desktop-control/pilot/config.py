@@ -32,6 +32,16 @@ class Config:
     model_timeout_s: float = 20.0       # time allowed to the first token / between chunks
     model_total_timeout_s: float = 60.0
     max_tokens: int = 300
+    # When a step did not change the screen or the same move keeps coming back,
+    # the next plan call lets the model reason first. Slower (seconds), so it
+    # is used only then. Empty string turns it off.
+    stuck_reasoning: str = "low"
+    stuck_max_tokens: int = 1500
+    # Screen models that answer in the UI-TARS format (see pilot/tars.py).
+    vision_style: str = "auto"          # auto (by model name) | generic | tars
+    tars_min_image_tokens: int = 1024   # the serving build's image size clamp, in 28x28 patches
+    tars_max_image_tokens: int = 2048
+    tars_reply_tokens: int = 160
     # loop
     mode: str = "auto"                  # ax | vision | auto
     max_candidates: int = 120

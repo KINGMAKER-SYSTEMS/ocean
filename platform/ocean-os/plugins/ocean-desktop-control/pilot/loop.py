@@ -16,8 +16,9 @@ import uuid
 from typing import Any, Callable, Deque, Dict, List, Optional
 
 from . import prompts
-from .actions import (Action, InvalidAction, execute, ground, parse_reply, split_reply,
-                      validate)
+from . import tars
+from .actions import (Action, InvalidAction, execute, ground, parse_reply, parse_uitars,
+                      split_reply, validate)
 from .deskd_client import (BadRequest, DeskdError, DeskdGone, DeskdTimeout, NotFound,
                            NotPermitted, SecureInput, Stopped, UserActive)
 from .journal import Journal
@@ -77,6 +78,8 @@ class Task(object):
         self.force_vision = False
         self.last_key = None
         self.same = 0
+        self.think_next = False    # let the model reason on the next plan call (stuck)
+        self.thought = 0           # plan calls made with reasoning on
         self.keys = []             # type: List[str]  recent action keys, for the loop guard
         self.places = {}           # type: Dict[str, str]  "App window 'Title'" -> path
         self.invalid = 0
@@ -152,6 +155,7 @@ class Pilot(object):
         self.guard_ms = 700
         self.display_frame = None  # type: Optional[Frame]
         self._planner_no_images = False
+        self._tars_call = False
         self._batch_focus = None
         self.overhead_ms = []  # type: List[float]
 
@@ -819,9 +823,23 @@ class Pilot(object):
         self._batch_focus = None
         t_last = t_plan0
         retried = False
+        tars_call = self._tars_call
+        # reasoning is for the text planner; a screen model taking the stuck
+        # step is itself the escalation
+        think = task.think_next and bool(self.cfg.stuck_reasoning) and client is self.planner
+        task.think_next = False
+        think_extra = {"reasoning_effort": self.cfg.stuck_reasoning} if think else None
+        call_tokens = self.cfg.stuck_max_tokens if think else None
+        if tars_call:
+            think_extra = {"reasoning_effort": None}
+            call_tokens = self.cfg.tars_reply_tokens
+        if think:
+            task.thought += 1
+            self.journal.write(task.id, "thinking", {"effort": self.cfg.stuck_reasoning})
+            self._caption("Thinking this one through.", "status", 8000)
         while True:
             try:
-                gen = client.stream_reply(messages, call)
+                gen = client.stream_reply(messages, call, call_tokens, think_extra)
                 pending = []  # actions to run
                 while True:
                     tw = time.monotonic()
@@ -837,9 +855,13 @@ class Pilot(object):
                                                                 "what": kind})
                         break
                     if kind == "say":
+                        if tars_call:
+                            continue   # shown once the whole reply is in (see "end")
                         say = val
                         self._caption(val, "assistant", 4000)
                         continue
+                    if tars_call and kind in ("action", "top"):
+                        continue       # only the model's own format counts for these calls
                     if kind == "action":
                         streamed += 1
                         raw_seen.append(val)
@@ -861,7 +883,19 @@ class Pilot(object):
                     elif kind == "end":
                         if not raw_seen:
                             try:
-                                s2, acts = parse_reply(val)
+                                if tars_call:
+                                    acts = parse_uitars(val)
+                                    if not acts:
+                                        raise InvalidAction("no action in reply: %r" % val.strip()[:160])
+                                    fr = ob.frame
+                                    acts = tars.convert_actions(
+                                        acts[:1], int(fr.w) if fr else 1, int(fr.h) if fr else 1,
+                                        self.cfg.tars_min_image_tokens, self.cfg.tars_max_image_tokens)
+                                    s2 = tars.thought_of(val)
+                                    if s2:
+                                        self._caption(s2, "assistant", 4000)
+                                else:
+                                    s2, acts = parse_reply(val)
                                 if s2 and not say:
                                     say = s2
                                 raw_seen.extend(acts)
@@ -951,6 +985,15 @@ class Pilot(object):
                               places=places)
         use_vision = ob.image_b64 is not None and self.vision is not None
         client = self.vision if use_vision else self.planner
+        self._tars_call = bool(use_vision and tars.is_tars(self.vision.model, self.cfg.vision_style))
+        if self._tars_call:
+            # this kind of model decides from the picture alone, in its own format
+            msgs = tars.messages(goal_text, task.recent, ob.image_b64,
+                                 " ".join(notes) if notes else None)
+            self.journal.write(task.id, "model_request", {
+                "prefix": task.prefix_hash, "style": "tars", "model": client.model,
+                "image": ob.image_hash, "observation": obs_text[:6000]})
+            return msgs, client
         if ob.image_b64 and (use_vision or not self._planner_no_images):
             content = [{"type": "text", "text": obs_text},
                        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + ob.image_b64}}]
@@ -1060,6 +1103,7 @@ class Pilot(object):
                             "What should I do?" % desc)
             return "end"
         if again >= 3:
+            task.think_next = True
             task.notes.append("You have chosen %s %d times recently and it is not getting you there. "
                               "Do not choose it again: use a keyboard shortcut, a menu, or type a "
                               "path instead." % (desc, again))
@@ -1154,6 +1198,7 @@ class Pilot(object):
             task.last_key = key
             if task.same >= 1:
                 task.force_vision = True
+                task.think_next = True
                 task.notes.append("Your last action did not change the screen; try something different.")
             if res.get("preempted"):
                 return "abandon"

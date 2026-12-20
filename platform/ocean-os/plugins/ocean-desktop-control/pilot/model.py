@@ -304,7 +304,8 @@ class ModelClient(object):
         return self.model or "default"
 
     def stream(self, messages: List[Dict[str, Any]], call: ModelCall,
-               max_tokens: Optional[int] = None) -> Generator[str, None, None]:
+               max_tokens: Optional[int] = None,
+               extra: Optional[Dict[str, Any]] = None) -> Generator[str, None, None]:
         """Yield content deltas. Raises ModelTimeout / ModelUnavailable /
         ModelError / ModelCancelled."""
         body = {"model": self.model or "default", "messages": messages, "stream": True,
@@ -314,6 +315,11 @@ class ModelClient(object):
         # by default; DESKTOP_PILOT_MODEL_EXTRA (a JSON object merged into the
         # request) overrides it per deployment.
         body.update(_extra_body())
+        for k, v in (extra or {}).items():   # per-call override; None removes a field
+            if v is None:
+                body.pop(k, None)
+            else:
+                body[k] = v
         conn = self._conn(self.timeout_s)
         with call._lock:
             call._conn = conn
@@ -396,14 +402,15 @@ class ModelClient(object):
                 pass
 
     def stream_reply(self, messages: List[Dict[str, Any]], call: ModelCall,
-                     max_tokens: Optional[int] = None) -> Generator[Tuple[str, Any], None, None]:
+                     max_tokens: Optional[int] = None,
+                     extra: Optional[Dict[str, Any]] = None) -> Generator[Tuple[str, Any], None, None]:
         """Yield scanner events (say / action / top) as soon as each is complete,
         then ("end", full_text). Stops reading as soon as the top-level object
         closes; the connection is closed on exit (also when the consumer stops
         early), which cancels generation on servers that watch for it."""
         sc = ActionScanner()
         lines = LineScanner()
-        gen = self.stream(messages, call, max_tokens)
+        gen = self.stream(messages, call, max_tokens, extra)
         try:
             for piece in gen:
                 for ev in sc.feed(piece):

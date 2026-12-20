@@ -28,6 +28,7 @@ def cmd_serve(a) -> int:
     cfg.state_dir = a.state_dir or default_state_dir()
     cfg.socket_path = _socket_path(a)
     cfg.mode = a.mode
+    cfg.vision_style = a.vision_style
     cfg.max_steps = a.max_steps
     cfg.max_candidates = a.max_candidates
     cfg.model_timeout_s = a.model_timeout
@@ -192,6 +193,8 @@ def main(argv=None) -> int:
     s.add_argument("--vision-model")
     s.add_argument("--model-peer", help="name of a peer in Ocean's mesh configuration")
     s.add_argument("--mode", choices=("ax", "vision", "auto"), default="auto")
+    s.add_argument("--vision-style", choices=("auto", "generic", "tars"), default="auto",
+                   help="reply format of the vision model (auto: by model name)")
     s.add_argument("--max-steps", type=int, default=40)
     s.add_argument("--max-candidates", type=int, default=120)
     s.add_argument("--model-timeout", type=float, default=20.0)
