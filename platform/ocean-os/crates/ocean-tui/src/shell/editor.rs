@@ -410,6 +410,40 @@ mod tests {
     }
 
     #[test]
+    fn file_size_formats_bytes_kibibytes_and_mebibytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("size.png");
+        let file = fs::File::create(&path).unwrap();
+        let tab = EditorTab::open_image(path).unwrap();
+
+        for (bytes, expected) in [
+            (10, "10 B"),
+            (1023, "1023 B"),
+            (1024, "1.0 KiB"),
+            (2048, "2.0 KiB"),
+            (1024 * 1024 - 1, "1024.0 KiB"),
+            (1024 * 1024, "1.0 MiB"),
+            (2 * 1024 * 1024, "2.0 MiB"),
+        ] {
+            file.set_len(bytes).unwrap();
+            assert_eq!(tab.file_size().as_deref(), Some(expected), "{bytes} bytes");
+        }
+    }
+
+    #[test]
+    fn file_metadata_refreshes_after_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fresh.png");
+        fs::write(&path, b"fresh").unwrap();
+        let tab = EditorTab::open_image(path.clone()).unwrap();
+
+        assert_eq!(tab.modified_ago().as_deref(), Some("just now"));
+        fs::remove_file(path).unwrap();
+        assert_eq!(tab.file_size(), None);
+        assert_eq!(tab.modified_ago(), None);
+    }
+
+    #[test]
     fn missing_path_opens_as_one_empty_line() {
         let dir = TestDir::new();
         let path = dir.0.join("missing.txt");
