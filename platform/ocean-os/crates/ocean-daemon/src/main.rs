@@ -218,6 +218,8 @@ mod turn_continuation;
 /// Ephemeral OpenAI Realtime client-secret mint (voice phases 2/3) — the
 /// pure pieces behind `POST /v1/voice/realtime/client-secret`.
 mod voice_realtime;
+/// Experimental Codex app-server realtime client.
+mod voice_realtime_codex;
 /// xAI STT + TTS endpoints (voice phase 4) — the daemon holds the xAI key
 /// so the surface proxy never needs it.
 mod voice_speech;
