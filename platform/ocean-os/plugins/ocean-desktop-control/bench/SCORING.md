@@ -152,7 +152,7 @@ runs with the same method on both sides or read the difference as ±200 ms.
 These are design targets, not measurements, and are labelled so in every
 report:
 
-- John's bar: "6–10 seconds per step is a lifetime." Any median step cadence
+- The bar set for this work: "6–10 seconds per step is a lifetime." Any median step cadence
   over 6 s is a fail of the product goal regardless of Skydive.
 - Aspiration: first action under about 300 ms after speech ends; 100–250 ms
   between familiar actions; interrupt under about 100 ms.
