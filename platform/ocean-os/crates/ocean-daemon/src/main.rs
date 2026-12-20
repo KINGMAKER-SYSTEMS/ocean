@@ -9591,7 +9591,10 @@ async fn voice_stt(
         Ok(text) => (StatusCode::OK, Json(json!({ "text": text }))),
         Err(err) => {
             tracing::warn!(error = %err, "stt upstream failed");
-            (StatusCode::BAD_GATEWAY, Json(json!({ "error": err })))
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": err.to_string() })),
+            )
         }
     }
 }
