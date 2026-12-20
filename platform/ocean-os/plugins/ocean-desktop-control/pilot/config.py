@@ -47,7 +47,7 @@ class Config:
     mode: str = "auto"                  # ax | vision | auto
     max_candidates: int = 120
     sparse_threshold: int = 6           # fewer labelled candidates than this -> add a screenshot in auto mode
-    max_steps: int = 40
+    max_steps: int = 150
     max_batch: int = 12
     nudge_after_steps: int = 10   # from this many steps on, each look reminds the planner how long it has been at it
     place_search: bool = True          # goto may look a folder up on disk by name

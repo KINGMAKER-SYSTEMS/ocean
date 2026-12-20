@@ -363,7 +363,8 @@ class Observation(object):
 
     def to_text(self, recent: List[str], show_apps: bool, note: Optional[str] = None,
                 places: Optional[List[str]] = None, menus: Optional[List[str]] = None,
-                said: Optional[List[str]] = None, changes: Optional[List[str]] = None) -> str:
+                said: Optional[List[str]] = None, changes: Optional[List[str]] = None,
+                kept: Optional[List[Tuple[str, str]]] = None) -> str:
         lines = []
         lines.append("Frontmost app: %s" % (one_line(self.app.get("name"), 100) or "?"))
         if self.behind:
@@ -390,6 +391,11 @@ class Observation(object):
         if said:
             lines.append("What you said after earlier looks (your own notes; what you read then still holds):")
             lines.extend("  " + one_line(x, 200) for x in said[-4:])
+        if kept:
+            lines.append("Text you saw earlier in this task in other windows (kept for you: no need to go back and look):")
+            for where, text in kept:
+                lines.append("  [%s]" % one_line(where, 120))
+                lines.extend("    " + one_line(x, 400) for x in re.split("[\n\u21b5]", text) if x.strip())
         if recent:
             lines.append("Last actions:")
             lines.extend("  " + one_line(r, 400) for r in recent[-6:])

@@ -708,6 +708,77 @@ class BySight(unittest.TestCase):
         self.assertEqual(seen["sight"], 0)
 
 
+class SettingsWindows(unittest.TestCase):
+    """A document that happens to be called "Security" is not a settings pane."""
+
+    @staticmethod
+    def _rate(app, window, el, raw):
+        from pilot.actions import ground, validate
+        from pilot.observe import Candidate, Observation
+        from pilot.risk import classify
+        ob = Observation()
+        ob.app = {"name": app}
+        ob.window = window
+        ob.candidates = [Candidate(1, el)]
+        ob.by_idx = {1: ob.candidates[0]}
+        a = validate(raw, ob)
+        return classify(a, ground(a, ob).cand, ob).tier
+
+    def test_a_document_title_is_not_a_settings_window(self):
+        box = {"id": "b", "role": "AXCheckBox", "title": "Wrap to Page", "frame": [10, 10, 80, 22], "actions": ["AXPress"]}
+        item = {"id": "m", "role": "AXMenuItem", "title": "Memo - Kitchen.rtf", "frame": [10, 10, 80, 22], "actions": ["AXPress"]}
+        doc = {"title": "Memo - Security.rtf", "document": "file:///Users/sam/Memo%20-%20Security.rtf"}
+        self.assertEqual(self._rate("Editor", doc, item, {"do": "press", "target": 1}), "low")
+        self.assertEqual(self._rate("Editor", {"title": "Security options.txt"}, box, {"do": "press", "target": 1}), "low")
+        # a real settings window still pauses
+        self.assertEqual(self._rate("Editor", {"title": "Privacy & Security"}, box, {"do": "press", "target": 1}), "medium")
+        self.assertEqual(self._rate("System Settings", {"title": "Displays"}, box, {"do": "press", "target": 1}), "medium")
+
+
+class KeptText(unittest.TestCase):
+    """What one window showed stays with the planner when another is in front."""
+
+    @staticmethod
+    def _look(app, title, text, secure=False):
+        from pilot.observe import Candidate, Observation
+        ob = Observation()
+        ob.app = {"name": app}
+        ob.window = {"title": title}
+        el = {"id": "t", "role": "AXSecureTextField" if secure else "AXTextArea", "title": "", "value": text,
+              "frame": [0, 0, 400, 300], "actions": [], "enabled": True}
+        ob.candidates = [Candidate(1, el, long_value=True)]
+        return ob
+
+    def test_other_windows_text_is_carried(self):
+        import collections
+        from pilot.loop import _keep_text
+        seen = collections.OrderedDict()
+        self.assertEqual(_keep_text(seen, self._look("Editor", "Kitchen.rtf", "Kitchen memo\n15 January\nBring mugs back.")), [])
+        kept = _keep_text(seen, self._look("Editor", "Parking.rtf", "Parking memo\n2 March\nBay 4 is closed."))
+        self.assertEqual([k for k, _ in kept], ["Editor: Kitchen.rtf"])
+        self.assertIn("Bring mugs back.", kept[0][1])
+        kept = _keep_text(seen, self._look("Editor", "Untitled", ""))
+        self.assertEqual([k for k, _ in kept], ["Editor: Kitchen.rtf", "Editor: Parking.rtf"])
+        text = self._look("Editor", "Untitled", "").to_text([], show_apps=False, kept=kept)
+        self.assertIn("Text you saw earlier in this task in other windows", text)
+        self.assertIn("    Bay 4 is closed.", text)
+        # back in a window it has seen: that one is on screen, so it is not repeated
+        kept = _keep_text(seen, self._look("Editor", "Kitchen.rtf", "Kitchen memo\n15 January\nBring mugs back, please."))
+        self.assertEqual([k for k, _ in kept], ["Editor: Parking.rtf"])
+        self.assertTrue(seen["Editor: Kitchen.rtf"].endswith("please."))
+
+    def test_bounds(self):
+        import collections
+        from pilot.loop import _keep_text, KEPT_DOCS, KEPT_CHARS, KEPT_TOTAL
+        seen = collections.OrderedDict()
+        for i in range(KEPT_DOCS + 3):
+            _keep_text(seen, self._look("Editor", "doc %d" % i, "x" * 4000))
+        self.assertEqual(len(seen), KEPT_DOCS)
+        kept = _keep_text(seen, self._look("Editor", "other", "short"))
+        self.assertTrue(all(len(t) <= KEPT_CHARS for _, t in kept))
+        self.assertLessEqual(sum(len(t) for _, t in kept), KEPT_TOTAL)
+
+
 class Notebook(unittest.TestCase):
     """What a verified task taught is recalled for the next one like it."""
 
@@ -800,16 +871,30 @@ class ByName(unittest.TestCase):
         self.assertEqual(parse_reply('press 14')[1], [{"do": "press", "target": 14}])
         # the form the action history prints, which planners copy back
         self.assertEqual(parse_reply('press [13] "4" ; press [10] "Multiply"')[1],
-                         [{"do": "press", "name": "4"}, {"do": "press", "name": "Multiply"}])
+                         [{"do": "press", "name": "4", "num": 13}, {"do": "press", "name": "Multiply", "num": 10}])
         self.assertEqual(parse_reply('press [13]')[1], [{"do": "press", "target": 13}])
-        self.assertEqual(parse_reply('type [24] "Search" "trackpad"')[1], [{"do": "type", "name": "Search", "text": "trackpad"}])
+        self.assertEqual(parse_reply('press [13] "4"')[1], [{"do": "press", "name": "4", "num": 13}])
+        self.assertEqual(parse_reply('press 64 "Bench"')[1], [{"do": "press", "name": "Bench", "num": 64}])
+        self.assertEqual(parse_reply('click 31 "holiday.jpg" cmd')[1],
+                         [{"do": "click", "modifiers": ["cmd"], "name": "holiday.jpg", "num": 31}])
+        self.assertEqual(parse_reply('type [24] "Search" "trackpad"')[1],
+                         [{"do": "type", "name": "Search", "text": "trackpad", "num": 24}])
+        self.assertEqual(parse_reply('type 24 "Search" "trackpad"')[1],
+                         [{"do": "type", "name": "Search", "text": "trackpad", "num": 24}])
         self.assertEqual(parse_reply('type [24] "hello"')[1], [{"do": "type", "target": 24, "text": "hello"}])
+        self.assertEqual(parse_reply('type 24 "hello"')[1], [{"do": "type", "target": 24, "text": "hello"}])
         for bad in ('press ""', 'press the big "Save" button now', 'press "Save" "Cancel"'):
             with self.assertRaises(InvalidAction):
                 parse_reply(bad)
 
     def test_press_by_name(self):
         h, done = self._run(['press "Sort by Size"', 'done "ok"'])
+        self.assertTrue(done["ok"], done)
+        self.assertEqual(h.world()["sort"], "size")
+
+    def test_a_number_written_with_the_name_settles_what_the_name_cannot(self):
+        # a name nothing has, with the number of a real element from the look the planner read
+        h, done = self._run([lambda body: 'press %d "the size sorter"' % find(body, "Sort by Size"), 'done "ok"'])
         self.assertTrue(done["ok"], done)
         self.assertEqual(h.world()["sort"], "size")
 

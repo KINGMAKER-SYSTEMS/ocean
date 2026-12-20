@@ -854,6 +854,17 @@ MENU_MEDIUM = re.compile(r"^(?:quit\b.*|move to (?:trash|bin)|revert\b.*|eject\b
                          r"close all|hide others|print|share\b.*(?:\u2026|\.\.\.)?)$", re.I)
 
 
+def _settings_title(ob: Observation, cand: Candidate) -> str:
+    """The window title, as far as it can say "this is a settings window". A
+    document's own name cannot (a file called "Security memo.rtf" is not a
+    settings pane), and a menu-bar command belongs to the app, not the window."""
+    win = ob.window if isinstance(ob.window, dict) else {}
+    if cand.id == "menu" or win.get("document"):
+        return ""
+    title = win.get("title") or ""
+    return "" if re.search(r"\.\w{2,5}(\s|$)", title) else title
+
+
 def _rate_menu_path(v: Verdict, path: List[str]) -> None:
     title = (path[-1] if path else "").strip()
     whole = " > ".join(path)
@@ -902,7 +913,7 @@ def classify(a, cand: Optional[Candidate], ob: Optional[Observation]) -> Verdict
             if cand.path:
                 _classify_item(cand.path, v)   # what the item really is, whatever name is shown
         if cand is not None and cand.role in SETTING_ROLES and ob is not None and SETTINGS_HINT.search(
-                "%s %s" % (ob.app.get("name") or "", ob.window.get("title") or "")):
+                "%s %s" % (ob.app.get("name") or "", _settings_title(ob, cand))):
             v.raise_to("medium", "changes a setting")
         if cand is not None and re.search(r"close", cand.label or "", re.I) and ob is not None \
                 and EDITED_WINDOW.search(ob.window.get("title") or ""):

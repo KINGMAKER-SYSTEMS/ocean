@@ -332,13 +332,19 @@ def _one_command(toks: List[Tuple[str, Any]]) -> Dict[str, Any]:
             args += [("w", m.group(1)), ("w", m.group(2))]
         else:
             args.append(t)
-    if do in _CLICK_KINDS + ("press", "type") and args and args[0][0] == "w" and _BRACKET_NUM.match(args[0][1]):
-        # `press [13] "4"`, the way the action history prints a step: the name
-        # is the target (numbers move, names do not); `press [13]` is press 13
+    num_hint = None  # type: Optional[int]
+    if do in _CLICK_KINDS + ("press", "type") and args and args[0][0] == "w":
+        # `press 64 "Bench"` and `press [13] "4"`: a number with the element's
+        # name after it, the way the element list and the action history
+        # print one. The name is the target (numbers move, names do not) and
+        # the number says which one was meant if the name is not enough.
+        # `press [13]` alone is press 13.
+        br = _BRACKET_NUM.match(args[0][1])
+        n = int(args[0][1][1:-1]) if br else _int_tok(args[0])
         quoted = sum(1 for t in args[1:3] if t[0] == "s")
-        if quoted >= (2 if do == "type" else 1):      # type [24] "Search" "text": the field's name, then the text
-            args = args[1:]
-        else:
+        if n is not None and quoted >= (2 if do == "type" else 1):   # type 24 "Search" "text": field name, then text
+            num_hint, args = n, args[1:]
+        elif br:
             args[0] = ("w", args[0][1][1:-1])
     raw = {"do": do}  # type: Dict[str, Any]
     if args and args[-1][0] == "w" and args[-1][1].lower() in _RISK_MARK:
@@ -472,6 +478,8 @@ def _one_command(toks: List[Tuple[str, Any]]) -> Dict[str, Any]:
         if len(args) != 1 or args[0][0] != "s":
             raise InvalidAction("ask needs a quoted question")
         raw["question"] = args[0][1]
+    if num_hint is not None and "name" in raw:
+        raw["num"] = num_hint
     return raw
 
 

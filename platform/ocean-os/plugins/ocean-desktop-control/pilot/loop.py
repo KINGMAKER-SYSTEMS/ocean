@@ -96,6 +96,7 @@ class Task(object):
         self.notes = []            # type: List[str]
         self.prev_signature = None
         self.prev_items = None       # what the look the planner last saw showed (observe.items_of)
+        self.seen_text = collections.OrderedDict()   # "App: window" -> the main text it showed, newest last
         self.found = set()           # find questions already answered in this task
         self.recalled_for = set()    # apps whose notes were already shown in this task
         self.recalled = []           # ids of the notebook notes shown
@@ -1270,7 +1271,8 @@ class Pilot(object):
         items_now = items_of(ob)
         obs_text = ob.to_text(task.recent, show_apps=True, note=" ".join(notes) if notes else None,
                               places=places, menus=self._menu_tops(ob), said=task.said,
-                              changes=changes_between(task.prev_items, items_now))
+                              changes=changes_between(task.prev_items, items_now),
+                              kept=_keep_text(task.seen_text, ob))
         task.prev_items = items_now
         use_vision = ob.image_b64 is not None and self.vision is not None
         client = self.vision if use_vision else self.planner
@@ -1344,6 +1346,18 @@ class Pilot(object):
                     return fresh
                 cur = cur_box[0] = fresh
             c, same = find_named(cur, name, role)
+            num = raw.get("num")
+            if isinstance(num, int) and c is None:
+                # the planner also wrote a number: it settles which of several
+                # same-named things was meant, and in the look the planner
+                # itself read it stands when the name alone finds nothing
+                # (a name it shortened, or the text of a row's first column)
+                if same:
+                    c = next((x for x in same if x.idx == num), None)
+                    if c is not None:
+                        same = []
+                elif batch == 0 and num in cur.by_idx:
+                    c = cur.by_idx[num]
             if c is not None or same or time.monotonic() >= deadline:
                 break
             with self._cv:
@@ -1355,7 +1369,7 @@ class Pilot(object):
             if at == "abandon":
                 return "abandon"
             if at is not None:
-                out = {k: v for k, v in raw.items() if k not in ("name", "role")}
+                out = {k: v for k, v in raw.items() if k not in ("name", "role", "num")}
                 out["do"] = _SIGHT_VERBS[raw["do"]]
                 out["target"] = {"x": at[0], "y": at[1]}
                 task.notes.append('"%s" is not in the element list; it was found by looking at the screen and clicked '
@@ -1376,7 +1390,7 @@ class Pilot(object):
                       risk="low", ok=False, error="ambiguous name" if same else "no such name",
                       ms=_ms(0, 0, 0, 0, 0), via="key")
             return "stop"
-        out = {k: v for k, v in raw.items() if k not in ("name", "role")}
+        out = {k: v for k, v in raw.items() if k not in ("name", "role", "num")}
         out["target"] = c.idx
         return out, cur
 
@@ -2315,6 +2329,34 @@ def _same_spot(a: Candidate, b: Candidate) -> bool:
         cx, cy = p[0] + p[2] / 2.0, p[1] + p[3] / 2.0
         return q[0] <= cx <= q[0] + q[2] and q[1] <= cy <= q[1] + q[3]
     return inside(fa, fb) or inside(fb, fa)
+
+
+KEPT_DOCS, KEPT_CHARS, KEPT_TOTAL = 6, 1500, 5000
+
+
+def _keep_text(seen: "collections.OrderedDict", ob: Observation) -> List[Tuple[str, str]]:
+    """The planner's memory for what it has read: the main text of each
+    window it has been shown in this task, so it need not go back to look,
+    and can carry what one window says into another. Returns the texts from
+    windows other than the one in front (that one is on screen), newest
+    last, and records the one in front. Password fields are never kept."""
+    app = one_line((ob.behind or ob.app or {}).get("name") or "", 60)
+    title = one_line((ob.window or {}).get("title") or "", 80) if isinstance(ob.window, dict) else ""
+    here = "%s: %s" % (app, title) if title else None
+    main = next((c for c in ob.candidates if c.long_value and isinstance(c.value, str) and not c.secure), None)
+    if here and main is not None and len(main.value.strip()) >= 12:
+        seen.pop(here, None)
+        seen[here] = main.value.strip()[:KEPT_CHARS]
+        while len(seen) > KEPT_DOCS:
+            seen.popitem(last=False)
+    out, total = [], 0
+    for where, text in reversed(list(seen.items())):
+        if where == here:
+            continue
+        if total + len(text) > KEPT_TOTAL:
+            break
+        out.append((where, text)); total += len(text)
+    return list(reversed(out))
 
 
 # commands that can fall back to finding their target by sight, and what they become at a point
