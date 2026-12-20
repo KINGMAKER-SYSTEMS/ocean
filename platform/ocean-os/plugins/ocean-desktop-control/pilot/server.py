@@ -195,6 +195,8 @@ class ControlServer(object):
             return pl.history(p.get("task_id"), p.get("limit") or 200)
         if method == "tasks":
             return pl.tasks(p.get("limit") or 20)
+        if method == "verdict":
+            return pl.verdict(p.get("task_id"), p.get("ok"))
         if method == "continue":
             if not p.get("task_id"):
                 raise PilotError("bad_request", "task_id is required")

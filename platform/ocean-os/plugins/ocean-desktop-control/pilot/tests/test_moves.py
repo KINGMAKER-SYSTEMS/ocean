@@ -475,7 +475,7 @@ class SelectText(unittest.TestCase):
         r = h.pilot.say("make the title bold")
         h.wait_done(r["task_id"], timeout=20)
         second, third = (last_user_text(h.model.requests[i]["body"]) for i in (1, 2))
-        self.assertIn("takes one element number", second)
+        self.assertIn("takes an element's number or its name", second)
         self.assertNotIn("You sent exactly that before", second)
         self.assertIn("You sent exactly that before", third)
 
@@ -617,6 +617,93 @@ class Changes(unittest.TestCase):
         self.assertIn("What changed since your last reply", second)
         self.assertIn('Appeared: row "Receipts', second)
         self.assertIn('Gone: row "notes.txt', second)
+
+
+class ByName(unittest.TestCase):
+    """An element can be given by its name; it is found on the screen as it
+    is when the command runs."""
+
+    def tearDown(self):
+        h = getattr(self, "h", None)
+        if h is not None:
+            h.close()
+
+    def _run(self, replies, front="Files", say="sort these out for me please, thanks"):
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            r = replies[min(n, len(replies)) - 1]
+            return chunks(r(body) if callable(r) else r)
+        self.h = h = Harness(rule)
+        h.fake("_fake.front", {"app": front})
+        r = h.pilot.say(say)
+        return h, h.wait_done(r["task_id"], timeout=20)
+
+    def test_parsing(self):
+        self.assertEqual(parse_reply('press "Save"')[1], [{"do": "press", "name": "Save"}])
+        self.assertEqual(parse_reply('press button "Add Tags"')[1], [{"do": "press", "name": "Add Tags", "role": "button"}])
+        self.assertEqual(parse_reply('click "notes.txt" cmd')[1],
+                         [{"do": "click", "name": "notes.txt", "modifiers": ["cmd"]}])
+        self.assertEqual(parse_reply('dclick row "Reports"')[1], [{"do": "double_click", "name": "Reports", "role": "row"}])
+        self.assertEqual(parse_reply('rclick menu item "Copy"')[1],
+                         [{"do": "right_click", "name": "Copy", "role": "menuitem"}])
+        self.assertEqual(parse_reply('type "Subject" "Hello"')[1], [{"do": "type", "name": "Subject", "text": "Hello"}])
+        self.assertEqual(parse_reply('press 14')[1], [{"do": "press", "target": 14}])
+        for bad in ('press ""', 'press the big "Save" button now', 'press "Save" "Cancel"'):
+            with self.assertRaises(InvalidAction):
+                parse_reply(bad)
+
+    def test_press_by_name(self):
+        h, done = self._run(['press "Sort by Size"', 'done "ok"'])
+        self.assertTrue(done["ok"], done)
+        self.assertEqual(h.world()["sort"], "size")
+
+    def test_a_row_by_the_start_of_its_name(self):
+        h, done = self._run(['press "notes.txt"', 'done "ok"'])
+        self.assertEqual(h.world()["selected"], "notes.txt")
+
+    def test_a_name_that_only_appears_after_the_command_before_it(self):
+        # Cancel is not on the screen the planner saw: Save puts the panel up
+        h, done = self._run(['press "Save" ; press "Cancel"', 'done "ok"'], front="Editor")
+        self.assertTrue(done["ok"], done)
+        self.assertIsNone(h.world()["panel"])
+        self.assertEqual(len(h.model.requests), 2)
+
+    def test_typing_into_a_field_by_name(self):
+        h, done = self._run(['type "Subject" "Hello" ; type "To" "sam@example.com"', 'done "ok"'], front="Mail")
+        self.assertEqual(h.world()["mail"]["subject"], "Hello")
+        self.assertEqual(h.world()["mail"]["to"], "sam@example.com")
+
+    def test_no_such_name_says_so_and_runs_nothing(self):
+        h, done = self._run(['press "Frobnicate"', 'done "ok"'])
+        text = last_user_text(h.model.requests[1]["body"])
+        self.assertIn('nothing on the screen is named "Frobnicate"', text)
+        log = h.fake("_fake.log")
+        log = log.get("log", log) if isinstance(log, dict) else log
+        self.assertEqual([e for e in log if e.get("method") in ("ax_press", "click")], [])
+
+    def test_a_shared_name_asks_for_the_number(self):
+        h, done = self._run(['press "Sort by"', 'done "ok"'])
+        text = last_user_text(h.model.requests[1]["body"])
+        self.assertIn('2 elements are named "Sort by"', text)
+        self.assertEqual(h.world()["sort"], "none")
+
+    def test_a_named_send_still_stops_for_review(self):
+        # mid-reply the send is held back; proposed again it raises a card nobody answers
+        h, done = self._run(['type "Subject" "Hi" ; press "Send"', 'press "Send"', 'done "ok"'], front="Mail",
+                            say="send sam a note that says hi")
+        cards = [e for e in h.events if e.get("event") == "review"]
+        self.assertEqual([c.get("risk") for c in cards], ["high"])
+        self.assertIn("Send", cards[0].get("title") or "")
+        self.assertFalse(h.world()["mail"]["sent"])
+        self.assertFalse(done["ok"])
+
+    def test_a_reply_longer_than_the_limit_runs_its_first_commands(self):
+        from pilot.actions import MAX_COMMANDS_PER_REPLY
+        line = " ; ".join(["key down"] * (MAX_COMMANDS_PER_REPLY + 3))
+        acts = parse_reply(line)[1]
+        self.assertEqual(len(acts), MAX_COMMANDS_PER_REPLY + 1)
+        self.assertEqual(acts[-1]["do"], "_rejected")
+        self.assertIn("at most", acts[-1]["why"])
 
 
 class FindCommands(unittest.TestCase):

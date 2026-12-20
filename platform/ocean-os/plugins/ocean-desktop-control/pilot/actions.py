@@ -236,7 +236,7 @@ def _cmd_text(toks: List[Tuple[str, Any]]) -> str:
 _INT_RE = re.compile(r"^[\[#(]?(-?\d+)[\])]?[,.]?$")
 _POINT_TOK = re.compile(r"^[\[(]?(-?\d+),(-?\d+)[\])]?[,.]?$")
 # The prompt tells the model to join at most this many commands in one reply.
-MAX_COMMANDS_PER_REPLY = 8
+MAX_COMMANDS_PER_REPLY = 12
 _FENCE_LINE = re.compile(r"^`{3,}\w*$")
 
 
@@ -286,6 +286,25 @@ def _int_tok(tok: Tuple[str, Any]) -> Optional[int]:
         return None
     m = _INT_RE.match(tok[1])
     return int(m.group(1)) if m else None
+
+
+_ROLE_WORD = re.compile(r"^[A-Za-z]{2,20}$")
+
+
+def _named_target(args: List[Tuple[str, Any]]) -> Optional[Tuple[Optional[str], str]]:
+    """(role or None, name) for `"Save"`, `button "Save"`, `menu item "Copy"`:
+    at most two plain words, then one quoted name."""
+    if not args or args[-1][0] != "s" or len(args) > 3:
+        return None
+    name = str(args[-1][1]).strip()
+    if not name or len(name) > 120 or any(ch in name for ch in "\n\r\t"):
+        return None
+    words = []
+    for t in args[:-1]:
+        if t[0] != "w" or not _ROLE_WORD.match(str(t[1])):
+            return None
+        words.append(str(t[1]).lower())
+    return ("".join(words) or None), name
 
 
 def _one_command(toks: List[Tuple[str, Any]]) -> Dict[str, Any]:
@@ -346,13 +365,24 @@ def _one_command(toks: List[Tuple[str, Any]]) -> Dict[str, Any]:
         raw["combo"] = normalise_combo(args[0][1])
     elif do in ("press", "click", "double_click", "right_click"):
         k = target_from(0)
-        if k == 0 or k != len(args):
-            raise InvalidAction('%s takes one element number, like %s 12 (to select text: select "the exact text")'
-                                % (word, word))
+        named = _named_target(args) if k == 0 else None
+        if named is not None:
+            # press "Save", click row "notes.txt": the loop finds the element
+            # by its name on the screen as it is when the command runs
+            raw["name"] = named[1]
+            if named[0]:
+                raw["role"] = named[0]
+        elif k == 0 or k != len(args):
+            raise InvalidAction('%s takes an element\'s number or its name in quotes, like %s 12 or %s "Save" '
+                                '(to select text: select "the exact text")' % (word, word, word))
     elif do == "type":
         k = 0
         if args and ints[0] is not None and len(args) >= 2:
             raw["target"] = ints[0]
+            k = 1
+        elif len(args) == 2 and args[0][0] == "s" and args[1][0] == "s" and args[0][1].strip() and \
+                len(args[0][1]) <= 120:
+            raw["name"] = args[0][1].strip()      # type "Subject" "Hello": the field by its name
             k = 1
         # `type N ""` clears field N; a bare `type ""` does nothing and is rejected
         if len(args) != k + 1 or args[k][0] != "s" or (args[k][1] == "" and k == 0):
@@ -450,10 +480,17 @@ def parse_command_line(line: str) -> List[Dict[str, Any]]:
     if not s or s[0] in "{[" or _FENCE_LINE.match(s):
         raise InvalidAction("not a command line")
     cmds = _cmd_tokens(s)
-    if not cmds or len(cmds) > MAX_COMMANDS_PER_REPLY:
+    if not cmds or len(cmds) > 4 * MAX_COMMANDS_PER_REPLY:
         raise InvalidAction("not a command line")
     out = []  # type: List[Dict[str, Any]]
     for c in cmds:
+        if len(out) >= MAX_COMMANDS_PER_REPLY:
+            # A longer line is still a command line: the first ones run, and
+            # the planner is told where it was cut.
+            out.append({"do": "_rejected", "text": _cmd_text(c)[:120],
+                        "why": "one reply runs at most %d commands; look at the screen and send the rest"
+                               % MAX_COMMANDS_PER_REPLY})
+            break
         try:
             out.append(_one_command(c))
         except InvalidAction as e:

@@ -23,12 +23,14 @@ from .actions import (Action, InvalidAction, execute, ground, parse_reply, parse
                       split_reply, validate, why_not_a_command)
 from . import discover
 from . import menus as menu_names
+from . import notebook as notes_mod
 from .deskd_client import (BadRequest, DeskdError, DeskdGone, DeskdTimeout, NotFound,
                            NotPermitted, SecureInput, Stopped, SystemPrompt, UserActive)
 from .instant import installed_apps, instant_command
 from .journal import Journal
 from .model import ModelCall, ModelCancelled, ModelClient, ModelError, ModelTimeout, ModelUnavailable
-from .observe import (DIALOG_SUBROLES, Candidate, Frame, Observation, changes_between, items_of, match_candidate, observe,
+from .observe import (DIALOG_SUBROLES, Candidate, Frame, Observation, changes_between, find_named, items_of,
+                      match_candidate, observe, short_role,
                       one_line, same_element)
 from .places import PlaceIndex, file_panel, resolve_place
 from .risk import (ORDER, bare_site, canon_combo, classify, host_was_asked_for, is_nav_combo,
@@ -94,6 +96,8 @@ class Task(object):
         self.prev_signature = None
         self.prev_items = None       # what the look the planner last saw showed (observe.items_of)
         self.found = set()           # find questions already answered in this task
+        self.recalled_for = set()    # apps whose notes were already shown in this task
+        self.recalled = []           # ids of the notebook notes shown
         self.force_vision = False
         self.last_key = None
         self.same = 0
@@ -191,6 +195,14 @@ class Pilot(object):
         self._batch_focus = None
         self._menu_names = {}  # type: Dict[Any, List[str]]   # pid -> menu names, read once
         self._commands = {}    # type: Dict[Any, Any]         # pid -> discover.Index of the app's menu commands
+        # What earlier tasks on this Mac taught. It lives under the state
+        # folder and must never break a task: any failure turns it off.
+        self.notebook = None
+        if cfg.notebook and cfg.state_dir:
+            try:
+                self.notebook = notes_mod.Notebook(os.path.join(cfg.state_dir, "notebook"))
+            except (OSError, ValueError):
+                self.notebook = None
         self._batch_moved = False
         self._batch_typed_into = None   # type: Optional[Candidate]
         self._batch_prev = None         # type: Optional[str]
@@ -675,6 +687,9 @@ class Pilot(object):
             self._manual_pause = False
             if not self.stopped and self.task is None:
                 self._set_state("idle")
+        if self.notebook is not None:
+            threading.Thread(target=self._learn, args=(task.id, list(task.recalled)), name="pilot-learn",
+                             daemon=True).start()
 
     # ------------------------------------------------------------------
     # worker
@@ -1241,6 +1256,9 @@ class Pilot(object):
             self.journal.write(task.id, "prompt_prefix", {"hash": task.prefix_hash,
                                                           "system": prompts.SYSTEM, "goal": goal_text})
         notes = list(task.notes)
+        hint = self._recall(task, ob)
+        if hint:
+            notes.append(hint)
         here = ob.window.get("document") if isinstance(ob.window, dict) else None
         places = ["%s is at %s" % (n, p) for n, p in task.places.items() if p != here]
         # what this look shows that the look the planner last saw did not
@@ -1302,6 +1320,108 @@ class Pilot(object):
             if len(self._menu_names) > 40:
                 self._menu_names.pop(next(iter(self._menu_names)))
         return self._menu_names[pid] or None
+
+    def _resolve_name(self, task: Task, ob: Observation, raw: Dict[str, Any], batch: int,
+                      epoch_box: List[int], cur_box: List[Observation]):
+        """`press "Save"` as the same command with that element's number, and
+        the look it was found in; or the outcome for _act when nothing, or
+        more than one thing, has that name. The first command of a reply is
+        looked up in what the planner saw. A later one gets a fresh look, and
+        a moment for a sheet or dialog to finish appearing."""
+        name = one_line(raw.get("name"), 120)
+        role = raw.get("role") if isinstance(raw.get("role"), str) else None
+        cur = cur_box[0]
+        deadline = time.monotonic() + (self.cfg.name_wait_ms / 1000.0 if batch > 0 else 0.0)
+        while True:
+            if batch > 0:
+                fresh = self._fresh_look(task, ob)
+                if isinstance(fresh, str):
+                    return fresh
+                cur = cur_box[0] = fresh
+            c, same = find_named(cur, name, role)
+            if c is not None or same or time.monotonic() >= deadline:
+                break
+            with self._cv:
+                if self.epoch != epoch_box[0] or self.stopped:
+                    return "abandon"
+                self._cv.wait(0.15)
+        if c is None:
+            task.invalid += 1
+            what = '%s "%s"' % (raw.get("do"), name)
+            if same:
+                task.notes.append('%s was not run: %d elements are named "%s": %s. Use the number of the one you mean.'
+                                  % (what, len(same), name,
+                                     ", ".join("%d %s" % (x.idx, short_role(x.role)) for x in same[:6])))
+            else:
+                task.notes.append('%s was not run: nothing on the screen is named "%s". Use a name or a number '
+                                  "from the element list; for something not shown, find or key cmd+space." % (what, name))
+            self.journal.write(task.id, "dropped", {"action": what, "reason": "ambiguous name" if same else "no such name"})
+            self.emit("step", n=task.steps + 1, action={"do": str(raw.get("do"))[:20], "desc": what[:120]},
+                      risk="low", ok=False, error="ambiguous name" if same else "no such name",
+                      ms=_ms(0, 0, 0, 0, 0), via="key")
+            return "stop"
+        out = {k: v for k, v in raw.items() if k not in ("name", "role")}
+        out["target"] = c.idx
+        return out, cur
+
+    def _recall(self, task: Task, ob: Observation) -> Optional[str]:
+        """What the notebook holds for this app and goal, once per app per
+        task. Hints only: a recalled command is parsed, checked and reviewed
+        like any other."""
+        nb = self.notebook
+        name = (ob.behind or ob.app or {}).get("name")
+        if nb is None or not name or name in task.recalled_for:
+            return None
+        task.recalled_for.add(name)
+        try:
+            text = nb.recall(name, task.goal, "")
+            ids = list(nb.last_recalled)
+        except Exception as e:   # the notebook is an aid; a bad file must not stop the task
+            self.journal.write(task.id, "recall", {"error": one_line(e, 200)})
+            return None
+        if not text:
+            return None
+        task.recalled.extend(ids)
+        self.journal.write(task.id, "recall", {"app": one_line(name, 60), "ids": ids})
+        return text
+
+    def _learn(self, task_id: str, recalled: List[str], outcome: Any = None) -> Dict[str, Any]:
+        """Write down what a finished task taught, and count the notes it used
+        as having helped or not. Without a verdict only a save the pilot saw
+        on disk counts as success; a bare "done" teaches no recipe."""
+        nb = self.notebook
+        if nb is None:
+            return {"notes": 0, "off": True}
+        try:
+            rows = self.journal.history(task_id)
+            learnt, why = notes_mod.learn_explained(rows, outcome)
+            added = nb.add(learnt) if learnt else 0
+            oc = notes_mod.outcome_of(rows, outcome)
+            if recalled and oc.get("verified") and oc.get("success") is not None:
+                nb.record(recalled, bool(oc["success"]))
+            out = {"notes": added, "learnt": len(learnt), "verified": bool(oc.get("verified")),
+                   "by": oc.get("by"), "why_not": [one_line(w, 160) for w in why[:4]]}
+        except Exception as e:
+            out = {"notes": 0, "error": one_line(e, 200)}
+        self.journal.write(task_id, "learned", out)
+        return out
+
+    def verdict(self, task_id: str, ok: bool) -> Dict[str, Any]:
+        """A checked outcome for a finished task, from whoever verified it
+        (the benchmark's checkers, or the person): the notebook learns from
+        it as a verified run."""
+        if not isinstance(ok, bool) or not isinstance(task_id, str) or not task_id:
+            raise PilotError("bad_request", "task_id and ok (true or false) are required")
+        rows = self.journal.history(task_id)
+        if not rows:
+            raise PilotError("not_found", "no such task")
+        if self.task is not None and self.task.id == task_id:
+            raise PilotError("busy", "that task is still running")
+        ids = []
+        for r in rows:
+            if r.get("kind") == "recall":
+                ids.extend(x for x in (r.get("ids") or []) if isinstance(x, str))
+        return self._learn(task_id, ids, ok)
 
     def _discover_dir(self) -> Optional[str]:
         return os.path.join(self.cfg.state_dir, "discover") if self.cfg.state_dir else None
@@ -1535,6 +1655,14 @@ class Pilot(object):
             if isinstance(out, str):
                 return out
             raw = out
+        named = isinstance(raw.get("name"), str) and "target" not in raw
+        if named:
+            # An element given by name is found on the screen as it is now,
+            # which for a later command of a reply is after the earlier ones.
+            out = self._resolve_name(task, ob, raw, batch, epoch_box, cur_box)
+            if isinstance(out, str):
+                return out
+            raw, ob = out
         try:
             a = validate(raw, ob)
         except InvalidAction as e:
@@ -1570,7 +1698,7 @@ class Pilot(object):
         # ---- a fresh look for follow-ups
         cur = cur_box[0]
         bare_type = a.do == "type" and a.target is None and a.point is None
-        if batch > 0 and (self._needs_fresh_look(a) or (bare_type and self._batch_moved)):
+        if batch > 0 and not named and (self._needs_fresh_look(a) or (bare_type and self._batch_moved)):
             fresh = self._fresh_look(task, ob)
             if isinstance(fresh, str):
                 return fresh

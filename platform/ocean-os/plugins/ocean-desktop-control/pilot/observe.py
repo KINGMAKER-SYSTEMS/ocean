@@ -6,6 +6,7 @@ reports, with no knowledge of particular apps."""
 import hashlib
 import re
 import time
+import unicodedata
 from typing import Any, Dict, List, Optional, Tuple
 
 from .deskd_client import NotFound
@@ -542,6 +543,58 @@ def match_candidate(orig: "Candidate", ob: "Observation", tol: float = 6.0) -> O
     when there is no such element or more than one."""
     found = [c for c in ob.candidates if same_element(orig, c, tol)]
     return found[0] if len(found) == 1 else None
+
+
+def _norm_name(s: Any) -> str:
+    s = unicodedata.normalize("NFKC", s if isinstance(s, str) else "").replace("\u2026", "...")
+    s = re.sub(r"\s+", " ", s).strip().strip("\"'\u201c\u201d\u2018\u2019").strip().casefold()
+    while s.endswith("..."):
+        s = s[:-3].rstrip()
+    return s.rstrip(":").rstrip()
+
+
+def find_named(ob: "Observation", name: str, role: Optional[str] = None
+               ) -> Tuple[Optional["Candidate"], List["Candidate"]]:
+    """The element the planner means by a name: (the one element, or None;
+    the elements that share the best kind of match). An exact name beats an
+    unnamed element showing exactly that text, which beats a name that starts
+    with it, which beats a name that contains it. Among equals the role asked
+    for, then enabled ones, then ones that can be pressed, are preferred; a
+    control and its own caption count as one."""
+    want = _norm_name(name)
+    if not want:
+        return None, []
+    role = re.sub(r"[^a-z]", "", (role or "").casefold())
+    tiers = ([], [], [], [])  # type: Tuple[List[Candidate], ...]
+    for c in ob.candidates:
+        lab = _norm_name(c.label)
+        val = _norm_name(c.value) if isinstance(c.value, str) and not c.secure else ""
+        if lab == want:
+            tiers[0].append(c)
+        elif not lab and val == want:
+            tiers[1].append(c)
+        elif lab.startswith(want) and (len(lab) == len(want) or not lab[len(want)].isalnum()):
+            tiers[2].append(c)
+        elif len(want) >= 3 and want in lab:
+            tiers[3].append(c)
+    for t in tiers:
+        if not t:
+            continue
+        for keep in ((lambda c: role and role in short_role(c.role).replace(" ", "")),
+                     (lambda c: c.enabled),
+                     (lambda c: bool(c.actions) and c.role != "AXStaticText")):
+            if len(t) > 1:
+                some = [c for c in t if keep(c)]
+                if some:
+                    t = some
+        if len(t) > 1 and all(_inside(c.center, t[0].frame) or _inside(t[0].center, c.frame) for c in t[1:]):
+            t = t[:1]
+        return (t[0] if len(t) == 1 else None), t
+    return None, []
+
+
+def _inside(pt: Tuple[float, float], fr: List[float]) -> bool:
+    return fr[0] <= pt[0] <= fr[0] + fr[2] and fr[1] <= pt[1] <= fr[1] + fr[3]
 
 
 def items_of(ob: "Observation") -> Dict[str, Any]:

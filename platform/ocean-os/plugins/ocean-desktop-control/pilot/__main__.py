@@ -34,6 +34,8 @@ def cmd_serve(a) -> int:
     cfg.model_timeout_s = a.model_timeout
     cfg.speak = a.speak
     cfg.keep_frames = a.keep_frames
+    if getattr(a, "no_notebook", False):
+        cfg.notebook = False
     if getattr(a, "no_instant", False):
         cfg.instant = False
     cfg.resume_after_idle_ms = a.resume_after_idle_ms
@@ -208,6 +210,8 @@ def main(argv=None) -> int:
     s.add_argument("--resume-after-idle-ms", type=int, default=1500)
     s.add_argument("--speak", action="store_true")
     s.add_argument("--keep-frames", action="store_true")
+    s.add_argument("--no-notebook", action="store_true",
+                   help="neither recall what earlier tasks on this Mac taught nor learn from this run")
     s.add_argument("--no-instant", action="store_true",
                    help="ask the planner even for one plain command (open an app, scroll, press a key)")
     s.add_argument("--listen", action="store_true", help="open the microphone through the helper")

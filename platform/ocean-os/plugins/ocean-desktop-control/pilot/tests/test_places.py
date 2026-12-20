@@ -135,7 +135,7 @@ class Commands(unittest.TestCase):
         line = 'key cmd+n ; type "Hi" ; key cmd+s ; type "Launch update" ; goto "Bench" ; key return'
         self.assertEqual([a["do"] for a in parse_reply(line)[1]], ["key", "type", "key", "type", "goto", "key"])
         with self.assertRaises(InvalidAction):
-            parse_reply(" ; ".join(["key down"] * 9))
+            parse_reply(" ; ".join(["key down"] * 60))      # that long is not a command line at all
 
     def test_a_point_written_with_a_comma(self):
         want = [{"do": "click", "target": {"x": 467, "y": 520}}]
