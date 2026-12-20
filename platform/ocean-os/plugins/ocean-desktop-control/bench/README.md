@@ -36,7 +36,17 @@ when the Mac is free.
 
 ## Run Skydive (guided session, one person, ~25 minutes)
 
-    python3 bench/run.py --adapter external --label skydive --preset owner
+    python3 bench/run.py --adapter external --label skydive --preset owner --assistant-process <NAME>
+
+`<NAME>` is the process that posts Skydive's clicks and keys, as the tracer
+reports it (`source_name` of its `input` events in `runs/<run_id>.json`).
+Give `--assistant-process` once per process if it posts from more than one.
+Without it, every synthetic event not from the harness or a remote-desktop
+agent counts as Skydive's, so another tool's events (a text expander, a
+window manager, a still-running Ocean helper) would be counted as its
+actions; the summary and `compare.py` print a warning when that happens.
+Events from other named processes are counted for no one and their number is
+reported. The pilot adapter names `deskd` itself.
 
 `--preset owner` is 13 tasks chosen to cover every axis in one sitting; use
 `--suite real --runs 1` for all 22. Per task the harness prepares the scratch

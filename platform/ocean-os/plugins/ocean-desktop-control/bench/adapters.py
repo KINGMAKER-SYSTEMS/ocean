@@ -175,8 +175,12 @@ class ScriptedOperator:
 class ExternalAdapter:
     name = "external"
 
-    def __init__(self, label, operator, prompter, timeline, deskd=None, play_audio=False, audio_dir=None, idle_s=20):
+    def __init__(self, label, operator, prompter, timeline, deskd=None, play_audio=False, audio_dir=None, idle_s=20,
+                 assistant_procs=()):
         self.label = label
+        # Process names that post the other assistant's input. Empty: any synthetic poster that is
+        # not the harness or a remote-desktop agent counts (reported as attribution "any_synthetic").
+        self.assistant_procs = list(assistant_procs)
         self.op = operator
         self.prompter = prompter
         self.tl = timeline
@@ -362,6 +366,8 @@ class PilotAdapter:
         self.audio_dir = Path(audio_dir) if audio_dir else HERE / "audio"
         self.fake = fake
         self.harness_pids = []
+        # The pilot acts only through deskd; the fake pilot's stand-in reports itself as "standin".
+        self.assistant_procs = ["standin"] if fake else ["deskd"]
         self.cursor = 0
         self.task = None
         self.decided = set()

@@ -175,6 +175,11 @@ def mark(ts, kind, **kw):
     return dict(kw, event="mark", kind=kind, ts=ts, src="harness")
 
 
+def win(ts, owner, layer=0, pid=742, gone=False):
+    return {"event": "window_gone" if gone else "window_new", "src": "kit", "ts": ts, "owner": owner, "pid": pid, "layer": layer,
+            "number": 1, "bounds": {}}
+
+
 class Metrics(unittest.TestCase):
     def test_pct_and_dist(self):
         self.assertEqual(metrics.pct([1, 2, 3, 4], 0.5), 2.5)
@@ -256,6 +261,97 @@ class Metrics(unittest.TestCase):
         self.assertEqual(m["redirect_first_new_ms"], 2000)
         self.assertEqual(m["priority_violations"], 1)
         self.assertEqual(m["interventions"], 1)  # hardware input outside any allowed window
+
+    # A recorded pilot run: the assistant launched an app and pressed a button through accessibility,
+    # so it posted no input events. Before the fix: first action 70 ms (its own caption overlay), 0 actions.
+    NOTE = {"apps": ["TextEdit"]}
+
+    def test_first_action_ignores_overlay_setup_and_bare_screen_changes(self):
+        tl = [mark(0, "arm"), mark(0.001, "instruction_end", method="api"),
+              {"event": "screen_change", "src": "kit", "ts": 0.071, "change": 0.04},  # overlay painting
+              win(0.103, "deskd", layer=3, pid=500), win(0.103, "deskd", layer=3, pid=500),  # caption pill, glow
+              win(0.2, "Finder"),  # the harness's own setup window, late
+              {"event": "screen_change", "src": "kit", "ts": 0.3, "change": 0.2},
+              {"event": "frontmost", "src": "kit", "ts": 0.68, "name": "TextEdit"},
+              win(1.22, "TextEdit")]
+        m = metrics.compute(self.rec(tl, setup_apps=["Finder"], assistant_procs=["deskd"]), {"apps": ["TextEdit", "Finder"]})
+        self.assertEqual(m["first_action_ms"], 679)
+        self.assertEqual(m["first_action_signal"], "app_window")
+        # Only the overlay and screen changes: not measured, never a number.
+        m = metrics.compute(self.rec(tl[:5], setup_apps=["Finder"]), {"apps": ["TextEdit", "Finder"]})
+        self.assertIsNone(m["first_action_ms"])
+        self.assertEqual(m["first_action_signal"], "none")
+        self.assertIsNotNone(m["sign_of_life_ms"])  # the overlay is still a sign of life
+
+    def test_actions_without_input_events(self):
+        tl = [mark(0, "arm"), mark(0.001, "instruction_end", method="api"),
+              {"event": "frontmost", "src": "kit", "ts": 0.68, "name": "TextEdit"},
+              win(1.22, "TextEdit"),               # the launch's first window: same action
+              win(15.47, "TextEdit", gone=True)]   # accessibility press closed a dialog: a second action
+        m = metrics.compute(self.rec(tl, assistant_procs=["deskd"]), self.NOTE)
+        self.assertEqual((m["actions"], m["actions_input"], m["actions_app"]), (2, 0, 2))
+        self.assertEqual(m["cadence"]["n"], 1)
+        # Nothing seen and no instrument known to be watching: not measured, not zero.
+        bare = [mark(0, "arm"), mark(0.001, "instruction_end", method="api")]
+        self.assertIsNone(metrics.compute(self.rec(bare), self.NOTE)["actions"])
+        self.assertEqual(metrics.compute(self.rec(bare, tracer_live=True), self.NOTE)["actions"], 0)
+
+    def test_app_effect_after_a_persons_click_is_not_the_assistants(self):
+        tl = [mark(0, "arm"), mark(0.001, "instruction_end", method="api"),
+              tl_input(2.0, "mouse_down", synthetic=False, pid=0, name=""),
+              {"event": "frontmost", "src": "kit", "ts": 2.2, "name": "TextEdit"}]
+        m = metrics.compute(self.rec(tl, tracer_live=True), self.NOTE)
+        self.assertEqual(m["actions"], 0)
+        self.assertIsNone(m["first_action_ms"])
+
+    def test_app_effect_after_an_input_action_is_that_action(self):
+        tl = [mark(0, "arm"), mark(0.001, "instruction_end", method="api"),
+              tl_input(1.0, "key_down", pid=500, name="deskd"), win(1.3, "TextEdit")]
+        m = metrics.compute(self.rec(tl, assistant_procs=["deskd"]), self.NOTE)
+        self.assertEqual((m["actions"], m["actions_input"], m["actions_app"]), (1, 1, 0))
+        self.assertEqual(m["first_action_signal"], "bench_tracer")
+
+    def test_polled_counters_count_for_no_one(self):
+        # benchkit's polled counters repeat assistant events with no poster; they are not the person.
+        polled = {"event": "input", "src": "kit", "ts": 2.0, "kind": "key"}
+        self.assertEqual(metrics.classify(polled, set()), "unknown")
+        tl = [mark(0, "arm"), mark(0.001, "instruction_end", method="api"), polled]
+        tl += [tl_input(2.0 + i * 0.005, "key_down", pid=500, name="deskd") for i in range(20)]
+        m = metrics.compute(self.rec(tl, assistant_procs=["deskd"]), {})
+        self.assertEqual(m["priority_violations"], 0)
+        self.assertEqual(m["interventions"], 0)
+        self.assertEqual(m["actions"], 1)
+
+    def test_attribution_by_process(self):
+        spec = metrics.assistant_spec(["deskd"], [win(0, "deskd", layer=3, pid=700),
+                                                  tl_input(0, pid=500, name="deskd")])
+        self.assertEqual(spec["pids"], {500, 700})
+        self.assertEqual(metrics.classify(tl_input(0, pid=500, name="?"), set(), spec), "assistant")  # name unreadable, pid known
+        self.assertEqual(metrics.classify(tl_input(0, pid=700, name="?"), set(), spec), "assistant")  # pid from its window
+        self.assertEqual(metrics.classify(tl_input(0, pid=900, name="expander"), set(), spec), "other")
+        self.assertEqual(metrics.classify(tl_input(0, synthetic=False, pid=0, name=""), set(), spec), "human")
+        self.assertEqual(metrics.classify(tl_input(0, pid=901, name="screensharingd"), set(), spec), "human")
+        self.assertEqual(metrics.classify(tl_input(0, pid=900, name="expander"), set(), None), "assistant")  # no names given
+        # External run: the person's text expander types between the product's clicks.
+        tl = [mark(0, "arm"), mark(1, "instruction_end", method="manual_key"),
+              tl_input(2.0, pid=300, name="Skydive"), tl_input(3.0, "key_down", pid=900, name="expander"),
+              tl_input(4.0, pid=300, name="Skydive")]
+        named = metrics.compute(self.rec(tl, assistant_procs=["Skydive"]), {})
+        self.assertEqual((named["actions"], named["other_synthetic"], named["attribution"]), (2, 1, "process:Skydive"))
+        loose = metrics.compute(self.rec(tl), {})
+        self.assertEqual((loose["actions"], loose["attribution"]), (3, "any_synthetic"))
+
+    def test_report_says_not_measured(self):
+        rows = [{"run_id": "r1", "task": "t", "suite": "real", "category": "c", "success": False, "partial": 0.0,
+                 "checkpoints_total": 1, "first_action_ms": None, "actions": None, "attribution": "any_synthetic"},
+                {"run_id": "r2", "task": "t", "suite": "real", "category": "c", "success": False, "partial": 0.0,
+                 "checkpoints_total": 1, "first_action_ms": 700, "actions": 2, "attribution": "any_synthetic"}]
+        d = tempfile.mkdtemp(prefix="obr-")
+        report.write_summary(rows, d, "x")
+        md = (Path(d) / "summary.md").read_text()
+        self.assertIn("| First action | median 700 ms, p95 700 ms (n=1); not measured in 1 run |", md)
+        self.assertIn("| Actions per run | median 2, p95 2 (n=1); not measured in 1 run |", md)
+        self.assertIn("--assistant-process", md)
 
 
 class Compare(unittest.TestCase):

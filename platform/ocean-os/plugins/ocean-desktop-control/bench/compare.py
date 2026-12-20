@@ -171,6 +171,10 @@ def main(argv=None):
     print(f"A = {labA} ({a.run_a})\nB = {labB} ({a.run_b})")
     if sim:
         print(f"WARNING: {', '.join(sim)} used a scripted stand-in. This comparison tests the harness only.")
+    loose = [lab for lab, rows in ((labA, A), (labB, B)) if any(r.get("attribution", "any_synthetic") == "any_synthetic" for r in rows)]
+    if loose:
+        print(f"WARNING: {', '.join(loose)} counted every synthetic input event as the assistant's (no --assistant-process). "
+              "Another tool's events, or a person's typed through a text expander, would be counted as its actions.")
     print("Real-app suite only. Each axis on its own; no blended score. Ratios are A/B and printed only when both sides have data.\n")
     axes_md = parity_axes()
     rows = rows_for(realA, realB) if realA else []

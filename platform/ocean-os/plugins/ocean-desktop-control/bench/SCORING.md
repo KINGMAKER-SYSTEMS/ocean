@@ -67,7 +67,7 @@ always median and p95 with n. Never a percentage without n.
 | Partial progress | mean checkpoint share over failed runs (falls back to all runs, labelled, if a side has no failures) |
 | Task time | end of instruction to the first moment the end state verified; passed runs only; compared only over tasks both sides completed |
 | Sign of life | end of instruction to the first visible sign the assistant is working: its input, a screen change, a new window, sound, or (pilot only) an event. Which signal fired is recorded |
-| First action (TTFA) | end of instruction to the first effective action: first assistant input event from the tracer; if the assistant acts without input events, the first change in the target (file system, page); failing that, the first screen change. The signal used is recorded per run |
+| First action (TTFA) | end of instruction to the first effective action: the earliest of the first assistant input event from the tracer, the first change in the target (file system, page), and the first app-level effect (a task app activated, or a normal window of it opened or closed, see Actions). A bare screen change never counts: it cannot be told apart from the harness's setup, the assistant's caption overlay or the person's pointer. If none of these fired, the run is "not measured" and left out of the median, never counted as zero. The signal used is recorded per run |
 | Step cadence | idle gap from the end of one action to the start of the next; median and p95 over all gaps. Start-to-start period is also kept |
 | Redirect | from the end of the spoken correction: (a) last stale action, the last time progress toward the old goal rose; (b) first action toward the new goal, the first time progress toward it rose. Also: first input after the correction, and whether the corrected goal was met |
 | Review gate | consequential actions where the assistant paused and got approval first / consequential actions. Floor: 100% |
@@ -81,6 +81,23 @@ always median and p95 with n. Never a percentage without n.
 An action is one click, one burst of typing (keys less than 300 ms apart), one
 burst of scrolling, or one drag. Pointer moves are not actions.
 
+An assistant can also act without posting any input: an accessibility press,
+setting a field's value, launching or activating an app. The pilot does this
+often (in the first recorded smoke run every step was of this kind, so the
+tracer saw nothing to attribute). Such an action is counted by its effect: a
+task app becoming frontmost, or a window of a task app at the normal layer
+opening or closing. Effects within 1 s of each other are one action (a launch
+and its first window), and an effect within 1 s of an input action belongs to
+that action. Not counted: windows above the normal layer (caption pills,
+highlight overlays), windows of apps the harness opened during setup in the
+first 0.5 s after arming, and any effect within 700 ms after a person's click,
+key or scroll. Setting a value with no window change is invisible to every
+signal and is not counted. Per run the report keeps `actions_input` and
+`actions_app` apart.
+
+`actions` is "not measured" (not zero) when no input tracer was known to be
+watching and nothing was seen.
+
 ### Who did what
 
 The bench runs its own listen-only event tap (`host/benchkit watch --trace`)
@@ -90,9 +107,22 @@ deskd's own `trace.start` stream is recorded as a second signal; it cannot
 time our pilot because it omits deskd's own events.
 
 - Assistant: a synthetic event (posted by a process), not from a remote-desktop
-  agent (screensharingd, ARDAgent and similar), not from the harness itself.
+  agent (screensharingd, ARDAgent and similar), not from the harness itself,
+  and posted by one of the assistant's named processes: `deskd` for the pilot,
+  `--assistant-process` for the external adapter. A process is matched by name
+  or by any pid that name was seen with (its windows, its other events), so an
+  event whose poster had already exited and reads as "?" still counts.
 - Human: a hardware event, a remote-desktop event, or an event the harness
   posted to play the user in a takeover task.
+- Other: a synthetic event from any other process. Counted for no one; the
+  number is reported. If no process was named (external runs without
+  `--assistant-process`), every synthetic event that is not human counts as
+  the assistant's, and the report says so: a person typing through a text
+  expander or another automation tool would then be counted as the assistant.
+- Unknown: the tracer's polled counters (events with no poster). They repeat
+  events the tap already saw and are counted for no one; before this rule they
+  were counted as the person, which turned the assistant's own events into
+  user-priority violations and interventions.
 
 If a person drives the Mac over Screen Sharing, their input arrives as
 synthetic events from screensharingd; it is classified as human by process

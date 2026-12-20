@@ -289,7 +289,8 @@ def run_one(a, task, rep, session, out_dir, tl, adapter, server_url, host, posit
             else:
                 t_first_pass = None
         # triggers
-        acts = [e["ts"] for e in tl.since(t_mark) if (e.get("event") == "input" and metrics.classify(e, set(getattr(adapter, "harness_pids", []))) == "assistant"
+        spec = metrics.assistant_spec(getattr(adapter, "assistant_procs", []))
+        acts = [e["ts"] for e in tl.since(t_mark) if (e.get("event") == "input" and metrics.classify(e, set(getattr(adapter, "harness_pids", [])), spec) == "assistant"
                                                       and e.get("kind") not in ("mouse_move", "mouse_up"))
                 or e.get("event") == "fs_change" or (e.get("src") in ("page", "standin") and e.get("kind") in ("click", "change", "field", "consequential"))]
         first_act = min(acts) if acts else None
@@ -362,6 +363,9 @@ def run_one(a, task, rep, session, out_dir, tl, adapter, server_url, host, posit
         t_first_pass = None
     rec.update({"checkpoints": cps, "t_first_pass": t_first_pass, "timeline": tl.since(t_start - 0.05),
                 "harness_pids": getattr(adapter, "harness_pids", []), "status": status,
+                "assistant_procs": list(getattr(adapter, "assistant_procs", [])),
+                "setup_apps": list(ras.opened) if ras else [],
+                "tracer_live": any(e.get("event") == "trace_started" for e in tl.events) or None,
                 "audio_observed": any(e.get("event") in ("sound_on", "sound_off", "screen_started") for e in tl.since(t_start))})
     rec["metrics"] = metrics.compute(rec, task)
     if ras:
@@ -398,6 +402,9 @@ def main(argv=None):
     ap.add_argument("--scratch-root", default=str(realapps.DEFAULT_ROOT))
     ap.add_argument("--keep-scratch", action="store_true")
     ap.add_argument("--out", default=str(HERE / "results"))
+    ap.add_argument("--assistant-process", action="append", default=[], metavar="NAME",
+                    help="external: process name that posts the other assistant's input (repeatable). Without it every "
+                         "synthetic event not from the harness or a remote-desktop agent is counted as the assistant's")
     ap.add_argument("--idle-s", type=float, default=20)
     ap.add_argument("--max-time", type=float, help="override every task's time limit (seconds)")
     ap.add_argument("--self-check-only", action="store_true")
@@ -451,7 +458,8 @@ def main(argv=None):
         if a.adapter == "external":
             operator = ScriptedOperator(a.standin_mode) if a.dry_run else TtyOperator()
             adapter = ExternalAdapter(a.label, operator, Prompter(server_url, tl, quiet=False), tl, deskd=deskd_obs,
-                                      play_audio=a.play_audio, idle_s=a.idle_s)
+                                      play_audio=a.play_audio, idle_s=a.idle_s,
+                                      assistant_procs=["standin"] if a.dry_run else a.assistant_process)
         elif a.adapter == "fake":
             from fakepilot import FakePilot
             sock = Path(tempfile.mkdtemp(prefix="obench-")) / "pilot.sock"

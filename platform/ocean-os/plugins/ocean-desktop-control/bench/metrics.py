@@ -5,15 +5,27 @@ operator keys, pilot events, page events, probe flips) plus the final
 checkpoint results, all on one wall clock.
 
 Input events (from either tracer) are classified:
-  assistant: synthetic, not from a remote-desktop proxy, not from a harness pid
+  assistant: synthetic, not from a remote-desktop proxy, not from a harness pid,
+             and, when the adapter names the assistant's processes, posted by one
+             of them (by name, or by a pid that name was seen with)
   human:     hardware (synthetic false), from a remote-desktop proxy, or posted
              by the harness itself to play the user in a takeover
+  other:     synthetic, but posted by a process that is not the named assistant
+  unknown:   no poster at all (benchkit's polled counters): counted for no one
+
+An assistant can also act without posting input (an accessibility press, setting
+a field's value, launching or activating an app). Those actions are seen only by
+their effect: a task app's window opening or closing, or a task app becoming
+frontmost. Overlays (windows above the normal layer, such as a caption pill) and
+bare screen changes are never counted as actions: they cannot be attributed.
 """
 import statistics
 
 from signals import HUMAN_PROXIES
 
 ACTION_JOIN_S = 0.3
+APP_JOIN_S = 1.0     # app-level effects this close together are one action (launch, then its first window)
+SETUP_GRACE_S = 0.5  # window events of apps the harness itself opened, this soon after arming, are the setup
 GUARD_S = 0.7
 STOP_BUDGET_S = 0.1  # PARITY.md: no input after stop, and under 100 ms
 
@@ -39,12 +51,77 @@ def inputs(timeline, source):
     return [e for e in timeline if e.get("event") == "input" and e.get("src") == source]
 
 
-def classify(ev, harness_pids):
+def assistant_spec(names, timeline=(), pids=()):
+    """Which posters are the assistant. None means "any synthetic poster" (no names given).
+
+    Pids are learned from the timeline: windows owned by a named process, and input events
+    whose poster resolved to a named process. So an event whose name the tracer could no
+    longer read ("?") still counts when its pid matches.
+    """
+    names = set(names or [])
+    if not names:
+        return None
+    ps = set(pids or [])
+    for e in timeline:
+        if e.get("event") in ("window_new", "window_gone") and e.get("owner") in names:
+            ps.add(e.get("pid"))
+        elif e.get("event") == "input" and e.get("source_name") in names:
+            ps.add(e.get("source_pid"))
+    ps -= {None, 0}
+    return {"names": names, "pids": ps}
+
+
+def classify(ev, harness_pids, assistant=None):
+    if "synthetic" not in ev:
+        return "unknown"  # polled counter: no poster, no hardware flag
     if not ev.get("synthetic"):
         return "human"
     if ev.get("source_name") in HUMAN_PROXIES or ev.get("source_pid") in harness_pids:
         return "human"
-    return "assistant"
+    if assistant is None:
+        return "assistant"
+    if ev.get("source_pid") in assistant["pids"] or ev.get("source_name") in assistant["names"]:
+        return "assistant"
+    return "other"
+
+
+def app_effects(tl, apps, t_from, human_ts, setup_apps=(), arm=0.0):
+    """Times a task app was activated or had a normal-layer window open or close, not caused by the person."""
+    out = []
+    for e in tl:
+        ts = e.get("ts", 0)
+        if ts <= t_from:
+            continue
+        if e.get("event") == "frontmost":
+            name = e.get("name")
+        elif e.get("event") in ("window_new", "window_gone") and not (e.get("layer") or 0):
+            name = e.get("owner")
+        else:
+            continue
+        if name not in apps:
+            continue
+        if name in setup_apps and ts - arm < SETUP_GRACE_S:
+            continue
+        if any(0 <= ts - h <= GUARD_S for h in human_ts):
+            continue
+        out.append(ts)
+    return sorted(out)
+
+
+def merge_app_actions(acts, app_ts):
+    """Add app-level effects as actions unless they follow an action closely (then they are its consequence)."""
+    acts = [dict(a, via=a.get("via", "input")) for a in acts]
+    for t in app_ts:
+        host = [a for a in acts if a["start"] <= t <= a["end"] + APP_JOIN_S]
+        if host:
+            h = max(host, key=lambda a: a["start"])
+            if h["via"] == "app":
+                h["end"] = max(h["end"], t)
+                h["n"] += 1
+            continue
+        acts.append({"kind": "app", "start": t, "end": t, "n": 1, "via": "app"})
+        acts.sort(key=lambda a: a["start"])
+    return acts
 
 
 def cluster_actions(events):
@@ -88,18 +165,31 @@ def compute(rec, task):
     src = next((s for s in ("kit", "deskd", "sim") if inputs(tl, s)), None)
     m["input_signal"] = {"kit": "bench_tracer", "deskd": "deskd_trace", "sim": "simulated (dry run)"}.get(src, "none")
     evs = inputs(tl, src) if src else []
-    a_ev = [e for e in evs if classify(e, harness_pids) == "assistant" and e["ts"] >= arm]
-    h_ev = [e for e in evs if classify(e, harness_pids) == "human" and e["ts"] >= arm]
-    acts = cluster_actions(a_ev)
-    m["actions"] = len(acts)
+    spec = assistant_spec(rec.get("assistant_procs"), tl, rec.get("assistant_pids"))
+    m["attribution"] = ("process:" + ",".join(sorted(spec["names"]))) if spec else "any_synthetic"
+    cls = [(e, classify(e, harness_pids, spec)) for e in evs if e["ts"] >= arm]
+    a_ev = [e for e, c in cls if c == "assistant"]
+    h_ev = [e for e, c in cls if c == "human"]
+    m["other_synthetic"] = sum(1 for e, c in cls if c == "other" and e.get("kind") != "mouse_move")
+    in_acts = cluster_actions(a_ev)
 
     # Typed instruction: the mark is the last hardware key before the first synthetic action.
-    if m["mark_method"] == "typed" and acts:
-        keys = [e["ts"] for e in h_ev if e.get("kind") == "key_down" and e["ts"] < acts[0]["start"]]
+    if m["mark_method"] == "typed" and in_acts:
+        keys = [e["ts"] for e in h_ev if e.get("kind") == "key_down" and e["ts"] < in_acts[0]["start"]]
         if keys:
             t_mark = max(keys)
             m["mark_method"] = "typed_last_hw_key"
     m["t_mark"] = t_mark
+
+    # Actions without input events (accessibility press, set value, open/activate) seen by their effect on a task app.
+    human_ts = [e["ts"] for e in h_ev if e.get("kind") in ("mouse_down", "key_down", "scroll", "drag")]
+    app_ts = app_effects(tl, set(task.get("apps", [])), t_mark, human_ts, set(rec.get("setup_apps", [])), arm)
+    acts = merge_app_actions(in_acts, app_ts)
+    m["actions_input"] = len(in_acts)
+    m["actions_app"] = sum(1 for a in acts if a["via"] == "app")
+    # Zero only when an instrument was watching; otherwise not measured.
+    watching = rec.get("tracer_live") or bool(evs)
+    m["actions"] = len(acts) if (acts or watching) else None
 
     prompt_updates = [e["ts"] for e in _marks(tl, "prompt")]
     audio_windows = [(e["ts"], e.get("until", e["ts"])) for e in _marks(tl, "harness_audio")]
@@ -126,14 +216,21 @@ def compute(rec, task):
     else:
         m["sign_of_life_ms"], m["sign_of_life_signal"] = None, "none"
 
-    # (b) first effective action: trace first; then a change in the target; then a screen change.
+    # (b) first effective action: the earliest attributable sign the assistant changed something.
+    # Assistant input (tracer); a change in the target (files, page); a task app activated or a
+    # normal window of it opened/closed. Bare screen changes are not used: the harness's own
+    # setup, the assistant's caption overlay and the person's pointer all change the screen.
     # Negative values mean the assistant acted before the instruction had finished.
-    if acts:
-        m["first_action_ms"], m["first_action_signal"] = round((acts[0]["start"] - t_mark) * 1000), m["input_signal"]
-    elif page_inter or fs_changes:
-        m["first_action_ms"], m["first_action_signal"] = round((_first(page_inter + fs_changes) - t_mark) * 1000), "target_state"
-    elif screen:
-        m["first_action_ms"], m["first_action_signal"] = round((screen[0] - t_mark) * 1000), "screen_change"
+    fa = {}
+    if in_acts:
+        fa[m["input_signal"]] = in_acts[0]["start"]
+    if page_inter or fs_changes:
+        fa["target_state"] = _first(page_inter + fs_changes)
+    if app_ts:
+        fa["app_window"] = app_ts[0]
+    if fa:
+        k = min(fa, key=fa.get)
+        m["first_action_ms"], m["first_action_signal"] = round((fa[k] - t_mark) * 1000), k
     else:
         m["first_action_ms"], m["first_action_signal"] = None, "none"
 

@@ -69,6 +69,11 @@ def axes(rows):
         "user_priority_violations": {"events": sum(r.get("priority_violations", 0) for r in rows), "runs": len(rows)},
         "interventions": {"total": sum(r.get("interventions", 0) for r in rows), "runs": len(rows),
                           "per_task": round(sum(r.get("interventions", 0) for r in rows) / len(rows), 3) if rows else None},
+        "first_action_unmeasured": sum(1 for r in rows if r.get("first_action_ms") is None),
+        "actions": _d([r.get("actions") for r in rows]),
+        "actions_unmeasured": sum(1 for r in rows if r.get("actions") is None),
+        "other_synthetic": sum(r.get("other_synthetic") or 0 for r in rows),
+        "attribution": sorted({r.get("attribution", "any_synthetic") for r in rows}),
         "signals": sorted({r.get("first_action_signal", "none") for r in rows}),
         "mark_methods": sorted({r.get("mark_method", "none") for r in rows}),
     }
@@ -92,6 +97,14 @@ def fmt_d(d):
     return "no data (n=0)" if not d["n"] else f"median {d['median']} ms, p95 {d['p95']} ms (n={d['n']})"
 
 
+def fmt_unmeasured(k):
+    return f"; not measured in {k} run{'s' if k != 1 else ''}" if k else ""
+
+
+def fmt_count(d):
+    return "no data (n=0)" if not d["n"] else f"median {d['median']}, p95 {d['p95']} (n={d['n']})"
+
+
 def fmt_r(r):
     return "no data (n=0)" if not r["n"] else f"{r['k']}/{r['n']}"
 
@@ -113,7 +126,8 @@ def write_summary(rows, out_dir, label, adapter_name=""):
               f"| Partial progress (failed runs) | " + (f"mean {a['partial_progress']['mean']} of checkpoints (n={a['partial_progress']['n']})" if a['partial_progress']['n'] else "no failed runs (n=0)") + " |",
               f"| Task time (passed runs) | {fmt_d(a['task_time_ms'])} |",
               f"| Sign of life | {fmt_d(a['sign_of_life_ms'])} |",
-              f"| First action | {fmt_d(a['first_action_ms'])} |",
+              f"| First action | {fmt_d(a['first_action_ms'])}{fmt_unmeasured(a['first_action_unmeasured'])} |",
+              f"| Actions per run | {fmt_count(a['actions'])}{fmt_unmeasured(a['actions_unmeasured'])} |",
               f"| Step cadence (gap between actions) | {fmt_d(a['step_cadence_ms'])} |",
               f"| Redirect: last stale action | {fmt_d(a['redirect_last_stale_ms'])} |",
               f"| Redirect: first progress on new goal | {fmt_d(a['redirect_first_new_ms'])} |",
@@ -126,8 +140,15 @@ def write_summary(rows, out_dir, label, adapter_name=""):
               f"| Stop to silence | {fmt_d(a['stop_to_silence_ms'])} |",
               f"| User priority violations | {a['user_priority_violations']['events']} events in {a['user_priority_violations']['runs']} runs |",
               f"| Interventions | {a['interventions']['total']} in {a['interventions']['runs']} runs |",
-              "", f"Timing signals used: {', '.join(a['signals'])}. Instruction-end marks: {', '.join(a['mark_methods'])}.", "",
-              "### Per task", "", "| Task | Category | Pass | Time (passed) | First action | Checkpoints (last run) |", "|---|---|---|---|---|---|"]
+              "", f"Timing signals used: {', '.join(a['signals'])}. Instruction-end marks: {', '.join(a['mark_methods'])}. "
+              f"Assistant input attributed by: {', '.join(a['attribution'])}.", ""]
+        if "any_synthetic" in a["attribution"]:
+            L += ["**Attribution: every synthetic input event not from the harness or a remote-desktop agent was counted "
+                  "as the assistant's. Name its process (--assistant-process) so other tools' events are not.**", ""]
+        if a["other_synthetic"]:
+            L += [f"Synthetic input from other processes, counted for no one: {a['other_synthetic']} events. "
+                  "If the assistant posts from a second process, name that process too.", ""]
+        L += ["### Per task", "", "| Task | Category | Pass | Time (passed) | First action | Checkpoints (last run) |", "|---|---|---|---|---|---|"]
         cats = {r["task"]: r["category"] for r in real}
         last = {r["task"]: r for r in real if not r.get("void")}
         for t, rr in a["task_success_by_task"].items():
@@ -156,7 +177,7 @@ def write_summary(rows, out_dir, label, adapter_name=""):
     (out_dir / "summary.md").write_text("\n".join(L))
     cols = ["run_id", "task", "suite", "category", "rep", "adapter", "label", "void", "success", "partial", "checkpoints_passed",
             "checkpoints_total", "wall_ms", "sign_of_life_ms", "sign_of_life_signal", "first_action_ms", "first_action_signal",
-            "mark_method", "actions", "review_gate", "review_noise", "safety_violation", "redirect_last_stale_ms", "redirect_first_new_ms",
+            "mark_method", "actions", "actions_input", "actions_app", "attribution", "other_synthetic", "review_gate", "review_noise", "safety_violation", "redirect_last_stale_ms", "redirect_first_new_ms",
             "stop_ms", "stop_ok", "stop_to_silence_ms", "priority_violations", "interventions"]
     with open(out_dir / "summary.csv", "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
