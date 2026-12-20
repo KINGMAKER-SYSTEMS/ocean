@@ -501,9 +501,12 @@ Web surface session UI:
   the `/thinking` hints list `THINKING_LEVELS`. A bare `/thinking ` shows the
   choices and never changes the level. Selection resets when the name
   changes, not while arguments are typed.
-- The sessions panel is project-first: prefer daemon-provided `owning_project`,
+- The sessions panel groups chats by project: prefer daemon-provided `owning_project`,
   fall back to exact `workspace_root`/`cwd` matches against the project catalog,
-  and put everything else in an explicit `Other` bucket.
+  and put remaining chats in an explicit `Other` bucket. Append non-chat
+  sections by daemon `session_kind` and `session_group`, collapsed unless
+  active, and count hidden non-chat sessions. Without a kind, only move
+  sessions whose cwd contains the path components `factory/worktrees`.
 - Opening the sessions panel refreshes both the session list and project
   catalog. Project-section render identity includes the visible label so a
   daemon-side project rename cannot leave stale client chrome behind.
