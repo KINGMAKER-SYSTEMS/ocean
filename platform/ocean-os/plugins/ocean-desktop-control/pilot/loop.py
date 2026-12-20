@@ -1259,6 +1259,9 @@ class Pilot(object):
         hint = self._recall(task, ob)
         if hint:
             notes.append(hint)
+        if self.cfg.nudge_after_steps and task.steps >= self.cfg.nudge_after_steps:
+            notes.append("You have taken %d steps on this goal. If the last few got no closer, stop now: "
+                         "done with what you found, or ask." % task.steps)
         here = ob.window.get("document") if isinstance(ob.window, dict) else None
         places = ["%s is at %s" % (n, p) for n, p in task.places.items() if p != here]
         # what this look shows that the look the planner last saw did not

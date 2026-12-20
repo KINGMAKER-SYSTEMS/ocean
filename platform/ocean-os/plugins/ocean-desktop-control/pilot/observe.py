@@ -612,10 +612,11 @@ def items_of(ob: "Observation") -> Dict[str, Any]:
         if c.label and c.value is not None and not c.secure:
             values[k] = None if k in values else _clip(c.value, 60)   # None: the name is not unique
     return {"app": ob.app.get("name"), "window": ob.window.get("title"), "names": names, "values": values,
-            "cut": bool(ob.truncated) or len(ob.candidates) >= CHANGES_CAP}
+            "cut": bool(ob.truncated) or len(ob.candidates) >= CHANGES_CAP, "sig": ob.signature or None}
 
 
 CHANGES_CAP = 400
+NOTHING_CHANGED = "Nothing. The screen is exactly as it was before your last reply: do not send the same commands again."
 
 
 def _name(k: Tuple[str, str]) -> str:
@@ -635,6 +636,8 @@ def changes_between(prev: Optional[Dict[str, Any]], cur: Dict[str, Any], limit: 
     if (prev.get("window") or "") != (cur.get("window") or ""):
         out.append('The window is now "%s" (it was "%s").' % (_clip(cur.get("window") or "", 80), _clip(prev.get("window") or "", 80)))
     if prev.get("cut") or cur.get("cut"):
+        if not out and prev.get("sig") and prev.get("sig") == cur.get("sig"):
+            return [NOTHING_CHANGED]
         return out
     pn, cn = prev.get("names") or {}, cur.get("names") or {}
     appeared = [k for k in cn if cn[k] > pn.get(k, 0)]
@@ -649,6 +652,9 @@ def changes_between(prev: Optional[Dict[str, Any]], cur: Dict[str, Any], limit: 
             out.append("%s: %s%s." % (title, ", ".join(_name(k) for k in keys[:limit]), " and %d more" % more if more > 0 else ""))
     for k in changed[:limit]:
         out.append('%s now holds "%s" (it held "%s").' % (_name(k), cv[k], pv[k]))
+    if not out and prev.get("sig") and prev.get("sig") == cur.get("sig"):
+        # not one element, value, focus or selection differs: the step did nothing here
+        return [NOTHING_CHANGED]
     return out
 
 

@@ -569,6 +569,30 @@ class Changes(unittest.TestCase):
         self.assertEqual(changes_between(a, a), [])
         self.assertEqual(changes_between(None, b), [])
 
+    def test_a_step_that_did_nothing_is_said_plainly(self):
+        from pilot.observe import changes_between, NOTHING_CHANGED
+        a = dict(self._items(names=[("row", "a.pdf")]), sig="s1")
+        same = dict(self._items(names=[("row", "a.pdf")]), sig="s1")
+        focus_moved = dict(self._items(names=[("row", "a.pdf")]), sig="s2")
+        self.assertEqual(changes_between(a, same), [NOTHING_CHANGED])
+        self.assertEqual(changes_between(a, focus_moved), [])      # something moved that has no name: say nothing
+        cut_a, cut_b = dict(a, cut=True), dict(same, cut=True)
+        self.assertEqual(changes_between(cut_a, cut_b), [NOTHING_CHANGED])
+        self.assertEqual(changes_between(cut_a, dict(focus_moved, cut=True)), [])
+
+    def test_a_long_task_is_reminded_how_long_it_has_been(self):
+        def rule(body, idx, srv):
+            return chunks('key down')
+        self.h = h = Harness(rule, nudge_after_steps=2, max_steps=4)
+        h.pilot.say("look through this list slowly for me")
+        deadline = time.time() + 15
+        while len(h.model.requests) < 3 and time.time() < deadline:
+            time.sleep(0.05)
+        texts = [last_user_text(q["body"]) for q in h.model.requests]
+        self.assertGreaterEqual(len(texts), 3)
+        self.assertNotIn("You have taken", texts[0])
+        self.assertTrue(any("You have taken 2 steps" in t or "You have taken 3 steps" in t for t in texts), texts[-1][-400:])
+
     def test_a_second_copy_of_a_name_counts(self):
         from pilot.observe import changes_between
         a = self._items(names=[("row", "Untitled")])
