@@ -728,4 +728,111 @@ mod tests {
             EditorCursor { line: 0, column: 5 }
         );
     }
+
+    #[test]
+    fn set_selection_range_normalises_reversed_and_clamps_offsets() {
+        let mut buffer = TextBuffer::new_saved("alpha\nbeta");
+
+        // start > end is normalised to start..end with the cursor at the end.
+        buffer.set_selection_range(7..3, false);
+        assert_eq!(buffer.selection_range(), Some(3..7));
+        assert_eq!(buffer.selected_text(), Some(String::from("ha\nb")));
+        assert_eq!(buffer.cursor_char_offset(), 7);
+
+        // Offsets past len_chars clamp to the end of the buffer.
+        buffer.set_selection_range(5..50, false);
+        assert_eq!(buffer.selection_range(), Some(5..10));
+        assert_eq!(buffer.selected_text(), Some(String::from("\nbeta")));
+        assert_eq!(buffer.cursor_char_offset(), 10);
+
+        // Reversed keeps the same range but puts the cursor at its start.
+        buffer.set_selection_range(2..6, true);
+        assert_eq!(buffer.selection_range(), Some(2..6));
+        assert_eq!(buffer.cursor_char_offset(), 2);
+        assert_eq!(buffer.selected_text(), Some(String::from("pha\n")));
+    }
+
+    #[test]
+    fn set_selection_range_collapses_empty_range_to_cursor() {
+        let mut buffer = TextBuffer::new_saved("alpha\nbeta");
+        buffer.set_selection_range(2..6, false);
+
+        buffer.set_selection_range(4..4, true);
+
+        assert_eq!(buffer.selection_range(), None);
+        assert_eq!(buffer.selected_text(), None);
+        assert_eq!(buffer.cursor_char_offset(), 4);
+    }
+
+    #[test]
+    fn utf16_selection_range_converts_surrogate_pairs_and_reports_reversed() {
+        let mut buffer = TextBuffer::new_saved("a\u{1F600}b");
+
+        // The emoji is one char but two UTF-16 units, so chars 1..2 map to 1..3.
+        buffer.set_selection_range(1..2, false);
+        assert_eq!(buffer.utf16_selection_range(), (1..3, false));
+        assert_eq!(buffer.cursor_utf16_offset(), 3);
+
+        buffer.set_selection_range(1..2, true);
+        assert_eq!(buffer.utf16_selection_range(), (1..3, true));
+        assert_eq!(buffer.cursor_utf16_offset(), 1);
+
+        buffer.set_selection_range(0..3, false);
+        assert_eq!(buffer.utf16_selection_range(), (0..4, false));
+
+        // With no selection the range collapses to cursor..cursor.
+        buffer.set_selection_range(2..2, false);
+        assert_eq!(buffer.utf16_selection_range(), (3..3, false));
+    }
+
+    #[test]
+    fn line_column_for_char_offset_maps_offsets_and_clamps_past_end() {
+        let buffer = TextBuffer::new_saved("alpha\nbeta");
+
+        assert_eq!(
+            buffer.line_column_for_char_offset(0),
+            EditorCursor { line: 0, column: 0 }
+        );
+        // The newline itself still belongs to the first line.
+        assert_eq!(
+            buffer.line_column_for_char_offset(5),
+            EditorCursor { line: 0, column: 5 }
+        );
+        assert_eq!(
+            buffer.line_column_for_char_offset(6),
+            EditorCursor { line: 1, column: 0 }
+        );
+        assert_eq!(
+            buffer.line_column_for_char_offset(9),
+            EditorCursor { line: 1, column: 3 }
+        );
+
+        // The end offset and out-of-range offsets clamp to the last column.
+        let end = EditorCursor { line: 1, column: 4 };
+        assert_eq!(buffer.line_column_for_char_offset(10), end);
+        assert_eq!(buffer.line_column_for_char_offset(99), end);
+    }
+
+    #[test]
+    fn mark_dirty_and_mark_saved_toggle_is_dirty_idempotently() {
+        let mut buffer = TextBuffer::new_saved("alpha");
+        assert!(!buffer.is_dirty());
+
+        buffer.mark_dirty();
+        assert!(buffer.is_dirty());
+
+        // A second mark_dirty is a no-op: the state marker does not advance.
+        buffer.mark_dirty();
+        assert!(buffer.is_dirty());
+        assert_eq!(buffer.state_marker, 1);
+        assert_eq!(buffer.saved_marker, 0);
+
+        buffer.mark_saved();
+        assert!(!buffer.is_dirty());
+
+        // Dirtying again after a save moves to a fresh state marker.
+        buffer.mark_dirty();
+        assert!(buffer.is_dirty());
+        assert_eq!(buffer.state_marker, 2);
+    }
 }
