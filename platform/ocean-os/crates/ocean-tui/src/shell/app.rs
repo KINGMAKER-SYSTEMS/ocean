@@ -41,7 +41,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use super::{
     action::{Action, HealthSource, LoginTarget, Nav, SurfaceTarget},
     client::{
-        catalog_thinking_level, DaemonClient, LocalState, ModelEntry, ModelPullStatus,
+        catalog_thinking_level, DaemonClient, LocalState, ModelEntry, ModelPullStatus, SteerError,
         TurnSubmitError,
     },
     component::Component,
@@ -3553,9 +3553,47 @@ impl App {
                     self.submit_turn(*submission_id, prompt.clone(), intent);
                 }
             }
-            Action::Steer { text } => {
-                // Handled in a follow-up task; keep the dispatch match explicit.
-                let _ = text;
+            Action::Steer { text } => match self.session_id {
+                Some(session_id) => {
+                    let client = self.client.clone();
+                    let tx = self.actions_tx.clone();
+                    let binding_generation = self.session_binding_generation;
+                    let text = text.clone();
+                    tokio::spawn(async move {
+                        let result = client.steer_session(&session_id.to_string(), &text).await;
+                        let _ = tx.send(Action::SteerFinished {
+                            session_id,
+                            binding_generation,
+                            text,
+                            result,
+                        });
+                    });
+                }
+                // The first turn is still minting its session, so there is no
+                // open turn the daemon could steer yet: run it next instead.
+                None => {
+                    let (status, submit) = self
+                        .chat
+                        .apply_steer_result(text.clone(), &Err(SteerError::NoActiveTurn));
+                    self.set_notice(status);
+                    follow_up = submit;
+                }
+            },
+            Action::SteerFinished {
+                session_id,
+                binding_generation,
+                text,
+                result,
+            } => {
+                // A steer for a session this view no longer binds must not
+                // touch the current transcript, queue, or composer.
+                if self.session_id == Some(*session_id)
+                    && self.session_binding_generation == *binding_generation
+                {
+                    let (status, submit) = self.chat.apply_steer_result(text.clone(), result);
+                    self.set_notice(status);
+                    follow_up = submit;
+                }
             }
             Action::OpenFile(path) => {
                 self.editor.open(path.clone());
@@ -14294,6 +14332,67 @@ mod tests {
             Some("openai-codex/gpt-5.6-sol")
         );
         app.abort_model_config_task();
+    }
+
+    #[tokio::test]
+    async fn steer_before_session_bind_falls_back_to_queue() {
+        let mut app = offline_app();
+        app.chat.seed_pending_submission_for_test(1);
+        assert!(app.session_id.is_none());
+        app.dispatch(Action::Steer {
+            text: "focus on tests".into(),
+        });
+        assert_eq!(app.status, "steer unavailable · queued for after the turn");
+        assert!(app.chat.is_busy());
+    }
+
+    #[tokio::test]
+    async fn steer_finished_applies_only_to_the_bound_session_generation() {
+        let mut app = offline_app();
+        app.chat.seed_pending_submission_for_test(1);
+        let bound = AgentSessionId::new_v4();
+        app.session_id = Some(bound);
+        let generation = app.session_binding_generation;
+
+        app.dispatch(Action::SteerFinished {
+            session_id: AgentSessionId::new_v4(),
+            binding_generation: generation,
+            text: "other session".into(),
+            result: Ok("st-1".into()),
+        });
+        assert!(
+            app.status.is_empty(),
+            "stale steer touched status: {}",
+            app.status
+        );
+
+        app.dispatch(Action::SteerFinished {
+            session_id: bound,
+            binding_generation: generation.wrapping_add(1),
+            text: "old binding".into(),
+            result: Err(SteerError::Full),
+        });
+        assert!(
+            app.status.is_empty(),
+            "stale steer touched status: {}",
+            app.status
+        );
+
+        app.dispatch(Action::SteerFinished {
+            session_id: bound,
+            binding_generation: generation,
+            text: "focus".into(),
+            result: Ok("st-2".into()),
+        });
+        assert_eq!(app.status, "steering sent");
+
+        app.dispatch(Action::SteerFinished {
+            session_id: bound,
+            binding_generation: generation,
+            text: "focus again".into(),
+            result: Err(SteerError::Unsupported),
+        });
+        assert_eq!(app.status, "steer unavailable · queued for after the turn");
     }
 
     #[tokio::test]

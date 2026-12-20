@@ -27,6 +27,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::shell::{
     action::{Action, LoginTarget, Nav, SurfaceTarget},
+    client::SteerError,
     component::Component,
     diff::{self, DiffKind, DiffRow},
     errfmt,
@@ -66,6 +67,34 @@ fn busy_enter_route(code: KeyCode, modifiers: KeyModifiers) -> BusyEnterRoute {
     }
 }
 
+/// What the chat does with a steer once the daemon has answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SteerOutcome {
+    /// The daemon accepted the steer: show a pending line keyed by `steer_id`.
+    Pending { steer_id: String },
+    /// Steering is unavailable for this turn: run the text as a follow-up.
+    Queue,
+    /// The daemon refused the text itself: give it back to the operator.
+    KeepInComposer,
+}
+
+/// Map a steer result to the chat's next step. Pure so the success and
+/// fallback contract is testable without a daemon.
+pub fn steer_outcome(result: &Result<String, SteerError>) -> SteerOutcome {
+    match result {
+        Ok(steer_id) => SteerOutcome::Pending {
+            steer_id: steer_id.clone(),
+        },
+        Err(
+            SteerError::Unsupported
+            | SteerError::NoActiveTurn
+            | SteerError::Full
+            | SteerError::Transport,
+        ) => SteerOutcome::Queue,
+        Err(SteerError::Rejected | SteerError::TooLong) => SteerOutcome::KeepInComposer,
+    }
+}
+
 /// One rendered unit of transcript.
 enum Turn {
     /// Operator's prompt.
@@ -73,6 +102,18 @@ enum Turn {
     /// A prompt accepted locally while another turn is active. It is promoted
     /// to `User` and submitted in FIFO order after the active turn finishes.
     Queued(String),
+    /// Operator guidance the daemon accepted into the running turn, keyed by
+    /// the daemon's `steer_id`. `pending` stays true until the turn reports
+    /// the steer delivered.
+    Steer {
+        #[allow(
+            dead_code,
+            reason = "read when the turn reports the steer delivered (#1722)"
+        )]
+        steer_id: String,
+        text: String,
+        pending: bool,
+    },
     /// Assistant visible text (accumulates deltas).
     Assistant(String),
     /// Text Ocean itself wrote into the transcript: `/help`, `/beam`, an
@@ -2159,6 +2200,55 @@ impl ChatComponent {
         self.clear_non_model_queue_pause();
         self.turns.retain(|turn| !matches!(turn, Turn::Queued(_)));
         count
+    }
+
+    /// Apply the daemon's answer to a steer of `text`. Returns the status
+    /// line text and, when a fallback lands on an idle chat, the submission
+    /// that runs the text now instead of leaving it stranded in the queue.
+    pub fn apply_steer_result(
+        &mut self,
+        text: String,
+        result: &Result<String, SteerError>,
+    ) -> (String, Option<Action>) {
+        match steer_outcome(result) {
+            SteerOutcome::Pending { steer_id } => {
+                self.turns.push(Turn::Steer {
+                    steer_id,
+                    text,
+                    pending: true,
+                });
+                self.scroll_back = 0;
+                ("steering sent".into(), None)
+            }
+            SteerOutcome::Queue => {
+                self.turns.push(Turn::Queued(text.clone()));
+                self.queued_prompts.push_back(text);
+                self.scroll_back = 0;
+                let submitted = self.submit_next_queued_prompt();
+                let status = if submitted.is_some() {
+                    "steer unavailable · sent as the next turn"
+                } else {
+                    "steer unavailable · queued for after the turn"
+                };
+                (status.into(), submitted)
+            }
+            SteerOutcome::KeepInComposer => {
+                self.input = if self.input.is_empty() {
+                    text
+                } else {
+                    format!("{text}\n{}", self.input)
+                };
+                self.cursor = None;
+                self.reset_history_nav();
+                let status = match result {
+                    Err(SteerError::TooLong) => {
+                        "steer too long for the daemon · kept in the composer"
+                    }
+                    _ => "daemon rejected the steer · kept in the composer",
+                };
+                (status.into(), None)
+            }
+        }
     }
 
     fn submit_next_queued_prompt(&mut self) -> Option<Action> {
@@ -4806,6 +4896,17 @@ impl Component for ChatComponent {
                                 .add_modifier(Modifier::DIM),
                         ),
                     ]));
+                }
+                Turn::Steer { text, pending, .. } => {
+                    let mut label = format!("{}steering: {}", g("↳ ", "-> "), sanitize_line(text));
+                    if *pending {
+                        label.push_str("  · pending");
+                    }
+                    let mut style = Style::default().fg(theme::COMMENT);
+                    if *pending {
+                        style = style.add_modifier(Modifier::DIM);
+                    }
+                    lines.push(Line::from(vec![Span::styled(label, style)]));
                 }
                 Turn::Assistant(s) | Turn::Notice(s) => {
                     let rendered = md.render_at(markdown_slot, s);
@@ -8616,6 +8717,143 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["queued via alt enter", "queued via tab"]
         );
+    }
+
+    #[test]
+    fn steer_outcome_maps_classified_daemon_responses() {
+        use crate::shell::client::classify_steer_response;
+        use reqwest::StatusCode;
+
+        let outcome = |status, body: &str| steer_outcome(&classify_steer_response(status, body));
+        assert_eq!(
+            outcome(StatusCode::ACCEPTED, r#"{"steer_id":"st-1"}"#),
+            SteerOutcome::Pending {
+                steer_id: "st-1".into()
+            }
+        );
+        // Steering unavailable for this turn: fall back to the follow-up queue.
+        assert_eq!(outcome(StatusCode::NOT_FOUND, ""), SteerOutcome::Queue);
+        assert_eq!(
+            outcome(StatusCode::CONFLICT, r#"{"error":"no_active_turn"}"#),
+            SteerOutcome::Queue
+        );
+        assert_eq!(
+            outcome(
+                StatusCode::TOO_MANY_REQUESTS,
+                r#"{"error":"steering_full"}"#
+            ),
+            SteerOutcome::Queue
+        );
+        assert_eq!(outcome(StatusCode::ACCEPTED, "{}"), SteerOutcome::Queue);
+        assert_eq!(
+            steer_outcome(&Err(SteerError::Transport)),
+            SteerOutcome::Queue
+        );
+        // The daemon refused the text itself: the operator gets it back.
+        assert_eq!(
+            outcome(StatusCode::PAYLOAD_TOO_LARGE, ""),
+            SteerOutcome::KeepInComposer
+        );
+        assert_eq!(
+            outcome(StatusCode::BAD_REQUEST, r#"{"error":"empty"}"#),
+            SteerOutcome::KeepInComposer
+        );
+    }
+
+    #[test]
+    fn steer_accepted_adds_pending_steering_line_keyed_by_steer_id() {
+        let mut chat = ChatComponent {
+            busy: true,
+            ..Default::default()
+        };
+        chat.turns.push(Turn::User("root".into()));
+        let (status, submit) = chat.apply_steer_result("focus on tests".into(), &Ok("st-7".into()));
+        assert_eq!(status, "steering sent");
+        assert!(submit.is_none());
+        assert!(chat.queued_prompts.is_empty());
+        assert!(matches!(
+            chat.turns.last(),
+            Some(Turn::Steer { steer_id, text, pending: true })
+                if steer_id == "st-7" && text == "focus on tests"
+        ));
+        let rendered = render_chat_to_string(&mut chat, 80, 12);
+        assert!(
+            rendered.contains("steering: focus on tests"),
+            "steer line must render, got: {rendered:?}"
+        );
+    }
+
+    #[test]
+    fn steer_fallback_queues_behind_a_busy_turn_and_runs_now_when_idle() {
+        for err in [
+            SteerError::Unsupported,
+            SteerError::NoActiveTurn,
+            SteerError::Full,
+            SteerError::Transport,
+        ] {
+            let mut busy = ChatComponent {
+                busy: true,
+                ..Default::default()
+            };
+            let (status, submit) = busy.apply_steer_result("focus".into(), &Err(err));
+            assert_eq!(status, "steer unavailable · queued for after the turn");
+            assert!(submit.is_none());
+            assert_eq!(
+                busy.queued_prompts
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                vec!["focus"]
+            );
+            assert!(matches!(busy.turns.last(), Some(Turn::Queued(text)) if text == "focus"));
+            assert!(!busy
+                .turns
+                .iter()
+                .any(|turn| matches!(turn, Turn::Steer { .. })));
+        }
+
+        // The turn finished before the daemon answered: run the text now
+        // instead of stranding it in a queue nothing will drain.
+        let mut idle = ChatComponent::default();
+        let (status, submit) =
+            idle.apply_steer_result("focus".into(), &Err(SteerError::NoActiveTurn));
+        assert_eq!(status, "steer unavailable · sent as the next turn");
+        assert!(matches!(
+            submit,
+            Some(Action::SubmitPrompt { prompt, .. }) if prompt == "focus"
+        ));
+        assert!(idle.queued_prompts.is_empty());
+        assert!(matches!(idle.turns.last(), Some(Turn::User(text)) if text == "focus"));
+    }
+
+    #[test]
+    fn steer_refusal_keeps_text_in_composer_ahead_of_a_new_draft() {
+        let mut chat = ChatComponent {
+            busy: true,
+            ..Default::default()
+        };
+        let (status, submit) =
+            chat.apply_steer_result("too much".into(), &Err(SteerError::TooLong));
+        assert_eq!(
+            status,
+            "steer too long for the daemon · kept in the composer"
+        );
+        assert!(submit.is_none());
+        assert_eq!(chat.input, "too much");
+
+        let mut drafted = ChatComponent {
+            busy: true,
+            input: "new draft".into(),
+            ..Default::default()
+        };
+        let (status, _) = drafted.apply_steer_result("refused".into(), &Err(SteerError::Rejected));
+        assert_eq!(status, "daemon rejected the steer · kept in the composer");
+        assert_eq!(drafted.input, "refused\nnew draft");
+        assert!(drafted.queued_prompts.is_empty());
+        assert!(!drafted
+            .turns
+            .iter()
+            .any(|turn| matches!(turn, Turn::Steer { .. })));
     }
 
     #[test]
