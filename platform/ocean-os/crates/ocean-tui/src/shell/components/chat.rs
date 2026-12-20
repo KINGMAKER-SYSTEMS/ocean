@@ -3054,6 +3054,13 @@ impl ChatComponent {
                 }
                 Some(Action::RequestNewSession { cwd: None })
             }
+            "/rename" => {
+                if args.is_empty() {
+                    Some(Action::Status("usage: /rename <title>".into()))
+                } else {
+                    Some(Action::SetSessionTitle(args.to_string()))
+                }
+            }
             "/model" => {
                 if args.is_empty() {
                     // Bare `/model` opens the picker — nobody memorizes ids.
@@ -6456,6 +6463,18 @@ mod tests {
         assert!(
             chat.queued_prompts.is_empty(),
             "old follow-ups cannot run after /new"
+        );
+    }
+
+    #[test]
+    fn slash_rename_requires_title_and_preserves_spaces() {
+        let mut chat = ChatComponent::default();
+        assert!(matches!(
+            chat.run_slash("/rename", ""),
+            Some(Action::Status(_))
+        ));
+        assert!(
+            matches!(chat.run_slash("/rename", "  New project title  "), Some(Action::SetSessionTitle(title)) if title == "New project title")
         );
     }
 
