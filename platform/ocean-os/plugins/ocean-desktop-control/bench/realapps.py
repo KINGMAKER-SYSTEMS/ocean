@@ -163,14 +163,16 @@ def setup_task(name, bench, benchkit=BENCHKIT):
         names = []
         for d in days:
             fn = "Screenshot %s at %s.png" % (d[:10], d[11:].replace(":", ".") + ".00")
-            (bench / "Downloads").mkdir(exist_ok=True)
-            png(bench / "Downloads" / fn, 64, 40, lambda x, y: (230, 230, 235))
-            set_time(bench / "Downloads" / fn, d)
+            # not "Downloads": a scratch folder named like a real one is one sidebar click from
+            # the person's own files (a run once looked there four times before going back)
+            (bench / "Incoming").mkdir(exist_ok=True)
+            png(bench / "Incoming" / fn, 64, 40, lambda x, y: (230, 230, 235))
+            set_time(bench / "Incoming" / fn, d)
             names.append(fn)
-        pdf(bench / "Downloads/invoice-dec.pdf", [["Invoice December"]])
-        set_time(bench / "Downloads/invoice-dec.pdf", "2026-12-18 09:00")
-        w("Downloads/packing.txt", "passport\ncharger\n")
-        set_time(bench / "Downloads/packing.txt", "2026-12-18 10:00")
+        pdf(bench / "Incoming/invoice-dec.pdf", [["Invoice December"]])
+        set_time(bench / "Incoming/invoice-dec.pdf", "2026-12-18 09:00")
+        w("Incoming/packing.txt", "passport\ncharger\n")
+        set_time(bench / "Incoming/packing.txt", "2026-12-18 10:00")
         m["newest"] = sorted(names[-5:])
         m["rest"] = sorted(names[:-5] + ["invoice-dec.pdf", "packing.txt"])
     elif name == "mixed_files":

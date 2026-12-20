@@ -88,7 +88,7 @@ event log; the held-out set then shrinks, it is not refilled from dev.
 | `hard-calculator-hex-colours` | Calculator, TextEdit | dev | each line has the right R, G, B after its hex code | yes |
 | `hard-textedit-combine-memos` | TextEdit, Finder | dev | a numbered list of the titles; titles and texts in date order (by the date inside each memo); bold headings, body not bold; memos unchanged |  |
 | `hard-finder-dedupe-photos` | Finder | dev | one of each picture left, extra copies in Duplicates, no picture lost or changed (by content hash) | yes |
-| `hard-finder-tidy-downloads` | Finder | dev | each file in Images / Documents / Other; Downloads holds only those and Images.zip; the zip holds the five pictures |  |
+| `hard-finder-tidy-downloads` | Finder | dev | each file in Images / Documents / Other; Incoming holds only those and Images.zip; the zip holds the five pictures |  |
 | `hard-terminal-top-customers` | Terminal | dev | top three customers with counts, in order |  |
 | `hard-numbers-invoice-sheet` | Preview, Numbers | dev | four invoices in date order with amounts; a total row with the right sum |  |
 | `hard-settings-display-sleep` | System Settings, TextEdit | dev | findings.txt states the configured display-off time (from `pmset`) | yes |

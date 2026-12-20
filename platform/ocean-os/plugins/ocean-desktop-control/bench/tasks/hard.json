@@ -795,7 +795,7 @@
       "apps": [
         "Finder"
       ],
-      "instruction": "Tidy the Downloads folder in the bench folder: put the pictures, the documents and everything else into folders called Images, Documents and Other inside it, then compress the Images folder.",
+      "instruction": "Tidy the Incoming folder in the bench folder: put the pictures, the documents and everything else into folders called Images, Documents and Other inside it, then compress the Images folder.",
       "setup": "messy_downloads",
       "time_limit_s": 900,
       "difficulty": "hard",
@@ -809,20 +809,20 @@
             "hard": {
               "fn": "dirs",
               "dirs": {
-                "Downloads/Images": "$m.cats.Images",
-                "Downloads/Documents": "$m.cats.Documents",
-                "Downloads/Other": "$m.cats.Other"
+                "Incoming/Images": "$m.cats.Images",
+                "Incoming/Documents": "$m.cats.Documents",
+                "Incoming/Other": "$m.cats.Other"
               }
             }
           }
         },
         {
-          "name": "Downloads holds only the three folders and the zip",
+          "name": "Incoming holds only the three folders and the zip",
           "check": {
             "hard": {
               "fn": "dirs",
               "dirs": {
-                "Downloads": [
+                "Incoming": [
                   "Documents",
                   "Images",
                   "Images.zip",
@@ -837,7 +837,7 @@
           "check": {
             "hard": {
               "fn": "zip",
-              "glob": "Downloads/Images.zip",
+              "glob": "Incoming/Images.zip",
               "members": "$m.cats.Images"
             }
           }

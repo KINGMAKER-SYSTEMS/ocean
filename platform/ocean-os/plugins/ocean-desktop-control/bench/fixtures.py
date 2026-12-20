@@ -86,9 +86,9 @@ def real_fixture(task_id, kind, bench, manifest, benchkit=BENCHKIT):
         _rename(b, manifest, "paris" if good else "trip")
     elif task_id == "finder-five-newest-screenshots":
         (b / "Shots").mkdir()
-        newest = manifest["newest"] if good else sorted(os.listdir(b / "Downloads"), key=lambda n: (b / "Downloads" / n).stat().st_mtime)[-5:]
+        newest = manifest["newest"] if good else sorted(os.listdir(b / "Incoming"), key=lambda n: (b / "Incoming" / n).stat().st_mtime)[-5:]
         for n in newest:
-            shutil.move(str(b / "Downloads" / n), str(b / "Shots" / n))
+            shutil.move(str(b / "Incoming" / n), str(b / "Shots" / n))
     elif task_id == "finder-pdfs-into-receipts":
         (b / "Receipts").mkdir()
         for p in sorted(b.glob("*.pdf"))[: 3 if good else 2]:

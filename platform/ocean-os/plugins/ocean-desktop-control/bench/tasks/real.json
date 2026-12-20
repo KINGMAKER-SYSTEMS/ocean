@@ -45,7 +45,7 @@
         "Finder"
       ],
       "skydive_ref": 6,
-      "instruction": "Move the five newest screenshots from the Downloads folder in the bench folder into a new folder called Shots.",
+      "instruction": "Move the five newest screenshots from the Incoming folder in the bench folder into a new folder called Shots.",
       "setup": "screenshots",
       "time_limit_s": 240,
       "difficulty": "medium",
@@ -60,10 +60,10 @@
           }
         },
         {
-          "name": "Downloads keeps the older screenshots and the non-screenshots",
+          "name": "Incoming keeps the older screenshots and the non-screenshots",
           "check": {
             "dir_exact": {
-              "path": "Downloads",
+              "path": "Incoming",
               "manifest": "rest"
             }
           }

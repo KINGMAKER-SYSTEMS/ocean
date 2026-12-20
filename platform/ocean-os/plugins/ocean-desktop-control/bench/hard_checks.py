@@ -1888,15 +1888,15 @@ def setup(name, bench):
         for cat, fns in cats.items():
             for fn in fns:
                 if fn.endswith(".png"):
-                    write_png(_mk(bench / "Downloads") / fn, 20, 20, lambda x, y: (10, 120, 200))
+                    write_png(_mk(bench / "Incoming") / fn, 20, 20, lambda x, y: (10, 120, 200))
                 elif fn.endswith(".pdf"):
-                    make_pdf(_mk(bench / "Downloads") / fn, [{"lines": ["Contract"]}])
+                    make_pdf(_mk(bench / "Incoming") / fn, [{"lines": ["Contract"]}])
                 elif fn.endswith(".txt"):
-                    w("Downloads/" + fn, "Minutes of the meeting.\n")
+                    w("Incoming/" + fn, "Minutes of the meeting.\n")
                 elif fn.endswith(".rtf"):
-                    write_rtf(bench / "Downloads" / fn, ["Dear Sam,"])
+                    write_rtf(bench / "Incoming" / fn, ["Dear Sam,"])
                 else:
-                    w("Downloads/" + fn, _det_bytes(fn, 2048))
+                    w("Incoming/" + fn, _det_bytes(fn, 2048))
         m["cats"] = cats
     elif name == "orders":
         rng = random.Random(5)
@@ -2242,7 +2242,7 @@ def fixture(task_id, kind, bench, manifest):
         for n in moves:
             shutil.move(str(b / "Photos" / n), str(d / n))
     elif task_id == "hard-finder-tidy-downloads":
-        dl = b / "Downloads"
+        dl = b / "Incoming"
         cats = m["cats"]
         for cat, fns in cats.items():
             dd = _mk(dl / cat)

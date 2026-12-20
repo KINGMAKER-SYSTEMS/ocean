@@ -589,9 +589,9 @@ class UnattendedCleanupTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.run_dir = self.tmp / "scratch" / "20261220-065057" / "20261220-065057-hard-finder-tidy-downloads-r1"
         bench = self.run_dir / "Bench"
-        for d in ("Downloads/Images", "Downloads/Documents", "Downloads/Other"):
+        for d in ("Incoming/Images", "Incoming/Documents", "Incoming/Other"):
             (bench / d).mkdir(parents=True)
-        for f in ("Downloads/Documents/cv.docx", "Downloads/Documents/letter.rtf", "Downloads/Other/installer.dmg"):
+        for f in ("Incoming/Documents/cv.docx", "Incoming/Documents/letter.rtf", "Incoming/Other/installer.dmg"):
             (bench / f).write_text("x")
         self.desk = FakeDesk(self.run_dir)
         orig_kit, orig_hd = realapps.kit, realapps.hdiutil
@@ -612,7 +612,7 @@ class UnattendedCleanupTests(unittest.TestCase):
         return s
 
     def test_scratch_documents_close_in_an_app_the_task_did_not_use(self):
-        docs = self.run_dir / "Bench" / "Downloads" / "Documents"
+        docs = self.run_dir / "Bench" / "Incoming" / "Documents"
         sibling = Path(str(self.run_dir) + "0") / "Bench" / "notes.rtf"     # "...-r10": a different run
         self.desk.add_app("TextEdit", "com.apple.TextEdit", 500, [
             {"title": "cv.docx", "document": "file://" + str(docs / "cv.docx")},
@@ -635,11 +635,11 @@ class UnattendedCleanupTests(unittest.TestCase):
 
     def test_finder_windows_new_since_setup_close_and_the_persons_stay(self):
         desktop = {"title": "", "document": "", "frame": [0, 0, 1920, 1080]}
-        mine = {"title": "Downloads", "document": "", "frame": [100, 100, 800, 500]}
+        mine = {"title": "Incoming", "document": "", "frame": [100, 100, 800, 500]}
         mine2 = {"title": "Projects", "document": "", "frame": [140, 140, 800, 500]}
         self.desk.add_app("Finder", "com.apple.finder", 100, [
             desktop, mine, mine2,
-            {"title": "Downloads", "document": "", "frame": [300, 200, 800, 500]},     # the task's Downloads
+            {"title": "Incoming", "document": "", "frame": [300, 200, 800, 500]},     # the task's Incoming
             {"title": "Bench", "document": "", "frame": [320, 220, 800, 500]},
             {"title": "Images", "document": "", "frame": [340, 240, 800, 500]},
             {"title": "20261220-065057-hard-finder-tidy-downloads-r1", "document": "", "frame": [360, 260, 800, 500]},
@@ -650,19 +650,19 @@ class UnattendedCleanupTests(unittest.TestCase):
         self.assertIn(mine, left)
         self.assertIn(mine2, left)
         self.assertIn(desktop, left)
-        self.assertEqual(sorted(w["title"] for w in left), ["", "Applications", "Downloads", "Projects"])
+        self.assertEqual(sorted(w["title"] for w in left), ["", "Applications", "Incoming", "Projects"])
         self.assertTrue(self.desk.folder_existed_at_close and all(self.desk.folder_existed_at_close))
-        # the Downloads window was closed by its title and its place, never by title alone
-        self.assertNotIn(("ax-close", "com.apple.finder", "--title", "Downloads"), self.desk.calls)
+        # the Incoming window was closed by its title and its place, never by title alone
+        self.assertNotIn(("ax-close", "com.apple.finder", "--title", "Incoming"), self.desk.calls)
 
     def test_finder_window_of_the_same_name_is_left_when_it_cannot_be_told_apart(self):
-        mine = {"title": "Downloads", "document": "", "frame": [100, 100, 800, 500]}
-        moved = {"title": "Downloads", "document": "", "frame": [110, 100, 800, 500]}   # the person's, nudged
-        self.desk.add_app("Finder", "com.apple.finder", 100, [moved, {"title": "Downloads", "document": "", "frame": [500, 300, 800, 500]}])
+        mine = {"title": "Incoming", "document": "", "frame": [100, 100, 800, 500]}
+        moved = {"title": "Incoming", "document": "", "frame": [110, 100, 800, 500]}   # the person's, nudged
+        self.desk.add_app("Finder", "com.apple.finder", 100, [moved, {"title": "Incoming", "document": "", "frame": [500, 300, 800, 500]}])
         s = self.session(finder_before=[mine])
         notes = s.teardown()
         self.assertEqual(len(self.desk.wins["com.apple.finder"]), 2)
-        self.assertTrue(any("Downloads" in n and "by hand" in n for n in notes), notes)
+        self.assertTrue(any("Incoming" in n and "by hand" in n for n in notes), notes)
 
     def test_finder_windows_are_left_when_setup_could_not_read_them(self):
         self.desk.add_app("Finder", "com.apple.finder", 100, [{"title": "Bench", "document": "", "frame": [1, 1, 2, 2]}])
@@ -707,7 +707,7 @@ class UnattendedCleanupTests(unittest.TestCase):
     def test_only_disk_images_from_the_scratch_folder_are_detached(self):
         import plistlib
         info = {"images": [
-            {"image-path": str(self.run_dir / "Bench" / "Downloads" / "Other" / "installer.dmg"),
+            {"image-path": str(self.run_dir / "Bench" / "Incoming" / "Other" / "installer.dmg"),
              "system-entities": [{"dev-entry": "/dev/disk12s1"}, {"dev-entry": "/dev/disk12"}]},
             {"image-path": "/Users/sam/Downloads/Other.dmg", "system-entities": [{"dev-entry": "/dev/disk7"}]},
             {"image-path": str(self.run_dir) + "0/Bench/x.dmg", "system-entities": [{"dev-entry": "/dev/disk9"}]}]}
