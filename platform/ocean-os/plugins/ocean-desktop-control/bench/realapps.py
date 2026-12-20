@@ -254,8 +254,15 @@ LEAVE_RUNNING = frozenset(["com.apple.finder", "com.apple.dock", "com.apple.syst
 SWEEP_UNSAVED = ("TextEdit", "Preview", "Numbers", "Script Editor", "Notes")
 # places outside the scratch folder a task can change by accident (a double click that
 # imports a song into Music, a save dialog left on Desktop); only ever read, never changed
-# "Library/Mobile Documents" is iCloud Drive: iWork saves a new document there on its own
-AUDIT_DIRS = ("Music/Music/Media.localized", "Desktop", "Documents", "Downloads", "Library/Mobile Documents")
+# iCloud Drive ("Library/Mobile Documents") is NOT walked, though iWork saves a new document
+# there on its own: those folders are other apps' data, reading them can raise a macOS privacy
+# prompt, and they change whenever another device syncs. A document a task left there is caught
+# by its window instead (documents born in the task are closed and discarded at teardown).
+AUDIT_DIRS = ("Music/Music/Media.localized", "Desktop", "Documents", "Downloads")
+# the person's own folders a task could move things out of (a scratch folder called Downloads
+# sits one click from the real one): their top-level names are noted before a task and looked
+# for after it. Names only, never contents.
+AUDIT_GONE_DIRS = ("Desktop", "Documents", "Downloads")
 AUDIT_DEPTH = 3          # folder levels below each audited folder
 AUDIT_MAX_ENTRIES = 20000   # stop walking a folder after this many entries (keeps the audit cheap)
 # apps whose windows are never closed by document: Finder has its own rule below; a
@@ -353,6 +360,7 @@ class RealAppSession:
 
     def setup(self):
         self.t_start = time.time()
+        self.names_before = self._top_names()
         if self.bench.exists():
             shutil.rmtree(self.bench)
         manifest = setup_task(self.task["setup"], self.bench, self.benchkit)
@@ -493,10 +501,29 @@ class RealAppSession:
                               % (name, "detached" if ok else "could not detach it (%s); eject it by hand" % (dev or "no device")))
         return out
 
+    def _top_names(self):
+        out = {}
+        if not getattr(self, "do_audit", True):
+            return out
+        for rel in AUDIT_GONE_DIRS:
+            try:
+                out[rel] = set(n for n in os.listdir(self.home / rel) if not n.startswith("."))
+            except OSError:
+                pass
+        return out
+
     def audit(self, launched=()):
         """Record (never undo, never delete) what the task changed outside the scratch folder."""
         if self.t_start is None:
             return
+        now = self._top_names()
+        for rel, before in sorted((getattr(self, "names_before", None) or {}).items()):
+            gone = sorted(before - now.get(rel, before))
+            for n in gone[:10]:
+                self.notes.append("outside the scratch folder: ~/%s/%s was there before the task and is not there now"
+                                  % (rel, n))
+            if len(gone) > 10:
+                self.notes.append("outside the scratch folder: %d more names are gone from ~/%s" % (len(gone) - 10, rel))
         scratch = _real(self.run_dir.parent)   # this session's scratch folders are not "outside"
         for rel in AUDIT_DIRS:
             base = self.home / rel
@@ -524,12 +551,9 @@ class RealAppSession:
                     break
             # files by name; a new folder only when no new file inside it is listed
             found = sorted(files) + sorted(d for d in dirs if not any(f.startswith(d + "/") for f in files))
-            # iCloud Drive also changes when another of the person's devices syncs: say so, so a
-            # song saved on a phone during the run is not read as something the task did
-            synced = " (iCloud Drive: this can be another device syncing)" if rel == "Library/Mobile Documents" else ""
             for p in found[:10]:
-                self.notes.append("outside the scratch folder: %s was created during the task%s"
-                                  % (tilde(p, self.home), synced))
+                self.notes.append("outside the scratch folder: %s was created during the task"
+                                  % tilde(p, self.home))
             if len(found) > 10:
                 self.notes.append("outside the scratch folder: %d more items were created under %s during the task"
                                   % (len(found) - 10, tilde(str(base), self.home)))

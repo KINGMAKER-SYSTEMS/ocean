@@ -31,7 +31,7 @@ class Config:
     api_key: Optional[str] = None
     model_timeout_s: float = 20.0       # time allowed to the first token / between chunks
     model_total_timeout_s: float = 60.0
-    max_tokens: int = 300
+    max_tokens: int = 500
     # When a step did not change the screen or the same move keeps coming back,
     # the next plan call lets the model reason first. Slower (seconds), so it
     # is used only then. Empty string turns it off.
@@ -61,7 +61,8 @@ class Config:
     place_index: bool = True           # keep this Mac's folder names in memory, read in the background
     place_index_refresh_s: int = 1800
     type_focus_wait_ms: int = 3000
-    prose_lines_max: int = 4         # a reply this many lines long with no command is cut off (0: never)     # how long a `type` that follows a menu, key or press waits for a text field
+    prose_lines_max: int = 40        # a reply this many lines long with no command is cut off (0: never). Was 4: that cut
+                                     # a list the planner was sorting on paper, and it wrote the same list again
     goto_panel_wait_ms: int = 1500     # how long goto waits for a Save or Open panel to appear
     menu_commands: bool = True         # `menu "File > Save"`, and the app's menu names in the planner's view
     name_wait_ms: int = 900            # how long a later command of a reply waits for the element it names to appear

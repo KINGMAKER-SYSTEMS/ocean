@@ -731,9 +731,14 @@ class UnattendedCleanupTests(unittest.TestCase):
         (home / "Desktop").mkdir(parents=True)
         (home / "Documents" / "a" / "b" / "c" / "d").mkdir(parents=True)
         time.sleep(0.05)
+        (home / "Downloads").mkdir(parents=True)
+        (home / "Downloads" / "tax-2025.pdf").write_text("x")
+        (home / "Downloads" / "keep.txt").write_text("x")
         s = self.session()
         s.do_audit = True
         s.t_start = time.time()
+        s.names_before = s._top_names()
+        os.rename(home / "Downloads" / "tax-2025.pdf", home / "Desktop" / "tax-2025.pdf")   # a file of the person's, moved
         song = media / "Unknown Artist" / "Unknown Album" / "song.mp3"
         song.parent.mkdir(parents=True)
         song.write_text("x")
@@ -747,6 +752,9 @@ class UnattendedCleanupTests(unittest.TestCase):
         self.assertIn("outside the scratch folder: ~/Music/Music/Media.localized/Music/Unknown Artist/Unknown Album/song.mp3 "
                       "was created during the task", notes)
         self.assertIn("outside the scratch folder: ~/Desktop/untitled folder was created during the task", notes)
+        self.assertIn("outside the scratch folder: ~/Downloads/tax-2025.pdf was there before the task and is not there now", notes)
+        self.assertFalse(any("keep.txt" in n for n in notes), notes)
+        self.assertTrue((home / "Desktop" / "tax-2025.pdf").exists())        # recorded, never put back or deleted
         self.assertFalse(any("old.mp3" in n or ".DS_Store" in n or "deep.txt" in n for n in notes), notes)
         self.assertFalse(any(str(home) in n for n in notes), notes)
         self.assertTrue(any("apps opened during the task: Music" in n for n in notes), notes)

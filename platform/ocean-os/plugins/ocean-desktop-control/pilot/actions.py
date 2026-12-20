@@ -535,6 +535,57 @@ _TOOL_HEAD = re.compile(r"^(?:\s*(?:<tool_call>|<function=))+", re.I)
 _TOOL_TAIL = re.compile(r"(?:\s*(?:</?tool_call>|</function>))+\s*$", re.I)
 
 
+_LIST_NUM = re.compile(r"^\d{1,2}[.)]\s+(?=[A-Za-z])")
+_HTML_TAIL = re.compile(r"\s*<!--.*?-->\s*$")
+_ANGLED = re.compile(r"^<\s*([A-Za-z_]+\b[^<>]*?)\s*>$")
+_ON_NUMBER = re.compile(r"^(press|click|dclick|rclick|double_click|right_click)\s+on\s+(?=[\[#(]?\d)", re.I)
+_DONE_LOOSE = re.compile(r"^done\s*[\u2014\u2013:-]+\s*([^\s\"\u201c].*)$")
+
+
+def _spelled(s: str) -> str:
+    """A command as planners also write it, put the way the grammar has it: "1. click 12",
+    "double-click 23", "click on 12", "<key return>", a trailing HTML
+    comment, and `done - what was done` with no quotes. Anything else is returned as it is."""
+    s = _HTML_TAIL.sub("", s).strip()
+    m = _ANGLED.match(s)
+    if m and m.group(1).split(None, 1)[0].lower() in _CMD_WORDS:
+        s = m.group(1)
+    s = _LIST_NUM.sub("", s, 1)
+    low = s[:13].lower()
+    if low.startswith(("double-click", "double click")):
+        s = "dclick" + s[12:]
+    elif low.startswith(("right-click", "right click")):
+        s = "rclick" + s[11:]
+    s = _ON_NUMBER.sub(lambda mm: mm.group(1) + " ", s, 1)
+    # "press return" stays a sentence (a page says it too): the key command is `key return`
+    m = _DONE_LOOSE.match(s)       # lower case only: "Done - now the chart" is a sentence
+    if m:
+        return 'done "%s"' % m.group(1).strip().replace('"', "'")
+    return s
+
+
+def working_of(text: Any, max_lines: int = 16, max_chars: int = 900) -> Optional[str]:
+    """What the planner worked out on paper before its command: rows it sorted, figures it
+    added up. The lines of a reply before its first command line, when there are three or
+    more (one or two are its status sentence). Its next look will not show them, so they
+    are kept for it."""
+    if not isinstance(text, str):
+        return None
+    out = []  # type: List[str]
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or _FENCE_LINE.match(s):
+            continue
+        try:
+            parse_command_line(s)
+            break
+        except InvalidAction:
+            out.append(one_line(s, 160))
+    if len(out) < 3:
+        return None
+    return "\n".join(out[:max_lines])[:max_chars]
+
+
 def parse_command_line(line: str) -> List[Dict[str, Any]]:
     """Raw action dicts for one line of commands. Raises InvalidAction when the
     line is anything else (prose, JSON, a code fence): every command on the
@@ -554,6 +605,7 @@ def parse_command_line(line: str) -> List[Dict[str, Any]]:
         s = s.strip("`").strip()
     if s[:2] in ("- ", "* ", "> "):
         s = s[2:].strip()
+    s = _spelled(s)
     if not s or s[0] in "{[" or _FENCE_LINE.match(s):
         raise InvalidAction("not a command line")
     cmds = _cmd_tokens(s)

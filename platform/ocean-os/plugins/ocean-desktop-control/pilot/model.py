@@ -273,7 +273,7 @@ def _extra_body() -> Dict[str, Any]:
 
 class ModelClient(object):
     def __init__(self, url: str, model: Optional[str] = None, api_key: Optional[str] = None,
-                 timeout_s: float = 20.0, total_timeout_s: float = 60.0, max_tokens: int = 300):
+                 timeout_s: float = 20.0, total_timeout_s: float = 60.0, max_tokens: int = 500):
         if not url:
             raise ValueError("model url is required")
         parts = urlsplit(url if "://" in url else "http://" + url)

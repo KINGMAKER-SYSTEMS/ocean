@@ -560,7 +560,7 @@ class Observation(object):
     def to_text(self, recent: List[str], show_apps: bool, note: Optional[str] = None,
                 places: Optional[List[str]] = None, menus: Optional[List[str]] = None,
                 said: Optional[List[str]] = None, changes: Optional[List[str]] = None,
-                kept: Optional[List[Tuple[str, str]]] = None) -> str:
+                kept: Optional[List[Tuple[str, str]]] = None, working: Optional[str] = None) -> str:
         lines = []
         lines.append("Frontmost app: %s" % (one_line(self.app.get("name"), 100) or "?"))
         if self.behind:
@@ -587,6 +587,9 @@ class Observation(object):
         if said:
             lines.append("What you said after earlier looks (your own notes; what you read then still holds):")
             lines.extend("  " + one_line(x, 200) for x in said[-12:])
+        if working:
+            lines.append("Your working from an earlier reply (kept for you: use it, do not work it out again):")
+            lines.extend("  " + one_line(x, 160) for x in working.split("\n")[:16])
         if kept:
             lines.append("Text you saw earlier in this task in other windows (kept for you: no need to go back and look):")
             for where, text in kept:
@@ -773,6 +776,15 @@ def match_candidate(orig: "Candidate", ob: "Observation", tol: float = 6.0) -> O
         same = [c for c in ob.candidates if c.role == orig.role and (c.label or "") == orig.label]
         if len(same) == 1:
             return same[0]
+        # A row's other columns change under it: a folder's date moves on when a file is dropped
+        # into it, and the next drop then found no such row. A row's name is its first column;
+        # the one row of that name is the same item.
+        name = orig.label.split(" | ", 1)[0].strip()
+        if not same and name and " | " in orig.label:
+            same = [c for c in ob.candidates if c.role == orig.role
+                    and (c.label or "").split(" | ", 1)[0].strip() == name]
+            if len(same) == 1:
+                return same[0]
     return None
 
 

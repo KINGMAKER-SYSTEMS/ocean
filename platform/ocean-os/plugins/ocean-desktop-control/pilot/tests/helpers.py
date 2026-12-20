@@ -186,7 +186,7 @@ class Harness(object):
         self.cfg = cfg
         self.deskd = DeskdClient(argv=[sys.executable, FAKE_DESKD]).start()
         self.planner = ModelClient(self.model.url, "fake-model", None, cfg.model_timeout_s,
-                                   cfg.model_total_timeout_s, 300)
+                                   cfg.model_total_timeout_s, cfg.max_tokens)
         self.events = []
         self.ev_lock = threading.Condition()
         self.pilot = Pilot(cfg, self.deskd, self.planner, None, Journal(cfg.state_dir))

@@ -516,6 +516,41 @@ class TableGrid(unittest.TestCase):
         in_sheet.in_dialog = True
         self.assertFalse(_is_on_top(btn, in_sheet))
 
+    def test_a_row_whose_other_columns_changed_is_still_that_row(self):
+        from pilot.observe import Observation, build_candidates, match_candidate
+        def look(date, extra=()):
+            rows = [g(1, "AXOutline", frame=[0, 0, 600, 400])]
+            for i, (name, d) in enumerate([("Images", date), ("holiday.jpg", "Today at 7:22 AM")] + list(extra)):
+                rows.append(g(10 + i, "AXRow", title="%s | %s | --" % (name, d), parent=1, frame=[0, 20 * i, 600, 20]))
+            ob = Observation()
+            ob.app, ob.window, ob.behind = {"name": "Finder"}, {"title": "Downloads"}, None
+            ob.candidates = build_candidates({"elements": rows}, 120)
+            ob.by_idx = {c.idx: c for c in ob.candidates}
+            return ob
+        before, after = look("Today at 7:22 AM"), look("Today at 7:23 AM")
+        folder = [c for c in before.candidates if c.role == "AXRow" and c.label.startswith("Images")][0]
+        m = match_candidate(folder, after)
+        self.assertIsNotNone(m)                                    # a file was dropped in: its date moved on
+        self.assertTrue(m.label.startswith("Images | Today at 7:23"))
+        two = look("Today at 7:23 AM", extra=[("Images", "Yesterday")])
+        self.assertIsNone(match_candidate(folder, two))            # two rows of that name: neither is assumed
+
+    def test_a_file_is_opened_by_name_from_a_folder_the_task_has_seen(self):
+        import tempfile, os
+        from pilot.loop import _file_named
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            os.makedirs(os.path.join(d, "Bench")); os.makedirs(os.path.join(d, "Other"))
+            for rel in ("Bench/details.txt", "Bench/form.pdf", "Other/form.pdf", "Other/notes.txt"):
+                open(os.path.join(d, rel), "w").close()
+            places = {'Finder window "Bench"': os.path.join(d, "Bench"),
+                      'TextEdit window "notes.txt"': os.path.join(d, "Other", "notes.txt")}
+            self.assertEqual(_file_named(places, "details.txt"), os.path.join(d, "Bench", "details.txt"))
+            self.assertEqual(_file_named(places, "notes.txt"), os.path.join(d, "Other", "notes.txt"))
+            self.assertIsNone(_file_named(places, "form.pdf"))              # in two folders: not guessed
+            for other in ("Numbers", "Numbers.app", "missing.txt", "/etc/hosts", "example.com/page", "", ".hidden.txt"):
+                self.assertIsNone(_file_named(places, other), other)
+
     def test_rows_of_cells_in_a_list_are_unchanged(self):
         from pilot.observe import build_candidates
         els = [g(1, "AXTable", title="Files", frame=[0, 0, 400, 200]),

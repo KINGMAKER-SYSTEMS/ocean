@@ -21,7 +21,7 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 from . import prompts
 from . import owl, tars
 from .actions import (Action, InvalidAction, execute, ground, parse_reply, parse_uitars,
-                      split_reply, validate, why_not_a_command)
+                      split_reply, validate, why_not_a_command, working_of)
 from . import discover
 from . import guide
 from . import grounders
@@ -193,6 +193,7 @@ class Task(object):
         self.last_look = ""        # the look the planner was last shown, for the second pass on a reply with no command
         self.restated = 0
         self.said = []             # type: List[str]   # the planner's own remarks, carried as its working memory
+        self.working = None        # type: Optional[str]   # what it last worked out on paper before a command
         self.acted = []            # type: List[Tuple[str, str]]   # each action that ran: its key, and the screen it was chosen on
         self.repeat_warned = 0
         self.declined = 0          # reviews the person said no to in this task
@@ -1205,6 +1206,8 @@ class Pilot(object):
                         raw_seen.extend(extra)
                         pending.extend(extra)
                     elif kind == "end":
+                        if not (owl_call or tars_call):
+                            task.working = working_of(val) or task.working
                         if not raw_seen:
                             try:
                                 if owl_call:
@@ -1415,7 +1418,8 @@ class Pilot(object):
         obs_text = ob.to_text(task.recent, show_apps=True, note=" ".join(notes) if notes else None,
                               places=places, menus=self._menu_tops(ob), said=task.said,
                               changes=changes_between(task.prev_items, items_now),
-                              kept=_keep_text(task.seen_text, ob))
+                              kept=_keep_text(task.seen_text, ob),
+                              working=None if task.unread_reply else task.working)
         task.prev_items = items_now
         task.last_look = obs_text
         use_vision = ob.image_b64 is not None and self.vision is not None
@@ -2084,6 +2088,13 @@ class Pilot(object):
                       ms=_ms(observe_ms, plan_ms, 0, 0, 0), via="key")
             return "stop"
         task.invalid = 0
+        if a.do == "open":
+            there = _file_named(task.places, a.app or "")
+            if there:
+                # `open "details.txt"`: a file named as a person names it, in a folder this task
+                # has seen. Opened by its path, which is also what the gate rates below.
+                self.journal.write(task.id, "open_file", {"name": one_line(a.app, 120)})
+                a.app = there
         if a.do == "done":
             if self._check_done(task, a):
                 return "stop"
@@ -2703,6 +2714,31 @@ class Pilot(object):
         self.journal.write(task.id, "review", {"title": title, "risk": v.tier, "decision": decision,
                                                "via": via, "helper": helper_result, "user_input": seen})
         return decision == "allow", via
+
+
+_FILE_NAME = re.compile(r"^[^/:]{1,200}\.[A-Za-z0-9]{1,8}$")
+
+
+def _file_named(places: Dict[str, str], name: str) -> Optional[str]:
+    """The path of the one file called `name` in the folders a task has seen (a Finder
+    window's folder, the folder an open document is in). None unless the name looks like a
+    file's and exactly one such file exists: an app, a path or a web address stays as it is."""
+    name = (name or "").strip()
+    if not _FILE_NAME.match(name) or name.lower().endswith(".app") or name.startswith("."):
+        return None
+    dirs = []  # type: List[str]
+    for p in list((places or {}).values())[:40]:
+        if not isinstance(p, str) or not p.startswith("/"):
+            continue
+        d = p if os.path.isdir(p) else os.path.dirname(p)
+        if d and d not in dirs:
+            dirs.append(d)
+    hits = []  # type: List[str]
+    for d in dirs[:12]:
+        q = os.path.join(d, name)
+        if os.path.isfile(q) and q not in hits:
+            hits.append(q)
+    return hits[0] if len(hits) == 1 else None
 
 
 def _reground(a: Action, ob: Observation, cur: Observation) -> Optional[Action]:

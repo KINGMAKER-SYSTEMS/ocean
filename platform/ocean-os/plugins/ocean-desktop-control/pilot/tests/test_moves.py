@@ -307,6 +307,66 @@ class Stuck(unittest.TestCase):
         self.assertNotIn("hunter2", text)
 
 
+class WorkingOnPaper(unittest.TestCase):
+    """The planner sorts rows or adds figures in its reply before the command. A reply was once
+    cut after four such lines and thrown away, and it wrote the same list again."""
+
+    LIST = ("I have the price list. Most expensive first:\n- Standing desk: 489.00\n- Office chair: 342.00\n"
+            "- Docking station: 279.00\n- Headset: 219.00\n- Webcam: 99.00\n- Keyboard: 89.00\n")
+
+    def tearDown(self):
+        h = getattr(self, "h", None)
+        if h is not None:
+            h.close()
+
+    def test_spellings_planners_use_are_commands(self):
+        from pilot.actions import parse_command_line, InvalidAction
+        for line, want in (('1. click 12', {"do": "click", "target": 12}),
+                           ('2) press "Save"', {"do": "press", "name": "Save"}),
+                           ('double-click 23 "Downloads"', {"do": "double_click", "name": "Downloads", "num": 23}),
+                           ('Double click 23', {"do": "double_click", "target": 23}),
+                           ('right-click 7', {"do": "right_click", "target": 7}),
+                           ('click on 12', {"do": "click", "target": 12}),
+                           ('<key escape>', {"do": "key", "combo": "escape"}),
+                           ('activate "Calculator"<!-- /tool_call -->', {"do": "activate", "app": "Calculator"}),
+                           ('done \u2014 Sales.csv was imported and exported as "Sales report.pdf".',
+                            {"do": "done", "summary": "Sales.csv was imported and exported as 'Sales report.pdf'."}),
+                           ('done: the note is saved', {"do": "done", "summary": "the note is saved"})):
+            self.assertEqual(parse_command_line(line), [want], line)
+        for prose in ("Done - now the chart.", "Done! Each colour now has its values.", "1. Standing desk: 489.00",
+                      "press on with the next file", "Double check the total first.", "<b>Sales</b>", "press return",
+                      "- Webcam: 99.00", "click on the first empty cell"):
+            with self.assertRaises(InvalidAction, msg=prose):
+                parse_command_line(prose)
+
+    def test_the_lines_before_a_command_are_its_working(self):
+        from pilot.actions import working_of
+        w = working_of(self.LIST + 'type "A1" "Standing desk"')
+        self.assertTrue(w.startswith("I have the price list."))
+        self.assertIn("- Keyboard: 89.00", w)
+        self.assertNotIn("type", w)
+        self.assertIsNone(working_of('Opening the sheet.\nopen "Numbers"'))          # a status sentence is not working
+        self.assertIsNone(working_of({"do": "click"}))
+        self.assertLessEqual(len(working_of("\n".join("row %d: %s" % (i, "x" * 200) for i in range(40)))), 900)
+
+    def test_a_long_worked_list_is_not_cut_and_comes_back_on_the_next_look(self):
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            if n == 1:
+                return chunks(self.LIST + "press %d" % find(body, "font size"))
+            return chunks('done "ok"')
+        self.h = h = Harness(rule)
+        h.fake("_fake.config", {"size": {"shown": True, "focus": True}})
+        h.fake("_fake.front", {"app": "Editor", "focus": "text"})
+        r = h.pilot.say("put the price list in order")
+        self.assertTrue(h.wait_done(r["task_id"], timeout=20)["ok"])
+        self.assertEqual(len(h.model.requests), 2)                       # the list was not thrown away and asked for again
+        self.assertTrue([x for x in h.input_log() if x["method"] in ("ax_focus", "ax_press", "click")])
+        second = last_user_text(h.model.requests[1]["body"])
+        self.assertIn("Your working from an earlier reply", second)
+        self.assertIn("- Keyboard: 89.00", second)
+
+
 class FieldsThatIgnoreRequests(unittest.TestCase):
     """A form field in a PDF has a press action that does nothing, refuses to be given the
     keyboard, and refuses a value; clicked, the app puts its own editor over it and that takes
