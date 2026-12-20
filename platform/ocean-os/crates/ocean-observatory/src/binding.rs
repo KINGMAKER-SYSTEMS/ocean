@@ -174,6 +174,63 @@ mod tests {
     }
 
     #[test]
+    fn revoke_succeeds_once_and_prevents_consumption() {
+        let mut registry = BindingRegistry::new();
+        let token = registry.issue_at("execution-a", Instant::now());
+        assert!(registry.revoke(&token));
+        assert!(!registry.revoke(&token));
+        assert_eq!(
+            registry.consume_binding(&token, "execution-a"),
+            Err(BindingError::InvalidOrConsumed)
+        );
+    }
+
+    #[test]
+    fn revoking_an_unknown_token_preserves_existing_bindings() {
+        let now = Instant::now();
+        let mut registry = BindingRegistry::new();
+        let token = registry.issue_at("execution-a", now);
+        assert!(!registry.revoke(&BindingToken::generate()));
+        assert_eq!(
+            registry.consume_binding_at(&token, "execution-a", now),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn eviction_removes_only_bindings_at_or_past_expiry() {
+        let now = Instant::now();
+        let mut registry = BindingRegistry::new();
+        registry.issue_at("execution-a", now);
+        let token = registry.issue_at("execution-b", now + BINDING_TTL / 2);
+        let cutoff = now + BINDING_TTL;
+        registry.evict_expired_at(cutoff);
+        assert_eq!(registry.len(), 1);
+        assert_eq!(
+            registry.consume_binding_at(&token, "execution-b", cutoff),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn issuing_a_binding_evicts_expired_entries() {
+        let now = Instant::now();
+        let mut registry = BindingRegistry::new();
+        registry.issue_at("execution-a", now);
+        let token = registry.issue_at("execution-b", now + BINDING_TTL);
+        assert_eq!(registry.len(), 1);
+        assert!(registry.revoke(&token));
+    }
+
+    #[test]
+    fn public_eviction_preserves_a_fresh_binding() {
+        let mut registry = BindingRegistry::new();
+        let token = registry.issue("execution-a");
+        registry.evict_expired();
+        assert!(registry.revoke(&token));
+    }
+
+    #[test]
     fn expired_token_is_rejected_and_evicted() {
         let now = Instant::now();
         let mut registry = BindingRegistry::new();
