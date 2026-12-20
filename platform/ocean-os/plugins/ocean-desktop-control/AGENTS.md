@@ -222,3 +222,14 @@ Hard-tier tally: 14 passes in 70 runs, cold, one run each. Batch 19 was 2 of 7: 
 Planning before the first step (`_plan_first`, on by default, `--no-plan` to turn off): a goal of twelve words or more is thought through once, with the first look in hand and reasoning on, before anything is done: what is already there, up to eight steps, what done means. The plan joins the goal text for every later look and is shown on screen; the person's correction drops it. Replayed offline on the recorded first looks of the five failures it took 3 to 7 s and chose `search` for the collect task, opened the existing file in the process-id task and stayed out of Terminal in the photos task. That is first-move evidence only; batch 20 is the live test.
 
 The read-only Terminal rule is implemented on the side branch and is not merged. Its author found it would almost never fire on a real window (the helper cuts text values at 500 characters, so the prompt check fails) and that the planner prompt's own `!high` rule cancels it; and it has two unanswered bypasses (a symlink planted in a downloaded folder, and a shell left sitting in a private folder). It stays parked until those are closed and a second outside review has run.
+
+### Twentieth live hard batch (2026-12-20): three of seven with planning on; the planner loses its place
+
+Hard-tier tally: 17 passes in 77 runs, cold, one run each. Batch 20 ran with planning before the first step: 3 of 7. Process id into a file passed for the first time (the plan named the existing file and the planner opened it); combined memos (4 of 4, 34.5 s) and tidy downloads (3 of 3, 38.0 s) passed again. Planning took 4.1 to 12.5 s per task, so first actions came at 5 to 7 s instead of about 1 s. Nothing was left outside the scratch folder.
+
+- Collect by content, 0 of 4: `search` was the first move and found the three files. The planner made the folder, then no longer knew which files they were, and searched seven more times, each time losing its place again; it also took a selected row for an opened folder. What a search found is now kept with every later look.
+- Merge chapters, 1 of 3: it found Preview's Insert Page from File, built the five pages and removed the blank one, but did the work in chapter-1 itself and pressed save before Save As, so a chapter file was changed.
+- Hex colours, 0 of 1 (passed in batch 18): every number was right, but it could not put the cursor at the end of a line, retyped the whole file, and dropped the first line's label.
+- Duplicate photos, 0 of 1: it went to Terminal again; the card was denied; nothing was moved.
+
+The pattern across batches 19 and 20 is the planner's judgement over many steps, not the hands: it reads the right things and then forgets, misreads where it is, or picks a route the goal forbids. Batch 21 measures whether letting it think before every step, not only before the first, changes that.
