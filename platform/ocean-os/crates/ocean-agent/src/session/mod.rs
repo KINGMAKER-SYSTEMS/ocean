@@ -1335,6 +1335,7 @@ pub fn list(
                 }
             }
             let title = session_display_title(&session);
+            let user_messages = count_real_user_messages(&session.messages);
             out.push(SessionSummary {
                 id: session.id,
                 model: session.model,
@@ -1343,9 +1344,9 @@ pub fn list(
                 workspace_root: session.workspace_root,
                 git_branch: session.git_branch,
                 updated_ms: Some(session.updated_ms),
-                client_type: None,
-                cwd: None,
-                user_messages: None,
+                client_type: session.client_type,
+                cwd: session.cwd,
+                user_messages: Some(user_messages),
             });
         }
     }
@@ -1367,6 +1368,36 @@ pub fn list(
         (None, None) => std::cmp::Ordering::Equal,
     });
     Ok(out)
+}
+
+/// Count user messages carrying real operator text: non-empty after the surface
+/// flag and injected turn-prep are peeled off, and not agent-injected context.
+/// Feeds the legacy-record rule of `ocean_core::is_interactive_session`.
+fn count_real_user_messages(messages: &[Message]) -> usize {
+    const NOISE: [&str; 6] = [
+        "<environment_context",
+        "<user_instructions",
+        "<cwd>",
+        "# AGENTS.md",
+        "<system",
+        "Caveat:",
+    ];
+    messages
+        .iter()
+        .filter(|message| match message {
+            Message::User { content, .. } => {
+                let text = content
+                    .iter()
+                    .filter_map(|c| c.as_text())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let text = strip_injected_turn_prep(strip_surface_flag(text.trim_start()));
+                let text = text.trim_start();
+                !text.is_empty() && !NOISE.iter().any(|n| text.starts_with(n))
+            }
+            _ => false,
+        })
+        .count()
 }
 
 /// Untruncated text of the first user message, if any. The display-title
