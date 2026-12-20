@@ -60,6 +60,9 @@ single-threaded measurement only.
   `cargo test -p ocean-walker --test execute_candidates`.
 - For glob and path helpers, run `cargo test -p ocean-walker --test path_helpers`.
 - For same-filesystem helpers, run `cargo test -p ocean-walker --test root_fs`.
+- For collected and streaming metadata projections, run
+  `cargo test -p ocean-walker --test entry_meta`.
+- For per-file visitor coverage, run `cargo test -p ocean-walker --test for_each_file`.
 - `cargo test -p ocean-walker`
 - `cargo clippy -p ocean-walker --all-targets -- -D warnings`
 - `cargo +1.88.0 test -p ocean-walker` when the pinned toolchain exists
