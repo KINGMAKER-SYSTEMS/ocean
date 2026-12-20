@@ -28,8 +28,8 @@ from .journal import Journal
 from .model import ModelCall, ModelCancelled, ModelClient, ModelError, ModelTimeout, ModelUnavailable
 from .observe import (DIALOG_SUBROLES, Candidate, Frame, Observation, match_candidate, observe,
                       one_line, same_element)
-from .risk import (ORDER, canon_combo, classify, host_was_asked_for, is_nav_combo, review_text,
-                   web_host)
+from .risk import (ORDER, bare_site, canon_combo, classify, host_was_asked_for, is_nav_combo,
+                   review_text, web_host)
 
 # Actions that can land on a point; a point with no element under it in the
 # snapshot is resolved with the helper's ax_at before it is classified.
@@ -317,6 +317,7 @@ class Pilot(object):
         """Runs on the helper reader thread: must not call deskd.call()."""
         name = ev.get("event")
         if name == "user_input":
+            self._all_selected = False      # the selection is the person's now
             with self._cv:
                 self._last_user_input = time.monotonic()
                 rv = self._review
@@ -748,6 +749,16 @@ class Pilot(object):
                 user_paused = self._user_paused
             if user_paused:
                 self._emit_interrupted(task, "user_input")
+                self._all_selected = False      # the selection is the person's now
+                if task.instant:
+                    # A one-command request, and the person took the mouse or
+                    # keyboard as it ran: more likely "no" than "wait". Do not
+                    # hand the same command to the planner to try again.
+                    with self._cv:
+                        self._user_paused = False
+                    self._finish(task, False, "Left that alone because you were using the mouse or keyboard.",
+                                 "interrupted")
+                    return
                 if not self._wait_quiet():
                     return
                 with self._cv:
@@ -845,6 +856,8 @@ class Pilot(object):
         helper_s0 = self.deskd.call_seconds
         model_wait = 0.0
         self._set_state("thinking")
+        if task.cycles == 0 and task.steps == 0:
+            self._all_selected = False          # a selection made in an earlier task is not this one's
         if task.cycles == 0 and not task.seeded:
             self._seed_places(task)
         # ---- observe
@@ -1220,7 +1233,7 @@ class Pilot(object):
             v.raise_to("medium", "cannot tell what is under the pointer")
         if a.do == "open":
             host = web_host(a.app or "")
-            if host and not host_was_asked_for(host, self._asked_text(task, cur)):
+            if host and not host_was_asked_for(host, self._asked_text(task)) and not bare_site(a.app or ""):
                 v.raise_to("medium", "opens a web address nobody asked for")
         if self._all_selected and (bare_type or (a.do == "key" and canon_combo(a.combo or "") in REPLACE_KEYS)):
             v.raise_to("medium", "replaces everything that is selected")
@@ -1431,13 +1444,11 @@ class Pilot(object):
     # fresh looks within a batch and after a review
     # ------------------------------------------------------------------
     @staticmethod
-    def _asked_text(task: Task, ob: Observation) -> str:
-        """What the person asked for in this task, plus the names on screen."""
+    def _asked_text(task: Task) -> str:
+        """The person's own words in this task: the request and its
+        corrections. Never what is on screen: a page can print any address."""
         parts = [task.goal or ""] + [str(c) for c in (getattr(task, "corrections", None) or [])]
-        parts.append(str(ob.window.get("title") or ""))
-        parts.extend((c.label or "") for c in ob.candidates[:400])
-        parts.extend(c.value for c in ob.candidates[:400] if isinstance(c.value, str))
-        return " ".join(parts)[:60000]
+        return " ".join(parts)[:20000]
 
     @staticmethod
     def _needs_fresh_look(a: Action) -> bool:

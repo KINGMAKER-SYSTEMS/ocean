@@ -177,8 +177,10 @@ returns.
   unchanged. Anything else, including "open" of something that is not an
   app name, a name two controls share, or a key name that is also a button
   on screen, goes to the planner. The journal records an `instant` entry
-  with the rule and the line and no `model_reply`. `--no-instant` turns it
-  off.
+  with the rule and the line and no `model_reply`. If the person takes the
+  mouse or keyboard while a plain command runs, the task ends there
+  ("interrupted") and is not handed to the planner to try again.
+  `--no-instant` turns it off.
 
 - **Observation.** The focused window's accessibility tree as a numbered list
   of elements, with a screenshot when the mode is `vision`, when `auto` finds
@@ -294,13 +296,19 @@ own label; the highest wins. The rules:
   menu item, link or similar control. A button whose whole name is Get, Buy,
   Install, Order, Subscribe or Redeem is `high`. The word lists do not apply
   to content (rows, cells, text, fields): selecting a file called "Order
-  form.pdf" is `low`. In a browser, page text, a cell or a link of five
-  words or fewer is rated like a button ("Place order", "Pay $499"), because
-  a page can make anything clickable; a sentence is content, unless it holds
-  a `high` word and starts with it, starts like an instruction (Yes, Confirm,
-  Click here) or names a price, which is `medium`. On a web page a control
-  named just Rent, Bid, Book, Reserve, Sell, Trade, Swap, Pay, Donate or
-  Checkout is `high`; in a native app those one-word names are not rated. A menu bar item
+  form.pdf" is `low`. In a browser, page text, a cell or a link is rated
+  like a button, because a page can make anything clickable, when its name
+  is one or two words or opens with a rated word or phrase, after at most a
+  lead-in (Yes, OK, Please, Click here to) and a button's opening verb
+  (Finish and, Complete your, Proceed to). Up to five words it gets that
+  word's tier ("Place order", "Pay $499 now", "Finish and pay"); longer, it
+  is `medium` ("the link reads like a commitment"). A name with such a word
+  further in is content: "Best laptops to buy under $800" is `low`. On a web
+  page a button or clickable page text named just Rent, Bid, Book, Reserve,
+  Sell, Trade, Swap, Pay, Donate or Checkout is `high`; a link with such a
+  one-word name is most often a site's tab, so it is `medium`, and it does
+  not count as the form's button when Return is rated. In a native app those
+  one-word names are not rated. A menu bar item
   is never rated: what is chosen from its menu is. A menu button or pop-up
   button is rated against the `high` words only (a split Send or Buy button
   has a default press), so Format, Share or a font pop-up stay `low`.
@@ -320,25 +328,38 @@ own label; the highest wins. The rules:
   that from the file itself.
 - **Web addresses.** `open` of an http(s) address is `medium` when it has a
   query or fragment longer than six characters, a long mixed run in its
-  path, or a host that neither the request, the follow-ups nor the screen
-  mentions and that is not a household name ("opens a web address nobody
+  path, or a host the person did not ask for ("opens a web address nobody
   asked for"); `high` when it carries something shaped like a credential.
-  Data can still leave in short pieces of a path or by typing an address
-  into the address bar; no rule here stops that.
+  A host was asked for when it is on a short list of household domains (or
+  is a subdomain of one), or when the request or a follow-up gives the host
+  or the site's own name: the label just before the domain suffix, said as
+  one word or as two or three ("harbor lights" for harborlights). Nothing
+  else counts. A subdomain is the address owner's to choose, a page can
+  print any address, ordinary words name no site ("this page" is not
+  thispage.example), and on a domain that hands out subdomains (github.io,
+  vercel.app and the like) the name is the tenant's. A site's bare front
+  page (no path, query, fragment, user name or port, no subdomain beyond
+  the usual www, docs, shop) is not rated by this rule: nothing can ride out
+  in it. Data can still leave in short pieces of a path on a site the
+  person named or a household name that hosts other people's pages, or by
+  typing an address into the address bar; no rule here stops that.
 - **Return.** `return`, `enter`, keypad enter, `ctrl+m` and `ctrl+j` are all
   Return. Return is `high` in a terminal or shell, in a focused message field,
   and whenever an enabled Send, Post or Publish control is on screen.
   `cmd+return` and `ctrl+return` are `high` ("sends or submits"). Return in
   a single-line field is `high` when a Pay, Buy, Order, Submit, Sign up or
   similar control is on screen ("may submit"), unless the field is a search
-  field by role or its name begins like one (Search..., Address and search
-  bar, Filter...). "Shipping address" is a form field. `shift+return` and `alt+return` are `high` in a window
+  field by role, its name begins like one (Search..., Address and search
+  bar, Filter...) or its name holds the word "search" or "looking for"
+  ("What are you looking for?"). "Shipping address" is a form field. `shift+return` and `alt+return` are `high` in a window
   that looks like a notebook or console (they run the cell), `low` in other
   text, and `medium` when focus is not in text.
 - **Typing over text.** `type N` replaces what the field holds: over more
   than 200 characters it is `medium`, and so is clearing a text area that
   holds anything. After select-all in a text area holding more than 200
-  characters, the next text, delete, cut or paste is `medium`; copy is not. Clearing or retyping a short single-line field is `low`.
+  characters, the next text, delete, cut or paste is `medium`; copy is not.
+  The pilot forgets that selection when the person uses the mouse or
+  keyboard and when a new task starts. Clearing or retyping a short single-line field is `low`.
 - **Plain letters.** A letter or digit pressed in a browser while focus is
   not in a text field is `medium` ("a page shortcut"): pages bind them to
   like, archive or delete. Elsewhere it is `low` (type-to-select).
@@ -373,6 +394,10 @@ own label; the highest wins. The rules:
   and any focused element or window whose role, name or title says terminal,
   shell, console, zsh or bash: text with a line break typed there is `high`,
   Return there is `high`, text naming rm, sudo, curl and similar is `medium`.
+  Paste (`cmd+v` and its variants, or a Paste menu item) is `high` in a
+  terminal or anything that calls itself a shell or console, because the
+  clipboard runs as far as its last line break; in a code editor's text it
+  is not rated.
 - **Typed text.** Into a credential field, or text that looks like a key,
   `high`; with a line break into a message field or while a Send control is
   on screen, `high`.

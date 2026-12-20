@@ -88,6 +88,7 @@ COMMIT_CONTROL = _rx([r"pay", r"pay now", r"buy", r"buy now", r"purchase",
 # "Shipping address" or "Where to?" in a form is not a search field.
 SEARCH_FIELD = re.compile(r"^\s*(search\b.*|address and search(?: bar)?|smart search field|url|"
                           r"find(?: in page| on page)?|filter\b.*)\s*$", re.I)
+SEARCH_WORDS = re.compile(r"(?<![a-z])search(?![a-z])|(?<![a-z])looking for(?![a-z])", re.I)
 SINGLE_LINE_ROLES = frozenset(["AXTextField", "AXSearchField", "AXComboBox"])
 # Apps where cmd+r is harmless: reload, rotate, reply, show ruler, refresh.
 CMD_R_OK = frozenset(["finder", "preview", "photos", "mail", "calendar", "textedit", "pages", "numbers",
@@ -108,8 +109,9 @@ WHOLE_LABEL_HIGH = re.compile(r"^\s*(get|buy|install|order|subscribe|redeem)\s*$
 # On a web page these one-word buttons commit to money; in a native app "Swap" or "Book" is usually harmless.
 WHOLE_LABEL_HIGH_WEB = re.compile(r"^\s*(rent|bid|book|reserve|sell|trade|swap|pay|donate|checkout)\s*$", re.I)
 # A long link or line of page text that still reads as a commitment.
-LONG_COMMIT_START = re.compile(r"^\s*(yes|ok|okay|confirm|click|tap|press|continue|proceed|i agree|agree)\b", re.I)
-CURRENCY = re.compile(r"[$\u20ac\u00a3\u00a5]\s?\d|\b\d+(?:[.,]\d{2})?\s?(?:usd|eur|gbp)\b", re.I)
+# Words a commitment may be led in by: "Yes, delete my account", "Click here to pay".
+COMMIT_LEAD = re.compile(r"^[\s\"'\u201c\u2018(\[]*(?:(?:yes|ok|okay|please|now|i agree|agree)[\s,.!:;\u2014-]+|"
+                         r"(?:click|tap|press)(?: here)?(?: to)?[\s,.!:;\u2014-]+)*", re.I)
 # Phrases that make a dialog's default or confirm button consequential.
 DIALOG_HIGH = ("can't be undone or erases for good", re.compile(
     r"(permanently|can['\u2019]?t be undone|cannot be undone|can not be undone|"
@@ -306,6 +308,21 @@ def is_terminal(ob: Optional[Observation], cand: Optional[Candidate] = None) -> 
     return bool(SHELL_WORDS.search(" | ".join(texts)))
 
 
+def is_shell(ob: Optional[Observation]) -> bool:
+    """A terminal app, or a focused element or window that calls itself a
+    terminal, shell or console. Unlike is_terminal, a code editor's text pane
+    is not one: pasting there runs nothing."""
+    if ob is None:
+        return False
+    if any(h in _app_text(ob) for h in TERMINAL_HINTS):
+        return True
+    texts = [ob.window.get("title") or "", ob.window.get("role") or "", ob.window.get("subrole") or ""]
+    c = ob.focused()
+    if c is not None:
+        texts += [c.role or "", c.subrole or "", c.label or ""]
+    return bool(SHELL_WORDS.search(" | ".join(texts)))
+
+
 def is_permission_prompt(ob: Optional[Observation]) -> bool:
     if ob is None:
         return False
@@ -419,7 +436,7 @@ def is_search_field(c: Optional[Candidate]) -> bool:
     if c is None:
         return False
     return c.role == "AXSearchField" or c.subrole == "AXSearchField" or \
-        bool(SEARCH_FIELD.match(c.label or ""))
+        bool(SEARCH_FIELD.match(c.label or "")) or bool(SEARCH_WORDS.search(c.label or ""))
 
 
 def commit_control(ob: Optional[Observation]) -> Optional[Candidate]:
@@ -429,9 +446,11 @@ def commit_control(ob: Optional[Observation]) -> Optional[Candidate]:
     for c in ob.candidates:
         if c.role in SEND_CONTROL_ROLES or c.role == "AXPopUpButton":
             lab = c.label or ""
+            if c.role == "AXLink" and is_browser(ob) and WHOLE_LABEL_HIGH_WEB.match(lab):
+                continue    # a site's Sell / Pay / Checkout tab is not the form's button
             if c.enabled and lab and len(lab.split()) <= 5 and \
                     (COMMIT_CONTROL.search(lab) or WHOLE_LABEL_HIGH.match(lab) or
-                     (is_browser(ob) and WHOLE_LABEL_HIGH_WEB.match(lab))):
+                     (is_browser(ob) and c.role != "AXLink" and WHOLE_LABEL_HIGH_WEB.match(lab))):
                 return c
     return None
 
@@ -442,23 +461,28 @@ def airdrop_window(ob: Optional[Observation], dlg: Optional[Dict[str, Any]]) -> 
     return bool(AIRDROP.search(ob.window.get("title") or "") or (dlg and AIRDROP.search(dlg.get("text") or "")))
 
 
-def _long_commit(lab: str) -> bool:
-    """A link or line of page text of more than five words that still reads
-    as a commitment: a `high` word in it, and it starts with that word, starts
-    like an instruction (Yes, Confirm, Click here), or names a price."""
-    hit = None
-    for _, rx in HIGH_LABEL:
-        m = rx.search(lab)
-        if m and (hit is None or m.start() < hit):
-            hit = m.start()
-    if hit is None:
-        return False
-    lead = len(lab) - len(lab.lstrip(" \t\"'\u201c\u2018(["))
-    return hit <= lead or bool(LONG_COMMIT_START.match(lab)) or bool(CURRENCY.search(lab))
+BUTTON_LEAD = re.compile(r"^(?:finish|complete|proceed|continue|review|agree|accept|save|reply|go|next|start|begin)"
+                         r"(?:\s+(?:and|to|with|your|my|the|&))*\s+", re.I)
 
 
-def _few_words(lab: str, n: int = 5) -> bool:
-    return 0 < len(re.findall(r"[A-Za-z]+", lab or "")) <= n
+def _commit_first(lab: str) -> bool:
+    """The name opens with a rated word or phrase, after at most a lead-in
+    (Yes, OK, Please, Click here to) and a button's opening verb (Finish and,
+    Complete your, Proceed to). "Pay $499 now" and "Finish and pay" do; a
+    headline such as "Why you'll pay $5 more for eggs" does not."""
+    rest = lab[COMMIT_LEAD.match(lab).end():]
+    m = BUTTON_LEAD.match(rest)
+    if m:
+        rest = rest[m.end():]
+    for _, rx in HIGH_LABEL + MEDIUM_LABEL:
+        m = rx.search(rest)
+        if m and m.start() == 0:
+            return True
+    return False
+
+
+def _word_count(lab: str) -> int:
+    return len(re.findall(r"[A-Za-z0-9]+(?:[.,'\u2019][A-Za-z0-9]+)*", lab or ""))
 
 
 def _rate_pressed(v: Verdict, do: str, cand: Optional[Candidate], ob: Optional[Observation],
@@ -472,12 +496,18 @@ def _rate_pressed(v: Verdict, do: str, cand: Optional[Candidate], ob: Optional[O
             # opens a menu, but a split Send / Buy button also has a default press
             _rate_label(v, cand, lab, high_only=True)
         elif role == "AXLink" or (role in WEB_CONTENT_ROLES and is_browser(ob)):
-            # a link or page text that reads like a button ("Place order", "Pay $499")
-            if _few_words(lab):
-                _rate_label(v, cand, lab)
-            elif _long_commit(lab):
-                # a sentence that starts like a command or names a price: the page chose these words
-                v.raise_to("medium", "the link reads like a commitment")
+            # A link or page text that reads like a button ("Place order",
+            # "Pay $499"): one or two words, or the commitment comes first.
+            # A headline with such a word further in is content.
+            n = _word_count(lab)
+            tab = role == "AXLink" and is_browser(ob) and WHOLE_LABEL_HIGH_WEB.match(cand.label or "")
+            if tab:
+                pass        # a one-word Sell / Pay / Checkout link: rated below, as a site's tab
+            elif n <= 2 or _commit_first(lab):
+                if n <= 5:
+                    _rate_label(v, cand, lab)
+                else:
+                    v.raise_to("medium", "the link reads like a commitment")
         elif role not in CONTENT_ROLES:
             _rate_label(v, cand, lab)
             if SHARE_LABEL.search(lab):
@@ -490,7 +520,15 @@ def _rate_pressed(v: Verdict, do: str, cand: Optional[Candidate], ob: Optional[O
         # on a web page a button, link or clickable text named just Rent, Bid, Book, Sell, Trade ...
         if is_browser(ob) and (role not in CONTENT_ROLES or role in WEB_CONTENT_ROLES) and \
                 any(WHOLE_LABEL_HIGH_WEB.match(part) for part in (cand.label or "").split(" / ")):
-            v.raise_to("high", "pays, books, bids or trades")
+            if role == "AXLink":
+                # as a link it is most often a site's Sell / Pay / Book tab
+                v.raise_to("medium", "may pay, book, bid or trade")
+            else:
+                v.raise_to("high", "pays, books, bids or trades")
+    # Paste in a terminal runs whatever the clipboard holds, as far as its last line break
+    if do != "right_click" and cand is not None and is_shell(ob) and \
+            re.match(r"^\s*paste(?![a-z])", cand.label or "", re.I):
+        v.raise_to("high", "pastes into a terminal, which can run it")
     if do != "right_click" and cand is not None and airdrop_window(ob, dlg) and \
             not CANCEL_LABEL.match(cand.label or "") and not re.match(r"^\s*done\s*$", cand.label or "", re.I):
         v.raise_to("high", "sends to a nearby device")
@@ -540,14 +578,37 @@ def _app_dirs() -> Tuple[str, ...]:
 
 
 # Sites so common that opening one says nothing about what was asked.
-WELL_KNOWN_SITES = frozenset([
-    "google", "bing", "duckduckgo", "apple", "icloud", "wikipedia", "youtube", "github", "gitlab",
-    "stackoverflow", "amazon", "microsoft", "office", "live", "outlook", "gmail", "yahoo", "reddit",
-    "linkedin", "twitter", "x", "facebook", "instagram", "tiktok", "netflix", "spotify", "maps",
-    "openstreetmap", "weather", "nytimes", "bbc", "cnn", "imdb", "ebay", "dropbox", "notion", "slack",
-    "zoom", "figma", "mozilla", "python", "npmjs", "developer", "docs", "support", "example"])
-_HOST_NOISE = frozenset(["www", "com", "org", "net", "co", "io", "app", "dev", "uk", "us", "de", "fr",
-                         "m", "en", "web", "edu", "gov", "ai"])
+# Sites a person would not be surprised to see opened. Whole domains, so that
+# docs.<anything>.example or google.<anything>.example is not taken for one.
+WELL_KNOWN_DOMAINS = frozenset([
+    "google.com", "bing.com", "duckduckgo.com", "apple.com", "icloud.com", "wikipedia.org",
+    "youtube.com", "github.com", "gitlab.com", "stackoverflow.com", "amazon.com", "microsoft.com",
+    "office.com", "live.com", "outlook.com", "gmail.com", "yahoo.com", "reddit.com", "linkedin.com",
+    "twitter.com", "x.com", "facebook.com", "instagram.com", "tiktok.com", "netflix.com",
+    "spotify.com", "openstreetmap.org", "weather.com", "nytimes.com", "bbc.com", "bbc.co.uk",
+    "cnn.com", "imdb.com", "ebay.com", "dropbox.com", "notion.so", "slack.com", "zoom.us",
+    "figma.com", "mozilla.org", "python.org", "npmjs.com", "example.com", "example.org",
+    "example.net"])
+_SECOND_LEVEL = frozenset(["co", "com", "org", "net", "ac", "gov", "edu"])
+# Domains that hand out subdomains to anyone: there the site's own name is
+# the label before the suffix (attacker.github.io is "attacker").
+_HOSTING_SUFFIXES = tuple(s.split(".") for s in (
+    "github.io", "gitlab.io", "vercel.app", "netlify.app", "pages.dev", "workers.dev", "web.app",
+    "firebaseapp.com", "herokuapp.com", "blogspot.com", "wordpress.com", "amazonaws.com",
+    "cloudfront.net", "azurewebsites.net", "appspot.com", "ngrok.io", "ngrok-free.app",
+    "trycloudflare.com", "glitch.me", "replit.app", "repl.co", "onrender.com", "fly.dev", "surge.sh"))
+# Words too ordinary to name a site: "this page" is not thispage.example.
+_COMMON_WORDS = frozenset(
+    "this that the a an my your our page pages site sites web website link links email mail note notes "
+    "doc docs file files guide read open find search look show make new here click home info help about "
+    "app apps data news text list item items form forms user users name names code test view more".split())
+# Subdomains that say nothing: a site's own sections.
+_PLAIN_SUBDOMAINS = frozenset([
+    "www", "www2", "m", "mobile", "en", "news", "docs", "app", "apps", "mail", "blog", "shop", "store",
+    "support", "help", "developer", "developers", "dev", "api", "web", "old", "new", "my", "account",
+    "accounts", "login", "maps", "drive", "calendar", "music", "tv", "play", "go", "get", "forum",
+    "forums", "community", "status", "about", "learn", "wiki"])
+PASTE_COMBOS = frozenset([canon_combo(c) for c in ("cmd+v", "cmd+shift+v", "cmd+alt+shift+v", "cmd+alt+v")])
 
 
 def web_host(target: str) -> Optional[str]:
@@ -564,24 +625,64 @@ def web_host(target: str) -> Optional[str]:
     return (urlsplit(s).hostname or "").lower() or None
 
 
-def host_was_asked_for(host: str, texts: str) -> bool:
-    """True when the site is a household name, or some distinctive part of
-    its name appears in what the person asked for or in what is on screen.
-    Otherwise the address came from the model alone."""
-    parts = [p for p in host.lower().split(".") if p]
-    if len(parts) > 1:
-        parts = parts[:-1]          # the top-level domain says nothing about the site
-    labels = [p for part in parts for p in part.split("-") if p and p not in _HOST_NOISE]
-    if not labels:
+def _site_labels(host: str) -> Tuple[List[str], str]:
+    """(subdomain labels, the site's own name) of a host: for
+    docs.harborlights.co.uk that is (["docs"], "harborlights")."""
+    parts = [p for p in host.lower().strip(".").split(".") if p]
+    cut = 1
+    if len(parts) >= 3 and len(parts[-1]) == 2 and parts[-2] in _SECOND_LEVEL:
+        cut = 2
+    for suf in _HOSTING_SUFFIXES:
+        if len(parts) > len(suf) and parts[-len(suf):] == suf:
+            cut = max(cut, len(suf))
+    if len(parts) > cut:
+        return parts[:-cut - 1], parts[-cut - 1]
+    return [], ""
+
+
+def host_was_asked_for(host: str, asked: str) -> bool:
+    """True when the site is a household name, or the person's own words
+    (`asked`: the request and its corrections, never what a page shows) give
+    the host or the site's own name. Only the name just before the domain
+    suffix counts: a subdomain is the address owner's to choose."""
+    host = (host or "").lower().strip(".")
+    if not host:
         return False
-    low = (texts or "").lower()
-    squeezed = re.sub(r"[^a-z0-9]+", "", low)
-    for lab in labels:
-        if lab in WELL_KNOWN_SITES:
-            return True
-        if len(lab) >= 4 and (lab in low or lab in squeezed):
-            return True
-    return host in low
+    if any(host == d or host.endswith("." + d) for d in WELL_KNOWN_DOMAINS):
+        return True
+    low = (asked or "").lower()
+    if re.search(r"(?<![a-z0-9.-])%s(?![a-z0-9-])" % re.escape(host), low):
+        return True
+    name = _site_labels(host)[1].replace("-", "")
+    if len(name) < 4:
+        return False
+    # the name as the person said it: "wikipedia", or "harbor lights" for
+    # harborlights; ordinary words alone ("this page") name nothing
+    words = re.findall(r"[a-z0-9]+", low)
+    for n in (1, 2, 3):
+        for i in range(len(words) - n + 1):
+            run = words[i:i + n]
+            if "".join(run) == name and any(len(w) >= 4 and w not in _COMMON_WORDS for w in run):
+                return True
+    return False
+
+
+def bare_site(target: str) -> bool:
+    """An http(s) address that is a site's front page and nothing more: no
+    path, query, fragment, user name or port, and no subdomain beyond a
+    site's usual sections. Nothing can ride out in such an address."""
+    try:
+        s = normalise_target(target)
+        u = urlsplit(s)
+        port = u.port
+    except ValueError:
+        return False
+    if u.scheme.lower() not in ("http", "https") or not u.hostname:
+        return False
+    if u.path not in ("", "/") or u.query or u.fragment or u.username or u.password or port:
+        return False
+    subs, _ = _site_labels(u.hostname)
+    return all(p in _PLAIN_SUBDOMAINS for p in subs)
 
 
 def classify_open(target: str, v: Verdict) -> None:
@@ -749,6 +850,8 @@ def classify(a, cand: Optional[Candidate], ob: Optional[Observation]) -> Verdict
         ret = is_return_combo(combo)
         hard = set() if (mods == {"ctrl"} and key in ("m", "j")) else (mods & {"cmd", "ctrl"})
         canon = canon_combo(combo)
+        if canon in PASTE_COMBOS and is_shell(ob):
+            v.raise_to("high", "pastes into a terminal, which can run it")
         if ret:
             if is_terminal(ob):
                 v.raise_to("high", "runs a shell command")

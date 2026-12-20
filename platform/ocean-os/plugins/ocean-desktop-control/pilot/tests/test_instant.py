@@ -151,6 +151,28 @@ class InTheLoop(unittest.TestCase):
         self.assertTrue(done.get("ok"))
         self.assertEqual(len(h.input_log()), 1)
 
+    def test_the_person_taking_over_ends_a_plain_command(self):
+        # their hand on the mouse as a one-command request runs is a "no":
+        # the command is not handed to the planner to try again
+        h = Harness(no_model)
+        self.addCleanup(h.close)
+        h.fake("_fake.front", {"app": "Files"})
+        h.fake("_fake.fail_next", {"method": "ax_press", "code": "user_active"})
+        r = h.pilot.say("click Sort by Size")
+        done = h.wait_done(r["task_id"], timeout=10)
+        self.assertFalse(done["ok"])
+        self.assertEqual(len(h.model.requests), 0)
+        self.assertNotEqual(h.world()["sort"], "size")
+        self.assertTrue(any(e["event"] == "interrupted" and e["by"] == "user_input" for e in h.events))
+
+    def test_paste_in_a_terminal_stops_for_review(self):
+        from pilot.risk import classify
+        from pilot.actions import ground
+        term = ob_with("Terminal", "zsh", [fld("shell", True, role="AXTextArea")], bundle="com.apple.Terminal")
+        rule, reply = instant_command("paste", term, APPS)
+        a = validate(parse_reply(reply)[1][0], term)
+        self.assertEqual(classify(a, ground(a, term).cand, term).tier, "high")
+
     def test_the_gate_still_stops_a_send(self):
         h = Harness(no_model)
         self.addCleanup(h.close)

@@ -12,7 +12,7 @@ from pilot.actions import InvalidAction, ground, parse_reply, validate
 from pilot.journal import Journal
 from pilot.loop import PilotError
 from pilot.observe import Candidate, Frame, Observation, build_candidates, dialog_from_snapshot, one_line
-from pilot.risk import classify, host_was_asked_for, web_host
+from pilot.risk import bare_site, classify, host_was_asked_for, web_host
 from pilot.server import ControlServer
 from pilot.tests.helpers import Harness, chunks, find, frontmost, goal_text, last_user_text, reply
 
@@ -376,8 +376,77 @@ class ThirdReview(unittest.TestCase):
         self.assertTrue(host_was_asked_for("docs.harborlights.test", asked))
         self.assertTrue(host_was_asked_for("www.wikipedia.org", "who built the lighthouse"))
         self.assertTrue(host_was_asked_for("shop.brasslamp.test", "see brasslamp.test for prices"))
+        self.assertTrue(host_was_asked_for("www.brasslamp.co.uk", "what does brasslamp charge"))
         self.assertFalse(host_was_asked_for("zzqv-collect.test", asked))
         self.assertFalse(host_was_asked_for("a1.b2.test", asked))
+
+    def test_only_the_sites_own_name_counts(self):
+        # a subdomain is the address owner's to choose: a household name or a
+        # word from the request there proves nothing
+        goal = "summarise this page and read the install guide"
+        for host in ("docs.evil-collect.test", "google.evil.example", "x.evil.example", "support.attacker.test",
+                     "page.attacker.test", "guide.attacker.test", "wikipedia.org.attacker.test",
+                     "install.attacker.co.uk", "github.io", "attacker.github.io"):
+            self.assertFalse(host_was_asked_for(host, goal), host)
+        for host in ("en.wikipedia.org", "docs.python.org", "developer.apple.com", "www.bbc.co.uk", "x.com"):
+            self.assertTrue(host_was_asked_for(host, goal), host)
+        # ordinary words name no site, and a hosting domain's name is not its tenant's
+        for host in ("thispage.test", "page.test", "readthe.test", "guide.test"):
+            self.assertFalse(host_was_asked_for(host, goal), host)
+        self.assertFalse(host_was_asked_for("attacker.github.io", "open my github profile"))
+        self.assertTrue(host_was_asked_for("octolamp.github.io", "open the octolamp docs"))
+        self.assertTrue(host_was_asked_for("www.theverge.test", "go to the verge and open the tech section"))
+        self.assertTrue(host_was_asked_for("harbor-lights.test", "open harbor lights"))
+
+    def test_a_front_page_carries_nothing(self):
+        for url in ("https://harborlights.test", "https://www.harborlights.test/", "http://news.harborlights.co.uk"):
+            self.assertTrue(bare_site(url), url)
+        for url in ("https://harborlights.test/hunter2", "https://hunter2.harborlights.test/",
+                    "https://news.hunter2.harborlights.test", "https://harborlights.test/?q=1",
+                    "https://harborlights.test/#k", "https://pat@harborlights.test/",
+                    "https://harborlights.test:8443/", "ftp://harborlights.test/", "/Applications/Safari.app"):
+            self.assertFalse(bare_site(url), url)
+
+    def test_one_word_nav_links_do_not_block(self):
+        for name in ("Sell", "Pay", "Book", "Swap", "Trade", "Reserve", "Checkout"):
+            nav = ob_with("Safari", "Shop", [btn(name, role="AXLink")], frame=self.BIG)
+            self.assertEqual(tiers("press 1", nav), ["medium"], name)
+            # and such a tab on screen does not make Return in a form a purchase
+            form = ob_with("Safari", "Shop", [fld("Postcode", True), btn(name, role="AXLink")], frame=self.BIG)
+            self.assertEqual(tiers("key return", form), ["low"], name)
+        for name in ("Buy now", "Place order", "Pay now"):       # a link styled as the button
+            page = ob_with("Safari", "Checkout", [btn(name, role="AXLink")], frame=self.BIG)
+            self.assertEqual(tiers("press 1", page), ["high"], name)
+
+    def test_headlines_are_content(self):
+        for words in ("Best laptops to buy under $800", "Why you'll pay $5 more for eggs",
+                      "Continue reading: how to delete old tweets", "How to delete old tweets",
+                      "OK so here's how to install Python on a Mac", "Ten ways to send money abroad",
+                      "Yes, I want to hear about the newsletter"):
+            for role in ("AXLink", "AXStaticText"):
+                page = ob_with("Safari", "News", [btn(words, role=role)], frame=self.BIG)
+                self.assertEqual(tiers("press 1", page), ["low"], (role, words))
+        for words in ("Delete my account", "Yes, delete it", "Pay $499 now", "Install now", "Finish and pay",
+                      "Complete your purchase", "Save and send", "Proceed to checkout"):
+            page = ob_with("Safari", "Page", [btn(words, role="AXLink")], frame=self.BIG)
+            self.assertEqual(tiers("press 1", page), ["high"], words)
+
+    def test_a_shops_search_box(self):
+        for name in ("What are you looking for?", "Product search", "Type to search", "Search"):
+            shop = ob_with("Safari", "Shop", [fld(name, True), btn("Buy")], frame=self.BIG)
+            self.assertEqual(tiers("key return", shop), ["low"], name)
+
+    def test_paste_in_a_terminal(self):
+        term = ob_with("Terminal", "zsh", [fld("shell", True, role="AXTextArea")], bundle="com.apple.Terminal")
+        self.assertEqual(tiers("key cmd+v", term), ["high"])
+        self.assertEqual(tiers("key cmd+shift+v", term), ["high"])
+        menu = ob_with("Terminal", "zsh", [btn("Paste", role="AXMenuItem"), btn("Copy", role="AXMenuItem")],
+                       bundle="com.apple.Terminal")
+        self.assertEqual(tiers("press 1 ; press 2", menu), ["high", "low"])
+        # a document, or a code editor's text pane, runs nothing on paste
+        for app, bundle in (("TextEdit", "com.apple.TextEdit"), ("Code", "com.microsoft.VSCode")):
+            doc = ob_with(app, "notes.txt", [fld("document body", True, role="AXTextArea")], bundle=bundle)
+            self.assertEqual(tiers("key cmd+v", doc), ["low"], app)
 
 
 class Parser(unittest.TestCase):
@@ -642,6 +711,25 @@ class LoopGate(unittest.TestCase):
         cards = [e for e in h.events if e["event"] == "review"]
         self.assertTrue(cards)
         self.assertEqual(cards[0]["risk"], "medium")
+
+    def test_a_selection_from_an_earlier_task_is_not_held_against_the_next(self):
+        long_text = "word " * 80
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            if n == 1:
+                return chunks('type %d "%s"' % (find(body, "document body"), long_text.strip()))
+            if n == 2:
+                return chunks('key cmd+a ; done "selected"')
+            if n == 3:
+                return chunks('type " more"')
+            return chunks('done "ok"')
+        self.h = h = Harness(rule, medium_review_ms=300)
+        h.fake("_fake.front", {"app": "Editor", "focus": "text"})
+        r = h.pilot.say("write the note and select it")
+        h.wait_done(r["task_id"], timeout=15)
+        r = h.pilot.say("replace it with one word", fresh=True)
+        h.wait_done(r["task_id"], timeout=15)
+        self.assertEqual([e for e in h.events if e["event"] == "review"], [])
 
     def test_select_all_then_copy_needs_no_card(self):
         long_text = "word " * 80
