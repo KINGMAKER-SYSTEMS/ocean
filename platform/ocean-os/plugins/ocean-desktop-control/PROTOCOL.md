@@ -140,6 +140,11 @@ These hold no matter what a client asks. A client cannot switch them off.
   - `pid` snapshots that application instead of the frontmost one.
   - `window.document` is the path of the file or folder the window shows, when
     the app reports one (its `AXDocument` is a file URL); otherwise absent.
+    For a Finder window that reports none, it is the folder that at least
+    60% of the first dozen items shown share (their `AXURL`), and
+    `window.document_source` is `"items"`; an empty folder or a window of
+    search results has no `document`. That scan is bounded to 250 elements
+    and 80 ms.
   - Element `id`s are per client: they stay valid until the same client's next
     `ax_snapshot`, and one client's snapshot never invalidates another's. An
     `id` from another client or an older snapshot fails with `not_found`.

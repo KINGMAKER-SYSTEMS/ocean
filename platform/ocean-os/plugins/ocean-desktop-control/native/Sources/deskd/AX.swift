@@ -230,6 +230,29 @@ enum AX {
         return ["name": app?.localizedName ?? NSNull(), "bundle_id": app?.bundleIdentifier ?? NSNull(), "pid": Int(pid)]
     }
 
+    /// File paths of the first few items shown in a window (AXURL on Finder's
+    /// icons and rows). Bounded: at most 250 elements and 80 ms.
+    static func itemPaths(in window: AXUIElement, limit: Int = 12) -> [String] {
+        var out: [String] = []
+        var queue: [(AXUIElement, Int)] = [(window, 0)]
+        var head = 0
+        let t0 = monoMs()
+        while head < queue.count, head < 250, out.count < limit, monoMs() - t0 < 80 {
+            let (el, depth) = queue[head]
+            head += 1
+            if let v = attr(el, "AXURL") {
+                var path: String?
+                if let u = v as? URL { path = u.isFileURL ? u.path : nil }
+                else if let s = v as? String, let u = URL(string: s), u.isFileURL { path = u.path }
+                if let p = path { out.append(p); continue }   // an item: its own children add nothing
+            }
+            if depth < 8, let kids = attr(el, kAXChildrenAttribute) as? [AnyObject] {
+                for k in kids.prefix(40) { if let e = axElement(k) { queue.append((e, depth + 1)) } }
+            }
+        }
+        return out
+    }
+
     static func attr(_ el: AXUIElement, _ name: String) -> AnyObject? {
         AXUIElementSetMessagingTimeout(el, messagingTimeout)
         var v: CFTypeRef?
@@ -381,6 +404,11 @@ enum AX {
                 // Where the window's document or folder lives, when the app says (AXDocument is a file URL).
                 if let doc = attr(wnd, "AXDocument") as? String, let u = URL(string: doc), u.isFileURL {
                     info["document"] = u.path
+                } else if NSRunningApplication(processIdentifier: appPid)?.bundleIdentifier == "com.apple.finder",
+                          let folder = FolderPolicy.commonParent(itemPaths(in: wnd)) {
+                    // A Finder window that does not say where it is: the folder its items share.
+                    info["document"] = folder
+                    info["document_source"] = "items"
                 }
                 w.lock.lock(); w.windowInfo = info; w.lock.unlock()
             }

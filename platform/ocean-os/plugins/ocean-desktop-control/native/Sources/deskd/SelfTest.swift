@@ -303,6 +303,15 @@ enum SelfTest {
         _ = ty3.handle(down(A), nowMs: 5000)
         check(ty3.handle(down(ESC), nowMs: 5100).decision == "deny", "Escape denies even mid-typing")
 
+        // Where a Finder window is, from its items.
+        check(FolderPolicy.commonParent([]) == nil, "no items, no folder")
+        check(FolderPolicy.commonParent(["/Users/sam/Bench/a.txt", "/Users/sam/Bench/b.txt", "/Users/sam/Bench/Old"]) == "/Users/sam/Bench", "items share a folder")
+        check(FolderPolicy.commonParent(["/Users/sam/Bench/a.txt"]) == "/Users/sam/Bench", "one item is enough")
+        check(FolderPolicy.commonParent(["/Users/sam/Desktop/a", "/Users/sam/Desktop/b", "/Users/sam/Desktop/c", "/Volumes/Disk"]) == "/Users/sam/Desktop", "a stray item does not change the answer")
+        check(FolderPolicy.commonParent(["/a/x", "/b/y", "/c/z"]) == nil, "search results from many folders give no folder")
+        check(FolderPolicy.commonParent(["/Volumes", "/Applications"]) == nil, "items at the top level give no folder")
+        check(FolderPolicy.commonParent(["/Users/sam/Bench/sub/../a.txt", "/Users/sam/Bench//b.txt"]) == "/Users/sam/Bench", "paths are standardised first")
+
         let home = "/Users/sam"
         check(OpenPolicy.launchRefusal(resolved: "/Applications/TextEdit.app", alreadyRunning: false, home: home) == nil, "launch from /Applications allowed")
         check(OpenPolicy.launchRefusal(resolved: "/Users/sam/Applications/Tool.app", alreadyRunning: false, home: home) == nil, "launch from ~/Applications allowed")

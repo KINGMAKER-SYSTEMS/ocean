@@ -284,6 +284,30 @@ enum SystemPromptPolicy {
     }
 }
 
+// MARK: - Where a window is (location memory)
+
+enum FolderPolicy {
+    /// The folder a window shows, from the paths of the items in it: the
+    /// parent that at least `share` of them have in common, when there are
+    /// enough of them to tell. A search-results window (items from many
+    /// folders) gives nil.
+    static func commonParent(_ paths: [String], minItems: Int = 1, share: Double = 0.6) -> String? {
+        var counts: [String: Int] = [:]
+        var n = 0
+        for p in paths {
+            let std = OpenPolicy.lexicalStandardize(p)
+            guard std != "/" else { continue }
+            var parts = std.split(separator: "/")
+            parts.removeLast()
+            counts["/" + parts.joined(separator: "/"), default: 0] += 1
+            n += 1
+        }
+        guard n >= minItems, let best = counts.max(by: { $0.value < $1.value }) else { return nil }
+        guard Double(best.value) / Double(n) >= share, best.key != "/" else { return nil }
+        return best.key
+    }
+}
+
 // MARK: - open / activate by path (N3)
 
 enum OpenPolicy {
