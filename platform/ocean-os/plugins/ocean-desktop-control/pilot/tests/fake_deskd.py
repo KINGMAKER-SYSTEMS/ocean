@@ -18,7 +18,7 @@ Test hooks live under the `_fake.` method prefix:
                 system_prompt?: bool (every input method fails with system_prompt),
                 review_timeout_result?: {...} (what overlay.review answers on timeout),
                 ax_at_element?: {...} (what ax_at finds at any point)}
-  _fake.front {app, focus?}        bring an app to the front
+  _fake.front {app, focus?, saved_to?}  bring an app to the front
   _fake.fail_next also applies to overlay.review
 """
 
@@ -70,6 +70,11 @@ class Desktop(object):
         self.deleted = []
         self.editor_text = ""
         self.saved = False
+        # The Editor's Save panel, once cmd+s opened it: the name, the folder
+        # it shows and the go-to-folder field (None while that is closed).
+        self.panel = None
+        self.saved_to = None
+        self.opened = []       # folders and files opened by path
         self.mail = {"to": "", "subject": "", "body": "", "sent": False}
         self.login = {"user": "", "password": "", "signed_in": False}
         self.chat = {"search": "", "message": "", "sent": []}
@@ -131,6 +136,13 @@ class Desktop(object):
                 actions=(), w=600, h=300)
             y += 280
             add("save", "AXButton", "Save")
+            if self.panel is not None:
+                add("saveas", "AXTextField", None, value=self.panel["name"], desc="Save As:", actions=())
+                add("where", "AXPopUpButton", None, value=self.panel["dir"].rstrip("/").rsplit("/", 1)[-1])
+                add("cancel", "AXButton", "Cancel")
+                if self.panel["goto"] is not None:
+                    add("gotofield", "AXTextField", None, value=self.panel["goto"], desc="Go to the folder:",
+                        actions=())
         elif app == "Mail":
             add("to", "AXTextField", None, value=self.mail["to"], desc="To", actions=())
             add("subject", "AXTextField", None, value=self.mail["subject"], desc="Subject", actions=())
@@ -245,6 +257,42 @@ class Desktop(object):
                 self.focus = None
 
     def key(self, combo):
+        if self.front == "Editor":
+            p = self.panel
+            if combo == "cmd+s" and p is None:
+                if self.saved_to:
+                    return      # a document that has a name saves in place: no panel
+                self.panel = {"name": "Untitled", "dir": "/Users/sam/Documents", "goto": None, "fresh": True}
+                self.focus = "saveas"
+                return
+            if combo == "cmd+shift+g" and p is not None:
+                # as on a Mac: the field opens holding the last place gone to, selected
+                p["goto"], p["goto_sel"] = "/Volumes/Demo/Last time", True
+                self.focus = "gotofield"
+                return
+            if combo == "cmd+a" and p is not None and p["goto"] is not None:
+                p["goto_sel"] = True
+                return
+            if combo in ("return", "enter") and p is not None:
+                if p["goto"] is not None:          # the go-to field: move the panel there
+                    if p["goto"]:
+                        p["dir"] = p["goto"]
+                    p["goto"] = None
+                    self.focus = "saveas"
+                else:                              # the panel itself: save
+                    self.saved = True
+                    self.saved_to = p["dir"].rstrip("/") + "/" + p["name"]
+                    self.panel = None
+                    self.focus = "text"
+                return
+            if combo == "escape" and p is not None:
+                if p["goto"] is not None:
+                    p["goto"] = None
+                    self.focus = "saveas"
+                else:
+                    self.panel = None
+                    self.focus = "text"
+                return
         if combo in ("return", "enter", "ctrl+m"):
             if self.front == "Chat" and self.focus == "message" and self.chat["message"]:
                 self.chat["sent"].append(self.chat["message"])
@@ -254,7 +302,10 @@ class Desktop(object):
 
     def set_value(self, key, value):
         app = self.front
-        if app == "Editor" and key == "text":
+        if app == "Editor" and self.panel is not None and key in ("saveas", "gotofield"):
+            self.panel["goto" if key == "gotofield" else "name"] = value
+            self.panel.pop("fresh", None)
+        elif app == "Editor" and key == "text":
             self.editor_text = value
             self.saved = False
         elif app == "Mail" and key in ("to", "subject", "body"):
@@ -270,6 +321,13 @@ class Desktop(object):
 
     def type_text(self, text):
         f = self.focus
+        if self.front == "Editor" and self.panel is not None and f in ("saveas", "gotofield"):
+            p = self.panel
+            if f == "gotofield":
+                p["goto"] = text if p.pop("goto_sel", False) else p["goto"] + text
+            else:
+                p["name"] = text if p.pop("fresh", False) else p["name"] + text   # the first typing replaces "Untitled"
+            return
         if self.front == "Login" and f == "password":
             raise Err("secure_input", "secure event input is on")
         if f is None:
@@ -292,7 +350,8 @@ class Desktop(object):
     def world(self):
         return {"front": self.front, "files": [f[0] for f in self.files], "sort": self.sort,
                 "selected": self.selected, "trash": self.trash, "deleted": self.deleted,
-                "editor_text": self.editor_text, "saved": self.saved, "mail": self.mail,
+                "editor_text": self.editor_text, "saved": self.saved, "saved_to": self.saved_to,
+                "panel": self.panel, "opened": self.opened, "mail": self.mail,
                 "login": {"user": self.login["user"], "signed_in": self.login["signed_in"],
                           "password_set": bool(self.login["password"])},
                 "chat": self.chat, "erased": self.erased,
@@ -470,6 +529,8 @@ def handle(method, p):
     if method == "_fake.front":
         D.front = p["app"]
         D.focus = p.get("focus")
+        if "saved_to" in p:
+            D.saved_to = p["saved_to"]      # the Editor's document already has a name
         return {"ok": True}
     raise Err("bad_request", "unknown method %s" % method)
 
@@ -531,6 +592,11 @@ def do_input(method, p):
             if p.get("pid") == a["pid"] or p.get("bundle_id") == a["bundle_id"] or \
                     (p.get("path") or "").endswith("/%s.app" % n):
                 name = n
+        if name is None and method == "open" and str(p.get("path") or "").startswith("/") and \
+                not str(p.get("path")).endswith(".app"):
+            D.opened.append(p["path"])             # a folder or a file: the file manager shows it
+            name = "Files"
+            D.documents["Files"] = p["path"]
         if name is None:
             raise Err("not_found", "no such app")
         D.front = name

@@ -47,11 +47,19 @@ class Config:
     max_candidates: int = 120
     sparse_threshold: int = 6           # fewer labelled candidates than this -> add a screenshot in auto mode
     max_steps: int = 40
-    max_batch: int = 5
+    max_batch: int = 8
+    place_search: bool = True          # goto may look a folder up on disk by name
+    place_search_ms: int = 600
+    place_roots: Optional[List[str]] = None   # where that lookup starts; the home folder when unset
+    place_index: bool = True           # keep this Mac's folder names in memory, read in the background
+    place_index_refresh_s: int = 1800
+    goto_panel_wait_ms: int = 1500     # how long goto waits for a Save or Open panel to appear
+    goto_field_wait_ms: int = 400      # for the go-to-folder field to open before typing into it
     # A request that is one plain command (open an app, scroll, press a key,
     # click the one control with that name) skips the planner; see instant.py.
     instant: bool = True
     resume_after_idle_ms: int = 1500
+    resume_after_move_ms: int = 600    # after the pointer only moved (no click, key or scroll)
     settle_timeout_ms: int = 1500
     settle_ms: int = 150
     medium_review_ms: int = 4000

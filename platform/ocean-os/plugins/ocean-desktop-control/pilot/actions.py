@@ -192,11 +192,14 @@ _CMD_WORDS = {"press": "press", "click": "click", "dclick": "double_click",
               "double_click": "double_click", "doubleclick": "double_click",
               "rclick": "right_click", "right_click": "right_click", "rightclick": "right_click",
               "type": "type", "key": "key", "scroll": "scroll", "drag": "drag", "open": "open",
-              "activate": "activate", "wait": "wait", "done": "done", "ask": "ask"}
+              "activate": "activate", "wait": "wait", "done": "done", "ask": "ask",
+              # expanded by the loop into the go-to-folder keys before anything runs
+              "goto": "goto", "go_to": "goto"}
 _RISK_MARK = {"!high": "high", "!medium": "medium", "!low": "low"}
 _INT_RE = re.compile(r"^[\[#(]?(-?\d+)[\])]?[,.]?$")
+_POINT_TOK = re.compile(r"^[\[(]?(-?\d+),(-?\d+)[\])]?[,.]?$")
 # The prompt tells the model to join at most this many commands in one reply.
-MAX_COMMANDS_PER_REPLY = 5
+MAX_COMMANDS_PER_REPLY = 8
 _FENCE_LINE = re.compile(r"^`{3,}\w*$")
 
 
@@ -255,7 +258,13 @@ def _one_command(toks: List[Tuple[str, Any]]) -> Dict[str, Any]:
     do = _CMD_WORDS.get(word)
     if do is None:
         raise InvalidAction("not a command")
-    args = list(toks[1:])
+    args = []  # type: List[Tuple[str, Any]]
+    for t in toks[1:]:
+        m = _POINT_TOK.match(t[1]) if t[0] == "w" else None
+        if m:                       # "click 467,520": a point written with a comma
+            args += [("w", m.group(1)), ("w", m.group(2))]
+        else:
+            args.append(t)
     raw = {"do": do}  # type: Dict[str, Any]
     if args and args[-1][0] == "w" and args[-1][1].lower() in _RISK_MARK:
         raw["risk"] = _RISK_MARK[args.pop()[1].lower()]
@@ -272,9 +281,10 @@ def _one_command(toks: List[Tuple[str, Any]]) -> Dict[str, Any]:
         return k
 
     if do == "press" and len(args) == 1 and args[0][0] == "w" and ints[0] is None and \
-            COMBO_RE.match(normalise_combo(args[0][1])):
-        # "press cmd+shift+g": the planner sometimes says press for a key.
-        # It is the key command, rated and run as one.
+            "+" in args[0][1] and COMBO_RE.match(normalise_combo(args[0][1])):
+        # "press cmd+shift+g": the planner sometimes says press for a
+        # shortcut. It is the key command, rated and run as one. A bare key
+        # ("Press Return") stays prose: such a line is too often a sentence.
         do = raw["do"] = "key"
         raw["combo"] = normalise_combo(args[0][1])
     elif do in ("press", "click", "double_click", "right_click"):
@@ -329,6 +339,11 @@ def _one_command(toks: List[Tuple[str, Any]]) -> Dict[str, Any]:
         if len(args) != 1 or not str(args[0][1]).strip():
             raise InvalidAction("%s needs one quoted name" % word)
         raw["app"] = str(args[0][1])
+    elif do == "goto":
+        name = " ".join(str(t[1]) for t in args).strip()
+        if not name or len(name) > 400 or any(ch in name for ch in "\n\r\t"):
+            raise InvalidAction("goto needs a folder name")
+        raw["place"] = name
     elif do == "wait":
         if len(args) != 1 or ints[0] is None:
             raise InvalidAction("wait needs milliseconds")

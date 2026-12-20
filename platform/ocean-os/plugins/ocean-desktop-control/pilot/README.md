@@ -49,6 +49,7 @@ The tests drive a fake helper (`tests/fake_deskd.py`) and a fake streaming model
 | `model.py` | Streams from an OpenAI-compatible endpoint. Each action is handed back as soon as its closing brace arrives, and the stream is cut when the reply is complete. Records time to first token and total time. |
 | `observe.py` | Builds the numbered candidate list from the AX tree, decides between `ax`, `vision` and `auto`, maps coordinates, and records a screen signature. |
 | `actions.py` | Tolerant parsing (code fences, a single action, UI-TARS strings), strict validation, and execution. Tries `ax_press`, `ax_focus` and `ax_set_value` first and falls back to clicking a point. |
+| `places.py` | Folders by name for `goto`: windows seen in the task, items on screen, recently changed folders, an in-memory map of the home folder's folder names, then a bounded walk. No Spotlight. |
 | `risk.py` | The deterministic risk gate, plus refusals for secure fields and permission prompts. |
 | `loop.py` | The state machine, the epoch guard, pause and stop, reviews, corrections, no-progress detection, timings and journaling. |
 | `journal.py` | Per-task JSONL files, the task index, and the context carried into follow-up tasks. |

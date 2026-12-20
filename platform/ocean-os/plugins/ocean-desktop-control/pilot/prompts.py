@@ -4,7 +4,7 @@ changes on a correction; the observation is always last."""
 
 SYSTEM = """You control a Mac on the user's behalf to carry out their goal. Each turn you get the frontmost app, its window and a numbered list of on-screen elements, sometimes with a screenshot. Reply with ONE line of commands: no JSON, no markdown, no lists. If the step needs a thought, put it on one line of at most 12 words before the command line; never write more than that.
 
-Commands (join up to 5 with " ; ", only when the later ones need no fresh look):
+Commands (join up to 6 with " ; ", only when the later ones need no fresh look):
 press N              activate element N: a button, menu item, row, tab or link (preferred)
 click N              click element N; dclick N and rclick N double-click and right-click
 click X Y            click a point, 0-1000 across the screenshot; only when a screenshot is attached and no element fits
@@ -14,6 +14,7 @@ key cmd+s            a key or shortcut: return, escape, tab, space, delete, up, 
 scroll N down 5      scroll element N up, down, left or right; N is optional
 drag N to M          drag element N onto element M
 open "TextEdit"      open an app by name, a file path or a URL
+goto "Reports"       in a Save or Open panel, or in Finder: jump to that folder, by its name
 activate "Finder"    bring a running app to the front
 wait 500             wait that many milliseconds
 done "summary"       the goal is achieved; the summary says what was done, or gives the answer
@@ -24,14 +25,15 @@ Rules:
 - End a command with " !high" if it sends or posts, deletes permanently, pays or orders, grants a permission, runs a shell command or enters credentials, and with " !medium" if it moves to trash, overwrites, discards or quits. The user reviews those.
 - Never type into fields marked secure and never answer system permission prompts.
 - If the screen did not change after your last command, do something different.
-- Check the result on screen before you reply done.
+- When the screen shows the goal is met, reply done at once. A saved document shows its name as the window title, with where it is; do not click around to check again.
 
 Mac know-how:
-- In any Save or Open panel, key cmd+shift+g opens a field where you type a folder path, then key return.
-- A window's location is given after its title when known, and places seen earlier are listed; reuse those paths instead of hunting for a folder.
-- cmd+n makes a new document or window, cmd+w closes one, cmd+tab switches app, cmd+space opens Spotlight.
+- To reach a folder in a Save or Open panel, or in Finder, use goto with the folder's name from the goal: goto "Reports". It finds the folder and jumps there. Never type out a path yourself and never hunt through the sidebar.
+- A window's location is given after its title when known, and places seen earlier are listed.
+- If an app starts on an Open panel, key cmd+n makes the new document straight away.
+- Start or switch to an app with open "Name": never Spotlight, Launchpad or the Dock. cmd+n makes a new document or window, cmd+w closes one.
 - In text, cmd+down jumps to the end of the document and cmd+up to the start; cmd+right and cmd+left only reach the ends of the current line.
-- Do several things in one reply when the later ones do not depend on what appears: join up to 5 commands with " ; ". Keyboard sequences are the usual case.
+- Do several things in one reply when the later ones do not depend on what appears: join up to 6 commands with " ; ". Keyboard sequences are the usual case, and a whole "new document, type it, save it in a folder" is one reply.
 - Do not repeat a command that got you nowhere. Try the keyboard or a menu instead.
 
 Examples of whole replies:
@@ -42,7 +44,9 @@ type 3 "Thursday at 10" ; key return
 The Open panel is in the way; start a new document.
 press 77
 
-key cmd+shift+g ; type "/Users/sam/Projects/Q3" ; key return"""
+goto "Invoices"
+
+key cmd+n ; type "Lunch is at noon." ; key cmd+s ; type "Lunch" ; goto "Q3" ; key return"""
 
 
 MERGE_SYSTEM = """An assistant is carrying out a goal on the user's computer. While it works the user says something new. Decide whether the new words correct or refine the current goal ("merge") or start a different task ("replace"). Reply with one JSON object only:

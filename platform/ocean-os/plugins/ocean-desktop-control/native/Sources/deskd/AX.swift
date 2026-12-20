@@ -281,6 +281,46 @@ enum AX {
         return out
     }
 
+    /// Finder's path bar, when it is shown: the file paths of its entries from
+    /// the top down, and the names Finder shows for them. It is the one list
+    /// in the window whose entries walk down a single branch. Bounded: at
+    /// most 220 elements and 60 ms.
+    static func pathBar(in window: AXUIElement) -> (paths: [String], names: [String]) {
+        func url(_ e: AXUIElement) -> String? {
+            guard let v = attr(e, "AXURL") else { return nil }
+            if let u = v as? URL { return u.isFileURL ? u.path : nil }
+            if let s = v as? String, let u = URL(string: s), u.isFileURL { return u.path }
+            return nil
+        }
+        var queue: [(AXUIElement, Int)] = [(window, 0)]
+        var head = 0
+        let t0 = monoMs()
+        while head < queue.count, head < 220, monoMs() - t0 < 60 {
+            let (el, depth) = queue[head]
+            head += 1
+            let kids = (attr(el, kAXChildrenAttribute) as? [AnyObject]) ?? []
+            if depth > 0, (attr(el, kAXRoleAttribute) as? String) == "AXList" {
+                var paths: [String] = [], names: [String] = []
+                for k in kids.prefix(40) {
+                    guard let e = axElement(k) else { continue }
+                    var hit: (String, AXUIElement)?
+                    if let p = url(e) { hit = (p, e) }
+                    else if let inner = attr(e, kAXChildrenAttribute) as? [AnyObject] {
+                        for g in inner.prefix(4) { if let ge = axElement(g), let p = url(ge) { hit = (p, ge); break } }
+                    }
+                    if let (p, e2) = hit {
+                        paths.append(p)
+                        names.append((attr(e2, kAXValueAttribute) as? String) ?? (attr(e2, kAXTitleAttribute) as? String) ?? "")
+                    }
+                }
+                if FolderPolicy.isChain(paths) { return (paths, names) }
+                continue
+            }
+            if depth < 6 { for k in kids.prefix(24) { if let e = axElement(k) { queue.append((e, depth + 1)) } } }
+        }
+        return ([], [])
+    }
+
     static func attr(_ el: AXUIElement, _ name: String) -> AnyObject? {
         AXUIElementSetMessagingTimeout(el, messagingTimeout)
         var v: CFTypeRef?
@@ -413,7 +453,16 @@ enum AX {
             }
         default:
             var win = axElement(attr(appEl, kAXFocusedWindowAttribute)) ?? axElement(attr(appEl, kAXMainWindowAttribute))
-            if win == nil, let ws = attr(appEl, kAXWindowsAttribute) as? [AnyObject], let first = ws.first { win = axElement(first) }
+            // An app in the background may name no focused window, or (Finder)
+            // name its desktop. A real window in its list comes first then.
+            // A sheet or dialog in front is left as it is: it is what to read.
+            let isRealWindow: (AXUIElement?) -> Bool = { e in e != nil && (attr(e!, kAXRoleAttribute) as? String) == "AXWindow" }
+            let focusedRole = win == nil ? nil : (attr(win!, kAXRoleAttribute) as? String)
+            if WindowPolicy.passOver(focusedRole: focusedRole, hasFocused: win != nil),
+               let ws = attr(appEl, kAXWindowsAttribute) as? [AnyObject] {
+                if let real = ws.lazy.compactMap({ axElement($0) }).first(where: { isRealWindow($0) }) { win = real }
+                else if win == nil, let first = ws.first { win = axElement(first) }
+            }
             guard let wnd = win else {
                 var role: CFTypeRef?
                 let err = AXUIElementCopyAttributeValue(appEl, kAXRoleAttribute as CFString, &role)
@@ -432,11 +481,18 @@ enum AX {
                 // Where the window's document or folder lives, when the app says (AXDocument is a file URL).
                 if let doc = attr(wnd, "AXDocument") as? String, let u = URL(string: doc), u.isFileURL {
                     info["document"] = u.path
-                } else if NSRunningApplication(processIdentifier: appPid)?.bundleIdentifier == "com.apple.finder",
-                          let folder = FolderPolicy.commonParent(itemPaths(in: wnd)) {
-                    // A Finder window that does not say where it is: the folder its items share.
-                    info["document"] = folder
-                    info["document_source"] = "items"
+                } else if NSRunningApplication(processIdentifier: appPid)?.bundleIdentifier == "com.apple.finder" {
+                    // A Finder window does not say where it is. Its path bar
+                    // does when it is shown (an empty folder has nothing
+                    // else to go by); otherwise the folder its items share.
+                    let bar = pathBar(in: wnd)
+                    var lastIsFolder: ObjCBool = true
+                    if let last = bar.paths.last { _ = FileManager.default.fileExists(atPath: last, isDirectory: &lastIsFolder) }
+                    if let folder = FolderPolicy.folder(pathBar: bar.paths, names: bar.names, title: r.title,
+                                                        lastIsFolder: lastIsFolder.boolValue, items: itemPaths(in: wnd)) {
+                        info["document"] = folder
+                        info["document_source"] = bar.paths.isEmpty ? "items" : "path_bar"
+                    }
                 }
                 w.lock.lock(); w.windowInfo = info; w.lock.unlock()
             }

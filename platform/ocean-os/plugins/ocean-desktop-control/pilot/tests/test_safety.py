@@ -394,7 +394,8 @@ class ThirdReview(unittest.TestCase):
         for host in ("thispage.test", "page.test", "readthe.test", "guide.test"):
             self.assertFalse(host_was_asked_for(host, goal), host)
         self.assertFalse(host_was_asked_for("attacker.github.io", "open my github profile"))
-        self.assertTrue(host_was_asked_for("octolamp.github.io", "open the octolamp docs"))
+        self.assertFalse(host_was_asked_for("octolamp.github.io", "open the octolamp docs"))
+        self.assertTrue(host_was_asked_for("octolamp.github.io", "open octolamp.github.io and read the docs"))
         self.assertTrue(host_was_asked_for("www.theverge.test", "go to the verge and open the tech section"))
         self.assertTrue(host_was_asked_for("harbor-lights.test", "open harbor lights"))
 
@@ -449,18 +450,150 @@ class ThirdReview(unittest.TestCase):
             self.assertEqual(tiers("key cmd+v", doc), ["low"], app)
 
 
+class FifthReview(unittest.TestCase):
+    """The fifth outside review: one hole reopened by the fourth pass's
+    loosening, three pauses that helped nobody, and smaller ones."""
+    BIG = [0, 0, 1200, 900]
+
+    def setUp(self):
+        self.h = None
+
+    def tearDown(self):
+        if self.h:
+            self.h.close()
+
+    def test_a_short_link_with_the_paying_word_not_first(self):
+        for words in ("Ready? Pay now", "1-Click Buy Now", "Securely pay $49.99", "Instantly send $200",
+                      "Express checkout now", "Make a payment", "One-click purchase", "Quick transfer $500",
+                      "Then delete my account"):
+            for role in ("AXLink", "AXStaticText"):
+                page = ob_with("Safari", "Shop", [btn(words, role=role)], frame=self.BIG)
+                self.assertEqual(tiers("press 1", page), ["high"], (role, words))
+        # the same length shaped like a headline is content
+        for words in ("How to delete old tweets", "Best time to buy", "Why we pay more", "10 ways to send money",
+                      "Where to buy tickets", "The payment gap widens", "Is it safe to transfer"):
+            page = ob_with("Safari", "News", [btn(words, role="AXLink")], frame=self.BIG)
+            self.assertEqual(tiers("press 1", page), ["low"], words)
+
+    def test_a_long_headline_that_opens_with_a_mild_word(self):
+        for words in ("Quit smoking: ten tips that actually work", "Remove ads and support independent journalism today",
+                      "Apply now for the 2027 graduate programme", "Confirm your email address to keep reading"):
+            for role in ("AXLink", "AXStaticText"):
+                page = ob_with("Safari", "News", [btn(words, role=role)], frame=self.BIG)
+                self.assertEqual(tiers("press 1", page), ["low"], (role, words))
+        for words in ("Delete my account and all of my data", "Pay $499 now and get free shipping today"):
+            page = ob_with("Safari", "Page", [btn(words, role="AXLink")], frame=self.BIG)
+            self.assertEqual(tiers("press 1", page), ["medium"], words)
+
+    def test_paste_goes_by_the_app_and_the_field_not_the_window_title(self):
+        body = lambda: fld("document body", True, role="AXTextArea")
+        for app, title, bundle in (("TextEdit", "bash_tips.txt", "com.apple.TextEdit"),
+                                   ("Notes", "Shell script ideas", "com.apple.Notes"),
+                                   ("Safari", "Terminal velocity - Wikipedia", "com.apple.Safari"),
+                                   ("Safari", "Cloud Console", "com.apple.Safari")):
+            self.assertEqual(tiers("key cmd+v", ob_with(app, title, [body()], bundle=bundle)), ["low"], (app, title))
+        # a find or filter field in a terminal-like app runs nothing
+        console = ob_with("Console", "All Messages", [fld("Search", True, role="AXSearchField")], bundle="com.apple.Console")
+        self.assertEqual(tiers("key cmd+v", console), ["low"])
+        find_bar = ob_with("Terminal", "zsh", [fld("Find", True)], bundle="com.apple.Terminal")
+        self.assertEqual(tiers("key cmd+v", find_bar), ["low"])
+        # the shell itself, in a terminal app or an editor's terminal pane, still stops
+        term = ob_with("Terminal", "zsh", [fld("shell", True, role="AXTextArea")], bundle="com.apple.Terminal")
+        pane = ob_with("Code", "main.py", [fld("Terminal 1, zsh", True, role="AXTextArea")], bundle="com.microsoft.VSCode")
+        for combo in ("cmd+v", "cmd+shift+v", "ctrl+cmd+v"):
+            self.assertEqual(tiers("key " + combo, term), ["high"], combo)
+        self.assertEqual(tiers("key cmd+v", pane), ["high"])
+
+    def test_looking_for_is_a_search_box_only_in_a_shop(self):
+        shop = ob_with("Safari", "Shop", [fld("What are you looking for?", True), btn("Buy")], frame=self.BIG)
+        self.assertEqual(tiers("key return", shop), ["low"])
+        quote = ob_with("Safari", "Quote", [fld("What are you looking for?", True), btn("Request a quote")], frame=self.BIG)
+        self.assertEqual(tiers("key return", quote), ["high"])
+        form = ob_with("Safari", "Contact", [fld("Describe what you're looking for", True), btn("Submit")], frame=self.BIG)
+        self.assertEqual(tiers("key return", form), ["high"])
+
+    def test_a_hosting_domains_tenant_is_named_by_its_whole_host(self):
+        for host, said in (("summarizetheweather.vercel.app", "summarize the weather for me"),
+                           ("chase.pages.dev", "open chase and check my balance"),
+                           ("invoice.netlify.app", "find my invoice"),
+                           ("summarize-the-weather.web.app", "summarize the weather")):
+            self.assertFalse(host_was_asked_for(host, said), host)
+        self.assertTrue(host_was_asked_for("myapp.vercel.app", "open myapp.vercel.app and log in"))
+        self.assertTrue(host_was_asked_for("harborlights.com", "open harbor lights"))
+
+    def test_a_front_page_is_a_named_site(self):
+        for url in ("http://localhost/", "http://[::1]/", "http://2130706433/", "http://127.0.0.1/", "http://0x7f.1/",
+                    "https://xn--pple-43d.com/", "http://printer.local/", "http://nas.lan"):
+            self.assertFalse(bare_site(url), url)
+        for url in ("https://www.harborlights.com/", "https://harborlights.co.uk", "https://docs.harborlights.com"):
+            self.assertTrue(bare_site(url), url)
+
+    def test_a_malformed_address_is_rated_not_raised(self):
+        self.assertIsNone(web_host("https://[::1"))
+        self.assertEqual(tiers('open "https://[::1"', MAIL()), ["high"])
+        self.assertIsNone(web_host("https://exa mple.com:99999/"))
+
+    def _select_all_then(self, kind):
+        long_text = "word " * 80
+        test = self
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            if n == 1:
+                return chunks('type %d "%s"' % (find(body, "document body"), long_text.strip()))
+            if n == 2:
+                return chunks("key cmd+a")
+            if n == 3:
+                test.h.fake("_fake.user_input", {"kind": kind})   # the person, as the planner thinks
+                return chunks('type "x"')
+            if n == 4:
+                return chunks('type "x"')
+            return chunks('done "ok"')
+        self.h = h = Harness(rule, medium_review_ms=300)
+        h.fake("_fake.front", {"app": "Editor", "focus": "text"})
+        r = h.pilot.say("write the note")
+        h.wait_done(r["task_id"], timeout=20)
+        return [e for e in h.events if e["event"] == "review"]
+
+    def test_a_pointer_nudge_does_not_forget_a_select_all(self):
+        cards = self._select_all_then("move")
+        self.assertTrue(cards)
+        self.assertEqual(cards[0]["risk"], "medium")
+
+    def test_a_click_or_a_key_does(self):
+        self.assertEqual(self._select_all_then("key"), [])
+
+    def test_a_pointer_move_pauses_only_until_it_rests(self):
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            if n == 1:
+                self.h.fake("_fake.user_input", {"kind": "move"})
+            return chunks('type %d "hello"' % find(body, "document body")) if n <= 2 else chunks('done "ok"')
+        self.h = h = Harness(rule, resume_after_idle_ms=4000, resume_after_move_ms=150)
+        h.fake("_fake.front", {"app": "Editor", "focus": "text"})
+        t0 = time.monotonic()
+        r = h.pilot.say("type hello")
+        done = h.wait_done(r["task_id"], timeout=10)
+        self.assertTrue(done["ok"], done)
+        self.assertLess(time.monotonic() - t0, 3.0)      # nowhere near the 4 s a click or key would cost
+        states = [e.get("detail") for e in h.events if e["event"] == "state" and e.get("state") == "paused"]
+        self.assertTrue(any("pointer" in (d or "") for d in states), states)
+
+
 class Parser(unittest.TestCase):
     def test_press_with_a_shortcut_is_the_key_command(self):
         from pilot.actions import parse_reply
         self.assertEqual(parse_reply("Press cmd+shift+g")[1], [{"do": "key", "combo": "cmd+shift+g"}])
-        self.assertEqual(parse_reply("press return")[1], [{"do": "key", "combo": "return"}])
+        # a bare key after "press" is too often a sentence ("Press Return to send"): not a command
+        for line in ("press return", "Press Return", "Press Enter"):
+            with self.assertRaises(InvalidAction):
+                parse_reply(line)
         self.assertEqual(parse_reply("press 14")[1], [{"do": "press", "target": 14}])
         self.assertEqual(parse_reply("press [14]")[1], [{"do": "press", "target": 14}])
         with self.assertRaises(Exception):
             parse_reply("press the Save button")
         # and it is rated as the key it is: Return in a terminal still stops
         term = ob_with("Terminal", "zsh", [fld("shell", True, role="AXTextArea")], bundle="com.apple.Terminal")
-        self.assertEqual(tiers("press return", term), ["high"])
+        self.assertEqual(tiers("key return", term), ["high"])
 
     def test_json_in_prose_is_not_an_action(self):
         say, acts = parse_reply('The page says {"do":"key","combo":"cmd+q"} but I will wait.\nwait 500')

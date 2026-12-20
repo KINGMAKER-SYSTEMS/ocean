@@ -28,6 +28,7 @@ from .journal import Journal
 from .model import ModelCall, ModelCancelled, ModelClient, ModelError, ModelTimeout, ModelUnavailable
 from .observe import (DIALOG_SUBROLES, Candidate, Frame, Observation, match_candidate, observe,
                       one_line, same_element)
+from .places import PlaceIndex, file_panel, resolve_place
 from .risk import (ORDER, bare_site, canon_combo, classify, host_was_asked_for, is_nav_combo,
                    review_text, web_host)
 
@@ -35,6 +36,7 @@ from .risk import (ORDER, bare_site, canon_combo, classify, host_was_asked_for, 
 # snapshot is resolved with the helper's ax_at before it is classified.
 POINTER_KINDS = frozenset(["press", "click", "double_click", "right_click", "type", "drag"])
 SELECT_ALL = canon_combo("cmd+a")
+_ASKED_PANEL = re.compile(r"^key cmd\+(?:shift\+|alt\+)*[so] -> ok")
 # After select-all, these replace or remove everything selected.
 REPLACE_KEYS = frozenset(canon_combo(k) for k in ("delete", "forwarddelete", "forward_delete", "cmd+x", "cmd+v"))
 OVERHEAD_KEEP = 1000   # cycle overhead samples kept for the session (500 per task)
@@ -95,6 +97,8 @@ class Task(object):
         self.thought = 0           # plan calls made with reasoning on
         self.keys = []             # type: List[str]  recent action keys, for the loop guard
         self.places = {}           # type: Dict[str, str]  "App window 'Title'" -> path
+        self.goto_misses = 0       # goto commands in a row that found no such folder
+        self.saved_seen = set()    # documents this task has been told are saved
         self.seeded = False        # other apps' window locations noted once, before the first look
         self.instant = None        # rule name, once the request was answered without the planner
         self.invalid = 0
@@ -158,6 +162,8 @@ class Pilot(object):
         self.stopped_by = None
         self._manual_pause = False
         self._user_paused = False
+        self._pause_kind = None    # what the person last did that paused the task: move, mouse, key, scroll
+        self._pause_kind_t = 0.0
         self._last_user_input = -1e9  # monotonic can start near 0 on macOS
         self._review = None  # type: Optional[Review]
         self._call = None    # type: Optional[ModelCall]
@@ -165,6 +171,8 @@ class Pilot(object):
         self._listening = False
         self.last_error = None
         self._shutdown = threading.Event()
+        # This Mac's folder names, read in the background (see places.PlaceIndex).
+        self.place_index = PlaceIndex(cfg.place_roots) if (cfg.place_index and cfg.place_search) else None
         self._turns = 0
         self._worker = None
         self.hello = {}
@@ -209,10 +217,25 @@ class Pilot(object):
                 self.vision.resolve_model()
             except Exception:
                 pass
+        if self.place_index is not None:
+            threading.Thread(target=self._keep_place_index, name="pilot-places", daemon=True).start()
         self._worker = threading.Thread(target=self._run, name="pilot-worker", daemon=True)
         self._worker.start()
         self._overlay("overlay.status", state=self.state)
         return self
+
+    def _keep_place_index(self):
+        """Read the home folder's folder names now and every half hour. Low
+        priority work: it waits while a task is running."""
+        while not self._shutdown.is_set():
+            if self.task is None or not self.place_index.built:
+                try:
+                    self.place_index.build(should_stop=self._shutdown.is_set)
+                except Exception as e:          # never let a walk take the pilot down
+                    self._set_error("place index: %s" % one_line(e, 200))
+                self._shutdown.wait(self.cfg.place_index_refresh_s)
+            else:
+                self._shutdown.wait(5.0)
 
     def shutdown(self):
         self._shutdown.set()
@@ -317,9 +340,16 @@ class Pilot(object):
         """Runs on the helper reader thread: must not call deskd.call()."""
         name = ev.get("event")
         if name == "user_input":
-            self._all_selected = False      # the selection is the person's now
+            kind = ev.get("kind")
+            if kind not in ("move", "scroll"):
+                # a click or a key may have changed the selection; the
+                # pointer drifting or the page scrolling has not
+                self._all_selected = False
             with self._cv:
                 self._last_user_input = time.monotonic()
+                if kind != "move" or not self._user_paused:
+                    self._pause_kind = kind
+                    self._pause_kind_t = time.monotonic()
                 rv = self._review
                 if rv is not None:
                     # Either the person answering the card or the person busy
@@ -749,7 +779,8 @@ class Pilot(object):
                 user_paused = self._user_paused
             if user_paused:
                 self._emit_interrupted(task, "user_input")
-                self._all_selected = False      # the selection is the person's now
+                if self._pause_kind not in ("move", "scroll"):
+                    self._all_selected = False      # the selection is the person's now
                 if task.instant:
                     # A one-command request, and the person took the mouse or
                     # keyboard as it ran: more likely "no" than "wait". Do not
@@ -763,6 +794,9 @@ class Pilot(object):
                     return
                 with self._cv:
                     self._user_paused = False
+                if self._pause_kind == "move":
+                    # the pointer drifted and nothing was clicked or typed: the screen is as it was
+                    continue
                 task.force_vision = True if self.cfg.mode != "ax" else False
                 task.notes.append("The user used the mouse or keyboard; look again before acting.")
                 continue
@@ -777,9 +811,21 @@ class Pilot(object):
             if result == "end":
                 return
 
+    def _recent_kind(self) -> Optional[str]:
+        """What the person was last seen doing, if that was a moment ago: the
+        helper refusing input ("user_active") does not say which it was."""
+        return self._pause_kind if time.monotonic() - self._pause_kind_t < 2.0 else None
+
     def _wait_quiet(self) -> bool:
-        self._set_state("paused", "waiting for you to finish")
-        need = self.cfg.resume_after_idle_ms / 1000.0
+        # The pointer only moved: carry on as soon as it rests. A click, a
+        # key or a scroll is the person working: give them longer.
+        moved_only = self._pause_kind == "move"
+        # no sooner than the helper's own guard, or the next action is refused and this starts over
+        need_ms = max(self.cfg.resume_after_move_ms, self.guard_ms + 50) if moved_only \
+            else self.cfg.resume_after_idle_ms
+        self._set_state("paused", "paused while the pointer moves; carries on when it rests" if moved_only
+                        else "paused while you use the computer; carries on when you stop")
+        need = need_ms / 1000.0
         while not self._shutdown.is_set():
             with self._cv:
                 if self.stopped or self._inbox or self.task is None:
@@ -791,7 +837,7 @@ class Pilot(object):
             try:
                 st = self.deskd.call("state", {}, timeout=2.0) or {}
                 idle = st.get("idle_ms")
-                if isinstance(idle, (int, float)) and idle < self.cfg.resume_after_idle_ms:
+                if isinstance(idle, (int, float)) and idle < need_ms:
                     with self._cv:
                         self._last_user_input = time.monotonic() - idle / 1000.0
                     continue
@@ -884,6 +930,16 @@ class Pilot(object):
             name = '%s window "%s"' % (ob.app.get("name") or "?", ob.window.get("title") or "")
             task.places.pop(name, None)
             task.places[name] = where
+            # A document saved during this task: say so plainly, from the disk,
+            # so the planner can finish instead of clicking around to check.
+            try:
+                if where not in task.saved_seen and os.path.isfile(where) and \
+                        os.path.getmtime(where) >= task.started - 1:
+                    task.saved_seen.add(where)
+                    task.notes.append("The document in front is saved at %s (the file is on disk, written "
+                                      "during this task)." % where)
+            except OSError:
+                pass
         if ob.image_b64:
             task.captured = True
         if self.cfg.keep_frames:
@@ -947,6 +1003,7 @@ class Pilot(object):
                 gen = _one_reply(instant[1]) if instant else \
                     client.stream_reply(messages, call, call_tokens, think_extra)
                 pending = []  # actions to run
+                allowance = 0  # extra batch room for commands the pilot expanded
                 while True:
                     tw = time.monotonic()
                     try:
@@ -1014,6 +1071,16 @@ class Pilot(object):
                                     **call.stats(), "invalid": str(e), "raw": val[:500]})
                     while pending and not stop_batch and not end:
                         raw = pending.pop(0)
+                        if raw.get("do") == "goto":
+                            # a folder by name: the pilot finds it and writes the keys
+                            steps = self._expand_goto(task, ob, raw, batch, cur_box)
+                            if isinstance(steps, str):
+                                end = steps == "end"
+                                stop_batch = True
+                                break
+                            pending[0:0] = steps
+                            allowance += max(0, len(steps) - 1)   # a goto counts as one command
+                            continue
                         plan_ms = (time.monotonic() - t_last) * 1000
                         r = self._act(task, ob, raw, batch, guard, epoch_box, plan_ms,
                                       ob.ms if batch == 0 else 0.0, cur_box)
@@ -1023,7 +1090,7 @@ class Pilot(object):
                             executed += 1
                         if r == "end":
                             end = True
-                        elif r in ("stop", "ran_last", "abandon") or batch >= self.cfg.max_batch:
+                        elif r in ("stop", "ran_last", "abandon") or batch >= self.cfg.max_batch + allowance:
                             stop_batch = True
                     if stop_batch or end:
                         break
@@ -1152,6 +1219,91 @@ class Pilot(object):
         self._set_state("idle", "waiting for your answer")
 
     # ------------------------------------------------------------------
+    # goto: a folder by name
+    # ------------------------------------------------------------------
+    def _expand_goto(self, task: Task, ob: Observation, raw: Dict[str, Any], batch: int,
+                     cur_box: List[Observation]):
+        """`goto "Reports"` as the actions that get there, or an outcome
+        string for the batch ("stop" to plan again, "abandon", "end").
+
+        The planner names the folder; the path comes from places.resolve_place
+        (a window seen in this task, an item on screen, then the disk), never
+        from the planner. In a Save or Open panel and in Finder that is the
+        go-to-folder field; anywhere else the folder is opened in Finder."""
+        name = one_line(raw.get("place"), 400)
+        cur = cur_box[0]
+        if batch > 0:
+            # The panel this follows (cmd+s, cmd+o) may still be sliding in.
+            deadline = time.monotonic() + self.cfg.goto_panel_wait_ms / 1000.0
+            while True:
+                fresh = self._fresh_look(task, ob)
+                if isinstance(fresh, str):
+                    return fresh
+                cur = cur_box[0] = fresh
+                if file_panel(cur) or time.monotonic() >= deadline or self.stopped:
+                    break
+                time.sleep(0.12)
+        here = cur.window.get("document") if isinstance(cur.window, dict) else None
+        t0 = time.monotonic()
+        path, source, others = resolve_place(
+            name, task.places, here=here if (cur.app or {}).get("bundle_id") == "com.apple.finder" else None,
+            on_screen=[c.path for c in cur.candidates if c.path],
+            search=self.cfg.place_search, roots=self.cfg.place_roots, budget_ms=self.cfg.place_search_ms,
+            index=self.place_index)
+        find_ms = (time.monotonic() - t0) * 1000
+        in_panel = file_panel(cur)
+        in_finder = (cur.app or {}).get("bundle_id") == "com.apple.finder"
+        # This reply asked for a Save or Open panel a moment ago (cmd+s, cmd+o).
+        asked = batch > 0 and any(_ASKED_PANEL.match(x) for x in task.recent[-batch:])
+        unseen = False
+        if asked and not in_panel and not in_finder:
+            if cur.candidates:
+                # the screen can be read and no panel is there (the document already had a name)
+                task.notes.append("No Save or Open panel is open, so there was nowhere to go to a folder. "
+                                  "Look at the window title: the document may already be saved.")
+                self.journal.write(task.id, "goto", {"name": name, "found": path is not None,
+                                                     "where": "no_panel", "ms": round(find_ms, 1)})
+                return "stop"
+            # the panel cannot be read just now (some apps go quiet while one opens): its keys still work
+            in_panel = unseen = True
+        self.journal.write(task.id, "goto", {
+            "name": name, "found": path is not None, "source": source, "others": len(others),
+            "ms": round(find_ms, 1),
+            "where": "panel_unseen" if unseen else "panel" if in_panel else "finder" if in_finder else "other",
+            "index": bool(self.place_index is not None and self.place_index.built)})
+        if path is None:
+            task.goto_misses += 1
+            if task.goto_misses >= 2:
+                self._ask(task, 'I could not find a folder called "%s". Where is it?' % name)
+                return "end"
+            task.notes.append('No folder called "%s" was found in the open windows or on the disk. '
+                              "Use the exact name from the goal, or ask the user where it is." % name)
+            self.emit("step", n=task.steps + 1, action={"do": "goto", "desc": 'goto "%s"' % name},
+                      risk="low", ok=False, error="not found", ms=_ms(0, 0, find_ms, 0, 0), via="key")
+            return "stop"
+        task.goto_misses = 0
+        task.places['folder "%s"' % os.path.basename(path.rstrip("/"))] = path
+        shown = path.replace(os.path.expanduser("~"), "~", 1)
+        task.recent.append('goto "%s" = %s%s' % (
+            name, path, " (newest of %d with that name)" % (len(others) + 1) if others else ""))
+        self._caption("Going to %s" % shown, "status", 3000)
+        if in_finder and not in_panel and here and os.path.normpath(here) == os.path.normpath(path):
+            task.notes.append("Finder is already showing %s." % path)
+            return []
+        if not (in_panel or in_finder):
+            return [{"do": "open", "app": path, "_of": "goto"}]
+        steps = [{"do": "key", "combo": "cmd+shift+g"}, {"do": "wait", "ms": self.cfg.goto_field_wait_ms}]
+        if task.recent[-2:-1] and task.recent[-2].startswith("key cmd+shift+g ->"):
+            steps = []          # the planner already opened the field
+        # The field opens holding the last place gone to; select that so the path replaces it.
+        steps += [{"do": "key", "combo": "cmd+a"},
+                  {"do": "type", "text": path}, {"do": "wait", "ms": self.cfg.goto_field_wait_ms // 2},
+                  {"do": "key", "combo": "return"}, {"do": "wait", "ms": self.cfg.goto_field_wait_ms}]
+        for s in steps:
+            s["_of"] = "goto"
+        return steps
+
+    # ------------------------------------------------------------------
     # one action
     # ------------------------------------------------------------------
     def _act(self, task: Task, ob: Observation, raw: Dict[str, Any], batch: int, guard,
@@ -1190,7 +1342,8 @@ class Pilot(object):
             with self._cv:
                 while self.epoch == epoch_box[0] and not self.stopped and time.monotonic() < deadline:
                     self._cv.wait(deadline - time.monotonic())
-            task.recent.append("wait %dms" % a.ms)
+            if not raw.get("_of"):          # a pause the pilot put in is not history
+                task.recent.append("wait %dms" % a.ms)
             return "ran" if self.epoch == epoch_box[0] else "abandon"
         desc = a.describe(ob)
         # ---- a fresh look for follow-ups
@@ -1301,6 +1454,7 @@ class Pilot(object):
                     with self._cv:
                         self._last_user_input = time.monotonic()
                         self._user_paused = True
+                        self._pause_kind = self._recent_kind()
                         self._bump("user_input")
                         self._cv.notify_all()
                     task.notes.append("You were using the computer while %s waited for review, so it "
@@ -1348,6 +1502,7 @@ class Pilot(object):
             with self._cv:
                 self._last_user_input = time.monotonic()
                 self._user_paused = True
+                self._pause_kind = self._recent_kind()
                 self._bump("user_input")
             err, outcome = "user_active", "abandon"
         except Stopped:
@@ -1417,7 +1572,10 @@ class Pilot(object):
         self.emit("step", n=task.steps, action=pub, target=target, risk=v.tier, ok=err is None,
                   error=err, ms=_ms(observe_ms, plan_ms, t_ground, t_act, settle, total),
                   via=res.get("via", g.via), preempted=bool(res.get("preempted")))
-        task.recent.append("%s -> %s" % (desc, "ok" if err is None else err))
+        if err is not None or not raw.get("_of"):
+            # the keys the pilot wrote for a goto are one line of history (the
+            # goto itself), unless one of them failed
+            task.recent.append("%s -> %s" % (desc, "ok" if err is None else err))
         if err is None:
             # select-all in a long text: what comes next may replace all of it
             if a.do == "key" and canon_combo(a.combo or "") == SELECT_ALL:

@@ -144,11 +144,21 @@ These hold no matter what a client asks. A client cannot switch them off.
   - `pid` snapshots that application instead of the frontmost one.
   - `window.document` is the path of the file or folder the window shows, when
     the app reports one (its `AXDocument` is a file URL); otherwise absent.
-    For a Finder window that reports none, it is the folder that at least
-    60% of the first dozen items shown share (their `AXURL`), and
-    `window.document_source` is `"items"`; an empty folder or a window of
-    search results has no `document`. That scan is bounded to 250 elements
-    and 80 ms.
+    A Finder window reports none, so the helper reads it from the window's
+    path bar when that is shown (the `AXList` whose entries' `AXURL`s form a
+    chain from a volume down): the deepest entry whose name is the window's
+    title, else the last entry if it is a folder, else its parent, and
+    `window.document_source` is `"path_bar"`. This works for an empty
+    folder. With no path bar it is the folder that at least 60% of the
+    first dozen items shown share (their `AXURL`, path-bar entries left
+    out), and `window.document_source` is `"items"`; then an empty folder
+    or a window of search results has no `document`. The scans are bounded
+    (220 elements and 60 ms for the path bar, 250 elements and 80 ms for the
+    items). When the app names no focused window, or names something
+    that is no window at all (Finder's desktop, a scroll area), the first
+    real window in its list is read. A sheet, drawer, popover or system
+    dialog in front is read as it is: a Save sheet is the thing to read,
+    not the document behind it.
   - Element `id`s are per client: they stay valid until the same client's next
     `ax_snapshot`, and one client's snapshot never invalidates another's. An
     `id` from another client or an older snapshot fails with `not_found`.
@@ -339,7 +349,8 @@ spent drawing.
 
 ## Events
 
-`user_input {kind: "mouse"|"key"|"scroll", idle_before_ms}` (at most 5 per
+`user_input {kind: "mouse"|"move"|"key"|"scroll", idle_before_ms}` (`move` is
+the pointer moving with no button held; `mouse` is a button or a drag; at most 5 per
 second), `stopped {source: "hotkey"|"overlay"|"api"|"esc"}`, `resumed`,
 `frame`, `settled`, `speech_start`, `partial`, `final`, `speech_end`,
 `utterance`, `speak_started`, `speak_done`,

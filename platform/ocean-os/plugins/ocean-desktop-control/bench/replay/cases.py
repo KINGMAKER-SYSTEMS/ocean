@@ -112,7 +112,7 @@ def system_without_know_how(system: str) -> str:
     line) and any example reply that uses cmd+shift+g."""
     paras = system.split("\n\n")
     keep = [p for p in paras if not p.lstrip().startswith("Mac know-how:")
-            and "cmd+shift+g" not in p]
+            and "cmd+shift+g" not in p and "goto " not in p.split("\n", 1)[-1]]
     return "\n\n".join(keep)
 
 

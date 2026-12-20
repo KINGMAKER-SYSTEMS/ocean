@@ -144,7 +144,9 @@ final class Safety {
         userSeq &+= 1
         // Rate limit user_input events: at most 5 per second overall.
         emitWindow = emitWindow.filter { now - $0 < 1000 }
-        let shouldEmit = emitWindow.count < 5
+        // Pointer moves take at most 3 of the 5, so a click or a key in the
+        // same second is still reported as what it is.
+        let shouldEmit = emitWindow.count < (kind == "move" ? 3 : 5)
         if shouldEmit { emitWindow.append(now) }
         cond.broadcast()
         cond.unlock()
@@ -461,6 +463,7 @@ private func listenCallback(proxy: CGEventTapProxy, type: CGEventType, event: CG
     switch type {
     case .keyDown, .keyUp, .flagsChanged: kind = "key"
     case .scrollWheel: kind = "scroll"
+    case .mouseMoved: kind = "move"       // the pointer drifting, no button held
     default: kind = "mouse"
     }
     Safety.shared.noteUserInput(kind: kind)

@@ -88,7 +88,12 @@ COMMIT_CONTROL = _rx([r"pay", r"pay now", r"buy", r"buy now", r"purchase",
 # "Shipping address" or "Where to?" in a form is not a search field.
 SEARCH_FIELD = re.compile(r"^\s*(search\b.*|address and search(?: bar)?|smart search field|url|"
                           r"find(?: in page| on page)?|filter\b.*)\s*$", re.I)
-SEARCH_WORDS = re.compile(r"(?<![a-z])search(?![a-z])|(?<![a-z])looking for(?![a-z])", re.I)
+SEARCH_WORDS = re.compile(r"(?<![a-z])search(?![a-z])", re.I)
+# A shop's "What are you looking for?" box. As the opening of the name only:
+# "Describe what you're looking for" is a form's question.
+LOOKING_FOR = re.compile(r"^\s*(?:what (?:are|were) you |i'?m |i am )?looking for\b", re.I)
+# A form's own button: with one of these on screen a "looking for" box is the form's question.
+FORM_BUTTON = re.compile(r"^\s*(?:submit|send|request|apply|get (?:a |my |your )?quote|contact|enquire|inquire)\b", re.I)
 SINGLE_LINE_ROLES = frozenset(["AXTextField", "AXSearchField", "AXComboBox"])
 # Apps where cmd+r is harmless: reload, rotate, reply, show ruler, refresh.
 CMD_R_OK = frozenset(["finder", "preview", "photos", "mail", "calendar", "textedit", "pages", "numbers",
@@ -314,10 +319,14 @@ def is_shell(ob: Optional[Observation]) -> bool:
     is not one: pasting there runs nothing."""
     if ob is None:
         return False
+    c = ob.focused()
+    if c is not None and (is_search_field(c) or c.role in SINGLE_LINE_ROLES):
+        return False        # a find or settings field, even in a terminal app, runs nothing
     if any(h in _app_text(ob) for h in TERMINAL_HINTS):
         return True
-    texts = [ob.window.get("title") or "", ob.window.get("role") or "", ob.window.get("subrole") or ""]
-    c = ob.focused()
+    # Elsewhere the focused element has to say so itself. A window's title
+    # does not count: "bash_tips.txt" and a page about terminal velocity are documents.
+    texts = [ob.window.get("role") or "", ob.window.get("subrole") or ""]
     if c is not None:
         texts += [c.role or "", c.subrole or "", c.label or ""]
     return bool(SHELL_WORDS.search(" | ".join(texts)))
@@ -439,6 +448,14 @@ def is_search_field(c: Optional[Candidate]) -> bool:
         bool(SEARCH_FIELD.match(c.label or "")) or bool(SEARCH_WORDS.search(c.label or ""))
 
 
+def is_shop_search(c: Optional[Candidate], commit_ctl: Optional[Candidate]) -> bool:
+    """A box named "What are you looking for?", beside a Buy or Pay button
+    and not beside a form's Submit / Request / Send."""
+    if c is None or not LOOKING_FOR.match(c.label or ""):
+        return False
+    return commit_ctl is None or not FORM_BUTTON.match(commit_ctl.label or "")
+
+
 def commit_control(ob: Optional[Observation]) -> Optional[Candidate]:
     """An enabled Pay / Order / Buy / Submit control on screen, if any."""
     if ob is None:
@@ -465,7 +482,7 @@ BUTTON_LEAD = re.compile(r"^(?:finish|complete|proceed|continue|review|agree|acc
                          r"(?:\s+(?:and|to|with|your|my|the|&))*\s+", re.I)
 
 
-def _commit_first(lab: str) -> bool:
+def _commit_first(lab: str, high_only: bool = False) -> bool:
     """The name opens with a rated word or phrase, after at most a lead-in
     (Yes, OK, Please, Click here to) and a button's opening verb (Finish and,
     Complete your, Proceed to). "Pay $499 now" and "Finish and pay" do; a
@@ -474,9 +491,33 @@ def _commit_first(lab: str) -> bool:
     m = BUTTON_LEAD.match(rest)
     if m:
         rest = rest[m.end():]
-    for _, rx in HIGH_LABEL + MEDIUM_LABEL:
+    for _, rx in (HIGH_LABEL if high_only else HIGH_LABEL + MEDIUM_LABEL):
         m = rx.search(rest)
         if m and m.start() == 0:
+            return True
+    return False
+
+
+# How a short headline opens, as against a short button: "How to delete old
+# tweets", "Why we pay more", "10 ways to send money", "Best time to buy".
+HEADLINE_LEAD = re.compile(
+    r"^[\s\"'\u201c\u2018(\[]*(?:how|why|what|when|where|who|which|whose|is|are|was|were|can|could|should|"
+    r"do|does|did|will|would|best|top|the|a|an|our|your guide|guide|tips|ways|\d+\s+[a-z]+|two|three|four|five|"
+    r"six|seven|eight|nine|ten|twenty)\b", re.I)
+# "... to buy", "... to send": the rated word as an infinitive inside a phrase.
+INFINITIVE = re.compile(r"[a-z0-9]\s+to\s+(?:\w+\s+)?$", re.I)
+
+
+def _short_commit(lab: str) -> bool:
+    """A three-to-five-word link or line of page text with a paying, sending
+    or deleting word that is not first ("Ready? Pay now", "Securely pay
+    $49.99", "Then delete my account") still reads as a button, unless it is
+    shaped like a headline ("How to delete old tweets", "Best time to buy")."""
+    if HEADLINE_LEAD.match(lab):
+        return False
+    for _, rx in HIGH_LABEL:
+        m = rx.search(lab)
+        if m and not INFINITIVE.search(lab[:m.start()] + " "):
             return True
     return False
 
@@ -503,11 +544,15 @@ def _rate_pressed(v: Verdict, do: str, cand: Optional[Candidate], ob: Optional[O
             tab = role == "AXLink" and is_browser(ob) and WHOLE_LABEL_HIGH_WEB.match(cand.label or "")
             if tab:
                 pass        # a one-word Sell / Pay / Checkout link: rated below, as a site's tab
-            elif n <= 2 or _commit_first(lab):
-                if n <= 5:
+            elif n <= 5:
+                if n <= 2 or _commit_first(lab):
                     _rate_label(v, cand, lab)
-                else:
-                    v.raise_to("medium", "the link reads like a commitment")
+                elif _short_commit(lab):
+                    _rate_label(v, cand, lab, high_only=True)
+            elif _commit_first(lab, high_only=True):
+                # longer: only a paying, sending or deleting word up front; a
+                # headline that opens with Quit, Remove, Apply or Confirm is content
+                v.raise_to("medium", "the link reads like a commitment")
         elif role not in CONTENT_ROLES:
             _rate_label(v, cand, lab)
             if SHARE_LABEL.search(lab):
@@ -608,7 +653,8 @@ _PLAIN_SUBDOMAINS = frozenset([
     "support", "help", "developer", "developers", "dev", "api", "web", "old", "new", "my", "account",
     "accounts", "login", "maps", "drive", "calendar", "music", "tv", "play", "go", "get", "forum",
     "forums", "community", "status", "about", "learn", "wiki"])
-PASTE_COMBOS = frozenset([canon_combo(c) for c in ("cmd+v", "cmd+shift+v", "cmd+alt+shift+v", "cmd+alt+v")])
+PASTE_COMBOS = frozenset([canon_combo(c) for c in ("cmd+v", "cmd+shift+v", "cmd+alt+shift+v", "cmd+alt+v",
+                                                   "ctrl+cmd+v", "ctrl+shift+v")])
 
 
 def web_host(target: str) -> Optional[str]:
@@ -622,7 +668,10 @@ def web_host(target: str) -> Optional[str]:
     m = URL_RE.match(s)
     if not m or m.group(1).lower() not in ("http", "https"):
         return None
-    return (urlsplit(s).hostname or "").lower() or None
+    try:
+        return (urlsplit(s).hostname or "").lower() or None
+    except ValueError:          # "https://[::1": not an address at all
+        return None
 
 
 def _site_labels(host: str) -> Tuple[List[str], str]:
@@ -653,6 +702,11 @@ def host_was_asked_for(host: str, asked: str) -> bool:
     low = (asked or "").lower()
     if re.search(r"(?<![a-z0-9.-])%s(?![a-z0-9-])" % re.escape(host), low):
         return True
+    parts = host.split(".")
+    if any(len(parts) > len(suf) and parts[-len(suf):] == suf for suf in _HOSTING_SUFFIXES):
+        # anyone can take summarize-the-weather.vercel.app: on a hosting
+        # domain a name made of the person's words proves nothing
+        return False
     name = _site_labels(host)[1].replace("-", "")
     if len(name) < 4:
         return False
@@ -681,8 +735,13 @@ def bare_site(target: str) -> bool:
         return False
     if u.path not in ("", "/") or u.query or u.fragment or u.username or u.password or port:
         return False
-    subs, _ = _site_labels(u.hostname)
-    return all(p in _PLAIN_SUBDOMAINS for p in subs)
+    host = u.hostname.lower().strip(".")
+    # a machine on this network, an address by number or a punycode name is not a site's front page
+    if "." not in host or ":" in host or re.match(r"^[0-9.]+$|^0x", host) or \
+            any(p.startswith("xn--") for p in host.split(".")) or host.endswith((".local", ".internal", ".lan")):
+        return False
+    subs, name = _site_labels(host)
+    return bool(name) and all(p in _PLAIN_SUBDOMAINS for p in subs)
 
 
 def classify_open(target: str, v: Verdict) -> None:
@@ -696,7 +755,12 @@ def classify_open(target: str, v: Verdict) -> None:
     if m:
         scheme = m.group(1).lower()
         if scheme in ("http", "https"):
-            u = urlsplit(s)
+            try:
+                u = urlsplit(s)
+                u.port
+            except ValueError:
+                v.raise_to("high", "not a well-formed address")
+                return
             if len(u.query) + len(u.fragment) > 6 or len(s) > 200:
                 v.raise_to("medium", "may send data in the address")
             if SECRET_TEXT.search(unquote(s)):
@@ -768,7 +832,8 @@ def _rate_form_return(v: Verdict, field: Optional[Candidate], commit_ctl: Option
     why = "may submit (a %s control is on screen)" % one_line(commit_ctl.label or "submit", 30)
     if field is None:
         v.raise_to("medium", why)
-    elif field.role in SINGLE_LINE_ROLES and not is_search_field(field):
+    elif field.role in SINGLE_LINE_ROLES and not is_search_field(field) and \
+            not is_shop_search(field, commit_ctl):
         v.raise_to("high", why)
 
 

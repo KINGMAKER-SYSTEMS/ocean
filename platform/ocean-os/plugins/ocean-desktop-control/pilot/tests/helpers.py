@@ -168,12 +168,17 @@ class Harness(object):
         cfg = Config()
         cfg.state_dir = os.path.join(self.tmp, "state")
         cfg.resume_after_idle_ms = 300
+        cfg.resume_after_move_ms = 120
         cfg.medium_review_ms = 400
         cfg.high_review_ms = 1500
         cfg.model_timeout_s = 3.0
         cfg.model_total_timeout_s = 10.0
         cfg.mode = "ax"
         cfg.auto_context_s = 0
+        cfg.place_search = False     # tests never walk the real home folder
+        cfg.place_index = False
+        cfg.goto_panel_wait_ms = 300
+        cfg.goto_field_wait_ms = 10
         for k, v in cfg_over.items():
             setattr(cfg, k, v)
         self.cfg = cfg

@@ -319,6 +319,34 @@ enum SelfTest {
         check(FolderPolicy.commonParent(["/a/x", "/b/y", "/c/z"]) == nil, "search results from many folders give no folder")
         check(FolderPolicy.commonParent(["/Volumes", "/Applications"]) == nil, "items at the top level give no folder")
         check(FolderPolicy.commonParent(["/Users/sam/Bench/sub/../a.txt", "/Users/sam/Bench//b.txt"]) == "/Users/sam/Bench", "paths are standardised first")
+        // which window to read: a sheet in front is the thing to read, Finder's desktop is not
+        check(!WindowPolicy.passOver(focusedRole: "AXWindow", hasFocused: true), "a focused window is read")
+        check(!WindowPolicy.passOver(focusedRole: "AXSheet", hasFocused: true), "a Save sheet in front is read, not the window behind it")
+        check(!WindowPolicy.passOver(focusedRole: "AXSystemDialog", hasFocused: true), "a system dialog in front is read")
+        check(WindowPolicy.passOver(focusedRole: "AXScrollArea", hasFocused: true), "Finder's desktop is passed over for a real window")
+        check(WindowPolicy.passOver(focusedRole: nil, hasFocused: false), "no focused window: take one from the list")
+        check(!WindowPolicy.passOver(focusedRole: nil, hasFocused: true), "a focused window whose role cannot be read is left alone")
+        // Finder's path bar: the one thing an empty folder's window says about where it is
+        let bar = ["/", "/Users", "/Users/sam", "/Users/sam/scratch", "/Users/sam/scratch/Bench"]
+        check(FolderPolicy.isChain(bar), "a path bar walks down one branch")
+        check(!FolderPolicy.isChain(["/Users/sam/Bench/a.txt", "/Users/sam/Bench/b.txt"]), "a folder's items are not a path bar")
+        check(!FolderPolicy.isChain(["/Users", "/Users/sam/scratch"]), "a skipped level is not a path bar")
+        check(!FolderPolicy.isChain([]), "nothing is not a path bar")
+        check(FolderPolicy.commonParent(bar) == nil, "the old rule could not place an empty folder from its path bar")
+        check(FolderPolicy.folder(pathBar: bar, title: "Bench", items: []) == "/Users/sam/scratch/Bench", "empty folder: the path bar gives it")
+        check(FolderPolicy.folder(pathBar: bar + ["/Users/sam/scratch/Bench/a.txt"], title: "Bench", lastIsFolder: false,
+                                  items: ["/Users/sam/scratch/Bench/a.txt"]) == "/Users/sam/scratch/Bench", "a selected file ends the bar; the title names the folder")
+        check(FolderPolicy.folder(pathBar: bar + ["/Users/sam/scratch/Bench/Old"], title: "Bench", items: []) == "/Users/sam/scratch/Bench",
+              "a selected subfolder ends the bar; the title still names the window's folder")
+        check(FolderPolicy.folder(pathBar: ["/", "/Users", "/Users/sam", "/Users/sam/Bench", "/Users/sam/Bench/Bench"], title: "Bench", items: [])
+              == "/Users/sam/Bench/Bench", "two folders of one name: the deepest is the window's")
+        check(FolderPolicy.folder(pathBar: ["/", "/Users", "/Users/sam", "/Users/sam/Documents"], names: ["Macintosh HD", "Users", "sam", "Dokumente"],
+                                  title: "Dokumente", items: []) == "/Users/sam/Documents", "a localised name matches the title")
+        check(FolderPolicy.folder(pathBar: bar, title: "Something else", items: []) == "/Users/sam/scratch/Bench", "no title match: the last folder")
+        check(FolderPolicy.folder(pathBar: bar + ["/Users/sam/scratch/Bench/a.txt"], title: nil, lastIsFolder: false, items: [])
+              == "/Users/sam/scratch/Bench", "no title: a file at the end means its parent")
+        check(FolderPolicy.folder(pathBar: [], title: "Bench", items: ["/Users/sam/Bench/a.txt", "/Users/sam/Bench/b.txt"]) == "/Users/sam/Bench", "no bar: the items' folder")
+        check(FolderPolicy.folder(pathBar: [], title: "Bench", items: []) == nil, "no bar and no items: unknown")
 
         let home = "/Users/sam"
         check(OpenPolicy.launchRefusal(resolved: "/Applications/TextEdit.app", alreadyRunning: false, home: home) == nil, "launch from /Applications allowed")

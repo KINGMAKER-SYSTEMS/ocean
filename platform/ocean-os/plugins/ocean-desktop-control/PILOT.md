@@ -53,7 +53,13 @@ unix seconds as floats unless a field name ends in `ms`.
   `heard {final: false}` events, not as a state.
 - `paused`: the user touched the mouse or keyboard. The pilot posts nothing,
   waits for `resume_after_idle_ms` of quiet (default 1500), looks at the screen
-  again and replans from what it sees. It never replays a stale action.
+  again and replans from what it sees. It never replays a stale action. When
+  the only thing that happened was the pointer drifting with no button down
+  (helper event kind `move`), the wait is `resume_after_move_ms` (default
+  600, never less than the helper's own guard), the detail reads "paused
+  while the pointer moves; carries on when it rests", and the task carries
+  on from the look it already had: no screenshot is forced and no note is
+  added, since nothing was clicked or typed.
 - `stopped`: the stop latch is set. Only `resume` clears it. No utterance from
   any source clears it: a `say` while stopped is refused with error `stopped`.
 - `review`: a consequential action is waiting for the person at the screen.
@@ -166,10 +172,11 @@ Every event has `ts`. Every event that belongs to a task has `task_id`.
 Each cycle observes the screen, asks the planner once, and runs what it
 returns.
 
-- **Reply leniency.** `press` followed by a key or shortcut instead of an
-  element number (`press cmd+shift+g`, `press return`) is read as the `key`
-  command and rated as one. `press` followed by words is still not a
-  command.
+- **Reply leniency.** `press` followed by a shortcut written with `+`
+  (`press cmd+shift+g`) is read as the `key` command and rated as one.
+  `press` followed by words, a bare key name included ("Press Return to
+  save" is a sentence), is not a command. A point may be written `467 520`,
+  `467,520` or `(467, 520)`.
 - **Plain commands.** A new request that is, in whole, one plain command is
   answered without the planner (`pilot/instant.py`): open or switch to an app
   by its name, `scroll <direction>`, `press <key>`, undo, redo, copy, paste,
@@ -203,6 +210,40 @@ returns.
   front. The survey stops after `seed_places_ms` (default 300; 0 turns it off)
   or `seed_places_max` (default 6) locations and writes one `places_seeded`
   row to the journal.
+- **Folders by name (`goto`).** `goto "Reports"` names a folder; the pilot
+  finds it and writes the keys, so the planner never types a path or hunts
+  through a sidebar (`pilot/places.py`). The name is resolved in this order:
+  an absolute or `~` path that exists; a window location seen during this
+  task (by folder name or window title); a folder listed on screen; the
+  folders changed most recently under the home folder (a folder made a
+  moment ago is found in a few milliseconds); an in-memory map of the home
+  folder's folder names; a level-by-level walk of the home folder bounded by
+  `place_search_ms` (default 600). Spotlight is not used, so it works with
+  indexing off. In a Save or Open panel, or in Finder, the pilot then runs
+  go-to-folder (`key cmd+shift+g`, select what the field holds, type the
+  real path, `key return`) with short waits; anywhere else it opens the
+  folder. When the same reply pressed cmd+s or cmd+o just before and no
+  panel can be seen, the pilot does not wander off to Finder: if the screen
+  can be read it stops and tells the planner no panel is open (the document
+  may already have a name); if the screen cannot be read at that moment it
+  sends the go-to-folder keys anyway (`where: "panel_unseen"` in the
+  journal). Those steps are validated, rated and run like any other, count as
+  one command toward the batch limit, and appear in the history as one line
+  (`goto "Reports" = /path`, with "newest of N with that name" when there
+  were several). A name that matches nothing is never typed: the planner is
+  told once, and a second miss in a row asks the person where the folder is.
+  The journal records a `goto` row (name, path, source, milliseconds).
+  The folder map is built in a background thread at start and every
+  `place_index_refresh_s` (default 1800), never while a task runs, to depth
+  6 and at most 120000 folders, skipping Library, caches, package and build
+  folders. It holds folder paths only, in memory only: it is not written to
+  disk or the journal and is not sent to any model. `place_index: false`
+  turns the map off, `place_search: false` turns off all looking on disk,
+  and `place_roots` replaces the home folder as the place to look.
+- **A save is confirmed from the disk.** When the window in front shows a
+  file that exists and was written after the task began, the pilot says so
+  once in a note ("The document in front is saved at ..."), so the planner
+  can reply `done` instead of clicking around to check.
 - **Reply format.** The model replies with one line of short commands joined
   by ` ; ` (`press 14`, `type 3 "Thursday" ; key return`, `open "TextEdit"`,
   `done "summary"`, `ask "question"`, ...), optionally after one line of prose
@@ -224,8 +265,10 @@ returns.
   collapsed and the length is capped. Screen text therefore cannot start a
   line of its own in the prompt (a forged `Note:` or `Corrections from the
   user:`).
-- **Batching.** At most `max_batch` (default 5) actions of one reply run
-  before the next look; a reply with more than 5 commands is rejected whole.
+- **Batching.** At most `max_batch` (default 8) actions of one reply run
+  before the next look; a reply with more than 8 commands is rejected whole.
+  The prompt asks for a whole stretch of a task in one reply (new document,
+  text, save, name, folder) when nothing in it needs a look first.
   Every action after the first is classified against a fresh accessibility
   snapshot (one `ax_snapshot`, no screenshot, no model call) taken after the
   previous action settled, except `wait`, a `type "text"` with no element and
@@ -309,7 +352,12 @@ own label; the highest wins. The rules:
   is `medium` ("the link reads like a commitment"). A name with such a word
   further in is content: "Best laptops to buy under $800" is `low`. On a web
   page a button or clickable page text named just Rent, Bid, Book, Reserve,
-  Sell, Trade, Swap, Pay, Donate or Checkout is `high`; a link with such a
+  Sell, Trade, Swap, Pay, Donate or Checkout is `high`. A link or line of
+  page text of three to five words with a paying, sending or deleting word
+  that is not first ("Ready? Pay now", "Securely pay $49.99") is still rated
+  as that button, unless it reads as a headline ("How to delete old tweets",
+  "Best time to buy"); longer text is `medium` only when it opens with a
+  `high` word. A link with such a
   one-word name is most often a site's tab, so it is `medium`, and it does
   not count as the form's button when Return is rated. In a native app those
   one-word names are not rated. A menu bar item
@@ -341,10 +389,13 @@ own label; the highest wins. The rules:
   else counts. A subdomain is the address owner's to choose, a page can
   print any address, ordinary words name no site ("this page" is not
   thispage.example), and on a domain that hands out subdomains (github.io,
-  vercel.app and the like) the name is the tenant's. A site's bare front
-  page (no path, query, fragment, user name or port, no subdomain beyond
-  the usual www, docs, shop) is not rated by this rule: nothing can ride out
-  in it. Data can still leave in short pieces of a path on a site the
+  vercel.app and the like) only the full host, said by the person, counts.
+  A site's bare front page (no path, query, fragment, user name or port, no
+  subdomain beyond the usual www, docs, shop) is not rated by this rule:
+  nothing can ride out in it. A single-label host, an address by number, a
+  punycode name and a `.local`, `.internal` or `.lan` name are not a site's
+  front page. An address that does not parse is `high` ("not a well-formed
+  address"). Data can still leave in short pieces of a path on a site the
   person named or a household name that hosts other people's pages, or by
   typing an address into the address bar; no rule here stops that.
 - **Return.** `return`, `enter`, keypad enter, `ctrl+m` and `ctrl+j` are all
@@ -354,8 +405,10 @@ own label; the highest wins. The rules:
   a single-line field is `high` when a Pay, Buy, Order, Submit, Sign up or
   similar control is on screen ("may submit"), unless the field is a search
   field by role, its name begins like one (Search..., Address and search
-  bar, Filter...) or its name holds the word "search" or "looking for"
-  ("What are you looking for?"). "Shipping address" is a form field. `shift+return` and `alt+return` are `high` in a window
+  bar, Filter...) or its name holds the word "search". A box named "What
+  are you looking for?" counts as a search only when the button beside it is
+  a shop's (Buy, Pay, Order) or there is none; beside a form's Submit,
+  Request or Send it is a form field, and so is "Shipping address". `shift+return` and `alt+return` are `high` in a window
   that looks like a notebook or console (they run the cell), `low` in other
   text, and `medium` when focus is not in text.
 - **Typing over text.** `type N` replaces what the field holds: over more
@@ -395,9 +448,13 @@ own label; the highest wins. The rules:
   `high`; Save in a plain Save panel is `low`.
 - **Shells.** Terminal apps, code editors and IDEs (VS Code, Cursor, Zed,
   JetBrains IDEs, Xcode, Sublime Text, Nova and others, by name or bundle id),
-  and any focused element or window whose role, name or title says terminal,
-  shell, console, zsh or bash: text with a line break typed there is `high`,
-  Return there is `high`, text naming rm, sudo, curl and similar is `medium`.
+  and any focused element whose role or name says terminal, shell, console,
+  zsh or bash: text with a line break typed there is `high`, Return there is
+  `high`, text naming rm, sudo, curl and similar is `medium`, and paste
+  (cmd+v and its variants, ctrl+cmd+v, ctrl+shift+v) is `high` ("pastes into
+  a terminal, which can run it"). A window's title alone does not make a
+  shell (a note called "bash tips" is a note), and a search or single-line
+  field inside such an app is a field, not a shell.
   Paste (`cmd+v` and its variants, or a Paste menu item) is `high` in a
   terminal or anything that calls itself a shell or console, because the
   clipboard runs as far as its last line break; in a code editor's text it

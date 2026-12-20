@@ -4,7 +4,7 @@
 
 Prototype for consent-bound desktop automation on macOS (issue #466): an Ocean agent hands a goal to a local desktop assistant and follows its progress through permission-gated plugin tools. The assistant plans each step with a local model and acts through the accessibility tree, with the person at the screen able to interrupt, stop, and answer every consequential action.
 
-Status: a prototype. It has not passed a live run against real apps, it has been loaded only into a throwaway, isolated instance of the daemon with a stand-in desktop (tools found through `search_tools`, each call held at the permission gate), never into a running daemon, and CI does not build or test it. Everything below is verified only by the unit tests and stand-ins listed under Verification.
+Status: a prototype. One real-app task of the 22 in `bench/tasks/real.json` has passed live (below); the other 21 have not been run live. It has been loaded only into a throwaway, isolated instance of the daemon with a stand-in desktop (tools found through `search_tools`, each call held at the permission gate), never into a running daemon, and CI does not build or test it. Apart from that one task, everything below is verified only by the unit tests and stand-ins listed under Verification.
 
 ## Ownership
 
@@ -58,7 +58,9 @@ Verified: the plugin against a fake pilot that follows PILOT.md (and its older s
 
 Read-only against the real helper on this Mac (2026-12-20, nothing posted, nothing drawn): `hello` reports Accessibility, Screen Recording, event posting and event listening granted; a Finder snapshot by pid returned 26 elements, 15 with a file path, and the window's folder from its items, in a median 12 ms round trip; a plain command (`pilot/instant.py`) went from request to a validated, rated action in a median 30 ms including the look at the screen. Those are decision times, not the time to a posted event.
 
-Not verified: a live run of the pilot and `deskd` against real apps (the one attempt, before the location memory, failed its task), whether Finder list rows report `AXURL` on this macOS (desktop icons do), the helper's on-screen review-card checks (`--visible-review`, written, not run), loading by a running Ocean daemon, any CI build, and whether a copied `bin/deskd` keeps its macOS permission grants.
+Live against real apps on this Mac (2026-12-20, local planner on the shared Studio, text only): `textedit-new-note` (write a note in TextEdit and save it by name into a folder shown in another window) passed its two checks four runs in a row, with no review card, in 14.6, 50.8, 23.1 and 17.9 s. Model replies were 7.4 to 34.9 s of that (4 or 5 replies a run, first word 0.8 to 4.7 s as the Studio's load changed); everything else was about 7 s. Two attempts earlier the same night failed: the first could not tell where the folder was (fixed by reading Finder's path bar and by `goto`), the second because a helper change stopped a Save sheet from being read (fixed by `WindowPolicy`; a probe on the real sheet then read 119 elements in about 40 ms). Four passes of one task is not a benchmark result.
+
+Not verified: the other 21 real-app tasks live, any comparison with another assistant, vision or voice live, whether Finder list rows report `AXURL` on this macOS (desktop icons do), reading a Finder window's folder when its path bar is hidden and the folder is empty (the disk lookup by name is the fallback), the helper's on-screen review-card checks (`--visible-review`, written, not run), loading by a running Ocean daemon, any CI build, and whether a copied `bin/deskd` keeps its macOS permission grants.
 
 ## Native helper
 

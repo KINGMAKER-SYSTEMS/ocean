@@ -288,6 +288,24 @@ enum SystemPromptPolicy {
     }
 }
 
+// MARK: - Which window to read
+
+enum WindowPolicy {
+    /// What an app can name as its focused window and mean it: a window, or
+    /// something that sits in front of one. A Save sheet is the thing to read.
+    static let windowLike: Set<String> = ["AXWindow", "AXSheet", "AXDrawer", "AXPopover", "AXSystemDialog"]
+
+    /// True when the app's focused "window" should be passed over for a real
+    /// window from its list: there is none, or it is no window at all
+    /// (Finder names its desktop, a scroll area). A role that could not be
+    /// read is left alone.
+    static func passOver(focusedRole: String?, hasFocused: Bool) -> Bool {
+        if !hasFocused { return true }
+        guard let r = focusedRole else { return false }
+        return !windowLike.contains(r)
+    }
+}
+
 // MARK: - Where a window is (location memory)
 
 enum FolderPolicy {
@@ -309,6 +327,46 @@ enum FolderPolicy {
         guard n >= minItems, let best = counts.max(by: { $0.value < $1.value }) else { return nil }
         guard Double(best.value) / Double(n) >= share, best.key != "/" else { return nil }
         return best.key
+    }
+
+    /// Whether `paths`, in order, walk down one branch: each the parent of
+    /// the next. That is what Finder's path bar holds, and never what a
+    /// folder's own items look like.
+    static func isChain(_ paths: [String]) -> Bool {
+        guard !paths.isEmpty else { return false }
+        let std = paths.map { OpenPolicy.lexicalStandardize($0) }
+        for i in 1..<std.count {
+            let parent = std[i - 1] == "/" ? "/" : std[i - 1] + "/"
+            guard std[i].hasPrefix(parent), std[i] != std[i - 1],
+                  !std[i].dropFirst(parent.count).contains("/") else { return false }
+        }
+        return true
+    }
+
+    /// The folder a Finder window shows, from its path bar when it has one.
+    /// The bar ends at the window's folder, or at the item selected in it;
+    /// the window's title is the folder's name, so the deepest entry with
+    /// that name is the folder. `names` are the entries as Finder shows them
+    /// (a localised or extension-less name can differ from the path's last
+    /// part); `lastIsFolder` says whether the last entry is a directory.
+    /// Without a title match: the last entry when it is a folder, else its
+    /// parent. No bar: the folder the items share.
+    static func folder(pathBar: [String], names: [String] = [], title: String?, lastIsFolder: Bool = true,
+                       items: [String]) -> String? {
+        let bar = pathBar.map { OpenPolicy.lexicalStandardize($0) }
+        if isChain(bar) {
+            if let t = title?.lowercased(), !t.isEmpty {
+                for i in stride(from: bar.count - 1, through: 0, by: -1) {
+                    let last = (bar[i] as NSString).lastPathComponent.lowercased()
+                    let shown = i < names.count ? names[i].lowercased() : ""
+                    if last == t || shown == t { return bar[i] }
+                }
+            }
+            if lastIsFolder { return bar[bar.count - 1] }
+            return bar.count >= 2 ? bar[bar.count - 2] : nil
+        }
+        let inBar = Set(bar)
+        return commonParent(items.filter { !inBar.contains(OpenPolicy.lexicalStandardize($0)) })
     }
 }
 
