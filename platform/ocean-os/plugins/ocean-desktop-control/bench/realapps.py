@@ -263,6 +263,7 @@ class RealAppSession:
         self.before = set()
         self.safari_before = []
         self.opened = []
+        self.unsaved_before = {}   # bundle id -> titles of its windows with no file behind them, before the task
         self.notes = []
 
     def setup(self):
@@ -283,6 +284,12 @@ class RealAppSession:
             subprocess.run(["/usr/bin/open", "-a", app, str(self.bench / rel), "--args", "-ApplePersistenceIgnoreState", "YES"], check=False)
             self.opened.append(app)
         time.sleep(1.5)
+        for app in self.task.get("apps", []):
+            b = BUNDLES.get(app)
+            if b and b in self.before and app not in ("Finder", "Safari"):
+                wins = kit("ax-windows", b, benchkit=self.benchkit)
+                if "windows" in wins:
+                    self.unsaved_before[b] = {w.get("title") or "" for w in wins["windows"] if not w.get("document")}
         return manifest
 
     def teardown(self, keep=False):
@@ -311,6 +318,15 @@ class RealAppSession:
                     continue
                 else:
                     r = kit("ax-close", b, "--document-prefix", prefix, "--discard", benchkit=self.benchkit)
+                    # unsaved windows the task made in an app that was already running (a new
+                    # "Untitled" document): closed without saving, but only ones that were not
+                    # there before the task, so the person's own unsaved work is never touched
+                    had = self.unsaved_before.get(b)
+                    if had is not None:
+                        for w in kit("ax-windows", b, benchkit=self.benchkit).get("windows", []):
+                            t = w.get("title") or ""
+                            if t and not w.get("document") and t not in had:
+                                kit("ax-close", b, "--title", t, "--discard", benchkit=self.benchkit)
                 if r.get("error"):
                     self.notes.append(f"could not close {app} windows ({r['error']}); close them by hand")
         if not keep and self.run_dir.exists():
