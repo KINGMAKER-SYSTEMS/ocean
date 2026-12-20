@@ -89,6 +89,14 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   credential and stores a valid optional label as a backup account. ChatGPT
   plan OAuth does not accept backup labels; reject invalid requests before
   starting the browser flow.
+- While a turn runs, Enter steers it through `POST /v1/agent/sessions/{id}/steer`
+  and Alt+Enter or Tab queues a follow-up. An accepted steer adds a pending
+  `↳ steering: <text>` line keyed by the daemon's `steer_id`. When steering is
+  unavailable (older daemon, no open turn, full inbox, transport failure) the
+  text joins the follow-up queue, or runs at once if the turn already ended. A
+  refused or oversized steer goes back to the composer. Results for a session
+  or binding generation the view no longer holds are dropped. Verify with
+  `cargo test --locked -p ocean-tui steer`.
 - Text Ocean writes into the transcript itself (`/help`, `/beam`, an
   unknown-command hint, a send-failure notice) is `Turn::Notice`. It renders
   like assistant text but is not a model reply: `/copy` skips it and streamed
@@ -158,6 +166,10 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   picker is discarded. Rows are sanitized `title`, `short_cwd`, and age,
   title first. The overlay title adds `all` and/or `recent` when show-all
   or a global fallback is active, and an empty fallback does not claim
+  a session. `latest_interactive` classifies through
+  `ocean_core::is_interactive_session` with `Session.user_messages`
+  (legacy `None` records need 2+ real user messages; any cwd under
+  `*/factory/worktrees/*` is headless regardless of client type).
   the sessions are missing from this workspace. A non-empty session list
   with no filter hits shows `no matching sessions`.
 - No test in this crate mutates `OCEAN_CONFIG_DIR`, `XDG_CONFIG_HOME`, `HOME`
@@ -238,11 +250,11 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   `⟠` graph, `⊟` terminal,
   `◨` files; toggle semantics via `App::press`, hit rects filled by
   `draw_status` using DISPLAY width, never `chars().count()`), then the status
-  segments from `shell/status.rs`: model · branch · health · error · activity
-  · processed tokens/rate. Layout order and survival are SEPARATE: on overflow,
-  segments drop by rank (processed tokens/rate, then activity, then branch;
-  health/error outlive extras; the
-  model never drops). Do not resurrect key legends, counters, or branding.
+  segments from `shell/status.rs`: model · branch · health · error · recording ·
+  activity · processed tokens/rate. Layout order and survival are SEPARATE: on
+  overflow, segments drop by rank (processed tokens/rate, then activity, then
+  branch; health/error/recording outlive extras; the model never drops). Do not
+  resurrect key legends, counters, or branding.
 - Mouse text selection is pane-scoped (2026-07-11, owner-directed): Down arms
   only inside a content pane (sessions/tree/center/terminal — never title,
   status, breadcrumb, or splitters); the drag head clamps into that pane; the
@@ -452,8 +464,10 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   audio when the cap is hit and rejecting too-short/empty/near-silent captures
   with `"didn't catch that"`); other
   platforms fail visibly without audio build dependencies. The live RMS history
-  replaces the prompt box with a btop-style meter, while the draft/cursor remain
-  untouched. `/v1/voice/stt` returns one final transcript, so word-by-word paint
+  replaces the prompt box with a btop-style meter while the footer shows a
+  compact `REC M:SS` timer and level bar (switching to amber with a countdown
+  within 10s of the capture cap in both the composer meter and footer), while
+  the draft/cursor remain untouched. `/v1/voice/stt` returns one final transcript, so word-by-word paint
   is a generation-tagged insertion animation, not invented interim STT; Esc,
   quit, late results, and dropped handles cancel safely, and dictation never
   auto-submits.
@@ -636,6 +650,7 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   attachment MIME, and model ranking and preload names): `cargo test --locked -p ocean-tui app_helpers_`.
 - Room URL path-segment guards and encoding: `cargo test --locked -p ocean-tui --bin ocean-tui shell::client::tests::room_url_`.
 - Component event POST client helper and confirm payload contract: `cargo test -p ocean-tui component_event`.
+- Confirm choice dispatch posts `/v1/component/event` and reports the daemon result: `cargo test --locked -p ocean-tui confirm_dispatch`.
 - SSE readers in `shell/client.rs` frame on raw bytes and decode only complete
   frames, preserving UTF-8 characters split across network chunks.
 - Daemon health/autostart policy: `cargo test --locked -p ocean-tui --bin ocean-tui shell::daemon_boot::tests`.

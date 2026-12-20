@@ -1014,6 +1014,34 @@ mod tests {
     }
 
     #[test]
+    fn with_retention_clamps_to_the_documented_bounds() {
+        let state = tempfile::tempdir().unwrap();
+        let open = || DurableArtifacts::new(state.path(), "s1").unwrap();
+        assert_eq!(
+            open().with_retention(0).retention,
+            std::time::Duration::from_secs(MIN_DURABLE_RETENTION_SECS)
+        );
+        assert_eq!(
+            open().with_retention(u64::MAX).retention,
+            std::time::Duration::from_secs(MAX_DURABLE_RETENTION_SECS)
+        );
+        let in_range = 3600;
+        assert!(MIN_DURABLE_RETENTION_SECS < in_range && in_range < MAX_DURABLE_RETENTION_SECS);
+        assert_eq!(
+            open().with_retention(in_range).retention,
+            std::time::Duration::from_secs(in_range)
+        );
+    }
+
+    #[test]
+    fn is_durable_reflects_attached_durable_state() {
+        let state = tempfile::tempdir().unwrap();
+        assert!(!ArtifactStore::new(8, 4).is_durable());
+        let durable = ArtifactStore::new(8, 4).with_durable(state.path(), "s1");
+        assert!(durable.is_durable());
+    }
+
+    #[test]
     fn mixed_bytes_recover_and_evict_with_exact_accounting() {
         let state = tempfile::tempdir().unwrap();
         let mut store = ArtifactStore::new(8, 4).with_durable(state.path(), "binary");
@@ -1194,6 +1222,38 @@ mod tests {
         assert_eq!(a.text(), Some("hello world"));
         assert_eq!(a.created_seq, 1);
         assert_eq!(s.len(), 1);
+    }
+
+    #[test]
+    fn put_capture_refuses_bytes_over_total_budget_without_storing() {
+        let mut store = ArtifactStore::new(3, 1);
+
+        assert!(store.put_capture("read", vec![0, 1, 2, 3]).is_none());
+        assert_eq!(store.len(), 0);
+        assert_eq!(store.total_bytes(), 0);
+    }
+
+    #[test]
+    fn put_capture_refuses_zero_entry_budget() {
+        let mut store = ArtifactStore::new(4, 0);
+
+        assert!(store.put_capture("read", vec![0xff]).is_none());
+        assert_eq!(store.len(), 0);
+    }
+
+    #[test]
+    fn put_capture_preserves_exact_bytes_and_is_evictable() {
+        let mut store = ArtifactStore::new(4, 2);
+        let bytes = vec![0, 0xff, 0x80, b'\n'];
+
+        let id = store
+            .put_capture("read", bytes.clone())
+            .expect("capture fits");
+        assert_eq!(store.get(&id).unwrap().bytes, bytes);
+        assert!(!store.is_pinned(&id));
+
+        store.put_bytes("read", vec![1, 2, 3, 4]);
+        assert!(store.get(&id).is_none(), "capture is evictable");
     }
 
     #[test]

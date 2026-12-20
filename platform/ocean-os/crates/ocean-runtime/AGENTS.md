@@ -257,8 +257,13 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 
 ## Verification
 
+- Run `cargo test -p ocean-runtime context_checkpoint::` for repeated compaction, tool-result boundaries, checkpoints and rewinds.
+
+- Run `cargo test -p ocean-runtime error::tests` for HTTP status propagation and the max-turn and timeout messages.
+
 - Run `cargo test -p ocean-runtime resource_uri` for scheme parsing, kind lookup,
-  token validation errors and per-kind path limits.
+  token validation errors, per-kind path limits, and exact byte recovery for
+  valid UTF-8, invalid UTF-8, and empty resources.
 
 - Issue #518: disk reads stream the opened file to EOF with bounded preview and
   capture memory, so 1-based line windows can advance beyond the old byte
@@ -321,6 +326,9 @@ No child boundaries defined within `ocean-runtime/` at this time.
 
 ## PR completion note
 
+- Artifact capture unit coverage (#1933) directly verifies total-byte and zero-entry budget refusals leave the store empty, and that fitting non-UTF-8 captures retain exact bytes and publish unpinned for later eviction. Validate with `cargo test --locked -p ocean-runtime --lib artifacts::tests`.
+
+- Issue #1911: `ReadTool::for_cwd_with_snapshots` directly records a file snapshot and emits its hashline tag, while `with_resources` directly clears a prior artifact binding and retains the explicit registry. Validation: `cargo test --locked -p ocean-runtime --lib tools::read::tests`.
 - Web-fetch helper unit tests (#1473) pin accepted and malformed arXiv IDs and single-pass HTML entity decoding. Verify with `cargo test -p ocean-runtime web_fetch`.
 - Tool-limit fallback previews back up to a UTF-8 character boundary before truncation; regression: `tool_limit_fallback_preview_truncates_on_a_char_boundary`.
 - EditTool guards are pinned by tempfile tests in `tests/tools_smoke.rs`: identical old/new (with and without `replace_all=true`), absent match, and ambiguous repeated match all reject with their exact diagnostic and leave file bytes unchanged; `replace_all=true` replaces every occurrence and reports the correct count.
@@ -334,3 +342,5 @@ No child boundaries defined within `ocean-runtime/` at this time.
 - PR #355 review fix: preflight no longer evicts recovery inputs after four staged versions. Seven-section original/intermediate-tag regression and isolated fork/bounded-session coverage pass. Agent: ocean-codex (Ocean openai-codex/gpt-6.1-sol). Validation: `cargo test -p ocean-runtime --test hashline_wiring --locked` and `cargo test -p ocean-hashline --locked`. Canonical ledger receipt deferred to root task scratch under factory working-copy-only restrictions.
 
 - Issue #345 / PR #346 (correction to the #269 and #266 notes above): the offshore path assertion those notes excluded is repaired. `resolve_dest_pins_the_cwd_contract` in `src/tools/offshore/git.rs` expected `/work/repo` although joining `.` returns the equivalent spelling `/work/repo/.`; only the expected spelling changed. Production path resolution, session binding, permission and execution behavior are unchanged, so the `--skip tools::offshore::git::tests::resolve_dest_pins_the_cwd_contract` filter is no longer needed and the earlier "still hits" / "reproduces" statements describe those historical runs, not the current tree. Agent: ocean-glm (Ocean glm/glm-5.4) on the PR #346 review repair (2026-12-03). Validation: `cargo test --locked -p ocean-runtime --lib tools::offshore::` — 29 passed; unfiltered `cargo test --locked -p ocean-runtime` — 166 lib tests plus every integration binary passed with no failures.
+
+- Issue #1809: `src/types.rs` unit tests now pin the `ToolExecutionResult::plain` contract directly — `has_provider_projection()` false, `provider_content()` and `recovery_artifact_id()` `None`, `result()` borrowing the exact raw `AgentToolResult` and `into_result()` returning it unchanged — and `tool_def(&dyn AgentTool)` copying the tool's name, description and JSON-Schema parameters verbatim through a minimal `EchoTool` fixture. No projection is constructed (it would need an artifact lease); no production code changed. Agent: glm-rt (claude sonnet). Validation: rustfmt clean on ocean-runtime; `cargo test --locked -p ocean-runtime --lib types::tests` — 10 passed, 0 failed; package-scoped `cargo clippy --locked -p ocean-runtime --tests` reports no diagnostics in `types.rs` (remaining warnings are pre-existing in other files).

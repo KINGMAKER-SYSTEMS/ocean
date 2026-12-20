@@ -41,7 +41,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use super::{
     action::{Action, HealthSource, LoginTarget, Nav, SurfaceTarget},
     client::{
-        catalog_thinking_level, DaemonClient, LocalState, ModelEntry, ModelPullStatus,
+        catalog_thinking_level, DaemonClient, LocalState, ModelEntry, ModelPullStatus, SteerError,
         TurnSubmitError,
     },
     component::Component,
@@ -63,7 +63,7 @@ use super::{
     herdr::Reporter as HerdrReporter,
     kitty, restart,
     resume::Reporter as ResumeReporter,
-    status::{self, StatusData, Tone},
+    status::{self, RecordingStatus, StatusData, Tone},
     theme::{self, g},
     tui,
 };
@@ -2271,6 +2271,14 @@ impl App {
                 .find(|entry| crate::shell::client::model_routes_match(&entry.id, id))
                 .map_or(id, |entry| entry.label.as_str())
         });
+        let recording = self
+            .chat
+            .dictation_recording_state()
+            .map(|(elapsed, level)| RecordingStatus {
+                elapsed_secs: elapsed.as_secs(),
+                level,
+                max_secs: dictation::max_capture_secs(),
+            });
         StatusData {
             model,
             health: self.health.effective(),
@@ -2279,6 +2287,7 @@ impl App {
             git: Some(&self.git_status),
             tok_per_s: self.chat.tok_per_s(),
             provider_footprint: self.chat.provider_footprint(),
+            recording,
         }
     }
 
@@ -3559,6 +3568,48 @@ impl App {
                     self.submit_turn(*submission_id, prompt.clone(), intent);
                 }
             }
+            Action::Steer { text } => match self.session_id {
+                Some(session_id) => {
+                    let client = self.client.clone();
+                    let tx = self.actions_tx.clone();
+                    let binding_generation = self.session_binding_generation;
+                    let text = text.clone();
+                    tokio::spawn(async move {
+                        let result = client.steer_session(&session_id.to_string(), &text).await;
+                        let _ = tx.send(Action::SteerFinished {
+                            session_id,
+                            binding_generation,
+                            text,
+                            result,
+                        });
+                    });
+                }
+                // The first turn is still minting its session, so there is no
+                // open turn the daemon could steer yet: run it next instead.
+                None => {
+                    let (status, submit) = self
+                        .chat
+                        .apply_steer_result(text.clone(), &Err(SteerError::NoActiveTurn));
+                    self.set_notice(status);
+                    follow_up = submit;
+                }
+            },
+            Action::SteerFinished {
+                session_id,
+                binding_generation,
+                text,
+                result,
+            } => {
+                // A steer for a session this view no longer binds must not
+                // touch the current transcript, queue, or composer.
+                if self.session_id == Some(*session_id)
+                    && self.session_binding_generation == *binding_generation
+                {
+                    let (status, submit) = self.chat.apply_steer_result(text.clone(), result);
+                    self.set_notice(status);
+                    follow_up = submit;
+                }
+            }
             Action::OpenFile(path) => {
                 self.editor.open(path.clone());
                 self.center = Center::Editor;
@@ -4548,6 +4599,40 @@ impl App {
                         let _ = tx.send(Action::Error(format!("decision: {e}")));
                     }
                 });
+            }
+            Action::ComponentConfirm {
+                component_id,
+                confirmed,
+            } => {
+                let component_id = component_id.clone();
+                let confirmed = *confirmed;
+                if let Some(session_id) = self.session_id {
+                    let client = self.client.clone();
+                    let tx = self.actions_tx.clone();
+                    tokio::spawn(async move {
+                        let result = client
+                            .post_confirm_event(session_id, &component_id, confirmed)
+                            .await;
+                        let _ = tx.send(Action::ComponentConfirmResult {
+                            component_id,
+                            confirmed,
+                            result,
+                        });
+                    });
+                } else {
+                    let err = "no bound session";
+                    self.set_notice(errfmt::humanize(&format!("confirm: {err}")));
+                    let _ = self.actions_tx.send(Action::ComponentConfirmResult {
+                        component_id,
+                        confirmed,
+                        result: Err(err.to_string()),
+                    });
+                }
+            }
+            Action::ComponentConfirmResult {
+                result: Err(err), ..
+            } => {
+                self.set_notice(errfmt::humanize(&format!("confirm: {err}")));
             }
             _ => {}
         }
@@ -11242,6 +11327,7 @@ mod tests {
             worktree: "main".into(),
             branch: Some("main".into()),
             client_type: None,
+            user_messages: 2,
             mtime: index as u64,
             path: root.join("session.json"),
         }
@@ -13545,6 +13631,57 @@ mod tests {
     }
 
     #[test]
+    fn footer_shows_rec_during_active_recording_and_clears_on_stop_or_cancel() {
+        let mut app = offline_app();
+        app.dispatch(Action::SetModel("kimi-k3".into()));
+
+        let render_footer = |app: &mut App| -> String {
+            let backend = ratatui::backend::TestBackend::new(100, 1);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal
+                .draw(|frame| app.draw_status(frame, Rect::new(0, 0, 100, 1)))
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            (0..100).map(|x| buf[(x, 0)].symbol()).collect()
+        };
+
+        assert!(app.status_data().recording.is_none());
+        assert!(!render_footer(&mut app).contains("REC"));
+
+        // Starting (opening mic) does not show REC yet.
+        app.chat.update(&Action::DictationStart {
+            id: 1,
+            toggle: true,
+        });
+        assert!(app.status_data().recording.is_none());
+        assert!(!render_footer(&mut app).contains("REC"));
+
+        // Active recording populates StatusData.recording and renders REC in the footer.
+        app.chat.update(&Action::DictationCaptureStarted { id: 1 });
+        app.chat
+            .update(&Action::DictationLevel { id: 1, level: 0.65 });
+        assert!(app.status_data().recording.is_some());
+        let footer = render_footer(&mut app);
+        assert!(footer.contains("REC 0:"), "footer={footer:?}");
+
+        // Stopping (transcribing) clears the footer REC indicator.
+        app.chat.update(&Action::DictationStop { id: 1 });
+        assert!(app.status_data().recording.is_none());
+        assert!(!render_footer(&mut app).contains("REC"));
+
+        // Cancelling an active recording also clears the footer REC indicator.
+        app.chat.update(&Action::DictationStart {
+            id: 2,
+            toggle: false,
+        });
+        app.chat.update(&Action::DictationCaptureStarted { id: 2 });
+        assert!(render_footer(&mut app).contains("REC 0:"));
+        app.chat.update(&Action::DictationCancel { id: 2 });
+        assert!(app.status_data().recording.is_none());
+        assert!(!render_footer(&mut app).contains("REC"));
+    }
+
+    #[test]
     fn model_selection_updates_status_and_authority_immediately() {
         let mut app = offline_app();
         // `/model <id>` — before any TurnStarted names a model.
@@ -14278,6 +14415,67 @@ mod tests {
             Some("openai-codex/gpt-5.6-sol")
         );
         app.abort_model_config_task();
+    }
+
+    #[tokio::test]
+    async fn steer_before_session_bind_falls_back_to_queue() {
+        let mut app = offline_app();
+        app.chat.seed_pending_submission_for_test(1);
+        assert!(app.session_id.is_none());
+        app.dispatch(Action::Steer {
+            text: "focus on tests".into(),
+        });
+        assert_eq!(app.status, "steer unavailable · queued for after the turn");
+        assert!(app.chat.is_busy());
+    }
+
+    #[tokio::test]
+    async fn steer_finished_applies_only_to_the_bound_session_generation() {
+        let mut app = offline_app();
+        app.chat.seed_pending_submission_for_test(1);
+        let bound = AgentSessionId::new_v4();
+        app.session_id = Some(bound);
+        let generation = app.session_binding_generation;
+
+        app.dispatch(Action::SteerFinished {
+            session_id: AgentSessionId::new_v4(),
+            binding_generation: generation,
+            text: "other session".into(),
+            result: Ok("st-1".into()),
+        });
+        assert!(
+            app.status.is_empty(),
+            "stale steer touched status: {}",
+            app.status
+        );
+
+        app.dispatch(Action::SteerFinished {
+            session_id: bound,
+            binding_generation: generation.wrapping_add(1),
+            text: "old binding".into(),
+            result: Err(SteerError::Full),
+        });
+        assert!(
+            app.status.is_empty(),
+            "stale steer touched status: {}",
+            app.status
+        );
+
+        app.dispatch(Action::SteerFinished {
+            session_id: bound,
+            binding_generation: generation,
+            text: "focus".into(),
+            result: Ok("st-2".into()),
+        });
+        assert_eq!(app.status, "steering sent");
+
+        app.dispatch(Action::SteerFinished {
+            session_id: bound,
+            binding_generation: generation,
+            text: "focus again".into(),
+            result: Err(SteerError::Unsupported),
+        });
+        assert_eq!(app.status, "steer unavailable · queued for after the turn");
     }
 
     #[tokio::test]
@@ -15411,6 +15609,184 @@ mod tests {
                 .expect("mode listed in PERMISSION_OPTIONS");
             assert_eq!(permission_mode_label(mode), option.1);
             assert_eq!(PERMISSION_OPTIONS[permission_mode_index(mode)].0, mode);
+        }
+    }
+
+    async fn read_json_request(socket: &mut tokio::net::TcpStream) -> (String, serde_json::Value) {
+        use tokio::io::AsyncReadExt;
+
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut chunk))
+                .await
+                .expect("timed out reading confirm request")
+                .expect("read confirm request");
+            assert!(n > 0, "eof before confirm request completed");
+            bytes.extend_from_slice(&chunk[..n]);
+            let Some(boundary) = bytes.windows(4).position(|window| window == b"\r\n\r\n") else {
+                continue;
+            };
+            let headers = String::from_utf8_lossy(&bytes[..boundary]);
+            let length: usize = headers
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|value| value.trim().parse().expect("content-length"))
+                })
+                .unwrap_or(0);
+            if bytes.len() < boundary + 4 + length {
+                continue;
+            }
+            let request_line = headers.lines().next().unwrap_or_default().to_string();
+            let body = serde_json::from_slice(&bytes[boundary + 4..boundary + 4 + length])
+                .expect("confirm request json");
+            return (request_line, body);
+        }
+    }
+
+    fn http_json(status_line: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    async fn recv_confirm(app: &mut App) -> Action {
+        tokio::time::timeout(Duration::from_secs(2), app.actions_rx.recv())
+            .await
+            .expect("timed out waiting for ComponentConfirmResult")
+            .expect("actions channel open")
+    }
+
+    #[tokio::test]
+    async fn confirm_dispatch_posts_component_event_and_yields_ok() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind confirm server");
+        let address = listener.local_addr().expect("confirm server address");
+        let session_id = AgentSessionId(uuid::Uuid::from_u128(0x1744));
+        let component_id = "cmp-confirm-1".to_string();
+        let confirmed = true;
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept confirm");
+            let captured = read_json_request(&mut socket).await;
+            let body = r#"{"status":"delivered"}"#;
+            socket
+                .write_all(http_json("200 OK", body).as_bytes())
+                .await
+                .expect("write 200");
+            captured
+        });
+
+        let mut app = offline_app();
+        app.session_id = Some(session_id);
+        app.client = DaemonClient::new(&format!("http://{address}")).expect("client");
+        app.dispatch(Action::ComponentConfirm {
+            component_id: component_id.clone(),
+            confirmed,
+        });
+
+        let (request_line, body) = server.await.expect("confirm server finished");
+        assert_eq!(request_line, "POST /v1/component/event HTTP/1.1");
+        assert_eq!(
+            body,
+            crate::shell::client::confirm_component_event_body(
+                session_id,
+                &component_id,
+                confirmed
+            )
+        );
+
+        match recv_confirm(&mut app).await {
+            Action::ComponentConfirmResult {
+                component_id: id,
+                confirmed: got,
+                result,
+            } => {
+                assert_eq!(id, component_id);
+                assert_eq!(got, confirmed);
+                assert_eq!(result, Ok(()));
+            }
+            other => panic!("expected ComponentConfirmResult, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn confirm_dispatch_http_500_yields_err_and_notice() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind confirm error server");
+        let address = listener.local_addr().expect("confirm error server address");
+        let session_id = AgentSessionId(uuid::Uuid::from_u128(0x1744_0500));
+        let response_body = serde_json::json!({ "error": "registry lock poisoned" }).to_string();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept confirm");
+            let _ = read_json_request(&mut socket).await;
+            socket
+                .write_all(http_json("500 Internal Server Error", &response_body).as_bytes())
+                .await
+                .expect("write 500");
+        });
+
+        let mut app = offline_app();
+        app.session_id = Some(session_id);
+        app.client = DaemonClient::new(&format!("http://{address}")).expect("client");
+        app.dispatch(Action::ComponentConfirm {
+            component_id: "cmp-confirm-500".into(),
+            confirmed: false,
+        });
+        server.await.expect("confirm error server finished");
+
+        let action = recv_confirm(&mut app).await;
+        match &action {
+            Action::ComponentConfirmResult {
+                result: Err(err), ..
+            } => {
+                assert!(err.contains("500"), "{err}");
+            }
+            other => panic!("expected Err ComponentConfirmResult, got {other:?}"),
+        }
+        app.dispatch(action);
+        assert!(
+            app.status.contains("confirm:"),
+            "status missing confirm prefix: {}",
+            app.status
+        );
+        assert!(
+            app.status.contains("500"),
+            "status missing 500: {}",
+            app.status
+        );
+    }
+
+    #[tokio::test]
+    async fn confirm_dispatch_without_session_reports_no_bound_session() {
+        let mut app = offline_app();
+        assert!(app.session_id.is_none());
+        app.dispatch(Action::ComponentConfirm {
+            component_id: "cmp-unbound".into(),
+            confirmed: true,
+        });
+        assert!(
+            app.status.contains("confirm: no bound session"),
+            "{}",
+            app.status
+        );
+        match app.actions_rx.try_recv() {
+            Ok(Action::ComponentConfirmResult {
+                result: Err(err), ..
+            }) => {
+                assert!(err.contains("no bound session"), "{err}");
+            }
+            other => panic!("expected Err on actions_rx, got {other:?}"),
         }
     }
 }

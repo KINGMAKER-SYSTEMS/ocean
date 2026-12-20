@@ -27,3 +27,31 @@ impl BrowserError {
         !matches!(self, BrowserError::Launch(_))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_is_fatal() {
+        assert!(!BrowserError::Launch("chrome missing".into()).retryable());
+    }
+
+    #[test]
+    fn transient_variants_are_retryable() {
+        assert!(BrowserError::NoPage.retryable());
+        assert!(BrowserError::Navigation("net error".into()).retryable());
+        assert!(BrowserError::Cdp("target closed".into()).retryable());
+        assert!(BrowserError::ElementNotFound("button".into()).retryable());
+        assert!(BrowserError::Timeout("30s elapsed".into()).retryable());
+    }
+
+    #[test]
+    fn display_strings() {
+        assert_eq!(
+            BrowserError::Launch("no binary".into()).to_string(),
+            "chrome could not be launched: no binary"
+        );
+        assert_eq!(BrowserError::NoPage.to_string(), "no active page/tab");
+    }
+}
