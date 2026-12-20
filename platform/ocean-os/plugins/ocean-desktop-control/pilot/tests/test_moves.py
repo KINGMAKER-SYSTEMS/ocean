@@ -798,6 +798,12 @@ class ByName(unittest.TestCase):
                          [{"do": "right_click", "name": "Copy", "role": "menuitem"}])
         self.assertEqual(parse_reply('type "Subject" "Hello"')[1], [{"do": "type", "name": "Subject", "text": "Hello"}])
         self.assertEqual(parse_reply('press 14')[1], [{"do": "press", "target": 14}])
+        # the form the action history prints, which planners copy back
+        self.assertEqual(parse_reply('press [13] "4" ; press [10] "Multiply"')[1],
+                         [{"do": "press", "name": "4"}, {"do": "press", "name": "Multiply"}])
+        self.assertEqual(parse_reply('press [13]')[1], [{"do": "press", "target": 13}])
+        self.assertEqual(parse_reply('type [24] "Search" "trackpad"')[1], [{"do": "type", "name": "Search", "text": "trackpad"}])
+        self.assertEqual(parse_reply('type [24] "hello"')[1], [{"do": "type", "target": 24, "text": "hello"}])
         for bad in ('press ""', 'press the big "Save" button now', 'press "Save" "Cancel"'):
             with self.assertRaises(InvalidAction):
                 parse_reply(bad)

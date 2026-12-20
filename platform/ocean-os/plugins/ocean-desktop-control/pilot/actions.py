@@ -332,6 +332,14 @@ def _one_command(toks: List[Tuple[str, Any]]) -> Dict[str, Any]:
             args += [("w", m.group(1)), ("w", m.group(2))]
         else:
             args.append(t)
+    if do in _CLICK_KINDS + ("press", "type") and args and args[0][0] == "w" and _BRACKET_NUM.match(args[0][1]):
+        # `press [13] "4"`, the way the action history prints a step: the name
+        # is the target (numbers move, names do not); `press [13]` is press 13
+        quoted = sum(1 for t in args[1:3] if t[0] == "s")
+        if quoted >= (2 if do == "type" else 1):      # type [24] "Search" "text": the field's name, then the text
+            args = args[1:]
+        else:
+            args[0] = ("w", args[0][1][1:-1])
     raw = {"do": do}  # type: Dict[str, Any]
     if args and args[-1][0] == "w" and args[-1][1].lower() in _RISK_MARK:
         raw["risk"] = _RISK_MARK[args.pop()[1].lower()]
@@ -467,6 +475,7 @@ def _one_command(toks: List[Tuple[str, Any]]) -> Dict[str, Any]:
     return raw
 
 
+_BRACKET_NUM = re.compile(r"^\[\d{1,4}\]$")
 _TOOL_HEAD = re.compile(r"^(?:\s*(?:<tool_call>|<function=))+", re.I)
 _TOOL_TAIL = re.compile(r"(?:\s*(?:</?tool_call>|</function>))+\s*$", re.I)
 

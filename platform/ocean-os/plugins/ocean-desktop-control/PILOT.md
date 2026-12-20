@@ -223,6 +223,15 @@ returns.
   named Send still stops for review. Why: numbers shift whenever the list
   changes, and the planner then presses the wrong control; found live in
   Calculator, where digits went to the wrong keys three times running.
+- **By sight.** When a click names something that is not in the element
+  list and a screen-pointing model is configured (`--sight-url`,
+  `--sight-model`, `--sight-family qwen|holo2|guiowl|tars`), the pilot
+  takes a screenshot, asks that model to point at the thing, and clicks
+  there (`pilot/grounders.py` holds each family's prompt and parser). It
+  is a click at a point like any other: looked up with `ax_at`, rated and
+  reviewed. The planner is told it was found by sight. Off unless
+  configured, and never used for a name the list does have. Measured cost
+  on this Mac: about 7 s on a screen the model has not seen.
 - **Asking the app what it can do.** `find "export as pdf"` lists the
   frontmost app's own menu commands that match by meaning, with their
   shortcuts, and touches nothing (`discover.py`: an index of the app's live
