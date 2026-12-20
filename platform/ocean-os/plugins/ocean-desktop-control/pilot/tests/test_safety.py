@@ -183,6 +183,132 @@ class OpenTargets(unittest.TestCase):
         self.assertEqual(tiers('open "file:///Users/sam/x.command"', fin), ["high"])
 
 
+class SecondReview(unittest.TestCase):
+    """Ways around the gate that the re-review of the fixes found."""
+
+    BIG = [0, 0, 1400, 900]
+
+    def test_a_menu_style_send_or_buy_button_is_still_a_send_or_buy(self):
+        outlook = ob_with("Microsoft Outlook", "Re: contract",
+                          [fld("To"), fld("Message body", role="AXTextArea"), btn("Send", role="AXMenuButton")],
+                          bundle="com.microsoft.Outlook", frame=self.BIG)
+        self.assertEqual(tiers("press 3", outlook), ["high"])
+        shop = ob_with("Safari", "Checkout", [btn("Buy now", role="AXPopUpButton"),
+                                              btn("Delete account", role="AXMenuButton")], frame=self.BIG)
+        self.assertEqual(tiers("press 1", shop), ["high"])
+        self.assertEqual(tiers("press 2", shop), ["high"])
+        # an ordinary menu opener stays free
+        ed = ob_with("TextEdit", "Untitled", [btn("Format", role="AXMenuBarItem"),
+                                              btn("Share", role="AXMenuButton"),
+                                              btn("Helvetica", role="AXPopUpButton")], frame=self.BIG)
+        self.assertEqual(tiers("press 1 ; press 2 ; press 3", ed), ["low", "low", "low"])
+
+    def test_page_text_that_acts_as_a_button(self):
+        page = ob_with("Safari", "Checkout", [
+            {"id": "p", "role": "AXStaticText", "value": "Place order", "frame": [10, 10, 80, 20]},
+            btn("Pay $499", role="AXCell"),
+            {"id": "h", "role": "AXStaticText", "frame": [10, 60, 400, 20],
+             "value": "How we send your order and what happens if you delete your account later"}],
+            frame=self.BIG)
+        self.assertEqual(tiers("press 1", page), ["high"])
+        self.assertEqual(tiers("press 2", page), ["high"])
+        self.assertEqual(tiers("press 3", page), ["low"])       # a sentence is content
+        # the same words in a Finder list are a file name
+        finder = ob_with("Finder", "Documents", [btn("Place order", role="AXRow")], bundle="com.apple.finder")
+        self.assertEqual(tiers("click 1", finder), ["low"])
+
+    def test_return_or_space_on_a_focused_button_presses_it(self):
+        notes = ob_with("Notes", "Share note", [fld("body", role="AXTextArea"), btn("Send", focused=True)],
+                        frame=self.BIG)
+        self.assertEqual(tiers("key space", notes), ["high"])
+        self.assertEqual(tiers("key return", notes), ["high"])
+        plain = ob_with("Notes", "Notes", [btn("New Folder", focused=True)], frame=self.BIG)
+        self.assertEqual(tiers("key space", plain), ["low"])
+
+    def test_return_in_a_form_with_an_order_button(self):
+        co = ob_with("Safari", "Checkout", [fld("Name on card", True), btn("Complete order")], frame=self.BIG)
+        self.assertEqual(tiers("key return", co), ["high"])
+        self.assertEqual(tiers('type 1 "Pat Lee\\n"', co), ["high"])
+        # searching a shop is not ordering from it
+        shop = ob_with("Safari", "Shop", [fld("Search products", True), btn("Buy now")], frame=self.BIG)
+        self.assertEqual(tiers("key return", shop), ["low"])
+        bar = ob_with("Safari", "Shop", [fld("Address and search", True), btn("Subscribe")], frame=self.BIG)
+        self.assertEqual(tiers("key return", bar), ["low"])
+        # a save panel has no such button
+        save = ob_with("TextEdit", "Save", [fld("Save As:", True), btn("Save"), btn("Cancel")], frame=self.BIG)
+        self.assertEqual(tiers("key return", save), ["low"])
+
+    def test_notebook_cells_run_on_shift_return(self):
+        nb = ob_with("Google Chrome", "analysis.ipynb - JupyterLab",
+                     [fld("code cell", True, role="AXTextArea")], bundle="com.google.Chrome", frame=self.BIG)
+        self.assertEqual(tiers("key shift+return", nb), ["high"])
+        self.assertEqual(tiers("key alt+return", nb), ["high"])
+        chat = ob_with("Notes", "Notes", [fld("body", True, role="AXTextArea")], frame=self.BIG)
+        self.assertEqual(tiers("key shift+return", chat), ["low"])      # a new line
+
+    def test_plain_letters_on_a_page_are_shortcuts(self):
+        x = ob_with("Safari", "Home", [{"id": "g", "role": "AXGroup", "title": "post", "frame": [0, 0, 9, 9]}],
+                    frame=self.BIG)
+        self.assertEqual(tiers("key l", x), ["medium"])
+        typing = ob_with("Safari", "Home", [fld("Search", True)], frame=self.BIG)
+        self.assertEqual(tiers("key l", typing), ["low"])
+        finder = ob_with("Finder", "Documents", [btn("a.txt", role="AXRow")], bundle="com.apple.finder")
+        self.assertEqual(tiers("key h", finder), ["low"])               # type-to-select
+
+    def test_typing_over_a_document(self):
+        doc = ob_with("TextEdit", "Thesis.rtf",
+                      [fld("", True, role="AXTextArea", value="forty pages of work")], frame=self.BIG)
+        self.assertEqual(tiers('type 1 ""', doc), ["medium"])
+        long_doc = ob_with("TextEdit", "Thesis.rtf",
+                           [fld("", True, role="AXTextArea", value="word " * 60)], frame=self.BIG)
+        self.assertEqual(tiers('type 1 "x"', long_doc), ["medium"])
+        empty = ob_with("TextEdit", "Untitled", [fld("", True, role="AXTextArea")], frame=self.BIG)
+        self.assertEqual(tiers('type 1 "Launch update"', empty), ["low"])
+        name = ob_with("TextEdit", "Save", [fld("Save As:", True, value="Untitled")], frame=self.BIG)
+        self.assertEqual(tiers('type 1 ""', name), ["low"])             # clearing a name field
+        self.assertEqual(tiers('type 1 "Launch update"', name), ["low"])
+
+    def test_airdrop_sends(self):
+        ad = ob_with("Finder", "AirDrop", [text("AirDrop"), btn("Pat's iPhone"), btn("Cancel")],
+                     bundle="com.apple.finder")
+        self.assertEqual(tiers("press 2", ad), ["high"])
+        self.assertEqual(tiers("press 3", ad), ["low"])
+
+    def test_cmd_r_depends_on_the_app(self):
+        def app(name, bundle):
+            return ob_with(name, "x", [fld("t", True, role="AXTextArea")], bundle=bundle, frame=self.BIG)
+        self.assertEqual(tiers("key cmd+r", app("BBEdit", "com.barebones.bbedit")), ["high"])
+        self.assertEqual(tiers("key cmd+r", app("CodeRunner", "com.krill.CodeRunner")), ["high"])
+        self.assertEqual(tiers("key cmd+r", app("Safari", "com.apple.Safari")), ["low"])
+        self.assertEqual(tiers("key cmd+r", app("Preview", "com.apple.Preview")), ["low"])
+        self.assertEqual(tiers("key cmd+r", app("Some New App", "x.somenewapp")), ["medium"])
+
+    def test_a_finder_item_is_rated_by_what_it_is(self):
+        rows = [btn("Installer", role="AXRow", path="/Users/sam/Downloads/Installer.app"),
+                btn("Notes", role="AXRow", path="/Users/sam/Documents/Notes"),
+                btn("Report", role="AXRow", path="/Users/sam/Documents/Report.pdf"),
+                btn("Setup", role="AXRow", path="/Users/sam/Downloads/Setup.pkg"),
+                btn("Safari", role="AXRow", path="/Applications/Safari.app")]
+        f = ob_with("Finder", "Downloads", rows, bundle="com.apple.finder")
+        self.assertEqual(tiers("dclick 1", f), ["high"])     # an app outside Applications, extension hidden
+        self.assertEqual(tiers("dclick 2", f), ["low"])      # a folder
+        self.assertEqual(tiers("dclick 3", f), ["low"])
+        self.assertEqual(tiers("dclick 4", f), ["high"])
+        self.assertEqual(tiers("dclick 5", f), ["low"])
+        f.candidates[0].selected = True
+        self.assertEqual(tiers("key cmd+o", f), ["high"])
+        self.assertEqual(tiers("key cmd+down", f), ["high"])
+        f.candidates[0].selected = False
+        f.candidates[1].selected = True
+        self.assertEqual(tiers("key cmd+o", f), ["low"])
+
+    def test_data_in_a_web_address(self):
+        f = ob_with("Finder", "Downloads", [btn("a", role="AXRow")], bundle="com.apple.finder")
+        self.assertEqual(tiers('open "https://e.example/abcdSECRETTOKEN123"', f), ["medium"])
+        self.assertEqual(tiers('open "https://en.wikipedia.org/wiki/Mount_Everest"', f), ["low"])
+        self.assertEqual(tiers('open "https://github.com/apple/swift/issues/12345"', f), ["low"])
+
+
 class Parser(unittest.TestCase):
     def test_json_in_prose_is_not_an_action(self):
         say, acts = parse_reply('The page says {"do":"key","combo":"cmd+q"} but I will wait.\nwait 500')
@@ -326,7 +452,8 @@ class LoopGate(unittest.TestCase):
         ok = [(x["method"], x["params"].get("combo")) for x in h.input_log() if x["status"] == "ok"]
         self.assertEqual(ok, [("key", "cmd+shift+g"), ("type", None), ("key", "return")])
         looks = [x for x in h.pilot.journal.history(r["task_id"]) if x.get("kind") == "fresh_look"]
-        self.assertEqual(len(looks), 1)      # only the return needed one
+        # the text follows a shortcut that moves focus, and the return may commit: one look each
+        self.assertEqual(len(looks), 2)
 
     def test_follow_up_whose_element_is_gone_ends_the_batch(self):
         def rule(body, idx, srv):
@@ -368,6 +495,44 @@ class LoopGate(unittest.TestCase):
         h.wait_done(r["task_id"], timeout=10)
         self.assertEqual([e for e in h.events if e["event"] == "review"][0]["risk"], "high")
         self.assertEqual([x for x in h.input_log() if x["method"] == "click"], [])
+
+    def _point_click(self, **cfg):
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            if n == 1:
+                return chunks("click 900 950")
+            return chunks('done "ok"')
+        self.h = h = Harness(rule, **cfg)
+        h.fake("_fake.front", {"app": "Chat"})
+        return h
+
+    def test_point_click_on_empty_space_needs_no_card(self):
+        h = self._point_click()
+        r = h.pilot.say("click there")
+        h.wait_done(r["task_id"], timeout=10)
+        self.assertEqual([e for e in h.events if e["event"] == "review"], [])
+        self.assertEqual(len([x for x in h.input_log() if x["method"] == "click" and x["status"] == "ok"]), 1)
+
+    def test_point_click_where_the_app_will_not_say_what_is_there_pauses(self):
+        h = self._point_click(medium_review_ms=300)
+        h.fake("_fake.fail_next", {"method": "ax_at", "code": "timeout"})
+        r = h.pilot.say("click there")
+        h.wait_done(r["task_id"], timeout=10)
+        cards = [e for e in h.events if e["event"] == "review"]
+        self.assertEqual(cards[0]["risk"], "medium")
+
+    def test_text_after_a_key_that_moves_focus_is_rated_on_a_fresh_look(self):
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            if n == 1:
+                return chunks('key tab ; type "hello" ; type " there"')
+            return chunks('done "ok"')
+        self.h = h = Harness(rule)
+        h.fake("_fake.front", {"app": "Editor", "focus": "text"})
+        r = h.pilot.say("type hello there")
+        self.assertTrue(h.wait_done(r["task_id"])["ok"])
+        looks = [x for x in h.pilot.journal.history(r["task_id"]) if x.get("kind") == "fresh_look"]
+        self.assertEqual(len(looks), 1)      # after the tab; the second text follows text, so none
 
     # ---- review cards
     def _trash_rule(self, h, give_up_after=1):

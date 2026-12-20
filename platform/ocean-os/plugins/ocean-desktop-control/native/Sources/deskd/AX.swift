@@ -230,6 +230,34 @@ enum AX {
         return ["name": app?.localizedName ?? NSNull(), "bundle_id": app?.bundleIdentifier ?? NSNull(), "pid": Int(pid)]
     }
 
+    private static let pathRowRoles: Set<String> = ["AXRow", "AXOutlineRow", "AXCell"]
+
+    /// The file path a Finder item stands for: its own AXURL, or for a row
+    /// or cell the AXURL of something directly inside it. `lookups` counts
+    /// attribute reads so one snapshot stays bounded.
+    static func filePath(of el: AXUIElement, role: String?, lookups: inout Int) -> String? {
+        func url(_ e: AXUIElement) -> String? {
+            lookups += 1
+            guard let v = attr(e, "AXURL") else { return nil }
+            if let u = v as? URL { return u.isFileURL ? u.path : nil }
+            if let s = v as? String, let u = URL(string: s), u.isFileURL { return u.path }
+            return nil
+        }
+        if let p = url(el) { return p }
+        guard let role = role, pathRowRoles.contains(role) else { return nil }
+        lookups += 1
+        guard let kids = attr(el, kAXChildrenAttribute) as? [AnyObject] else { return nil }
+        for k in kids.prefix(4) {
+            guard let e = axElement(k) else { continue }
+            if let p = url(e) { return p }
+            lookups += 1
+            if let grand = attr(e, kAXChildrenAttribute) as? [AnyObject] {
+                for g in grand.prefix(3) { if let ge = axElement(g), let p = url(ge) { return p } }
+            }
+        }
+        return nil
+    }
+
     /// File paths of the first few items shown in a window (AXURL on Finder's
     /// icons and rows). Bounded: at most 250 elements and 80 ms.
     static func itemPaths(in window: AXUIElement, limit: Int = 12) -> [String] {
@@ -415,6 +443,10 @@ enum AX {
         }
         let screens = Screens.bounds()
         var visited = 0
+        // Finder's items say which file they are (AXURL); the pilot rates
+        // opening one by what it really is, not by the name shown.
+        let isFinder = NSRunningApplication(processIdentifier: appPid)?.bundleIdentifier == "com.apple.finder"
+        var pathLookups = 0
         // Breadth-first so top-level structure survives the node cap.
         var queue: [Node] = roots.map { Node(el: $0, parentId: nil, depth: 0) }
         var head = 0
@@ -442,7 +474,10 @@ enum AX {
                 let acts = actions(n.el)
                 if !interactiveOnly || isInteractive(r, acts) || isRoot {
                     let id = AXRegistry.shared.add(n.el, client: client)
-                    let e = element(id, n.el, parent: n.parentId, raw: r, actions: acts)
+                    var e = element(id, n.el, parent: n.parentId, raw: r, actions: acts)
+                    if isFinder, pathLookups < 300, let p = filePath(of: n.el, role: r.role, lookups: &pathLookups) {
+                        e["path"] = p   // the file or folder this Finder item stands for
+                    }
                     w.lock.lock()
                     if !w.abandoned { w.elements.append(e) }
                     w.lock.unlock()
@@ -464,6 +499,10 @@ enum AX {
         let x = try p.reqDouble("x"), y = try p.reqDouble("y")
         var hit: AXUIElement?
         let err = AXUIElementCopyElementAtPosition(systemWide, Float(x), Float(y), &hit)
+        if err == .cannotComplete || err == .failure {
+            // The app under the point did not answer: unknown, which is not the same as empty.
+            throw WireError("timeout", "the app at (\(Int(x)), \(Int(y))) did not answer")
+        }
         guard err == .success, var el = hit else { throw WireError("not_found", "no element at (\(Int(x)), \(Int(y)))") }
         if pidOf(el) == getpid() {
             throw WireError("not_found", "only deskd's overlay is at that point")

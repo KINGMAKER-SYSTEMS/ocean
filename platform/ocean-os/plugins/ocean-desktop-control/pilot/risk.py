@@ -31,7 +31,8 @@ HIGH_LABEL = [
         r"destroy", r"remove permanently", r"shred"])),
     ("pays, buys, orders or transfers", _rx([
         r"pay", r"payment", r"payments", r"paying", r"pay now", r"buy", r"buy now", r"purchase",
-        r"purchases", r"(?<!sort )order", r"place order", r"order now", r"checkout", r"check out",
+        r"purchases", r"(?:place|complete|submit|confirm|finish)(?: your| my| the)? order", r"order now",
+        r"checkout", r"check out",
         r"transfer", r"donate", r"subscribe", r"confirm payment", r"book now", r"rent now",
         r"place bid", r"redeem"])),
     ("grants a permission", _rx([
@@ -63,6 +64,33 @@ DIALOG_MEDIUM = ("overwrites or replaces", _rx([r"replace"]))
 # Controls that only open a menu of further choices: what is chosen from the
 # menu is rated, not the opening of it ("Format", "Share", "File").
 MENU_OPENERS = frozenset(["AXMenuBarItem", "AXMenuButton", "AXPopUpButton"])
+# Browsers: a page can make anything clickable and bind any key.
+BROWSER_NAMES = frozenset(["safari", "chrome", "chromium", "firefox", "edge", "arc", "brave", "opera",
+                           "vivaldi", "orion", "duckduckgo", "zen", "dia", "comet"])
+BROWSER_BUNDLES = ("com.apple.safari", "com.google.chrome", "org.chromium.", "org.mozilla.",
+                   "com.microsoft.edgemac", "company.thebrowser.", "com.brave.", "com.operasoftware.",
+                   "com.vivaldi.", "com.kagi.", "com.duckduckgo.")
+# Content that a web page can make clickable.
+WEB_CONTENT_ROLES = frozenset(["AXStaticText", "AXCell", "AXHeading", "AXImage", "AXGroup", "AXUnknown"])
+# A window that runs what is written in it when Return is pressed with a modifier.
+NOTEBOOK_HINTS = re.compile(r"(\.ipynb|jupyter|colab|notebook|kaggle|databricks|observable|replit|"
+                            r"(?<![a-z])repl(?![a-z])|playground|codepen|console)", re.I)
+# A control that commits to a purchase, an order or a form.
+COMMIT_CONTROL = _rx([r"pay", r"pay now", r"buy", r"buy now", r"purchase",
+                      r"(?:place|complete|submit|confirm|finish)(?: your| my| the)? order", r"order now", r"checkout", r"check out", r"transfer", r"donate",
+                      r"subscribe", r"book now", r"rent now", r"place bid", r"redeem", r"submit",
+                      r"sign up", r"create account", r"register", r"delete account"])
+SEARCH_FIELD = _rx([r"search", r"address", r"url", r"find", r"filter", r"go to", r"where"])
+SINGLE_LINE_ROLES = frozenset(["AXTextField", "AXSearchField", "AXComboBox"])
+# Apps where cmd+r is harmless: reload, rotate, reply, show ruler, refresh.
+CMD_R_OK = frozenset(["finder", "preview", "photos", "mail", "calendar", "textedit", "pages", "numbers",
+                      "keynote", "notes", "music", "maps", "reminders", "messages", "books", "podcasts",
+                      "news", "stocks", "weather", "contacts", "freeform"])
+CMD_R_OK_PHRASES = ("system settings", "system preferences", "app store")
+# Apps (beyond the code editors) where cmd+r runs what is open.
+RUN_APPS = ("bbedit", "coderunner", "textmate", "rstudio", "matlab", "playgrounds", "runjs",
+            "smultron", "codeedit", "processing", "arduino", "godot", "unity")
+AIRDROP = re.compile(r"airdrop", re.I)
 # Mail apps, where cmd+shift+d sends the message being written.
 MAIL_APPS = ("mail", "outlook", "spark", "airmail", "mimestream", "canary", "superhuman",
              "thunderbird", "postbox", "hey")
@@ -185,7 +213,7 @@ SAFE_COMBOS = _combos(
     "cmd+.", "ctrl+cmd+space", "cmd+shift+3", "cmd+shift+4", "cmd+shift+5", "cmd+alt+d",
     # ordinary in most apps; the apps where they send or run something are
     # handled before this list is consulted (APP_SHORTCUTS below)
-    "cmd+r", "cmd+d", "cmd+e", "cmd+shift+d", "cmd+shift+e",
+    "cmd+d", "cmd+e", "cmd+shift+d", "cmd+shift+e",
 )
 
 
@@ -203,14 +231,12 @@ def is_return_combo(combo: str) -> bool:
 
 def is_nav_combo(combo: str) -> bool:
     """Moves the selection or the caret and nothing else: arrows, tab,
-    escape, home/end/page keys, and plain letters or digits without cmd or
-    ctrl (for type-to-select)."""
+    escape, home/end/page keys, without cmd or ctrl. A plain letter or digit
+    is not one: a page or an app can bind it to anything."""
     key, mods = _combo_parts(combo)
     if mods & {"cmd", "ctrl"}:
         return False
-    if key in NAV_KEYS:
-        return True
-    return len(key) == 1 and key.isalnum()
+    return key in NAV_KEYS
 
 
 # Send (and send again) in mail apps.
@@ -285,7 +311,9 @@ def send_control(ob: Optional[Observation]) -> Optional[Candidate]:
     if ob is None:
         return None
     for c in ob.candidates:
-        if c.role in SEND_CONTROL_ROLES and c.enabled and c.label and SEND_CONTROL.search(c.label):
+        # a control's name is short; a link whose title merely mentions sending is an article
+        if c.role in SEND_CONTROL_ROLES and c.enabled and c.label and SEND_CONTROL.search(c.label) and \
+                len(c.label.split()) <= 4:
             return c
     return None
 
@@ -336,6 +364,101 @@ def _rate_text(v: Verdict, text: str, why: str) -> None:
         for reason, rx in MEDIUM_LABEL + [DIALOG_MEDIUM]:
             if rx.search(text):
                 v.raise_to("medium", "%s: %s" % (why, reason))
+
+
+def _app_words(ob: Optional[Observation]) -> Tuple[str, str, set]:
+    if ob is None:
+        return "", "", set()
+    name = (ob.app.get("name") or "").strip().lower()
+    bundle = (ob.app.get("bundle_id") or "").strip().lower()
+    return name, bundle, set(re.split(r"[^a-z]+", name))
+
+
+def is_browser(ob: Optional[Observation]) -> bool:
+    name, bundle, words = _app_words(ob)
+    return bool(words & BROWSER_NAMES) or any(bundle.startswith(b) for b in BROWSER_BUNDLES)
+
+
+def is_finder(ob: Optional[Observation]) -> bool:
+    name, bundle, _ = _app_words(ob)
+    return bundle == "com.apple.finder" or name == "finder"
+
+
+def is_notebook(ob: Optional[Observation]) -> bool:
+    if ob is None:
+        return False
+    return bool(NOTEBOOK_HINTS.search("%s %s" % (ob.window.get("title") or "", ob.app.get("name") or "")))
+
+
+def cmd_r_tier(ob: Optional[Observation]) -> Optional[str]:
+    """None (harmless here), "medium" (unknown app) or "high" (runs what is open)."""
+    name, bundle, words = _app_words(ob)
+    if is_code_editor(ob) or any(h in _app_text(ob) for h in SCRIPT_APPS) or \
+            any(h in name or h in bundle for h in RUN_APPS):
+        return "high"
+    if is_terminal(ob):
+        return "medium"
+    if is_browser(ob) or (words & CMD_R_OK) or any(ph in name for ph in CMD_R_OK_PHRASES):
+        return None
+    return "medium"
+
+
+def is_search_field(c: Optional[Candidate]) -> bool:
+    if c is None:
+        return False
+    return c.role == "AXSearchField" or c.subrole == "AXSearchField" or \
+        bool(SEARCH_FIELD.search(c.label or ""))
+
+
+def commit_control(ob: Optional[Observation]) -> Optional[Candidate]:
+    """An enabled Pay / Order / Buy / Submit control on screen, if any."""
+    if ob is None:
+        return None
+    for c in ob.candidates:
+        if c.role in SEND_CONTROL_ROLES or c.role == "AXPopUpButton":
+            lab = c.label or ""
+            if c.enabled and lab and len(lab.split()) <= 5 and \
+                    (COMMIT_CONTROL.search(lab) or WHOLE_LABEL_HIGH.match(lab)):
+                return c
+    return None
+
+
+def airdrop_window(ob: Optional[Observation], dlg: Optional[Dict[str, Any]]) -> bool:
+    if ob is None:
+        return False
+    return bool(AIRDROP.search(ob.window.get("title") or "") or (dlg and AIRDROP.search(dlg.get("text") or "")))
+
+
+def _few_words(lab: str, n: int = 5) -> bool:
+    return 0 < len(re.findall(r"[A-Za-z]+", lab or "")) <= n
+
+
+def _rate_pressed(v: Verdict, do: str, cand: Optional[Candidate], ob: Optional[Observation],
+                  dlg: Optional[Dict[str, Any]]) -> None:
+    """What pressing or clicking `cand` commits to, from its role and name.
+    Also used for Return or Space on a focused button."""
+    lab = _labels(cand)
+    role = cand.role if cand is not None else None
+    if lab and do != "right_click" and role != "AXMenuBarItem":
+        if role in MENU_OPENERS:
+            # opens a menu, but a split Send / Buy button also has a default press
+            _rate_label(v, cand, lab, high_only=True)
+        elif role == "AXLink" or (role in WEB_CONTENT_ROLES and is_browser(ob)):
+            # a link or page text that reads like a button ("Place order", "Pay $499")
+            if _few_words(lab):
+                _rate_label(v, cand, lab)
+        elif role not in CONTENT_ROLES:
+            _rate_label(v, cand, lab)
+            if SHARE_LABEL.search(lab):
+                if dlg and _in_dialog(dlg, cand):
+                    v.raise_to("high", "shares with other people")
+                else:
+                    v.raise_to("medium", "may share with other people")
+        if AIRDROP.search(lab):
+            v.raise_to("medium", "may share with a nearby device")
+    if do != "right_click" and cand is not None and airdrop_window(ob, dlg) and \
+            not CANCEL_LABEL.match(cand.label or "") and not re.match(r"^\s*done\s*$", cand.label or "", re.I):
+        v.raise_to("high", "sends to a nearby device")
 
 
 def is_mail_app(ob: Optional[Observation]) -> bool:
@@ -393,8 +516,14 @@ def classify_open(target: str, v: Verdict) -> None:
         scheme = m.group(1).lower()
         if scheme in ("http", "https"):
             u = urlsplit(s)
-            if len(u.query) + len(u.fragment) > 6:
+            if len(u.query) + len(u.fragment) > 6 or len(s) > 200:
                 v.raise_to("medium", "may send data in the address")
+            if SECRET_TEXT.search(unquote(s)):
+                v.raise_to("high", "the address carries something that looks like a credential")
+            # a long run of mixed letters and digits in the path reads as data, not a page name
+            for seg in re.split(r"[/._~\-]+", unquote(u.path)):
+                if (len(seg) >= 16 and re.search(r"[A-Za-z]", seg) and re.search(r"\d", seg)) or len(seg) >= 48:
+                    v.raise_to("medium", "may send data in the address")
             return
         if scheme == "file":
             path = unquote(urlsplit(s).path or "")
@@ -427,6 +556,34 @@ def _classify_path(p: str, v: Verdict) -> None:
             v.raise_to("high", "opens a file inside an app bundle")
 
 
+def _classify_item(path: str, v: Verdict) -> None:
+    """A Finder item about to be opened, by what it really is."""
+    try:
+        p = normalise_target(path)
+    except ValueError:
+        return
+    before = v.tier
+    _classify_path(p, v)
+    if v.tier == before and re.search(r"\.(py|rb|pl|bash|zsh|csh|prefpane|mobileconfig|saver|wdgt)$", p, re.I):
+        v.raise_to("medium", "opens a script or a settings file")
+
+
+def _rate_form_return(v: Verdict, field: Optional[Candidate], commit_ctl: Optional[Candidate]) -> None:
+    """Return in a form field submits the form when a Pay / Order / Submit
+    control is on screen. A search or address field is not such a form."""
+    if commit_ctl is None:
+        return
+    why = "may submit (a %s control is on screen)" % one_line(commit_ctl.label or "submit", 30)
+    if field is None:
+        v.raise_to("medium", why)
+    elif field.role in SINGLE_LINE_ROLES and not is_search_field(field):
+        v.raise_to("high", why)
+
+
+# Shortcuts that open what is selected in Finder.
+OPEN_COMBOS = _combos("cmd+o", "cmd+down", "cmd+shift+o", "cmd+alt+o")
+
+
 def classify(a, cand: Optional[Candidate], ob: Optional[Observation]) -> Verdict:
     """`a` is an actions.Action; `cand` the grounded element (or None)."""
     v = Verdict()
@@ -443,21 +600,15 @@ def classify(a, cand: Optional[Candidate], ob: Optional[Observation]) -> Verdict
 
     dlg = dialog_of(ob)
     send_ctl = send_control(ob)
+    commit_ctl = commit_control(ob)
 
     if do in ("press", "click", "double_click", "right_click"):
-        lab = _labels(cand)
-        opener = cand is not None and cand.role in MENU_OPENERS
-        if lab and do != "right_click" and not opener and \
-                (cand is None or cand.role not in CONTENT_ROLES):
-            _rate_label(v, cand, lab)
-            if SHARE_LABEL.search(lab):
-                if dlg and _in_dialog(dlg, cand):
-                    v.raise_to("high", "shares with other people")
-                else:
-                    v.raise_to("medium", "may share with other people")
-        if do == "double_click" and cand is not None and cand.role in CONTENT_ROLES and \
-                RISKY_NAME.search(cand.label or ""):
-            v.raise_to("high", "opens a file that installs or runs software")
+        _rate_pressed(v, do, cand, ob, dlg)
+        if do == "double_click" and cand is not None and cand.role in CONTENT_ROLES:
+            if RISKY_NAME.search(cand.label or ""):
+                v.raise_to("high", "opens a file that installs or runs software")
+            if cand.path:
+                _classify_item(cand.path, v)   # what the item really is, whatever name is shown
         if cand is not None and cand.role in SETTING_ROLES and ob is not None and SETTINGS_HINT.search(
                 "%s %s" % (ob.app.get("name") or "", ob.window.get("title") or "")):
             v.raise_to("medium", "changes a setting")
@@ -488,8 +639,16 @@ def classify(a, cand: Optional[Candidate], ob: Optional[Observation]) -> Verdict
                 v.raise_to("high", "sends a message")
             elif send_ctl is not None:
                 v.raise_to("high", "may send (a %s control is on screen)" % (send_ctl.label or "send")[:30])
+            _rate_form_return(v, field, commit_ctl)
             if dlg:
                 _rate_text(v, dlg["text"], "answers a dialog")
+        # `type N` replaces what the field holds
+        if cand is not None and cand.is_text and not cand.secure:
+            held = cand.value if isinstance(cand.value, str) else ""
+            if len(held) > 200 or cand.long_value:
+                v.raise_to("medium", "replaces a long text")
+            elif cand.role == "AXTextArea" and held.strip() and text == "":
+                v.raise_to("medium", "clears a text area")
         if shell and re.search(r"\b(sudo|rm|curl|dd|mkfs|diskutil|chmod|chown)\b", text):
             v.raise_to("medium", "shell command text")
 
@@ -510,6 +669,13 @@ def classify(a, cand: Optional[Candidate], ob: Optional[Observation]) -> Verdict
                 v.raise_to("high", "may send (a %s control is on screen)" % (send_ctl.label or "send")[:30])
             if focused is not None and focused.secure:
                 v.raise_to("high", "touches credentials")
+            _rate_form_return(v, focused, commit_ctl)
+            if not hard and mods & {"shift", "alt"}:
+                # Return with shift or option: a new line in most text, "run" in a notebook
+                if is_notebook(ob):
+                    v.raise_to("high", "runs code")
+                elif focused is None or not focused.is_text:
+                    v.raise_to("medium", "unrecognised shortcut")
         elif hard:
             if key == "delete":
                 if "alt" in mods or "shift" in mods:
@@ -523,14 +689,22 @@ def classify(a, cand: Optional[Candidate], ob: Optional[Observation]) -> Verdict
                     v.raise_to("high", "logs out")
                 else:
                     v.raise_to("medium", "quits an app")
-            if "cmd" in mods and key == "r" and canon == "cmd+r":
-                if is_code_editor(ob) or any(h in _app_text(ob) for h in SCRIPT_APPS):
+            if canon == "cmd+r":
+                t = cmd_r_tier(ob)
+                if t == "high":
                     v.raise_to("high", "runs a script or program")
-                elif is_terminal(ob):
+                elif t == "medium":
                     v.raise_to("medium", "unrecognised shortcut")
+            if is_finder(ob) and canon in OPEN_COMBOS and ob is not None:
+                for c in ob.candidates:
+                    if c.selected:
+                        if c.path:
+                            _classify_item(c.path, v)
+                        elif RISKY_NAME.search(c.label or ""):
+                            v.raise_to("high", "opens a file that installs or runs software")
             if canon in MAIL_SEND_COMBOS and (is_mail_app(ob) or send_ctl is not None):
                 v.raise_to("high", "sends a message")
-            if canon not in SAFE_COMBOS:
+            if canon not in SAFE_COMBOS and canon != "cmd+r":
                 if send_ctl is not None:
                     v.raise_to("high", "may send (a %s control is on screen)" %
                                (send_ctl.label or "send")[:30])
@@ -538,6 +712,13 @@ def classify(a, cand: Optional[Candidate], ob: Optional[Observation]) -> Verdict
             if "cmd" in mods and key == "w" and ob is not None and \
                     EDITED_WINDOW.search(ob.window.get("title") or ""):
                 v.raise_to("medium", "closes a window with unsaved changes")
+        elif not mods and len(key) == 1 and key.isalnum() and is_browser(ob) and \
+                (focused is None or not focused.is_text):
+            v.raise_to("medium", "a page shortcut")
+        # Return or Space on a focused button presses it
+        if (ret or key == "space") and not hard and focused is not None and \
+                (focused.role in BUTTON_ROLES or focused.role in MENU_OPENERS):
+            _rate_pressed(v, "press", focused, ob, dlg)
         if dlg and (ret or key == "space" or ("cmd" in mods and len(key) == 1 and key.isalpha())):
             _rate_text(v, dlg["text"], "answers a dialog")
 
@@ -554,13 +735,13 @@ def classify(a, cand: Optional[Candidate], ob: Optional[Observation]) -> Verdict
     return _model_raise(v, a)
 
 
-def _rate_label(v: Verdict, cand: Optional[Candidate], lab: str) -> None:
+def _rate_label(v: Verdict, cand: Optional[Candidate], lab: str, high_only: bool = False) -> None:
     for reason, rx in HIGH_LABEL:
         if rx.search(lab):
             v.raise_to("high", reason)
     if cand is not None and any(WHOLE_LABEL_HIGH.match(part) for part in (cand.label or "").split(" / ")):
         v.raise_to("high", "pays, buys, orders or installs")
-    if v.tier != "high":
+    if v.tier != "high" and not high_only:
         for reason, rx in MEDIUM_LABEL:
             if rx.search(lab):
                 v.raise_to("medium", reason)

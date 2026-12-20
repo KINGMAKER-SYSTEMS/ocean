@@ -167,6 +167,7 @@ class Pilot(object):
         self._planner_no_images = False
         self._tars_call = False
         self._batch_focus = None
+        self._batch_moved = False
         self.overhead_ms = collections.deque(maxlen=OVERHEAD_KEEP)  # type: Deque[float]
 
     # ------------------------------------------------------------------
@@ -897,6 +898,7 @@ class Pilot(object):
         cur_box = [ob]      # the latest look at the screen in this batch
         guard = self._guard_factory(task, epoch_box)
         self._batch_focus = None
+        self._batch_moved = False
         t_last = t_plan0
         retried = False
         tars_call = self._tars_call
@@ -1165,11 +1167,17 @@ class Pilot(object):
         desc = a.describe(ob)
         # ---- a fresh look for follow-ups
         cur = cur_box[0]
-        if batch > 0 and self._needs_fresh_look(a):
+        bare_type = a.do == "type" and a.target is None and a.point is None
+        if batch > 0 and (self._needs_fresh_look(a) or (bare_type and self._batch_moved)):
             fresh = self._fresh_look(task, ob)
             if isinstance(fresh, str):
                 return fresh
             cur = cur_box[0] = fresh
+            self._batch_moved = False
+            if bare_type and fresh.focused() is not None:
+                self._batch_focus = None   # the fresh look says where focus is now
+        if a.do not in ("type", "wait"):
+            self._batch_moved = True       # a key, a click or an open may move focus
         a_run = a
         if cur is not ob:
             a_run = _reground(a, ob, cur)
@@ -1184,14 +1192,21 @@ class Pilot(object):
             task.notes.append("Could not place %s: %s." % (desc, e))
             return "stop"
         t_ground = (time.monotonic() - t0) * 1000
+        at_failed = False
         risk_cand = g.cand
         if risk_cand is None and a_run.point is not None and a_run.do in POINTER_KINDS and g.x is not None:
+            self._at_failed = False
             risk_cand = self._element_at(g.x, g.y)   # what is really under the point
+            at_failed = self._at_failed
         if a.do == "type" and risk_cand is None and self._batch_focus is not None:
             risk_cand = self._batch_focus   # focus moved earlier in this batch
         v = classify(a_run, risk_cand, cur)
-        secure = bool(risk_cand is not None and risk_cand.secure)
+        if at_failed:
+            v.raise_to("medium", "cannot tell what is under the pointer")
         cf = cur.focused()
+        # a bare `type` goes to whatever holds focus now
+        secure = bool(risk_cand is not None and risk_cand.secure) or \
+            bool(a.do == "type" and a.target is None and a.point is None and cf is not None and cf.secure)
         pub = a.public(ob, secure=secure or (a.do == "type" and cf is not None and cf.secure))
         pub["desc"] = desc if not secure else "type into a secure field [refused]"
         target = None
@@ -1391,8 +1406,9 @@ class Pilot(object):
     def _needs_fresh_look(a: Action) -> bool:
         """A follow-up in a batch is classified against a fresh look unless it
         is `wait`, a bare `type` with no line break in it, or a key that only
-        moves (arrows, tab, escape, home/end/page keys, a plain letter or
-        digit)."""
+        moves (arrows, tab, escape, home/end/page keys). A bare `type` that
+        follows a key, a click or an open in the same reply gets one too
+        (see _act): focus may have moved."""
         if a.do == "wait":
             return False
         if a.do == "type" and a.target is None and a.point is None:
@@ -1427,8 +1443,11 @@ class Pilot(object):
         answers."""
         try:
             r = self.deskd.call("ax_at", {"x": x, "y": y}, timeout=3.0) or {}
-        except DeskdError:
+        except DeskdError as e:
+            # "nothing there" is an answer; an app that will not say is not
+            self._at_failed = getattr(e, "code", "error") != "not_found"
             return None
+        self._at_failed = False
         els = [e for e in (r.get("elements") or []) if isinstance(e, dict)]
         if not els:
             return None

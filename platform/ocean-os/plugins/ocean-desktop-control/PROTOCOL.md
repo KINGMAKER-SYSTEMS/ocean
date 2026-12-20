@@ -132,8 +132,12 @@ These hold no matter what a client asks. A client cannot switch them off.
   `{snapshot_id, app: {name, bundle_id, pid}, window: {title, frame,
   document?} | null, elements: [{id, parent, role, subrole, title, value,
   description, placeholder, frame: [x,y,w,h], enabled, focused, selected,
-  actions: [..], secure}], truncated, ms, timed_out?, unresponsive?,
+  actions: [..], secure, path?}], truncated, ms, timed_out?, unresponsive?,
   blocked_in?, blocked_ms?, system_prompt: {owner} | null}`.
+  - In Finder, an element that stands for a file or folder carries `path`
+    (its `AXURL`, or that of an item directly inside a row or cell), so a
+    client can rate opening it by what it is and not by the name shown. At
+    most 300 such look-ups per snapshot.
   - `system_prompt` is non-null while a macOS system prompt is on screen; the
     snapshot is still taken, but every input method fails with
     `system_prompt` (rule 7).
@@ -164,7 +168,9 @@ These hold no matter what a client asks. A client cannot switch them off.
 - `ax_at {x, y}` → the element at a point, with its ancestors (same shape,
   plus `target`, the id of the hit element). Its ids join the client's current
   snapshot. Fails with `not_found` when only the helper's overlay is there,
-  and with `timeout` when the app does not answer within 2.5 s.
+  and with `timeout` when the app does not answer within 2.5 s or cannot
+  complete the look-up. `not_found` means nothing is there; `timeout` means
+  unknown, and a client must not treat the two alike.
 - `apps {}` → `[{name, bundle_id, pid, frontmost, windows: [{title, frame}]}]`,
   a bare array.
 - `window_at {x, y}` → `{pid, top_window_pid, is_deskd}`: `pid` is the process
@@ -266,7 +272,8 @@ takes focus. Only the review card and the stop control accept clicks.
     or Enter, but only when the card has been visible for at least 600 ms
     and the press is fresh: not auto-repeat, and not a key that was already
     down when the card appeared. A Return within 1000 ms of any other key
-    press is part of what the person is typing and does not approve. A Return / Enter / Escape that is ignored
+    press is part of what the person is typing and does not approve; the
+    person's last input before the card appeared counts for this too. A Return / Enter / Escape that is ignored
     for these reasons does nothing. Return / Enter / Escape with cmd, ctrl,
     option or shift are not review keys.
   - Swallowing. While the card is open, when `review_opened.keys_captured` is

@@ -210,7 +210,9 @@ returns.
   snapshot (one `ax_snapshot`, no screenshot, no model call) taken after the
   previous action settled, except `wait`, a `type "text"` with no element and
   no line break in the text, and a key that only moves (arrows, tab, escape,
-  home/end/page keys, a plain letter or digit without cmd or ctrl). An element
+  home/end/page keys). A `type "text"` with no element does get one when a
+  key, a click or an open came before it in the same reply, since focus may
+  have moved; text that follows text does not. An element
   a follow-up names (`press N`, `click N`, `type N`, `drag N to M`,
   `scroll N`) is found again in the fresh snapshot by identity: same role,
   same name, frame within 6 points on every side. If it is not there exactly
@@ -219,7 +221,9 @@ returns.
   planner must propose it again after a fresh look. A point (`click X Y`) with
   no element of the snapshot under it is resolved with the helper's `ax_at`
   before it is classified (one more helper call), and is classified by what
-  is there.
+  is there. If the helper answers that nothing is there, the click is `low`;
+  if the app does not say (`timeout`), it is `medium` ("cannot tell what is
+  under the pointer").
 - **No progress.** The same action twice in a row with no change on screen
   makes the pilot ask the person what to do. An action chosen 3 times among
   the last 6 gets a note telling the planner to try something else; at 5 the
@@ -269,26 +273,48 @@ own label; the highest wins. The rules:
   menu item, link or similar control. A button whose whole name is Get, Buy,
   Install, Order, Subscribe or Redeem is `high`. The word lists do not apply
   to content (rows, cells, text, fields): selecting a file called "Order
-  form.pdf" is `low`. Nor do they apply to a control that only opens a menu
-  (a menu bar item, menu button or pop-up button such as File, Format or
-  Share): what is then chosen from the menu is rated. Words that only move
+  form.pdf" is `low`. In a browser, page text, a cell or a link of five
+  words or fewer is rated like a button ("Place order", "Pay $499"), because
+  a page can make anything clickable; a sentence is content. A menu bar item
+  is never rated: what is chosen from its menu is. A menu button or pop-up
+  button is rated against the `high` words only (a split Send or Buy button
+  has a default press), so Format, Share or a font pop-up stay `low`.
+  Return or Space on a focused button is rated as a press of that button.
+  Anything pressed in an AirDrop window except Cancel or Done is `high`. Words that only move
   around or open a draft (Forward, Reply All, Format) are not on the lists;
   "Format Disk" is. A plain button named Share is `medium`, and `high` inside
   a dialog. Replace and Replace All are `low` in a find bar (an undoable
   edit) and `medium` in a dialog, where they overwrite a file.
   Double-clicking a row whose name ends in an installer, script or app
-  extension is `high`.
+  extension is `high`. In Finder, where the helper reports the item's real
+  path, double-clicking it or pressing cmd+o / cmd+down on the selection is
+  rated by that path (an app outside the Applications folders or an
+  installer is `high`, a script or settings file `medium`), whatever name is
+  shown; a folder or a document is `low`.
 - **Return.** `return`, `enter`, keypad enter, `ctrl+m` and `ctrl+j` are all
   Return. Return is `high` in a terminal or shell, in a focused message field,
   and whenever an enabled Send, Post or Publish control is on screen.
-  `cmd+return` and `ctrl+return` are `high` ("sends or submits").
+  `cmd+return` and `ctrl+return` are `high` ("sends or submits"). Return in
+  a single-line field is `high` when a Pay, Buy, Order, Submit, Sign up or
+  similar control is on screen ("may submit"), unless the field is a search
+  or address field. `shift+return` and `alt+return` are `high` in a window
+  that looks like a notebook or console (they run the cell), `low` in other
+  text, and `medium` when focus is not in text.
+- **Typing over text.** `type N` replaces what the field holds: over more
+  than 200 characters it is `medium`, and so is clearing a text area that
+  holds anything. Clearing or retyping a short single-line field is `low`.
+- **Plain letters.** A letter or digit pressed in a browser while focus is
+  not in a text field is `medium` ("a page shortcut"): pages bind them to
+  like, archive or delete. Elsewhere it is `low` (type-to-select).
 - **Shortcuts.** cmd/ctrl shortcuts on a safe list are `low`: clipboard, undo
   and redo, select all, find, new, open, save, save as, print dialog, close
   window, tab, window and app switching, navigation and selection by keyboard,
   view and zoom, text formatting, new folder, go to folder, Spotlight,
   minimise, hide, settings and help. Any other combination with cmd or ctrl
   is at least `medium` ("unrecognised shortcut"), and `high` when a Send,
-  Post or Publish control is on screen. Known destructive ones keep their
+  Post or Publish control is on screen. `cmd+r` goes by the app: `low` in a
+  browser, Finder, Preview and the other apps on a short list, `high` where
+  it runs what is open (script and code editors), `medium` anywhere else. Known destructive ones keep their
   tier: cmd+delete `medium`, cmd+alt/shift+delete and cmd+forward delete
   `high`, cmd+q `medium`, cmd+shift+q `high`, cmd+w on an edited window
   `medium`. Some shortcuts depend on the app: cmd+r is `high` in Script

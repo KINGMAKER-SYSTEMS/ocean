@@ -772,7 +772,7 @@ enum Overlay {
             }
         }
         let keyLock = NSLock()
-        var tracker = ReviewKeyTracker(risk: risk, heldAtOpen: held)
+        var tracker = ReviewKeyTracker(risk: risk, heldAtOpen: held, lastInputBeforeOpenMs: inputAtOpen)
         // Gate first, then the swallowing tap, so no Return slips through
         // between the two.
         Safety.shared.reviewKeyGate = { input in

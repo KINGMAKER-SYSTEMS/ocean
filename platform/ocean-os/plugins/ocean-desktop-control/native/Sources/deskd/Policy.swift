@@ -76,10 +76,14 @@ struct ReviewKeyTracker {
     /// the card, and never approves. Escape still denies.
     var keysCaptured: Bool = true
 
-    init(risk: String, heldAtOpen: Set<Int64>, shownAtMs: Double? = nil) {
+    /// `lastInputBeforeOpenMs`: when the person last touched the keyboard or
+    /// mouse before the card appeared, so typing that was already under way
+    /// counts for the typing-quiet rule.
+    init(risk: String, heldAtOpen: Set<Int64>, shownAtMs: Double? = nil, lastInputBeforeOpenMs: Double? = nil) {
         self.risk = risk
         self.heldAtOpen = heldAtOpen
         self.shownAtMs = shownAtMs
+        self.lastOtherKeyDownMs = lastInputBeforeOpenMs
     }
 
     mutating func handle(_ k: ReviewKeyInput, nowMs: Double) -> ReviewKeyOutcome {

@@ -97,7 +97,7 @@ def _clip(s: str, n: int = LABEL_MAX) -> str:
 
 class Candidate(object):
     __slots__ = ("idx", "id", "role", "subrole", "label", "value", "enabled", "focused",
-                 "selected", "secure", "frame", "center", "actions", "long_value", "in_dialog")
+                 "selected", "secure", "frame", "center", "actions", "long_value", "in_dialog", "path")
 
     def __init__(self, idx, el, label=None, long_value=False):
         self.idx = idx
@@ -116,6 +116,9 @@ class Candidate(object):
         self.frame = [float(f[0]), float(f[1]), float(f[2]), float(f[3])]
         self.center = (self.frame[0] + self.frame[2] / 2.0, self.frame[1] + self.frame[3] / 2.0)
         self.actions = list(el.get("actions") or [])
+        # the file or folder a Finder item stands for, when the helper reports it
+        pth = el.get("path")
+        self.path = pth if isinstance(pth, str) and pth.startswith("/") and len(pth) < 2000 else None
 
     @property
     def is_text(self) -> bool:

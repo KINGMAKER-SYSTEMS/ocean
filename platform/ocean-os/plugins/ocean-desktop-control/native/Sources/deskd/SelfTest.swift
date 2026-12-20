@@ -303,6 +303,14 @@ enum SelfTest {
         _ = ty3.handle(down(A), nowMs: 5000)
         check(ty3.handle(down(ESC), nowMs: 5100).decision == "deny", "Escape denies even mid-typing")
 
+        // Typing that was under way when the card appeared counts too.
+        var pre = ReviewKeyTracker(risk: "medium", heldAtOpen: [], shownAtMs: 1000, lastInputBeforeOpenMs: 950)
+        check(pre.handle(down(R), nowMs: 1650).decision == nil, "Return 700 ms after input that preceded the card does not approve")
+        _ = pre.handle(up(R), nowMs: 1700)
+        check(pre.handle(down(R), nowMs: 2000).decision == "allow", "Return a full second after that input approves")
+        var pre2 = ReviewKeyTracker(risk: "medium", heldAtOpen: [], shownAtMs: 1000, lastInputBeforeOpenMs: -1e12)
+        check(pre2.handle(down(R), nowMs: 1700).decision == "allow", "no earlier input: the 600 ms rule alone applies")
+
         // Where a Finder window is, from its items.
         check(FolderPolicy.commonParent([]) == nil, "no items, no folder")
         check(FolderPolicy.commonParent(["/Users/sam/Bench/a.txt", "/Users/sam/Bench/b.txt", "/Users/sam/Bench/Old"]) == "/Users/sam/Bench", "items share a folder")
