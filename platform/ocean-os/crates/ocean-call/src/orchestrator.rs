@@ -343,6 +343,43 @@ mod tests {
     }
 
     #[test]
+    fn mark_replied_starts_wake_cooldown() {
+        let mut marked = session();
+        let mut unmarked = session();
+        let mut sink = CapturingSink::default();
+
+        marked.mark_replied(1_000);
+
+        let during_cooldown = marked.on_segment(
+            TranscriptSegment::final_("marked-during", "hey Ocean status", 2_999),
+            2_999,
+            &mut sink,
+        );
+        let without_mark = unmarked.on_segment(
+            TranscriptSegment::final_("unmarked", "hey Ocean status", 2_999),
+            2_999,
+            &mut sink,
+        );
+        let after_cooldown = marked.on_segment(
+            TranscriptSegment::final_("marked-after", "hey Ocean status", 3_000),
+            3_000,
+            &mut sink,
+        );
+
+        assert_eq!(during_cooldown.active, ActiveOutcome::Silent);
+        assert_eq!(
+            without_mark.active,
+            ActiveOutcome::Answer("status".into()),
+            "the same segment wakes when mark_replied was not called"
+        );
+        assert_eq!(
+            after_cooldown.active,
+            ActiveOutcome::Answer("status".into()),
+            "the orchestrator wakes normally once the cooldown expires"
+        );
+    }
+
+    #[test]
     fn unsummoned_segment_is_silent() {
         let mut s = session();
         let mut sink = CapturingSink::default();
