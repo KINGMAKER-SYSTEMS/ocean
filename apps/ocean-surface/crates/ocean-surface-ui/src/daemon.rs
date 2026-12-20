@@ -2558,6 +2558,12 @@ impl SessionRunState {
 /// project signal is present (owning_project first, else root match).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_group: Option<String>,
     pub id: String,
     pub title: String,
     #[serde(default)]
@@ -12397,6 +12403,9 @@ mod tests {
         let sentinel = SessionSummary {
             id: "sentinel".into(),
             title: "Sentinel".into(),
+            client_type: None,
+            session_kind: None,
+            session_group: None,
             cwd: "/sentinel".into(),
             workspace_root: Some("/sentinel".into()),
             owning_project: None,
