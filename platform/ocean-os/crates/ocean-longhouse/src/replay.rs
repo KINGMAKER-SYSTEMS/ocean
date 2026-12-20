@@ -280,6 +280,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn proposal_ids_is_empty_without_marks() {
+        let rec = Recording {
+            question: "q".into(),
+            reviewers: vec![],
+            marks: vec![],
+        };
+
+        assert_eq!(rec.proposal_ids(), Vec::<Uuid>::new());
+    }
+
+    #[test]
+    fn proposal_ids_deduplicates_in_first_seen_order() {
+        let rec = Recording {
+            question: "q".into(),
+            reviewers: vec![],
+            marks: vec![
+                propose(0, 10, 1),
+                propose(1, 20, 2),
+                propose(2, 11, 1),
+                propose(3, 30, 3),
+                propose(4, 21, 2),
+            ],
+        };
+
+        assert_eq!(rec.proposal_ids(), vec![uid(1), uid(2), uid(3)]);
+    }
+
+    #[test]
+    fn proposal_ids_deduplicates_across_mark_kinds() {
+        let rec = Recording {
+            question: "q".into(),
+            reviewers: vec![],
+            marks: vec![propose(0, 10, 1), endorse(1, 11, 1), inhibit(2, 12, 1)],
+        };
+
+        assert_eq!(rec.proposal_ids(), vec![uid(1)]);
+    }
+
     // A clean climb converges mid-stream, and replay reports when.
     #[test]
     fn replay_reports_convergence_point() {

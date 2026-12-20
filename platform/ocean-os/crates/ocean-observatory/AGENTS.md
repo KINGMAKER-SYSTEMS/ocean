@@ -72,6 +72,8 @@ a schema change must not change them.
 
 ## Verification
 
+- `cargo test -p ocean-observatory binding::` covers single-use bindings,
+  revocation, and expiry during consumption, explicit eviction, and issuance.
 - `cargo test -p ocean-observatory cursor` covers decimal parsing, JSON strings,
   saturating successors, and monotonic validation.
 - `cargo test -p ocean-observatory`
