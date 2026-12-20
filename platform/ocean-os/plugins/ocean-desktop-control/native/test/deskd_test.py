@@ -13,7 +13,10 @@ person's frontmost app), the overlay exclusion check, and foreign-event trace.
 It starts only after 10 s without real user input, aborts the moment real
 input appears, returns the pointer and closes everything.
 
-usage: deskd_test.py --bin DIR [--visible] [--bench] [--results PATH] [--audible]
+--visible-review adds the on-screen review-card checks (N1/N2): Return and
+Escape are posted only while a card is open with its swallowing key tap.
+
+usage: deskd_test.py --bin DIR [--visible] [--visible-review] [--bench] [--results PATH] [--audible]
 """
 import argparse
 import json
@@ -274,8 +277,10 @@ def h_session(d, fx):
     check(h["permissions"]["microphone"] in ("granted", "denied", "unknown"), "microphone status reported without prompting")
     check(len(h["displays"]) >= 1 and any(x["main"] for x in h["displays"]), "hello lists a main display")
     s = d.call("state")
-    for k in ("idle_ms", "stopped", "stop_source", "secure_input", "speaking", "listening", "frontmost"):
+    for k in ("idle_ms", "stopped", "stop_source", "secure_input", "speaking", "listening", "frontmost", "system_prompt"):
         check(k in s, f"state has {k}")
+    sp = s["system_prompt"]
+    check(sp is None or (isinstance(sp, dict) and isinstance(sp.get("owner"), str)), f"state.system_prompt is null or {{owner}} ({sp})")
     check(d.call("configure", {"guard_ms": 10})["guard_ms"] == 250, "guard_ms clamps up to 250")
     check(d.call("configure", {"guard_ms": 99999})["guard_ms"] == 5000, "guard_ms clamps down to 5000")
     check(d.call("configure", {"guard_ms": 700})["guard_ms"] == 700, "guard_ms restored to 700")
@@ -343,6 +348,7 @@ def h_ax(d, fx):
         f2 = [e for e in s2["elements"] if e.get("role") == "AXTextField"]
         check(f2 and f2[0].get("value") == "set by ax", "ax_set_value sets the field")
         expect_error("not_found", lambda: d.call("ax_press", {"id": btn[0]["id"]}), "element id from an older snapshot is rejected")
+    check("system_prompt" in snap, "ax_snapshot reports system_prompt (null or {owner})")
     s = d.call("ax_snapshot", {"pid": fx.pid, "max_nodes": 3})
     check(s["truncated"] and len(s["elements"]) == 3, "max_nodes honoured, truncated reported")
     s = d.call("ax_snapshot", {"pid": fx.pid, "interactive_only": True})
@@ -355,7 +361,41 @@ def h_ax(d, fx):
     cmdfile = os.path.join(WORK, "x.command")
     open(cmdfile, "w").write("#!/bin/sh\necho no\n")
     expect_error("not_permitted", lambda: (wait_idle(d), d.call("open", {"path": cmdfile}))[1], "open refuses .command files")
+    h_open_refusals(d)
     expect_error("not_found", lambda: d.call("activate", {"pid": 999999}), "activate unknown pid")
+
+
+def h_open_refusals(d):
+    """N3: every case here must be refused BEFORE anything is opened. The
+    objects are inert (an app bundle with no executable, a location file
+    pointing at about:blank) so a regression shows an error, not code."""
+    fake = os.path.join(WORK, "Fake.app")
+    os.makedirs(os.path.join(fake, "Contents"), exist_ok=True)
+    open(os.path.join(fake, "Contents", "Info.plist"), "w").write(
+        '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>'
+        '<key>CFBundleIdentifier</key><string>test.deskd.fake</string>'
+        '<key>CFBundlePackageType</key><string>APPL</string></dict></plist>')
+    expect_error("not_permitted", lambda: d.call("open", {"path": fake}), "open refuses an .app outside the application folders")
+    expect_error("not_permitted", lambda: d.call("open", {"path": fake + "/"}), "open refuses it with a trailing slash")
+    expect_error("not_permitted", lambda: d.call("open", {"path": os.path.join(WORK, "Contents", "..", "Fake.app")}), "open refuses it through ..")
+    link = os.path.join(WORK, "Innocent.txt")
+    try:
+        os.symlink(os.path.join(WORK, "x.command"), link)
+    except FileExistsError:
+        pass
+    expect_error("not_permitted", lambda: d.call("open", {"path": link}), "open refuses a .txt symlink to a .command")
+    for ext, body in (("webloc", '<?xml version="1.0"?><plist version="1.0"><dict><key>URL</key><string>about:blank</string></dict></plist>'),
+                      ("inetloc", '<?xml version="1.0"?><plist version="1.0"><dict><key>URL</key><string>about:blank</string></dict></plist>'),
+                      ("url", "[InternetShortcut]\nURL=about:blank\n"),
+                      ("fileloc", '<?xml version="1.0"?><plist version="1.0"><dict><key>URL</key><string>file:///</string></dict></plist>'),
+                      ("shortcut", ""), ("sh", "#!/bin/sh\n"), ("scpt", ""), ("workflow", ""), ("terminal", ""), ("jar", ""),
+                      ("pkg", ""), ("dmg", ""), ("tool", ""), ("applescript", ""), ("action", "")):
+        f = os.path.join(WORK, f"x.{ext}")
+        open(f, "w").write(body)
+        expect_error("not_permitted", lambda: d.call("open", {"path": f}), f"open refuses .{ext}")
+    for name in ("../Evil", "a/b", "x..y", "../TextEdit.app"):
+        expect_error("not_permitted", lambda: d.call("open", {"app": name}), f"open refuses app name {name!r}")
+    expect_error("not_permitted", lambda: d.call("open", {"url": "FILE:///Applications/TextEdit.app"}), "open refuses FILE: urls (any case)")
 
 
 def h_ax_hang(d, fx):
@@ -801,6 +841,7 @@ def visible_batch(d, n=10):
         v.call("overlay.decide", {"decision": "deny"})
         th.join(3)
         check(res.get("r", {}).get("decision") == "deny" and res["r"]["via"] == "api", "review card resolved by overlay.decide")
+        check("user_active" in res.get("r", {}), "overlay.review result carries user_active")
         v.call("overlay.clear")
         v.call("overlay.status", {"state": "idle"})
     except UserPresent as e:
@@ -824,6 +865,133 @@ def visible_batch(d, n=10):
             pass
         m["seconds_on_screen"] = round(time.time() - t_start, 1)
         print(f"  visible batch on screen for {m['seconds_on_screen']} s")
+    return m, True
+
+
+def visible_review_batch(d):
+    """N1 / N2 on screen: review card key rules and the busy-timeout rule.
+
+    Keys are posted ONLY while a card is open AND review_opened reported
+    keys_captured (the swallowing review tap is installed), so Return and
+    Escape never reach the person's frontmost app. The one exception is the
+    key-up of the Return that approves a medium card: it can arrive after the
+    card closed, and is a lone key-up (harmless). Starts after 10 s of quiet,
+    aborts at the first sign of the person.
+    """
+    m = {}
+    if not wait_quiet(d):
+        print("  skipped: the person was active for the whole wait")
+        return m, False
+    v = Visible(d)
+    d.call("trace.start", {"moves": True})
+    v.mark = d.mark()
+    t_start = time.time()
+
+    def open_card(params):
+        n0 = d.mark()
+        res = {}
+        th = threading.Thread(target=lambda: res.update(r=d.call("overlay.review", params, timeout=40)))
+        th.start()
+        ev = d.wait_event("review_opened", n0, timeout=3)
+        if ev is None:
+            raise RuntimeError("review_opened not seen")
+        return th, res, ev, n0
+
+    def finish(th, res, timeout=15):
+        th.join(timeout)
+        return res.get("r", {})
+
+    def need_capture(ev, th, res):
+        if not ev.get("keys_captured"):
+            d.call("overlay.decide", {"decision": "deny"})
+            finish(th, res)
+            raise RuntimeError("review tap not installed (keys_captured false): refusing to post Return/Escape")
+
+    try:
+        base = {"detail": "deskd test card; nothing happens on either answer.", "timeout_ms": 10000}
+        # 1. high: Return never approves (swallowed), Escape denies.
+        th, res, ev, n0 = open_card({**base, "title": "High: Return must not approve", "risk": "high"})
+        need_capture(ev, th, res)
+        time.sleep(0.8)
+        v.post("key-return")
+        time.sleep(0.5)
+        check(d.wait_event("review_closed", n0, timeout=0.1) is None, "high card: Return after 800 ms does not approve")
+        v.post("key-return-repeat")
+        time.sleep(0.3)
+        check(d.wait_event("review_closed", n0, timeout=0.1) is None, "high card: auto-repeat Return does not approve")
+        v.post("key-escape")
+        r = finish(th, res)
+        check(r.get("decision") == "deny" and r.get("via") == "key", f"high card: Escape denies ({r})")
+        time.sleep(0.4)
+        # 2. high: a click on Allow approves.
+        th, res, ev, n0 = open_card({**base, "title": "High: click Allow", "risk": "high"})
+        ax, ay, aw, ah = ev["allow_rect"]
+        cx, cy = ax + aw / 2, ay + ah / 2
+        if d.call("window_at", {"x": cx, "y": cy})["is_deskd"]:
+            time.sleep(0.3)
+            v.post("click", cx, cy)
+            r = finish(th, res)
+            check(r.get("decision") == "allow" and r.get("via") == "click", f"high card: click on Allow approves ({r})")
+        else:
+            d.call("overlay.decide", {"decision": "deny"})
+            finish(th, res)
+            check(False, "high card: Allow button is not the top window at its centre")
+        time.sleep(0.4)
+        # 3. medium: an early Return is ignored, a fresh one after 600 ms approves.
+        th, res, ev, n0 = open_card({**base, "title": "Medium: early Return ignored", "risk": "medium"})
+        need_capture(ev, th, res)
+        v.post("key-return")          # well inside 600 ms of the card appearing
+        time.sleep(0.2)
+        check(d.wait_event("review_closed", n0, timeout=0.1) is None, "medium card: Return within 600 ms is ignored")
+        time.sleep(0.6)
+        v.post("key-return-repeat")
+        time.sleep(0.2)
+        check(d.wait_event("review_closed", n0, timeout=0.1) is None, "medium card: auto-repeat Return is ignored")
+        v.post("key-return")
+        r = finish(th, res)
+        check(r.get("decision") == "allow" and r.get("via") == "key", f"medium card: fresh Return after 600 ms approves ({r})")
+        check(r.get("user_active") is True, "medium card: the ignored Returns count as activity")
+        time.sleep(0.4)
+        # 4. medium on_timeout allow, person busy (a foreign mouse nudge): timeout denies.
+        th, res, ev, n0 = open_card({"title": "Medium: busy timeout", "detail": "deskd test", "risk": "medium",
+                                     "timeout_ms": 2000, "on_timeout": "allow"})
+        time.sleep(0.5)
+        v.post("nudge")
+        r = finish(th, res)
+        check(r.get("decision") == "timeout" and r.get("effective") == "deny" and r.get("via") == "timeout"
+              and r.get("reason") == "user_active" and r.get("user_active") is True,
+              f"medium allow-on-timeout with the person busy: deny, reason user_active ({r})")
+        time.sleep(0.4)
+        # 5. same, nobody touches anything: timeout allows.
+        th, res, ev, n0 = open_card({"title": "Medium: quiet timeout", "detail": "deskd test", "risk": "medium",
+                                     "timeout_ms": 2000, "on_timeout": "allow"})
+        r = finish(th, res)
+        v.guard()
+        check(r.get("decision") == "timeout" and r.get("effective") == "allow" and r.get("user_active") is False
+              and "reason" not in r, f"medium allow-on-timeout with nobody active: allow ({r})")
+        # 6. review_closed carries the same fields.
+        e = d.wait_event("review_closed", n0, timeout=1)
+        check(e is not None and "user_active" in e, "review_closed carries user_active")
+    except UserPresent as e:
+        print(f"  ABORTED: {e}")
+        m["aborted"] = str(e)
+        try:
+            d.call("overlay.decide", {"decision": "deny"})
+        except DeskdError:
+            pass
+    except RuntimeError as e:
+        check(False, f"review batch: {e}")
+        try:
+            d.call("overlay.decide", {"decision": "deny"})
+        except DeskdError:
+            pass
+    finally:
+        try:
+            d.call("trace.stop")
+        except Exception:
+            pass
+        m["seconds_on_screen"] = round(time.time() - t_start, 1)
+        print(f"  review batch on screen for {m['seconds_on_screen']} s")
     return m, True
 
 
@@ -945,6 +1113,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", required=True)
     ap.add_argument("--visible", action="store_true")
+    ap.add_argument("--visible-review", action="store_true",
+                    help="on-screen review-card key and busy-timeout checks (posts Return/Escape only while the card swallows them)")
     ap.add_argument("--audible", action="store_true")
     ap.add_argument("--bench", action="store_true")
     ap.add_argument("--results")
@@ -983,6 +1153,9 @@ def main():
         if ARGS.visible:
             print("[visible batch]")
             vis, ran = visible_batch(d)
+        if ARGS.visible_review:
+            print("[visible review batch]")
+            visible_review_batch(d)
         if ARGS.bench and ARGS.results:
             write_results(hb, vis, ARGS.results)
             print("wrote", ARGS.results)

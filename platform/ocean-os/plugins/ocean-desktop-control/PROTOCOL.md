@@ -49,7 +49,10 @@ These hold no matter what a client asks. A client cannot switch them off.
    the user (including remote-desktop input). While `idle_ms < guard_ms`
    (default 700) every input method fails with `user_active` and posts nothing.
    A multi-part action (drag, long `type`) that is under way stops between
-   parts, releases buttons/keys, and returns `preempted: true`.
+   parts, releases buttons/keys, and returns `preempted: true`. Rules 1, 2, 4
+   and 7 are checked immediately before every single posted event (each drag
+   step, each typed character, each key-down and key-up), not only when the
+   method starts; whatever the helper pressed is always released.
 2. **Stop latches.** The stop hotkey (default `ctrl+option+cmd+.`, and `esc`
    pressed three times within 600 ms), the overlay stop control, or the `stop`
    method set a latch. While latched every input method fails with `stopped`
@@ -58,10 +61,12 @@ These hold no matter what a client asks. A client cannot switch them off.
    focus), `type` and `key` fail with `secure_input`.
    `ax_set_value` fails the same way, and also on any secure text field.
 4. **The person's review comes first.** While a review card is open every input
-   method fails with `user_active` and posts nothing. A Return, Escape or click
-   that answers the card does not count as user activity for the guard window;
-   input before the card opened, or more than 350 ms after the answer, still
-   does. A stop latched while a card is open denies it.
+   method fails with `user_active` and posts nothing; an action already under
+   way when a card opens stops (`preempted: true, reason: "review_open"`). A
+   Return, Escape or click that answers the card does not count as user
+   activity for the guard window; input before the card opened, or more than
+   350 ms after the answer, still does. A stop latched while a card is open
+   denies it. How a card may be answered is under `overlay.review`.
 5. **No acting blind.** If the input monitor (the event tap) is not running,
    every input method fails with `not_permitted`.
 6. **Bounded.** `type` refuses more than 2000 characters; `drag` and `move`
@@ -69,6 +74,23 @@ These hold no matter what a client asks. A client cannot switch them off.
    `overlay.review`. One exception in the current helper: an input method
    waits up to 9 s for an earlier input method to finish before it starts, so
    a call queued behind a long `drag` or `type` can take longer in total.
+7. **No answering the system.** While a macOS system prompt is on screen
+   (a password, permission or security dialog) every acting method (`move
+   click drag scroll key type ax_press ax_set_value ax_focus activate open`)
+   fails with `system_prompt` and posts nothing; an action under way stops
+   (`preempted: true, reason: "system_prompt"`). Only the person answers the
+   system. A prompt is a visible on-screen window (alpha > 0, at least
+   120x60 pt) owned by `SecurityAgent`, `UserNotificationCenter`,
+   `CoreServicesUIAgent`, `universalAccessAuthWarn`, `coreautha`,
+   `coreauthd`, `LocalAuthentication UI`, `authorizationhost` or `tccd`, or a
+   `SystemUIServer` window outside the menu-bar layers whose title reads like
+   a permission alert. Processes that always own windows (Dock,
+   WindowServer, Control Centre, loginwindow, menu extras) never count. The
+   check is cached for 150 ms. If the window list cannot be read the helper
+   cannot tell, so it refuses in the same way and reports the owner as
+   `"window list unavailable"`. `state` and `ax_snapshot` carry
+   `system_prompt`, and the `system_prompt` event fires when one appears or
+   goes away.
 
 ## Methods
 
@@ -80,8 +102,9 @@ These hold no matter what a client asks. A client cannot switch them off.
   `granted | denied | unknown`. `input_monitor` is true while the event tap
   that watches the user is running. `hello` never triggers a permission prompt.
 - `state {}` → `{idle_ms, stopped, stop_source, secure_input, speaking,
-  listening, watching, review_open, frontmost: {name, bundle_id, pid},
-  pointer: [x, y]}`.
+  listening, watching, review_open, system_prompt: {owner} | null,
+  frontmost: {name, bundle_id, pid}, pointer: [x, y]}`. `system_prompt.owner`
+  is the process name of the system prompt on screen (rule 7).
 - `stop {reason?}` → `{stopped: true}`; emits `stopped {source, reason?}`.
 - `resume {}` → `{stopped: false}`; emits `resumed`.
 - `configure {guard_ms?}` → current config. `guard_ms` is clamped to
@@ -110,7 +133,10 @@ These hold no matter what a client asks. A client cannot switch them off.
   document?} | null, elements: [{id, parent, role, subrole, title, value,
   description, placeholder, frame: [x,y,w,h], enabled, focused, selected,
   actions: [..], secure}], truncated, ms, timed_out?, unresponsive?,
-  blocked_in?, blocked_ms?}`.
+  blocked_in?, blocked_ms?, system_prompt: {owner} | null}`.
+  - `system_prompt` is non-null while a macOS system prompt is on screen; the
+    snapshot is still taken, but every input method fails with
+    `system_prompt` (rule 7).
   - `pid` snapshots that application instead of the frontmost one.
   - `window.document` is the path of the file or folder the window shows, when
     the app reports one (its `AXDocument` is a file URL); otherwise absent.
@@ -147,13 +173,17 @@ These hold no matter what a client asks. A client cannot switch them off.
 
 Every method here obeys the safety rules and returns
 `{ok, preempted?, waited_ms?}` or an error `user_active | stopped |
-secure_input | not_found | not_permitted | bad_request | target_mismatch`.
+system_prompt | secure_input | not_found | not_permitted | bad_request |
+target_mismatch`. When several rules refuse at once the error is, in order:
+`stopped`, `not_permitted` (input monitor down), `system_prompt`,
+`user_active`.
 
 - Actions run one at a time across all clients. A request that cannot start
   within about 9 s because another action is still running fails with
   `user_active`; `waited_ms` reports a shorter wait.
 - A preempted action returns `{ok: false, preempted: true, reason, posted,
-  user_input_ts, last_post_ts?, preempt_ms?}`: `posted` is the number of
+  user_input_ts, last_post_ts?, preempt_ms?}`: `reason` is `user_input`,
+  `stopped`, `system_prompt` or `review_open`; `posted` is the number of
   events sent before it stopped, and `preempt_ms` (only when the user's input
   caused it) is the time from the user's event to the helper's last post,
   negative when the helper stopped first.
@@ -175,12 +205,33 @@ secure_input | not_found | not_permitted | bad_request | target_mismatch`.
 - `activate {bundle_id | pid}` → `{ok, frontmost}`
 - `open {path | url | bundle_id | app}`. `app` (also accepted as `name`) is an
   application name such as `"TextEdit"`, looked up in the standard
-  Applications folders, then among running apps; it is never a path. `open`
-  refuses executables, scripts, installers and other files that can run code
-  (`not_permitted`), and URL schemes other than `http`, `https`, `mailto` and
-  `x-apple.systempreferences`. Launching an app returns `{ok, pid?,
-  bundle_id?}`, or `{ok: true, pending: true}` if it has not finished
-  launching after 8 s.
+  Applications folders, then among running apps; it is never a path. Launching
+  an app returns `{ok, pid?, bundle_id?}`, or `{ok: true, pending: true}` if it
+  has not finished launching after 8 s. Refusals, all `not_permitted` and all
+  before anything is opened:
+  - `path` must be absolute (or start with `~`). It is standardised first
+    (`~`, `.`, `..`, repeated and trailing slashes, every symlink resolved)
+    and the rules apply to both the given and the resolved path; what is
+    opened is the resolved path.
+  - An application bundle (by `.app` extension or because Launch Services
+    says it is one) is refused unless it resolves inside `/Applications`,
+    `/System/Applications`, `/System/Library/CoreServices` or
+    `~/Applications` (subfolders included), or the sealed cryptex folders
+    macOS keeps Safari in (`/Applications/Safari.app` links there).
+  - These types are refused anywhere: `.pkg .mpkg .dmg .command .sh .bash .zsh
+    .csh .tool .py .rb .pl .jar .scpt .scptd .applescript .workflow .action
+    .terminal .shortcut .webloc .inetloc .fileloc .url .prefpane
+    .mobileconfig .saver .wdgt` (case-insensitive), and any other file with
+    an execute bit.
+  - An `app` name containing `/`, `..` or `:`, starting with `.` or `~`, or
+    holding control characters (after trimming and dropping `.app`).
+  - `bundle_id` and `app` follow the same location rule as `path`: an
+    application that is not already running is launched only from the
+    folders listed above. One that is already running is only brought
+    forward, wherever it lives.
+  - URL schemes other than `http`, `https`, `mailto` and
+    `x-apple.systempreferences`. `file:` URLs are refused outright, so they
+    never bypass the path rules.
 
 ### Showing
 
@@ -197,13 +248,42 @@ takes focus. Only the review card and the stop control accept clicks.
 - `overlay.review {title, detail, risk: "medium"|"high", timeout_ms,
   on_timeout: "deny"|"allow", highlight?: [x,y,w,h]}` →
   `{decision: "allow"|"deny"|"timeout", effective: "allow"|"deny",
-  via: "key"|"click"|"api"|"voice"|"timeout", ms, reason?}`.
-  Return approves, Escape denies. Blocks until decided. `effective` is what to
-  do: the decision itself, or on timeout the `on_timeout` value, except that
-  `high` ignores `on_timeout: "allow"` and always denies on timeout.
-  `timeout_ms` must be within `[1000, 600000]`. Only one review is open at a
-  time; a second fails with `bad_request`. A stop denies the open review
-  (`via: "api"`, `reason: "stopped"`).
+  via: "key"|"click"|"api"|"voice"|"timeout", ms, user_active, reason?}`.
+  Blocks until decided. `timeout_ms` must be within `[1000, 600000]`. Only
+  one review is open at a time; a second fails with `bad_request`. A stop
+  denies the open review (`via: "api"`, `reason: "stopped"`).
+  - Answering. Escape (bare, a fresh press) denies any card. A click on
+    Deny denies at once. A click on Allow approves only when the card has
+    been visible for at least 600 ms; an earlier one does nothing, so a
+    click already on its way when the card appeared cannot approve it. A
+    **high** card is approved only by a click on its Allow button or by
+    `overlay.decide`; Return never approves it. A **medium** card is also approved by Return
+    or Enter, but only when the card has been visible for at least 600 ms
+    and the press is fresh: not auto-repeat, and not a key that was already
+    down when the card appeared. A Return within 1000 ms of any other key
+    press is part of what the person is typing and does not approve. A Return / Enter / Escape that is ignored
+    for these reasons does nothing. Return / Enter / Escape with cmd, ctrl,
+    option or shift are not review keys.
+  - Swallowing. While the card is open, when `review_opened.keys_captured` is
+    true, every bare Return / Enter / Escape key-down is kept from the
+    frontmost app, whether it answers the card or is ignored, and so is its
+    key-up; the key-up of a key that was already down when the card appeared
+    is passed on so the app never sees a stuck key. When `keys_captured` is
+    false (the swallowing tap could not be installed) the keys also reach
+    the frontmost app, so Return and Enter never approve any card; Escape
+    still denies, and approval is by click or `overlay.decide` only.
+  - The card says how to answer it: "Click Allow to approve · Esc to
+    cancel" on a high card and on any card whose keys are not captured,
+    otherwise "Return to approve · Esc to cancel".
+  - `user_active` is true when input from the person (anything the helper
+    did not post: keys, clicks, pointer moves, scrolls) was seen while the
+    card was open, not counting the key or click that answered it.
+  - `effective` is what to do: the decision itself; on timeout the
+    `on_timeout` value, except that `high` always denies, and a `medium`
+    card with `on_timeout: "allow"` denies when `user_active` is true, with
+    `reason: "user_active"` (`{decision: "timeout", effective: "deny", via:
+    "timeout", reason: "user_active", user_active: true}`). `reason` is
+    present only for `stopped`, `shutdown` and this busy timeout.
 - `overlay.decide {decision: "allow"|"deny", via?: "api"|"voice"}` →
   `{ok: true}`: resolve the open review from a client (voice). Fails with
   `not_found` when no review is open.
@@ -255,4 +335,6 @@ second), `stopped {source: "hotkey"|"overlay"|"api"|"esc"}`, `resumed`,
 deny_rect?}` (button rectangles in global points; `keys_captured` is true when
 Return and Escape are kept from the frontmost app while the card is open),
 `review_closed` (same fields as the `overlay.review` result),
+`system_prompt {present, owner}` (a macOS system prompt appeared, `owner`
+its process name, or went away, `owner` null; rule 7),
 `frontmost_changed {name, bundle_id, pid}`, and `input` while tracing.

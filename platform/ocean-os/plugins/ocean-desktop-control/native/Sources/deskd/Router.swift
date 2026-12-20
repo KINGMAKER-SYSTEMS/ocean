@@ -111,6 +111,7 @@ final class Router {
                 "listening": Listener.shared.listening,
                 "watching": Watcher.shared.active,
                 "review_open": Overlay.reviewIsOpen,
+                "system_prompt": SystemPromptMonitor.shared.wire(),
                 "frontmost": Apps.frontmost(),
                 "pointer": { let c = Acting.currentPointer(); return [c.x, c.y] }(),
             ]
@@ -129,7 +130,11 @@ final class Router {
         case "watch": return try Watcher.shared.start(p)
         case "unwatch": return Watcher.shared.stop()
         case "wait_settled": return try Capturer.shared.waitSettled(p)
-        case "ax_snapshot": return try AX.snapshot(p)
+        case "ax_snapshot":
+            var r = try AX.snapshot(p)
+            // Rule 7: say so when a system prompt is on screen (input is refused).
+            r["system_prompt"] = SystemPromptMonitor.shared.wire()
+            return r
         case "ax_at":
             guard let r = axBounded(2.5, { Result { try AX.at(p) } }) else {
                 throw WireError("timeout", "the app under that point did not answer accessibility queries within 2.5 s")

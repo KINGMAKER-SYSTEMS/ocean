@@ -582,25 +582,12 @@ enum Apps {
         }
     }
 
-    static let refusedExtensions: Set<String> = [
-        "command", "tool", "sh", "bash", "zsh", "csh", "py", "rb", "pl", "terminal", "workflow",
-        "scpt", "scptd", "applescript", "pkg", "mpkg", "action", "prefpane", "mobileconfig", "dmg", "jar",
-    ]
+    // Refused file types and app locations: OpenPolicy in Policy.swift.
     static let allowedSchemes: Set<String> = ["http", "https", "mailto", "x-apple.systempreferences"]
 
     static func open(_ p: Params) throws -> JSON {
         if let path = try p.string("path") {
-            let url = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
-            let fm = FileManager.default
-            var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { throw WireError("not_found", "no such file") }
-            let ext = url.pathExtension.lowercased()
-            if refusedExtensions.contains(ext) {
-                throw WireError("not_permitted", "refusing to open .\(ext) files (they can run code)")
-            }
-            if !isDir.boolValue && fm.isExecutableFile(atPath: url.path) {
-                throw WireError("not_permitted", "refusing to open an executable file")
-            }
+            let url = try checkedPath(path)
             return try InputGate.shared.run(.app) { ctx in
                 try InputGate.shared.checkpoint(ctx)
                 let ok = onMain { NSWorkspace.shared.open(url) }
@@ -609,7 +596,9 @@ enum Apps {
         }
         if let s = try p.string("url") {
             guard let url = URL(string: s), let scheme = url.scheme?.lowercased() else { throw badRequest("bad url") }
-            guard allowedSchemes.contains(scheme) else {
+            // `file:` is not on the allow-list, so a file URL is refused here
+            // outright and can never get around the path rules above.
+            guard allowedSchemes.contains(scheme), !url.isFileURL else {
                 throw WireError("not_permitted", "refusing url scheme '\(scheme)' (allowed: \(allowedSchemes.sorted().joined(separator: ", ")))")
             }
             return try InputGate.shared.run(.app) { ctx in
@@ -625,6 +614,9 @@ enum Apps {
             return try launch(appURL)
         }
         if let name = try p.string("app") ?? p.string("name") {
+            guard OpenPolicy.appName(name) != nil else {
+                throw WireError("not_permitted", "an application name may not contain '/', '..', ':' or start with '.' or '~'; use 'path' for files")
+            }
             guard let appURL = appURL(named: name) else {
                 throw WireError("not_found", "no application named '\(name)'")
             }
@@ -633,7 +625,44 @@ enum Apps {
         throw badRequest("open needs 'path', 'url', 'bundle_id' or 'app'")
     }
 
+    /// Standardise a path for `open` (tilde, `..`, symlinks, trailing slash)
+    /// and apply OpenPolicy. Returns the resolved file URL to open.
+    static func checkedPath(_ raw: String) throws -> URL {
+        guard !raw.isEmpty, !raw.contains("\0") else { throw badRequest("bad path") }
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let expanded = (raw as NSString).expandingTildeInPath
+        guard expanded.hasPrefix("/") else { throw badRequest("path must be absolute (or start with ~)") }
+        let given = OpenPolicy.lexicalStandardize(expanded)
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: given, isDirectory: &isDir) else { throw WireError("not_found", "no such file") }
+        let resolvedURL = URL(fileURLWithPath: given).resolvingSymlinksInPath()
+        let resolved = OpenPolicy.lexicalStandardize(resolvedURL.path)
+        guard fm.fileExists(atPath: resolved, isDirectory: &isDir) else { throw WireError("not_found", "no such file") }
+        let rv = try? resolvedURL.resourceValues(forKeys: [.isApplicationKey, .isPackageKey])
+        let isApp = rv?.isApplication ?? false
+        let isExec = !isDir.boolValue && fm.isExecutableFile(atPath: resolved)
+        if let why = OpenPolicy.pathRefusal(given: given, resolved: resolved, isApplication: isApp,
+                                             isExecutableFile: isExec, home: home) {
+            throw WireError("not_permitted", why)
+        }
+        return URL(fileURLWithPath: resolved, isDirectory: isDir.boolValue)
+    }
+
     private static func launch(_ appURL: URL) throws -> JSON {
+        // Launching by name or bundle id follows the same location rule as
+        // `open {path}`; an app that is already running is only brought forward.
+        let resolvedURL = appURL.resolvingSymlinksInPath()
+        let resolved = OpenPolicy.lexicalStandardize(resolvedURL.path)
+        let running = onMain {
+            NSWorkspace.shared.runningApplications.contains {
+                $0.bundleURL.map { OpenPolicy.lexicalStandardize($0.resolvingSymlinksInPath().path) } == resolved
+            }
+        }
+        if let why = OpenPolicy.launchRefusal(resolved: resolved, alreadyRunning: running,
+                                               home: FileManager.default.homeDirectoryForCurrentUser.path) {
+            throw WireError("not_permitted", why)
+        }
         return try InputGate.shared.run(.app) { ctx in
             try InputGate.shared.checkpoint(ctx)
             let sem = DispatchSemaphore(value: 0)
@@ -660,9 +689,7 @@ enum Apps {
     /// An application by its display name ("TextEdit", "Notes", "textedit.app"),
     /// looked up in the standard application folders only. Never a path.
     static func appURL(named raw: String) -> URL? {
-        var name = raw.trimmingCharacters(in: .whitespaces)
-        guard !name.isEmpty, name.count <= 100, !name.contains("/"), !name.hasPrefix(".") else { return nil }
-        if name.lowercased().hasSuffix(".app") { name = String(name.dropLast(4)) }
+        guard let name = OpenPolicy.appName(raw) else { return nil }
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser.path
         let dirs = ["/Applications", "/System/Applications", "/System/Applications/Utilities",

@@ -75,11 +75,15 @@ while let a = argv.next() {
     case "--guard-ms":
         guard let v = argv.next(), let d = Double(v) else { dlog("--guard-ms needs a number"); exit(2) }
         Safety.shared.setGuardMs(d)
+    case "--selftest-pure":
+        // Table-driven checks of the pure safety decisions (Policy.swift).
+        // Shows nothing, posts nothing, reads nothing from the screen.
+        exit(SelfTest.run())
     case "--version":
         FileHandle.standardError.write(Data("deskd \(deskdVersion)\n".utf8))
         exit(0)
     case "-h", "--help":
-        FileHandle.standardError.write(Data("usage: deskd [--socket PATH [--socket-only]] [--guard-ms N]\n".utf8))
+        FileHandle.standardError.write(Data("usage: deskd [--socket PATH [--socket-only]] [--guard-ms N] | --selftest-pure\n".utf8))
         exit(0)
     default:
         dlog("unknown argument \(a)")
@@ -105,6 +109,7 @@ if CGPreflightScreenCaptureAccess() { Capturer.shared.prewarm() }
 _ = Cache.dir
 Cache.startSweeper()
 InputGate.shared.reviewOpen = { Overlay.reviewIsOpen }
+SystemPromptMonitor.shared.startPolling()
 
 NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { n in
     guard let a = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }

@@ -10,8 +10,11 @@ private struct Preempted: Error { let reason: String }
 ///
 /// Every acting method runs inside `InputGate.shared.run`, and the only code
 /// in deskd that calls `CGEvent.post` is `post(_:_:)` and `releaseAll()` in
-/// this file. `post` enforces safety rules 1-3 before every event; rule 4
-/// (bounds) is enforced by the method validators below before `run`.
+/// this file. `post` runs `checkpoint` (rules 1, 2, 4 and 7: user input,
+/// stop latch, open review card, system prompt; secure input for keyboard
+/// actions) immediately before every event; bounds (rule 6) are enforced by
+/// the method validators below before `run`. The ordering of the checks is
+/// `GatePolicy` in Policy.swift.
 final class InputGate {
     static let shared = InputGate()
 
@@ -95,17 +98,23 @@ final class InputGate {
     }
 
     private func preflight(_ ctx: Ctx, _ snap: Safety.Snapshot) throws {
-        if snap.stopped {
-            throw WireError("stopped", "the stop latch is set; call resume")
-        }
-        if !snap.tapAlive {
-            throw WireError("not_permitted", "user-input monitor is not running (Input Monitoring); refusing to act blind")
-        }
-        if snap.idleMs < snap.guardMs {
-            throw WireError("user_active", "user input \(Int(snap.idleMs)) ms ago (guard \(Int(snap.guardMs)) ms)")
-        }
-        if reviewOpen() {
-            throw WireError("user_active", "a review card is open; waiting on the user")
+        let prompt = SystemPromptMonitor.shared.current()
+        let review = reviewOpen()
+        if let code = GatePolicy.preflightRefusal(stopped: snap.stopped, tapAlive: snap.tapAlive, systemPrompt: prompt,
+                                                  idleMs: snap.idleMs, guardMs: snap.guardMs, reviewOpen: review) {
+            switch code {
+            case "stopped":
+                throw WireError("stopped", "the stop latch is set; call resume")
+            case "not_permitted":
+                throw WireError("not_permitted", "user-input monitor is not running (Input Monitoring); refusing to act blind")
+            case "system_prompt":
+                throw WireError("system_prompt", "a macOS system prompt (\(prompt ?? "?")) is on screen; only the person may answer it")
+            default:
+                if snap.idleMs < snap.guardMs {
+                    throw WireError("user_active", "user input \(Int(snap.idleMs)) ms ago (guard \(Int(snap.guardMs)) ms)")
+                }
+                throw WireError("user_active", "a review card is open; waiting on the user")
+            }
         }
         switch ctx.kind {
         case .pointer, .keyboard:
@@ -125,12 +134,18 @@ final class InputGate {
     /// Check the rules between parts of an action without posting.
     func checkpoint(_ ctx: Ctx) throws {
         let s = Safety.shared.snapshot()
-        let interrupted = s.stopped || s.userSeq != ctx.userSeq || s.idleMs < s.guardMs
-        if interrupted {
-            let reason = s.stopped ? "stopped" : "user_input"
+        let prompt = SystemPromptMonitor.shared.current()
+        if let reason = GatePolicy.interruption(stopped: s.stopped, userSeqChanged: s.userSeq != ctx.userSeq,
+                                                idleMs: s.idleMs, guardMs: s.guardMs,
+                                                systemPrompt: prompt, reviewOpen: reviewOpen()) {
             if ctx.posted == 0 {
-                throw s.stopped ? WireError("stopped", "the stop latch is set")
-                    : WireError("user_active", "user input \(Int(s.idleMs)) ms ago")
+                let code = GatePolicy.errorCode(forInterruption: reason)
+                switch reason {
+                case "stopped": throw WireError(code, "the stop latch is set")
+                case "system_prompt": throw WireError(code, "a macOS system prompt (\(prompt ?? "?")) is on screen")
+                case "review_open": throw WireError(code, "a review card opened; waiting on the user")
+                default: throw WireError(code, "user input \(Int(s.idleMs)) ms ago")
+                }
             }
             throw Preempted(reason: reason)
         }

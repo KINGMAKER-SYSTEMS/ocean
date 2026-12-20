@@ -5,6 +5,7 @@
 //   COMMAND: nudge            mouse move by +2 pt then back
 //            click X Y        left click at X,Y
 //            key-a | key-return | key-escape
+//            key-return-repeat   Return key-down flagged as auto-repeat, then key-up
 //            hotkey           ctrl+option+cmd+.
 //            esc3             three Escapes 80 ms apart
 // Prints {"posted_ts": <unix seconds of the first posted event>, "pid": N}.
@@ -30,7 +31,7 @@ while let a = it.next() {
     }
 }
 guard let cmd = rest.first else {
-    FileHandle.standardError.write(Data("usage: deskd-testpost [--delay-ms N] [--tap hid|session] [--state S] nudge|click X Y|key-a|key-return|key-escape|hotkey|esc3\n".utf8))
+    FileHandle.standardError.write(Data("usage: deskd-testpost [--delay-ms N] [--tap hid|session] [--state S] nudge|click X Y|key-a|key-return|key-escape|key-return-repeat|hotkey|esc3\n".utf8))
     exit(2)
 }
 let src = CGEventSource(stateID: stateID)
@@ -74,6 +75,12 @@ case "click":
 case "key-a": key(0)
 case "key-return": key(36)
 case "key-escape": key(53)
+case "key-return-repeat":
+    let d = CGEvent(keyboardEventSource: src, virtualKey: 36, keyDown: true)
+    d?.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
+    post(d)
+    usleep(10_000)
+    post(CGEvent(keyboardEventSource: src, virtualKey: 36, keyDown: false))
 case "hotkey":
     key(47, flags: [.maskControl, .maskAlternate, .maskCommand])
 case "esc3":

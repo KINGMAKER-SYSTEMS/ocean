@@ -95,6 +95,29 @@ final class ReviewState {
     private(set) var decision: String?
     private(set) var via: String?
     private(set) var reason: String?
+    // Input from the person seen while the card was open (N2), frozen when
+    // the card is decided. Kinds only, never key codes or positions.
+    private var activity: [String] = []
+    private var activityOverflow = false
+    private(set) var userActive = false
+    static let maxActivity = 64
+    private var shownAtMs: Double?
+    private var keysCapturedValue = true
+
+    /// Whether the swallowing key tap is installed for this card (set before it is drawn).
+    var keysCaptured: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return keysCapturedValue }
+        set { lock.lock(); keysCapturedValue = newValue; lock.unlock() }
+    }
+
+    /// The card has just been drawn.
+    func markShown() { lock.lock(); shownAtMs = monoMs(); lock.unlock() }
+
+    /// How long the card has been on screen; nil before it is drawn.
+    var visibleMs: Double? {
+        lock.lock(); defer { lock.unlock() }
+        return shownAtMs.map { monoMs() - $0 }
+    }
 
     init(title: String, detail: String, risk: String, onTimeout: String, timeoutMs: Double, highlight: CGRect?) {
         self.title = title
@@ -113,8 +136,24 @@ final class ReviewState {
         decision = d
         via = v
         reason = r
+        userActive = ReviewPolicy.userActive(kinds: activity, overflow: activityOverflow, via: v)
         sem.signal()
         return true
+    }
+
+    /// Real (untagged) input while the card is open. Ignored once decided.
+    func noteActivity(_ kind: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        if decision != nil { return }
+        if activity.count < ReviewState.maxActivity { activity.append(kind) } else { activityOverflow = true }
+    }
+
+    /// Whether the person has been seen so far (for the countdown note).
+    var userActiveSoFar: Bool {
+        lock.lock(); defer { lock.unlock() }
+        if decision != nil { return userActive }
+        return ReviewPolicy.userActive(kinds: activity, overflow: activityOverflow, via: nil)
     }
 
     var remainingFraction: Double {
@@ -338,7 +377,7 @@ final class ReviewView: NSView {
     static func height(_ r: ReviewState) -> CGFloat {
         let d = NSAttributedString(string: r.detail, attributes: Look.attrs(13))
         let dh = d.boundingRect(with: CGSize(width: width - 40, height: 160), options: [.usesLineFragmentOrigin]).height
-        return 20 + 18 + 26 + min(160, ceil(dh)) + 18 + 34 + 22
+        return 20 + 18 + 26 + min(160, ceil(dh)) + 18 + 20 + 34 + 22
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -365,14 +404,17 @@ final class ReviewView: NSView {
         (rv.risk == "high" ? Look.danger : Look.accent).withAlphaComponent(0.85).setFill()
         ap.fill()
         drawButtonLabel("Deny", "esc", in: denyRect)
-        drawButtonLabel("Allow", "return", in: allowRect)
+        drawButtonLabel("Allow", ReviewPolicy.allowButtonHint(risk: rv.risk, keysCaptured: rv.keysCaptured), in: allowRect)
+        // How to answer: high risk is approved only by a click on Allow.
+        let hint = NSAttributedString(string: ReviewPolicy.hint(risk: rv.risk, keysCaptured: rv.keysCaptured), attributes: Look.attrs(11.5, .medium, Look.textDim))
+        hint.draw(at: CGPoint(x: 20, y: by - 20))
         // Countdown bar, plus what happens at zero.
         let frac = rv.remainingFraction
         let bar = CGRect(x: 20, y: r.maxY - 12, width: (r.width - 40) * frac, height: 3)
         riskColor.withAlphaComponent(0.8).setFill()
         NSBezierPath(roundedRect: bar, xRadius: 1.5, yRadius: 1.5).fill()
         let secs = Int(ceil(rv.timeoutMs * frac / 1000))
-        let effective = rv.risk == "high" ? "deny" : rv.onTimeout
+        let effective = ReviewPolicy.countdownEffective(risk: rv.risk, onTimeout: rv.onTimeout, userActiveSoFar: rv.userActiveSoFar)
         let note = NSAttributedString(string: "\(effective == "allow" ? "Allows" : "Denies") in \(secs)s", attributes: Look.attrs(10.5, .medium, Look.textDim))
         note.draw(at: CGPoint(x: r.maxX - 20 - note.size().width, y: 18))
     }
@@ -387,8 +429,12 @@ final class ReviewView: NSView {
     override func mouseDown(with event: NSEvent) {
         if isOurEvent(event) { return }
         let p = convert(event.locationInWindow, from: nil)
-        if allowRect.contains(p) { Overlay.resolveReview("allow", via: "click") }
-        else if denyRect.contains(p) { Overlay.resolveReview("deny", via: "click") }
+        let onAllow = allowRect.contains(p)
+        guard onAllow || denyRect.contains(p), let rv = Overlay.model.review else { return }
+        // An Allow click in the first 600 ms is ignored (ReviewPolicy.clickDecision).
+        if let d = ReviewPolicy.clickDecision(onAllow: onAllow, visibleMs: rv.visibleMs) {
+            Overlay.resolveReview(d, via: "click")
+        }
     }
 }
 
@@ -716,15 +762,43 @@ enum Overlay {
         reviewLock.unlock()
 
         let inputAtOpen = Safety.shared.lastUserInputMonoValue()
-        let swallowing = TapThread.shared.installReviewTap()
-        Safety.shared.reviewKeyHandler = { allow in
-            resolveReview(allow ? "allow" : "deny", via: "key")
+        // Return / Enter / Escape that were already down when the card
+        // appeared never answer it (ReviewKeyTracker).
+        var held: Set<Int64> = []
+        for code in ReviewKeyCode.all {
+            let k = CGKeyCode(code)
+            if CGEventSource.keyState(.hidSystemState, key: k) || CGEventSource.keyState(.combinedSessionState, key: k) {
+                held.insert(code)
+            }
         }
+        let keyLock = NSLock()
+        var tracker = ReviewKeyTracker(risk: risk, heldAtOpen: held)
+        // Gate first, then the swallowing tap, so no Return slips through
+        // between the two.
+        Safety.shared.reviewKeyGate = { input in
+            keyLock.lock()
+            let o = tracker.handle(input, nowMs: monoMs())
+            keyLock.unlock()
+            if let d = o.decision { resolveReview(d, via: "key") }
+            return o
+        }
+        let swallowing = TapThread.shared.installReviewTap()
+        // Without the swallowing tap a Return also reaches the app underneath:
+        // it never approves, and the card says to click instead.
+        keyLock.lock()
+        tracker.keysCaptured = swallowing
+        keyLock.unlock()
+        rv.keysCaptured = swallowing
         let buttons: JSON = onMain {
             model.review = rv
             refresh()
             return reviewButtonsGlobal()
         }
+        // The visible-time clock for Return starts once the card is drawn.
+        keyLock.lock()
+        tracker.shownAtMs = monoMs()
+        keyLock.unlock()
+        rv.markShown()
         var opened: JSON = ["title": title, "risk": risk, "timeout_ms": Int(timeout), "keys_captured": swallowing]
         for (k, v) in buttons { opened[k] = v }
         Hub.shared.emit("review_opened", opened)
@@ -732,7 +806,7 @@ enum Overlay {
         if rv.sem.wait(timeout: .now() + timeout / 1000) == .timedOut {
             _ = rv.decide("timeout", via: "timeout")
         }
-        Safety.shared.reviewKeyHandler = nil
+        Safety.shared.reviewKeyGate = nil
         TapThread.shared.removeReviewTap()
         if rv.via == "click" || rv.via == "key" {
             Safety.shared.forgiveReviewAnswer(lastInputAtOpen: inputAtOpen)
@@ -746,12 +820,27 @@ enum Overlay {
         }
         let decision = rv.decision ?? "deny"
         let effective: String
-        if decision == "timeout" { effective = risk == "high" ? "deny" : onTimeout } else { effective = decision }
+        var reason = rv.reason
+        if decision == "timeout" {
+            let t = ReviewPolicy.timeoutOutcome(risk: risk, onTimeout: onTimeout, userActive: rv.userActive)
+            effective = t.effective
+            if reason == nil { reason = t.reason }
+        } else {
+            effective = decision
+        }
         var res: JSON = ["decision": decision, "via": rv.via ?? "api", "effective": effective,
-                         "ms": Int(monoMs() - rv.opened)]
-        if let r = rv.reason { res["reason"] = r }
+                         "ms": Int(monoMs() - rv.opened), "user_active": rv.userActive]
+        if let r = reason { res["reason"] = r }
         Hub.shared.emit("review_closed", res)
         return res
+    }
+
+    /// Thread-safe. Real input from the person while a card is open (N2).
+    static func noteReviewActivity(_ kind: String) {
+        reviewLock.lock()
+        let rv = openReview
+        reviewLock.unlock()
+        rv?.noteActivity(kind)
     }
 
     /// Thread-safe. Returns true if an open review was decided by this call.

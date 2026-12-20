@@ -1,0 +1,328 @@
+import Foundation
+
+/// `deskd --selftest-pure`: table-driven checks of the pure safety decisions
+/// in Policy.swift. It runs before NSApplication, the event taps, the
+/// overlay or capture are touched: nothing is shown, posted, captured,
+/// spoken or recorded. Prints one line per failure and a summary line;
+/// exits 1 on any failure.
+enum SelfTest {
+    private static var cases = 0
+    private static var failures = 0
+
+    private static func check(_ ok: Bool, _ what: String) {
+        cases += 1
+        if !ok {
+            failures += 1
+            print("FAIL \(what)")
+        }
+    }
+
+    static func run() -> Int32 {
+        reviewKeys()
+        reviewOutcome()
+        gate()
+        systemPrompt()
+        openPaths()
+        appNames()
+        followUps()
+        print("selftest-pure: \(cases) cases, \(failures) failures")
+        return failures == 0 ? 0 : 1
+    }
+
+    // MARK: N1
+
+    private static let R = ReviewKeyCode.return, E = ReviewKeyCode.enter, ESC = ReviewKeyCode.escape
+
+    private static func down(_ c: Int64, rep: Bool = false, mods: Bool = false) -> ReviewKeyInput {
+        ReviewKeyInput(code: c, isDown: true, autorepeat: rep, modifiers: mods)
+    }
+    private static func up(_ c: Int64) -> ReviewKeyInput { ReviewKeyInput(code: c, isDown: false) }
+
+    /// Run a key sequence; returns the outcomes. Card shown at t=1000.
+    private static func seq(_ risk: String, held: Set<Int64> = [], shown: Double? = 1000,
+                            _ steps: [(ReviewKeyInput, Double)]) -> [ReviewKeyOutcome] {
+        var t = ReviewKeyTracker(risk: risk, heldAtOpen: held, shownAtMs: shown)
+        return steps.map { t.handle($0.0, nowMs: $0.1) }
+    }
+
+    private static func reviewKeys() {
+        typealias Row = (String, String, Set<Int64>, Double?, [(ReviewKeyInput, Double)], [String?], [Bool])
+        // name, risk, held at open, shown at, steps (key, now), expected decisions, expected swallow
+        let rows: [Row] = [
+            ("high: Return long after the card appeared never approves", "high", [], 1000,
+             [(down(R), 5000), (up(R), 5050)], [nil, nil], [true, true]),
+            ("high: Enter never approves", "high", [], 1000,
+             [(down(E), 9000), (up(E), 9050)], [nil, nil], [true, true]),
+            ("high: Escape denies", "high", [], 1000,
+             [(down(ESC), 1010)], ["deny"], [true]),
+            ("medium: Escape denies at once (no visible-time rule for deny)", "medium", [], 1000,
+             [(down(ESC), 1001)], ["deny"], [true]),
+            ("medium: Return at 599 ms is ignored and swallowed", "medium", [], 1000,
+             [(down(R), 1599), (up(R), 1650)], [nil, nil], [true, true]),
+            ("medium: Return at 600 ms approves", "medium", [], 1000,
+             [(down(R), 1600)], ["allow"], [true]),
+            ("medium: Enter after 600 ms approves", "medium", [], 1000,
+             [(down(E), 2000)], ["allow"], [true]),
+            ("medium: early Return ignored, a fresh press later approves", "medium", [], 1000,
+             [(down(R), 1100), (up(R), 1150), (down(R), 1800)], [nil, nil, "allow"], [true, true, true]),
+            ("medium: Return before the card is drawn is ignored", "medium", [], nil,
+             [(down(R), 50_000)], [nil], [true]),
+            ("medium: auto-repeat Return never approves", "medium", [], 1000,
+             [(down(R, rep: true), 3000), (down(R, rep: true), 3030)], [nil, nil], [true, true]),
+            ("medium: Return already down at open: its repeats are ignored, its key-up passes to the app", "medium", [R], 1000,
+             [(down(R, rep: true), 2000), (down(R), 2100), (up(R), 2200)], [nil, nil, nil], [true, true, false]),
+            ("medium: held-at-open Return released, then pressed fresh: approves", "medium", [R], 1000,
+             [(up(R), 1200), (down(R), 1700)], [nil, "allow"], [false, true]),
+            ("medium: key-up without its key-down is no answer and passes", "medium", [], 1000,
+             [(up(R), 3000)], [nil], [false]),
+            ("medium: cmd+Return belongs to the app", "medium", [], 1000,
+             [(down(R, mods: true), 3000)], [nil], [false]),
+            ("high: auto-repeat Escape does not deny", "high", [], 1000,
+             [(down(ESC, rep: true), 3000)], [nil], [true]),
+        ]
+        for (name, risk, held, shown, steps, dec, sw) in rows {
+            let out = seq(risk, held: held, shown: shown, steps)
+            check(out.map { $0.decision } == dec, "\(name): decisions \(out.map { $0.decision ?? "-" })")
+            check(out.map { $0.swallow } == sw, "\(name): swallow \(out.map { $0.swallow })")
+            check(out.allSatisfy { $0.handled || $0 == .notHandled }, "\(name): handled flag")
+        }
+        // Non-review keys are never handled.
+        var t = ReviewKeyTracker(risk: "medium", heldAtOpen: [], shownAtMs: 0)
+        check(t.handle(ReviewKeyInput(code: 0, isDown: true), nowMs: 5000) == .notHandled, "letter key is not a review key")
+        // The answering key is not activity; an ignored one is.
+        let a = seq("medium", [(down(R), 1100), (down(R), 1700)])
+        check(a[0].activity && !a[1].activity, "ignored Return counts as activity, answering Return does not")
+        let h = seq("high", [(down(R), 5000), (down(ESC), 5100)])
+        check(h[0].activity && !h[1].activity, "high: ignored Return is activity, answering Escape is not")
+    }
+
+    // MARK: N2
+
+    private static func reviewOutcome() {
+        let rows: [(String, String, Bool, String, String?)] = [
+            // risk, on_timeout, user active -> effective, reason
+            ("medium", "allow", false, "allow", nil),
+            ("medium", "allow", true, "deny", "user_active"),
+            ("medium", "deny", false, "deny", nil),
+            ("medium", "deny", true, "deny", nil),
+            ("high", "allow", false, "deny", nil),
+            ("high", "allow", true, "deny", nil),
+            ("high", "deny", true, "deny", nil),
+        ]
+        for (risk, onT, active, eff, reason) in rows {
+            let o = ReviewPolicy.timeoutOutcome(risk: risk, onTimeout: onT, userActive: active)
+            check(o.effective == eff && o.reason == reason,
+                  "timeout \(risk)/\(onT)/active=\(active) -> \(eff)/\(reason ?? "nil") (got \(o.effective)/\(o.reason ?? "nil"))")
+        }
+        let ua: [([String], Bool, String?, Bool)] = [
+            ([], false, "timeout", false),
+            (["mouse_move"], false, "timeout", true),
+            (["key"], false, "timeout", true),
+            (["mouse_down"], false, "click", false),               // the answering click only
+            (["mouse_move", "mouse_down"], false, "click", true),  // moved, then clicked
+            (["mouse_down", "mouse_down"], false, "click", true),  // an earlier click elsewhere
+            (["mouse_down"], false, "timeout", true),
+            ([], true, "timeout", true),                           // overflow
+            ([], false, "key", false),
+        ]
+        for (kinds, overflow, via, want) in ua {
+            check(ReviewPolicy.userActive(kinds: kinds, overflow: overflow, via: via) == want,
+                  "user_active(\(kinds), overflow \(overflow), via \(via ?? "nil")) == \(want)")
+        }
+        check(ReviewPolicy.hint(risk: "high") == "Click Allow to approve · Esc to cancel", "high hint text")
+        check(ReviewPolicy.hint(risk: "medium").hasPrefix("Return"), "medium hint keeps Return")
+        check(ReviewPolicy.allowButtonHint(risk: "high") == "click", "high Allow button says click")
+        check(ReviewPolicy.countdownEffective(risk: "medium", onTimeout: "allow", userActiveSoFar: true) == "deny",
+              "countdown says Denies once the person was busy")
+    }
+
+    // MARK: N4 / N5 gate ordering
+
+    private static func gate() {
+        func pre(_ stopped: Bool = false, tap: Bool = true, prompt: String? = nil, idle: Double = 5000, review: Bool = false) -> String? {
+            GatePolicy.preflightRefusal(stopped: stopped, tapAlive: tap, systemPrompt: prompt, idleMs: idle, guardMs: 700, reviewOpen: review)
+        }
+        check(pre() == nil, "preflight: all clear")
+        check(pre(true, prompt: "SecurityAgent") == "stopped", "preflight: stop beats system prompt")
+        check(pre(tap: false, prompt: "SecurityAgent") == "not_permitted", "preflight: dead tap beats system prompt")
+        check(pre(prompt: "SecurityAgent") == "system_prompt", "preflight: system prompt refuses")
+        check(pre(prompt: "SecurityAgent", idle: 10) == "system_prompt", "preflight: system prompt reported even while the person is active")
+        check(pre(idle: 699) == "user_active", "preflight: guard window")
+        check(pre(review: true) == "user_active", "preflight: review card open")
+        func mid(_ stopped: Bool = false, seq: Bool = false, idle: Double = 5000, prompt: String? = nil, review: Bool = false) -> String? {
+            GatePolicy.interruption(stopped: stopped, userSeqChanged: seq, idleMs: idle, guardMs: 700, systemPrompt: prompt, reviewOpen: review)
+        }
+        check(mid() == nil, "checkpoint: all clear")
+        check(mid(true) == "stopped", "checkpoint: stop")
+        check(mid(seq: true) == "user_input", "checkpoint: new user input")
+        check(mid(idle: 100) == "user_input", "checkpoint: inside guard window")
+        check(mid(prompt: "coreautha") == "system_prompt", "checkpoint: system prompt appeared mid-action")
+        check(mid(review: true) == "review_open", "checkpoint: review card opened mid-action")
+        check(GatePolicy.errorCode(forInterruption: "system_prompt") == "system_prompt", "error code system_prompt")
+        check(GatePolicy.errorCode(forInterruption: "review_open") == "user_active", "error code for a card opened before posting")
+        check(GatePolicy.errorCode(forInterruption: "user_input") == "user_active", "error code user_active")
+        check(GatePolicy.errorCode(forInterruption: "stopped") == "stopped", "error code stopped")
+    }
+
+    // MARK: N4 detection
+
+    private static func w(_ owner: String, _ name: String? = nil, layer: Int = 0, alpha: Double = 1, _ wd: Double = 420, _ ht: Double = 220) -> WindowRow {
+        WindowRow(owner: owner, name: name, layer: layer, alpha: alpha, width: wd, height: ht)
+    }
+
+    private static func systemPrompt() {
+        // What a normal desktop looks like: must never match.
+        let desktop: [WindowRow] = [
+            w("Dock", "Dock", layer: 20, 1920, 1080),
+            w("Dock", nil, layer: -2147483624, 1920, 1080),
+            w("WindowServer", "Menubar", layer: 24, 1920, 24),
+            w("WindowServer", "StatusIndicator", layer: 25, 200, 24),
+            w("Control Centre", nil, layer: 25, 300, 24),
+            w("Control Center", "Control Center", layer: 25, 320, 480),
+            w("loginwindow", nil, layer: 2147483631, alpha: 0, 1920, 1080),
+            w("NotificationCenter", "Notification Center", layer: 23, 380, 120),
+            w("Spotlight", "Spotlight", layer: 8, 680, 60),
+            w("SystemUIServer", "AppleSpell", layer: 25, 30, 24),
+            w("SystemUIServer", "Item-0", layer: 25, 30, 24),
+            w("SystemUIServer", "Allow access permission", layer: 25, 300, 300),   // menu-bar layer: a menu extra
+            w("SystemUIServer", "Some panel", layer: 0, 400, 300),                   // no alert wording
+            w("SecurityAgent", nil, layer: 0, 1, 1),                                  // tiny helper window
+            w("SecurityAgent", nil, layer: 0, alpha: 0, 420, 220),                   // transparent
+            w("Finder", "Password Recovery", layer: 0, 800, 600),                    // an app's own window
+            w("System Settings", "Privacy & Security", layer: 0, 800, 600),
+            w("Safari", "Allow access?", layer: 0, 900, 700),
+        ]
+        check(SystemPromptPolicy.detect(desktop) == nil, "ordinary desktop (Dock, WindowServer, Control Centre, loginwindow shield hidden, menu extras) is not a prompt")
+        check(SystemPromptPolicy.detect([]) == nil, "empty window list is not a prompt")
+        let positives: [(String, WindowRow)] = [
+            ("SecurityAgent", w("SecurityAgent", nil, layer: 1000)),
+            ("UserNotificationCenter", w("UserNotificationCenter", nil, layer: 0)),
+            ("CoreServicesUIAgent", w("CoreServicesUIAgent", nil, layer: 0)),
+            ("universalAccessAuthWarn", w("universalAccessAuthWarn", nil, layer: 0)),
+            ("coreautha", w("coreautha", nil, layer: 0)),
+            ("coreauthd", w("coreauthd", nil, layer: 0)),
+            ("LocalAuthentication UI", w("LocalAuthentication UI", nil, layer: 0)),
+            ("authorizationhost", w("authorizationhost", nil, layer: 0)),
+            ("tccd", w("tccd", nil, layer: 0)),
+            ("SystemUIServer", w("SystemUIServer", "\"Terminal\" would like to access your Desktop", layer: 0, 420, 200)),
+        ]
+        for (owner, row) in positives {
+            check(SystemPromptPolicy.detect(desktop + [row]) == owner, "prompt owned by \(owner) is detected among ordinary windows")
+        }
+        check(SystemPromptPolicy.detect([w("SecurityAgent", nil, 119, 200)]) == nil, "under 120 pt wide is not a prompt")
+        check(SystemPromptPolicy.detect([w("SecurityAgent", nil, 200, 59)]) == nil, "under 60 pt tall is not a prompt")
+        check(SystemPromptPolicy.detect([w("SecurityAgent", nil, 120, 60)]) == "SecurityAgent", "exactly 120x60 is a prompt")
+        check(SystemPromptPolicy.detect([w("securityagent", nil)]) == nil, "owner names match exactly")
+        check(SystemPromptPolicy.owners.keys.allSatisfy { !["Dock", "WindowServer", "Control Centre", "Control Center", "loginwindow", "SystemUIServer"].contains($0) },
+              "owner list holds none of the always-on-screen processes")
+    }
+
+    // MARK: N3
+
+    private static func openPaths() {
+        let H = "/Users/someone"
+        let lex: [(String, String)] = [
+            ("/Applications/../tmp/x.app", "/tmp/x.app"),
+            ("/tmp/x.app/", "/tmp/x.app"),
+            ("//tmp///a/./b/../c", "/tmp/a/c"),
+            ("/../../etc", "/etc"),
+            ("/", "/"),
+        ]
+        for (i, o) in lex {
+            check(OpenPolicy.lexicalStandardize(i) == o, "standardize \(i) -> \(o) (got \(OpenPolicy.lexicalStandardize(i)))")
+        }
+        func refused(_ given: String, _ resolved: String? = nil, app: Bool = false, exec: Bool = false) -> Bool {
+            OpenPolicy.pathRefusal(given: given, resolved: resolved ?? given, isApplication: app, isExecutableFile: exec, home: H) != nil
+        }
+        // Apps: only from the four roots (plus the sealed Safari cryptex).
+        check(!refused("/Applications/TextEdit.app", app: true), "app in /Applications allowed")
+        check(!refused("/Applications/Utilities/Terminal.app", app: true), "app in /Applications/Utilities allowed")
+        check(!refused("/System/Applications/Notes.app", app: true), "app in /System/Applications allowed")
+        check(!refused("/System/Library/CoreServices/Finder.app", app: true), "app in CoreServices allowed")
+        check(!refused(H + "/Applications/Thing.app", app: true), "app in ~/Applications allowed")
+        check(!refused("/Applications/Safari.app", "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app", app: true),
+              "Safari through its cryptex symlink allowed")
+        check(refused("/tmp/Evil.app", app: true), "app in /tmp refused")
+        check(refused(H + "/Downloads/Evil.app", app: true), "app in ~/Downloads refused")
+        check(refused("/Volumes/Installer/Setup.app", app: true), "app on a mounted volume refused")
+        check(refused("/ApplicationsEvil/x.app", app: true), "prefix trick /ApplicationsEvil refused")
+        check(refused("/Applications/Link.app", "/tmp/Evil.app", app: true), "symlink in /Applications to an app elsewhere refused")
+        check(refused(H + "/Downloads/Thing", app: true), "app bundle without .app extension (Launch Services says app) outside roots refused")
+        check(refused("/tmp/notreally.app"), "anything named .app outside the roots refused")
+        check(refused("/System/Volumes/Data/Applications/X.app", app: true), "firmlinked Data-volume path is not an allowed root")
+        // Types refused anywhere, including under the app roots.
+        for e in ["pkg", "mpkg", "dmg", "command", "sh", "tool", "scpt", "scptd", "applescript", "workflow", "action",
+                  "terminal", "webloc", "inetloc", "fileloc", "url", "shortcut", "jar", "PKG", "Command"] {
+            check(refused("/tmp/x.\(e)"), ".\(e) refused")
+            check(refused("/Applications/x.\(e)"), ".\(e) refused inside /Applications too")
+        }
+        check(refused("/tmp/x.command "), "trailing space does not hide .command")
+        check(refused("/tmp/doc.txt", "/tmp/payload.command"), "symlink named .txt to a .command refused")
+        check(refused("/tmp/x.webloc", "/tmp/plain.txt"), "symlink named .webloc refused")
+        check(refused("/tmp/runme", exec: true), "executable file refused")
+        check(!refused("/tmp/report.pdf"), "ordinary document allowed")
+        check(!refused(H + "/Documents"), "folder allowed")
+        check(!refused("/tmp/.hidden"), "dot file with no extension allowed")
+    }
+
+    /// Added after the first review of this file's rules: clicks, an
+    /// uncaptured keyboard, launching by name, and an unreadable window list.
+    private static func followUps() {
+        check(ReviewPolicy.clickDecision(onAllow: false, visibleMs: 0) == "deny", "Deny click counts at once")
+        check(ReviewPolicy.clickDecision(onAllow: false, visibleMs: nil) == "deny", "Deny click counts before the card is drawn")
+        check(ReviewPolicy.clickDecision(onAllow: true, visibleMs: nil) == nil, "Allow click before the card is drawn is ignored")
+        check(ReviewPolicy.clickDecision(onAllow: true, visibleMs: 599) == nil, "Allow click at 599 ms is ignored")
+        check(ReviewPolicy.clickDecision(onAllow: true, visibleMs: 600) == "allow", "Allow click at 600 ms approves")
+
+        var t = ReviewKeyTracker(risk: "medium", heldAtOpen: [], shownAtMs: 1000)
+        t.keysCaptured = false
+        check(t.handle(down(R), nowMs: 6000).decision == nil, "medium Return never approves when keys are not captured")
+        check(t.handle(up(R), nowMs: 6050).decision == nil, "its key-up decides nothing")
+        check(t.handle(down(E), nowMs: 7000).decision == nil, "medium Enter never approves when keys are not captured")
+        var t2 = ReviewKeyTracker(risk: "medium", heldAtOpen: [], shownAtMs: 1000)
+        t2.keysCaptured = false
+        check(t2.handle(down(ESC), nowMs: 1100).decision == "deny", "Escape still denies when keys are not captured")
+        var t3 = ReviewKeyTracker(risk: "medium", heldAtOpen: [], shownAtMs: 1000)
+        check(t3.handle(down(R), nowMs: 6000).decision == "allow", "captured medium Return still approves")
+        check(ReviewPolicy.hint(risk: "medium", keysCaptured: false).hasPrefix("Click Allow"), "uncaptured medium card says to click")
+        check(ReviewPolicy.allowButtonHint(risk: "medium", keysCaptured: false) == "click", "uncaptured medium Allow button says click")
+
+        // A Return in the middle of typing is not an answer.
+        let A: Int64 = 0   // the "a" key
+        var ty = ReviewKeyTracker(risk: "medium", heldAtOpen: [], shownAtMs: 1000)
+        check(ty.handle(down(A), nowMs: 5000).handled == false, "an ordinary key is not a review key")
+        check(ty.handle(down(R), nowMs: 5200).decision == nil, "Return 200 ms after typing does not approve")
+        _ = ty.handle(up(R), nowMs: 5250)
+        check(ty.handle(down(R), nowMs: 5999).decision == nil, "Return 999 ms after typing does not approve")
+        _ = ty.handle(up(R), nowMs: 6010)
+        check(ty.handle(down(R), nowMs: 6100).decision == "allow", "Return after a second of no typing approves")
+        var ty2 = ReviewKeyTracker(risk: "medium", heldAtOpen: [], shownAtMs: 1000)
+        _ = ty2.handle(down(R, mods: true), nowMs: 5000)
+        check(ty2.handle(down(R), nowMs: 5300).decision == nil, "cmd+Return counts as typing for a following Return")
+        var ty3 = ReviewKeyTracker(risk: "medium", heldAtOpen: [], shownAtMs: 1000)
+        _ = ty3.handle(down(A), nowMs: 5000)
+        check(ty3.handle(down(ESC), nowMs: 5100).decision == "deny", "Escape denies even mid-typing")
+
+        let home = "/Users/sam"
+        check(OpenPolicy.launchRefusal(resolved: "/Applications/TextEdit.app", alreadyRunning: false, home: home) == nil, "launch from /Applications allowed")
+        check(OpenPolicy.launchRefusal(resolved: "/Users/sam/Applications/Tool.app", alreadyRunning: false, home: home) == nil, "launch from ~/Applications allowed")
+        check(OpenPolicy.launchRefusal(resolved: "/Users/sam/Downloads/Evil.app", alreadyRunning: false, home: home) != nil, "launch from Downloads refused")
+        check(OpenPolicy.launchRefusal(resolved: "/Volumes/Installer/Evil.app", alreadyRunning: false, home: home) != nil, "launch from a mounted image refused")
+        check(OpenPolicy.launchRefusal(resolved: "/Users/sam/Downloads/Tool.app", alreadyRunning: true, home: home) == nil, "an already running app is only brought forward")
+
+        check(SystemPromptPolicy.detect(nil) == SystemPromptPolicy.unreadable, "unreadable window list fails closed")
+        check(SystemPromptPolicy.detect([]) == nil, "an empty but readable window list is no prompt")
+        check(GatePolicy.preflightRefusal(stopped: false, tapAlive: true, systemPrompt: SystemPromptPolicy.detect(nil),
+                                          idleMs: 5000, guardMs: 700, reviewOpen: false) == "system_prompt",
+              "input is refused while the window list cannot be read")
+    }
+
+    private static func appNames() {
+        let ok: [(String, String)] = [("TextEdit", "TextEdit"), ("textedit.app", "textedit"), (" Notes ", "Notes"), ("Google Chrome", "Google Chrome")]
+        for (i, o) in ok { check(OpenPolicy.appName(i) == o, "app name '\(i)' -> '\(o)'") }
+        for bad in ["../Evil", "a/b", "/Applications/TextEdit", "..", "x..y", ".hidden", "~/Evil", "a:b", "", "   ", ".app", "a\u{0}b",
+                    "../Evil.app", " ../Evil.app ", String(repeating: "a", count: 101)] {
+            check(OpenPolicy.appName(bad) == nil, "app name '\(bad.prefix(20))' refused")
+        }
+    }
+}

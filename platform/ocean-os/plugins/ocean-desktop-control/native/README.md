@@ -27,8 +27,13 @@ already running, the new process's ScreenCaptureKit calls never answer (see `tes
 test/run.sh            # release build, then the headless suite on a private copy of the binaries
 test/run.sh --bench    # also measure and rewrite test/RESULTS.md
 python3 test/deskd_test.py --bin DIR --visible   # adds ONE short on-screen batch (see below)
+python3 test/deskd_test.py --bin DIR --visible-review   # on-screen review-card key and busy-timeout checks
 python3 test/coldwarm.py DIR                     # cold vs warm capture
+.build/release/deskd --selftest-pure             # table-driven checks of the pure safety rules (Policy.swift); no screen, no input
 ```
+
+`--selftest-pure` exits before the app, the event taps, capture or the overlay start, so it is safe while someone uses the
+Mac. `--visible-review` posts Return and Escape only while a review card is open and its swallowing key tap is installed.
 
 The default run is headless: the fixture (`deskd-fixture`) is a transparent, click-through, non-activating panel that is only
 read and driven through accessibility, no overlay is shown and no input event is posted. `--visible` waits for 10 s without

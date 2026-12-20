@@ -27,14 +27,15 @@ final class Safety {
     private var emitWindow: [Double] = []
     private var escTimes: [Double] = []
 
-    private var _reviewKeyHandler: ((_ allow: Bool) -> Bool)?
+    private var _reviewKeyGate: ((ReviewKeyInput) -> ReviewKeyOutcome)?
     private var _reviewTapActive = false
 
-    /// Called by the review card to take Return/Escape while it is open.
-    /// Returns true if it consumed the key (a review was open and is now decided).
-    var reviewKeyHandler: ((_ allow: Bool) -> Bool)? {
-        get { cond.lock(); defer { cond.unlock() }; return _reviewKeyHandler }
-        set { cond.lock(); _reviewKeyHandler = newValue; cond.unlock() }
+    /// Set by the review card while it is open. Every Return / Enter /
+    /// Escape the taps see goes through it (ReviewKeyTracker in Policy.swift
+    /// decides); it resolves the card itself when the key answers it.
+    var reviewKeyGate: ((ReviewKeyInput) -> ReviewKeyOutcome)? {
+        get { cond.lock(); defer { cond.unlock() }; return _reviewKeyGate }
+        set { cond.lock(); _reviewKeyGate = newValue; cond.unlock() }
     }
 
     /// True while the active (swallowing) review key tap is installed.
@@ -428,6 +429,24 @@ private func isTagged(_ e: CGEvent) -> Bool {
     e.getIntegerValueField(.eventSourceUserData) == deskdEventTag
 }
 
+private func activityKind(_ type: CGEventType) -> String {
+    switch type {
+    case .keyDown, .keyUp, .flagsChanged: return "key"
+    case .scrollWheel: return "scroll"
+    case .leftMouseDown, .rightMouseDown, .otherMouseDown: return "mouse_down"
+    case .leftMouseUp, .rightMouseUp, .otherMouseUp: return "mouse_up"
+    default: return "mouse_move"
+    }
+}
+
+private func reviewKeyInput(_ type: CGEventType, _ event: CGEvent) -> ReviewKeyInput {
+    let mods: CGEventFlags = [.maskCommand, .maskControl, .maskAlternate, .maskShift]
+    return ReviewKeyInput(code: event.getIntegerValueField(.keyboardEventKeycode),
+                          isDown: type == .keyDown,
+                          autorepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0,
+                          modifiers: !event.flags.intersection(mods).isEmpty)
+}
+
 private func listenCallback(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent,
                             refcon: UnsafeMutableRawPointer?) -> Unmanaged<CGEvent>? {
     if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
@@ -446,23 +465,28 @@ private func listenCallback(proxy: CGEventTapProxy, type: CGEventType, event: CG
     }
     Safety.shared.noteUserInput(kind: kind)
     Tracer.shared.observe(type: type, event: event)
+    // Fallback when the swallowing review tap could not be installed: the
+    // same key rules (ReviewKeyTracker) decide, but this listen-only tap
+    // cannot keep the key from the app underneath.
+    var reviewOutcome: ReviewKeyOutcome? = nil
+    if (type == .keyDown || type == .keyUp) && !Safety.shared.reviewTapActive,
+       let gate = Safety.shared.reviewKeyGate {
+        let o = gate(reviewKeyInput(type, event))
+        if o.handled { reviewOutcome = o }
+    }
+    if reviewOutcome?.activity ?? true {
+        Overlay.noteReviewActivity(activityKind(type))
+    }
     if type == .keyDown {
         let code = event.getIntegerValueField(.keyboardEventKeycode)
         let repeatFlag = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
         let f = event.flags
         if code == kcPeriod && f.contains(.maskCommand) && f.contains(.maskControl) && f.contains(.maskAlternate) {
             Safety.shared.latchStop(source: "hotkey")
-        } else if code == kcEscape && !repeatFlag {
-            // Fallback when the swallowing review tap could not be installed:
-            // Escape still denies an open review. Otherwise it counts toward
-            // the triple-Escape stop.
-            if !Safety.shared.reviewTapActive, let h = Safety.shared.reviewKeyHandler, h(false) {
-                // consumed by the review
-            } else {
-                Safety.shared.noteEscape()
-            }
-        } else if (code == kcReturn || code == kcEnter) && !repeatFlag && !Safety.shared.reviewTapActive {
-            if let h = Safety.shared.reviewKeyHandler { _ = h(true) }
+        } else if code == kcEscape && !repeatFlag && reviewOutcome == nil {
+            // An Escape the review card did not take counts toward the
+            // triple-Escape stop.
+            Safety.shared.noteEscape()
         }
     }
     return Unmanaged.passUnretained(event)
@@ -475,20 +499,21 @@ private func reviewCallback(proxy: CGEventTapProxy, type: CGEventType, event: CG
         return Unmanaged.passUnretained(event)
     }
     if isTagged(event) { return Unmanaged.passUnretained(event) }
-    let code = event.getIntegerValueField(.keyboardEventKeycode)
-    guard code == kcReturn || code == kcEnter || code == kcEscape else {
+    guard type == .keyDown || type == .keyUp else { return Unmanaged.passUnretained(event) }
+    guard let gate = Safety.shared.reviewKeyGate else { return Unmanaged.passUnretained(event) }
+    let o = gate(reviewKeyInput(type, event))
+    // Not a review key (or Return with a modifier): the listen tap sees it
+    // as ordinary input.
+    guard o.handled else { return Unmanaged.passUnretained(event) }
+    guard o.swallow else {
+        // Passed through to the app (the key-up of a press that started
+        // before the card); the listen tap notes it as input.
         return Unmanaged.passUnretained(event)
     }
-    // Bare Return/Escape only; with modifiers it belongs to the app.
-    let mods: CGEventFlags = [.maskCommand, .maskControl, .maskAlternate, .maskShift]
-    if !event.flags.intersection(mods).isEmpty { return Unmanaged.passUnretained(event) }
-    guard let handler = Safety.shared.reviewKeyHandler else { return Unmanaged.passUnretained(event) }
-    if type == .keyDown {
-        Safety.shared.noteUserInput(kind: "key")
-        if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
-            _ = handler(code != kcEscape)
-        }
-    }
-    // Swallow so the approval key never reaches the app underneath.
+    // Swallowed events never reach the listen tap, so note them here.
+    if type == .keyDown { Safety.shared.noteUserInput(kind: "key") }
+    if o.activity { Overlay.noteReviewActivity("key") }
+    // Swallow: neither an approval key nor an ignored Return / Escape ever
+    // reaches the app underneath while the card is open.
     return nil
 }
