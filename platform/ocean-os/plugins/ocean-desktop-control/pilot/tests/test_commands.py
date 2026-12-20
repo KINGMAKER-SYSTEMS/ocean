@@ -100,5 +100,18 @@ class LineScannerTests(unittest.TestCase):
         self.assertEqual([e[0] for e in ev], ["action", "top"])
 
 
+
+class ClearField(unittest.TestCase):
+    def test_empty_text_clears_a_named_field_and_keeps_the_batch(self):
+        say, acts = parse_reply('type 3 "" ; key cmd+shift+g ; type "~/bench"')
+        self.assertEqual([a["do"] for a in acts], ["type", "key", "type"])
+        self.assertEqual(acts[0]["target"], 3)
+        self.assertEqual(acts[0]["text"], "")
+
+    def test_bare_empty_type_is_still_rejected(self):
+        with self.assertRaises(InvalidAction):
+            parse_reply('type ""')
+
+
 if __name__ == "__main__":
     unittest.main()

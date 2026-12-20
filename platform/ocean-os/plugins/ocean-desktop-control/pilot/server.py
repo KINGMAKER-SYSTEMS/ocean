@@ -5,10 +5,13 @@ import json
 import os
 import queue
 import socket
+import stat
 import threading
 from typing import Any, Dict, Optional
 
 from .loop import Pilot, PilotError
+
+MAX_LINE = 1 << 20   # one request line; a longer one closes the connection
 
 
 class _Client(object):
@@ -36,22 +39,33 @@ class ControlServer(object):
         self.stopped = threading.Event()
 
     def start(self) -> "ControlServer":
-        d = os.path.dirname(self.path)
-        os.makedirs(d, mode=0o700, exist_ok=True)
+        d = os.path.dirname(self.path) or "."
+        # Make the directory private only if we create it: an existing
+        # directory (a shared one, or one the user chose) is left as it is.
+        if not os.path.isdir(d):
+            try:
+                os.makedirs(d, mode=0o700)
+                os.chmod(d, 0o700)
+            except FileExistsError:
+                pass
         try:
-            os.chmod(d, 0o700)
-        except OSError:
-            pass
-        if os.path.exists(self.path):
+            st = os.lstat(self.path)
+        except FileNotFoundError:
+            st = None
+        if st is not None:
+            if not stat.S_ISSOCK(st.st_mode) or st.st_uid != os.getuid():
+                raise RuntimeError("refusing to start: %s exists and is not a socket owned by this user; "
+                                   "remove it or choose another --socket" % self.path)
             probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
                 probe.connect(self.path)
-                probe.close()
+            except OSError:
+                pass            # a stale socket of ours: nobody is listening
+            else:
                 raise RuntimeError("another pilot is already listening on %s" % self.path)
-            except (ConnectionRefusedError, FileNotFoundError, OSError) as e:
-                if isinstance(e, RuntimeError):
-                    raise
-                os.unlink(self.path)
+            finally:
+                probe.close()
+            os.unlink(self.path)
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         old = os.umask(0o177)
         try:
@@ -120,7 +134,12 @@ class ControlServer(object):
     def _reader(self, c: _Client):
         f = c.conn.makefile("rb")
         try:
-            for line in f:
+            while True:
+                line = f.readline(MAX_LINE + 1)
+                if not line:
+                    break
+                if len(line) > MAX_LINE and not line.endswith(b"\n"):
+                    break           # an over-long request line: drop the connection
                 line = line.strip()
                 if not line:
                     continue
@@ -148,6 +167,10 @@ class ControlServer(object):
             with self._lock:
                 if c in self.clients:
                     self.clients.remove(c)
+            try:
+                f.close()
+            except OSError:
+                pass
             try:
                 c.conn.close()
             except OSError:

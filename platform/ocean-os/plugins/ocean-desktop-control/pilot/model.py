@@ -127,7 +127,10 @@ class ActionScanner(object):
                     self.in_str = True
             elif c in "{[":
                 if not self.stack:
-                    if c == "{":
+                    # only a reply that IS a JSON object counts: one that starts
+                    # with "{" (after whitespace and an optional code fence).
+                    # JSON inside prose is text, never an action.
+                    if c == "{" and _only_fence(s[:i]):
                         self.top_start = i
                         self.stack.append([c, i, False])
                 else:
@@ -150,7 +153,7 @@ class ActionScanner(object):
                                 events.append(("top", obj))
                                 self.pos = i + 1
                                 return events
-                            # not ours: forget it and keep scanning
+                            # not ours: no later "{" can start a reply
                             self._reset_scan()
                         elif len(self.stack) == 2 and self.stack[1][2]:
                             try:
@@ -198,6 +201,13 @@ class LineScanner(object):
                 events.append(("action", a))
             events.append(("top", {"actions": acts}))
             return events
+
+
+_FENCE_PREFIX = re.compile(r"^\s*(```[A-Za-z0-9_-]*[ \t]*\n)?\s*$")
+
+
+def _only_fence(prefix: str) -> bool:
+    return bool(_FENCE_PREFIX.match(prefix))
 
 
 def _looks_like_reply(obj: Dict[str, Any]) -> bool:

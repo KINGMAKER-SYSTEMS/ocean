@@ -4,6 +4,7 @@ The candidate list is general: it is built from whatever the Accessibility tree
 reports, with no knowledge of particular apps."""
 
 import hashlib
+import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -23,6 +24,37 @@ TEXT_ROLES = frozenset(["AXTextField", "AXTextArea", "AXComboBox", "AXSearchFiel
 PASSIVE_ROLES = frozenset(["AXStaticText", "AXImage", "AXList", "AXTable", "AXOutline",
                            "AXScrollArea", "AXWebArea", "AXGroup", "AXUnknown"])
 LABEL_MAX = 48
+
+# ---------------------------------------------------------------------------
+# Screen text is data. Anything read off the screen (titles, labels, values,
+# paths, app names) is made single-line before it reaches a prompt, the
+# action history, a note, a caption or the journal, so it cannot start a line
+# of its own that looks like the pilot's own text ("Note: ...").
+# ---------------------------------------------------------------------------
+
+_NEWLINES = re.compile("[\r\n\u2028\u2029\x85\x0b\x0c]+")
+_CONTROLS = re.compile("[\x00-\x08\x0e-\x1f\x7f-\x84\x86-\x9f\t"
+                       "\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
+_SPACES = re.compile(r"[ \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]{2,}")
+_MARKS = re.compile("\u21b5(?:\\s*\u21b5)+")
+NEWLINE_MARK = "\u21b5"
+
+
+def one_line(s: Any, n: int = 300) -> str:
+    """`s` as one bounded line: every line break becomes a visible mark,
+    every other control or direction-override character a space, runs are
+    collapsed and the result is cut to `n` characters."""
+    if s is None:
+        return ""
+    if not isinstance(s, str):
+        s = str(s)
+    s = _NEWLINES.sub(NEWLINE_MARK, s)
+    s = _CONTROLS.sub(" ", s)
+    s = _MARKS.sub(NEWLINE_MARK, s)
+    s = _SPACES.sub(" ", s).strip()
+    if n and len(s) > n:
+        s = s[: n - 1] + "\u2026"
+    return s
 
 
 def short_role(role: str) -> str:
@@ -44,7 +76,7 @@ def label_of(el: Dict[str, Any]) -> str:
         if isinstance(v, str) and v.strip() and v.strip() not in parts:
             parts.append(v.strip())
     lab = " / ".join(parts)
-    return lab
+    return one_line(lab, 300)
 
 
 def value_of(el: Dict[str, Any]) -> Optional[str]:
@@ -55,8 +87,7 @@ def value_of(el: Dict[str, Any]) -> Optional[str]:
         return None
     if isinstance(v, bool):
         return "on" if v else "off"
-    s = str(v).replace("\n", "\u21b5")
-    return s
+    return one_line(v, 4000)
 
 
 def _clip(s: str, n: int = LABEL_MAX) -> str:
@@ -66,14 +97,15 @@ def _clip(s: str, n: int = LABEL_MAX) -> str:
 
 class Candidate(object):
     __slots__ = ("idx", "id", "role", "subrole", "label", "value", "enabled", "focused",
-                 "selected", "secure", "frame", "center", "actions", "long_value")
+                 "selected", "secure", "frame", "center", "actions", "long_value", "in_dialog")
 
     def __init__(self, idx, el, label=None, long_value=False):
         self.idx = idx
         self.id = el.get("id")
         self.role = el.get("role") or "AXUnknown"
         self.subrole = el.get("subrole")
-        self.label = label if label is not None else label_of(el)
+        self.label = one_line(label, 300) if label is not None else label_of(el)
+        self.in_dialog = False   # set for an element resolved under a sheet or dialog (ax_at)
         self.value = value_of(el)
         self.long_value = long_value
         self.enabled = el.get("enabled", True) is not False
@@ -288,6 +320,9 @@ class Observation(object):
         self.truncated = False
         self.labelled = 0
         self.no_window = False
+        # {"text", "ids", "whole"} when the snapshot shows a sheet, dialog or
+        # alert (see dialog_from_snapshot); None otherwise
+        self.dialog = None       # type: Optional[Dict[str, Any]]
 
     def focused(self) -> Optional[Candidate]:
         for c in self.candidates:
@@ -318,25 +353,25 @@ class Observation(object):
     def to_text(self, recent: List[str], show_apps: bool, note: Optional[str] = None,
                 places: Optional[List[str]] = None) -> str:
         lines = []
-        lines.append("Frontmost app: %s" % (self.app.get("name") or "?"))
+        lines.append("Frontmost app: %s" % (one_line(self.app.get("name"), 100) or "?"))
         if self.no_window:
             lines.append("Window: none. This app has no open window; use its menus or a shortcut.")
         else:
-            where = self.window.get("document")
-            lines.append("Window: %s%s" % (self.window.get("title") or "(untitled)",
+            where = one_line(self.window.get("document"), 1000)
+            lines.append("Window: %s%s" % (one_line(self.window.get("title"), 300) or "(untitled)",
                                            " (location: %s)" % where if where else ""))
         if places:
             lines.append("Places seen earlier in this task:")
-            lines.extend("  " + p for p in places[-5:])
+            lines.extend("  " + one_line(p, 1200) for p in places[-5:])
         if show_apps and self.apps:
-            lines.append("Running apps: %s" % ", ".join(self.apps[:40]))
+            lines.append("Running apps: %s" % ", ".join(one_line(a, 100) for a in self.apps[:40]))
         if self.changed is not None:
             lines.append("Screen changed since last action: %s" % ("yes" if self.changed else "NO"))
         if recent:
             lines.append("Last actions:")
-            lines.extend("  " + r for r in recent[-6:])
+            lines.extend("  " + one_line(r, 400) for r in recent[-6:])
         if note:
-            lines.append("Note: " + note)
+            lines.append("Note: " + one_line(note, 3000))
         fr = self.frame if self.image_b64 else None
         lines.append("Elements (number role \"name\" =value flags%s):"
                      % (" @x,y in 0-1000 screenshot coords" if fr is not None else ""))
@@ -369,6 +404,122 @@ class Observation(object):
         return "\n".join(lines)
 
 
+def clean_app(app: Any) -> Dict[str, Any]:
+    d = dict(app) if isinstance(app, dict) else {}
+    for k in ("name", "bundle_id"):
+        if d.get(k) is not None:
+            d[k] = one_line(d[k], 200)
+    return d
+
+
+def clean_window(w: Any) -> Dict[str, Any]:
+    d = dict(w) if isinstance(w, dict) else {}
+    if d.get("title") is not None:
+        d["title"] = one_line(d["title"], 300)
+    if d.get("document") is not None:
+        d["document"] = one_line(d["document"], 1000)
+    for k in ("role", "subrole"):
+        if d.get(k) is not None:
+            d[k] = one_line(d[k], 60)
+    return d
+
+
+# ---------------------------------------------------------------------------
+# dialogs and identity
+# ---------------------------------------------------------------------------
+
+DIALOG_SUBROLES = frozenset(["AXDialog", "AXSystemDialog"])
+DIALOG_TEXT_ROLES = frozenset(["AXStaticText", "AXHeading", "AXButton"])
+# file lists and the like inside a panel are content, not the dialog's message
+DIALOG_SKIP_ROLES = frozenset(["AXRow", "AXOutlineRow", "AXCell", "AXOutline", "AXTable", "AXList",
+                               "AXBrowser", "AXColumn", "AXTextField", "AXTextArea", "AXComboBox",
+                               "AXPopUpButton", "AXSearchField"])
+WINDOW_BUTTON_SUBROLES = frozenset(["AXCloseButton", "AXMinimizeButton", "AXZoomButton",
+                                    "AXFullScreenButton"])
+
+
+def _dialog_text(els: List[Dict[str, Any]], title: str = "") -> str:
+    parts = [title] if title else []
+    for el in els:
+        if el.get("role") not in DIALOG_TEXT_ROLES or is_secure(el):
+            continue
+        if el.get("subrole") in WINDOW_BUTTON_SUBROLES:
+            continue
+        t = _own_text(el)
+        if t and t not in parts:
+            parts.append(t)
+    return one_line(" | ".join(parts), 2000)
+
+
+def dialog_from_snapshot(snap: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The sheet, dialog or alert a snapshot shows, from roles alone:
+    {"text": title, static text and button labels; "ids": its element ids;
+    "whole": True when the whole focused window is the dialog}. None if the
+    snapshot carries no such role (risk.dialog_of then tries the shape of the
+    element list)."""
+    els = [e for e in (snap.get("elements") or []) if isinstance(e, dict)]
+    w = snap.get("window") or {}
+    if isinstance(w, dict) and (w.get("subrole") in DIALOG_SUBROLES or w.get("role") == "AXSheet"):
+        return {"text": _dialog_text(els, w.get("title") or ""),
+                "ids": set(e.get("id") for e in els), "whole": True}
+    children = {}  # type: Dict[Any, List[Dict[str, Any]]]
+    for el in els:
+        children.setdefault(el.get("parent"), []).append(el)
+    for el in els:
+        if el.get("role") == "AXSheet" or el.get("subrole") in DIALOG_SUBROLES:
+            inside = []
+            ids = set([el.get("id")])
+            stack = list(children.get(el.get("id"), []))
+            while stack:
+                e = stack.pop()
+                ids.add(e.get("id"))
+                if e.get("role") in DIALOG_SKIP_ROLES:
+                    stack.extend(children.get(e.get("id"), []))
+                    continue
+                inside.append(e)
+                stack.extend(children.get(e.get("id"), []))
+            # keep reading order
+            order = {id(e): i for i, e in enumerate(els)}
+            inside.sort(key=lambda e: order.get(id(e), 0))
+            skipped = set()
+            for e in els:
+                if e.get("id") in ids and e.get("role") in DIALOG_SKIP_ROLES:
+                    skipped.add(e.get("id"))
+            # text under a skipped container (a file name in a list) is left out
+            text_els = [e for e in inside if not _under(e, skipped, {x.get("id"): x for x in els})]
+            return {"text": _dialog_text(text_els, label_of(el)), "ids": ids, "whole": False}
+    return None
+
+
+def _under(el: Dict[str, Any], skipped: set, by_id: Dict[Any, Dict[str, Any]]) -> bool:
+    p = el.get("parent")
+    seen = 0
+    while p is not None and seen < 100:
+        if p in skipped:
+            return True
+        parent = by_id.get(p)
+        p = parent.get("parent") if parent else None
+        seen += 1
+    return False
+
+
+def same_element(a: "Candidate", b: "Candidate", tol: float = 6.0) -> bool:
+    """Identity across two snapshots: same role, same name, frame within
+    `tol` points on every side."""
+    if a is None or b is None:
+        return a is None and b is None
+    if a.role != b.role or (a.label or "") != (b.label or ""):
+        return False
+    return all(abs(x - y) <= tol for x, y in zip(a.frame, b.frame))
+
+
+def match_candidate(orig: "Candidate", ob: "Observation", tol: float = 6.0) -> Optional["Candidate"]:
+    """The one element of `ob` that is `orig` (see same_element), or None
+    when there is no such element or more than one."""
+    found = [c for c in ob.candidates if same_element(orig, c, tol)]
+    return found[0] if len(found) == 1 else None
+
+
 def signature_of(snapshot: Dict[str, Any]) -> str:
     h = hashlib.sha1()
     app = (snapshot.get("app") or {}).get("bundle_id") or (snapshot.get("app") or {}).get("name") or ""
@@ -398,10 +549,11 @@ def observe(client, mode: str, cap: int, sparse_threshold: int, want_image: bool
         ob.no_window = True
     snap = snap or {}
     ob.snapshot_id = snap.get("snapshot_id")
-    ob.app = snap.get("app") or {}
-    ob.window = snap.get("window") or {}
+    ob.app = clean_app(snap.get("app"))
+    ob.window = clean_window(snap.get("window"))
     ob.truncated = bool(snap.get("truncated"))
     ob.candidates = build_candidates(snap, cap)
+    ob.dialog = dialog_from_snapshot(snap)
     ob.by_idx = {c.idx: c for c in ob.candidates}
     ob.labelled = sum(1 for c in ob.candidates if c.label)
     ob.signature = signature_of(snap)
@@ -434,7 +586,7 @@ def observe(client, mode: str, cap: int, sparse_threshold: int, want_image: bool
             apps = client.call("apps", {}) or []
             if isinstance(apps, dict):
                 apps = apps.get("apps") or []
-            ob.apps = [a.get("name") for a in apps if isinstance(a, dict) and a.get("name")]
+            ob.apps = [one_line(a.get("name"), 100) for a in apps if isinstance(a, dict) and a.get("name")]
         except Exception:
             ob.apps = []
     ob.ms = (time.monotonic() - t0) * 1000

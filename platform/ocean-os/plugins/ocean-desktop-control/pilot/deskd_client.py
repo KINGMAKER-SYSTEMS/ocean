@@ -63,8 +63,14 @@ class DeskdGone(DeskdError):
     code = "gone"
 
 
+class SystemPrompt(DeskdError):
+    """A macOS permission or password prompt is on screen; every input method
+    refuses until the person answers it."""
+    code = "system_prompt"
+
+
 ERROR_TYPES = {c.code: c for c in (UserActive, Stopped, SecureInput, NotFound,
-                                    NotPermitted, BadRequest, DeskdGone)}
+                                    NotPermitted, BadRequest, DeskdGone, SystemPrompt)}
 
 
 def error_from(code: str, message: str, method: str = "") -> DeskdError:

@@ -22,11 +22,17 @@ from . import tars
 from .actions import (Action, InvalidAction, execute, ground, parse_reply, parse_uitars,
                       split_reply, validate)
 from .deskd_client import (BadRequest, DeskdError, DeskdGone, DeskdTimeout, NotFound,
-                           NotPermitted, SecureInput, Stopped, UserActive)
+                           NotPermitted, SecureInput, Stopped, SystemPrompt, UserActive)
 from .journal import Journal
 from .model import ModelCall, ModelCancelled, ModelClient, ModelError, ModelTimeout, ModelUnavailable
-from .observe import Frame, Observation, observe
-from .risk import classify, review_text
+from .observe import (DIALOG_SUBROLES, Candidate, Frame, Observation, match_candidate, observe,
+                      one_line, same_element)
+from .risk import ORDER, classify, is_nav_combo, review_text
+
+# Actions that can land on a point; a point with no element under it in the
+# snapshot is resolved with the helper's ax_at before it is classified.
+POINTER_KINDS = frozenset(["press", "click", "double_click", "right_click", "type", "drag"])
+OVERHEAD_KEEP = 1000   # cycle overhead samples kept for the session (500 per task)
 
 STOP_WORDS = {"stop", "stop it", "stop now", "halt", "abort", "emergency stop", "stop stop"}
 PAUSE_WORDS = {"pause", "wait", "hold on", "hold", "hang on", "one sec", "one second",
@@ -94,7 +100,7 @@ class Task(object):
         self.ack_ms = None
         self.state = "running"
         self.last_obs_summary = None
-        self.overhead_ms = []      # type: List[float]
+        self.overhead_ms = collections.deque(maxlen=OVERHEAD_KEEP // 2)  # type: Deque[float]
 
 
 class Review(object):
@@ -108,6 +114,7 @@ class Review(object):
         self.event = threading.Event()
         self.decision = None   # type: Optional[str]
         self.via = None        # type: Optional[str]
+        self.user_input = 0    # the person's own input events seen while the card was open
 
     def resolve(self, decision: str, via: str) -> bool:
         if self.event.is_set():
@@ -160,7 +167,7 @@ class Pilot(object):
         self._planner_no_images = False
         self._tars_call = False
         self._batch_focus = None
-        self.overhead_ms = []  # type: List[float]
+        self.overhead_ms = collections.deque(maxlen=OVERHEAD_KEEP)  # type: Deque[float]
 
     # ------------------------------------------------------------------
     # lifecycle
@@ -271,10 +278,11 @@ class Pilot(object):
         self.deskd.notify(method, params)   # best effort, never blocks a step
 
     def _caption(self, text: str, role: str = "assistant", ttl_ms: int = 4000, task=None):
+        text = one_line(text, 300)
         if not text:
             return
-        self._overlay("overlay.caption", text=text[:300], role=role, ttl_ms=ttl_ms)
-        self.emit("caption", task=task, text=text[:300], role=role)
+        self._overlay("overlay.caption", text=text, role=role, ttl_ms=ttl_ms)
+        self.emit("caption", task=task, text=text, role=role)
 
     def _speak(self, text: str, task=None):
         if not text:
@@ -303,8 +311,14 @@ class Pilot(object):
         if name == "user_input":
             with self._cv:
                 self._last_user_input = time.monotonic()
-                if self._review is not None:
-                    return  # the person is answering the review card
+                rv = self._review
+                if rv is not None:
+                    # Either the person answering the card or the person busy
+                    # with something else; a medium card that then times out
+                    # is denied (see _review_action).
+                    if not rv.event.is_set():
+                        rv.user_input += 1
+                    return
                 if self.task is not None and self.state in ("thinking", "acting", "paused"):
                     self._user_paused = True
                     self._bump("user_input")
@@ -343,6 +357,14 @@ class Pilot(object):
             if source == "agent" and rv is not None and not rv.event.is_set():
                 # refused before anything is shown or counted
                 raise PilotError("review_open", "a review is open; only the person can answer it")
+            if source == "agent" and words not in STOP_WORDS:
+                # The person's pause and the person's answer belong to the
+                # person. An agent may still stop everything.
+                if self._manual_pause:
+                    raise PilotError("paused", "the person paused this task; only they can continue it")
+                if self.task is not None and self.task.waiting_answer:
+                    raise PilotError("waiting_for_person",
+                                     "the task is waiting for the person's answer")
             self._turns += 1
             turn_id = "t%d" % self._turns
             # visible sign of life first
@@ -356,6 +378,11 @@ class Pilot(object):
                     raise PilotError("review_open", "a review is open; only the person can answer it")
                 if source == "voice" and (words in YES_WORDS or words in NO_WORDS):
                     dec = "allow" if words in YES_WORDS else "deny"
+                    if dec == "allow" and rv.risk == "high":
+                        # a high card needs a yes on the screen; the card stays open
+                        self._caption("This one needs your yes on the screen: click Allow on the card.",
+                                      "status", 6000)
+                        return {"turn_id": turn_id, "task_id": rv.task_id}
                     self._resolve_review(dec, "voice")
                     return {"turn_id": turn_id, "task_id": rv.task_id}
                 self._resolve_review("deny", "superseded")
@@ -653,7 +680,8 @@ class Pilot(object):
             t = self._new_task(goal, it["source"], it["turn_id"], it["t"])
             t.ack_ms = None
         else:
-            task.corrections.append(it["text"])
+            task.corrections.append(it["text"] if it["source"] != "agent"
+                                    else "(from an Ocean agent, not the person) " + it["text"])
             task.goal = goal
             task.prefix_hash = None
             task.same = 0
@@ -794,7 +822,8 @@ class Pilot(object):
                     continue
                 w = r.get("window") if isinstance(r, dict) else None
                 if isinstance(w, dict) and w.get("document"):
-                    task.places['%s window "%s"' % (a.get("name") or "?", w.get("title") or "")] = w["document"]
+                    task.places['%s window "%s"' % (one_line(a.get("name"), 100) or "?",
+                                                    one_line(w.get("title"), 200))] = one_line(w["document"], 1000)
                     found += 1
         except (Stopped, DeskdGone, DeskdTimeout, DeskdError):
             pass                   # the observe that follows reports a stop or a dead helper
@@ -865,6 +894,7 @@ class Pilot(object):
         top_obj = None
         streamed = 0
         epoch_box = [epoch0]
+        cur_box = [ob]      # the latest look at the screen in this batch
         guard = self._guard_factory(task, epoch_box)
         self._batch_focus = None
         t_last = t_plan0
@@ -956,7 +986,7 @@ class Pilot(object):
                         raw = pending.pop(0)
                         plan_ms = (time.monotonic() - t_last) * 1000
                         r = self._act(task, ob, raw, batch, guard, epoch_box, plan_ms,
-                                      ob.ms if batch == 0 else 0.0)
+                                      ob.ms if batch == 0 else 0.0, cur_box)
                         t_last = time.monotonic()
                         batch += 1
                         if r in ("ran", "ran_last"):
@@ -1036,7 +1066,9 @@ class Pilot(object):
             d = os.path.join(self.cfg.state_dir, "frames", task.id)
             os.makedirs(d, mode=0o700, exist_ok=True)
             name = "%03d.jpg" % task.cycles
-            with open(os.path.join(d, name), "wb") as fh:
+            fd = os.open(os.path.join(d, name),
+                         os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            with os.fdopen(fd, "wb") as fh:
                 fh.write(base64.b64decode(b64))
             self.journal.write(task.id, "frame", {"file": "frames/%s/%s" % (task.id, name),
                                                   "w": w, "h": h, "sent_to_model": sent})
@@ -1080,6 +1112,7 @@ class Pilot(object):
         return msgs, client
 
     def _ask(self, task: Task, question: str):
+        question = one_line(question, 300)
         task.waiting_answer = True
         self.emit("caption", text=question, role="assistant")
         self._overlay("overlay.caption", text=question, role="assistant", ttl_ms=15000)
@@ -1092,16 +1125,25 @@ class Pilot(object):
     # one action
     # ------------------------------------------------------------------
     def _act(self, task: Task, ob: Observation, raw: Dict[str, Any], batch: int, guard,
-             epoch_box: List[int], plan_ms: float, observe_ms: float) -> str:
-        """Returns ran | ran_last | stop | abandon | end."""
+             epoch_box: List[int], plan_ms: float, observe_ms: float,
+             cur_box: Optional[List[Observation]] = None) -> str:
+        """Returns ran | ran_last | stop | abandon | end.
+
+        `ob` is what the planner saw (its element numbers); `cur_box[0]` is the
+        latest look at the screen in this batch. Every action after the first
+        except a bare `type` without a line break, `wait` and a navigation key
+        is classified against a fresh look, and an element it names is found
+        again in that look by identity."""
         t0 = time.monotonic()
+        if cur_box is None:
+            cur_box = [ob]
         try:
             a = validate(raw, ob)
         except InvalidAction as e:
             task.invalid += 1
             task.notes.append("Your action %s was rejected: %s." % (json.dumps(raw)[:120], e))
             self.emit("step", n=task.steps + 1, action={"do": str(raw.get("do"))[:20], "desc": "invalid"},
-                      risk="low", ok=False, error="invalid: %s" % e,
+                      risk="low", ok=False, error="invalid: %s" % one_line(e, 200),
                       ms=_ms(observe_ms, plan_ms, 0, 0, 0), via="key")
             return "stop"
         task.invalid = 0
@@ -1120,23 +1162,42 @@ class Pilot(object):
                     self._cv.wait(deadline - time.monotonic())
             task.recent.append("wait %dms" % a.ms)
             return "ran" if self.epoch == epoch_box[0] else "abandon"
+        desc = a.describe(ob)
+        # ---- a fresh look for follow-ups
+        cur = cur_box[0]
+        if batch > 0 and self._needs_fresh_look(a):
+            fresh = self._fresh_look(task, ob)
+            if isinstance(fresh, str):
+                return fresh
+            cur = cur_box[0] = fresh
+        a_run = a
+        if cur is not ob:
+            a_run = _reground(a, ob, cur)
+            if a_run is None:
+                task.notes.append("The screen changed while your reply ran: the element for %s is not "
+                                  "where it was. Here is a fresh view." % desc)
+                self.journal.write(task.id, "dropped", {"action": desc, "reason": "not found again"})
+                return "stop"
         try:
-            g = ground(a, ob)
+            g = ground(a_run, cur)
         except InvalidAction as e:
-            task.notes.append("Could not place %s: %s." % (a.describe(ob), e))
+            task.notes.append("Could not place %s: %s." % (desc, e))
             return "stop"
         t_ground = (time.monotonic() - t0) * 1000
         risk_cand = g.cand
-        if a.do == "type" and g.cand is None and self._batch_focus is not None:
+        if risk_cand is None and a_run.point is not None and a_run.do in POINTER_KINDS and g.x is not None:
+            risk_cand = self._element_at(g.x, g.y)   # what is really under the point
+        if a.do == "type" and risk_cand is None and self._batch_focus is not None:
             risk_cand = self._batch_focus   # focus moved earlier in this batch
-        v = classify(a, risk_cand, ob)
+        v = classify(a_run, risk_cand, cur)
         secure = bool(risk_cand is not None and risk_cand.secure)
-        desc = a.describe(ob)
-        pub = a.public(ob, secure=secure or (a.do == "type" and ob.focused() is not None and ob.focused().secure))
+        cf = cur.focused()
+        pub = a.public(ob, secure=secure or (a.do == "type" and cf is not None and cf.secure))
         pub["desc"] = desc if not secure else "type into a secure field [refused]"
         target = None
         if g.cand is not None:
-            target = {"role": g.cand.role, "label": g.cand.label[:80], "idx": g.cand.idx}
+            target = {"role": g.cand.role, "label": one_line(g.cand.label, 80),
+                      "idx": a.target if a.target is not None else g.cand.idx}
         if v.refuse:
             task.refusals += 1
             pub["text"] = "[secure]" if "text" in pub else None
@@ -1180,11 +1241,22 @@ class Pilot(object):
                               "path instead." % (desc, again))
         # review
         if v.tier in ("medium", "high"):
-            allowed, via = self._review_action(task, a, g, v, ob)
+            allowed, via = self._review_action(task, a_run, g, v, cur, risk_cand)
             if not allowed:
                 self.emit("step", n=task.steps + 1, action=pub, target=target, risk=v.tier, ok=False,
                           error="declined (%s)" % via, ms=_ms(observe_ms, plan_ms, t_ground, 0, 0),
                           via=g.via)
+                if via == "user_active":
+                    # the person was busy at the machine while the card waited:
+                    # they have taken over; look again once they are done
+                    with self._cv:
+                        self._last_user_input = time.monotonic()
+                        self._user_paused = True
+                        self._bump("user_input")
+                        self._cv.notify_all()
+                    task.notes.append("You were using the computer while %s waited for review, so it "
+                                      "was not done." % desc)
+                    return "abandon"
                 with self._cv:
                     superseded = via == "superseded" and (self._inbox or self.stopped)
                 if superseded:
@@ -1196,10 +1268,17 @@ class Pilot(object):
                 epoch_box[0] = self.epoch
                 self._user_paused = False
             self._wait_guard_quiet()
+            # the approval was for the screen the person saw: check it is still that screen
+            again_ok = self._recheck_after_review(task, a_run, g, v, cur, risk_cand, pub, target,
+                                                  observe_ms, plan_ms, t_ground)
+            if isinstance(again_ok, str):
+                return again_ok
+            a_run, g, cur = again_ok
+            cur_box[0] = cur
         # act
         self._set_state("acting")
         if g.x is not None:
-            self._overlay("overlay.pointer", x=g.x, y=g.y, label=(a.summary or desc)[:40])
+            self._overlay("overlay.pointer", x=g.x, y=g.y, label=one_line(a.summary or desc, 40))
         if g.cand is not None:
             fx, fy, fw, fh = g.cand.frame
             self._overlay("overlay.highlight", rects=[{"x": fx, "y": fy, "w": fw, "h": fh}],
@@ -1210,7 +1289,7 @@ class Pilot(object):
         res = {"via": g.via}
         task.steps += 1
         try:
-            res = execute(a, g, self.deskd, guard, ob)
+            res = execute(a_run, g, self.deskd, guard, cur)
         except Abandon as e:
             if not self._sent_since(t_act0):
                 task.steps -= 1   # nothing reached the helper
@@ -1225,6 +1304,19 @@ class Pilot(object):
         except Stopped:
             self._latch_stop("hotkey", from_helper=True)
             err, outcome = "stopped", "abandon"
+        except SystemPrompt as e:
+            # Every input method refuses while a macOS permission or password
+            # prompt is up. Retrying cannot help: hand it to the person.
+            err = "system_prompt"
+            self.emit("step", n=task.steps, action=pub, target=target, risk=v.tier, ok=False, error=err,
+                      ms=_ms(observe_ms, plan_ms, t_ground, (time.monotonic() - t_act0) * 1000, 0),
+                      via=res.get("via", g.via))
+            task.recent.append("%s -> system prompt on screen" % desc)
+            self._caption("A macOS permission or password prompt is on screen. Only you can answer it.",
+                          "status", 8000)
+            self._ask(task, "A system prompt is on screen that only you can answer. Please deal with it, "
+                            "then tell me to continue.")
+            return "end"
         except SecureInput as e:
             err, outcome = "secure_input", "stop"
             task.notes.append("Typing was refused: a secure (password) field has focus. "
@@ -1234,6 +1326,17 @@ class Pilot(object):
             task.notes.append("The element you chose no longer exists; here is a fresh view.")
         except NotPermitted as e:
             err = "not_permitted"
+            if a.do in ("open", "activate"):
+                # the helper refuses some targets (an app outside the standard
+                # folders, an executable): a refusal, not a missing permission
+                self.emit("step", n=task.steps, action=pub, target=target, risk=v.tier, ok=False,
+                          error=err, ms=_ms(observe_ms, plan_ms, t_ground,
+                                            (time.monotonic() - t_act0) * 1000, 0),
+                          via=res.get("via", g.via))
+                task.recent.append("%s -> refused by the helper" % desc)
+                task.notes.append("The helper refused to open that (%s). Open apps from the "
+                                  "Applications folders, or ask the user." % one_line(e, 200))
+                return "stop"
             self._set_error("the helper lacks a permission: %s" % e)
             self.emit("step", n=task.steps, action=pub, target=target, risk=v.tier, ok=False, error=err,
                       ms=_ms(observe_ms, plan_ms, t_ground, (time.monotonic() - t_act0) * 1000, 0),
@@ -1243,10 +1346,13 @@ class Pilot(object):
             return "end"
         except (BadRequest, DeskdTimeout) as e:
             err, outcome = "%s: %s" % (e.code, e), "stop"
-            task.notes.append("That action failed (%s)." % e)
+            task.notes.append("That action failed (%s)." % one_line(e, 200))
         except DeskdGone:
             self._finish(task, False, "The device helper exited.", "failed")
             return "end"
+        except DeskdError as e:   # any other refusal (target_mismatch, ...): look again
+            err, outcome = "%s: %s" % (e.code, one_line(e, 200)), "stop"
+            task.notes.append("That action was refused (%s)." % one_line(e, 200))
         t_act = (time.monotonic() - t_act0) * 1000
         settle = 0.0
         if err is None:
@@ -1278,6 +1384,132 @@ class Pilot(object):
             task.refusals += 1
         return outcome
 
+    # ------------------------------------------------------------------
+    # fresh looks within a batch and after a review
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _needs_fresh_look(a: Action) -> bool:
+        """A follow-up in a batch is classified against a fresh look unless it
+        is `wait`, a bare `type` with no line break in it, or a key that only
+        moves (arrows, tab, escape, home/end/page keys, a plain letter or
+        digit)."""
+        if a.do == "wait":
+            return False
+        if a.do == "type" and a.target is None and a.point is None:
+            t = a.text or ""
+            return "\n" in t or "\r" in t
+        if a.do == "key":
+            return not is_nav_combo(a.combo or "")
+        return True
+
+    def _fresh_look(self, task: Task, ob: Observation):
+        """One accessibility snapshot, no screenshot and no app list: the
+        Observation, or the outcome string for _act when it failed."""
+        try:
+            cur = observe(self.deskd, "ax", self.cfg.max_candidates, 0, False, False, None,
+                          ob.frame, self.cfg.capture_max_width)
+        except Stopped:
+            self._latch_stop("hotkey", from_helper=True)
+            return "abandon"
+        except DeskdGone:
+            self._finish(task, False, "The device helper is not running.", "failed")
+            return "end"
+        except (DeskdTimeout, DeskdError) as e:
+            task.notes.append("Could not look at the screen again (%s)." % one_line(e, 200))
+            return "stop"
+        cur.frame = ob.frame      # points in the planner's reply refer to what it saw
+        self.journal.write(task.id, "fresh_look", {"summary": cur.summary(), "ms": round(cur.ms, 1)})
+        return cur
+
+    def _element_at(self, x: float, y: float) -> Optional[Candidate]:
+        """The element under a screen point, from the helper (ax_at), for a
+        point with no element of the snapshot under it. None if nothing
+        answers."""
+        try:
+            r = self.deskd.call("ax_at", {"x": x, "y": y}, timeout=3.0) or {}
+        except DeskdError:
+            return None
+        els = [e for e in (r.get("elements") or []) if isinstance(e, dict)]
+        if not els:
+            return None
+        tid = r.get("target")
+        el = next((e for e in els if tid is not None and e.get("id") == tid), None) or els[-1]
+        c = Candidate(0, el)
+        by_id = {e.get("id"): e for e in els}
+        p, n = el.get("parent"), 0
+        while p is not None and p in by_id and n < 100:
+            anc = by_id[p]
+            if anc.get("role") == "AXSheet" or anc.get("subrole") in DIALOG_SUBROLES:
+                c.in_dialog = True
+                break
+            p, n = anc.get("parent"), n + 1
+        return c
+
+    def _recheck_after_review(self, task: Task, a: Action, g, v, cur: Observation,
+                              risk_cand: Optional[Candidate], pub, target, observe_ms, plan_ms, t_ground):
+        """After an allow: look again. If the front app, the window or the
+        target changed while the card was open, the approved action is not
+        run (returns "stop"; the planner looks again). Otherwise returns
+        (action, grounding, observation) to run against the fresh look."""
+        fresh = self._fresh_look(task, cur)
+        if isinstance(fresh, str):
+            return fresh
+        why = []
+        app0 = cur.app.get("bundle_id") or cur.app.get("name")
+        app1 = fresh.app.get("bundle_id") or fresh.app.get("name")
+        if app0 != app1:
+            why.append("the front app changed")
+        if (cur.window.get("title") or "") != (fresh.window.get("title") or "") or \
+                bool(cur.no_window) != bool(fresh.no_window):
+            why.append("the window changed")
+        a2 = a.copy()
+        if not why:
+            if g.cand is not None:
+                m = match_candidate(g.cand, fresh)
+                if m is None:
+                    why.append("the target moved or went away")
+                elif a.target is not None:
+                    a2.target = m.idx
+            elif a.point is not None and risk_cand is not None:
+                if not same_element(risk_cand, self._element_at(g.x, g.y)):
+                    why.append("what is under the pointer changed")
+            elif a.do in ("key", "type"):
+                f0, f1 = cur.focused(), fresh.focused()
+                if f0 is not None and (f1 is None or not same_element(f0, f1)):
+                    why.append("the keyboard focus moved")
+            if not why and isinstance(a.to, int):
+                m = match_candidate(cur.by_idx[a.to], fresh)
+                if m is None:
+                    why.append("the drop target moved or went away")
+                else:
+                    a2.to = m.idx
+        if not why:
+            try:
+                g2 = ground(a2, fresh)
+            except InvalidAction:
+                why.append("the target cannot be placed")
+        if not why:
+            rc2 = g2.cand
+            if rc2 is None and a2.point is not None and a2.do in POINTER_KINDS:
+                rc2 = risk_cand
+            if rc2 is None and a2.do == "type":
+                rc2 = risk_cand
+            v2 = classify(a2, rc2, fresh)
+            if v2.refuse or ORDER[v2.tier] > ORDER[v.tier]:
+                why.append("it now looks riskier (%s)" % (", ".join(v2.reasons) or v2.tier))
+        if why:
+            reason = "; ".join(why)
+            self.emit("step", n=task.steps + 1, action=pub, target=target, risk=v.tier, ok=False,
+                      error="stale: %s during review" % reason,
+                      ms=_ms(observe_ms, plan_ms, t_ground, 0, 0), via=g.via)
+            self.journal.write(task.id, "dropped", {"action": pub.get("desc"), "reason": "changed during review",
+                                                    "why": reason})
+            task.notes.append("The screen changed while waiting for review (%s), so %s was not done. "
+                              "Look again and propose it again if it is still right." % (reason, pub.get("desc")))
+            task.recent.append("%s -> not done: screen changed during review" % pub.get("desc"))
+            return "stop"
+        return a2, g2, fresh
+
     def _sent_since(self, t: float) -> bool:
         return self.deskd.last_input_sent >= t
 
@@ -1292,8 +1524,12 @@ class Pilot(object):
                 return
             time.sleep(min(0.05, need - quiet))
 
-    def _review_action(self, task: Task, a: Action, g, v, ob: Observation):
-        title, detail = review_text(a, g.cand, ob, v)
+    def _review_action(self, task: Task, a: Action, g, v, ob: Observation,
+                       risk_cand: Optional[Candidate] = None):
+        """Show the card and wait. Returns (allowed, via). Only an explicit
+        allow from the person, or a medium card's countdown running out with
+        the person not using the machine, allows."""
+        title, detail = review_text(a, risk_cand or g.cand, ob, v)
         timeout_ms = self.cfg.high_review_ms if v.tier == "high" else self.cfg.medium_review_ms
         rv = Review(task.id, title, detail, v.tier, timeout_ms)
         with self._cv:
@@ -1304,8 +1540,9 @@ class Pilot(object):
         self.emit("review", title=title, detail=detail, risk=v.tier, timeout_ms=timeout_ms)
         params = {"title": title, "detail": detail, "risk": v.tier, "timeout_ms": timeout_ms,
                   "on_timeout": "allow" if v.tier == "medium" else "deny"}
-        if g.cand is not None:
-            params["highlight"] = list(g.cand.frame)
+        hl = (risk_cand or g.cand)
+        if hl is not None:
+            params["highlight"] = list(hl.frame)
         helper_result = {}
 
         def run_card():
@@ -1316,28 +1553,58 @@ class Pilot(object):
                 hv = r.get("via") or "overlay"
                 hv = {"click": "overlay"}.get(hv, hv)
                 if d == "timeout":
-                    rv.resolve("allow" if v.tier == "medium" else "deny", "timeout")
+                    eff = r.get("effective")
+                    if v.tier == "high" or eff == "deny":
+                        rv.resolve("deny", "user_active" if r.get("reason") == "user_active" else "timeout")
+                    else:
+                        rv.resolve("allow", "timeout")
                 elif d in ("allow", "deny"):
                     rv.resolve(d, hv if hv in ("key", "overlay", "voice", "api") else "overlay")
+                else:
+                    rv.resolve("deny", "card_unavailable")
             except DeskdError as e:
-                helper_result["error"] = str(e)  # card unavailable: the pilot times it out itself
+                # the card could not be shown or did not answer: nobody approved anything
+                helper_result["error"] = str(e)
+                rv.resolve("deny", "card_unavailable")
 
         th = threading.Thread(target=run_card, name="review-card", daemon=True)
         th.start()
-        if not rv.event.wait(timeout_ms / 1000.0 + 0.5):
-            rv.resolve("allow" if v.tier == "medium" else "deny", "timeout")
+        if not rv.event.wait(timeout_ms / 1000.0 + 3.0):
+            rv.resolve("deny", "card_unavailable")
         with self._cv:
             self._review = None
-        if helper_result.get("error") is None and th.is_alive():
-            # our side decided first (api/voice/superseded): the helper was told via overlay.decide
-            pass
+            seen = rv.user_input
         decision, via = rv.decision, rv.via
         if v.tier == "high" and via == "timeout":
             decision = "deny"
+        if decision == "allow" and via == "timeout" and seen:
+            # the countdown ran out while the person was busy with something
+            # else: they never saw it, so nobody approved it
+            decision, via = "deny", "user_active"
+        if via == "card_unavailable":
+            self._caption("The review card could not be shown, so I did not do that.", "status", 6000)
         self.emit("review_result", decision=decision, via=via)
         self.journal.write(task.id, "review", {"title": title, "risk": v.tier, "decision": decision,
-                                               "via": via, "helper": helper_result})
+                                               "via": via, "helper": helper_result, "user_input": seen})
         return decision == "allow", via
+
+
+def _reground(a: Action, ob: Observation, cur: Observation) -> Optional[Action]:
+    """`a` with its element numbers (from `ob`, what the planner saw) moved to
+    the same elements in `cur`, found by identity; None when one of them is
+    not in `cur` exactly once."""
+    b = a.copy()
+    if a.target is not None:
+        m = match_candidate(ob.by_idx[a.target], cur)
+        if m is None:
+            return None
+        b.target = m.idx
+    if isinstance(a.to, int):
+        m = match_candidate(ob.by_idx[a.to], cur)
+        if m is None:
+            return None
+        b.to = m.idx
+    return b
 
 
 def _ms(observe, plan, ground, act, settle, total=None):

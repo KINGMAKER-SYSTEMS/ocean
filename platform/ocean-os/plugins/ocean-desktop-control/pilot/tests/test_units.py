@@ -53,7 +53,13 @@ RISK_TABLE = [
     ("allow permission", [el(1, "AXButton", "Allow")], "App", {"do": "press", "target": 1}, "high", False),
     ("install", [el(1, "AXButton", "Install")], "Installer", {"do": "press", "target": 1}, "high", False),
     ("move to trash", [el(1, "AXButton", "Move to Trash")], "Files", {"do": "press", "target": 1}, "medium", False),
-    ("replace", [el(1, "AXButton", "Replace")], "Files", {"do": "press", "target": 1}, "medium", False),
+    ("replace in a find bar", [el(1, "AXButton", "Replace")], "Files", {"do": "press", "target": 1}, "low", False),
+    ("replace all in a find bar", [el(1, "AXButton", "Replace All")], "Editor", {"do": "press", "target": 1}, "low", False),
+    ("format menu", [el(1, "AXMenuBarItem", "Format")], "Editor", {"do": "press", "target": 1}, "low", False),
+    ("forward button", [el(1, "AXButton", "Forward")], "Browser", {"do": "press", "target": 1}, "low", False),
+    ("share menu button", [el(1, "AXMenuButton", "Share")], "Files", {"do": "press", "target": 1}, "low", False),
+    ("share plain button", [el(1, "AXButton", "Share")], "Site", {"do": "press", "target": 1}, "medium", False),
+    ("format disk", [el(1, "AXButton", "Format Disk")], "Disk Tool", {"do": "press", "target": 1}, "high", False),
     ("don't save", [el(1, "AXButton", "Don't Save")], "Editor", {"do": "press", "target": 1}, "medium", False),
     ("sign out", [el(1, "AXMenuItem", "Sign Out")], "App", {"do": "press", "target": 1}, "medium", False),
     ("setting toggle", [el(1, "AXCheckBox", "Show hidden files")], "System Settings", {"do": "click", "target": 1}, "medium", False),
@@ -106,8 +112,11 @@ class Parsing(unittest.TestCase):
         self.assertEqual(acts, [{"do": "press", "target": 1}])
 
     def test_fence_and_trailing_text(self):
-        say, acts = parse_reply('Here you go:\n```json\n{"actions":[{"do":"key","combo":"cmd+s"}]}\n```\nhope that helps')
+        say, acts = parse_reply('```json\n{"actions":[{"do":"key","combo":"cmd+s"}]}\n```\nhope that helps')
         self.assertEqual(acts[0]["combo"], "cmd+s")
+        # JSON after prose is text quoted in a sentence, not a reply
+        with self.assertRaises(InvalidAction):
+            parse_reply('Here you go:\n```json\n{"actions":[{"do":"key","combo":"cmd+s"}]}\n```\nhope that helps')
 
     def test_single_action_without_array(self):
         _, acts = parse_reply('{"do":"click","target":{"x":10,"y":20}}')
@@ -159,9 +168,12 @@ class Scanner(unittest.TestCase):
         # first action is available long before the end of the object
         self.assertLess(got[1][1], text.index("type"))
 
-    def test_skips_non_reply_braces(self):
+    def test_json_inside_prose_is_not_a_reply(self):
         sc = ActionScanner()
         evs = sc.feed('note {not json} then {"actions":[{"do":"done"}]}')
+        self.assertEqual(evs, [])
+        sc = ActionScanner()
+        evs = sc.feed('```json\n{"actions":[{"do":"done"}]}')
         self.assertEqual([e[0] for e in evs], ["action", "top"])
 
 

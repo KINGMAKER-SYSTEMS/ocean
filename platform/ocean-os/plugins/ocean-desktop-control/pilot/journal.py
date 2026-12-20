@@ -10,6 +10,8 @@ import threading
 import time
 from typing import Any, Dict, List, Optional
 
+from .observe import one_line
+
 
 def _mkdir_private(path: str) -> None:
     os.makedirs(path, mode=0o700, exist_ok=True)
@@ -120,16 +122,20 @@ class Journal(object):
 
     @staticmethod
     def context_text(ctx: Dict[str, Any]) -> str:
-        lines = ["Earlier task %s: %s" % (ctx.get("task_id"), ctx.get("goal"))]
+        """The earlier task as prompt context. Everything in it that came from
+        the screen or a model is made single-line (observe.one_line), so it
+        cannot add lines of its own to the prompt."""
+        lines = ["Earlier task %s: %s" % (one_line(ctx.get("task_id"), 60), one_line(ctx.get("goal"), 500))]
         if ctx.get("steps"):
-            lines.append("Steps taken (%d total, last shown):" % ctx.get("steps_total", 0))
-            lines.extend("  - " + s for s in ctx["steps"])
+            lines.append("Steps taken (%d total, last shown):" % int(ctx.get("steps_total", 0) or 0))
+            lines.extend("  - " + one_line(s, 300) for s in ctx["steps"])
         out = ctx.get("outcome")
         if out:
             lines.append("Outcome: %s - %s" % ("done" if out.get("ok") else "not finished",
-                                                out.get("summary") or ""))
+                                                one_line(out.get("summary"), 300)))
         lo = ctx.get("last_observation")
         if lo:
             lines.append("Screen at the end: app %s, window %s; %s" % (
-                lo.get("app"), lo.get("window"), "; ".join(lo.get("top") or [])[:400]))
+                one_line(lo.get("app"), 100), one_line(lo.get("window"), 200),
+                one_line("; ".join(str(t) for t in (lo.get("top") or [])), 400)))
         return "\n".join(lines)

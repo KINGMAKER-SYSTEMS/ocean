@@ -10,7 +10,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from .deskd_client import NotFound, BadRequest, NotPermitted
-from .observe import Candidate, Observation
+from .observe import Candidate, Observation, one_line
 
 KINDS = ("press", "click", "double_click", "right_click", "type", "key", "scroll", "drag",
          "open", "activate", "wait", "done", "ask")
@@ -60,6 +60,17 @@ class Action(object):
         self.raw = None
 
     def describe(self, ob: Optional[Observation] = None) -> str:
+        """One line for the action history, notes, captions and the journal.
+        Screen-derived names in it are single-line (observe.one_line)."""
+        return one_line(self._describe(ob), 400)
+
+    def copy(self) -> "Action":
+        b = Action(self.do)
+        for k in self.__slots__:
+            setattr(b, k, getattr(self, k))
+        return b
+
+    def _describe(self, ob: Optional[Observation] = None) -> str:
         t = ""
         if self.target is not None:
             c = ob.by_idx.get(self.target) if ob else None
@@ -117,24 +128,6 @@ _UITARS = re.compile(r"\b(click|left_single|left_double|right_single|double_clic
                      re.M | re.S)
 _BOX = re.compile(r"\(?\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)?")
 _KW = re.compile(r"(\w+)\s*=\s*(['\"])(.*?)\2", re.S)
-
-
-def _first_json_object(text: str) -> Optional[Dict[str, Any]]:
-    from .model import ActionScanner
-    sc = ActionScanner()
-    for kind, val in sc.feed(text):
-        if kind == "top":
-            return val
-    # fall back: try every '{' position with raw_decode
-    dec = json.JSONDecoder()
-    for m in re.finditer(r"\{", text):
-        try:
-            obj, _ = dec.raw_decode(text[m.start():])
-        except ValueError:
-            continue
-        if isinstance(obj, dict):
-            return obj
-    return None
 
 
 def parse_uitars(text: str) -> List[Dict[str, Any]]:
@@ -284,7 +277,8 @@ def _one_command(toks: List[Tuple[str, Any]]) -> Dict[str, Any]:
         if args and ints[0] is not None and len(args) >= 2:
             raw["target"] = ints[0]
             k = 1
-        if len(args) != k + 1 or args[k][0] != "s" or args[k][1] == "":
+        # `type N ""` clears field N; a bare `type ""` does nothing and is rejected
+        if len(args) != k + 1 or args[k][0] != "s" or (args[k][1] == "" and k == 0):
             raise InvalidAction("type needs quoted text")
         raw["text"] = args[k][1]
     elif do == "key":
@@ -376,28 +370,55 @@ def parse_command_text(body: str) -> Tuple[Optional[str], List[Dict[str, Any]]]:
     return None, []
 
 
+_OPEN_FENCE = re.compile(r"^```[A-Za-z0-9_-]*[ \t]*\n?")
+
+
+def json_body(body: str) -> Optional[str]:
+    """The reply as JSON text when, after leading whitespace and an optional
+    opening code fence, it starts with ``{`` or ``[``; otherwise None. JSON
+    anywhere else in a reply (quoted from the screen inside prose, say) is
+    never taken as an action."""
+    s = body.strip()
+    m = _OPEN_FENCE.match(s)
+    if m:
+        s = s[m.end():].lstrip()
+        if s.endswith("```"):
+            s = s[:-3].rstrip()
+    if s[:1] in ("{", "["):
+        return s
+    return None
+
+
 def parse_reply(text: str) -> Tuple[Optional[str], List[Dict[str, Any]]]:
-    """Return (say, raw action dicts). Raises InvalidAction if nothing usable."""
+    """Return (say, raw action dicts) from a planner reply: a JSON reply (the
+    whole reply is a JSON object or array, optionally fenced), else the first
+    line of commands. UI-TARS style strings are not read here; the loop calls
+    parse_uitars for screen models that answer in that format. Raises
+    InvalidAction if nothing usable."""
     if not text or not text.strip():
         raise InvalidAction("empty reply")
     body = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
     if "<think>" in body:
         body = body.split("<think>")[0]
-    candidates = [m.group(1) for m in _FENCE.finditer(body)] + [body]
-    for chunk in candidates:
-        obj = _first_json_object(chunk)
-        if obj is None:
-            continue
-        say, acts = split_reply(obj)
+    js = json_body(body)
+    if js is not None:
+        try:
+            obj, _ = json.JSONDecoder().raw_decode(js)
+        except ValueError:
+            raise InvalidAction("reply is not valid JSON: %r" % js[:160])
+        if isinstance(obj, dict):
+            say, acts = split_reply(obj)
+        elif isinstance(obj, list):
+            say, acts = None, [a for a in obj if isinstance(a, dict)]
+        else:
+            say, acts = None, []
         if acts:
             return say, acts
+        raise InvalidAction("no actions in JSON reply: %r" % js[:160])
     say, acts = parse_command_text(body)
     if acts:
         return say, acts
-    ui = parse_uitars(body)
-    if ui:
-        return None, ui
-    raise InvalidAction("no action JSON found in reply: %r" % body.strip()[:160])
+    raise InvalidAction("no command line in reply: %r" % body.strip()[:160])
 
 
 def split_reply(obj: Dict[str, Any]) -> Tuple[Optional[str], List[Dict[str, Any]]]:
@@ -480,7 +501,7 @@ def validate(raw: Dict[str, Any], ob: Observation) -> Action:
             raise InvalidAction("%s needs a target" % do)
     elif do == "type":
         t = raw.get("text", raw.get("content"))
-        if not isinstance(t, str) or t == "":
+        if not isinstance(t, str) or (t == "" and a.target is None):
             raise InvalidAction("type needs non-empty text")
         if len(t) > 2000:
             raise InvalidAction("type text over 2000 characters")
@@ -523,7 +544,13 @@ def validate(raw: Dict[str, Any], ob: Observation) -> Action:
         app = raw.get("app", raw.get("text", raw.get("url", raw.get("path"))))
         if not isinstance(app, str) or not app.strip():
             raise InvalidAction("%s needs app" % do)
-        a.app = app.strip()[:300]
+        if len(app.strip()) > 2000 or any(ch in app for ch in "\r\n\x00"):
+            raise InvalidAction("%s target must be one line" % do)
+        from .risk import normalise_target
+        try:
+            a.app = normalise_target(app.strip())
+        except ValueError as e:
+            raise InvalidAction("%s: %s" % (do, e))
     elif do == "wait":
         a.ms = int(max(0, min(5000, _num(raw.get("ms", 500) or 500, "ms"))))
     elif do == "done":
@@ -584,10 +611,13 @@ def _find_app(client, name: str) -> Optional[Dict[str, Any]]:
 
 
 def _open_params(name: str) -> Dict[str, Any]:
-    if "://" in name:
+    """`name` has been through risk.normalise_target (validate)."""
+    from .risk import URL_RE, normalise_target
+    name = normalise_target(name)
+    if URL_RE.match(name) and not name.startswith("/"):
         return {"url": name}
-    if name.startswith("/") or name.startswith("~"):
-        return {"path": os.path.expanduser(name)}
+    if name.startswith("/"):
+        return {"path": name}
     if re.match(r"^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+){2,}$", name):
         return {"bundle_id": name}
     # A plain app name: look for the bundle in the standard application folders.
@@ -646,7 +676,7 @@ def execute(a: Action, g: Grounded, client, guard, ob: Observation) -> Dict[str,
                     res = send("ax_set_value", {"id": c.id, "value": a.text})
                     via = "ax"
                 except (BadRequest, NotPermitted):
-                    res = send("type", {"text": a.text})
+                    res = send("type", {"text": a.text}) if a.text else {"ok": False}
             else:
                 if "AXPress" in c.actions:
                     send("ax_press", {"id": c.id})
@@ -655,7 +685,7 @@ def execute(a: Action, g: Grounded, client, guard, ob: Observation) -> Dict[str,
                         send("ax_focus", {"id": c.id})
                     except (BadRequest, NotPermitted):
                         send("click", {"x": g.x, "y": g.y})
-                res = send("type", {"text": a.text})
+                res = send("type", {"text": a.text}) if a.text else {"ok": True}
         elif g.x is not None:
             send("click", {"x": g.x, "y": g.y})
             res = send("type", {"text": a.text})

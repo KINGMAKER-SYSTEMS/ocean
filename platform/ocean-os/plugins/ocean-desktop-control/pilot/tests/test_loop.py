@@ -298,20 +298,21 @@ class LoopTests(unittest.TestCase):
         self.assertFalse(h.world()["mail"]["sent"])
         self.assertEqual([x for x in h.input_log() if x["method"] == "ax_press"], [])
 
-    def test_voice_yes_answers_review(self):
+    def test_voice_yes_answers_medium_review(self):
         def rule(body, idx, srv):
-            if h.world()["mail"]["sent"]:
-                return reply({"actions": [{"do": "done", "summary": "sent"}]})
-            if frontmost(body) == "Mail":
-                return reply({"actions": [{"do": "press", "target": find(body, "Send")}]})
-            return reply({"actions": [{"do": "activate", "app": "Mail"}]})
-        self.h = h = Harness(rule)
-        r = h.pilot.say("send the email", "voice")
+            w = h.world()
+            if "notes.txt" in w["trash"]:
+                return reply({"actions": [{"do": "done", "summary": "trashed"}]})
+            if w["selected"] != "notes.txt":
+                return reply({"actions": [{"do": "press", "target": find(body, "notes.txt")}]})
+            return reply({"actions": [{"do": "press", "target": find(body, "Move to Trash")}]})
+        self.h = h = Harness(rule, medium_review_ms=5000)
+        r = h.pilot.say("move notes to the trash", "voice")
         h.wait_event(lambda e: e["event"] == "review")
         h.pilot.say("yes", "voice")
         done = h.wait_done(r["task_id"])
         self.assertTrue(done["ok"])
-        self.assertTrue(h.world()["mail"]["sent"])
+        self.assertEqual(h.world()["trash"], ["notes.txt"])
         rr = [e for e in h.events if e["event"] == "review_result"][0]
         self.assertEqual((rr["decision"], rr["via"]), ("allow", "voice"))
 
@@ -420,7 +421,7 @@ class LoopTests(unittest.TestCase):
                 return chunks('{"actions":[{"do":"teleport"}]}')
             if n == 3:
                 return chunks("```json\n" + json.dumps({"actions": [{"do": "press", "target": find(body, "Sort by Name")}]}) + "\n```\nDone thinking.")
-            return chunks('finished(content=\'sorted\')')
+            return chunks('done "sorted"')
         self.h = h = Harness(rule)
         r = h.pilot.say("sort by name")
         done = h.wait_done(r["task_id"])

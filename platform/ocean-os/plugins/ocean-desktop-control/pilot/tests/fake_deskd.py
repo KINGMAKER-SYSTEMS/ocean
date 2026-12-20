@@ -3,8 +3,10 @@
 
 Apps: Files (a folder listing, sort buttons, "Move to Trash", "Delete
 permanently"), Editor (a text area and Save), Mail (To, Subject, Body, Send),
-Login (a user field, a secure password field, Sign In). Nothing touches the
-real machine.
+Login (a user field, a secure password field, Sign In), Chat (a search field
+and a message field with no Send button: Return in the message field sends),
+Alert (a small "permanently erase" confirmation with Cancel and OK; OK or
+Return erases). Nothing touches the real machine.
 
 Test hooks live under the `_fake.` method prefix:
   _fake.user_input {kind}          emit user_input and reset idle time
@@ -12,8 +14,12 @@ Test hooks live under the `_fake.` method prefix:
   _fake.log {}                     every input request received, with timestamps
   _fake.world {}                   the simulated state
   _fake.emit {event, ...}          emit an arbitrary event
-  _fake.config {input_delay_ms?, guard_ms?, review_auto?: {decision, after_ms, via?}}
-  _fake.front {app}                bring an app to the front
+  _fake.config {input_delay_ms?, guard_ms?, review_auto?: {decision, after_ms, via?},
+                system_prompt?: bool (every input method fails with system_prompt),
+                review_timeout_result?: {...} (what overlay.review answers on timeout),
+                ax_at_element?: {...} (what ax_at finds at any point)}
+  _fake.front {app, focus?}        bring an app to the front
+  _fake.fail_next also applies to overlay.review
 """
 
 import json
@@ -52,6 +58,8 @@ class Desktop(object):
             "Editor": {"bundle_id": "com.example.editor", "pid": 102},
             "Mail": {"bundle_id": "com.example.mail", "pid": 103},
             "Login": {"bundle_id": "com.example.login", "pid": 104},
+            "Chat": {"bundle_id": "com.example.chat", "pid": 105},
+            "Alert": {"bundle_id": "com.example.alert", "pid": 106},
         }
         self.front = "Files"
         self.documents = {"Files": "/Volumes/Demo/Harbor"}   # app -> path its window shows
@@ -64,6 +72,11 @@ class Desktop(object):
         self.saved = False
         self.mail = {"to": "", "subject": "", "body": "", "sent": False}
         self.login = {"user": "", "password": "", "signed_in": False}
+        self.chat = {"search": "", "message": "", "sent": []}
+        self.erased = False
+        self.system_prompt = False
+        self.review_timeout_result = None
+        self.ax_at_element = None
         self.focus = None      # element key in the front app
         self.stopped = False
         self.stop_source = None
@@ -127,11 +140,21 @@ class Desktop(object):
             add("user", "AXTextField", None, value=self.login["user"], desc="User name", actions=())
             add("password", "AXTextField", None, desc="Password", actions=(), secure=True)
             add("signin", "AXButton", "Sign In")
+        elif app == "Chat":
+            add("search", "AXTextField", None, value=self.chat["search"], desc="Search", actions=())
+            add("thread", "AXStaticText", None, value="Sam: see you at 6")
+            add("message", "AXTextField", None, value=self.chat["message"], desc="iMessage", actions=())
+        elif app == "Alert":
+            add("text", "AXStaticText", None, actions=(),
+                value="Are you sure you want to permanently erase the items in the Trash? "
+                      "You can't undo this action.", w=380)
+            add("cancel", "AXButton", "Cancel", w=80)
+            add("ok", "AXButton", "OK", w=80)
         return els
 
     def window_title(self, app):
         return {"Files": "Documents", "Editor": "Untitled" + (" - Edited" if self.editor_text and not self.saved else ""),
-                "Mail": "New Message", "Login": "Sign in"}[app]
+                "Mail": "New Message", "Login": "Sign in", "Chat": "Messages", "Alert": ""}[app]
 
     def snapshot(self):
         self.snap_n += 1
@@ -151,7 +174,8 @@ class Desktop(object):
                 "elements": out, "truncated": False}
 
     def window_info(self, app):
-        w = {"title": self.window_title(app), "frame": [0, 0, 1000, 800]}
+        w = {"title": self.window_title(app),
+             "frame": [300, 200, 420, 160] if app == "Alert" else [0, 0, 1000, 800]}
         if app in self.documents:
             w["document"] = self.documents[app]
         return w
@@ -211,6 +235,22 @@ class Desktop(object):
                 self.login["signed_in"] = bool(self.login["password"])
             else:
                 self.focus = key
+        elif app == "Chat":
+            self.focus = key
+        elif app == "Alert":
+            if key == "ok":
+                self.erased = True
+            if key in ("ok", "cancel"):
+                self.front = "Files"
+                self.focus = None
+
+    def key(self, combo):
+        if combo in ("return", "enter", "ctrl+m"):
+            if self.front == "Chat" and self.focus == "message" and self.chat["message"]:
+                self.chat["sent"].append(self.chat["message"])
+                self.chat["message"] = ""
+            elif self.front == "Alert":
+                self.press("ok")
 
     def set_value(self, key, value):
         app = self.front
@@ -223,6 +263,8 @@ class Desktop(object):
             self.login["user"] = value
         elif app == "Login" and key == "password":
             raise Err("secure_input", "refusing to set a secure text field")
+        elif app == "Chat" and key in ("search", "message"):
+            self.chat[key] = value
         else:
             raise Err("bad_request", "element does not take a value")
 
@@ -233,7 +275,8 @@ class Desktop(object):
         if f is None:
             return
         cur = {"Editor": lambda: self.editor_text, "Mail": lambda: self.mail.get(f, ""),
-               "Login": lambda: self.login.get(f, "")}.get(self.front, lambda: "")()
+               "Login": lambda: self.login.get(f, ""),
+               "Chat": lambda: self.chat.get(f, "")}.get(self.front, lambda: "")()
         try:
             self.set_value(f, cur + text)
         except Err:
@@ -252,6 +295,7 @@ class Desktop(object):
                 "editor_text": self.editor_text, "saved": self.saved, "mail": self.mail,
                 "login": {"user": self.login["user"], "signed_in": self.login["signed_in"],
                           "password_set": bool(self.login["password"])},
+                "chat": self.chat, "erased": self.erased,
                 "stopped": self.stopped, "focus": self.focus}
 
     def state_hash(self):
@@ -284,11 +328,18 @@ def check_input(method):
             raise Err(f[1], "scripted failure")
     if D.stopped:
         raise Err("stopped", "stop latch is set")
+    if D.system_prompt:
+        raise Err("system_prompt", "a system permission prompt is on screen")
     if (now - D.last_user) * 1000 < D.guard_ms:
         raise Err("user_active", "the user is active")
 
 
 def handle(method, p):
+    if method not in INPUT:
+        for f in D.fail:
+            if f[0] == method and f[2] > 0:
+                f[2] -= 1
+                raise Err(f[1], "scripted failure")
     if method == "hello":
         return {"version": "fake-0.1", "pid": 0,
                 "permissions": {k: "granted" for k in ("screen", "accessibility", "post_events",
@@ -321,8 +372,14 @@ def handle(method, p):
             return D.background_snapshot(p["pid"])
         return D.snapshot()
     if method == "ax_at":
-        e = D.hit(p.get("x", 0), p.get("y", 0))
-        return {"elements": [e] if e else []}
+        e = D.ax_at_element or D.hit(p.get("x", 0), p.get("y", 0))
+        if not e:
+            raise Err("not_found", "nothing there")
+        eid = "at%d" % (len(D.ids) + 1)
+        D.ids[eid] = (D.front, e.get("key", "?"))
+        d = {k: v for k, v in e.items() if k != "key"}
+        d["id"], d["parent"] = eid, None
+        return {"elements": [d], "target": eid}
     if method == "apps":
         return [{"name": n, "bundle_id": a["bundle_id"], "pid": a["pid"], "frontmost": n == D.front,
                  "windows": [{"title": D.window_title(n), "frame": [0, 0, 1000, 800]}]}
@@ -403,10 +460,16 @@ def handle(method, p):
             D.guard_ms = p["guard_ms"]
         if "review_auto" in p:
             D.review_auto = p["review_auto"]
+        if "system_prompt" in p:
+            D.system_prompt = bool(p["system_prompt"])
+        if "review_timeout_result" in p:
+            D.review_timeout_result = p["review_timeout_result"]
+        if "ax_at_element" in p:
+            D.ax_at_element = p["ax_at_element"]
         return {"ok": True}
     if method == "_fake.front":
         D.front = p["app"]
-        D.focus = None
+        D.focus = p.get("focus")
         return {"ok": True}
     raise Err("bad_request", "unknown method %s" % method)
 
@@ -426,6 +489,10 @@ def review(p):
     timeout = p.get("timeout_ms", 30000) / 1000.0
     if not w["ev"].wait(timeout):
         w["decision"], w["via"] = "timeout", "timeout"
+        if D.review_timeout_result:
+            D.review_waiter = None
+            event("review_closed", decision="timeout")
+            return dict(D.review_timeout_result)
     D.review_waiter = None
     event("review_closed", decision=w["decision"])
     return {"decision": w["decision"], "via": w["via"]}
@@ -457,7 +524,7 @@ def do_input(method, p):
             raise Err("bad_request", "too long")
         D.type_text(p.get("text", ""))
     elif method == "key":
-        pass
+        D.key(p.get("combo", ""))
     elif method in ("activate", "open"):
         name = None
         for n, a in D.apps.items():

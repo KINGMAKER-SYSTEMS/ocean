@@ -9,7 +9,7 @@ press N              activate element N: a button, menu item, row, tab or link (
 click N              click element N; dclick N and rclick N double-click and right-click
 click X Y            click a point, 0-1000 across the screenshot; only when a screenshot is attached and no element fits
 type "text"          type at the keyboard focus
-type N "text"        put text in field N, replacing what it holds
+type N "text"        put text in field N, replacing what it holds ("" clears it)
 key cmd+s            a key or shortcut: return, escape, tab, space, delete, up, down, left, right, home, end, pageup, pagedown, f1-f12, letters, digits, with cmd/ctrl/alt/shift
 scroll N down 5      scroll element N up, down, left or right; N is optional
 drag N to M          drag element N onto element M
@@ -50,10 +50,12 @@ MERGE_SYSTEM = """An assistant is carrying out a goal on the user's computer. Wh
 
 
 def goal_message(goal, corrections, context):
-    parts = ["Goal: " + goal]
+    from .observe import one_line
+    # every item is one line, so none can pass itself off as a heading
+    parts = ["Goal: " + one_line(goal, 2000)]
     if corrections:
         parts.append("Corrections from the user (latest wins):")
-        parts.extend("- " + c for c in corrections)
+        parts.extend("- " + one_line(c, 1000) for c in corrections)
     if context:
         parts.append("Context from an earlier task the user may refer to:")
         parts.append(context)

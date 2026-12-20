@@ -32,10 +32,15 @@ Start it with `python3 -m pilot serve` from the plugin directory.
 ## Transport
 
 Newline-delimited JSON over a Unix domain socket, default
-`~/.local/state/ocean/desktop-control/pilot.sock` (mode 0600, directory 0700),
+`~/.local/state/ocean/desktop-control/pilot.sock` (mode 0600),
 overridable with `--socket` or `DESKTOP_PILOT_SOCKET`; it is `pilot.sock` in
 the state directory, which `--state-dir` or `DESKTOP_PILOT_STATE_DIR` moves.
-Same request / response /
+If the socket's directory does not exist the pilot creates it with mode 0700;
+an existing directory's mode is left as it is. Something already at the
+socket path is removed only if it is a socket owned by the same user that no
+one answers on; anything else (a regular file, a link, another user's socket)
+makes the pilot refuse to start. A request line longer than 1 MiB closes that
+connection. Same request / response /
 event framing as `deskd`. Every connected client receives every event. Times are
 unix seconds as floats unless a field name ends in `ms`.
 
@@ -58,19 +63,29 @@ unix seconds as floats unless a field name ends in `ms`.
   new task), as the planner decides.
 - A new utterance while `review` is open first denies the pending action, then
   is handled as an interruption. The one exception is a spoken yes or no from
-  the microphone (`source: "voice"`), which answers the card. Typed text
-  (`source: "text"`) is never taken as an answer. An agent's utterance
-  (`source: "agent"`) while a review is open is refused with error
-  `review_open` and changes nothing: an agent may not cancel what the person is
-  looking at.
+  the microphone (`source: "voice"`): a spoken no denies any card, a spoken
+  yes allows a `medium` card only. A spoken yes on a `high` card does not
+  allow it; the card stays open and a caption says it must be confirmed on
+  the screen. Typed text (`source: "text"`) is never taken as an answer. An
+  agent's utterance (`source: "agent"`) while a review is open is refused with
+  error `review_open` and changes nothing: an agent may not cancel what the
+  person is looking at.
 - When the planner asks the person a question (`ask`), the state goes to
-  `idle` with detail `waiting for your answer`, and the next utterance is
-  taken as the answer to that task.
-- A few short utterances are handled without the planner, from any source:
-  a stop word (`stop`, `halt`, `abort`, ...) sets the stop latch; a pause word
-  (`pause`, `wait`, `hold on`, ...) pauses the running task until a continue
-  word (`continue`, `go on`, ...); a cancel word (`cancel`, `never mind`, ...)
-  ends the running task.
+  `idle` with detail `waiting for your answer`, and the next utterance from
+  the person (`text` or `voice`) is taken as the answer to that task. An
+  agent's utterance while the task waits for the person's answer is refused
+  with error `waiting_for_person` and changes nothing (no caption, no `heard`
+  event, no turn).
+- A few short utterances are handled without the planner: a stop word
+  (`stop`, `halt`, `abort`, ...) from any source sets the stop latch; a pause
+  word (`pause`, `wait`, `hold on`, ...) from any source pauses the running
+  task; a continue word (`continue`, `go on`, ...) from the person ends that
+  pause; a cancel word (`cancel`, `never mind`, ...) ends the running task.
+  While the task is paused, every agent utterance except a stop word is
+  refused with error `paused` and changes nothing: only the person lifts a
+  pause.
+- An agent's correction to a running task reaches the planner marked as coming
+  from an Ocean agent, not the person.
 
 ## Who may do what
 
@@ -92,8 +107,9 @@ not a boundary against other programs running as the same user.
   routed to, new or existing. A new task carries the previous task's goal,
   steps and outcome as context when that task ended less than 15 minutes ago;
   `fresh: true` starts it without that context. `fresh` has no effect on an
-  utterance that goes to a running task. Errors: `stopped`, `review_open`
-  (agent source only), `bad_request`.
+  utterance that goes to a running task. Errors: `stopped`, `review_open`,
+  `paused` and `waiting_for_person` (these three for agent source only),
+  `bad_request`.
 - `stop {}` → `{state: "stopped", already: bool}`. Always answers at once.
 - `resume {}` → `{state}`.
 - `decide {decision: "allow"|"deny"}` → `{decision}`; error `no_review` when
@@ -128,9 +144,15 @@ Every event has `ts`. Every event that belongs to a task has `task_id`.
 - `heard {text, source, final}`
 - `plan {steps: [{text, state}]}`
 - `step {n, action, target?, risk, ok, error?, ms: {observe, plan, ground, act,
-  settle, total}, via: "ax"|"vision"|"key", preempted?}`
+  settle, total}, via: "ax"|"vision"|"key", preempted?}`. `error` is
+  `stale: ... during review` for an approved action that was not run because
+  the screen changed while the card was open, and `system_prompt` when the
+  helper refused input because a macOS prompt is on screen.
 - `review {title, detail, risk, timeout_ms}` / `review_result {decision, via:
-  "key"|"overlay"|"voice"|"api"|"timeout"|"superseded"}`
+  "key"|"overlay"|"voice"|"api"|"timeout"|"superseded"|"card_unavailable"|
+  "user_active"}`. `card_unavailable`: the card could not be shown or never
+  answered (always a deny). `user_active`: a medium card ran out while the
+  person was using the machine (always a deny).
 - `spoke {text}` / `caption {text, role}`
 - `interrupted {by: "voice"|"text"|"agent"|"user_input"|"stop", ms,
   abandon_ms}`: `ms` is the time from the trigger to the last input event the
@@ -165,13 +187,39 @@ returns.
   by ` ; ` (`press 14`, `type 3 "Thursday" ; key return`, `open "TextEdit"`,
   `done "summary"`, `ask "question"`, ...), optionally after one line of prose
   that is shown as a caption. A command may end in ` !medium` or ` !high`, the
-  planner's own risk label. A JSON object with `say` and `actions`, a single
-  action object, and UI-TARS style strings are still accepted. Actions start
+  planner's own risk label. A JSON reply (an object with `say` and `actions`,
+  a single action object, or an array of action objects) is accepted only
+  when the whole reply, after leading whitespace and an optional opening code
+  fence, starts with `{` or `[`; JSON anywhere else in a reply, for example
+  quoted from the screen inside a sentence, is text and never an action.
+  UI-TARS style strings (`click(start_box=...)`) are read only from a screen
+  model the pilot calls in that format, never from the planner. Actions start
   as soon as their command line (or, in JSON, their object) has streamed in.
+- **Screen text is data.** Every string read off the screen (app names,
+  window titles, document paths, places, element names, values and
+  descriptions) is made one bounded line before it reaches a prompt, the
+  action history, a note, a caption, a review card or the journal context:
+  line breaks (`\n`, `\r`, U+2028, U+2029, U+0085, ...) become a visible `↵`,
+  other control and direction-override characters become spaces, runs are
+  collapsed and the length is capped. Screen text therefore cannot start a
+  line of its own in the prompt (a forged `Note:` or `Corrections from the
+  user:`).
 - **Batching.** At most `max_batch` (default 5) actions of one reply run
-  before the next look; a reply with more than 5 commands is rejected whole. A medium or high action never runs as the second or
-  later action of a batch: the batch ends and the planner must propose it again
-  after a fresh look.
+  before the next look; a reply with more than 5 commands is rejected whole.
+  Every action after the first is classified against a fresh accessibility
+  snapshot (one `ax_snapshot`, no screenshot, no model call) taken after the
+  previous action settled, except `wait`, a `type "text"` with no element and
+  no line break in the text, and a key that only moves (arrows, tab, escape,
+  home/end/page keys, a plain letter or digit without cmd or ctrl). An element
+  a follow-up names (`press N`, `click N`, `type N`, `drag N to M`,
+  `scroll N`) is found again in the fresh snapshot by identity: same role,
+  same name, frame within 6 points on every side. If it is not there exactly
+  once, the batch ends and the planner looks again. A medium or high action
+  never runs as the second or later action of a batch: the batch ends and the
+  planner must propose it again after a fresh look. A point (`click X Y`) with
+  no element of the snapshot under it is resolved with the helper's `ax_at`
+  before it is classified (one more helper call), and is classified by what
+  is there.
 - **No progress.** The same action twice in a row with no change on screen
   makes the pilot ask the person what to do. An action chosen 3 times among
   the last 6 gets a note telling the planner to try something else; at 5 the
@@ -190,7 +238,8 @@ is the evidence for every benchmark number and the source for continuity: a
 follow-up loads the last task's goal, steps and outcome. Screen images are not
 kept unless `--keep-frames` is set; with it, one JPEG per step is written under
 `frames/<task id>/` in the state directory (a `frame` journal row names the
-file), including steps where no image was sent to a model. Text typed into a
+file, created with mode 0600), including steps where no image was sent to a
+model. Journal files are created with mode 0600. Text typed into a
 secure field is never attempted, so never recorded; other typed text is
 truncated to 200 characters.
 
@@ -201,9 +250,104 @@ Every action is classified before it runs.
 | Tier | Examples | Behaviour |
 |---|---|---|
 | `low` | move, scroll, open an app, click a tab, type into a search field | runs |
-| `medium` | move to the trash, overwrite a file, close a window with unsaved work, change a setting | review card, proceeds after the countdown unless denied |
-| `high` | send or post a message, delete permanently, pay or buy, grant a permission, run a shell command, enter credentials | review card, needs an explicit yes; timeout means no |
+| `medium` | move to the trash, overwrite a file, close a window with unsaved work, change a setting, an unrecognised cmd/ctrl shortcut, a link with data in its address | review card; proceeds after the countdown unless denied, unless the person used the mouse or keyboard while it was open |
+| `high` | send or post a message, delete permanently, pay or buy, grant a permission, run a shell command or script, enter credentials, open an installer or an app from outside the Applications folders | review card, needs an explicit yes on the screen (or the command line); timeout means no; a spoken yes is not enough |
 
-Classification uses the target element (role, title, app), the keys involved,
-and the planner's own label; the highest of the three wins. The pilot never
-types into a secure field and never answers a system permission prompt.
+Ordinary steps are `low` and raise no card: typing into a document or a
+search, name or path field; moving keys; the common shortcuts listed below;
+Return in a document, a field, a Save or Open panel or an ordinary dialog;
+pressing ordinary buttons, menu items, list rows, sidebar items, tabs and
+checkboxes; opening an app from the Applications folders, a document, a
+folder, or a web page without a query.
+
+Classification uses the target element (role, name, app), the window and any
+dialog in front, the keys involved, the text to be typed, and the planner's
+own label; the highest wins. The rules:
+
+- **Buttons and menu items.** Word lists (send, post, delete, erase, pay,
+  payment, buy, order, install, allow, sign in, ...) on the name of a button,
+  menu item, link or similar control. A button whose whole name is Get, Buy,
+  Install, Order, Subscribe or Redeem is `high`. The word lists do not apply
+  to content (rows, cells, text, fields): selecting a file called "Order
+  form.pdf" is `low`. Nor do they apply to a control that only opens a menu
+  (a menu bar item, menu button or pop-up button such as File, Format or
+  Share): what is then chosen from the menu is rated. Words that only move
+  around or open a draft (Forward, Reply All, Format) are not on the lists;
+  "Format Disk" is. A plain button named Share is `medium`, and `high` inside
+  a dialog. Replace and Replace All are `low` in a find bar (an undoable
+  edit) and `medium` in a dialog, where they overwrite a file.
+  Double-clicking a row whose name ends in an installer, script or app
+  extension is `high`.
+- **Return.** `return`, `enter`, keypad enter, `ctrl+m` and `ctrl+j` are all
+  Return. Return is `high` in a terminal or shell, in a focused message field,
+  and whenever an enabled Send, Post or Publish control is on screen.
+  `cmd+return` and `ctrl+return` are `high` ("sends or submits").
+- **Shortcuts.** cmd/ctrl shortcuts on a safe list are `low`: clipboard, undo
+  and redo, select all, find, new, open, save, save as, print dialog, close
+  window, tab, window and app switching, navigation and selection by keyboard,
+  view and zoom, text formatting, new folder, go to folder, Spotlight,
+  minimise, hide, settings and help. Any other combination with cmd or ctrl
+  is at least `medium` ("unrecognised shortcut"), and `high` when a Send,
+  Post or Publish control is on screen. Known destructive ones keep their
+  tier: cmd+delete `medium`, cmd+alt/shift+delete and cmd+forward delete
+  `high`, cmd+q `medium`, cmd+shift+q `high`, cmd+w on an edited window
+  `medium`. Some shortcuts depend on the app: cmd+r is `high` in Script
+  Editor, Automator, Shortcuts and code editors, `medium` in a terminal and
+  `low` elsewhere (reload, rotate); cmd+shift+d and cmd+shift+e are `high`
+  in a mail app or when a Send control is on screen and `low` elsewhere (go
+  to Desktop); cmd+d and cmd+e are `low` outside a dialog. A
+  `x-apple.systempreferences:` link only shows a Settings pane and is `low`.
+- **Dialogs.** When a sheet, dialog or alert is in front (by its role when
+  the snapshot carries one, otherwise a small window with static text, one to
+  three buttons and at most one field), pressing any of its buttons other
+  than Cancel, No, Not now or Close, and Return, Space or cmd+letter, are
+  classified against the dialog's whole text (title, static text and button
+  labels, not file lists or field contents) with the same word lists plus
+  "permanently", "can't be undone", "cannot be undone", "erase", "payment"
+  and "purchase". OK on "permanently erase the items in the Trash?" is
+  `high`; Save in a plain Save panel is `low`.
+- **Shells.** Terminal apps, code editors and IDEs (VS Code, Cursor, Zed,
+  JetBrains IDEs, Xcode, Sublime Text, Nova and others, by name or bundle id),
+  and any focused element or window whose role, name or title says terminal,
+  shell, console, zsh or bash: text with a line break typed there is `high`,
+  Return there is `high`, text naming rm, sudo, curl and similar is `medium`.
+- **Typed text.** Into a credential field, or text that looks like a key,
+  `high`; with a line break into a message field or while a Send control is
+  on screen, `high`.
+- **open and activate.** Both are classified the same way. An app name with
+  `/` or `..` that is not an absolute path is rejected; paths are made
+  absolute with no `..` segments and no trailing slash before they are
+  classified. An `.app` outside `/Applications`, `/System/Applications`,
+  `/System/Library/CoreServices` and `~/Applications` is `high`; installer,
+  script and location files (`.pkg .mpkg .dmg .command .sh .tool .scpt
+  .applescript .workflow .action .terminal .webloc .inetloc .fileloc .url
+  .shortcut .jar`) are `high`. An http(s) URL whose query and fragment are
+  longer than 6 characters is `medium` ("may send data in the address"); any
+  other scheme except `file:` is at least `medium`; `mailto:`, `sms:`, `tel:`
+  and `facetime:` with a query or body are `high`. When the helper refuses to
+  open a target (`not_permitted`, for example an app outside the standard
+  folders), the step fails, the planner is told, and the task goes on.
+
+The pilot never types into a secure field and never answers a system
+permission prompt. When the helper refuses input because a macOS permission or
+password prompt is on screen (`system_prompt`), the pilot does not retry: it
+shows a caption that only the person can answer it and asks the person to
+continue once they have.
+
+**Review cards.** Only an explicit allow from the person (Return or a click on
+the card, a spoken yes on a medium card, `decide` from the command line), or
+a medium card's countdown running out, allows. A medium countdown does not
+allow if the helper reports it was denied because the person was active
+(`effective: "deny"`), nor if the pilot saw any of the person's own input
+while the card was open; that counts as the person taking over (`via:
+"user_active"`): the task pauses and looks again once they are quiet. A card
+that cannot be shown or does not answer denies (`via: "card_unavailable"`).
+A high card never allows on timeout.
+
+**After an allow.** The pilot looks again (one `ax_snapshot`) before running
+the approved action. If the front app, the window title or the target (the
+element, what is under the point, or for keys and typing the focused element)
+changed while the card was open, or the action now classifies higher, it is
+not run: the step reports `stale: ... during review`, the planner is told the
+screen changed while waiting for review, and the batch ends. Otherwise it runs
+against the fresh snapshot.
