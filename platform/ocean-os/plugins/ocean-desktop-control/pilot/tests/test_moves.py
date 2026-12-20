@@ -1854,6 +1854,24 @@ class FileSearch(unittest.TestCase):
         log = log.get("log", log) if isinstance(log, dict) else log
         self.assertEqual([e for e in log if e.get("method") in ("key", "click", "type", "ax_press")], [])
 
+    def test_what_was_found_stays_with_every_later_look(self):
+        # told once, a planner found the files, made a folder, and searched seven more times to recall them
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            return chunks(['search "Quillfeather Partners"', "activate \"Editor\"", "key cmd+a", 'done "ok"'][min(n, 4) - 1])
+        self.h = h = Harness(rule)
+        h.fake("_fake.config", {"documents": {"Files": self.dir}})
+        h.fake("_fake.front", {"app": "Files"})
+        r = h.pilot.say("gather the Quillfeather Partners papers")
+        h.wait_done(r["task_id"], timeout=20)
+        self.assertGreaterEqual(len(h.model.requests), 4)
+        for q in h.model.requests[2:4]:                      # two and three looks later, in another window
+            text = last_user_text(q["body"])
+            self.assertIn('[Disk search for "Quillfeather Partners"]', text)
+            self.assertIn("    Contracts/2031/supply.txt", text)
+            self.assertIn("    Contracts/2031/renewal.rtf", text)
+            self.assertNotIn("quillfeather-pen", text)       # a name with one of the words is not the phrase
+
     def test_with_no_folder_in_front_tests_never_walk_the_home_folder(self):
         def rule(body, idx, srv):
             n = srv.state["n"] = srv.state.get("n", 0) + 1

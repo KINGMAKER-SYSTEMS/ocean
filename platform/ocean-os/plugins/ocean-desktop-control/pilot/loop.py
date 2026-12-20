@@ -2068,6 +2068,12 @@ class Pilot(object):
         for path, _, _ in res.hits[:12]:
             d = os.path.dirname(path)
             task.places.setdefault('folder "%s"' % os.path.basename(d), d)
+        kept = file_search.listing(res, home)
+        if kept:
+            # stays with every later look, like the text of a window it has read
+            name = 'Disk search for "%s"' % q[:60]
+            task.seen_text.pop(name, None)
+            task.seen_text[name] = kept[:KEPT_CHARS]
         if seen_in_finder:
             if res.roots:
                 task.notes.append("Finder's own search answers from an index that can be off, so an empty or short "

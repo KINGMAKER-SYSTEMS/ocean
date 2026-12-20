@@ -164,6 +164,24 @@ def search(query: str, roots: Iterable[str], contents: bool = True, budget_ms: f
     return res
 
 
+def listing(res: Result, home: Optional[str] = None, limit: int = 20) -> str:
+    """What a search found, one file to a line, for the planner to keep by it for the rest of
+    the task: a planner that was told once found the files, made a folder, and searched again
+    seven times to recall which they were. "" when nothing was found."""
+    home = home or os.path.expanduser("~")
+    if not res.hits or not res.roots:
+        return ""
+    out = ["%d found, read from the disk under %s:" % (len(res.hits), ", ".join(r.replace(home, "~", 1)
+                                                                                 for r in res.roots[:3]))]
+    for path, _, _ in res.hits[:limit]:
+        rel = next((path[len(r.rstrip("/")) + 1:] for r in res.roots if path.startswith(r.rstrip("/") + "/")),
+                   path.replace(home, "~", 1))
+        out.append(rel)
+    if len(res.hits) > limit:
+        out.append("and %d more" % (len(res.hits) - limit))
+    return "\n".join(out)
+
+
 def render(res: Result, query: str, home: Optional[str] = None, max_chars: int = 1400) -> str:
     """One paragraph for the planner: what was found and where, and what was not read."""
     home = home or os.path.expanduser("~")
