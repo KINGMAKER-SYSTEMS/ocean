@@ -142,6 +142,11 @@ not a boundary against other programs running as the same user.
   new task that carries the parent's goal, steps and outcome as context.
   Errors: `busy` while another task is running, `stopped`, `review_open`,
   `not_found`.
+- `verdict {task_id, ok}` → `{notes, learnt, verified, by, why_not}`. A
+  checked outcome for a finished task, from whoever verified it (the
+  benchmark's checkers, or the person). The notebook learns from the task
+  as a verified run and counts the notes it recalled as having helped or
+  not. Errors: `bad_request`, `not_found`, `busy` while that task runs.
 - `shutdown {}`.
 
 ## Events
@@ -203,6 +208,43 @@ returns.
   sent. Checked live in TextEdit: 17 ms, selection read back. A JSON
   action `{"do": "select", "target": N}` without text is still the click
   some planners mean by it.
+- **An element by its name.** `press "Save"`, `click "notes.txt" cmd`,
+  `dclick row "Reports"`, `type "Subject" "Hello"`: the planner may give an
+  element by name (with an optional role word) instead of by number. The
+  name is looked up in the latest look when the command runs: for the first
+  command of a reply that is what the planner saw; for a later one it is a
+  fresh look, with up to `name_wait_ms` (900) for a sheet or dialog to
+  finish appearing. An exact name beats an unnamed element showing exactly
+  that text, then a name that starts with it, then one that contains it;
+  the role asked for, enabled elements and pressable ones are preferred,
+  and a control and its own caption count as one. No match, or more than
+  one, runs nothing and says so (with the numbers to choose from). The
+  resolved command is validated, rated and reviewed like any other, so a
+  named Send still stops for review. Why: numbers shift whenever the list
+  changes, and the planner then presses the wrong control; found live in
+  Calculator, where digits went to the wrong keys three times running.
+- **Asking the app what it can do.** `find "export as pdf"` lists the
+  frontmost app's own menu commands that match by meaning, with their
+  shortcuts, and touches nothing (`discover.py`: an index of the app's live
+  menu tree, kept under `<state>/discover`). The rest of the reply waits
+  for the answer. `menu` still resolves against a fresh listing, so the
+  index never decides what gets pressed; a `menu` name that is not there
+  now gets the closest commands by meaning. See `pilot/DISCOVER.md`.
+- **What changed.** Every look after the first carries "What changed since
+  your last reply": named elements that appeared or went away, fields that
+  hold something new, a different window or app. It is how the planner
+  judges that a step worked without clicking around to check.
+- **What this Mac taught.** `notebook.py` writes down, per app, the path a
+  finished task took and what went wrong on the way, and recalls the few
+  notes that fit the next goal, once per app per task, as hints. A recipe
+  is only learnt from a verified outcome: a save the pilot saw on disk, or
+  a verdict passed in with the `verdict` method (the benchmark's checkers,
+  or the person). Typed text and names from the goal are replaced by
+  placeholders, and a task that touched a secret teaches nothing.
+  `--no-notebook` turns both recall and learning off. See
+  `pilot/NOTEBOOK.md`.
+- **Long replies.** A reply may join up to 12 commands; a longer one runs
+  its first 12 and the planner is told where it was cut.
 - **A panel that has the keyboard.** The system search panel (cmd+space)
   takes the keyboard but the app behind it stays frontmost, so a look used
   to show only that app and the planner typed blind. A look now shows the

@@ -463,6 +463,13 @@ class PilotAdapter:
         else:
             self._close_open_task()
 
+    def verdict(self, ok):
+        """Tell the pilot how the checkers judged its task, so its notebook
+        learns from a checked outcome and not from its own "done"."""
+        if self.fake or not self.task_id:
+            return None
+        return self.client.call("verdict", {"task_id": self.task_id, "ok": bool(ok)})
+
     def _close_open_task(self):
         """A task the time limit cut off, or one left waiting on a question,
         must not be open when the next task is given. Cancel it and wait for

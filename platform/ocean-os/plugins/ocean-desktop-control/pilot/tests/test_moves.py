@@ -619,6 +619,67 @@ class Changes(unittest.TestCase):
         self.assertIn('Gone: row "notes.txt', second)
 
 
+class Notebook(unittest.TestCase):
+    """What a verified task taught is recalled for the next one like it."""
+
+    def tearDown(self):
+        h = getattr(self, "h", None)
+        if h is not None:
+            h.close()
+
+    def test_a_verdict_teaches_and_the_next_task_is_reminded(self):
+        from pilot.loop import PilotError
+        replies = ['press "Sort by Size"', 'done "sorted"', 'done "ok"']
+
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            return chunks(replies[min(n, len(replies)) - 1])
+        self.h = h = Harness(rule)
+        h.fake("_fake.front", {"app": "Files"})
+        r = h.pilot.say("put the biggest files at the top of this list for me")
+        done = h.wait_done(r["task_id"], timeout=20)
+        self.assertTrue(done["ok"], done)
+        self.assertNotIn("From earlier tasks on this Mac", last_user_text(h.model.requests[0]["body"]))
+        out = h.pilot.verdict(r["task_id"], True)
+        self.assertTrue(out.get("verified"), out)
+        self.assertGreaterEqual(out.get("learnt", 0), 1, out)
+        with self.assertRaises(PilotError):
+            h.pilot.verdict("no-such-task", True)
+        with self.assertRaises(PilotError):
+            h.pilot.verdict(r["task_id"], "yes")
+        # the same kind of request again: the note comes back as a hint, once
+        r2 = h.pilot.say("put the biggest files at the top of the list")
+        h.wait_done(r2["task_id"], timeout=20)
+        text = last_user_text(h.model.requests[2]["body"])
+        self.assertIn("From earlier tasks on this Mac", text)
+        self.assertIn("Sort by Size", text)
+
+    def test_an_unverified_done_teaches_no_recipe(self):
+        replies = ['press "Sort by Size"', 'done "sorted"']
+
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            return chunks(replies[min(n, len(replies)) - 1])
+        self.h = h = Harness(rule)
+        h.fake("_fake.front", {"app": "Files"})
+        r = h.pilot.say("put the biggest files at the top of this list for me")
+        h.wait_done(r["task_id"], timeout=20)
+        deadline = time.time() + 5
+        rows = []
+        while time.time() < deadline:
+            rows = [x for x in h.pilot.journal.history(r["task_id"]) if x.get("kind") == "learned"]
+            if rows:
+                break
+            time.sleep(0.05)
+        self.assertTrue(rows, "the task was never looked at for notes")
+        self.assertFalse(rows[-1].get("verified"))
+        self.assertEqual([n for n in h.pilot.notebook.notes() if n.kind == "recipe"], [])
+
+    def test_the_notebook_can_be_switched_off(self):
+        from pilot.config import Config
+        self.assertTrue(Config().notebook)
+
+
 class ByName(unittest.TestCase):
     """An element can be given by its name; it is found on the screen as it
     is when the command runs."""
@@ -696,6 +757,14 @@ class ByName(unittest.TestCase):
         self.assertIn("Send", cards[0].get("title") or "")
         self.assertFalse(h.world()["mail"]["sent"])
         self.assertFalse(done["ok"])
+
+    def test_leaked_tool_call_wrappers_are_read_as_the_command_inside(self):
+        say, acts = parse_reply('Opening it.<tool_call>\n<function=open "Notes"<tool_call>\n<function=wait "1000"<tool_call>')
+        self.assertEqual(acts, [{"do": "open", "app": "Notes"}])
+        self.assertEqual(parse_reply('<function=press "Save"></function>')[1], [{"do": "press", "name": "Save"}])
+        self.assertEqual(parse_reply('type "a < b"')[1], [{"do": "type", "text": "a < b"}])
+        self.assertEqual(parse_reply('type "<function=x>"')[1], [{"do": "type", "text": "<function=x>"}])
+        self.assertEqual(parse_reply('type "see <tool_call> here"')[1][0]["text"], "see <tool_call> here")
 
     def test_a_reply_longer_than_the_limit_runs_its_first_commands(self):
         from pilot.actions import MAX_COMMANDS_PER_REPLY

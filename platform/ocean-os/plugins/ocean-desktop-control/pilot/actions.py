@@ -467,12 +467,25 @@ def _one_command(toks: List[Tuple[str, Any]]) -> Dict[str, Any]:
     return raw
 
 
+_TOOL_HEAD = re.compile(r"^(?:\s*(?:<tool_call>|<function=))+", re.I)
+_TOOL_TAIL = re.compile(r"(?:\s*(?:</?tool_call>|</function>))+\s*$", re.I)
+
+
 def parse_command_line(line: str) -> List[Dict[str, Any]]:
     """Raw action dicts for one line of commands. Raises InvalidAction when the
     line is anything else (prose, JSON, a code fence): every command on the
     line has to parse, so a sentence that merely starts with a command word is
     not mistaken for one."""
     s = line.strip()
+    if "<" in s:
+        # tool-call wrappers some models leak around a plain command:
+        # `<function=open "Notes"<tool_call>` is the command open "Notes"
+        # (only at the ends of the line: text inside the quotes is the user's)
+        s2 = _TOOL_HEAD.sub("", s)
+        fn = "<function=" in s[:len(s) - len(s2)].lower()
+        s = _TOOL_TAIL.sub("", s2).strip()
+        if fn and s.endswith(">"):
+            s = s[:-1].strip()
     if s.startswith("`") and s.endswith("`") and len(s) > 2 and not s.startswith("```"):
         s = s.strip("`").strip()
     if s[:2] in ("- ", "* ", "> "):

@@ -373,6 +373,15 @@ def run_one(a, task, rep, session, out_dir, tl, adapter, server_url, host, posit
         t_first_pass = t_first_pass or rec["ended"]
     else:
         t_first_pass = None
+    if getattr(a, "teach", False) and task.get("split") != "heldout" and hasattr(adapter, "verdict"):
+        # practice runs: the assistant's notebook learns from the checked result. Never from a
+        # held-out task, which exists to measure what it can do with no experience of it.
+        try:
+            v = adapter.verdict(checks.summarize(cps)["all_pass"])
+            if v:
+                rec["notes"].append("notebook: %s new notes from this run" % v.get("notes"))
+        except Exception as e:
+            rec["notes"].append("notebook: the verdict was not taken (%s)" % str(e)[:120])
     rec.update({"checkpoints": cps, "t_first_pass": t_first_pass, "timeline": tl.since(t_start - 0.05),
                 "harness_pids": getattr(adapter, "harness_pids", []), "status": status,
                 "assistant_procs": list(getattr(adapter, "assistant_procs", [])),
@@ -403,6 +412,9 @@ def main(argv=None):
     ap.add_argument("--adapter", choices=["pilot", "external", "fake"], required=True)
     ap.add_argument("--label", default=None)
     ap.add_argument("--suite", choices=["real", "hard", "invariants", "all"], default="real")
+    ap.add_argument("--teach", action="store_true",
+                    help="practice: pass each checked verdict to the assistant so its notebook learns "
+                         "(never for held-out tasks); leave off for a measurement run")
     ap.add_argument("--synced-apps", action="store_true",
                     help="also run tasks that write to Notes, Reminders or Calendar (scratch items that sync)")
     ap.add_argument("--split", choices=["dev", "heldout"],
