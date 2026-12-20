@@ -588,3 +588,94 @@ impl Authority {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One admitted `control` participant, as the host confers it.
+    fn control_grant(participant: u128) -> ParticipantGrant {
+        ParticipantGrant {
+            participant: ParticipantId::from_u128(participant),
+            display_name: DisplayName::new("operator").expect("valid display name"),
+            grant: Grant::Control,
+        }
+    }
+
+    /// An authority over one share with every guest command allowed and no
+    /// live turn, admitting one `control` and one `view` participant.
+    fn host() -> Authority {
+        let policy = DisclosurePolicy {
+            allowed_commands: BTreeSet::from([
+                GuestCommandKind::Prompt,
+                GuestCommandKind::Steer,
+                GuestCommandKind::Cancel,
+            ]),
+            ..DisclosurePolicy::default()
+        };
+        let viewer = ParticipantGrant {
+            participant: ParticipantId::from_u128(8),
+            display_name: DisplayName::new("viewer").expect("valid display name"),
+            grant: Grant::View,
+        };
+        Authority::new(
+            ShareId::from_u128(1),
+            policy,
+            [control_grant(7), viewer],
+            None,
+        )
+        .expect("participants are unique")
+    }
+
+    #[test]
+    fn grant_of_returns_admitted_grant_and_none_for_unadmitted() {
+        let host = host();
+        assert_eq!(
+            host.grant_of(ParticipantId::from_u128(7)),
+            Some(Grant::Control)
+        );
+        assert_eq!(
+            host.grant_of(ParticipantId::from_u128(8)),
+            Some(Grant::View)
+        );
+        assert_eq!(host.grant_of(ParticipantId::from_u128(0xdead)), None);
+    }
+
+    #[test]
+    fn set_live_turn_changes_what_evaluate_answers_for_a_turn_bound_frame() {
+        let mut host = host();
+        let turn = TurnRef::from_u128(42);
+        let frame = GuestFrame {
+            protocol: ProtocolName,
+            version: ProtocolV1,
+            share: host.share(),
+            participant: ParticipantId::from_u128(7),
+            command: GuestCommand::Steer {
+                turn,
+                text: CommandText::new("hold course").expect("valid command text"),
+            },
+        };
+
+        // With no live turn the steer cannot land.
+        let idle = host.evaluate(&frame);
+        assert_eq!(
+            idle,
+            HostAck::Refused {
+                reason: Refusal::NoActiveTurn
+            }
+        );
+
+        // Once that turn is live and steerable, the same frame is accepted.
+        host.set_live_turn(Some(LiveTurn {
+            turn,
+            steerable: true,
+        }));
+        let live = host.evaluate(&frame);
+        assert_eq!(live, HostAck::Accepted { turn });
+        assert_ne!(live, idle);
+
+        // When the turn ends, the frame is refused as before.
+        host.set_live_turn(None);
+        assert_eq!(host.evaluate(&frame), idle);
+    }
+}
