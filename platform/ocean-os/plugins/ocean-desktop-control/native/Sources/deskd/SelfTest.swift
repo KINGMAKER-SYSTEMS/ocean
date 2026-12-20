@@ -381,6 +381,13 @@ enum SelfTest {
               && !FocusPolicy.isTextRole(nil), "focus: which roles are text fields")
         check(FocusPolicy.addsKeyboardField(scope: "focused_window") && FocusPolicy.addsKeyboardField(scope: "frontmost_app")
               && !FocusPolicy.addsKeyboardField(scope: "menu_bar") && !FocusPolicy.addsKeyboardField(scope: "all"), "focus: scopes that add the keyboard field")
+        check(FocusPolicy.menuOwnerIsInFront(frontIsRegular: false, frontHasWindow: false, front: 10, menuOwner: 20, menuOwnerIsRegular: true)
+              && !FocusPolicy.menuOwnerIsInFront(frontIsRegular: true, frontHasWindow: false, front: 10, menuOwner: 20, menuOwnerIsRegular: true)
+              && !FocusPolicy.menuOwnerIsInFront(frontIsRegular: false, frontHasWindow: true, front: 10, menuOwner: 20, menuOwnerIsRegular: true)
+              && !FocusPolicy.menuOwnerIsInFront(frontIsRegular: false, frontHasWindow: false, front: 10, menuOwner: 10, menuOwnerIsRegular: true)
+              && !FocusPolicy.menuOwnerIsInFront(frontIsRegular: false, frontHasWindow: false, front: 10, menuOwner: 0, menuOwnerIsRegular: true)
+              && !FocusPolicy.menuOwnerIsInFront(frontIsRegular: false, frontHasWindow: false, front: 10, menuOwner: 20, menuOwnerIsRegular: false),
+              "focus: a windowless background helper reported in front gives way to the app that owns the menu bar")
         check(FocusPolicy.looksAtKeyboardApp(front: 10, keyboard: 20, own: 30, hasWindow: true)
               && !FocusPolicy.looksAtKeyboardApp(front: 10, keyboard: 10, own: 30, hasWindow: true)
               && !FocusPolicy.looksAtKeyboardApp(front: 10, keyboard: 30, own: 30, hasWindow: true)

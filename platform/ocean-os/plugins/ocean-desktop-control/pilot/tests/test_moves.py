@@ -1073,6 +1073,32 @@ class KeptText(unittest.TestCase):
         ob.candidates = [Candidate(1, el, long_value=True)]
         return ob
 
+    def test_panels_and_folder_windows_are_not_reading_matter(self):
+        import collections, tempfile
+        from pilot.observe import Candidate
+        from pilot.loop import _keep_text
+        seen = collections.OrderedDict()
+        page = "Price list\n" + "\n".join("Item %d | 9.99" % i for i in range(30))
+        _keep_text(seen, self._look("Browser", "Prices", page))
+        # a Save panel: a Cancel button, a Save button and a name field, over a long list of places
+        panel = self._look("Sheets", "Save", "Favorites\nApplications\nDocuments\nDesktop\n" * 20)
+        for i, (role, title) in enumerate((("AXButton", "Cancel"), ("AXButton", "Save"), ("AXTextField", "Save As:")), 2):
+            panel.candidates.append(Candidate(i, {"id": "p%d" % i, "role": role, "title": title, "value": "",
+                                                  "frame": [0, 0, 80, 20], "actions": ["AXPress"], "enabled": True}))
+        kept = _keep_text(seen, panel)
+        self.assertEqual([w for w, _ in kept], ["Browser: Prices"])
+        self.assertNotIn("Sheets: Save", seen)
+        # a window on a folder: its listing is a place, and stale as soon as a file is saved
+        with tempfile.TemporaryDirectory() as d:
+            folder = self._look("Files", "Bench", "report.pdf | Today\n" * 30)
+            folder.window["document"] = d
+            _keep_text(seen, folder)
+        self.assertEqual(list(seen), ["Browser: Prices"])
+        # a page that lists a thing twice is kept once
+        twice = self._look("Browser", "Twice", "\n".join(["Standing desk | 489.00", "Office chair | 342.00"] * 2 + ["x" * 20]))
+        _keep_text(seen, twice)
+        self.assertEqual(seen["Browser: Twice"].count("Standing desk | 489.00"), 1)
+
     def test_other_windows_text_is_carried(self):
         import collections
         from pilot.loop import _keep_text

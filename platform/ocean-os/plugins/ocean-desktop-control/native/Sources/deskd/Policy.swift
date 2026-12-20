@@ -480,6 +480,14 @@ enum FocusPolicy {
     static func looksAtKeyboardApp(front: Int, keyboard: Int, own: Int, hasWindow: Bool) -> Bool {
         return keyboard > 0 && keyboard != front && keyboard != own && hasWindow
     }
+    /// Whether the app that owns the menu bar is the one a person would say is
+    /// in front, and not the process the system reports. A background helper
+    /// with no window of its own (the AutoFill suggestions service after a
+    /// click in a form field, an input method) can be reported as frontmost;
+    /// the app whose menus are showing is still the one being worked in.
+    static func menuOwnerIsInFront(frontIsRegular: Bool, frontHasWindow: Bool, front: Int, menuOwner: Int, menuOwnerIsRegular: Bool) -> Bool {
+        return !frontIsRegular && !frontHasWindow && menuOwner > 0 && menuOwner != front && menuOwnerIsRegular
+    }
 }
 
 /// Finding named text in a field's value (pure). Ranges are in UTF-16 units,

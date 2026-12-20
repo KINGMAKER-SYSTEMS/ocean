@@ -106,7 +106,12 @@ These hold no matter what a client asks. A client cannot switch them off.
 - `state {}` → `{idle_ms, stopped, stop_source, secure_input, speaking,
   listening, watching, review_open, system_prompt: {owner} | null,
   frontmost: {name, bundle_id, pid}, pointer: [x, y]}`. `system_prompt.owner`
-  is the process name of the system prompt on screen (rule 7).
+  is the process name of the system prompt on screen (rule 7). `frontmost` is
+  the application the person would say is in front: when macOS reports a
+  background helper with no window of its own as frontmost (the AutoFill
+  panel does this after a click in a form field), the application that owns
+  the menu bar is named instead, and `ax_snapshot`, `keyboard` and the input
+  target check use the same answer.
 - `stop {reason?}` → `{stopped: true}`; emits `stopped {source, reason?}`.
 - `resume {}` → `{stopped: false}`; emits `resumed`.
 - `configure {guard_ms?}` → current config. `guard_ms` is clamped to

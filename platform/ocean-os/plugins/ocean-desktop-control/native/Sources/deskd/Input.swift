@@ -365,7 +365,7 @@ enum Acting {
                 throw WireError("target_mismatch", "window under (\(Int(pt.x)), \(Int(pt.y))) belongs to pid \(owner.map(String.init) ?? "none"), not \(pid)")
             }
         } else {
-            let front = onMain { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+            let front = AX.frontApp()?.processIdentifier
             guard front == Int32(pid) else {
                 throw WireError("target_mismatch", "frontmost app is pid \(front.map { String($0) } ?? "none"), not \(pid)")
             }

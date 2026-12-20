@@ -164,6 +164,20 @@ func findDiscardButton(_ window: AXUIElement) -> AXUIElement? {
     return nil
 }
 
+/// The Cancel button of the innermost sheet or alert attached to a window ("Replace?" on
+/// top of an export panel): the one that is taking input. Cancel changes nothing.
+func findCancelButton(_ window: AXUIElement) -> AXUIElement? {
+    var inner: AXUIElement? = nil
+    var at = window
+    for _ in 0..<4 {
+        guard let s = axChildren(at).first(where: { ["AXSheet", "AXDialog"].contains(axString($0, kAXRoleAttribute) ?? "") }) else { break }
+        inner = s
+        at = s
+    }
+    guard let sheet = inner else { return nil }
+    return findButton(sheet, titles: ["Cancel"])
+}
+
 // MARK: activity observer
 
 /// Watches for signs of an assistant at work without asking for any permission:
@@ -444,6 +458,7 @@ case "ax-close":
     var root = prefix.map { docPath($0) } ?? ""
     while root.count > 1 && root.hasSuffix("/") { root.removeLast() }
     var closed: [String] = []
+    var documents: [String] = []
     for (w, info) in axWindows(args[0]) {
         let doc = docPath(info["document"] as? String ?? "")
         let t = info["title"] as? String ?? ""
@@ -459,9 +474,17 @@ case "ax-close":
            let attrs = try? FileManager.default.attributesOfItem(atPath: doc),
            let made = attrs[.creationDate] as? Date, made.timeIntervalSince1970 >= t0 { match = true }
         if !match { continue }
+        // A sheet or alert left open on the window (an export panel, "Replace?") blocks its
+        // close button; the app then has to be forced to quit and brings the window back.
+        for _ in 0..<4 {
+            guard let c = findCancelButton(w) else { break }
+            _ = press(c)
+            usleep(400_000)
+        }
         if let btn = axAttr(w, kAXCloseButtonAttribute) {
             _ = press(btn as! AXUIElement)
             closed.append(t)
+            if !doc.isEmpty { documents.append(doc) }
             if flag("--discard") {
                 // A "save changes?" sheet may appear; only ever discard for scratch documents.
                 for _ in 0..<20 {
@@ -472,7 +495,7 @@ case "ax-close":
             }
         }
     }
-    emit(["closed": closed])
+    emit(["closed": closed, "documents": documents])
 
 case "quit":
     guard args.count >= 1 else { fail("bad_request", "quit <bundle> [--force]") }

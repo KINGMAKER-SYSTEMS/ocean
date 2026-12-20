@@ -436,6 +436,13 @@ class RealAppSession:
             if r.get("closed"):
                 self.notes.append("discarded %s documents the task created outside the scratch folder: %s"
                                   % (a.get("name") or b, ", ".join(r["closed"])))
+            # A document the task gave a name is a saved file: closing its window leaves it
+            # on the disk. Said, never deleted (the benchmark removes nothing outside its folder).
+            scratch = _real(self.run_dir.parent)
+            for d in r.get("documents") or []:
+                if isinstance(d, str) and os.path.exists(d) and not (_real(d) + "/").startswith(scratch + "/"):
+                    self.notes.append("outside the scratch folder: %s was created during the task and is still there"
+                                      % tilde(d, self.home))
 
     def _close_finder_windows(self):
         """Finder windows the task left on the run folder, closed before the folder is

@@ -619,3 +619,67 @@ class ReadingTheScreen(unittest.TestCase):
         secret.window = {"title": "Login"}
         _keep_text(seen, secret)
         self.assertNotIn("Preview: Login", seen)
+
+
+class FilePanelFolder(unittest.TestCase):
+    """A panel shows a folder's name, never its path. Two folders called Bench look alike in it."""
+
+    @staticmethod
+    def panel(rows, where="Bench", name="invoices", lister=True):
+        from pilot.observe import Observation, build_candidates
+        els = [g(1, "AXOutline", title="sidebar", frame=[0, 0, 150, 400])]
+        for i, n in enumerate(("Documents", "Downloads | Arrow Down Circle", "Desktop")):
+            els.append(g(10 + i, "AXRow", title=n, parent=1, frame=[0, 20 * i, 150, 20]))
+        if lister:
+            els.append(g(2, "AXOutline", title="list view", frame=[150, 0, 450, 300]))
+            els.append(g(30, "AXRow", title="Name | Date Modified | go down | Size", parent=2, frame=[150, 0, 450, 20]))
+            for i, n in enumerate(rows):
+                els.append(g(40 + i, "AXRow", title="%s | Today at 11:18 AM | 211 bytes | CSV Document" % n, parent=2,
+                             frame=[150, 20 + 20 * i, 450, 20]))
+        els.append(g(60, "AXPopUpButton", title="Where:", value=where, frame=[200, 320, 150, 20]))
+        els.append(g(61, "AXStaticText", value="Save As:", frame=[150, 350, 60, 20], actions=()))
+        els.append(g(62, "AXTextField", value=name, frame=[220, 350, 200, 20]))
+        els.append(g(63, "AXButton", title="Cancel", frame=[400, 380, 80, 20]))
+        els.append(g(64, "AXButton", title="Export", frame=[500, 380, 80, 20]))
+        ob = Observation()
+        ob.app, ob.window, ob.behind = {"name": "Sheets"}, {"title": ""}, None
+        ob.candidates = build_candidates({"elements": els}, 120)
+        ob.by_idx = {c.idx: c for c in ob.candidates}
+        return ob
+
+    def test_a_panel_in_another_folder_of_the_same_name_is_caught_from_its_list(self):
+        import tempfile, os
+        from pilot import panels
+        from pilot.places import file_panel
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            mine, old = os.path.join(d, "now", "Bench"), os.path.join(d, "before", "Bench")
+            os.makedirs(mine); os.makedirs(old)
+            for n in ("INV-1041.pdf", "INV-1042.pdf"):
+                open(os.path.join(mine, n), "w").close()
+            for n in ("hardware.csv", "Sales.numbers"):
+                open(os.path.join(old, n), "w").close()
+            places = {'Finder window "Bench"': mine}
+            wrong = self.panel(["hardware", "Sales"])
+            self.assertTrue(file_panel(wrong))
+            self.assertEqual(panels.panel_where(wrong), "Bench")
+            self.assertEqual(panels.panel_name(wrong), "invoices")
+            self.assertEqual(panels.panel_rows(wrong), ["hardware", "Sales"])
+            self.assertEqual(panels.mismatch(wrong, places), ("Bench", mine, "hardware"))
+            # the right folder, listed with and without extensions: nothing to say
+            self.assertIsNone(panels.mismatch(self.panel(["INV-1041.pdf", "INV-1042"]), places))
+            # an empty list where the known folder has files
+            self.assertEqual(panels.mismatch(self.panel([]), places), ("Bench", mine, ""))
+            # a small panel with no list, another name, or two known folders of the name: it cannot be told
+            self.assertIsNone(panels.mismatch(self.panel(["hardware"], lister=False), places))
+            self.assertIsNone(panels.mismatch(self.panel(["hardware"], where="Documents"), places))
+            self.assertIsNone(panels.mismatch(wrong, {"a": mine, "b": old}))
+            # where the file went, from the disk
+            t0 = time.time()
+            self.assertIsNone(panels.written([mine], "invoices", t0, wait_s=0.0))
+            open(os.path.join(old, "invoices.csv"), "w").close()
+            self.assertIsNone(panels.written([mine], "invoices", t0, wait_s=0.0))
+            open(os.path.join(mine, "invoices.csv"), "w").close()
+            self.assertEqual(panels.written([mine], "invoices", t0, wait_s=0.0), os.path.join(mine, "invoices.csv"))
+            self.assertEqual(panels.written([mine], "invoices.csv", t0, wait_s=0.0), os.path.join(mine, "invoices.csv"))
+            self.assertIsNone(panels.written([mine], "INV-1041", time.time() + 60, wait_s=0.0))   # there before, not written now

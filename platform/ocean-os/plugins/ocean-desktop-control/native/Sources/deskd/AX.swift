@@ -420,6 +420,24 @@ enum AX {
 
     /// The app that has the keyboard when it is not the one in front and it
     /// shows a window: a panel drawn over the frontmost app.
+    /// The app a person would say is in front (see FocusPolicy.menuOwnerIsInFront).
+    static func frontApp() -> NSRunningApplication? {
+        guard let f = onMain({ NSWorkspace.shared.frontmostApplication }) else { return nil }
+        let regular = onMain { f.activationPolicy == .regular }
+        if regular { return f }
+        guard let m = onMain({ NSWorkspace.shared.menuBarOwningApplication }) else { return f }
+        let mRegular = onMain { m.activationPolicy == .regular }
+        var hasWindow = true     // when accessibility cannot say, the reported app stands
+        if AXIsProcessTrusted() {
+            let el = AXUIElementCreateApplication(f.processIdentifier)
+            AXUIElementSetMessagingTimeout(el, messagingTimeout)
+            let wins = attr(el, kAXWindowsAttribute) as? [AnyObject]
+            hasWindow = !(wins ?? []).isEmpty || axElement(attr(el, kAXFocusedWindowAttribute)) != nil
+        }
+        return FocusPolicy.menuOwnerIsInFront(frontIsRegular: regular, frontHasWindow: hasWindow, front: Int(f.processIdentifier),
+                                             menuOwner: Int(m.processIdentifier), menuOwnerIsRegular: mRegular) ? m : f
+    }
+
     static func keyboardPanelPid(front: pid_t) -> pid_t? {
         guard let fa = axElement(attr(systemWide, kAXFocusedApplicationAttribute)) else { return nil }
         var pid: pid_t = 0
@@ -443,7 +461,7 @@ enum AX {
         if let pidParam = try p.int("pid") {
             appPid = pid_t(pidParam)
         } else {
-            guard let front = onMain({ NSWorkspace.shared.frontmostApplication }) else {
+            guard let front = frontApp() else {
                 throw WireError("not_found", "no frontmost application")
             }
             appPid = front.processIdentifier
@@ -855,7 +873,7 @@ enum AX {
     /// Reads only.
     static func keyboard(_ p: Params) throws -> JSON {
         var pid = pid_t(try p.int("pid") ?? 0)
-        if pid == 0 { pid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0 }
+        if pid == 0 { pid = frontApp()?.processIdentifier ?? 0 }
         guard pid != 0 else { return [:] }
         var out: JSON = ["pid": Int(pid)]
         let app = AXUIElementCreateApplication(pid)
@@ -875,7 +893,7 @@ enum AX {
 enum Apps {
     static func list() -> [JSON] {
         let apps = onMain { NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular } }
-        let frontPid = onMain { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+        let frontPid = AX.frontApp()?.processIdentifier
         var windowsByPid: [pid_t: [JSON]] = [:]
         if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
             for w in list {
@@ -899,7 +917,7 @@ enum Apps {
     }
 
     static func frontmost() -> JSON {
-        guard let a = onMain({ NSWorkspace.shared.frontmostApplication }) else { return [:] }
+        guard let a = AX.frontApp() else { return [:] }
         return ["name": a.localizedName ?? NSNull(), "bundle_id": a.bundleIdentifier ?? NSNull(), "pid": Int(a.processIdentifier)]
     }
 

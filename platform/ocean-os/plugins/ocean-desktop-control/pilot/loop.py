@@ -35,7 +35,8 @@ from .model import ModelCall, ModelCancelled, ModelClient, ModelError, ModelTime
 from .observe import (DIALOG_SUBROLES, READABLE_ROLES, ROW_ROLES, Candidate, Frame, Observation, changes_between, find_named, items_of,
                       match_candidate, observe, short_role,
                       one_line, same_element)
-from .places import PlaceIndex, file_panel, resolve_place
+from .places import FILE_PANEL_BUTTONS, PlaceIndex, file_panel, resolve_place
+from . import panels
 from .risk import (ORDER, bare_site, canon_combo, classify, host_was_asked_for, is_nav_combo, is_shell,
                    review_text, web_host)
 
@@ -194,6 +195,8 @@ class Task(object):
         self.restated = 0
         self.said = []             # type: List[str]   # the planner's own remarks, carried as its working memory
         self.working = None        # type: Optional[str]   # what it last worked out on paper before a command
+        self.panel_commit = None   # type: Optional[Dict[str, Any]]   # a Save / Export just pressed in a file panel
+        self.panel_told = 0        # times the planner was told the panel is in another folder of the same name
         self.acted = []            # type: List[Tuple[str, str]]   # each action that ran: its key, and the screen it was chosen on
         self.repeat_warned = 0
         self.declined = 0          # reviews the person said no to in this task
@@ -1411,6 +1414,7 @@ class Pilot(object):
         told = _drag_outcome(dc, ob) if dc else None
         if told:
             notes.append(told)
+        notes.extend(self._panel_notes(task, ob))
         here = ob.window.get("document") if isinstance(ob.window, dict) else None
         places = ["%s is at %s" % (n, p) for n, p in task.places.items() if p != here]
         # what this look shows that the look the planner last saw did not
@@ -1464,6 +1468,45 @@ class Pilot(object):
                                                       "image": ob.image_hash,
                                                       "model": client.model if client else None})
         return msgs, client
+
+    def _panel_notes(self, task: Task, ob: Observation) -> List[str]:
+        """Ground truth about a Save or Open panel, from the screen and the disk: that it is
+        in another folder with the same name as the one this task works in (before the save),
+        and where the file went or did not go (after it)."""
+        out = []  # type: List[str]
+        in_panel = file_panel(ob)
+        if in_panel and task.panel_told < 3:
+            mm = panels.mismatch(ob, task.places)
+            if mm:
+                where, known, odd = mm
+                task.panel_told += 1
+                out.append('This panel is in a folder called "%s", but NOT the one this task works in (%s): %s. '
+                           'Two folders have that name. Send goto "%s" to take the panel to the task\'s one, then save.'
+                           % (where, known, ('it lists "%s", which is not there' % one_line(odd, 60)) if odd
+                              else "it lists nothing and that folder has files", where))
+                self.journal.write(task.id, "panel_mismatch", {"where": where, "odd": one_line(odd, 60)})
+        pc = task.panel_commit
+        if pc and not in_panel:
+            asking = any(c.role == "AXButton" and (c.label or "").strip().lower() in ("replace", "cancel")
+                         for c in ob.candidates)
+            pc["looks"] = pc.get("looks", 0) + 1
+            if asking and pc["looks"] < 4:
+                return out          # an alert is still asking: nothing is written yet
+            task.panel_commit = None
+            dirs = panels.known_dirs(task.places)
+            got = panels.written(dirs, pc["name"], pc["t"]) if pc.get("name") and dirs else None
+            self.journal.write(task.id, "panel_commit", {"name": one_line(pc.get("name"), 80), "where": pc.get("where"),
+                                                         "found": bool(got)})
+            if got:
+                out.append("Saved: %s is on the disk (written just now)." % got)
+            elif pc.get("name") and dirs:
+                same = [d for d in dirs if pc.get("where") and os.path.basename(d.rstrip("/")) == pc["where"]]
+                out.append('No file called "%s" was written in %s. The panel was in a folder called "%s"%s. '
+                           'Do the save again and send goto "<folder name>" in the panel before pressing %s.'
+                           % (one_line(pc["name"], 80), same[0] if same else "any folder this task has seen",
+                              pc.get("where") or "?", ", a different folder with the same name" if same else "",
+                              pc.get("button") or "Save"))
+        return out
 
     def _ask(self, task: Task, question: str):
         question = one_line(question, 300)
@@ -2345,6 +2388,11 @@ class Pilot(object):
         outcome = "ran"
         res = {"via": g.via}
         task.steps += 1
+        if a.do in ("press", "click") and g.cand is not None and g.cand.role == "AXButton" \
+                and FILE_PANEL_BUTTONS.match(g.cand.label or "") and file_panel(cur):
+            # a Save / Export in a file panel: the next look says, from the disk, where the file went
+            task.panel_commit = {"name": panels.panel_name(cur), "where": panels.panel_where(cur),
+                                 "button": one_line(g.cand.label, 20), "t": time.time()}
         try:
             res = execute(a_run, g, self.deskd, guard, cur)
         except Abandon as e:
@@ -2789,7 +2837,7 @@ def _same_spot(a: Candidate, b: Candidate) -> bool:
     return inside(fa, fb) or inside(fb, fa)
 
 
-KEPT_DOCS, KEPT_CHARS, KEPT_TOTAL = 6, 1500, 5000
+KEPT_DOCS, KEPT_CHARS, KEPT_TOTAL = 6, 1500, 3600
 # The planner's own sentences are its memory of what it found (which file
 # mentions what, which page is blank). Four of them were gone before a search
 # through nine documents was over, and it started the search again.
@@ -2875,6 +2923,22 @@ def _keep_text(seen: "collections.OrderedDict", ob: Observation) -> List[Tuple[s
         joined = "\n".join(parts)
         table = any(c.role in KEPT_TABLE_ROLES for c in ob.candidates)
         text = joined if len(joined) >= (60 if table else 200) else ""
+    # Reading matter only. A Save or Open panel and a window on a folder are places, not
+    # text: their lists go stale the moment a file is saved, and a look once carried four
+    # windows of sidebars ahead of the dialog the planner was working in.
+    doc = (ob.window or {}).get("document") if isinstance(ob.window, dict) else None
+    if file_panel(ob) or (isinstance(doc, str) and doc.startswith("/") and os.path.isdir(doc)):
+        text = ""
+    if text:
+        once, lines_seen = [], set()
+        sep = "\u21b5" if "\u21b5" in text else "\n"      # a field's line breaks are shown as this mark
+        for line in text.split(sep):           # a page that says a thing twice is kept saying it once
+            k = line.strip()
+            if k and k in lines_seen and len(k) < 200:
+                continue
+            lines_seen.add(k)
+            once.append(line)
+        text = sep.join(once)
     if here and len(text) >= 12:
         seen.pop(here, None)
         seen[here] = text[:KEPT_CHARS]
