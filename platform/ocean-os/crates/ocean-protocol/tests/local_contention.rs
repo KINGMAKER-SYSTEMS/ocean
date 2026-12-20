@@ -125,6 +125,7 @@ struct TurnResult {
 async fn run_turn(model: Model) -> TurnResult {
     let start = Instant::now();
     let options = StreamOptions {
+        api_key: Some("local".into()),
         retry_config: Some(RetryConfig {
             max_attempts: 3,
             base_delay: Duration::from_millis(50),
@@ -245,6 +246,11 @@ async fn local_turns_sharing_a_one_slot_server() {
         },
         Scenario {
             provider: "mesh",
+            skip_abandoned: false,
+            turns: 5,
+        },
+        Scenario {
+            provider: "openai-compatible",
             skip_abandoned: false,
             turns: 5,
         },

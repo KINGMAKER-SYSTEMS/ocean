@@ -947,8 +947,45 @@ pub const LOCAL_PARALLEL_ENV: &str = "OCEAN_LOCAL_PARALLEL";
 /// contention turns then fail with no reply while the server burns its slot
 /// on work nobody waits for (`tests/local_contention.rs`). Waiting here
 /// instead costs no server time and no stall window.
-fn gated_provider(provider: &str) -> bool {
-    matches!(provider, "mesh" | "ollama" | "llama-cpp")
+///
+/// An `openai-compatible` route is gated when its base URL is on this machine
+/// (loopback) or is named in `OCEAN_LOCAL_PARALLEL`, which is how a local
+/// Ollama, llama.cpp or oMLX server is usually reached.
+fn gated_provider(provider: &str, base_url: &str) -> bool {
+    match provider {
+        "mesh" | "ollama" | "llama-cpp" => true,
+        "openai-compatible" => {
+            loopback_url(base_url)
+                || named_in_spec(
+                    &std::env::var(LOCAL_PARALLEL_ENV).unwrap_or_default(),
+                    base_url,
+                )
+        }
+        _ => false,
+    }
+}
+
+/// True when `base_url` points at this machine.
+fn loopback_url(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url) else {
+        return false;
+    };
+    match url.host() {
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+/// True when a `key=n` entry in `spec` names `base_url` itself (not `*`).
+fn named_in_spec(spec: &str, base_url: &str) -> bool {
+    let url = base_url.trim_end_matches('/');
+    spec.split(',').any(|entry| {
+        entry
+            .split_once('=')
+            .is_some_and(|(key, _)| key.trim().trim_end_matches('/') == url)
+    })
 }
 
 /// How many requests the gate for `provider` at `base_url` admits at once.
@@ -1084,7 +1121,7 @@ impl Provider for OpenAiProvider {
         let cancel = options.cancel.clone();
         let extra_headers: BTreeMap<String, String> = options.headers.clone();
         // Held until the response stream ends or is dropped.
-        let mesh_permit = if gated_provider(&model.provider) {
+        let mesh_permit = if gated_provider(&model.provider, &base_url) {
             Some(acquire_mesh_gate(&model.provider, &base_url, &model.id, cancel.as_ref()).await?)
         } else {
             None
@@ -3465,14 +3502,14 @@ mod tests {
         // The same server without the gate sees both at once, so the count
         // above is the gate's doing, not the stub's.
         assert_eq!(
-            concurrent_requests_seen("openai-compatible", "qwen-gate-test:27b").await,
+            concurrent_requests_seen("openai", "qwen-gate-test:27b").await,
             2
         );
     }
 
     #[tokio::test]
     async fn a_same_machine_local_model_gets_one_request_at_a_time() {
-        for provider in ["ollama", "llama-cpp"] {
+        for provider in ["ollama", "llama-cpp", "openai-compatible"] {
             assert_eq!(
                 concurrent_requests_seen(provider, "local-gate-test:8b").await,
                 1,
@@ -3488,8 +3525,26 @@ mod tests {
         assert_eq!(mesh_parallel("http://127.0.0.1:8080/v1/=4", "", url), 4);
         assert_eq!(mesh_parallel("*=2", "", url), 2);
         assert_eq!(mesh_parallel("http://127.0.0.1:11434/v1=4", "", url), 1);
-        assert!(gated_provider("ollama") && gated_provider("llama-cpp") && gated_provider("mesh"));
-        assert!(!gated_provider("openai-compatible") && !gated_provider("openai"));
+        let remote = "https://api.example.com/v1";
+        for provider in ["ollama", "llama-cpp", "mesh"] {
+            assert!(gated_provider(provider, remote), "{provider}");
+        }
+        // An openai-compatible route is local when its URL is on this machine.
+        for local in [
+            "http://127.0.0.1:11434/v1",
+            "http://localhost:8110/v1",
+            "http://[::1]:8080/v1",
+        ] {
+            assert!(gated_provider("openai-compatible", local), "{local}");
+        }
+        assert!(!gated_provider("openai-compatible", remote));
+        assert!(!gated_provider("openai", "http://127.0.0.1:11434/v1"));
+        // A relay address counts once OCEAN_LOCAL_PARALLEL names it.
+        assert!(named_in_spec(
+            "http://100.64.0.9:8001/v1/=2",
+            "http://100.64.0.9:8001/v1"
+        ));
+        assert!(!named_in_spec("*=2", "http://100.64.0.9:8001/v1"));
     }
 
     #[test]
