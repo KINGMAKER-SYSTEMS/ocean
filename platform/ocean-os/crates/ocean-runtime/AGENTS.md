@@ -257,6 +257,8 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 
 ## Verification
 
+- Run `cargo test -p ocean-runtime context_checkpoint::` for repeated compaction, tool-result boundaries, checkpoints and rewinds.
+
 - Run `cargo test -p ocean-runtime error::tests` for HTTP status propagation and the max-turn and timeout messages.
 
 - Run `cargo test -p ocean-runtime resource_uri` for scheme parsing, kind lookup,
@@ -324,6 +326,9 @@ No child boundaries defined within `ocean-runtime/` at this time.
 
 ## PR completion note
 
+- Artifact capture unit coverage (#1933) directly verifies total-byte and zero-entry budget refusals leave the store empty, and that fitting non-UTF-8 captures retain exact bytes and publish unpinned for later eviction. Validate with `cargo test --locked -p ocean-runtime --lib artifacts::tests`.
+
+- Issue #1911: `ReadTool::for_cwd_with_snapshots` directly records a file snapshot and emits its hashline tag, while `with_resources` directly clears a prior artifact binding and retains the explicit registry. Validation: `cargo test --locked -p ocean-runtime --lib tools::read::tests`.
 - Web-fetch helper unit tests (#1473) pin accepted and malformed arXiv IDs and single-pass HTML entity decoding. Verify with `cargo test -p ocean-runtime web_fetch`.
 - Tool-limit fallback previews back up to a UTF-8 character boundary before truncation; regression: `tool_limit_fallback_preview_truncates_on_a_char_boundary`.
 - EditTool guards are pinned by tempfile tests in `tests/tools_smoke.rs`: identical old/new (with and without `replace_all=true`), absent match, and ambiguous repeated match all reject with their exact diagnostic and leave file bytes unchanged; `replace_all=true` replaces every occurrence and reports the correct count.

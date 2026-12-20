@@ -709,6 +709,50 @@ mod tests {
     use serde::Serialize;
     use serde_json::{json, Value};
 
+    #[test]
+    fn effective_retry_config_uses_global_unless_overridden() {
+        let global = crate::retry::retry_config();
+        let options = StreamOptions::default();
+        assert!(std::ptr::eq(options.effective_retry_config(), global));
+
+        let max_attempts = if global.max_attempts == 1 { 2 } else { 1 };
+        let options = StreamOptions {
+            retry_config: Some(crate::retry::RetryConfig {
+                max_attempts,
+                ..Default::default()
+            }),
+            ..options
+        };
+        assert_eq!(options.effective_retry_config().max_attempts, max_attempts);
+    }
+
+    #[test]
+    fn supports_dynamic_tools_via_hub_requires_exact_kimi_k3_route() {
+        for (api, provider, id, expected) in [
+            ("ocean-hub", "kimi", "kimi-k3", true),
+            ("ocean-hub", "kimi", "kimi-k2.5", false),
+            ("ocean-hub", "moonshot", "kimi-k3", false),
+            ("openai-completions", "kimi", "kimi-k3", false),
+        ] {
+            let model = Model {
+                api: api.into(),
+                provider: provider.into(),
+                id: id.into(),
+                name: String::new(),
+                base_url: String::new(),
+                reasoning: false,
+                supports_images: false,
+                context_window: 0,
+                max_tokens: 0,
+            };
+            assert_eq!(
+                model.supports_dynamic_tools_via_hub(),
+                expected,
+                "{api}/{provider}/{id}"
+            );
+        }
+    }
+
     fn assert_round_trip<T: Serialize + DeserializeOwned>(value: T, expected: Value) {
         let encoded = serde_json::to_value(&value).expect("serialize");
         assert_eq!(encoded, expected);
