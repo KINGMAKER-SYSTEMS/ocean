@@ -393,6 +393,16 @@ pub struct SessionSummary {
     /// Updated-at epoch ms — used by clients to render relative time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_ms: Option<i64>,
+    /// Client surface that created the session (`tui`, `factory`, ...).
+    /// `None` for legacy records written before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_type: Option<String>,
+    /// Directory the session ran in, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// User entries in the persisted transcript (legacy classification input).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_messages: Option<u32>,
 }
 
 /// Client surfaces that count as human-facing (`ocean_agent::system_prompt`'s
@@ -446,6 +456,131 @@ fn path_under_factory_worktrees(cwd: &str) -> bool {
         }
     }
     false
+}
+
+/// Which section of a session list a persisted session belongs in (desktop
+/// drawer, TUI resume picker). [`SessionKind::Chat`] is exactly the set
+/// [`is_interactive_session`] accepts, so every list that groups by kind agrees
+/// with every list that filters by the shared rule. Grouping is display-only:
+/// it never deletes, moves or rewrites a session record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionKind {
+    /// A conversation a person had (shared interactive rule).
+    Chat,
+    /// Operator consoles driven through AgentsWorld (`factory-console`
+    /// Foreman chats, decision threads and handoffs, `agentsworld/*` owner agents).
+    Foreman,
+    /// Headless AgentsWorld job runs (`factory` client or a cwd under a
+    /// `*/factory/worktrees/*` root).
+    Factory,
+    /// Every other non-chat record: probes, subagents, daemon restarts,
+    /// untagged legacy records with fewer than 2 user messages.
+    Headless,
+}
+
+impl SessionKind {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Foreman => "foreman",
+            Self::Factory => "factory",
+            Self::Headless => "headless",
+        }
+    }
+
+    /// Plural noun used in "N factory runs hidden" style counts.
+    #[must_use]
+    pub fn plural_label(self) -> &'static str {
+        match self {
+            Self::Chat => "chats",
+            Self::Foreman => "foreman threads",
+            Self::Factory => "factory runs",
+            Self::Headless => "headless runs",
+        }
+    }
+}
+
+/// A session's list section plus its sub-group inside that section: the
+/// `owner/repo` for factory runs, the console folder or owner agent for
+/// foreman threads, the client type for other headless runs. Empty for chats,
+/// which keep their caller's own (project/workspace) grouping.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionGrouping {
+    pub kind: SessionKind,
+    pub group: String,
+}
+
+/// Classify one persisted session for display grouping. Consistent with
+/// [`is_interactive_session`] by construction: `kind == Chat` iff that rule
+/// says interactive.
+#[must_use]
+pub fn classify_session(
+    client_type: Option<&str>,
+    user_messages: usize,
+    cwd: &str,
+) -> SessionGrouping {
+    if is_interactive_session(client_type, user_messages, cwd) {
+        return SessionGrouping {
+            kind: SessionKind::Chat,
+            group: String::new(),
+        };
+    }
+    if let Some(repo) = factory_worktree_repo(cwd) {
+        return SessionGrouping {
+            kind: SessionKind::Factory,
+            group: repo,
+        };
+    }
+    let folder = Path::new(cwd)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty());
+    match client_type {
+        Some("factory") => SessionGrouping {
+            kind: SessionKind::Factory,
+            group: folder.unwrap_or_else(|| "(no folder)".to_string()),
+        },
+        Some("factory-console") => SessionGrouping {
+            kind: SessionKind::Foreman,
+            group: folder.unwrap_or_else(|| "(no folder)".to_string()),
+        },
+        Some(client) if client.starts_with("agentsworld/") => SessionGrouping {
+            kind: SessionKind::Foreman,
+            group: client.trim_start_matches("agentsworld/").to_string(),
+        },
+        Some(client) if !client.is_empty() => SessionGrouping {
+            kind: SessionKind::Headless,
+            group: client.to_string(),
+        },
+        _ => SessionGrouping {
+            kind: SessionKind::Headless,
+            group: "untagged".to_string(),
+        },
+    }
+}
+
+/// `owner/repo` (or the single folder present) right below a
+/// `factory/worktrees` root, `Some("(worktrees)")` for the root itself, and
+/// `None` when `cwd` is not under one.
+fn factory_worktree_repo(cwd: &str) -> Option<String> {
+    if !path_under_factory_worktrees(cwd) {
+        return None;
+    }
+    let parts: Vec<String> = Path::new(cwd)
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let at = parts
+        .windows(2)
+        .position(|pair| pair[0] == "factory" && pair[1] == "worktrees")?;
+    let rest = &parts[at + 2..];
+    Some(match rest {
+        [] => "(worktrees)".to_string(),
+        [one] => one.clone(),
+        [owner, repo, ..] => format!("{owner}/{repo}"),
+    })
 }
 
 /// Runtime state exposed by `GET /v1/sessions/{id}` for command-center clients.
@@ -3745,5 +3880,106 @@ mod tests {
             2,
             "/Users/ada/factoryx/worktrees/ocean"
         ));
+    }
+
+    /// Fixture shaped like a busy AgentsWorld Mac: >100 records mixing chats,
+    /// factory runs in several repos, Foreman chats/decision threads, owner
+    /// agents, subagents and untagged legacy records.
+    fn session_grouping_fixture() -> Vec<(Option<&'static str>, usize, String)> {
+        let mut out = Vec::new();
+        for i in 0..90 {
+            let repo = ["ocean", "agentsworld", "harbor"][i % 3];
+            out.push((
+                Some("factory"),
+                1,
+                format!("/Users/ada/factory/worktrees/KINGMAKER-SYSTEMS/{repo}/{i}-abc123"),
+            ));
+        }
+        // A `tui` session opened inside a factory worktree is still a factory run.
+        out.push((
+            Some("tui"),
+            4,
+            "/Users/ada/factory/worktrees/KINGMAKER-SYSTEMS/ocean/1648-b2/.factory-scratch/x"
+                .into(),
+        ));
+        for i in 0..12 {
+            out.push((
+                Some("factory-console"),
+                3,
+                format!("/Users/ada/.local/state/factory/czar/threads/t{i}"),
+            ));
+        }
+        out.push((
+            Some("factory-console"),
+            9,
+            "/Users/ada/.local/state/factory/czar".into(),
+        ));
+        out.push((
+            Some("agentsworld/owner-north-star"),
+            2,
+            "/Users/ada/.local/state/factory/owners/north-star".into(),
+        ));
+        for i in 0..6 {
+            out.push((Some("tui"), 1, format!("/Users/ada/dev/app{i}")));
+        }
+        out.push((Some("surface-tauri"), 0, "/Users/ada/dev/app0".into()));
+        out.push((None, 2, "/Users/ada/dev/legacy-chat".into()));
+        out.push((None, 1, "/Users/ada/dev/legacy-probe".into()));
+        out.push((Some("ocean-subagent"), 1, "/Users/ada/dev".into()));
+        out.push((
+            Some("ocean-daemon-restart"),
+            1,
+            "/Users/ada/factory/worktrees/KINGMAKER-SYSTEMS/harbor/9-x".into(),
+        ));
+        out
+    }
+
+    /// Mutation: classify a factory-worktree `tui` session as Chat, drop the
+    /// legacy 2-message rule, or merge foreman threads into factory runs -> RED.
+    #[test]
+    fn classify_session_groups_fixture_consistently_with_shared_rule() {
+        let fixture = session_grouping_fixture();
+        assert!(fixture.len() > 100);
+        let mut counts = std::collections::BTreeMap::<SessionKind, usize>::new();
+        let mut factory_repos = std::collections::BTreeMap::<String, usize>::new();
+        for (client, users, cwd) in &fixture {
+            let grouping = classify_session(*client, *users, cwd);
+            assert_eq!(
+                grouping.kind == SessionKind::Chat,
+                is_interactive_session(*client, *users, cwd),
+                "kind must agree with the shared rule for {client:?} {cwd}"
+            );
+            *counts.entry(grouping.kind).or_default() += 1;
+            if grouping.kind == SessionKind::Factory {
+                *factory_repos.entry(grouping.group).or_default() += 1;
+            }
+        }
+        assert_eq!(
+            counts[&SessionKind::Chat],
+            8,
+            "6 tui + 1 surface + 1 legacy chat"
+        );
+        assert_eq!(counts[&SessionKind::Factory], 92);
+        assert_eq!(counts[&SessionKind::Foreman], 14);
+        assert_eq!(counts[&SessionKind::Headless], 2, "legacy probe + subagent");
+        assert_eq!(factory_repos["KINGMAKER-SYSTEMS/ocean"], 31);
+        assert_eq!(factory_repos["KINGMAKER-SYSTEMS/harbor"], 31);
+        assert_eq!(factory_repos["KINGMAKER-SYSTEMS/agentsworld"], 30);
+
+        assert_eq!(
+            classify_session(
+                Some("factory-console"),
+                3,
+                "/u/.local/state/factory/czar/threads"
+            )
+            .group,
+            "threads"
+        );
+        assert_eq!(
+            classify_session(Some("agentsworld/owner-north-star"), 3, "/u/x").group,
+            "owner-north-star"
+        );
+        assert_eq!(classify_session(None, 1, "/u/x").group, "untagged");
+        assert_eq!(classify_session(Some("tui"), 0, "/u/x").group, "");
     }
 }

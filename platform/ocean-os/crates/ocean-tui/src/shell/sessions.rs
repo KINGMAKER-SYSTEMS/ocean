@@ -13,7 +13,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ocean_core::is_interactive_session;
+use ocean_core::{classify_session, is_interactive_session, SessionGrouping, SessionKind};
 
 #[derive(Clone, Debug)]
 pub struct Session {
@@ -255,6 +255,21 @@ pub fn discover(root: &Path) -> Vec<Session> {
 pub struct ResumeDiscovery {
     pub sessions: Vec<Session>,
     pub fell_back_global: bool,
+    /// Sessions the interactive-only view left out of `sessions`, per list
+    /// section, for the same scope (workspace or global fallback) as
+    /// `sessions`. Empty in show-all mode. Nothing is deleted or moved on disk.
+    pub hidden: Vec<(SessionKind, usize)>,
+}
+
+impl Session {
+    /// List section from the shared `ocean_core::classify_session` rule.
+    pub fn grouping(&self) -> SessionGrouping {
+        classify_session(
+            self.client_type.as_deref(),
+            self.user_messages,
+            &self.cwd.to_string_lossy(),
+        )
+    }
 }
 
 /// Discover resumable UUID sessions for `root`, falling back to matching
@@ -270,10 +285,13 @@ pub(crate) fn discover_for_resume_in(
 ) -> ResumeDiscovery {
     let mut scoped = Vec::new();
     let mut other = Vec::new();
+    let mut hidden_scoped = std::collections::BTreeMap::<SessionKind, usize>::new();
+    let mut hidden_other = std::collections::BTreeMap::<SessionKind, usize>::new();
     walk_ocean_sessions(base, |mut session| {
         if uuid::Uuid::parse_str(&session.id).is_err() {
             return;
         }
+        let worktree = worktree_label(root, &session.cwd);
         if !include_all
             && !is_interactive_session(
                 session.client_type.as_deref(),
@@ -281,28 +299,92 @@ pub(crate) fn discover_for_resume_in(
                 &session.cwd.to_string_lossy(),
             )
         {
+            let hidden = if worktree.is_some() {
+                &mut hidden_scoped
+            } else {
+                &mut hidden_other
+            };
+            *hidden.entry(session.grouping().kind).or_default() += 1;
             return;
         }
-        if let Some(worktree) = worktree_label(root, &session.cwd) {
+        if let Some(worktree) = worktree {
             session.worktree = worktree;
             scoped.push(session);
         } else {
             other.push(session);
         }
     });
+    let order = |sessions: &mut Vec<Session>| {
+        if include_all {
+            sort_sessions_grouped(sessions);
+        } else {
+            sort_sessions(sessions);
+        }
+    };
     if !scoped.is_empty() {
-        sort_sessions(&mut scoped);
+        order(&mut scoped);
         ResumeDiscovery {
             sessions: scoped,
             fell_back_global: false,
+            hidden: hidden_scoped.into_iter().collect(),
         }
     } else {
-        sort_sessions(&mut other);
+        order(&mut other);
         ResumeDiscovery {
             sessions: other,
             fell_back_global: true,
+            hidden: hidden_other.into_iter().collect(),
         }
     }
+}
+
+/// Show-all ordering: chats first (newest first), then foreman threads,
+/// factory runs and other headless runs, each clustered by sub-group (factory
+/// runs by `owner/repo`) and newest first inside a cluster.
+pub fn sort_sessions_grouped(v: &mut [Session]) {
+    v.sort_by_cached_key(|session| {
+        let grouping = session.grouping();
+        (
+            grouping.kind,
+            grouping.group,
+            std::cmp::Reverse(session.mtime),
+        )
+    });
+}
+
+/// Short row tag for a non-chat session in the show-all picker
+/// (`factory · KINGMAKER-SYSTEMS/ocean`); `None` for chats.
+pub fn resume_group_tag(session: &Session) -> Option<String> {
+    let grouping = session.grouping();
+    (grouping.kind != SessionKind::Chat).then(|| {
+        if grouping.group.is_empty() {
+            grouping.kind.as_str().to_string()
+        } else {
+            format!("{} · {}", grouping.kind.as_str(), grouping.group)
+        }
+    })
+}
+
+/// "2,187 factory runs, 14 foreman threads hidden", or `None` when nothing is.
+pub fn hidden_summary(hidden: &[(SessionKind, usize)]) -> Option<String> {
+    let parts: Vec<String> = hidden
+        .iter()
+        .filter(|(_, count)| *count > 0)
+        .map(|(kind, count)| format!("{} {}", thousands(*count), kind.plural_label()))
+        .collect();
+    (!parts.is_empty()).then(|| format!("{} hidden", parts.join(", ")))
+}
+
+fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// Resolve an exact session id or unambiguous prefix across every persisted
@@ -2141,19 +2223,21 @@ mod tests {
 
         // `include_all` bypasses the interactive filter but not the cwd rule:
         // the factory-worktree session stays headless and out of this list.
+        // Show-all groups by section (#1715): chats first, then foreman
+        // threads, factory runs and other headless runs.
         let all = discover_for_resume_in(&root, &base, true);
         assert!(!all.fell_back_global);
         let all_ids: Vec<&str> = all.sessions.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(
             all_ids,
             vec![
-                id_restart,
-                id_subagent,
+                id_tui,
+                id_legacy,
                 id_worker,
                 id_factory_console,
                 id_factory,
-                id_tui,
-                id_legacy,
+                id_restart,
+                id_subagent,
             ]
         );
 
@@ -2341,6 +2425,139 @@ mod tests {
         for s in found.iter().take(15) {
             println!("  [{}] {} · {}", s.worktree, ago(s.mtime), s.title);
         }
+    }
+    /// >100 records shaped like a busy AgentsWorld Mac. Mutation: drop the
+    /// hidden counts, show factory runs in the default view, or stop grouping
+    /// the show-all list -> RED. Discovery must not touch any file on disk.
+    #[test]
+    fn discover_for_resume_in_groups_large_mixed_fixture_and_counts_hidden() {
+        let base = resolver_fixture("resume-grouped");
+        let root = base.join("home");
+        let mut n = 0u32;
+        let mut write = |cwd: PathBuf, client: Option<&str>, users: usize, updated: u64| {
+            n += 1;
+            let id = format!("20000000-0000-4000-8000-{n:012}");
+            let messages: Vec<_> = (0..users)
+                .map(|i| json!({"role": "user", "content": format!("question {i}")}))
+                .collect();
+            let mut v = json!({
+                "id": id,
+                "updated_ms": updated * 1000,
+                "workspace_root": cwd,
+                "title": format!("session {n}"),
+                "messages": messages,
+            });
+            if let Some(client) = client {
+                v["client_type"] = json!(client);
+            }
+            fs::write(
+                base.join("bucket").join(format!("{id}.json")),
+                serde_json::to_vec(&v).expect("encode"),
+            )
+            .expect("write session");
+        };
+        for i in 0..90u64 {
+            let repo = ["ocean", "agentsworld", "harbor"][(i % 3) as usize];
+            write(
+                root.join(format!(
+                    "factory/worktrees/KINGMAKER-SYSTEMS/{repo}/{i}-abc"
+                )),
+                Some("factory"),
+                1,
+                10_000 + i,
+            );
+        }
+        for i in 0..12u64 {
+            write(
+                root.join(format!(".local/state/factory/czar/threads/t{i}")),
+                Some("factory-console"),
+                3,
+                5_000 + i,
+            );
+        }
+        write(
+            root.join(".local/state/factory/owners/north-star"),
+            Some("agentsworld/owner-north-star"),
+            2,
+            4_000,
+        );
+        for i in 0..6u64 {
+            write(root.join(format!("dev/app{i}")), Some("tui"), 1, 1_000 + i);
+        }
+        write(root.join("dev/legacy-chat"), None, 2, 900);
+        write(root.join("dev/legacy-probe"), None, 1, 20_000);
+        write(root.join("dev"), Some("ocean-subagent"), 1, 20_001);
+        assert_eq!(n, 112);
+        let snapshot = |dir: &Path| {
+            let mut files: Vec<(PathBuf, Vec<u8>)> = fs::read_dir(dir.join("bucket"))
+                .unwrap()
+                .flatten()
+                .map(|e| (e.path(), fs::read(e.path()).unwrap()))
+                .collect();
+            files.sort();
+            files
+        };
+        let before = snapshot(&base);
+
+        let chats = discover_for_resume_in(&root, &base, false);
+        assert!(!chats.fell_back_global);
+        assert_eq!(chats.sessions.len(), 7, "6 tui + 1 legacy chat only");
+        assert!(chats
+            .sessions
+            .iter()
+            .all(|s| s.grouping().kind == SessionKind::Chat));
+        assert_eq!(chats.sessions[0].title, "session 109", "newest chat first");
+        assert_eq!(
+            chats.hidden,
+            vec![
+                (SessionKind::Foreman, 13),
+                (SessionKind::Factory, 90),
+                (SessionKind::Headless, 2),
+            ]
+        );
+        assert_eq!(
+            hidden_summary(&chats.hidden).as_deref(),
+            Some("13 foreman threads, 90 factory runs, 2 headless runs hidden")
+        );
+        assert_eq!(
+            hidden_summary(&[(SessionKind::Factory, 2187)]).as_deref(),
+            Some("2,187 factory runs hidden")
+        );
+
+        let all = discover_for_resume_in(&root, &base, true);
+        assert_eq!(all.sessions.len(), 112, "show-all keeps every session");
+        assert!(all.hidden.is_empty());
+        let kinds: Vec<SessionKind> = all.sessions.iter().map(|s| s.grouping().kind).collect();
+        let mut sorted = kinds.clone();
+        sorted.sort();
+        assert_eq!(kinds, sorted, "chats, then foreman, factory, headless");
+        let factory_groups: Vec<String> = all
+            .sessions
+            .iter()
+            .map(Session::grouping)
+            .filter(|g| g.kind == SessionKind::Factory)
+            .map(|g| g.group)
+            .collect();
+        assert_eq!(factory_groups[0], "KINGMAKER-SYSTEMS/agentsworld");
+        assert_eq!(factory_groups[30], "KINGMAKER-SYSTEMS/harbor");
+        assert_eq!(factory_groups[89], "KINGMAKER-SYSTEMS/ocean");
+        let first_factory = all
+            .sessions
+            .iter()
+            .find(|s| s.grouping().kind == SessionKind::Factory)
+            .unwrap();
+        assert_eq!(
+            resume_group_tag(first_factory).as_deref(),
+            Some("factory · KINGMAKER-SYSTEMS/agentsworld")
+        );
+        assert_eq!(resume_group_tag(&chats.sessions[0]), None);
+
+        assert_eq!(
+            snapshot(&base),
+            before,
+            "discovery never alters session files"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }
 

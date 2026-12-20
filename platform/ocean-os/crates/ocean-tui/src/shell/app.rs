@@ -856,6 +856,8 @@ pub struct App {
     resume_show_all: bool,
     /// Last applied discovery searched outside this workspace.
     resume_fallback_global: bool,
+    /// Per-section counts the interactive-only resume view is hiding.
+    resume_hidden: Vec<(ocean_core::SessionKind, usize)>,
     resume_sel: usize,
     /// Type-to-filter query. Empty matches every loaded session.
     resume_query: String,
@@ -1083,6 +1085,7 @@ impl App {
             resume_inflight_include_all: false,
             resume_show_all: false,
             resume_fallback_global: false,
+            resume_hidden: Vec::new(),
             resume_sel: 0,
             resume_query: String::new(),
             resume_sessions: Vec::new(),
@@ -3573,10 +3576,12 @@ impl App {
                 include_all,
                 fell_back_global,
                 sessions,
+                hidden,
             } => {
                 if *workspace_root == self.workspace_root && *include_all == self.resume_show_all {
                     self.resume_loading = false;
                     self.resume_fallback_global = *fell_back_global;
+                    self.resume_hidden = hidden.clone();
                     if self.resume_open {
                         self.resume_sessions = sessions.clone();
                         let visible = self.resume_filtered().len();
@@ -5351,6 +5356,7 @@ impl App {
         self.resume_query.clear();
         self.resume_show_all = false;
         self.resume_fallback_global = false;
+        self.resume_hidden.clear();
         self.resume_sessions.clear();
         self.resume_open = true;
         self.request_resume_sessions();
@@ -5376,6 +5382,7 @@ impl App {
                 include_all: show_all,
                 fell_back_global: found.fell_back_global,
                 sessions: found.sessions,
+                hidden: found.hidden,
             });
         });
     }
@@ -7215,6 +7222,12 @@ impl App {
         if self.resume_fallback_global {
             title.push_str(" / recent");
         }
+        if !self.resume_show_all {
+            if let Some(hidden) = crate::shell::sessions::hidden_summary(&self.resume_hidden) {
+                title.push_str(" · ");
+                title.push_str(&hidden);
+            }
+        }
         title.push(' ');
         title
     }
@@ -7295,9 +7308,13 @@ impl App {
                         .skip(start)
                         .take(visible)
                         .map(|(index, session)| {
+                            let title = match crate::shell::sessions::resume_group_tag(session) {
+                                Some(tag) => format!("[{tag}] {}", session.title),
+                                None => session.title.clone(),
+                            };
                             (
                                 index,
-                                sanitize_line(&session.title),
+                                sanitize_line(&title),
                                 sanitize_line(&crate::shell::sessions::short_cwd(
                                     &session.cwd,
                                     Some(home.as_path()),
@@ -11704,6 +11721,37 @@ mod tests {
         assert!(screen.contains("^a all"), "{screen}");
     }
 
+    /// Mutation: drop the hidden-count title or the show-all group tag -> RED.
+    #[test]
+    fn resume_picker_shows_hidden_counts_and_group_tags() {
+        let mut app = launch_app();
+        app.launch_open = false;
+        app.resume_open = true;
+        app.resume_sessions = vec![resumable_session(4, "chat-row")];
+        app.resume_hidden = vec![
+            (ocean_core::SessionKind::Foreman, 13),
+            (ocean_core::SessionKind::Factory, 2187),
+        ];
+        let screen = render_app_to_string(&mut app, 120, 24);
+        assert!(
+            screen.contains("13 foreman threads, 2,187 factory runs hidden"),
+            "{screen}"
+        );
+
+        app.resume_show_all = true;
+        let mut run = resumable_session(5, "factory-row");
+        run.client_type = Some("factory".into());
+        run.cwd = PathBuf::from("/u/factory/worktrees/KINGMAKER-SYSTEMS/ocean/1-a");
+        app.resume_sessions = vec![resumable_session(4, "chat-row"), run];
+        let screen = render_app_to_string(&mut app, 120, 24);
+        assert!(!screen.contains("hidden"), "{screen}");
+        assert!(
+            screen.contains("[factory · KINGMAKER-SYSTEMS/ocean] factory-row"),
+            "{screen}"
+        );
+        assert!(!screen.contains("] chat-row"), "{screen}");
+    }
+
     #[tokio::test]
     async fn resume_ctrl_a_toggles_show_all_and_drops_stale_discovery() {
         let mut app = launch_app();
@@ -11738,12 +11786,14 @@ mod tests {
             include_all: false,
             fell_back_global: false,
             sessions: vec![resumable_session(7, "stale-hidden")],
+            hidden: Vec::new(),
         });
         app.dispatch(Action::ResumeSessionsLoaded {
             workspace_root: "not-the-open-workspace".into(),
             include_all: true,
             fell_back_global: true,
             sessions: vec![resumable_session(8, "wrong-root")],
+            hidden: Vec::new(),
         });
         assert!(
             app.resume_sessions
@@ -11772,6 +11822,7 @@ mod tests {
             include_all: true,
             fell_back_global: false,
             sessions: vec![resumable_session(9, "shown-all")],
+            hidden: Vec::new(),
         });
         assert_eq!(app.resume_sessions[0].title, "shown-all");
         assert!(!app.resume_loading);
@@ -11809,6 +11860,7 @@ mod tests {
             include_all: false,
             fell_back_global: true,
             sessions: vec![resumable_session(5, "from-elsewhere")],
+            hidden: Vec::new(),
         });
         assert!(app.resume_fallback_global);
         assert!(!app.resume_loading);
@@ -11882,6 +11934,7 @@ mod tests {
             include_all: false,
             fell_back_global: false,
             sessions: vec![alpha.clone(), beta.clone(), gamma.clone()],
+            hidden: Vec::new(),
         });
         assert_eq!(app.resume_sel, 0, "selection clamps to the filtered list");
         assert_eq!(filtered_titles(&app), vec!["alpha notes".to_string()]);

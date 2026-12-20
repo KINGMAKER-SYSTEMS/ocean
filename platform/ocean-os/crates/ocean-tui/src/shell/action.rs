@@ -433,6 +433,8 @@ pub enum Action {
         include_all: bool,
         fell_back_global: bool,
         sessions: Vec<crate::shell::sessions::Session>,
+        /// Sessions the interactive-only view left out, per list section.
+        hidden: Vec<(ocean_core::SessionKind, usize)>,
     },
     /// Resume a session natively in the chat: load its transcript from `path`,
     /// bind future turns to `id`, and re-root the workbench to `cwd` (the dir

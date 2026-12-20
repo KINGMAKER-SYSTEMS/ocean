@@ -543,6 +543,18 @@ pub struct AgentSessionSummary {
     pub git_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owning_project: Option<AgentOwningProject>,
+    /// Client surface that created the session; `None` for legacy records.
+    /// Additive, backward-compatible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_type: Option<String>,
+    /// List section from the shared `ocean_core::classify_session` rule:
+    /// `chat`, `foreman`, `factory` or `headless`. Display-only; old daemons
+    /// omit it and clients fall back to their own heuristic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_kind: Option<String>,
+    /// Sub-group inside `session_kind` (`owner/repo` for factory runs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_group: Option<String>,
 }
 
 /// Response payload for `GET /v1/agent/sessions`.

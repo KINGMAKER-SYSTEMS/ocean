@@ -1335,6 +1335,11 @@ pub fn list(
                 }
             }
             let title = session_display_title(&session);
+            let user_messages = session
+                .messages
+                .iter()
+                .filter(|message| matches!(message, Message::User { .. }))
+                .count() as u32;
             out.push(SessionSummary {
                 id: session.id,
                 model: session.model,
@@ -1343,6 +1348,9 @@ pub fn list(
                 workspace_root: session.workspace_root,
                 git_branch: session.git_branch,
                 updated_ms: Some(session.updated_ms),
+                client_type: session.client_type,
+                cwd: session.cwd,
+                user_messages: Some(user_messages),
             });
         }
     }

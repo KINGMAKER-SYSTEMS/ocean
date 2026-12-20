@@ -16183,6 +16183,38 @@ done
         let _ = std::fs::remove_dir_all(config_dir);
     }
 
+    /// Mutation: stop copying client_type/cwd/user count into the summary ->
+    /// RED (clients could no longer group the drawer by the shared rule).
+    #[test]
+    fn list_sessions_carries_client_type_cwd_and_user_count() {
+        let config_dir = temp_config_dir("list-sessions-client-type");
+        let model = ocean_protocol::Model::anthropic_claude_sonnet_4_6();
+        let mut run = session::Session::new(&model);
+        run.client_type = Some("factory".into());
+        run.cwd = Some("/u/factory/worktrees/KINGMAKER-SYSTEMS/ocean/1-a".into());
+        run.messages.push(Message::user_text("do the issue"));
+        let mut legacy = session::Session::new(&model);
+        legacy.cwd = Some("/u/dev/app".into());
+        legacy.messages.push(Message::user_text("one"));
+        legacy.messages.push(Message::user_text("two"));
+        for session in [&run, &legacy] {
+            session::save(&config_dir, session).unwrap();
+        }
+        let listed = session::list(&config_dir, None).unwrap();
+        let by_id = |id| listed.iter().find(|s| s.id == id).unwrap();
+        let run_summary = by_id(run.id);
+        assert_eq!(run_summary.client_type.as_deref(), Some("factory"));
+        assert_eq!(
+            run_summary.cwd.as_deref(),
+            Some("/u/factory/worktrees/KINGMAKER-SYSTEMS/ocean/1-a")
+        );
+        assert_eq!(run_summary.user_messages, Some(1));
+        let legacy_summary = by_id(legacy.id);
+        assert_eq!(legacy_summary.client_type, None);
+        assert_eq!(legacy_summary.user_messages, Some(2));
+        let _ = std::fs::remove_dir_all(config_dir);
+    }
+
     #[test]
     fn list_sessions_groups_workspace_root_before_recency() {
         let config_dir = temp_config_dir("list-sessions-workspace-root-order");
