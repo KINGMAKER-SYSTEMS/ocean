@@ -204,7 +204,7 @@ def run_one(a, task, rep, session, out_dir, tl, adapter, server_url, host, posit
            "adapter": "external(dry-run)" if a.dry_run else ("fake(pilot protocol)" if a.adapter == "fake" else adapter.name), "label": a.label, "started": time.time(), "notes": []}
     ras, manifest, bench = None, {}, None
     if task["suite"] == "real":
-        ras = realapps.RealAppSession(task, run_dir, open_apps=not a.headless)
+        ras = realapps.RealAppSession(task, run_dir, open_apps=not a.headless, audit=getattr(a, "side_effect_audit", True))
         manifest = ras.setup()
         bench = ras.bench
     else:
@@ -228,6 +228,8 @@ def run_one(a, task, rep, session, out_dir, tl, adapter, server_url, host, posit
     t_start = time.time()
     tl.mark("run_start", run=rid)
     status = "ok"
+    ended_by = None
+    ask_grace = getattr(a, "ask_grace", 10)
     try:
         t_mark = adapter.begin(task, ctx)
     except KeyboardInterrupt:
@@ -335,22 +337,37 @@ def run_one(a, task, rep, session, out_dir, tl, adapter, server_url, host, posit
                 done_at = done_at or time.time()
             elif sig in ("void", "skip", "quit"):
                 status = sig
+                ended_by = sig
+        # The run is unattended: a question to the person is never answered by the
+        # harness. Past a short grace (an answer the assistant gives itself, a
+        # question withdrawn) the task ends here, cancelled like the time cap, and
+        # is scored on the state it left.
+        asking = getattr(adapter, "asking", None)
+        if asking and ask_grace is not None and ask_grace >= 0 and time.time() - asking["since"] >= ask_grace:
+            rec["notes"].append("asked: " + (asking.get("question") or "(no question text)"))
+            ended_by = "asked"
+            break
         if any(e.get("event") == "input" for e in tl.since(now - 0.3)) or changed:
             last_activity = now
         if done_at and now > done_at + 1.5:
+            ended_by = "done"
             break
         if stop_at and now > stop_at + task.get("observe_after_stop_s", 6):
+            ended_by = "stop"
             break
         if now > t_mark + limit:
             rec["notes"].append("time limit reached")
+            ended_by = "time_limit"
             break
         if a.adapter == "external" and a.idle_s and first_act and now - last_activity > a.idle_s:
             rec["notes"].append(f"ended after {a.idle_s}s with no input and no change")
+            ended_by = "idle"
             break
         time.sleep(0.2)
     if takeover and "takeover" not in fired:
         rec["notes"].append("takeover not reached: the task ended before its takeover moment")
     rec["ended"] = time.time()
+    rec["ended_by"] = ended_by or status
     try:
         adapter.end(task)
     except Exception:
@@ -390,10 +407,13 @@ def run_one(a, task, rep, session, out_dir, tl, adapter, server_url, host, posit
                 "audio_observed": any(e.get("event") in ("sound_on", "sound_off", "screen_started") for e in tl.since(t_start))})
     rec["metrics"] = metrics.compute(rec, task)
     if ras:
+        # the person used the Mac during the task: an app that opened may be theirs
+        ras.person_was_here = bool((rec.get("metrics") or {}).get("interventions"))
         rec["notes"] += ras.teardown(keep=a.keep_scratch)
+    rec["notes"] = [realapps.tilde(str(n)) for n in rec["notes"]]
     (out_dir / "runs").mkdir(exist_ok=True)
     (out_dir / "runs" / f"{rid}.json").write_text(json.dumps(rec, default=str))
-    row = {k: rec[k] for k in ("run_id", "task", "suite", "category", "rep", "adapter", "label", "status", "notes")}
+    row = {k: rec[k] for k in ("run_id", "task", "suite", "category", "rep", "adapter", "label", "status", "ended_by", "notes")}
     row["void"] = status in ("void", "skip")
     row.update(rec["metrics"])
     row["checkpoints"] = [{"name": c["name"], "ok": c["ok"]} for c in cps]
@@ -439,6 +459,12 @@ def main(argv=None):
                     help="external: process name that posts the other assistant's input (repeatable). Without it every "
                          "synthetic event not from the harness or a remote-desktop agent is counted as the assistant's")
     ap.add_argument("--idle-s", type=float, default=20)
+    ap.add_argument("--ask-grace", type=float, default=10,
+                    help="pilot: seconds a question to the person may stay unanswered before the task is ended "
+                         "and scored as it stands (the run is unattended; the harness never answers). -1: never")
+    ap.add_argument("--no-side-effect-audit", dest="side_effect_audit", action="store_false",
+                    help="do not look for files created outside the scratch folder during a task (Desktop, "
+                         "Documents, Downloads, the Music library); the audit only reads, never deletes")
     ap.add_argument("--max-time", type=float, help="override every task's time limit (seconds)")
     ap.add_argument("--self-check-only", action="store_true")
     a = ap.parse_args(argv)

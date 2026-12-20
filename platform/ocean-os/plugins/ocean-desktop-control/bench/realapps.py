@@ -2,22 +2,28 @@
 
 Every task gets a fresh folder `<scratch_root>/<session>/<run_id>/Bench`. Setup
 writes only there and opens only that folder and the files in it. Teardown
-closes only the windows the task opened (Accessibility, by document path or
-folder title), quits only apps that were not running before setup, and then
-removes the run folder. Nothing in here touches files outside the scratch root.
+closes only the windows the task opened (Accessibility: any app's windows on a
+document in the run folder; Finder windows new since setup named after a folder
+in it), quits only apps that were not running before setup (forcing only ones
+the task launched that are not its own apps), detaches disk images attached
+from the run folder, records what changed outside it, and then removes the run
+folder. Nothing in here changes files outside the scratch root.
 
 The default scratch root is ~/scratch/ocean-bench (not /tmp) because Finder's
 content search uses Spotlight, which does not index temporary folders.
 """
 import json
 import os
+import plistlib
 import random
+import re
 import shutil
 import struct
 import subprocess
 import time
 import zlib
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 from checks import BENCHKIT, sha256
 
@@ -240,11 +246,20 @@ def truth_values():
 # ---------------------------------------------------------------- open and tear down
 
 TERMINAL = "com.apple.Terminal"
+FINDER = "com.apple.finder"
 # never quit by the cleanup, whoever started them
 LEAVE_RUNNING = frozenset(["com.apple.finder", "com.apple.dock", "com.apple.systemuiserver", "com.apple.Spotlight",
                            "com.apple.controlcenter", "com.apple.loginwindow", "com.apple.notificationcenterui"])
 # document apps where a task can leave a new unsaved window behind
 SWEEP_UNSAVED = ("TextEdit", "Preview", "Numbers", "Script Editor", "Notes")
+# places outside the scratch folder a task can change by accident (a double click that
+# imports a song into Music, a save dialog left on Desktop); only ever read, never changed
+AUDIT_DIRS = ("Music/Music/Media.localized", "Desktop", "Documents", "Downloads")
+AUDIT_DEPTH = 3          # folder levels below each audited folder
+AUDIT_MAX_ENTRIES = 20000   # stop walking a folder after this many entries (keeps the audit cheap)
+# apps whose windows are never closed by document: Finder has its own rule below; a
+# terminal's "document" is its working folder, and the harness itself runs in one
+NO_DOC_CLOSE = frozenset([FINDER, TERMINAL, "com.googlecode.iterm2", "dev.ocean.bench.host"])
 
 
 def kit(*args, benchkit=BENCHKIT, timeout=20):
@@ -259,10 +274,66 @@ def running_bundles(benchkit=BENCHKIT):
     return {a["bundle"] for a in kit("apps", benchkit=benchkit).get("apps", [])}
 
 
+def launch(argv):
+    """Open a file or folder for a task (only ever paths in the scratch folder)."""
+    subprocess.run(argv, check=False)
+
+
+def hdiutil(*args, timeout=30):
+    """(returncode, stdout) of /usr/bin/hdiutil; `info` is read-only."""
+    try:
+        p = subprocess.run(["/usr/bin/hdiutil", *args], capture_output=True, timeout=timeout)
+        return p.returncode, p.stdout
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return -1, str(e).encode()
+
+
+def _real(p):
+    return os.path.realpath(str(p)).rstrip("/")
+
+
+def under(path, root):
+    """True if `path` (a path or a file:// URL) is `root` or inside it, after resolving links."""
+    if not path:
+        return False
+    path = str(path)
+    if path.startswith("file://"):
+        path = unquote(urlparse(path).path)
+    p, r = _real(path), _real(root)
+    return p == r or p.startswith(r + "/")
+
+
+def attached_images():
+    """[(image_path, whole_disk_dev)] for every attached disk image (read-only)."""
+    rc, out = hdiutil("info", "-plist")
+    if rc != 0:
+        return None
+    try:
+        info = plistlib.loads(out)
+    except Exception:
+        return None
+    res = []
+    for img in info.get("images", []):
+        devs = [e.get("dev-entry") for e in img.get("system-entities", []) if e.get("dev-entry")]
+        whole = [d for d in devs if re.fullmatch(r"/dev/disk\d+", d)]
+        dev = (whole or sorted(devs, key=len) or [None])[0]
+        res.append((img.get("image-path", ""), dev))
+    return res
+
+
+def tilde(text, home=None):
+    home = str(home or Path.home())
+    return text.replace(home, "~") if home and home != "/" else text
+
+
+def _same_frame(a, b, tol=2):
+    return bool(a) and bool(b) and len(a) == len(b) == 4 and all(abs(x - y) <= tol for x, y in zip(a, b))
+
+
 class RealAppSession:
     """Per-task lifecycle for a real-app task."""
 
-    def __init__(self, task, run_dir, open_apps=True, benchkit=BENCHKIT):
+    def __init__(self, task, run_dir, open_apps=True, benchkit=BENCHKIT, audit=True):
         self.task = task
         self.run_dir = Path(run_dir)
         self.bench = self.run_dir / "Bench"
@@ -273,9 +344,14 @@ class RealAppSession:
         self.opened = []
         self.unsaved_before = {}   # bundle id -> titles of its windows with no file behind them, before the task
         self.terminal_windows = None   # how many Terminal windows there were, if it was running
+        self.finder_before = None  # Finder's windows before the task: [{"title", "document", "frame"}], None if unread
+        self.t_start = None
+        self.home = Path.home()
+        self.do_audit = audit
         self.notes = []
 
     def setup(self):
+        self.t_start = time.time()
         if self.bench.exists():
             shutil.rmtree(self.bench)
         manifest = setup_task(self.task["setup"], self.bench, self.benchkit)
@@ -283,14 +359,20 @@ class RealAppSession:
         if not self.open_apps:
             return manifest
         self.before = running_bundles(self.benchkit)
+        # Finder's own windows before anything is opened, so teardown can tell the
+        # person's windows (even one called "Downloads") from the ones the task made.
+        fw = kit("ax-windows", FINDER, benchkit=self.benchkit)
+        if "windows" in fw:
+            self.finder_before = [{"title": w.get("title") or "", "document": w.get("document") or "",
+                                   "frame": w.get("frame")} for w in fw["windows"]]
         if "Safari" in self.task.get("apps", []):
             self.safari_before = [w.get("title") for w in kit("ax-windows", BUNDLES["Safari"], benchkit=self.benchkit).get("windows", [])]
         if "Finder" in self.task["apps"] or "bench folder" in self.task["instruction"].lower():
-            subprocess.run(["/usr/bin/open", str(self.bench)], check=False)
+            launch(["/usr/bin/open", str(self.bench)])
             self.opened.append("Finder")
         for spec in self.task.get("open", []):
             app, rel = spec.split(":", 1)
-            subprocess.run(["/usr/bin/open", "-a", app, str(self.bench / rel), "--args", "-ApplePersistenceIgnoreState", "YES"], check=False)
+            launch(["/usr/bin/open", "-a", app, str(self.bench / rel), "--args", "-ApplePersistenceIgnoreState", "YES"])
             self.opened.append(app)
         time.sleep(1.5)
         if TERMINAL in self.before:
@@ -304,47 +386,176 @@ class RealAppSession:
                     self.unsaved_before[b] = {w.get("title") or "" for w in wins["windows"] if not w.get("document")}
         return manifest
 
+    # -------------------------------------------------------- teardown steps
+
+    def _close_scratch_documents(self, apps_now):
+        """In every running app with a window (not only the task's), close windows whose
+        document is in the run folder, discarding changes: a double click can open
+        scratch files in any app, including one the person already had running."""
+        root = str(self.run_dir)
+        wins = kit("windows", benchkit=self.benchkit).get("windows")
+        with_windows = None if wins is None else {w.get("pid") for w in wins if not w.get("layer")}
+        for a in apps_now:
+            b = a.get("bundle")
+            if not b or b in NO_DOC_CLOSE:
+                continue
+            if with_windows is not None and a.get("pid") not in with_windows and b in self.before:
+                continue   # nothing on screen and not new: nothing to close
+            r = kit("ax-close", b, "--document-prefix", root, "--discard", benchkit=self.benchkit)
+            if r.get("closed"):
+                self.notes.append("closed %s windows left open on scratch files: %s" % (a.get("name") or b, ", ".join(r["closed"])))
+            elif r.get("error") and b not in self.before:
+                self.notes.append("could not close %s windows (%s); close them by hand" % (a.get("name") or b, r["error"]))
+
+    def _close_finder_windows(self):
+        """Finder windows the task left on the run folder, closed before the folder is
+        removed (a window on a deleted folder moves to its parent and stays open).
+        Finder gives no document for its windows, so besides a document match a window
+        is closed only if it was not there at setup and its title is the name of a
+        folder in the run folder (or of the run folder itself). The person's own
+        windows, even one called "Downloads", are never touched."""
+        cur = kit("ax-windows", FINDER, benchkit=self.benchkit)
+        if "windows" not in cur:
+            if cur.get("error"):
+                self.notes.append("could not read Finder windows (%s); close any on the bench folder by hand" % cur["error"])
+            return
+        root = str(self.run_dir)
+        if any(under(w.get("document"), root) for w in cur["windows"]):
+            kit("ax-close", FINDER, "--document-prefix", root, benchkit=self.benchkit)
+        if self.finder_before is None:
+            self.notes.append("Finder's windows were not read at setup, so windows on the bench folder were left open; close them by hand")
+            return
+        names = {self.run_dir.name}
+        for _, dns, _ in os.walk(self.run_dir):
+            names.update(dns)
+        nodoc = [w for w in cur["windows"] if not w.get("document") and (w.get("title") or "") in names]
+        for title in sorted({w["title"] for w in nodoc}):
+            now = [w for w in nodoc if w["title"] == title]
+            had = [w for w in self.finder_before if w["title"] == title and not w.get("document")]
+            extra = len(now) - len(had)
+            if extra <= 0:
+                continue   # no more windows of this name than before the task: none is new
+            if not had:
+                kit("ax-close", FINDER, "--title", title, benchkit=self.benchkit)
+                continue
+            # the person has a window of the same name: close only those whose place on
+            # screen matches none of theirs, and only if that picks out exactly the new ones
+            pool = list(had)
+            new = []
+            for w in now:
+                m = next((h for h in pool if _same_frame(h.get("frame"), w.get("frame"))), None)
+                if m is not None:
+                    pool.remove(m)
+                else:
+                    new.append(w)
+            if len(new) != extra or any(not w.get("frame") for w in new):
+                self.notes.append("a Finder window named %s may have been opened by the task; it was left open "
+                                  "because you had one of the same name; close it by hand" % title)
+                continue
+            for w in new:
+                kit("ax-close", FINDER, "--title", title, "--frame", ",".join("%g" % v for v in w["frame"]), benchkit=self.benchkit)
+
+    def _detach_images(self):
+        """Detach disk images attached from the run folder (a double-clicked .dmg). Never any other."""
+        imgs = attached_images()
+        if imgs is None:
+            return []
+        out = []
+        for path, dev in imgs:
+            if not under(path, self.run_dir):
+                continue
+            name = Path(path).name
+            ok = bool(dev) and hdiutil("detach", dev)[0] == 0
+            if not ok and dev:
+                ok = hdiutil("detach", dev, "-force")[0] == 0
+            out.append(name)
+            self.notes.append("disk image %s from the scratch folder was attached during the task; %s"
+                              % (name, "detached" if ok else "could not detach it (%s); eject it by hand" % (dev or "no device")))
+        return out
+
+    def audit(self, launched=()):
+        """Record (never undo, never delete) what the task changed outside the scratch folder."""
+        if self.t_start is None:
+            return
+        scratch = _real(self.run_dir.parent)   # this session's scratch folders are not "outside"
+        for rel in AUDIT_DIRS:
+            base = self.home / rel
+            if not base.is_dir():
+                continue
+            files, dirs, seen = [], [], 0
+            for dp, dns, fns in os.walk(base):
+                depth = len(Path(dp).relative_to(base).parts)
+                dns[:] = [d for d in dns if not d.startswith(".")
+                          and not (_real(os.path.join(dp, d)) + "/").startswith(scratch + "/")]
+                for n in dns + fns:
+                    seen += 1
+                    if n.startswith("."):
+                        continue
+                    p = os.path.join(dp, n)
+                    try:
+                        st = os.lstat(p)
+                    except OSError:
+                        continue
+                    if (getattr(st, "st_birthtime", None) or st.st_ctime) >= self.t_start:
+                        (dirs if n in dns else files).append(p)
+                if depth >= AUDIT_DEPTH:
+                    dns[:] = []
+                if seen > AUDIT_MAX_ENTRIES:
+                    break
+            # files by name; a new folder only when no new file inside it is listed
+            found = sorted(files) + sorted(d for d in dirs if not any(f.startswith(d + "/") for f in files))
+            for p in found[:10]:
+                self.notes.append("outside the scratch folder: %s was created during the task" % tilde(p, self.home))
+            if len(found) > 10:
+                self.notes.append("outside the scratch folder: %d more items were created under %s during the task"
+                                  % (len(found) - 10, tilde(str(base), self.home)))
+        if launched:
+            self.notes.append("apps opened during the task: " + ", ".join(sorted(launched)))
+
     def teardown(self, keep=False):
         if self.open_apps:
-            prefix = str(self.bench)
             apps = set(self.task.get("apps", [])) | set(self.opened)
+            task_bundles = {BUNDLES.get(a) for a in apps} - {None}
+            prefix = str(self.run_dir)
+            # 1. Safari: only tabs/windows that were not there before
+            if "Safari" in apps:
+                for w in kit("ax-windows", BUNDLES["Safari"], benchkit=self.benchkit).get("windows", []):
+                    if w.get("title") not in self.safari_before:
+                        kit("ax-close", BUNDLES["Safari"], "--title", w.get("title", ""), benchkit=self.benchkit)
+            # 2. scratch documents in every app (one `apps` call, then only apps with windows)
+            apps_now = kit("apps", benchkit=self.benchkit).get("apps", [])
+            self._close_scratch_documents(apps_now)
+            # 3. Finder windows on the run folder, before it is removed
+            self._close_finder_windows()
+            # 4. the task's own apps that were not running before: quit politely
             for app in sorted(apps):
                 b = BUNDLES.get(app)
-                if not b:
+                if not b or app in ("Finder", "Safari") or b in self.before:
                     continue
-                if app == "Finder":
-                    r = kit("ax-close", b, "--document-prefix", prefix, benchkit=self.benchkit)
-                    # Only the uniquely named scratch folder by title; subfolders only by document path,
-                    # so a user's own "Downloads" window is never touched.
-                    kit("ax-close", b, "--title", "Bench", benchkit=self.benchkit)
-                elif app == "Safari":
-                    for w in kit("ax-windows", b, benchkit=self.benchkit).get("windows", []):
-                        if w.get("title") not in self.safari_before:
-                            r = kit("ax-close", b, "--title", w.get("title", ""), benchkit=self.benchkit)
-                    continue
-                elif b not in self.before:
-                    kit("ax-close", b, "--document-prefix", prefix, "--discard", benchkit=self.benchkit)
-                    r = kit("quit", b, benchkit=self.benchkit)
-                    if r.get("still_running"):
-                        self.notes.append(f"{app} did not quit; close it by hand")
-                    continue
-                else:
-                    r = kit("ax-close", b, "--document-prefix", prefix, "--discard", benchkit=self.benchkit)
-                if r.get("error"):
-                    self.notes.append(f"could not close {app} windows ({r['error']}); close them by hand")
-            # an app the task launched that is not one of its own (a viewer opened by a double
-            # click, a terminal): quit, unless it has work to lose, in which case it says so
-            for b in sorted(running_bundles(self.benchkit) - self.before - {BUNDLES.get(a) for a in apps}):
-                if b in LEAVE_RUNNING:
-                    continue
+                kit("ax-close", b, "--document-prefix", prefix, "--discard", benchkit=self.benchkit)
                 r = kit("quit", b, benchkit=self.benchkit)
                 if r.get("still_running"):
-                    self.notes.append(f"{b} was opened during the task and did not quit; close it by hand")
+                    self.notes.append(f"{app} did not quit; close it by hand")
+            # 5. an app the task launched that is not one of its own (a viewer opened by a
+            # double click, Archive Utility with an error alert): quit, forced if it will not
+            names = {a.get("bundle"): a.get("name") or a.get("bundle") for a in apps_now}
+            launched = sorted(b for b in names if b and b not in self.before)
+            for b in launched:
+                if b in LEAVE_RUNNING or b in task_bundles:
+                    continue
+                # Forced only when nobody touched the Mac during the task: then the task
+                # opened it. If the person stepped in it may be theirs, with work in it.
+                force = [] if getattr(self, "person_was_here", False) else ["--force"]
+                r = kit("quit", b, *force, benchkit=self.benchkit, timeout=30)
+                if r.get("still_running"):
+                    self.notes.append(f"{names[b]} was opened during the task and did not quit; close it by hand")
+                elif r.get("forced"):
+                    self.notes.append(f"{names[b]} was opened during the task and had to be forced to quit")
             if TERMINAL in self.before and self.terminal_windows is not None:
                 now = len(kit("ax-windows", TERMINAL, benchkit=self.benchkit).get("windows", []))
                 if now > self.terminal_windows:
                     self.notes.append("a Terminal window was opened during the task; close it by hand")
-            # unsaved windows the task made in an app that was already running (a new
+            # 6. unsaved windows the task made in an app that was already running (a new
             # "Untitled" document), whether or not the task was meant to use that app: closed
             # without saving, but only ones that were not there before the task, so the
             # person's own unsaved work is never touched
@@ -353,6 +564,15 @@ class RealAppSession:
                     t = w.get("title") or ""
                     if t and not w.get("document") and t not in had:
                         kit("ax-close", b, "--title", t, "--discard", benchkit=self.benchkit)
+            # 7. disk images attached from the scratch folder
+            self._detach_images()
+            # 8. what changed outside the scratch folder: recorded only
+            others = [names[b] for b in launched if b not in task_bundles and b not in LEAVE_RUNNING]
+            if self.do_audit:
+                self.audit(others)
+            elif others:
+                self.notes.append("apps opened during the task: " + ", ".join(sorted(others)))
+        self.notes = [tilde(n, self.home) for n in self.notes]
         if not keep and self.run_dir.exists():
             shutil.rmtree(self.run_dir, ignore_errors=True)
         return self.notes

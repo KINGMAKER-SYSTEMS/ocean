@@ -253,7 +253,11 @@ target_mismatch`. When several rules refuse at once the error is, in order:
 
 - `move {x, y, duration_ms?}`
 - `click {x, y, button?: "left"|"right"|"middle", count?: 1..3, modifiers?: [..]}`
-- `drag {from: [x,y], to: [x,y], duration_ms?, button?}`
+- `drag {from: [x,y], to: [x,y], duration_ms?, button?, hold_ms?, dwell_ms?}`. `hold_ms` (default 40) is how long
+  the button is held before the pointer moves and `dwell_ms` (default 20) how long it rests at `to`
+  before release; both 0 to 2000. With `hold_ms` of 100 or more a first short move is sent before
+  the glide, and with `dwell_ms` of 100 or more one more move at `to`, which is what a drag and
+  drop between two elements needs to be picked up and taken.
 - `scroll {x, y, dx?, dy?}` (lines; positive `dy` scrolls content down)
 - `key {combo}`, for example `"cmd+shift+t"`, `"return"`, `"escape"`, `"down"`
 - `type {text, interval_ms?}`: Unicode text through keyboard events

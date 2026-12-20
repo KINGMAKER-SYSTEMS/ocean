@@ -89,6 +89,62 @@ class Abandon(Exception):
         self.reason = reason
 
 
+def _fail_note(a, e, how: str) -> str:
+    """What a step that did not run tells the planner."""
+    if a.do == "select" and getattr(e, "code", "") == "ambiguous":
+        return ('%s was not run: those words are there more than once. Say which one with a number after '
+                'them: select "%s" 2 is the second place they are.' % (a.describe(), one_line(a.text or "", 40)))
+    return "That action %s (%s)." % (how, one_line(e, 200))
+
+
+def _row_names(ob: Observation) -> Dict[str, int]:
+    out = {}   # type: Dict[str, int]
+    for c in ob.candidates:
+        if c.role in ROW_ROLES and c.label:
+            n = c.label.split(" | ")[0]
+            out[n] = out.get(n, 0) + 1
+    return out
+
+
+def _drag_names(a, cand: Optional[Candidate], ob: Observation) -> Optional[Dict[str, Any]]:
+    """A row dragged onto another row is a drag and drop that should take the
+    row (and every row selected with it) out of this list. What to look for
+    on the next look; None for any other drag."""
+    if a.do != "drag" or not isinstance(a.to, int) or cand is None or cand.role not in ROW_ROLES:
+        return None
+    dest = ob.by_idx.get(a.to)
+    if dest is None or dest.role not in ROW_ROLES or dest.id == cand.id or not cand.label or not dest.label:
+        return None
+    rows = [c for c in ob.candidates if c.role in ROW_ROLES and c.selected and c.label] if cand.selected else [cand]
+    names = []   # type: List[str]
+    for c in rows:
+        n = c.label.split(" | ")[0]
+        if n not in names:
+            names.append(n)
+    return {"names": names, "before": _row_names(ob), "dest": dest.label.split(" | ")[0],
+            "window": ob.window.get("title") if isinstance(ob.window, dict) else None}
+
+
+def _drag_outcome(dc: Dict[str, Any], ob: Observation) -> Optional[str]:
+    """One plain line on whether the rows that were dragged left the list."""
+    if (ob.window.get("title") if isinstance(ob.window, dict) else None) != dc.get("window"):
+        return None
+    now, before = _row_names(ob), dc.get("before") or {}
+    still = [n for n in dc["names"] if now.get(n, 0) >= before.get(n, 1)]
+    moved = [n for n in dc["names"] if n not in still]
+
+    def listed(ns):
+        return ", ".join('"%s"' % one_line(n, 40) for n in ns[:4]) + (" and %d more" % (len(ns) - 4) if len(ns) > 4 else "")
+    if moved and not still:
+        return ('Your drag worked: %s left this list, dropped on "%s". That move is done: do not repeat it.'
+                % (listed(moved), one_line(dc["dest"], 40)))
+    if moved:
+        return ('Your drag moved %s onto "%s", but %s still in this list.'
+                % (listed(moved), one_line(dc["dest"], 40), listed(still) + (" is" if len(still) == 1 else " are")))
+    return ('Your drag moved nothing: %s still in this list.'
+            % (listed(still) + (" is" if len(still) == 1 else " are")))
+
+
 class Task(object):
     def __init__(self, goal: str, source: str, turn_id: str, t_heard: float,
                  parent: Optional[str] = None, context: Optional[str] = None):
@@ -132,6 +188,8 @@ class Task(object):
         self.repeat_warned = 0
         self.declined = 0          # reviews the person said no to in this task
         self.declined_what = []    # type: List[str]  # those actions, as they were described
+        self.held_back = None      # type: Optional[Tuple[str, int]]  a risky step held back mid-reply, and in which cycle
+        self.drag_check = None     # type: Optional[Dict[str, Any]]  rows a drag and drop should have moved
         self.model_failures = 0
         self.refusals = 0
         self.waiting_answer = False
@@ -1291,6 +1349,10 @@ class Pilot(object):
         if self.cfg.nudge_after_steps and task.steps >= self.cfg.nudge_after_steps:
             notes.append("You have taken %d steps on this goal. If the last few got no closer, stop now: "
                          "done with what you found, or ask." % task.steps)
+        dc, task.drag_check = task.drag_check, None
+        told = _drag_outcome(dc, ob) if dc else None
+        if told:
+            notes.append(told)
         here = ob.window.get("document") if isinstance(ob.window, dict) else None
         places = ["%s is at %s" % (n, p) for n, p in task.places.items() if p != here]
         # what this look shows that the look the planner last saw did not
@@ -1962,9 +2024,16 @@ class Pilot(object):
                 return "end"
             return "stop"
         if v.tier != "low" and batch > 0:
-            # consequential actions get a fresh look and their own review
-            task.notes.append("Your next action needs review; propose it again if still right.")
-            return "stop"
+            # Consequential actions get a fresh look and their own review. One
+            # that was held back in the last reply and is proposed again, even
+            # behind the same harmless step, is reviewed now on this look:
+            # holding it back every time would loop.
+            held, task.held_back = task.held_back, None
+            if not (held and held[0] == desc and task.cycles - held[1] <= 1):
+                task.held_back = (desc, task.cycles)
+                task.notes.append("%s was not run yet: it needs review. Send it again, on its own, if it is "
+                                  "still right." % desc)
+                return "stop"
         # no-progress detection
         key = a.key()
         if key == task.last_key and ob.changed is False:
@@ -2116,13 +2185,13 @@ class Pilot(object):
             return "end"
         except (BadRequest, DeskdTimeout) as e:
             err, outcome = "%s: %s" % (e.code, e), "stop"
-            task.notes.append("That action failed (%s)." % one_line(e, 200))
+            task.notes.append(_fail_note(a, e, "failed"))
         except DeskdGone:
             self._finish(task, False, "The device helper exited.", "failed")
             return "end"
         except DeskdError as e:   # any other refusal (target_mismatch, ...): look again
             err, outcome = "%s: %s" % (e.code, one_line(e, 200)), "stop"
-            task.notes.append("That action was refused (%s)." % one_line(e, 200))
+            task.notes.append(_fail_note(a, e, "was refused"))
         t_act = (time.monotonic() - t_act0) * 1000
         settle = 0.0
         if err is None:
@@ -2156,6 +2225,7 @@ class Pilot(object):
                 self._all_selected = False
             if g.cand is not None and g.cand.is_text and a.do in ("press", "click", "double_click", "type"):
                 self._batch_focus = g.cand
+            task.drag_check = _drag_names(a, g.cand, cur) if err is None else None
             task.last_key = key
             if task.same >= 1:
                 task.force_vision = True

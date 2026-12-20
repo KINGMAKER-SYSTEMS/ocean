@@ -10,7 +10,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from .deskd_client import NotFound, BadRequest, NotPermitted
-from .observe import Candidate, Observation, one_line
+from .observe import Candidate, Observation, ROW_ROLES, one_line
 
 KINDS = ("press", "click", "double_click", "right_click", "type", "select", "key", "scroll", "drag",
          "open", "activate", "menu", "wait", "done", "ask")
@@ -44,7 +44,7 @@ class Refused(Exception):
 
 class Action(object):
     __slots__ = ("do", "target", "point", "text", "combo", "dx", "dy", "app", "ms", "summary",
-                 "question", "risk", "to", "raw", "mods", "path")
+                 "question", "risk", "to", "raw", "mods", "path", "occurrence")
 
     def __init__(self, do):
         self.do = do
@@ -63,6 +63,7 @@ class Action(object):
         self.raw = None
         self.mods = ()        # modifier keys held for a click: ("cmd",), ("shift",) ...
         self.path = None      # a menu command: ["File", "Compress"]
+        self.occurrence = None  # select: which one, when the text is there more than once (1 is the first)
 
     def describe(self, ob: Optional[Observation] = None) -> str:
         """One line for the action history, notes, captions and the journal.
@@ -85,7 +86,11 @@ class Action(object):
         if self.do == "type":
             return "type%s %s" % (t, json.dumps(redact_text(self.text or "", 40)))
         if self.do == "select":
-            return "select%s %s" % (t, json.dumps(redact_text(self.text or "", 40)))
+            return "select%s %s%s" % (t, json.dumps(redact_text(self.text or "", 40)),
+                                      " %d" % self.occurrence if self.occurrence else "")
+        if self.do == "drag" and isinstance(self.to, int):
+            d = ob.by_idx.get(self.to) if ob else None
+            return "drag%s to [%d]%s" % (t, self.to, (' "%s"' % d.label[:40]) if d and d.label else "")
         if self.do == "key":
             return "key %s" % self.combo
         if self.do in ("open", "activate"):
@@ -106,7 +111,8 @@ class Action(object):
         return "%s|%s|%s|%s|%s%s" % (self.do, self.target, self.point, self.combo,
                                       (self.text or "")[:80],
                                       ("|" + "+".join(self.mods)) if self.mods else
-                                      ("|" + ">".join(self.path)) if self.path else "")
+                                      ("|" + ">".join(self.path)) if self.path else
+                                      ("|#%d" % self.occurrence) if self.occurrence else "")
 
     def public(self, ob: Optional[Observation] = None, secure: bool = False) -> Dict[str, Any]:
         d = {"do": self.do}  # type: Dict[str, Any]
@@ -407,6 +413,10 @@ def _one_command(toks: List[Tuple[str, Any]]) -> Dict[str, Any]:
         if args and ints[0] is not None and len(args) >= 2:
             raw["target"] = ints[0]
             k = 1
+        if len(args) == k + 2 and args[k][0] == "s" and ints[k + 1] is not None:
+            # select "Kitchen rota" 2: the second place those words are
+            raw["occurrence"] = ints[k + 1]
+            args = args[:k + 1]
         if len(args) != k + 1 or args[k][0] != "s" or not args[k][1].strip():
             raise InvalidAction('select needs the exact text in quotes: select "the words"')
         raw["text"] = args[k][1]
@@ -770,6 +780,11 @@ def validate(raw: Dict[str, Any], ob: Observation) -> Action:
         if not isinstance(t, str) or not t.strip() or len(t) > 500 or a.point is not None:
             raise InvalidAction('select needs the exact text in quotes, up to 500 characters')
         a.text = t
+        occ = raw.get("occurrence")
+        if occ is not None:
+            if isinstance(occ, bool) or not isinstance(occ, int) or not 1 <= occ <= 200:
+                raise InvalidAction('the number after the text says which one: select "the words" 2')
+            a.occurrence = occ
         if a.target is None:
             # the field with the keyboard, or the one text area there is
             f = ob.focused()
@@ -968,6 +983,13 @@ def execute(a: Action, g: Grounded, client, guard, ob: Observation) -> Dict[str,
         else:
             res = send("click", {"x": g.x, "y": g.y})
     elif a.do == "double_click":
+        if c is not None and c.selected and c.role in ROW_ROLES and \
+                any(o.selected and o.role in ROW_ROLES and o.id != c.id for o in ob.candidates):
+            # A double click on one of several selected items opens every one
+            # of them. The planner named this one, so it is selected on its
+            # own first and only it opens.
+            send("click", {"x": g.x, "y": g.y})
+            time.sleep(0.35)   # past the double-click interval: two separate clicks
         res = send("click", {"x": g.x, "y": g.y, "count": 2})
     elif a.do == "right_click":
         if c is not None and "AXShowMenu" in c.actions:
@@ -1043,7 +1065,10 @@ def execute(a: Action, g: Grounded, client, guard, ob: Observation) -> Dict[str,
     elif a.do == "select":
         # The helper finds the text in the field's whole value and selects it,
         # or selects nothing and says why (not there, there several times).
-        res = send("ax_select_text", {"id": c.id, "text": a.text})
+        sp = {"id": c.id, "text": a.text}
+        if a.occurrence:
+            sp["occurrence"] = a.occurrence
+        res = send("ax_select_text", sp)
         if isinstance(res, dict) and res.get("selected") is False:
             raise BadRequest("the app did not take the selection", "select_failed")
         via = "ax"
@@ -1080,7 +1105,12 @@ def execute(a: Action, g: Grounded, client, guard, ob: Observation) -> Dict[str,
         else:
             # dx/dy are in screen points
             tx, ty = g.x + a.dx, g.y + a.dy
-        res = send("drag", {"from": [g.x, g.y], "to": [tx, ty], "duration_ms": 400})
+        dp = {"from": [g.x, g.y], "to": [tx, ty], "duration_ms": 400}
+        if isinstance(a.to, int):
+            # onto another element: a drag and drop. The app needs a moment
+            # to pick the item up and a moment over the place it is dropped.
+            dp.update(hold_ms=150, dwell_ms=250)
+        res = send("drag", dp)
     elif a.do == "open":
         res = send("open", _open_params(a.app))
         via = "key"

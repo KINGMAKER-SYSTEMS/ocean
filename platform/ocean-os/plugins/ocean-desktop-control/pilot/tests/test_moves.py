@@ -1230,3 +1230,153 @@ class SearchPanel(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _rows_ob(names, selected=(), app="Finder", window="Downloads", bundle="com.apple.finder"):
+    """A Finder-like list: one row per name, some selected."""
+    from pilot.observe import Candidate, Observation
+    ob = Observation()
+    ob.app = {"name": app, "bundle_id": bundle}
+    ob.window = {"title": window}
+    ob.candidates = []
+    for i, n in enumerate(names, 1):
+        el = {"id": "r%d" % i, "role": "AXRow", "title": "%s | Today | 2 KB" % n,
+              "frame": [100, 100 + 22 * i, 400, 20], "selected": n in selected, "actions": []}
+        ob.candidates.append(Candidate(i, el))
+    ob.by_idx = dict((c.idx, c) for c in ob.candidates)
+    return ob
+
+
+class _Recorder(object):
+    def __init__(self):
+        self.calls = []
+
+    def call(self, method, params, timeout=None):
+        self.calls.append((method, dict(params)))
+        return {"ok": True}
+
+
+class OneOfSeveral(unittest.TestCase):
+    """A double click on one of several selected items would open every one of them."""
+
+    @staticmethod
+    def _do(ob, raw):
+        from pilot.actions import execute, ground
+        a = validate(raw, ob)
+        rec = _Recorder()
+        execute(a, ground(a, ob), rec, lambda: None, ob)
+        return rec.calls
+
+    def test_the_named_row_is_selected_alone_before_it_is_opened(self):
+        ob = _rows_ob(["Images", "song.mp3", "installer.dmg"], selected=("Images", "song.mp3", "installer.dmg"))
+        calls = self._do(ob, {"do": "double_click", "target": 1})
+        self.assertEqual([m for m, _ in calls], ["click", "click"])
+        self.assertNotIn("count", calls[0][1])
+        self.assertEqual(calls[1][1].get("count"), 2)
+
+    def test_a_row_selected_on_its_own_is_just_opened(self):
+        for sel in ((), ("Images",), ("song.mp3", "installer.dmg")):   # the last: the row is not part of the selection
+            calls = self._do(_rows_ob(["Images", "song.mp3", "installer.dmg"], selected=sel), {"do": "double_click", "target": 1})
+            self.assertEqual(len(calls), 1, sel)
+            self.assertEqual(calls[0][1].get("count"), 2)
+
+    def test_opening_many_selected_items_by_key_is_put_to_the_person(self):
+        names = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"]
+        tier = lambda sel: classify(validate({"do": "key", "combo": "cmd+down"}, _rows_ob(names, selected=sel)), None,
+                                    _rows_ob(names, selected=sel)).tier
+        self.assertEqual(tier(names[:2]), "low")
+        self.assertEqual(tier(names[:4]), "medium")
+
+
+class DragAndDrop(unittest.TestCase):
+    def test_a_drag_onto_another_element_holds_and_dwells(self):
+        ob = _rows_ob(["holiday.jpg", "Images"], selected=("holiday.jpg",))
+        calls = OneOfSeveral._do(ob, {"do": "drag", "target": 1, "to": 2})
+        self.assertEqual(calls[0][0], "drag")
+        self.assertGreaterEqual(calls[0][1]["hold_ms"], 100)
+        self.assertGreaterEqual(calls[0][1]["dwell_ms"], 100)
+        self.assertEqual(validate({"do": "drag", "target": 1, "to": 2}, ob).describe(ob),
+                         'drag [1] "holiday.jpg | Today | 2 KB" to [2] "Images | Today | 2 KB"')
+        # a drag by a distance (a slider, a resize) stays quick
+        calls = OneOfSeveral._do(ob, {"do": "drag", "target": 1, "dx": 40, "dy": 0})
+        self.assertNotIn("hold_ms", calls[0][1])
+
+    def test_the_next_look_says_whether_the_rows_left(self):
+        from pilot.loop import _drag_names, _drag_outcome
+        from pilot.actions import ground
+        before = _rows_ob(["holiday.jpg", "logo.png", "Images", "cv.docx"], selected=("holiday.jpg", "logo.png"))
+        a = validate({"do": "drag", "target": 1, "to": 3}, before)
+        dc = _drag_names(a, ground(a, before).cand, before)
+        self.assertEqual(dc["names"], ["holiday.jpg", "logo.png"])
+        self.assertEqual(dc["dest"], "Images")
+        worked = _drag_outcome(dc, _rows_ob(["Images", "cv.docx"]))
+        self.assertIn("Your drag worked", worked)
+        self.assertIn('"holiday.jpg", "logo.png"', worked)
+        self.assertIn("moved nothing", _drag_outcome(dc, before))
+        self.assertIn("but \"logo.png\" is still", _drag_outcome(dc, _rows_ob(["logo.png", "Images", "cv.docx"])))
+        self.assertIsNone(_drag_outcome(dc, _rows_ob(["Images"], window="Images")))   # another window: nothing to say
+        # not a drag and drop: a distance, or a row onto itself
+        self.assertIsNone(_drag_names(validate({"do": "drag", "target": 1, "dx": 5, "dy": 0}, before), before.by_idx[1], before))
+
+    def test_a_row_and_its_name_field_are_reported_once(self):
+        from pilot.observe import changes_between
+        prev = {"app": "Finder", "window": "Downloads", "names": {("row", "holiday.jpg | Today"): 1, ("textfield", "holiday.jpg"): 1,
+                                                                 ("row", "Images | 0"): 1}, "values": {}, "cut": False}
+        cur = {"app": "Finder", "window": "Downloads", "names": {("row", "Images | 0"): 1}, "values": {}, "cut": False}
+        self.assertEqual(changes_between(prev, cur), ['Gone: row "holiday.jpg | Today".'])
+
+
+class WhichOne(unittest.TestCase):
+    """Text that is there more than once: a number after it says which."""
+
+    DOC = "Kitchen rota\nParking\n\nKitchen rota\nEach team takes the kitchen for a week."
+
+    def tearDown(self):
+        if getattr(self, "h", None):
+            self.h.close()
+
+    def test_spelling(self):
+        self.assertEqual(parse_command_line('select "Kitchen rota" 2'), [{"do": "select", "occurrence": 2, "text": "Kitchen rota"}])
+        self.assertEqual(parse_command_line('select 3 "Kitchen rota" 2'),
+                         [{"do": "select", "target": 3, "occurrence": 2, "text": "Kitchen rota"}])
+        with self.assertRaises(InvalidAction):
+            validate({"do": "select", "text": "x", "occurrence": 0}, Observation())
+
+    def test_the_planner_is_told_how_to_say_which_and_it_works(self):
+        seen = []
+
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            seen.append(last_user_text(body))
+            return chunks(['select "Kitchen rota"', 'select "Kitchen rota" 2', 'done "ok"'][min(n, 3) - 1])
+        self.h = h = Harness(rule)
+        h.fake("_fake.config", {"editor_text": self.DOC})
+        h.fake("_fake.front", {"app": "Editor", "focus": "text"})
+        done = h.wait_done(h.pilot.say("make the second heading bold")["task_id"], timeout=20)
+        self.assertTrue(done["ok"], done)
+        self.assertIn('select "Kitchen rota" 2 is the second', seen[1])
+        self.assertEqual(h.world()["selection"], "Kitchen rota")
+        self.assertEqual([e for e in h.events if e["event"] == "review"], [])
+
+
+class PlannerMarks(unittest.TestCase):
+    """A planner's own "!high" raises a card only on something that could do harm."""
+
+    def test_marks_on_harmless_steps_are_dropped(self):
+        ob = _rows_ob(["a.txt"])
+        tier = lambda raw: classify(validate(raw, ob), None, ob).tier
+        self.assertEqual(tier({"do": "key", "combo": "cmd+shift+n", "risk": "high"}), "low")
+        self.assertEqual(tier({"do": "key", "combo": "cmd+a", "risk": "medium"}), "low")
+        self.assertEqual(tier({"do": "scroll", "dy": 3, "risk": "high"}), "low")
+        self.assertEqual(tier({"do": "key", "combo": "cmd+s", "risk": "high"}), "high")       # kept: it writes a file
+        self.assertEqual(tier({"do": "key", "combo": "return", "risk": "high"}), "high")      # kept: it can commit anything
+
+
+class HeldBackOnce(AfterANo):
+    def test_a_risky_step_sent_again_behind_a_harmless_one_reaches_its_card(self):
+        both = lambda b: "key cmd+c ; press %d" % find(b, "Move to Trash")
+        h, done = self._run([self.SEL, both, both, 'done "Moved it to the Trash."'], "get rid of notes.txt", decide="allow")
+        self.assertTrue(done["ok"], done)
+        self.assertEqual(len([e for e in h.events if e["event"] == "review"]), 1)
+        self.assertEqual(h.world()["trash"], ["notes.txt"])
+        self.assertEqual([e for e in h.events if e["event"] == "state" and "stuck" in str(e.get("detail") or "")], [])

@@ -237,6 +237,47 @@ checked at the end only and its "task time" is the end of the run. Audio and
 image checks take up to a few seconds each and run again on every file
 change while Logic saves.
 
+## Unattended runs and cleanup
+
+A live run has nobody at the Mac, so the harness never waits for a person and
+cleans up whatever a task opened by accident (a select-all and double click
+opens every file in its default app).
+
+- **A question ends the task.** When the pilot asks the person something (an
+  assistant caption, then the state "waiting for your answer") and the wait
+  lasts longer than `--ask-grace` seconds (default 10; -1 never), the task is
+  cancelled as at the time cap, scored by the normal checkers on the state it
+  left, and the result gets `ended_by: "asked"` and the note `asked: <question>`.
+  The harness never answers for the person. Every result row now says how it
+  ended: `done`, `stop`, `time_limit`, `idle`, `asked`, or `void`/`skip`/`quit`.
+- **Teardown**, in order, before the run folder is removed:
+  1. In every running app with a window (one `apps` and one `windows` call),
+     windows whose document is in the run folder are closed without saving
+     (`ax-close <bundle> --document-prefix <run folder> --discard`). Terminals
+     and Finder are left to their own rules.
+  2. Finder: windows with a document in the run folder close; Finder gives no
+     document for its windows, so a window without one closes only if it was
+     not there at setup (title and frame recorded then) and its title is the
+     name of a folder in the run folder or of the run folder itself. If the
+     person has a window of the same name and the new one cannot be told apart
+     by its frame, it is left and a note says so. A window on a deleted folder
+     would move to the parent folder and stay open, hence the order.
+  3. The task's own apps that were not running quit politely; other apps
+     launched during the task quit, and are forced (`benchkit quit --force`)
+     if an alert of theirs blocks the polite quit. `LEAVE_RUNNING` apps and
+     apps that were running before are never quit.
+  4. New unsaved windows in apps that were running are closed (as before).
+  5. Disk images attached from the run folder are detached (`hdiutil info`,
+     then `hdiutil detach` of that image's device only).
+  6. A side-effect audit records, and never undoes or deletes, anything created
+     during the task under `~/Music/Music/Media.localized`, `~/Desktop`,
+     `~/Documents` and `~/Downloads` (three folder levels, no dotfiles), plus
+     the apps the task launched. A song double-clicked into the Music library
+     stays there; the note tells the person. `--no-side-effect-audit` turns it
+     off (reading Desktop, Documents or Downloads may make macOS ask the
+     terminal for folder access the first time).
+  Notes in result files show the home folder as `~`.
+
 ## Not verified end to end (needs the live screen)
 
 None of the 33 tasks has been run with a real assistant or by hand. The
@@ -267,3 +308,8 @@ is all. In particular, before any score is trusted:
     Editor or an Automator workflow as high risk: the pilot adapter declines
     high review cards on tasks without a `review` block, which would fail
     those tasks for a harness reason.
+11. The unattended cleanup on a live screen: Finder's windows giving no
+    document (seen on the desktop window only), closing a Finder window by
+    title and frame, the "Don't Save"/"Delete" sheet on scratch documents in
+    an app that was already running, Archive Utility's forced quit, and the
+    detach of an attached scratch `.dmg`.

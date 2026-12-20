@@ -694,6 +694,9 @@ def changes_between(prev: Optional[Dict[str, Any]], cur: Dict[str, Any], limit: 
     pv, cv = prev.get("values") or {}, cur.get("values") or {}
     changed = [k for k in cv if k in pv and cv[k] is not None and pv[k] is not None and cv[k] != pv[k]]
     for title, keys in (("Appeared", appeared), ("Gone", gone)):
+        # a list row and the name field inside it are one thing: name it once
+        in_rows = set(k[1].split(" | ")[0] for k in keys if k[0] == "row")
+        keys = [k for k in keys if not (k[0] == "textfield" and k[1] in in_rows)]
         if keys:
             more = len(keys) - limit
             out.append("%s: %s%s." % (title, ", ".join(_name(k) for k in keys[:limit]), " and %d more" % more if more > 0 else ""))

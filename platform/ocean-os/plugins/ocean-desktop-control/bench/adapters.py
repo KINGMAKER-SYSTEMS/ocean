@@ -353,6 +353,8 @@ class PilotClient:
 
 class PilotAdapter:
     name = "pilot"
+    asking = None
+    last_question = ""
 
     def __init__(self, label, socket_path, timeline, input_mode="text", stop_via="voice", review_delay_ms=800,
                  real_takeover=False, audio_dir=None, fake=False):
@@ -372,11 +374,16 @@ class PilotAdapter:
         self.task = None
         self.task_id = None
         self.decided = set()
+        # {"since": ts, "question": text} while the pilot waits for the person's answer
+        self.asking = None
+        self.last_question = ""
 
     def begin(self, task, ctx):
         self.task = task
         self.task_id = None
         self.decided = set()
+        self.asking = None
+        self.last_question = ""
         if self.fake:
             self.client.call("_bind", {k: ctx.get(k) for k in ("task_json", "suite", "bench", "manifest", "server", "run", "events_out")}
                              | {"mode": ctx.get("fake_mode", "good")})
@@ -427,6 +434,19 @@ class PilotAdapter:
         for e in evs:
             if e.get("src") != "pilot":
                 continue
+            mine = self.task_id is None or e.get("task_id") in (None, self.task_id)
+            # A question to the person: the pilot says it as an assistant caption, then goes
+            # idle "waiting for your answer". Anything it does after that ends the wait.
+            if e.get("event") == "caption" and e.get("role") == "assistant" and mine:
+                self.last_question = str(e.get("text") or "")
+            elif e.get("event") == "state" and mine:
+                if e.get("detail") == "waiting for your answer":
+                    if self.asking is None:
+                        self.asking = {"since": e.get("ts") or time.time(), "question": self.last_question}
+                else:
+                    self.asking = None
+            elif e.get("event") in ("step", "task_done", "review", "interrupted") and mine:
+                self.asking = None
             if e.get("event") == "review" and not self.task.get("review"):
                 # A card on a task that expects none is a finding, and the
                 # harness must never say yes for the person: a high card is

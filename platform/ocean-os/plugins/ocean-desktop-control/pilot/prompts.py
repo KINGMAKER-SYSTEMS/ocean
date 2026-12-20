@@ -18,7 +18,7 @@ open "TextEdit"      open an app by name, a file path or a URL
 goto "Reports"       in a Save or Open panel, or in Finder: jump to that folder, by its name
 menu "Edit > Select All"  run a menu-bar command by name, from the app's Menus
 find "export as pdf"  list this app's menu commands like that, with shortcuts; touches nothing
-select "exact text"  select that text in the document or field in front (then format it, type over it, or key delete)
+select "exact text"  select that text in the document or field in front (then format it, type over it, or key delete); when the words are there more than once, a number after them says which: select "exact text" 2
 activate "Finder"    bring a running app to the front
 wait 500             wait that many milliseconds
 done "summary"       the goal is achieved; the summary says what was done, or gives the answer

@@ -499,6 +499,38 @@ Typing at a shell prompt (Terminal or any terminal app) is `high` unless what
 the person said mentions a terminal, shell, command line or script: the text
 would sit at the prompt for their next Return.
 
+The planner's own mark. A planner may end a command with `!high` or `!medium`.
+That mark can raise a tier, never lower one, and it is dropped where it can
+only be noise: on `select`, `scroll`, `wait`, `done` and `ask`, which change
+nothing, and on keys that only select, copy, search or start something new and
+empty (`cmd+a`, `cmd+c`, `cmd+f`, `cmd+g`, `cmd+shift+g`, `cmd+n`,
+`cmd+shift+n`, `cmd+alt+n`, `cmd+t`) when the gate itself rates the key low.
+It is kept on everything else, `key cmd+s` and `key return` included.
+
+One of several. A double click on a row that is selected together with other
+rows would open every selected item, each in its own app. The planner named
+one row, so the pilot clicks that row first, which selects it alone, and then
+double clicks it. Opening four or more selected items with a key (`cmd+o`,
+`cmd+down`) is `medium`: "opens N items at once".
+
+Held back once. A step that is not `low` and is not first in its reply is not
+run: the planner is told it needs review and to send it again on its own. If
+the next reply carries the same step again, in any position, it goes to its
+review card on the look taken just before it. It is never held back twice
+running.
+
+Drag and drop. A `drag` from one element onto another (`drag 35 to 37`) is sent
+with `hold_ms: 150` and `dwell_ms: 250`: the button is held before the pointer
+moves and the pointer rests on the target before release, which is what an app
+needs to pick an item up and take the drop. A drag by a distance (`drag 12 40
+0`, a slider or a resize) stays quick. When both ends are list rows, the next
+look carries one line on the outcome: the dragged rows (every selected row,
+when the dragged one was selected) left the list, some did, or none did.
+
+Which one. `select "words" 2` selects the second place the words are in the
+field (`occurrence` to the helper). Without the number, words that are there
+more than once are not selected and the planner is told that form.
+
 Ordinary steps are `low` and raise no card: typing into a document or a
 search, name or path field; moving keys; the common shortcuts listed below;
 Return in a document, a field, a Save or Open panel or an ordinary dialog;

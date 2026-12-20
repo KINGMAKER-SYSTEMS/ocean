@@ -10,8 +10,12 @@
 //   ax-windows <bundle>           AX windows of an app: title, document, frame
 //   ax-dump <bundle> [--title T] [--max N]   flat AX tree of matching windows
 //   ax-menu <bundle> <menu> <item>           mark character of a menu item (read-only)
-//   ax-close <bundle> (--document-prefix P | --title T) [--discard]
-//   quit <bundle>                 terminate an app this run launched
+//   ax-close <bundle> (--document-prefix P | --title T [--frame x,y,w,h]) [--discard]
+//                                 P matches a document at or under folder P (never a sibling
+//                                 whose name only starts the same); with --frame a title
+//                                 match also needs that window frame (within 2 points)
+//   quit <bundle> [--force]       terminate an app this run launched; --force: if it is still
+//                                 running after the polite wait (an alert open), force it
 //   pdf-info <file>               pages: rotation, size, text
 //   img-info <file> [--grid N]    pixel size and an N x N grid of RGBA samples
 //   make-photo <out.jpg> --date "YYYY:MM:DD HH:MM:SS" [--rgb r,g,b] [--size WxH]
@@ -417,13 +421,27 @@ case "ax-close":
     guard args.count >= 1 else { fail("bad_request", "ax-close <bundle> ...") }
     guard axTrusted() else { fail("not_permitted", "accessibility") }
     let prefix = opt("--document-prefix"), title = opt("--title")
+    let wantFrame = opt("--frame").map { $0.split(separator: ",").compactMap { Double($0) } }
+    if let f = wantFrame, f.count != 4 { fail("bad_request", "--frame x,y,w,h") }
+    // A document is a path or a file URL; compare whole path components only.
+    func docPath(_ raw: String) -> String {
+        if raw.hasPrefix("file://"), let u = URL(string: raw) { return u.path }
+        return raw.removingPercentEncoding ?? raw
+    }
+    var root = prefix.map { docPath($0) } ?? ""
+    while root.count > 1 && root.hasSuffix("/") { root.removeLast() }
     var closed: [String] = []
     for (w, info) in axWindows(args[0]) {
-        let doc = (info["document"] as? String ?? "").removingPercentEncoding ?? ""
+        let doc = docPath(info["document"] as? String ?? "")
         let t = info["title"] as? String ?? ""
         var match = false
-        if let p = prefix, !p.isEmpty, doc.contains(p) { match = true }
-        if let tt = title, t == tt { match = true }
+        if !root.isEmpty, !doc.isEmpty, (doc + "/").contains(root + "/") { match = true }
+        if let tt = title, t == tt {
+            if let f = wantFrame {
+                if let have = info["frame"] as? [Double], have.count == 4,
+                   zip(have, f).allSatisfy({ abs($0 - $1) <= 2 }) { match = true }
+            } else { match = true }
+        }
         if !match { continue }
         if let btn = axAttr(w, kAXCloseButtonAttribute) {
             _ = press(btn as! AXUIElement)
@@ -432,6 +450,7 @@ case "ax-close":
                 // A "save changes?" sheet may appear; only ever discard for scratch documents.
                 for _ in 0..<20 {
                     usleep(100_000)
+                    if axAttr(w, kAXRoleAttribute) == nil { break }   // the window is gone: no sheet
                     if let b = findButton(w, titles: ["Don\u{2019}t Save", "Don't Save", "Delete"]) { _ = press(b); break }
                 }
             }
@@ -440,12 +459,22 @@ case "ax-close":
     emit(["closed": closed])
 
 case "quit":
-    guard args.count >= 1 else { fail("bad_request", "quit <bundle>") }
+    guard args.count >= 1 else { fail("bad_request", "quit <bundle> [--force]") }
     let apps = runningApps(args[0])
     for a in apps { a.terminate() }
+    func alive() -> Bool { runningApps(args[0]).contains(where: { !$0.isTerminated }) }
     var waited = 0
-    while waited < 3000 && runningApps(args[0]).contains(where: { !$0.isTerminated }) { usleep(100_000); waited += 100 }
-    emit(["requested": apps.count, "still_running": runningApps(args[0]).count])
+    while waited < 3000 && alive() { usleep(100_000); waited += 100 }
+    var forced = false
+    if flag("--force") && alive() {
+        // Still running after the polite request: usually an alert of its own is open
+        // ("Unable to expand ..."). Only ever used for an app the task launched.
+        for a in runningApps(args[0]) where !a.isTerminated { _ = a.forceTerminate() }
+        forced = true
+        waited = 0
+        while waited < 2000 && alive() { usleep(100_000); waited += 100 }
+    }
+    emit(["requested": apps.count, "still_running": runningApps(args[0]).filter { !$0.isTerminated }.count, "forced": forced])
 
 case "pdf-info":
     guard args.count >= 1, let doc = PDFDocument(url: URL(fileURLWithPath: args[0])) else { fail("not_found", "pdf") }

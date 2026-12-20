@@ -529,3 +529,61 @@ class PilotAdapterTaskEdges(unittest.TestCase):
         ad2.poll()
         _t.sleep(0.3)
         self.assertEqual([c[1] for c in ad2.client.calls if c[0] == "decide"], [{"decision": "allow"}])
+
+
+class UnattendedAsk(unittest.TestCase):
+    """Nobody is at the Mac during a run: a question to the person ends the task."""
+
+    def test_adapter_sees_the_question_and_the_end_of_the_wait(self):
+        from bench.adapters import PilotAdapter
+        ad = PilotAdapter.__new__(PilotAdapter)
+        ad.tl = Timeline()
+        ad.cursor, ad.decided, ad.task, ad.task_id, ad.review_delay = 0, set(), {}, "B", 0
+        ad.tl.add({"src": "pilot", "event": "caption", "role": "assistant", "task_id": "A", "text": "an old task's words"})
+        ad.tl.add({"src": "pilot", "event": "caption", "role": "assistant", "task_id": "B", "text": "Which folder do you mean?"})
+        ad.tl.add({"src": "pilot", "event": "state", "state": "idle", "detail": "waiting for your answer", "task_id": "B", "ts": 100.0})
+        self.assertEqual(ad.poll(), [])
+        self.assertEqual(ad.asking, {"since": 100.0, "question": "Which folder do you mean?"})
+        ad.tl.add({"src": "pilot", "event": "state", "state": "working", "task_id": "B"})
+        ad.poll()
+        self.assertIsNone(ad.asking)                 # answered (by a person at the Mac): the wait is over
+
+    def test_run_ends_within_the_grace_with_the_question_in_the_notes(self):
+        import argparse
+        task = [t for t in run.load_tasks("hard") if t["id"] == "hard-finder-tidy-downloads"][0]
+
+        class Asker(object):
+            name = "pilot"
+            harness_pids, assistant_procs = [], []
+
+            def __init__(self):
+                self.asking, self.ended, self.answered = None, False, False
+
+            def begin(self, task, ctx):
+                self.asking = {"since": time.time() + 0.3, "question": "A system prompt is on screen that only you can answer."}
+                return time.time()
+
+            def poll(self):
+                return []
+
+            def end(self, task):
+                self.ended = True
+
+        root = Path(tempfile.mkdtemp(prefix="obe-ask-"))
+        a = argparse.Namespace(scratch_root=str(root / "scratch"), headless=True, dry_run=False, adapter="pilot", standin_mode="good",
+                               max_time=60, keep_scratch=False, idle_s=20, ask_grace=0.5, teach=False, label="t", side_effect_audit=False)
+        ad = Asker()
+        (root / "out").mkdir()
+        t0 = time.time()
+        row, status = run.run_one(a, task, 1, "s", root / "out", Timeline(), ad, "http://127.0.0.1:9", None, "1 of 1")
+        took = time.time() - t0
+        self.assertLess(took, 5, "it waited for an answer instead of ending the task")
+        self.assertTrue(ad.ended)                    # cancelled the same way as at the time cap
+        self.assertFalse(ad.answered)
+        self.assertEqual(row["ended_by"], "asked")
+        self.assertIn("asked: A system prompt is on screen that only you can answer.", row["notes"])
+        self.assertNotIn("time limit reached", row["notes"])
+        self.assertFalse(row["success"])             # scored by the normal checkers on the state left
+        self.assertTrue(row["checkpoints"])
+        rec = json.loads((root / "out" / "runs" / (row["run_id"] + ".json")).read_text())
+        self.assertEqual(rec["ended_by"], "asked")

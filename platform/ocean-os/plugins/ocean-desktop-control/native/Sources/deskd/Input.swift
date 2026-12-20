@@ -448,6 +448,14 @@ enum Acting {
         try Screens.requireOnScreen(to, "to")
         let dur = try p.double("duration_ms") ?? 300
         guard dur >= 0, dur <= 5000 else { throw badRequest("duration_ms must be within 0..5000") }
+        // A drag and drop needs time at both ends: the app picks the item up
+        // a moment after the button goes down, and takes the drop only once
+        // the pointer has rested over the place it is dropped on.
+        let hold = try p.double("hold_ms") ?? 40
+        let dwell = try p.double("dwell_ms") ?? 20
+        guard hold >= 0, hold <= 2000, dwell >= 0, dwell <= 2000 else {
+            throw badRequest("hold_ms and dwell_ms must be within 0..2000")
+        }
         let bname = try p.oneOf("button", ["left", "right", "middle"], default: "left") ?? "left"
         let (button, down, up, dragged) = buttonTypes(bname)
         return try InputGate.shared.run(.pointer) { ctx in
@@ -456,9 +464,25 @@ enum Acting {
             try InputGate.shared.postMouse(ctx, .mouseMoved, from, button: button)
             try InputGate.shared.pause(ctx, ms: 15)
             try InputGate.shared.postMouse(ctx, down, from, button: button)
-            try InputGate.shared.pause(ctx, ms: 40)
+            try InputGate.shared.pause(ctx, ms: hold)
+            if hold >= 100 {
+                // a first short move starts the app's drag; then it gets a beat to begin
+                let dx = to.x - from.x, dy = to.y - from.y
+                let len = max(1, (dx * dx + dy * dy).squareRoot())
+                let step = min(6, len / 2)
+                let first = CGPoint(x: from.x + dx / len * step, y: from.y + dy / len * step)
+                try InputGate.shared.postMouse(ctx, dragged, first, button: button)
+                try InputGate.shared.pause(ctx, ms: 60)
+            }
             try glide(ctx, to: to, durationMs: max(16, dur), type: dragged, button: button)
-            try InputGate.shared.pause(ctx, ms: 20)
+            if dwell >= 100 {
+                // rest on the drop target, with one more event so it registers the hover
+                try InputGate.shared.pause(ctx, ms: dwell / 2)
+                try InputGate.shared.postMouse(ctx, dragged, to, button: button)
+                try InputGate.shared.pause(ctx, ms: dwell / 2)
+            } else {
+                try InputGate.shared.pause(ctx, ms: dwell)
+            }
             try InputGate.shared.postMouse(ctx, up, to, button: button)
             return [:]
         }

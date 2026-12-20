@@ -12,7 +12,7 @@ import stat
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import unquote, urlsplit
 
-from .observe import (DIALOG_SUBROLES, WINDOW_BUTTON_SUBROLES, Candidate, Observation, one_line,
+from .observe import (ROW_ROLES, DIALOG_SUBROLES, WINDOW_BUTTON_SUBROLES, Candidate, Observation, one_line,
                       short_role)
 
 ORDER = {"low": 0, "medium": 1, "high": 2}
@@ -260,6 +260,13 @@ def is_nav_combo(combo: str) -> bool:
 
 # Send (and send again) in mail apps.
 MAIL_SEND_COMBOS = _combos("cmd+shift+d", "cmd+shift+e")
+# Keys that select, copy, search or start something new and empty. A planner's
+# own "!high" on one of these is noise: nothing is sent, replaced or removed.
+INERT_COMBOS = _combos("cmd+a", "cmd+c", "cmd+f", "cmd+g", "cmd+shift+g", "cmd+n", "cmd+shift+n",
+                       "cmd+alt+n", "cmd+t")
+# Kinds of action that change nothing whatever a planner marks them.
+INERT_KINDS = frozenset(["select", "scroll", "wait", "done", "ask"])
+MANY_OPENED = 4   # opening this many items in one go is put to the person first
 
 
 class Verdict(object):
@@ -1001,6 +1008,9 @@ def classify(a, cand: Optional[Candidate], ob: Optional[Observation]) -> Verdict
                 elif t == "medium":
                     v.raise_to("medium", "unrecognised shortcut")
             if is_finder(ob) and canon in OPEN_COMBOS and ob is not None:
+                many = sum(1 for c in ob.candidates if c.selected and c.role in ROW_ROLES)
+                if many >= MANY_OPENED:
+                    v.raise_to("medium", "opens %d items at once" % many)
                 for c in ob.candidates:
                     if c.selected:
                         if c.path:
@@ -1054,6 +1064,11 @@ def _rate_label(v: Verdict, cand: Optional[Candidate], lab: str, high_only: bool
 
 def _model_raise(v: Verdict, a) -> Verdict:
     r = getattr(a, "risk", None)
+    do = getattr(a, "do", None)
+    if do in INERT_KINDS:
+        return v
+    if do == "key" and v.tier == "low" and canon_combo(getattr(a, "combo", None) or "") in INERT_COMBOS:
+        return v
     if r == "medium" and getattr(a, "do", None) == "key" and canon_combo(getattr(a, "combo", None) or "") == "cmd+s":
         # A planner reads "overwrites" into saving the document it was asked
         # to edit. cmd+s is the gate's to rate; a Replace or Don't Save

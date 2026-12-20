@@ -516,5 +516,243 @@ print("WIRED")
         self.assertIn("WIRED", p.stdout, p.stderr[-2000:])
 
 
+# ---------------------------------------------------------------- unattended cleanup (fakes only)
+
+class FakeDesk:
+    """Stands in for benchkit: apps, windows per bundle, ax-close and quit with the
+    same matching rules as benchkit.swift. Records every call."""
+
+    def __init__(self, run_dir):
+        self.run_dir = Path(run_dir)
+        self.apps = []          # {"name", "bundle", "pid"}
+        self.wins = {}          # bundle -> [{"title", "document", "frame"}]
+        self.calls = []
+        self.stubborn = set()   # bundles that ignore a polite quit
+        self.folder_existed_at_close = []
+
+    def add_app(self, name, bundle, pid, wins=()):
+        self.apps.append({"name": name, "bundle": bundle, "pid": pid, "frontmost": False})
+        self.wins[bundle] = [dict(w) for w in wins]
+
+    @staticmethod
+    def _doc(d):
+        from urllib.parse import unquote, urlparse
+        return unquote(urlparse(d).path) if d.startswith("file://") else d
+
+    def __call__(self, *args, benchkit=None, timeout=20):
+        self.calls.append(args)
+        cmd, rest = args[0], list(args[1:])
+        if cmd == "apps":
+            return {"apps": [dict(a) for a in self.apps]}
+        if cmd == "windows":
+            return {"windows": [{"pid": a["pid"], "layer": 0, "owner": a["name"]} for a in self.apps if self.wins.get(a["bundle"])]}
+        if cmd == "ax-windows":
+            return {"windows": [dict(w) for w in self.wins.get(rest[0], [])]}
+        if cmd == "ax-close":
+            b = rest[0]
+            opt = lambda k: rest[rest.index(k) + 1] if k in rest else None
+            pre, title, frame = opt("--document-prefix"), opt("--title"), opt("--frame")
+            keep, closed = [], []
+            for w in self.wins.get(b, []):
+                doc = self._doc(w.get("document") or "")
+                m = bool(pre) and bool(doc) and (doc + "/").find(pre.rstrip("/") + "/") >= 0
+                if title is not None and w.get("title") == title:
+                    if frame is None:
+                        m = True
+                    else:
+                        f = [float(v) for v in frame.split(",")]
+                        m = m or (w.get("frame") is not None and all(abs(x - y) <= 2 for x, y in zip(w["frame"], f)))
+                (closed if m else keep).append(w)
+            if closed:
+                self.folder_existed_at_close.append(self.run_dir.exists())
+            self.wins[b] = keep
+            return {"closed": [w.get("title", "") for w in closed]}
+        if cmd == "quit":
+            b = rest[0]
+            forced = "--force" in rest and b in self.stubborn
+            if b not in self.stubborn or forced:
+                self.apps = [a for a in self.apps if a["bundle"] != b]
+            return {"requested": 1, "still_running": int(any(a["bundle"] == b for a in self.apps)), "forced": forced}
+        return {}
+
+    def quits(self):
+        return [c[1:] for c in self.calls if c[0] == "quit"]
+
+
+class UnattendedCleanupTests(unittest.TestCase):
+    """What a live run leaves behind is cleaned up without touching the person's things."""
+
+    def setUp(self):
+        import realapps
+        self.ra = realapps
+        self.tmp = Path(tempfile.mkdtemp(prefix="obh-clean-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.run_dir = self.tmp / "scratch" / "20261220-065057" / "20261220-065057-hard-finder-tidy-downloads-r1"
+        bench = self.run_dir / "Bench"
+        for d in ("Downloads/Images", "Downloads/Documents", "Downloads/Other"):
+            (bench / d).mkdir(parents=True)
+        for f in ("Downloads/Documents/cv.docx", "Downloads/Documents/letter.rtf", "Downloads/Other/installer.dmg"):
+            (bench / f).write_text("x")
+        self.desk = FakeDesk(self.run_dir)
+        orig_kit, orig_hd = realapps.kit, realapps.hdiutil
+        realapps.kit = self.desk
+        realapps.hdiutil = lambda *a, **k: (0, b"") if a[0] == "detach" else (1, b"")
+        self.addCleanup(setattr, realapps, "kit", orig_kit)
+        self.addCleanup(setattr, realapps, "hdiutil", orig_hd)
+
+    def session(self, apps=("Finder",), before=(), finder_before=(), unsaved_before=None):
+        task = {"id": "hard-finder-tidy-downloads", "apps": list(apps), "setup": "messy_downloads", "instruction": "x"}
+        s = self.ra.RealAppSession(task, self.run_dir, open_apps=True, audit=False)
+        s.before = set(before) | {"com.apple.finder"}
+        s.opened = ["Finder"] if "Finder" in apps else []
+        s.finder_before = [dict(w) for w in finder_before]
+        s.unsaved_before = unsaved_before or {}
+        s.t_start = time.time()
+        s.home = self.tmp / "home"
+        return s
+
+    def test_scratch_documents_close_in_an_app_the_task_did_not_use(self):
+        docs = self.run_dir / "Bench" / "Downloads" / "Documents"
+        sibling = Path(str(self.run_dir) + "0") / "Bench" / "notes.rtf"     # "...-r10": a different run
+        self.desk.add_app("TextEdit", "com.apple.TextEdit", 500, [
+            {"title": "cv.docx", "document": "file://" + str(docs / "cv.docx")},
+            {"title": "letter.rtf", "document": str(docs / "letter.rtf")},
+            {"title": "Taxes.rtf", "document": "file:///Users/sam/Documents/Taxes.rtf"},
+            {"title": "notes.rtf", "document": "file://" + str(sibling)},
+            {"title": "Untitled 2", "document": ""},     # the person's own unsaved work
+            {"title": "Untitled 5", "document": ""}])    # made during the task
+        self.desk.add_app("Finder", "com.apple.finder", 100, [{"title": "", "document": "", "frame": [0, 0, 1920, 1080]}])
+        s = self.session(before=["com.apple.TextEdit"], finder_before=[{"title": "", "document": "", "frame": [0, 0, 1920, 1080]}],
+                         unsaved_before={"com.apple.TextEdit": {"Untitled 2"}})
+        notes = s.teardown()
+        left = [w["title"] for w in self.desk.wins["com.apple.TextEdit"]]
+        self.assertEqual(sorted(left), ["Taxes.rtf", "Untitled 2", "notes.rtf"])
+        self.assertIn(("ax-close", "com.apple.TextEdit", "--document-prefix", str(self.run_dir), "--discard"), self.desk.calls)
+        self.assertTrue(all(self.desk.folder_existed_at_close))
+        self.assertTrue(any("cv.docx" in n and "TextEdit" in n for n in notes), notes)
+        self.assertNotIn(("quit", "com.apple.TextEdit"), [c[:2] for c in self.desk.calls])   # it was running before
+        self.assertFalse(self.run_dir.exists())
+
+    def test_finder_windows_new_since_setup_close_and_the_persons_stay(self):
+        desktop = {"title": "", "document": "", "frame": [0, 0, 1920, 1080]}
+        mine = {"title": "Downloads", "document": "", "frame": [100, 100, 800, 500]}
+        mine2 = {"title": "Projects", "document": "", "frame": [140, 140, 800, 500]}
+        self.desk.add_app("Finder", "com.apple.finder", 100, [
+            desktop, mine, mine2,
+            {"title": "Downloads", "document": "", "frame": [300, 200, 800, 500]},     # the task's Downloads
+            {"title": "Bench", "document": "", "frame": [320, 220, 800, 500]},
+            {"title": "Images", "document": "", "frame": [340, 240, 800, 500]},
+            {"title": "20261220-065057-hard-finder-tidy-downloads-r1", "document": "", "frame": [360, 260, 800, 500]},
+            {"title": "Applications", "document": "", "frame": [380, 280, 800, 500]}])   # new, but not a scratch folder name
+        s = self.session(finder_before=[desktop, mine, mine2])
+        s.teardown()
+        left = self.desk.wins["com.apple.finder"]
+        self.assertIn(mine, left)
+        self.assertIn(mine2, left)
+        self.assertIn(desktop, left)
+        self.assertEqual(sorted(w["title"] for w in left), ["", "Applications", "Downloads", "Projects"])
+        self.assertTrue(self.desk.folder_existed_at_close and all(self.desk.folder_existed_at_close))
+        # the Downloads window was closed by its title and its place, never by title alone
+        self.assertNotIn(("ax-close", "com.apple.finder", "--title", "Downloads"), self.desk.calls)
+
+    def test_finder_window_of_the_same_name_is_left_when_it_cannot_be_told_apart(self):
+        mine = {"title": "Downloads", "document": "", "frame": [100, 100, 800, 500]}
+        moved = {"title": "Downloads", "document": "", "frame": [110, 100, 800, 500]}   # the person's, nudged
+        self.desk.add_app("Finder", "com.apple.finder", 100, [moved, {"title": "Downloads", "document": "", "frame": [500, 300, 800, 500]}])
+        s = self.session(finder_before=[mine])
+        notes = s.teardown()
+        self.assertEqual(len(self.desk.wins["com.apple.finder"]), 2)
+        self.assertTrue(any("Downloads" in n and "by hand" in n for n in notes), notes)
+
+    def test_finder_windows_are_left_when_setup_could_not_read_them(self):
+        self.desk.add_app("Finder", "com.apple.finder", 100, [{"title": "Bench", "document": "", "frame": [1, 1, 2, 2]}])
+        s = self.session()
+        s.finder_before = None
+        notes = s.teardown()
+        self.assertEqual(len(self.desk.wins["com.apple.finder"]), 1)
+        self.assertTrue(any("Finder" in n and "by hand" in n for n in notes), notes)
+
+    def test_force_quit_only_for_apps_the_task_launched_that_are_not_its_own(self):
+        self.desk.add_app("Finder", "com.apple.finder", 100)
+        self.desk.add_app("TextEdit", "com.apple.TextEdit", 500)              # running before
+        self.desk.add_app("Archive Utility", "com.apple.archiveutility", 601)  # error alert open
+        self.desk.add_app("QuickTime Player", "com.apple.QuickTimePlayerX", 602)
+        self.desk.add_app("Preview", "com.apple.Preview", 603)                # the task's own app, new
+        self.desk.add_app("Dock", "com.apple.dock", 604)                      # never quit
+        self.desk.stubborn = {"com.apple.archiveutility", "com.apple.Preview"}
+        s = self.session(apps=("Finder", "Preview"), before=["com.apple.TextEdit"])
+        notes = s.teardown()
+        q = self.desk.quits()
+        self.assertIn(("com.apple.archiveutility", "--force"), q)
+        self.assertIn(("com.apple.QuickTimePlayerX", "--force"), q)
+        self.assertIn(("com.apple.Preview",), q)                               # polite only
+        self.assertNotIn(("com.apple.Preview", "--force"), q)
+        self.assertFalse(any(c[0] in ("com.apple.TextEdit", "com.apple.dock", "com.apple.finder") for c in q))
+        self.assertTrue(any("Archive Utility" in n and "forced" in n for n in notes), notes)
+        self.assertTrue(any(n.startswith("Preview did not quit") for n in notes), notes)
+        self.assertTrue(any("apps opened during the task" in n and "Archive Utility" in n and "Preview" not in n for n in notes), notes)
+
+    def test_nothing_is_forced_when_the_person_used_the_mac_during_the_task(self):
+        self.desk.add_app("Finder", "com.apple.finder", 100)
+        self.desk.add_app("Archive Utility", "com.apple.archiveutility", 601)
+        self.desk.stubborn = {"com.apple.archiveutility"}
+        s = self.session(apps=("Finder",), before=[])
+        s.person_was_here = True
+        notes = s.teardown()
+        q = self.desk.quits()
+        self.assertIn(("com.apple.archiveutility",), q)                        # asked politely
+        self.assertFalse(any("--force" in c for c in q), q)
+        self.assertTrue(any("Archive Utility" in n and "did not quit" in n for n in notes), notes)
+
+    def test_only_disk_images_from_the_scratch_folder_are_detached(self):
+        import plistlib
+        info = {"images": [
+            {"image-path": str(self.run_dir / "Bench" / "Downloads" / "Other" / "installer.dmg"),
+             "system-entities": [{"dev-entry": "/dev/disk12s1"}, {"dev-entry": "/dev/disk12"}]},
+            {"image-path": "/Users/sam/Downloads/Other.dmg", "system-entities": [{"dev-entry": "/dev/disk7"}]},
+            {"image-path": str(self.run_dir) + "0/Bench/x.dmg", "system-entities": [{"dev-entry": "/dev/disk9"}]}]}
+        calls = []
+
+        def hd(*a, **k):
+            calls.append(a)
+            return (0, plistlib.dumps(info)) if a[:1] == ("info",) else (0, b"")
+        self.ra.hdiutil = hd
+        self.desk.add_app("Finder", "com.apple.finder", 100)
+        notes = self.session().teardown()
+        self.assertEqual([c for c in calls if c[0] == "detach"], [("detach", "/dev/disk12")])
+        self.assertTrue(any("installer.dmg" in n and "detached" in n for n in notes), notes)
+
+    def test_side_effect_audit_records_and_never_deletes(self):
+        home = self.tmp / "home"
+        media = home / "Music" / "Music" / "Media.localized" / "Music"
+        (media / "Old Artist").mkdir(parents=True)
+        old = media / "Old Artist" / "old.mp3"
+        old.write_text("x")
+        (home / "Desktop").mkdir(parents=True)
+        (home / "Documents" / "a" / "b" / "c" / "d").mkdir(parents=True)
+        time.sleep(0.05)
+        s = self.session()
+        s.do_audit = True
+        s.t_start = time.time()
+        song = media / "Unknown Artist" / "Unknown Album" / "song.mp3"
+        song.parent.mkdir(parents=True)
+        song.write_text("x")
+        (home / "Desktop" / ".DS_Store").write_text("x")
+        (home / "Desktop" / "untitled folder").mkdir()
+        deep = home / "Documents" / "a" / "b" / "c" / "d" / "deep.txt"     # four levels down: past the audit
+        deep.write_text("x")
+        self.desk.add_app("Finder", "com.apple.finder", 100)
+        self.desk.add_app("Music", "com.apple.Music", 700)
+        notes = s.teardown()
+        self.assertIn("outside the scratch folder: ~/Music/Music/Media.localized/Music/Unknown Artist/Unknown Album/song.mp3 "
+                      "was created during the task", notes)
+        self.assertIn("outside the scratch folder: ~/Desktop/untitled folder was created during the task", notes)
+        self.assertFalse(any("old.mp3" in n or ".DS_Store" in n or "deep.txt" in n for n in notes), notes)
+        self.assertFalse(any(str(home) in n for n in notes), notes)
+        self.assertTrue(any("apps opened during the task: Music" in n for n in notes), notes)
+        for p in (song, old, deep, home / "Desktop" / ".DS_Store", home / "Desktop" / "untitled folder"):
+            self.assertTrue(p.exists(), p)                      # recorded, never removed
+
+
 if __name__ == "__main__":
     unittest.main()
