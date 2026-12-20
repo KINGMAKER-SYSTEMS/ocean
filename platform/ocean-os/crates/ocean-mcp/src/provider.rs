@@ -553,6 +553,17 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
+    fn unique_test_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "ocean-mcp-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock should follow the Unix epoch")
+                .as_nanos()
+        ))
+    }
+
     fn def(name: &str) -> McpToolDef {
         McpToolDef {
             name: name.to_string(),
@@ -568,6 +579,49 @@ mod tests {
             slept.set(slept.get() + 1);
             std::future::ready(())
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn connect_project_fails_before_spawning_when_cancelled() {
+        let marker = unique_test_path("cancelled-marker");
+        let args = vec!["-c".to_string(), format!("touch '{}'", marker.display())];
+
+        let result = McpProvider::connect_project(
+            "cancelled",
+            "/bin/sh",
+            &args,
+            &[],
+            &std::env::temp_dir(),
+            Duration::from_secs(2),
+            std::future::ready(()),
+        )
+        .await;
+
+        assert!(result.is_err(), "pre-cancelled connection should fail");
+        assert!(!marker.exists(), "server command must not be spawned");
+    }
+
+    #[tokio::test]
+    async fn connect_project_returns_error_for_missing_command() {
+        let command = unique_test_path("missing-command");
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            McpProvider::connect_project(
+                "missing",
+                command.to_str().expect("temporary path should be UTF-8"),
+                &[],
+                &[],
+                &std::env::temp_dir(),
+                Duration::from_secs(2),
+                std::future::pending(),
+            ),
+        )
+        .await
+        .expect("missing command should fail within two seconds");
+
+        assert!(result.is_err(), "missing command should return an error");
     }
 
     // OCEAN-175: a re-fetch that fails N-1 times then succeeds must NOT leave the
