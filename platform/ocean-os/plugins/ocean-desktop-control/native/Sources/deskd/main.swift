@@ -19,6 +19,7 @@ enum Lifecycle {
         dlog("shutting down: \(why)")
         InputGate.shared.releaseAll()
         Speaker.shared.stopNow()
+        AX.withdrawFullTrees()
         _ = Listener.shared.stop()
         _ = Watcher.shared.stop()
         if Thread.isMainThread {

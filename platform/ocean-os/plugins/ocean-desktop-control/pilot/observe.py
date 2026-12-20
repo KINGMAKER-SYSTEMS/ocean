@@ -190,6 +190,93 @@ def _descendant_text(el_id, children: Dict[Any, List[Dict[str, Any]]], used: set
     return " | ".join(out)
 
 
+GRID_EMPTY_ROWS = 2      # empty rows shown below the last row that holds something
+GRID_EMPTY_COLS = 1      # empty columns shown to the right of the last column that holds something
+GRID_CELLS_MAX = 80
+
+
+def _col_name(i: int) -> str:
+    s = ""
+    i += 1
+    while i > 0:
+        i, r = divmod(i - 1, 26)
+        s = chr(65 + r) + s
+    return s
+
+
+def _cluster(vals: List[float], tol: float = 3.0) -> List[float]:
+    out = []   # type: List[float]
+    for v in sorted(vals):
+        if not out or v - out[-1] > tol:
+            out.append(v)
+    return out
+
+
+def _slot(v: float, marks: List[float], tol: float = 3.0) -> int:
+    for i, m in enumerate(marks):
+        if abs(v - m) <= tol:
+            return i
+    return min(range(len(marks)), key=lambda i: abs(marks[i] - v)) if marks else 0
+
+
+def grid_cells(els: List[Dict[str, Any]], by_id: Dict[Any, Dict[str, Any]]):
+    """Cells laid out as a grid directly in a table (a spreadsheet), as
+    opposed to the cells of list rows: ({cell id: name or None}, ids to leave
+    out). A kept cell is named by its place, "B3: text" or "B3 (empty)": the
+    column's own letter where the table says it, else its position among the
+    columns on screen, and its position among the rows on screen. Empty cells
+    are kept only next to what is filled in, so a blank sheet costs two lines
+    and not hundreds; from any cell the keyboard reaches the rest."""
+    tables = {}   # type: Dict[Any, List[Dict[str, Any]]]
+    direct = set()
+    for el in els:
+        if el.get("role") != "AXCell":
+            continue
+        f = el.get("frame")
+        if not f or len(f) < 4 or f[2] <= 0 or f[3] <= 0:
+            continue
+        anc, hops = by_id.get(el.get("parent")), 0
+        while anc is not None and anc.get("role") != "AXTable" and hops < 3:
+            anc, hops = by_id.get(anc.get("parent")), hops + 1
+        if anc is None or anc.get("role") != "AXTable":
+            continue
+        tables.setdefault(anc.get("id"), []).append(el)
+        if hops == 0:
+            direct.add(anc.get("id"))
+    names, skip = {}, set()   # type: Dict[Any, Optional[str]], set
+    for tid, cells in tables.items():
+        if tid not in direct:
+            continue      # rows of cells: the rows already say it
+        xs = _cluster([c["frame"][0] for c in cells])
+        ys = _cluster([c["frame"][1] for c in cells])
+        letters = {}
+        for el in els:
+            if el.get("role") in ("AXColumn", "AXRow") and el.get("parent") == tid:
+                skip.add(el.get("id"))
+                t = (el.get("title") or "").strip()
+                f = el.get("frame")
+                if el.get("role") == "AXColumn" and f and len(f) >= 4 and 1 <= len(t) <= 2 and t.isalpha() and t.isupper():
+                    letters[_slot(f[0], xs)] = t
+        placed = []
+        for c in cells:
+            col, row = _slot(c["frame"][0], xs), _slot(c["frame"][1], ys)
+            text = label_of(c) or (value_of(c) or "")
+            placed.append((row, col, c, one_line(text, 80)))
+        filled = [(r, k) for r, k, _, t in placed if t]
+        last_r = max([r for r, _ in filled] or [-1])
+        last_c = max([k for _, k in filled] or [-1])
+        kept = 0
+        for row, col, c, text in sorted(placed, key=lambda t: (0 if t[3] else 1, t[0], t[1])):
+            near = row <= last_r + GRID_EMPTY_ROWS and col <= max(last_c, 0) + (GRID_EMPTY_COLS if last_c >= 0 else 0)
+            if not (text or near or c.get("focused") or c.get("selected")) or kept >= GRID_CELLS_MAX:
+                names[c.get("id")] = None
+                continue
+            kept += 1
+            place = "%s%d" % (letters.get(col) or _col_name(col), row + 1)
+            names[c.get("id")] = "%s: %s" % (place, text) if text else "%s (empty)" % place
+    return names, skip
+
+
 def build_candidates(snapshot: Dict[str, Any], cap: int = 120) -> List[Candidate]:
     """The numbered list the planner chooses from: controls with a name, rows
     and cells named by their text, text fields, and free-standing readable
@@ -204,9 +291,17 @@ def build_candidates(snapshot: Dict[str, Any], cap: int = 120) -> List[Candidate
     used = set()   # text consumed as the name of an element above it
     picked = []    # (order, el, label)
     kept_ids = set()
+    grid, grid_skip = grid_cells(els, by_id)
     for order, el in enumerate(els):
         f = el.get("frame")
         if not f or len(f) < 4 or f[2] <= 0 or f[3] <= 0:
+            continue
+        if el.get("id") in grid_skip:
+            continue      # a spreadsheet's column and row holders: its cells say where they are
+        if el.get("id") in grid:
+            if grid[el.get("id")]:
+                picked.append((order, el, grid[el.get("id")]))
+                kept_ids.add(el.get("id"))
             continue
         role = el.get("role") or "AXUnknown"
         if role in ("AXWindow", "AXApplication", "AXMenuBar", "AXScrollBar", "AXValueIndicator"):
@@ -288,6 +383,37 @@ def build_candidates(snapshot: Dict[str, Any], cap: int = 120) -> List[Candidate
         main_area = max(areas, key=lambda e: (1 if e.get("focused") else 0, e["frame"][2] * e["frame"][3]))
     return [Candidate(i + 1, el, label=label, long_value=(el is main_area))
             for i, (order, el, label) in enumerate(uniq)]
+
+
+FOLD_MIN = 6
+
+
+def fold_runs(cands) -> Dict[int, Optional[str]]:
+    """Positions in the list to leave out of the printed look, each mapped to
+    the one line that stands for its run (or None). A run is six or more
+    neighbours of one role whose names differ only in a number ("Row 1
+    reference tab" to "Row 22 reference tab"): the first two and the last are
+    printed, the rest become one line. Their numbers stay valid."""
+    out = {}   # type: Dict[int, Optional[str]]
+
+    def shape(c):
+        if not c.label or c.value or c.focused or c.selected or not c.enabled or c.role == "AXCell":
+            return None
+        if not re.search(r"\d", c.label):
+            return None
+        return (c.role, re.sub(r"\d+", "#", c.label))
+    i, n = 0, len(cands)
+    while i < n:
+        sh = shape(cands[i])
+        j = i + 1
+        while sh is not None and j < n and shape(cands[j]) == sh:
+            j += 1
+        if sh is not None and j - i >= FOLD_MIN:
+            for k in range(i + 2, j - 1):
+                out[k] = None
+            out[i + 2] = "  ... %d to %d continue the same way, in order" % (cands[i + 2].idx, cands[j - 2].idx)
+        i = j if j > i + 1 else i + 1
+    return out
 
 
 class Frame(object):
@@ -414,7 +540,12 @@ class Observation(object):
         lines.append("Elements (number role \"name\" =value flags%s):"
                      % (" @x,y in 0-1000 screenshot coords" if fr is not None else ""))
         reading = READING_BUDGET
-        for c in self.candidates:
+        folded = fold_runs(self.candidates)
+        for pos, c in enumerate(self.candidates):
+            if pos in folded:
+                if folded[pos]:
+                    lines.append(folded[pos])
+                continue
             s = "%d %s" % (c.idx, short_role(c.role))
             if c.label:
                 room = 110 if c.role in ROW_ROLES else LABEL_MAX

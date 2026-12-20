@@ -26,6 +26,7 @@ ask "question"       you need something only the user can supply
 
 Rules:
 - N must come from the CURRENT element list. Text goes in double quotes, with \\n for a new line.
+- In a spreadsheet or table, cells are listed by place: cell "B3: text", cell "A6 (empty)". Click a cell, then type; inside type, \\t moves to the next cell and \\n to the start of the next row, so one type can fill a whole block. Cells not listed are reached the same way or with the arrow keys.
 - When an element has a name, use the name: press "7", click "notes.txt" cmd. Numbers change whenever the screen changes; names do not, and a named element may be one that only appears after an earlier command of the same reply. Use the number when it has no name or several share one.
 - Something you need that has no entry in the element list (part of a drawing or canvas, a picture, a control with no name) can still be clicked by describing it in quotes: click "the red record button". It is then looked for on the screen itself, which is slower, so use it only when the list has nothing.
 - End a command with " !high" if it sends or posts, deletes permanently, pays or orders, grants a permission, runs a shell command or enters credentials, and with " !medium" if it moves to trash, overwrites another file, discards or quits. The user reviews those. Saving the document you are working on (key cmd+s) needs no mark.

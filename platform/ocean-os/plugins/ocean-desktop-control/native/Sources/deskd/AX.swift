@@ -66,6 +66,53 @@ enum AX {
         AXUIElementSetMessagingTimeout(systemWide, messagingTimeout)
     }
 
+    // Many apps build their full accessibility tree only once an assistive
+    // client asks for it, the way VoiceOver does: the iWork canvas (table
+    // cells, shapes), Chromium and Electron pages. Without the ask a look at
+    // such an app shows its toolbar and nothing of its content. Asked once per
+    // app, left alone where it is already on, and withdrawn when the helper
+    // exits. The set calls can answer with an error and still take effect, so
+    // their result is not read.
+    private static let fullTreeLock = NSLock()
+    private static var fullTreePids: Set<pid_t> = []
+    static let fullTreeAttrs = ["AXEnhancedUserInterface", "AXManualAccessibility"]
+
+    /// True when this call asked (the tree may need a moment to appear).
+    static func askForFullTree(_ pid: pid_t) -> Bool {
+        if pid == getpid() { return false }
+        fullTreeLock.lock()
+        let seen = fullTreePids.contains(pid)
+        if !seen { fullTreePids.insert(pid) }
+        fullTreeLock.unlock()
+        if seen { return false }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, messagingTimeout)
+        var asked = false
+        for name in fullTreeAttrs {
+            if let on = attr(app, name) as? Bool, on { continue }      // someone else's: not ours to undo
+            _ = AXUIElementSetAttributeValue(app, name as CFString, kCFBooleanTrue)
+            asked = true
+        }
+        if !asked {
+            fullTreeLock.lock(); fullTreePids.remove(pid); fullTreeLock.unlock()
+        }
+        return asked
+    }
+
+    static func withdrawFullTrees() {
+        fullTreeLock.lock()
+        let pids = fullTreePids
+        fullTreePids.removeAll()
+        fullTreeLock.unlock()
+        for pid in pids {
+            let app = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(app, 0.2)
+            for name in fullTreeAttrs {
+                _ = AXUIElementSetAttributeValue(app, name as CFString, kCFBooleanFalse)
+            }
+        }
+    }
+
     static let attrs: [String] = [
         kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXValueAttribute,
         kAXDescriptionAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXEnabledAttribute,
@@ -428,6 +475,10 @@ enum AX {
             return res
         }
 
+        if scope != "menu_bar", (try p.bool("full_tree") ?? true), askForFullTree(appPid) {
+            res["full_tree_asked"] = true
+            usleep(250_000)     // the app builds the tree after the ask; the next look has all of it
+        }
         let w = Walk()
         let done = DispatchSemaphore(value: 0)
         let th = Thread {

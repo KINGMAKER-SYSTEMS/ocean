@@ -250,6 +250,86 @@ if __name__ == "__main__":
     unittest.main()
 
 
+def g(i, role, title=None, value=None, parent=None, frame=None, actions=("AXPress",)):
+    """An element with its own frame and parent, for laying out a table."""
+    e = {"id": "e%d" % i, "role": role, "frame": list(frame or [0, 0, 10, 10]), "actions": list(actions), "enabled": True}
+    if title:
+        e["title"] = title
+    if value is not None:
+        e["value"] = value
+    if parent is not None:
+        e["parent"] = "e%d" % parent
+    return e
+
+
+class TableGrid(unittest.TestCase):
+    """A spreadsheet's cells are named by their place, a blank sheet stays
+    short, and a list's rows of cells are left as they were."""
+
+    def sheet(self, rows, cols, data):
+        return self._sheet(rows, cols, data)
+
+    @staticmethod
+    def _sheet(rows, cols, data):
+        els = [g(1, "AXTable", title="Table 1, %d rows, %d columns" % (rows, cols), frame=[100, 100, cols * 50, rows * 20])]
+        n = 2
+        for c in range(cols):
+            els.append(g(n, "AXColumn", title=chr(65 + c), parent=1, frame=[100 + c * 50, 100, 50, rows * 20])); n += 1
+        for r in range(rows):
+            for c in range(cols):
+                els.append(g(n, "AXCell", title=data.get((r, c), ""), parent=1,
+                              frame=[100 + c * 50, 100 + r * 20, 50, 20], actions=("AXPress",))); n += 1
+        for r in range(rows):
+            els.append(g(n, "AXMenuButton", title="Row %d reference tab" % (r + 1), frame=[80, 100 + r * 20, 20, 20])); n += 1
+        return els
+
+    def names(self, els):
+        from pilot.observe import build_candidates
+        return [c.label for c in build_candidates({"elements": els}, 120) if c.role == "AXCell"]
+
+    def test_cells_are_named_by_column_letter_and_row(self):
+        got = self.names(self.sheet(6, 3, {(0, 0): "Month", (0, 1): "Sales", (1, 0): "Jan", (1, 1): "120"}))
+        self.assertIn("A1: Month", got)
+        self.assertIn("B2: 120", got)
+        self.assertIn("A3 (empty)", got)          # the row under the figures, where a total goes
+        self.assertIn("C1 (empty)", got)          # the next free column
+        self.assertNotIn("A6 (empty)", got)       # far from anything filled in
+        self.assertNotIn("C6 (empty)", got)
+
+    def test_a_blank_sheet_costs_two_lines(self):
+        got = self.names(self.sheet(22, 7, {}))
+        self.assertEqual(got, ["A1 (empty)", "A2 (empty)"])
+
+    def test_the_column_and_row_holders_are_left_out(self):
+        from pilot.observe import build_candidates
+        roles = [c.role for c in build_candidates({"elements": self.sheet(4, 2, {(0, 0): "x"})}, 120)]
+        self.assertNotIn("AXColumn", roles)
+
+    def test_rows_of_cells_in_a_list_are_unchanged(self):
+        from pilot.observe import build_candidates
+        els = [g(1, "AXTable", title="Files", frame=[0, 0, 400, 200]),
+               g(2, "AXRow", parent=1, frame=[0, 0, 400, 20], actions=("AXPress",)),
+               g(3, "AXCell", parent=2, frame=[0, 0, 200, 20]),
+               g(4, "AXStaticText", value="report.pdf", parent=3, frame=[0, 0, 200, 20], actions=()),
+               g(5, "AXCell", parent=2, frame=[200, 0, 200, 20]),
+               g(6, "AXStaticText", value="12 KB", parent=5, frame=[200, 0, 200, 20], actions=())]
+        cands = build_candidates({"elements": els}, 120)
+        self.assertEqual([c.role for c in cands if c.role in ("AXRow", "AXCell")], ["AXRow"])
+        self.assertIn("report.pdf", cands[[c.role for c in cands].index("AXRow")].label)
+
+    def test_a_long_run_of_numbered_lookalikes_is_folded(self):
+        from pilot.observe import Observation, build_candidates
+        ob = Observation()
+        ob.app, ob.window, ob.behind = {"name": "Numbers"}, {"title": "Untitled"}, None
+        ob.candidates = build_candidates({"elements": self.sheet(22, 2, {(0, 0): "Month"})}, 120)
+        text = ob.to_text([], False)
+        self.assertIn('"Row 1 reference tab"', text)
+        self.assertIn('"Row 22 reference tab"', text)
+        self.assertNotIn('"Row 9 reference tab"', text)
+        self.assertIn("continue the same way", text)
+        self.assertIn('cell "A1: Month"', text)
+
+
 class ReadingTheScreen(unittest.TestCase):
     """Text on the screen is there to be read: a sentence is shown whole,
     within a budget, and what a page says is kept when the window changes."""

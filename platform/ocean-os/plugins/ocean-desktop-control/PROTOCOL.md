@@ -130,13 +130,20 @@ These hold no matter what a client asks. A client cannot switch them off.
 - `ax_snapshot {scope?: "focused_window"|"frontmost_app"|"menu_bar"|"all",
   max_nodes?: int (default 400, at most 5000), max_depth?: int (default 30, at
   most 100), interactive_only?: bool, pid?: int, budget_ms?: number (default
-  2500, clamped to [200, 8000])}` →
+  2500, clamped to [200, 8000]), full_tree?: bool (default true)}` →
   `{snapshot_id, app: {name, bundle_id, pid}, window: {title, frame,
   document?} | null, elements: [{id, parent, role, subrole, title, value,
   description, placeholder, frame: [x,y,w,h], enabled, focused, selected,
   selection?, actions: [..], secure, path?, keyboard_field?, styles?,
   styles_more?}], truncated, ms, timed_out?, unresponsive?,
-  blocked_in?, blocked_ms?, system_prompt: {owner} | null}`. `selection` is the
+  blocked_in?, blocked_ms?, full_tree_asked?, system_prompt: {owner} | null}`.
+  With `full_tree` (the default) the helper asks the app, once, for its full
+  accessibility tree, as VoiceOver does (`AXEnhancedUserInterface` and
+  `AXManualAccessibility` on the app element). The iWork canvas and Chromium
+  or Electron pages expose their content only after that ask. It is skipped
+  where already on, is not persistent, and is withdrawn when the helper exits.
+  `full_tree_asked` marks the look that asked; the content can take a moment
+  to appear. `selection` is the
   text selected in the focused text field or text area (first 200
   characters), never for a secure field; absent when nothing is selected.
   - Text formatting. An `AXTextArea` with a non-empty, non-secure value
