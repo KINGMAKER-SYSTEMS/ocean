@@ -5710,13 +5710,21 @@ pub(super) async fn spawn_scheduled_room_agent_turn(
     turn_permit: tokio::sync::OwnedSemaphorePermit,
     agent: RoomParticipant,
 ) -> Result<(), &'static str> {
+    // A federated bound agent replies through the outbox, like any federated
+    // turn, rather than writing an unconfirmed local transcript row.
+    let federated = with_rooms(state, |store| {
+        store
+            .room_access(room)
+            .map(|access| access.state != RoomAccessState::Local)
+    })
+    .map_err(|_| "room_access_unavailable")?;
     spawn_room_agent_turn(
         state.clone(),
         admission,
         turn_permit,
         agent,
         SCHEDULED_TURN_SEQ,
-        None,
+        federated.then(|| agent_member_id.to_string()),
         Uuid::new_v4(),
         None,
         Some(RoomTurnFootprint {
@@ -5789,19 +5797,38 @@ pub(super) fn validate_agent_schedule(schedule: &RoomAgentSchedule) -> Result<()
     Ok(())
 }
 
-/// The room's agent participant `agent_id`, or a typed error response.
-fn room_agent_or_error(
+/// Run `op` on the room store only when `agent_id` is a locally runnable agent
+/// of the room, in the same store lock as the membership proof, so a revoked
+/// or foreign member cannot mutate settings after losing eligibility.
+///
+/// A federated room's local roster holds only the credential-owning human, so
+/// its agents resolve through room access instead.
+fn room_agent_scoped<T>(
     state: &AppState,
     key: &RoomKey,
     agent_id: &str,
-) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    op: impl FnOnce(&mut ocean_store::SqliteRoomStore) -> Result<T, ocean_store::RoomStoreError>,
+) -> Result<T, (StatusCode, Json<serde_json::Value>)> {
     // Roster only (`room_participants` checks openness itself): this guard
-    // runs on every per-room agent settings read and write, and only ever
-    // looked at the participant list of a record `get` filled with a thousand
-    // transcript rows.
-    match with_rooms(state, |store| store.room_participants(key)) {
-        Ok(roster) if resolve_agent_participant(&roster, agent_id).is_some() => Ok(()),
-        Ok(_) => Err((
+    // runs on every per-room agent settings read and write.
+    let resolved = with_rooms(
+        state,
+        |store| -> Result<Option<T>, ocean_store::RoomStoreError> {
+            let roster = store.room_participants(key)?;
+            let owned = if store.room_access(key)?.state == RoomAccessState::Local {
+                resolve_agent_participant(&roster, agent_id).is_some()
+            } else {
+                room_agent_authority::federated_owned_agent_member(store, key, agent_id)?
+            };
+            if !owned {
+                return Ok(None);
+            }
+            op(store).map(Some)
+        },
+    );
+    match resolved {
+        Ok(Some(value)) => Ok(value),
+        Ok(None) => Err((
             StatusCode::NOT_FOUND,
             Json(json!({ "ok": false, "error": "agent_not_in_room" })),
         )),
@@ -5819,15 +5846,14 @@ pub(super) async fn room_agent_settings_get(
     Path((key, agent_id)): Path<(String, String)>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let key = RoomKey::new(key.trim());
-    if let Err(resp) = room_agent_or_error(&state, &key, &agent_id) {
-        return resp;
-    }
-    match with_rooms(&state, |store| store.room_agent_settings(&key, &agent_id)) {
+    match room_agent_scoped(&state, &key, &agent_id, |store| {
+        store.room_agent_settings(&key, &agent_id)
+    }) {
         Ok(settings) => (
             StatusCode::OK,
             Json(json!({ "ok": true, "settings": settings })),
         ),
-        Err(e) => room_store_error_response(e),
+        Err(resp) => resp,
     }
 }
 
@@ -5859,17 +5885,14 @@ pub(super) async fn room_agent_settings_put(
         }
     };
     let key = RoomKey::new(key.trim());
-    if let Err(resp) = room_agent_or_error(&state, &key, &agent_id) {
-        return resp;
-    }
-    match with_rooms(&state, |store| {
+    match room_agent_scoped(&state, &key, &agent_id, |store| {
         store.put_room_agent_settings(&key, &agent_id, &settings)
     }) {
         Ok(()) => (
             StatusCode::OK,
             Json(json!({ "ok": true, "settings": settings })),
         ),
-        Err(e) => room_store_error_response(e),
+        Err(resp) => resp,
     }
 }
 
@@ -6873,6 +6896,179 @@ mod tests {
             derived_presence: Some(ocean_core::MemberPresence::Unavailable),
             local_binding_available: None,
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn federated_room_agent_settings_resolve_owned_bound_agents() {
+        let _env = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _restore = crate::tests::TestEnvRestore::capture(&[
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_MODEL",
+            "OCEAN_YOLO",
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let state = fake_convene_state(&tmp);
+        let key = RoomKey::new(format!("settings-federated-{}", Uuid::new_v4()));
+        let human = "11111111-1111-4111-8111-111111111111";
+        let other_human = "22222222-2222-4222-8222-222222222222";
+        let agent = "33333333-3333-4333-8333-333333333333";
+        let remote_agent = "44444444-4444-4444-8444-444444444444";
+        let foreign_agent = "55555555-5555-4555-8555-555555555555";
+        let mut local_human = dispatch_human_projection(human);
+        local_human.role_in_room = ocean_core::FederatedRoomRole::Owner;
+        let mut remote = dispatch_agent_projection(remote_agent, human, "remote-agent");
+        remote.local_binding_available = Some(false);
+        let foreign = dispatch_agent_projection(foreign_agent, other_human, "foreign-agent");
+        with_rooms(&state, |store| {
+            store.create(key.clone(), "Settings", None, Utc::now())?;
+            store.install_room_credential(&key, "private-bearer", human)?;
+            store.bind_room_agent(&key, agent, "bound-agent", "private-key")?;
+            store.update_room_access_safe(
+                &key,
+                Some(RoomAccessState::Live),
+                Some(&[
+                    local_human,
+                    dispatch_agent_projection(agent, human, "bound-agent"),
+                    remote,
+                    foreign,
+                    dispatch_human_projection(other_human),
+                ]),
+                None,
+            )?;
+            Ok::<_, ocean_store::RoomStoreError>(())
+        })
+        .unwrap();
+
+        let mut operator_headers = HeaderMap::new();
+        operator_headers.insert(
+            crate::room_operator::OPERATOR_HEADER,
+            "test-room-operator".parse().unwrap(),
+        );
+        let path = |agent: &str| Path((key.as_str().to_string(), agent.to_string()));
+        let error_of =
+            |body: &serde_json::Value| body["error"].as_str().unwrap_or_default().to_string();
+
+        // The bound, locally runnable agent resolves from room_access.members.
+        let (status, Json(body)) = room_agent_settings_get(State(state.clone()), path(agent)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, Json(body)) = room_agent_settings_put(
+            State(state.clone()),
+            path(agent),
+            operator_headers.clone(),
+            Ok(Json(
+                serde_json::from_value(json!({
+                    "schedule": { "every_minutes": 60, "daily_cap": 4 }
+                }))
+                .unwrap(),
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, Json(body)) = room_agent_settings_get(State(state.clone()), path(agent)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["settings"]["schedule"]["every_minutes"], 60);
+        assert_eq!(body["settings"]["schedule"]["daily_cap"], 4);
+
+        // Remote agents, human members, other owners' agents and unknown ids stay 404.
+        for id in [
+            remote_agent,
+            human,
+            other_human,
+            foreign_agent,
+            "66666666-6666-4666-8666-666666666666",
+        ] {
+            let (status, Json(body)) =
+                room_agent_settings_get(State(state.clone()), path(id)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{id}: {body}");
+            assert_eq!(error_of(&body), "agent_not_in_room", "{id}");
+            let (status, Json(body)) = room_agent_settings_put(
+                State(state.clone()),
+                path(id),
+                operator_headers.clone(),
+                Ok(Json(
+                    serde_json::from_value(json!({ "model": "fake-ok" })).unwrap(),
+                )),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{id}: {body}");
+            assert_eq!(error_of(&body), "agent_not_in_room", "{id}");
+        }
+
+        // An unknown room is still room_not_found.
+        let missing = Path(("settings-missing-room".to_string(), agent.to_string()));
+        let (status, Json(body)) = room_agent_settings_get(State(state.clone()), missing).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(error_of(&body), "room_not_found");
+
+        // A due wake resolves the same bound agent by its local binding name,
+        // and no other member of the room.
+        let (name, participant) =
+            crate::room_agent_schedule::resolve_wake_agent(&state, &key, agent)
+                .expect("bound agent wakes");
+        assert_eq!(name, "bound-agent");
+        assert_eq!(participant.id, agent);
+        for id in [remote_agent, foreign_agent, human] {
+            assert!(
+                crate::room_agent_schedule::resolve_wake_agent(&state, &key, id).is_none(),
+                "{id}"
+            );
+        }
+
+        // Eligibility gates reads and writes: a revoked or connecting room, and a
+        // credential human who is no longer a Member, refuse the bound agent.
+        let members =
+            with_rooms(&state, |store| store.room_access(&key).map(|a| a.members)).unwrap();
+        let mut without_human = members.clone();
+        without_human.retain(|member| member.member_id != human);
+        let mut reclassified = members.clone();
+        for member in reclassified
+            .iter_mut()
+            .filter(|member| member.member_id == human)
+        {
+            member.actor_type = ocean_core::FederatedActorType::Agent;
+        }
+        let refused = [
+            (RoomAccessState::Revoked, members.clone()),
+            (RoomAccessState::Connecting, members.clone()),
+            (RoomAccessState::Live, without_human),
+            (RoomAccessState::Live, reclassified),
+        ];
+        for (access_state, case_members) in refused {
+            with_rooms(&state, |store| {
+                store.update_room_access_safe(
+                    &key,
+                    Some(access_state),
+                    Some(case_members.as_slice()),
+                    None,
+                )
+            })
+            .unwrap();
+            let (status, Json(body)) =
+                room_agent_settings_get(State(state.clone()), path(agent)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+            assert_eq!(error_of(&body), "agent_not_in_room");
+            let (status, Json(body)) = room_agent_settings_put(
+                State(state.clone()),
+                path(agent),
+                operator_headers.clone(),
+                Ok(Json(
+                    serde_json::from_value(json!({
+                        "schedule": { "every_minutes": 30, "daily_cap": 2 }
+                    }))
+                    .unwrap(),
+                )),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+            assert_eq!(error_of(&body), "agent_not_in_room");
+        }
+
+        // A removed binding stops resolving even while the roster projection
+        // still reports it bound.
+        with_rooms(&state, |store| store.unbind_room_agent(&key, agent)).unwrap();
+        let (status, Json(body)) = room_agent_settings_get(State(state.clone()), path(agent)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(error_of(&body), "agent_not_in_room");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -9322,6 +9322,118 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
+    #[test]
+    fn only_single_component_writes_have_a_merge_target() {
+        let id = ComponentId::new("card");
+        for patch in [
+            SurfacePatch::UpsertComponent {
+                component: CanvasComponentPatch {
+                    id: id.clone(),
+                    kind: "note".into(),
+                    rect: None,
+                    z_index: None,
+                    content: Value::Null,
+                    metadata: Value::Null,
+                },
+            },
+            SurfacePatch::MoveComponent {
+                component_id: id.clone(),
+                x: 10.0,
+                y: 20.0,
+            },
+            SurfacePatch::ResizeComponent {
+                component_id: id.clone(),
+                width: 100.0,
+                height: 50.0,
+            },
+            SurfacePatch::DeleteComponent {
+                component_id: id.clone(),
+            },
+        ] {
+            assert_eq!(patch.target_component(), Some(&id), "{patch:?}");
+        }
+
+        let edge_id = EdgeId::new("link");
+        for patch in [
+            SurfacePatch::Connect {
+                edge: CanvasEdgePatch {
+                    id: edge_id.clone(),
+                    from: Endpoint {
+                        component_id: id.clone(),
+                        port: None,
+                    },
+                    to: Endpoint {
+                        component_id: ComponentId::new("other"),
+                        port: None,
+                    },
+                    kind: None,
+                    label: None,
+                    metadata: Value::Null,
+                },
+            },
+            SurfacePatch::Disconnect { edge_id },
+            SurfacePatch::Focus {
+                target: FocusTarget::Component {
+                    component_id: id.clone(),
+                },
+            },
+            SurfacePatch::Select {
+                ids: vec![id.clone()],
+            },
+            SurfacePatch::SetViewport {
+                viewport: Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    zoom: 1.0,
+                },
+            },
+            SurfacePatch::Layout {
+                target: LayoutTarget::Component {
+                    component_id: id.clone(),
+                },
+                strategy: LayoutStrategy::Grid,
+            },
+            SurfacePatch::Group {
+                frame_id: ComponentId::new("frame"),
+                children: vec![id],
+            },
+        ] {
+            assert_eq!(patch.target_component(), None, "{patch:?}");
+        }
+    }
+
+    #[test]
+    fn actor_id_is_stable_and_uses_kind_with_optional_id() {
+        let actor = ActorRef {
+            kind: "agent".into(),
+            id: Some("a1".into()),
+            label: None,
+        };
+        let id = ActorId::from_actor(&actor);
+        assert_eq!(id.as_str(), "agent:a1");
+        assert_eq!(id, ActorId::from_actor(&actor.clone()));
+
+        let anonymous = ActorRef { id: None, ..actor };
+        assert_eq!(ActorId::from_actor(&anonymous).as_str(), "agent");
+    }
+
+    #[test]
+    fn max_rev_tracks_the_highest_revision_across_components() {
+        let mut state = CanvasMergeState::new();
+        let version = |rev| ComponentVersion::new(rev, ActorId::new("agent:a1"));
+        let a = ComponentId::new("a");
+        let b = ComponentId::new("b");
+        assert_eq!(state.max_rev(), 0);
+        state.merge(&b, version(2));
+        assert_eq!(state.max_rev(), 2);
+        state.merge(&a, version(5));
+        assert_eq!(state.max_rev(), 5);
+        state.merge(&b, version(3));
+        assert_eq!(state.max_rev(), 5);
+        state.merge(&a, version(1));
+        assert_eq!(state.max_rev(), 5);
+    }
+
     fn readiness_response(ready: bool) -> ModelsResponse {
         serde_json::from_value(json!({
             "routes": [{"id": "codex/model", "provider": "codex", "ready": ready}],
