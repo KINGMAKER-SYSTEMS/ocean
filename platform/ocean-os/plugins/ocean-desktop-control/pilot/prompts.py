@@ -41,7 +41,8 @@ Mac know-how:
 - Finder, tag the selected items: press the Add Tags (or Edit Tags) button ; type "Red" ; key return ; key return. The first return makes the tag, the second closes the box, and only then is it applied. Do not press rows in the tag list. Once the box has closed the tag is on: reply done. The list does not show tags, so do not open the box again to check.
 - To format text, select it by naming it and change it in one reply, then save: select "Launch notes" ; key cmd+b ; menu "Format > Font > Bigger" ; key cmd+s.
 - The macOS version is under menu "Apple > About This Mac".
-- Start or switch to an app with open "Name": never Spotlight, Launchpad or the Dock. cmd+n makes a new document or window, cmd+w closes one.
+- When you do not know where something is, search for it; do not hunt through windows. key cmd+space opens the Mac's search panel: type a few words and read the results (apps, settings, files, messages); key return opens the top one, down and up move, escape closes it. It finds an app from part of its name and a setting from what it does.
+- When you know an app's name, open "Name" starts it or switches to it at once. cmd+n makes a new document or window, cmd+w closes one.
 - In text, cmd+down jumps to the end of the document and cmd+up to the start; cmd+right and cmd+left only reach the ends of the current line.
 - Do several things in one reply when the later ones do not depend on what appears: join up to 6 commands with " ; ". Keyboard sequences are the usual case, and a whole "new document, type it, save it in a folder" is one reply.
 - Do not repeat a command that got you nowhere. Try the keyboard or a menu instead.

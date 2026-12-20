@@ -380,6 +380,12 @@ enum SelfTest {
               && !FocusPolicy.isTextRole(nil), "focus: which roles are text fields")
         check(FocusPolicy.addsKeyboardField(scope: "focused_window") && FocusPolicy.addsKeyboardField(scope: "frontmost_app")
               && !FocusPolicy.addsKeyboardField(scope: "menu_bar") && !FocusPolicy.addsKeyboardField(scope: "all"), "focus: scopes that add the keyboard field")
+        check(FocusPolicy.looksAtKeyboardApp(front: 10, keyboard: 20, own: 30, hasWindow: true)
+              && !FocusPolicy.looksAtKeyboardApp(front: 10, keyboard: 10, own: 30, hasWindow: true)
+              && !FocusPolicy.looksAtKeyboardApp(front: 10, keyboard: 30, own: 30, hasWindow: true)
+              && !FocusPolicy.looksAtKeyboardApp(front: 10, keyboard: 20, own: 30, hasWindow: false)
+              && !FocusPolicy.looksAtKeyboardApp(front: 10, keyboard: 0, own: 30, hasWindow: true),
+              "focus: a panel with the keyboard is looked at, the app in front and the helper itself are not")
         let doc = "Launch notes\nThe colour is final. Colour tokens next.\nLaunch review \u{1F680} soon"
         check(TextFind.ranges(of: "Launch notes", in: doc) == [NSRange(location: 0, length: 12)], "text: found once")
         check(TextFind.ranges(of: "Launch", in: doc).count == 2, "text: every exact match")

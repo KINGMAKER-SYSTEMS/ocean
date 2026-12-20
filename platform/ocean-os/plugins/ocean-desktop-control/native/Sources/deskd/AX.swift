@@ -357,6 +357,18 @@ enum AX {
     private static let stuckLock = NSLock()
     private static var stuckPids: [pid_t: Double] = [:]   // pid -> since (mono ms)
 
+    /// The app that has the keyboard when it is not the one in front and it
+    /// shows a window: a panel drawn over the frontmost app.
+    static func keyboardPanelPid(front: pid_t) -> pid_t? {
+        guard let fa = axElement(attr(systemWide, kAXFocusedApplicationAttribute)) else { return nil }
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(fa, &pid) == .success else { return nil }
+        if pid == front || pid == getpid() { return nil }
+        AXUIElementSetMessagingTimeout(fa, messagingTimeout)
+        let hasWindow = axElement(attr(fa, kAXFocusedWindowAttribute)) != nil
+        return FocusPolicy.looksAtKeyboardApp(front: Int(front), keyboard: Int(pid), own: Int(getpid()), hasWindow: hasWindow) ? pid : nil
+    }
+
     static func snapshot(_ p: Params) throws -> JSON {
         guard AXIsProcessTrusted() else { throw WireError("not_permitted", "Accessibility permission not granted") }
         let scope = try p.oneOf("scope", ["focused_window", "frontmost_app", "menu_bar", "all"], default: "focused_window") ?? "focused_window"
@@ -366,6 +378,7 @@ enum AX {
         let budgetMs = min(8000, max(200, try p.double("budget_ms") ?? 2500))
         let t0 = monoMs()
         var appPid: pid_t
+        var behind: JSON? = nil
         if let pidParam = try p.int("pid") {
             appPid = pid_t(pidParam)
         } else {
@@ -373,10 +386,18 @@ enum AX {
                 throw WireError("not_found", "no frontmost application")
             }
             appPid = front.processIdentifier
+            // A panel such as Spotlight takes the keyboard without becoming
+            // the frontmost app. What matters to whoever acts next is the
+            // panel, so that is what a look with no `pid` shows.
+            if FocusPolicy.addsKeyboardField(scope: scope), let kb = keyboardPanelPid(front: appPid) {
+                behind = appInfo(appPid)
+                appPid = kb
+            }
         }
         let client = Router.currentClient()
         let snapId = AXRegistry.shared.newSnapshot(client: client)
         var res: JSON = ["snapshot_id": snapId, "app": appInfo(appPid)]
+        if let b = behind { res["behind"] = b }
 
         // An earlier walk of this app is still blocked inside an AX call:
         // answer at once instead of stacking another blocked thread.

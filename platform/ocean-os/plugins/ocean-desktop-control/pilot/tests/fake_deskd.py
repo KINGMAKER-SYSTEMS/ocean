@@ -81,6 +81,8 @@ class Desktop(object):
         # toolbar field does), "dead" neither, "legacy" a helper that does not
         # say and does not move it.
         self.size = {"shown": False, "value": "12", "sel": False, "committed": None, "focus": "ax"}
+        self.search = None        # the system search panel: {"query", "all"} while open; it never becomes the front app
+        self.launched = []        # app names opened from the search panel
         self.renaming = None      # Files: {"name", "text", "all"} while an item's name is being edited in place
         self.folders = {}         # Files: folder name -> the items moved into it
         self.selection = None     # the text selected in the Editor's document
@@ -197,7 +199,35 @@ class Desktop(object):
         return {"Files": "Documents", "Editor": "Untitled" + (" - Edited" if self.editor_text and not self.saved else ""),
                 "Mail": "New Message", "Login": "Sign in", "Chat": "Messages", "Alert": ""}[app]
 
+    def search_hits(self):
+        q = (self.search or {}).get("query", "").strip().lower()
+        return [n for n in self.apps if q and q in n.lower()]
+
+    def search_snapshot(self):
+        self.snap_n += 1
+        self.ids = {}
+        els = [{"key": "search:field", "role": "AXTextField", "value": self.search["query"], "frame": [300.0, 200.0, 400.0, 30.0],
+                "enabled": True, "actions": [], "focused": True}]
+        for i, n in enumerate(self.search_hits()):
+            els.append({"key": "search:hit:" + n, "role": "AXStaticText", "value": n, "frame": [300.0, 240.0 + 30 * i, 400.0, 24.0],
+                        "enabled": True, "actions": []})
+        out = []
+        for i, e in enumerate(els):
+            eid = "s%d.e%d" % (self.snap_n, i)
+            self.ids[eid] = ("@search", e["key"])
+            d = {k: v for k, v in e.items() if k != "key"}
+            d["id"], d["parent"] = eid, None
+            out.append(d)
+        a = self.apps[self.front]
+        return {"snapshot_id": "s%d" % self.snap_n,
+                "app": {"name": "Search", "bundle_id": "com.example.search", "pid": 201},
+                "behind": {"name": self.front, "bundle_id": a["bundle_id"], "pid": a["pid"]},
+                "window": {"title": "Search", "frame": [280, 180, 440, 300]},
+                "elements": out, "truncated": False}
+
     def snapshot(self):
+        if self.search is not None:
+            return self.search_snapshot()
         self.snap_n += 1
         self.ids = {}
         out = []
@@ -235,6 +265,10 @@ class Desktop(object):
         if eid not in self.ids:
             raise Err("not_found", "no element %s in the current snapshot" % eid)
         app, key = self.ids[eid]
+        if app == "@search":
+            if self.search is None:
+                raise Err("not_found", "the search panel is closed")
+            return {"key": key, "role": "AXTextField" if key == "search:field" else "AXStaticText", "actions": []}
         if app != self.front:
             raise Err("not_found", "element belongs to a window that is gone")
         for e in self.elements(app):
@@ -314,6 +348,20 @@ class Desktop(object):
             self.focus = "rename"
 
     def key(self, combo):
+        if combo == "cmd+space":
+            self.search = None if self.search is not None else {"query": "", "all": False}
+            return
+        if self.search is not None:
+            if combo == "cmd+a":
+                self.search["all"] = True
+            elif combo == "escape":
+                self.search = None
+            elif combo in ("return", "enter"):
+                hits, self.search = self.search_hits(), None
+                if hits:
+                    self.front = hits[0]
+                    self.launched.append(hits[0])
+            return
         if self.front == "Files" and self.renaming is not None:
             if combo == "cmd+a":
                 self.renaming["all"] = True
@@ -403,6 +451,11 @@ class Desktop(object):
             raise Err("bad_request", "element does not take a value")
 
     def type_text(self, text):
+        if self.search is not None:
+            s = self.search
+            s["query"] = text if s.pop("all", False) else s["query"] + text
+            s["all"] = False
+            return
         f = self.focus
         if self.front == "Files":
             r = self.renaming
@@ -484,6 +537,7 @@ class Desktop(object):
                 "menu_pressed": self.menu_pressed, "size": self.size,
                 "selection": self.selection, "bold": self.bold,
                 "folders": self.folders, "renaming": self.renaming,
+                "search": self.search, "launched": self.launched,
                 "login": {"user": self.login["user"], "signed_in": self.login["signed_in"],
                           "password_set": bool(self.login["password"])},
                 "chat": self.chat, "erased": self.erased,

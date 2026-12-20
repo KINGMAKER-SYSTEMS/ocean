@@ -138,6 +138,13 @@ These hold no matter what a client asks. A client cannot switch them off.
   blocked_in?, blocked_ms?, system_prompt: {owner} | null}`. `selection` is the
   text selected in the focused text field or text area (first 200
   characters), never for a secure field; absent when nothing is selected.
+  - A panel that has the keyboard. Some panels (the system search panel is
+    one) take the keyboard without becoming the frontmost application. With
+    no `pid` and scope `focused_window` or `frontmost_app`, the helper asks
+    the system which application has the keyboard; if it is another
+    application, is not the helper itself and has a focused window, `app`
+    and the elements are that application's, and `behind: {name, bundle_id,
+    pid}` names the frontmost one. Without such a panel `behind` is absent.
   - Where the keyboard is. When the walk of a `focused_window` or
     `frontmost_app` scope emitted no focused text field, the helper asks the
     app for its focused element. A text field the walk already has is marked

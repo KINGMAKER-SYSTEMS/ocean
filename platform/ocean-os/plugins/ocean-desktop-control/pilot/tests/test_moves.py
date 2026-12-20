@@ -545,5 +545,50 @@ class Renaming(unittest.TestCase):
         self.assertIn("key return", note)
 
 
+class SearchPanel(unittest.TestCase):
+    """A system search panel takes the keyboard without becoming the app in
+    front. The pilot must see it, type into it and read its results."""
+
+    def tearDown(self):
+        h = getattr(self, "h", None)
+        if h is not None:
+            h.close()
+
+    def _run(self, replies, say="I need the program for writing a letter, find it for me"):
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            r = replies[min(n, len(replies)) - 1]
+            return chunks(r(body) if callable(r) else r)
+        self.h = h = Harness(rule)
+        h.fake("_fake.front", {"app": "Files"})
+        r = h.pilot.say(say)
+        return h, h.wait_done(r["task_id"], timeout=20)
+
+    def test_the_panel_is_what_the_planner_sees(self):
+        h, done = self._run(['key cmd+space', 'key escape', 'done "ok"'])
+        text = last_user_text(h.model.requests[1]["body"])
+        self.assertIn("Frontmost app: Search", text)
+        self.assertIn("a panel over Files", text)
+        self.assertIn("has the keyboard", text)
+        self.assertIn("Frontmost app: Files", last_user_text(h.model.requests[2]["body"]))
+
+    def test_search_read_the_results_then_open(self):
+        h, done = self._run(['key cmd+space', 'type "edit"', 'key return', 'done "ok"'])
+        self.assertTrue(done["ok"], done)
+        self.assertIn("=Editor", last_user_text(h.model.requests[2]["body"]))     # the result is on the list
+        self.assertEqual(h.world()["launched"], ["Editor"])
+        self.assertEqual(h.world()["front"], "Editor")
+
+    def test_the_whole_search_in_one_reply(self):
+        h, done = self._run(['key cmd+space ; type "edit" ; key return', 'done "ok"'])
+        self.assertTrue(done["ok"], done)
+        self.assertEqual(h.world()["launched"], ["Editor"])
+        self.assertEqual(len(h.model.requests), 2)
+
+    def test_typing_into_the_panels_field_by_number(self):
+        h, done = self._run(['key cmd+space', lambda b: 'type %d "mail" ; key return' % find(b, "", "textfield"), 'done "ok"'])
+        self.assertEqual(h.world()["launched"], ["Mail"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -203,6 +203,13 @@ returns.
   sent. Checked live in TextEdit: 17 ms, selection read back. A JSON
   action `{"do": "select", "target": N}` without text is still the click
   some planners mean by it.
+- **A panel that has the keyboard.** The system search panel (cmd+space)
+  takes the keyboard but the app behind it stays frontmost, so a look used
+  to show only that app and the planner typed blind. A look now shows the
+  panel (the helper reports the frontmost app as `behind`) and the list
+  says it is a panel over that app. Searching is the general answer to "I
+  do not know where it is": the planner is told to search, not to hunt,
+  and no app is special-cased.
 - **A name being edited in place.** After New Folder with Selection, or
   Return on a selected item, Finder puts the keyboard in a name field that
   is not part of the row; the list used to show no focused element, the

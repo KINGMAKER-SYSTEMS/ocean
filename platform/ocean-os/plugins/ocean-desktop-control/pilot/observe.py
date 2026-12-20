@@ -329,6 +329,7 @@ class Observation(object):
         self.truncated = False
         self.labelled = 0
         self.no_window = False
+        self.behind = None       # the app in front, when the look is of a panel that has the keyboard over it
         # {"text", "ids", "whole"} when the snapshot shows a sheet, dialog or
         # alert (see dialog_from_snapshot); None otherwise
         self.dialog = None       # type: Optional[Dict[str, Any]]
@@ -364,6 +365,9 @@ class Observation(object):
                 said: Optional[List[str]] = None) -> str:
         lines = []
         lines.append("Frontmost app: %s" % (one_line(self.app.get("name"), 100) or "?"))
+        if self.behind:
+            lines.append("This is a panel over %s and it has the keyboard: what you type goes here. key escape closes it."
+                         % (one_line(self.behind.get("name"), 100) or "the app in front"))
         if menus:
             lines.append("Menus: %s" % ", ".join(one_line(m, 40) for m in menus[:14]))
         if self.no_window:
@@ -569,6 +573,8 @@ def observe(client, mode: str, cap: int, sparse_threshold: int, want_image: bool
     snap = snap or {}
     ob.snapshot_id = snap.get("snapshot_id")
     ob.app = clean_app(snap.get("app"))
+    if isinstance(snap.get("behind"), dict):
+        ob.behind = clean_app(snap.get("behind"))
     ob.window = clean_window(snap.get("window"))
     ob.truncated = bool(snap.get("truncated"))
     ob.candidates = build_candidates(snap, cap)

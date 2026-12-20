@@ -475,6 +475,11 @@ enum FocusPolicy {
     static func addsKeyboardField(scope: String) -> Bool {
         return scope == "focused_window" || scope == "frontmost_app"
     }
+    /// Whether a look should be at the app that has the keyboard and not at
+    /// the one in front: another app, not this helper, showing a window.
+    static func looksAtKeyboardApp(front: Int, keyboard: Int, own: Int, hasWindow: Bool) -> Bool {
+        return keyboard > 0 && keyboard != front && keyboard != own && hasWindow
+    }
 }
 
 /// Finding named text in a field's value (pure). Ranges are in UTF-16 units,
