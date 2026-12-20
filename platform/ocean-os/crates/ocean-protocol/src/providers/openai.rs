@@ -934,6 +934,35 @@ fn resolve_api_key(
 /// Requests one model on a mesh peer may run at once: `OCEAN_MESH_PARALLEL`.
 pub const MESH_PARALLEL_ENV: &str = "OCEAN_MESH_PARALLEL";
 
+/// Requests one model on a same-machine server (`ollama`, `llama-cpp`) may run
+/// at once: `OCEAN_LOCAL_PARALLEL`, comma-separated `key=n` where a key is the
+/// server's base URL or `*`. Unset means 1.
+pub const LOCAL_PARALLEL_ENV: &str = "OCEAN_LOCAL_PARALLEL";
+
+/// Providers whose requests wait at a per-model gate in this process.
+///
+/// A one-slot local server sends nothing for a request queued behind another,
+/// so the stall timeout fires on the queued request, the retry re-queues it
+/// behind the same work, and the server still runs the abandoned copy. Under
+/// contention turns then fail with no reply while the server burns its slot
+/// on work nobody waits for (`tests/local_contention.rs`). Waiting here
+/// instead costs no server time and no stall window.
+fn gated_provider(provider: &str) -> bool {
+    matches!(provider, "mesh" | "ollama" | "llama-cpp")
+}
+
+/// How many requests the gate for `provider` at `base_url` admits at once.
+fn gate_capacity(provider: &str, base_url: &str) -> usize {
+    if provider == "mesh" {
+        let spec = std::env::var(MESH_PARALLEL_ENV).unwrap_or_default();
+        let peers = std::env::var("OCEAN_MESH_PEERS").unwrap_or_default();
+        mesh_parallel(&spec, &peers, base_url)
+    } else {
+        let spec = std::env::var(LOCAL_PARALLEL_ENV).unwrap_or_default();
+        mesh_parallel(&spec, "", base_url)
+    }
+}
+
 /// How many requests the peer at `base_url` takes per model at once.
 ///
 /// `spec` is `OCEAN_MESH_PARALLEL`: comma-separated `key=n`, where a key is a
@@ -979,7 +1008,11 @@ fn mesh_parallel(spec: &str, peers: &str, base_url: &str) -> usize {
 /// resource reservation. A request beyond what the server runs at once would
 /// only queue there, or make the server hold a second copy of its context, so
 /// requests from this daemon wait here instead, in arrival order.
-fn mesh_gate(base_url: &str, model: &str) -> std::sync::Arc<tokio::sync::Semaphore> {
+fn mesh_gate(
+    provider: &str,
+    base_url: &str,
+    model: &str,
+) -> std::sync::Arc<tokio::sync::Semaphore> {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, OnceLock, PoisonError};
     type Gates = Mutex<HashMap<(String, String), Arc<tokio::sync::Semaphore>>>;
@@ -994,10 +1027,8 @@ fn mesh_gate(base_url: &str, model: &str) -> std::sync::Arc<tokio::sync::Semapho
             model.to_string(),
         ))
         .or_insert_with(|| {
-            let spec = std::env::var(MESH_PARALLEL_ENV).unwrap_or_default();
-            let peers = std::env::var("OCEAN_MESH_PEERS").unwrap_or_default();
-            Arc::new(tokio::sync::Semaphore::new(mesh_parallel(
-                &spec, &peers, base_url,
+            Arc::new(tokio::sync::Semaphore::new(gate_capacity(
+                provider, base_url,
             )))
         })
         .clone()
@@ -1006,11 +1037,12 @@ fn mesh_gate(base_url: &str, model: &str) -> std::sync::Arc<tokio::sync::Semapho
 /// Wait for the mesh gate of `model` at `base_url`; `Err(Cancelled)` when the
 /// turn is cancelled while waiting.
 async fn acquire_mesh_gate(
+    provider: &str,
     base_url: &str,
     model: &str,
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<tokio::sync::OwnedSemaphorePermit> {
-    let acquire = mesh_gate(base_url, model).acquire_owned();
+    let acquire = mesh_gate(provider, base_url, model).acquire_owned();
     let permit = match cancel {
         Some(cancel) => tokio::select! {
             permit = acquire => permit,
@@ -1052,8 +1084,8 @@ impl Provider for OpenAiProvider {
         let cancel = options.cancel.clone();
         let extra_headers: BTreeMap<String, String> = options.headers.clone();
         // Held until the response stream ends or is dropped.
-        let mesh_permit = if model.provider == "mesh" {
-            Some(acquire_mesh_gate(&base_url, &model.id, cancel.as_ref()).await?)
+        let mesh_permit = if gated_provider(&model.provider) {
+            Some(acquire_mesh_gate(&model.provider, &base_url, &model.id, cancel.as_ref()).await?)
         } else {
             None
         };
@@ -3401,9 +3433,13 @@ mod tests {
             messages: vec![Message::user_text("hello")],
             ..Default::default()
         };
+        let options = StreamOptions {
+            api_key: Some("fixture-key".into()),
+            ..Default::default()
+        };
         let turn = || async {
             let mut stream = OpenAiProvider::new()
-                .stream(&model, &context, &StreamOptions::default())
+                .stream(&model, &context, &options)
                 .await
                 .unwrap();
             let mut done = false;
@@ -3429,9 +3465,31 @@ mod tests {
         // The same server without the gate sees both at once, so the count
         // above is the gate's doing, not the stub's.
         assert_eq!(
-            concurrent_requests_seen("ollama", "qwen-gate-test:27b").await,
+            concurrent_requests_seen("openai-compatible", "qwen-gate-test:27b").await,
             2
         );
+    }
+
+    #[tokio::test]
+    async fn a_same_machine_local_model_gets_one_request_at_a_time() {
+        for provider in ["ollama", "llama-cpp"] {
+            assert_eq!(
+                concurrent_requests_seen(provider, "local-gate-test:8b").await,
+                1,
+                "{provider}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_batching_local_server_can_take_several_requests_per_model() {
+        let url = "http://127.0.0.1:8080/v1";
+        assert_eq!(mesh_parallel("", "", url), 1);
+        assert_eq!(mesh_parallel("http://127.0.0.1:8080/v1/=4", "", url), 4);
+        assert_eq!(mesh_parallel("*=2", "", url), 2);
+        assert_eq!(mesh_parallel("http://127.0.0.1:11434/v1=4", "", url), 1);
+        assert!(gated_provider("ollama") && gated_provider("llama-cpp") && gated_provider("mesh"));
+        assert!(!gated_provider("openai-compatible") && !gated_provider("openai"));
     }
 
     #[test]
@@ -3459,22 +3517,26 @@ mod tests {
     #[tokio::test]
     async fn the_mesh_gate_is_per_model_and_released_when_a_turn_is_cancelled() {
         let base = "http://mesh-gate-test.invalid/v1";
-        let held = acquire_mesh_gate(base, "model-a", None).await.unwrap();
+        let held = acquire_mesh_gate("mesh", base, "model-a", None)
+            .await
+            .unwrap();
         // Another model on the same peer is not blocked.
-        let other = acquire_mesh_gate(base, "model-b", None).await.unwrap();
+        let other = acquire_mesh_gate("mesh", base, "model-b", None)
+            .await
+            .unwrap();
         drop(other);
         // A waiting turn that is cancelled gives up instead of waiting forever.
         let cancel = tokio_util::sync::CancellationToken::new();
         cancel.cancel();
         assert!(matches!(
-            acquire_mesh_gate(base, "model-a", Some(&cancel)).await,
+            acquire_mesh_gate("mesh", base, "model-a", Some(&cancel)).await,
             Err(Error::Cancelled)
         ));
         // Releasing the held permit admits the next request.
         drop(held);
         let next = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            acquire_mesh_gate(base, "model-a", None),
+            acquire_mesh_gate("mesh", base, "model-a", None),
         )
         .await;
         assert!(matches!(next, Ok(Ok(_))));

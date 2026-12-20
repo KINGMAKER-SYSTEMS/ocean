@@ -19,6 +19,15 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   before `Done`/`Error` as a dropped stream. Verify with
   `cargo test -p ocean-protocol hub`.
 
+- `providers/openai.rs` holds a per-process, per-model request gate for
+  `mesh`, `ollama` and `llama-cpp` routes (`OCEAN_MESH_PARALLEL`,
+  `OCEAN_LOCAL_PARALLEL`; unset means 1). Waiting at the gate spends no
+  stall window and no server time. `tests/local_contention.rs` drives
+  concurrent turns at a one-slot stub server and fails if any turn goes
+  without a reply or a queued request is sent twice. Verify with
+  `cargo test -p ocean-protocol --test local_contention` and
+  `cargo test -p ocean-protocol gate`.
+
 - `readiness.rs` classifies only observed real-turn failures and completed
   success through the optional `StreamOptions` observer; it never probes or
   owns provider persistence.

@@ -115,6 +115,14 @@ model waits on this daemon until the first request ends. A batching server
 peer, for example `OCEAN_MESH_PARALLEL=studio-fast=8`. Without it, a chat waits
 behind every long agent turn already using that model. Leave Ollama peers at 1.
 
+Local servers on this machine (`ollama`, `llama-cpp`) are gated the same way:
+one request per model at a time unless `OCEAN_LOCAL_PARALLEL` names the base URL
+or `*`, for example `OCEAN_LOCAL_PARALLEL=http://127.0.0.1:8080/v1=4` for a
+llama.cpp server started with four slots. Without the gate, a request queued
+behind another on a one-slot server receives no bytes, trips the stall timeout,
+and is re-sent while the server still runs the abandoned copy. The gate is per
+daemon process: several daemons sharing one server still queue at the server.
+
 Add a backup login in either of these ways:
 
 - Sign in through the daemon with an account label:
