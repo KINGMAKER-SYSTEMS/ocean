@@ -389,6 +389,87 @@ class TableGrid(unittest.TestCase):
             self.assertEqual((cl.sent[0][1]["x"], cl.sent[0][1]["y"]), (125.0, 130.0))    # the middle of A2
         self.assertEqual(cl.sent[1][1]["text"], "Jan\t120\nFeb\t95")
 
+    def _ob(self, elements):
+        from pilot.observe import Observation, build_candidates, Frame
+        ob = Observation()
+        ob.app, ob.window, ob.behind = {"name": "Numbers", "pid": 7}, {"title": "Untitled"}, None
+        ob.candidates = build_candidates({"elements": elements}, 120, ob.extra)
+        ob.by_idx = {c.idx: c for c in ob.candidates}
+        ob.by_idx.update((c.idx, c) for c in ob.extra)
+        ob.frame = Frame(0, 0, 1000, 1000)
+        return ob
+
+    def _run(self, ob, line, client):
+        from pilot.observe import find_named
+        from pilot.actions import execute, ground, validate, parse_reply
+        raw = dict(parse_reply(line)[1][0])
+        if "name" in raw:
+            raw["target"] = find_named(ob, raw.pop("name"))[0].idx      # as the loop resolves a name
+        a = validate(raw, ob)
+        return execute(a, ground(a, ob), client, lambda: None, ob)
+
+    def test_a_sidebar_of_buttons_does_not_push_a_tables_cells_off_the_list(self):
+        # the helper lists a window level by level: a sidebar's buttons come before cells that sit
+        # one level deeper, and a cut by count once left "A4" listed and "B4" unreachable
+        from pilot.observe import find_named
+        sheet = self.sheet(6, 3, {(0, 0): "Item", (0, 1): "Qty", (1, 0): "Ink", (1, 1): "7", (2, 0): "Tape"})
+        cells = [e for e in sheet if e["role"] == "AXCell"]
+        rest = [e for e in sheet if e["role"] != "AXCell"]
+        side = [g(900 + i, "AXButton", title="Style %d" % i, frame=[800, 10 + 12 * i, 80, 10]) for i in range(200)]
+        ob = self._ob(rest + side + cells)
+        labels = [c.label for c in ob.candidates]
+        for want in ("A3: Tape", "B3 (empty)", "C3 (empty)", "A4 (empty)", "B4 (empty)"):
+            self.assertIn(want, labels)
+        self.assertEqual(len([c for c in ob.candidates if not c.grid]), 120)          # the cut still holds for the rest
+        self.assertEqual(sorted(ob.by_idx), list(range(1, len(ob.candidates) + len(ob.extra) + 1)))
+        self.assertIn("B3 (empty)", ob.to_text([], False))
+
+    def test_a_cell_is_found_by_its_place_however_the_rest_is_written(self):
+        from pilot.observe import find_named
+        ob = self._ob(self.sheet(22, 7, {(0, 0): "Month", (3, 1): "95"}))
+        for name, want in (("B4 (empty)", "B4: 95"),            # filled since the planner last looked
+                           ("A1: Mnth", "A1: Month"),            # changed since
+                           ("b4", "B4: 95"), ("D9 (empty)", "D9 (empty)"), ("D9", "D9 (empty)")):
+            c, _ = find_named(ob, name)
+            self.assertIsNotNone(c, name)
+            self.assertEqual(c.label, want, name)
+        for name in ("ZZ9", "B4 or so", "Q4 results", "A1 Month"):
+            self.assertIsNone(find_named(ob, name)[0], name)
+
+    def test_typing_into_a_cell_already_open_for_editing_replaces_what_it_holds(self):
+        sheet = self.sheet(4, 2, {(0, 0): "Month", (1, 0): "Dock, Is Editing"})
+        ob = self._ob(sheet)
+        cell = [c for c in ob.candidates if c.label.startswith("A2")][0]
+        self.assertTrue(cell.editing)
+
+        class Client(object):
+            def __init__(self, keyboard): self.sent, self.keyboard = [], keyboard
+            def call(self, method, params, timeout=None):
+                self.sent.append(method + (":" + params["combo"] if method == "key" else ""))
+                return dict(self.keyboard) if method == "keyboard" else {"ok": True}
+        over = {"pid": 7, "role": "AXTextArea", "text": True, "frame": list(cell.frame)}
+        elsewhere = {"pid": 7, "role": "AXTextArea", "text": True, "frame": [600, 600, 100, 20]}
+        for kb, want in ((over, ["click", "keyboard", "key:cmd+a", "type"]),
+                         (elsewhere, ["click", "keyboard", "type"]),                  # an editor over another cell
+                         ({"pid": 7, "role": "AXTable", "text": False}, ["click", "keyboard", "type"])):
+            cl = Client(kb)
+            self.assertTrue(self._run(ob, 'type %d "Docking station"' % cell.idx, cl)["ok"])
+            self.assertEqual(cl.sent, want)
+        plain = [c for c in ob.candidates if c.label == "A3 (empty)"][0]
+        cl = Client(over)
+        self._run(ob, 'type %d "Webcam"' % plain.idx, cl)
+        self.assertEqual(cl.sent, ["click", "type"])                                  # a cell not being edited: no question asked
+
+    def test_the_keyboard_in_a_table_counts_as_somewhere_to_type(self):
+        sheet = self.sheet(4, 2, {(0, 0): "Month"})
+        self.assertFalse(self._ob(sheet).keyboard_in_table())
+        [e for e in sheet if e["role"] == "AXTable"][0]["focused"] = True
+        self.assertTrue(self._ob(sheet).keyboard_in_table())
+        rows = [g(1, "AXOutline", frame=[0, 0, 500, 300]), g(2, "AXRow", parent=1, frame=[0, 0, 500, 20]),
+                g(3, "AXCell", title="Reports", parent=2, frame=[0, 0, 200, 20])]
+        rows[0]["focused"] = True
+        self.assertFalse(self._ob(rows).keyboard_in_table())                          # a file list is not one
+
     def test_an_unlisted_empty_cell_is_still_reached_by_its_place(self):
         from pilot.observe import Observation, build_candidates, find_named
         ob = Observation()
@@ -408,6 +489,32 @@ class TableGrid(unittest.TestCase):
         text = ob.to_text([], False)
         self.assertIn("use any by its place", text)
         self.assertNotIn("D9 (empty)", text)
+
+    def test_a_control_or_dialog_over_a_cell_takes_no_click_meant_for_the_cell(self):
+        from pilot.loop import _covering
+        from pilot.observe import Candidate
+        cell = Candidate(0, g(1, "AXCell", title="4", frame=[0, 0, 50, 20]))
+        self.assertIsNone(_covering(None))
+        self.assertIsNone(_covering(cell))
+        self.assertIsNone(_covering(Candidate(0, g(2, "AXTable", title="Table 1", frame=[0, 0, 500, 200]))))
+        self.assertIsNone(_covering(Candidate(0, g(3, "AXStaticText", value="4", frame=[0, 0, 50, 20], actions=()))))
+        self.assertIn("Delete", _covering(Candidate(0, g(4, "AXButton", title="Delete", frame=[0, 0, 50, 20]))))
+        text_in_sheet = Candidate(0, g(5, "AXStaticText", value="Keep this document?", frame=[0, 0, 50, 20], actions=()))
+        text_in_sheet.in_dialog = True
+        self.assertIsNotNone(_covering(text_in_sheet))
+
+    def test_a_press_that_did_nothing_is_only_repeated_by_hand_on_the_element_itself(self):
+        from pilot.loop import _is_on_top
+        from pilot.observe import Candidate
+        btn = Candidate(1, g(1, "AXButton", title="Add", frame=[100, 100, 80, 24]))
+        self.assertTrue(_is_on_top(btn, Candidate(0, g(1, "AXButton", title="Add", frame=[100, 100, 80, 24]))))
+        self.assertTrue(_is_on_top(btn, Candidate(0, g(2, "AXStaticText", value="Add", frame=[120, 104, 40, 16], actions=()))))
+        self.assertFalse(_is_on_top(btn, None))
+        self.assertFalse(_is_on_top(btn, Candidate(0, g(3, "AXButton", title="Delete", frame=[110, 102, 30, 20]))))   # another control
+        self.assertFalse(_is_on_top(btn, Candidate(0, g(4, "AXGroup", frame=[0, 0, 600, 400], actions=()))))        # something lying over it
+        in_sheet = Candidate(0, g(5, "AXStaticText", value="Add", frame=[120, 104, 40, 16], actions=()))
+        in_sheet.in_dialog = True
+        self.assertFalse(_is_on_top(btn, in_sheet))
 
     def test_rows_of_cells_in_a_list_are_unchanged(self):
         from pilot.observe import build_candidates

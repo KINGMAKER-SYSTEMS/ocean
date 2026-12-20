@@ -140,6 +140,11 @@ final class Router {
                 throw WireError("timeout", "the app under that point did not answer accessibility queries within 2.5 s")
             }
             return try r.get()
+        case "keyboard":
+            guard let r = axBounded(1.5, { Result { try AX.keyboard(p) } }) else {
+                throw WireError("timeout", "the app did not say what holds the keyboard within 1.5 s")
+            }
+            return try r.get()
         case "menus": return try Menus.list(p)
         case "apps": return ["apps": Apps.list()]  // only reached internally; run() answers a bare array
         case "window_at":

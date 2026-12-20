@@ -2123,8 +2123,8 @@ class Pilot(object):
                 deadline = t_w + self.cfg.type_focus_wait_ms / 1000.0
                 while True:
                     f = cur.focused()
-                    if f is not None and f.is_text:
-                        break
+                    if (f is not None and f.is_text) or cur.keyboard_in_table():
+                        break       # a text field has the keyboard, or a table whose chosen cell takes what is typed
                     if time.monotonic() >= deadline:
                         self.journal.write(task.id, "type_wait", {"ok": False,
                                                                   "ms": round((time.monotonic() - t_w) * 1000)})
@@ -2175,6 +2175,16 @@ class Pilot(object):
             self._at_failed = False
             risk_cand = self._element_at(g.x, g.y)   # what is really under the point
             at_failed = self._at_failed
+        if g.cand is not None and g.cand.grid and a_run.do in POINTER_KINDS and g.x is not None:
+            # A cell is chosen with a real click, which lands on whatever is on top at that
+            # point while the rating is for the cell. A button or a dialog over the cell is
+            # not what was rated: do not click it.
+            over = _covering(self._element_at(g.x, g.y))
+            if over is not None:
+                task.notes.append("Something is on top of %s (%s): close it or move it out of the way first."
+                                  % (desc, over))
+                self.journal.write(task.id, "dropped", {"action": desc, "reason": "covered: " + over})
+                return "stop"
         if a.do == "type" and risk_cand is None and self._batch_focus is not None:
             risk_cand = self._batch_focus   # focus moved earlier in this batch
         v = classify(a_run, risk_cand, cur)
@@ -2233,6 +2243,14 @@ class Pilot(object):
         if task.same >= 2:
             self._ask(task, "I'm stuck: %s does not change anything. What should I do?" % desc)
             return "end"
+        if (task.same == 1 and a.do in ("press", "click") and not a.mods and g.x is not None and g.cand is not None
+                and not g.cand.grid and not g.cand.is_text and "AXPress" in g.cand.actions):
+            # This element's own press action ran on this very screen and nothing came of it: some
+            # apps take the action and do nothing. Asked again, press it as a person would, with a
+            # click, and only when it is what is on top at that point: the rating was for it.
+            if _is_on_top(g.cand, self._element_at(g.x, g.y)):
+                g.by_hand = True
+                self.journal.write(task.id, "by_hand", {"action": desc})
         # The same move over and over is a loop even when the screen keeps
         # changing (scrolling a list for something that is not there).
         task.keys.append(key)
@@ -2769,6 +2787,36 @@ def _keep_guide(guides: "collections.OrderedDict", key: str, lines: str) -> None
 
 
 KEPT_TABLE_ROLES = ("AXRow", "AXCell")     # a table's rows and cells are what it says
+# What can sit on top of a table cell and take the click meant for it.
+COVERING_ROLES = frozenset(["AXButton", "AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXCheckBox",
+                            "AXRadioButton", "AXLink", "AXDisclosureTriangle", "AXIncrementor", "AXSlider"])
+
+
+def _is_on_top(cand: Optional[Candidate], under: Optional[Candidate]) -> bool:
+    """Whether a click at the middle of `cand` lands on it: what is on top there is the
+    element itself or a part of it (its caption, its picture), not another control and not
+    something larger lying over it."""
+    if cand is None or under is None or not cand.frame or not under.frame:
+        return False
+    if bool(under.in_dialog) != bool(cand.in_dialog):
+        return False
+    f, cf = under.frame, cand.frame
+    if under.role == cand.role and all(abs(x - y) <= 6.0 for x, y in zip(f, cf)):
+        return True
+    inside = (f[0] >= cf[0] - 4 and f[1] >= cf[1] - 4 and f[0] + f[2] <= cf[0] + cf[2] + 4
+              and f[1] + f[3] <= cf[1] + cf[3] + 4)
+    return inside and under.role not in COVERING_ROLES
+
+
+def _covering(under: Optional[Candidate]) -> Optional[str]:
+    """What is on top of a table cell at the point a click would land, when it is
+    something that would take the click: a control, or anything in a sheet or dialog.
+    None when the cell itself, its table or nothing answers there."""
+    if under is None or under.role in ("AXCell", "AXTable", "AXRow", "AXColumn", "AXLayoutArea"):
+        return None
+    if under.in_dialog or under.role in COVERING_ROLES:
+        return "%s %s" % (short_role(under.role), ('"%s"' % one_line(under.label, 40)) if under.label else "with no name")
+    return None
 
 
 def _keep_text(seen: "collections.OrderedDict", ob: Observation) -> List[Tuple[str, str]]:

@@ -101,7 +101,7 @@ def _clip(s: str, n: int = LABEL_MAX) -> str:
 class Candidate(object):
     __slots__ = ("idx", "id", "role", "subrole", "label", "value", "enabled", "focused",
                  "selected", "secure", "frame", "center", "actions", "long_value", "in_dialog", "path",
-                 "selection", "keyboard", "styles", "styles_more", "grid")
+                 "selection", "keyboard", "styles", "styles_more", "grid", "editing")
 
     def __init__(self, idx, el, label=None, long_value=False):
         self.idx = idx
@@ -111,6 +111,7 @@ class Candidate(object):
         self.label = one_line(label, 300) if label is not None else label_of(el)
         self.in_dialog = False   # set for an element resolved under a sheet or dialog (ax_at)
         self.grid = False        # a spreadsheet cell, named by its place
+        self.editing = False     # such a cell, open for editing: the caret is in its text
         self.value = value_of(el)
         self.long_value = long_value
         self.enabled = el.get("enabled", True) is not False
@@ -396,7 +397,12 @@ def build_candidates(snapshot: Dict[str, Any], cap: int = 120, extra: Optional[L
                 0 if el.get("role") not in READABLE_ROLES else 1,
                 order)
     uniq.sort(key=prio)
-    uniq = uniq[:cap]
+    # What a table holds is what is being worked on. Its cells are few (grid_cells sees to
+    # that) and sit deeper in the tree than a sidebar of buttons, so a cut by count dropped
+    # them first: half a row was listed and the rest could not be named. They do not count
+    # against the cut.
+    cells = [t for t in uniq if grid.get(t[1].get("id"))]
+    uniq = [t for t in uniq if not grid.get(t[1].get("id"))][:cap] + cells
     # present in the tree's own order, so a sidebar, a toolbar and a file list
     # each stay together instead of interleaving by screen position
     pre = {}
@@ -417,6 +423,7 @@ def build_candidates(snapshot: Dict[str, Any], cap: int = 120, extra: Optional[L
            for i, (order, el, label) in enumerate(uniq)]
     for c in out:
         c.grid = bool(grid.get(c.id))
+        c.editing = c.grid and "(being edited" in (c.label or "")
     if isinstance(extra, list):
         # the empty cells left out of the list: not shown, still there to be named by place
         n = len(out)
@@ -521,6 +528,14 @@ class Observation(object):
             if c.focused:
                 return c
         return None
+
+    def keyboard_in_table(self) -> bool:
+        """Whether the keyboard is in a table of cells (a spreadsheet): what is typed
+        goes into the chosen cell, with no text field ever taking the keyboard first."""
+        f = self.focused()
+        if f is None:
+            return False
+        return f.grid or (f.role == "AXTable" and any(c.grid for c in self.candidates))
 
     def candidate_at(self, x: float, y: float) -> Optional[Candidate]:
         best = None
@@ -815,15 +830,19 @@ def find_named(ob: "Observation", name: str, role: Optional[str] = None
         if len(t) > 1 and all(_inside(c.center, t[0].frame) or _inside(t[0].center, c.frame) for c in t[1:]):
             t = t[:1]
         return (t[0] if len(t) == 1 else None), t
-    if CELL_PLACE.match(name.strip()):
-        place = name.strip().upper()
-        for c in getattr(ob, "extra", None) or []:
-            if (c.label or "").split(" ", 1)[0] == place:
+    # A cell is named by its place, however the rest is written: "B4", "B4 (empty)" for a
+    # cell that has since been filled, "B4: old text" for one that has since changed.
+    m = CELL_NAMED.match(name.strip())
+    if m:
+        place = m.group(1).upper()
+        for c in list(ob.candidates) + list(getattr(ob, "extra", None) or []):
+            if c.grid and re.split(r"[ :]", c.label or "", 1)[0] == place:
                 return c, [c]
     return None, []
 
 
 CELL_PLACE = re.compile(r"^[A-Za-z]{1,2}[0-9]{1,4}$")
+CELL_NAMED = re.compile(r"^([A-Za-z]{1,2}[0-9]{1,4})(?:\s*\(.*\)|\s*:.*)?$", re.S)
 
 
 def _inside(pt: Tuple[float, float], fr: List[float]) -> bool:

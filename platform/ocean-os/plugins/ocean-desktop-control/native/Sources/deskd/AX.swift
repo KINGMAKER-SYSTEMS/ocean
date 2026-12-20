@@ -761,6 +761,18 @@ enum AX {
             try InputGate.shared.checkpoint(ctx)
             let err = AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, cfv)
             guard err == .success else { throw WireError("bad_request", "setting AXValue failed (\(err.rawValue))") }
+            // An app can accept the value and keep what it had (a spreadsheet's cell
+            // editor does). Read it back, so a caller never believes text is there
+            // that is not. Left out when the element's text cannot be read.
+            guard let want = raw as? String else { return [:] }
+            var applied: Bool? = nil
+            for i in 0..<4 {
+                guard let now = attr(el, kAXValueAttribute) as? String else { break }
+                applied = (now == want)
+                if now == want { break }
+                if i < 3 { usleep(15_000) }
+            }
+            if let a = applied { return ["applied": a] }
             return [:]
         }
     }
@@ -833,6 +845,28 @@ enum AX {
         if CFEqual(f, el) { return true }
         if let pv = attr(f, kAXParentAttribute), CFGetTypeID(pv) == AXUIElementGetTypeID(), CFEqual(pv as! AXUIElement, el) { return true }
         return false
+    }
+
+    /// What holds the keyboard in an app (`pid`, else the frontmost one): the
+    /// focused element's role and frame, and whether text is typed there. An
+    /// app can put its own editor over a field when the field is clicked (a
+    /// form field in a PDF, a spreadsheet cell being edited): the element that
+    /// was clicked never reports focus, and this says where keys will land.
+    /// Reads only.
+    static func keyboard(_ p: Params) throws -> JSON {
+        var pid = pid_t(try p.int("pid") ?? 0)
+        if pid == 0 { pid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0 }
+        guard pid != 0 else { return [:] }
+        var out: JSON = ["pid": Int(pid)]
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, messagingTimeout)
+        guard let fv = attr(app, kAXFocusedUIElementAttribute), CFGetTypeID(fv) == AXUIElementGetTypeID(),
+              let r = read(fv as! AXUIElement) else { return out }
+        if let role = r.role { out["role"] = role }
+        if let sub = r.subrole { out["subrole"] = sub }
+        if let f = r.frame { out["frame"] = [round1(f.origin.x), round1(f.origin.y), round1(f.size.width), round1(f.size.height)] }
+        out["text"] = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(r.role ?? "") && !isSecure(r)
+        return out
     }
 }
 

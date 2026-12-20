@@ -9,7 +9,7 @@ import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from .deskd_client import NotFound, BadRequest, NotPermitted
+from .deskd_client import NotFound, BadRequest, NotPermitted, DeskdTimeout
 from .observe import Candidate, Observation, ROW_ROLES, one_line
 
 KINDS = ("press", "click", "double_click", "right_click", "type", "select", "key", "scroll", "drag",
@@ -928,10 +928,32 @@ def _named_idx(ob: Observation, name: str, hint: Any) -> int:
 
 
 class Grounded(object):
-    __slots__ = ("cand", "x", "y", "via")
+    __slots__ = ("cand", "x", "y", "via", "by_hand")
 
     def __init__(self, cand: Optional[Candidate], x: Optional[float], y: Optional[float], via: str):
         self.cand, self.x, self.y, self.via = cand, x, y, via
+        self.by_hand = False    # press with a real click: the element's own press action was tried and did nothing
+
+
+def _editor_over(send, c: Optional[Candidate], ob: Observation) -> Optional[bool]:
+    """Whether the keyboard is in a text editor lying over element c. An app can put its
+    own editor over a field once it is clicked (a form field in a PDF, a spreadsheet cell
+    being edited): the field never reports focus, the editor does. None when the helper
+    cannot say."""
+    pid = (ob.app or {}).get("pid") if isinstance(ob.app, dict) else None
+    try:
+        k = send("keyboard", {"pid": pid} if pid else {})
+    except (BadRequest, NotPermitted, NotFound, DeskdTimeout):
+        return None
+    if not isinstance(k, dict) or "text" not in k:
+        return None
+    f, cf = k.get("frame"), (c.frame if c is not None else None)
+    if not k.get("text") or not f or len(f) < 4 or not cf or len(cf) < 4:
+        return False
+    mid = (f[0] + f[2] / 2.0, f[1] + f[3] / 2.0)
+    cmid = (cf[0] + cf[2] / 2.0, cf[1] + cf[3] / 2.0)
+    return (cf[0] - 2 <= mid[0] <= cf[0] + cf[2] + 2 and cf[1] - 2 <= mid[1] <= cf[1] + cf[3] + 2) or \
+           (f[0] - 2 <= cmid[0] <= f[0] + f[2] + 2 and f[1] - 2 <= cmid[1] <= f[1] + f[3] + 2)
 
 
 def ground(a: Action, ob: Observation) -> Grounded:
@@ -1031,24 +1053,29 @@ def execute(a: Action, g: Grounded, client, guard, ob: Observation) -> Dict[str,
             p["button"] = "right"
         res = send("click", p)
     elif a.do in ("press", "click"):
-        if c is not None and c.grid and g.x is not None:
-            # a spreadsheet cell: its press action is taken and selects nothing (Numbers); a click does
+        if c is not None and (c.grid or g.by_hand) and g.x is not None:
+            # a spreadsheet cell: its press action is taken and selects nothing (Numbers); a click does.
+            # by_hand: this element's own press action was tried on this same screen and nothing came of it
             res = send("click", {"x": g.x, "y": g.y})
             via = "click"
+        elif c is not None and c.is_text and c.enabled and (g.x is not None or "AXPress" not in c.actions):
+            # Pressing a field is for the keyboard. Ask the app to put it there and read back whether
+            # it did: an app can take the request, or a press, and leave the keyboard where it was
+            # (toolbar fields), or refuse to be asked at all (form fields in a PDF). What is typed
+            # next would land in whatever had the keyboard before. Then click it as a person would.
+            try:
+                res = send("ax_focus", {"id": c.id})
+                via = "ax"
+                if (res or {}).get("focused") is False and g.x is not None:
+                    res = send("click", {"x": g.x, "y": g.y})
+                    via = "click"
+            except (BadRequest, NotPermitted):
+                res = send("click", {"x": g.x, "y": g.y})
+                via = "click"
         elif c is not None and "AXPress" in c.actions and c.enabled:
             try:
                 res = send("ax_press", {"id": c.id})
                 via = "ax"
-            except (BadRequest, NotPermitted):
-                res = send("click", {"x": g.x, "y": g.y})
-        elif c is not None and c.is_text and "AXPress" not in c.actions:
-            try:
-                res = send("ax_focus", {"id": c.id})
-                if (res or {}).get("focused") is False and g.x is not None:
-                    # the app took the request and left the keyboard where it was (form fields in a
-                    # PDF do): what is typed next would land in the field before. Click it as a person would.
-                    res = send("click", {"x": g.x, "y": g.y})
-                    via = "click"
             except (BadRequest, NotPermitted):
                 res = send("click", {"x": g.x, "y": g.y})
         else:
@@ -1088,6 +1115,13 @@ def execute(a: Action, g: Grounded, client, guard, ob: Observation) -> Dict[str,
             via = "key"
         elif c is not None and c.grid and g.x is not None:
             send("click", {"x": g.x, "y": g.y})                   # choose the cell, then type into it
+            if c.editing or c.focused:
+                # A cell already open for editing keeps its text and the click only moves the caret:
+                # what is typed would be added to it. If its editor still has the keyboard, type over
+                # all of it.
+                time.sleep(0.08)
+                if _editor_over(send, c, ob) is True:
+                    send("key", {"combo": "cmd+a"})
             res = send("type", {"text": a.text}) if a.text else {"ok": True}
             via = "click"
         elif c is not None and not c.is_text and c.role in ("AXRow", "AXCell", "AXOutline", "AXTable"):
@@ -1110,6 +1144,9 @@ def execute(a: Action, g: Grounded, client, guard, ob: Observation) -> Dict[str,
                     except (BadRequest, NotPermitted):
                         there = False
                     if there is not True:
+                        time.sleep(0.08)
+                        there = _editor_over(send, c, ob)          # the app's own editor, over the field
+                    if there is not True:
                         raise BadRequest("the field did not take the keyboard, so nothing was typed", "focus_failed")
                     send("key", {"combo": "cmd+a"})
                     res = send("type", {"text": a.text}) if a.text else {"ok": True}
@@ -1117,11 +1154,26 @@ def execute(a: Action, g: Grounded, client, guard, ob: Observation) -> Dict[str,
                 elif there is False:
                     raise BadRequest("the field did not take the keyboard, so nothing was typed", "focus_failed")
                 else:
+                    kept = None
                     try:
                         res = send("ax_set_value", {"id": c.id, "value": a.text})
                         via = "ax"
+                        kept = (res or {}).get("applied") if isinstance(res, dict) else None
                     except (BadRequest, NotPermitted):
                         res = send("type", {"text": a.text}) if a.text else {"ok": False}
+                    if kept is False:
+                        # The app took the text and kept what it had (a cell's editor does). With the
+                        # keyboard known to be in the field, type over what it holds; else nothing
+                        # was typed, and saying so beats reporting text that is not there.
+                        if there is not True and g.x is not None:
+                            send("click", {"x": g.x, "y": g.y})
+                            time.sleep(0.08)
+                            there = _editor_over(send, c, ob)
+                        if there is not True:
+                            raise BadRequest("the field did not keep the text, so nothing was typed", "not_applied")
+                        send("key", {"combo": "cmd+a"})
+                        res = send("type", {"text": a.text}) if a.text else {"ok": True}
+                        via = "key"
             else:
                 if "AXPress" in c.actions:
                     send("ax_press", {"id": c.id})

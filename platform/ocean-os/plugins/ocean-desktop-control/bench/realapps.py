@@ -524,8 +524,12 @@ class RealAppSession:
                     break
             # files by name; a new folder only when no new file inside it is listed
             found = sorted(files) + sorted(d for d in dirs if not any(f.startswith(d + "/") for f in files))
+            # iCloud Drive also changes when another of the person's devices syncs: say so, so a
+            # song saved on a phone during the run is not read as something the task did
+            synced = " (iCloud Drive: this can be another device syncing)" if rel == "Library/Mobile Documents" else ""
             for p in found[:10]:
-                self.notes.append("outside the scratch folder: %s was created during the task" % tilde(p, self.home))
+                self.notes.append("outside the scratch folder: %s was created during the task%s"
+                                  % (tilde(p, self.home), synced))
             if len(found) > 10:
                 self.notes.append("outside the scratch folder: %d more items were created under %s during the task"
                                   % (len(found) - 10, tilde(str(base), self.home)))

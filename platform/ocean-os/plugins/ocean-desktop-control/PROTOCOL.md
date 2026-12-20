@@ -219,6 +219,11 @@ These hold no matter what a client asks. A client cannot switch them off.
     `blocked_ms`.
   - With `scope: "focused_window"`, an app with no window fails with
     `not_found`; clients use `scope: "menu_bar"` for that app instead.
+- `keyboard {pid?}` → `{pid, role?, subrole?, frame?, text}`: what holds the
+  keyboard in that app (default: the frontmost one), and whether text is typed
+  there. An app can put its own editor over a field once the field is clicked
+  (a form field in a PDF, a spreadsheet cell being edited); the field itself
+  then never reports focus, and this says where keys will land. Reads only.
 - `ax_at {x, y}` → the element at a point, with its ancestors (same shape,
   plus `target`, the id of the hit element). Its ids join the client's current
   snapshot. Fails with `not_found` when only the helper's overlay is there,
@@ -313,6 +318,11 @@ target_mismatch`. When several rules refuse at once the error is, in order:
   messages also list the titles in text (about 600 characters at most), for
   clients that keep only `code` and `message`.
 - `ax_set_value {id, value}`, `ax_focus {id}`
+  `ax_set_value` with a string answers `{applied: bool}` when the element's
+  text can be read back: whether it now holds exactly that string. An app can
+  accept a value and keep what it had (a spreadsheet's cell editor does); a
+  caller must not report the text as entered on `applied: false`. The key is
+  left out when the text cannot be read.
   `ax_focus` answers `{focused: bool}`: whether the keyboard is in that
   element after the request (its own AXFocused, or the app's focused element
   is it or a direct child). An app can accept the request and leave the

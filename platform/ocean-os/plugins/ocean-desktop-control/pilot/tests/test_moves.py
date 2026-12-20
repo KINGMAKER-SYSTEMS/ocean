@@ -307,6 +307,98 @@ class Stuck(unittest.TestCase):
         self.assertNotIn("hunter2", text)
 
 
+class FieldsThatIgnoreRequests(unittest.TestCase):
+    """A form field in a PDF has a press action that does nothing, refuses to be given the
+    keyboard, and refuses a value; clicked, the app puts its own editor over it and that takes
+    what is typed. A cell's editor takes a value and keeps what it had."""
+
+    def _field(self, **over):
+        from pilot.observe import Observation, build_candidates, Frame
+        el = {"id": "f1", "role": "AXTextField", "frame": [124, 293, 228, 20], "enabled": True,
+              "actions": ["AXScrollToVisible", "AXCancel", "AXPress"]}
+        el.update(over)
+        ob = Observation()
+        ob.app, ob.window, ob.behind = {"name": "Preview", "pid": 9}, {"title": "form.pdf"}, None
+        ob.candidates = build_candidates({"elements": [el]}, 120)
+        ob.by_idx = {c.idx: c for c in ob.candidates}
+        ob.frame = Frame(0, 0, 1000, 1000)
+        return ob
+
+    def _run(self, ob, line, client):
+        from pilot.actions import execute, ground, validate, parse_reply
+        a = validate(dict(parse_reply(line)[1][0]), ob)
+        return execute(a, ground(a, ob), client, lambda: None, ob)
+
+    class Client(object):
+        def __init__(self, focus="refuses", keyboard=None, applied=None):
+            self.sent, self.focus, self.keyboard, self.applied = [], focus, keyboard, applied
+
+        def call(self, method, params, timeout=None):
+            from pilot.deskd_client import BadRequest
+            self.sent.append(method + (":" + params["combo"] if method == "key" else ""))
+            if method == "ax_focus":
+                if self.focus == "refuses":
+                    raise BadRequest("setting AXFocused failed (-25200)", "bad_request")
+                return {"focused": self.focus}
+            if method == "ax_set_value":
+                return {} if self.applied is None else {"applied": self.applied}
+            if method == "keyboard":
+                if self.keyboard is None:
+                    raise BadRequest("unknown method keyboard", "bad_request")
+                return dict(self.keyboard)
+            return {"ok": True}
+
+    def test_pressing_it_clicks_it(self):
+        ob = self._field()
+        cl = self.Client()
+        r = self._run(ob, "click 1", cl)
+        self.assertEqual((cl.sent, r["via"]), (["ax_focus", "click"], "click"))
+        self.assertNotIn("ax_press", cl.sent)
+        cl = self.Client(focus=False)            # took the request, left the keyboard where it was
+        self.assertEqual((self._run(ob, "press 1", cl)["via"], cl.sent), ("click", ["ax_focus", "click"]))
+        cl = self.Client(focus=True)
+        self.assertEqual((self._run(ob, "press 1", cl)["via"], cl.sent), ("ax", ["ax_focus"]))
+
+    def test_typing_into_it_goes_through_the_editor_the_app_put_over_it(self):
+        ob = self._field()
+        cl = self.Client(keyboard={"pid": 9, "role": "AXTextArea", "text": True, "frame": [124, 293, 228, 20]})
+        r = self._run(ob, 'type 1 "Ada Lovelace"', cl)
+        self.assertTrue(r["ok"])
+        self.assertEqual(cl.sent, ["ax_focus", "click", "ax_focus", "keyboard", "key:cmd+a", "type"])
+
+    def test_nothing_is_typed_when_the_keyboard_went_somewhere_else(self):
+        from pilot.deskd_client import BadRequest
+        ob = self._field()
+        for kb in ({"pid": 9, "role": "AXTextArea", "text": True, "frame": [124, 323, 228, 20]},      # the field below
+                   {"pid": 9, "role": "AXGroup", "text": False, "frame": [0, 0, 600, 800]},
+                   None):                                                                              # a helper that cannot say
+            cl = self.Client(keyboard=kb)
+            with self.assertRaises(BadRequest):
+                self._run(ob, 'type 1 "Ada Lovelace"', cl)
+            self.assertNotIn("type", cl.sent)
+            self.assertNotIn("key:cmd+a", cl.sent)
+
+    def test_a_value_the_app_took_and_did_not_keep_is_typed_at_the_keyboard(self):
+        from pilot.deskd_client import BadRequest
+        ob = self._field()
+        cl = self.Client(focus=True, applied=False)
+        r = self._run(ob, 'type 1 "Webcam"', cl)
+        self.assertEqual((cl.sent, r["via"]), (["ax_focus", "ax_set_value", "key:cmd+a", "type"], "key"))
+        cl = self.Client(focus=True, applied=True)
+        self.assertEqual((self._run(ob, 'type 1 "Webcam"', cl)["via"], cl.sent), ("ax", ["ax_focus", "ax_set_value"]))
+        cl = self.Client(focus=True)             # an older helper that does not read the value back
+        self.assertEqual(self._run(ob, 'type 1 "Webcam"', cl)["via"], "ax")
+        # focus unknown and the value not kept: click, and type only if the editor is then over the field
+        cl = self.Client(focus=None, applied=False, keyboard={"pid": 9, "role": "AXTextArea", "text": True,
+                                                              "frame": [124, 293, 228, 20]})
+        self.assertEqual(self._run(ob, 'type 1 "Webcam"', cl)["via"], "key")
+        self.assertEqual(cl.sent, ["ax_focus", "ax_set_value", "click", "keyboard", "key:cmd+a", "type"])
+        cl = self.Client(focus=None, applied=False)
+        with self.assertRaises(BadRequest):
+            self._run(ob, 'type 1 "Webcam"', cl)
+        self.assertNotIn("type", cl.sent)
+
+
 class Typing(unittest.TestCase):
     """Keys land in the field the reply meant, or nowhere. A reply once typed
     a size into a toolbar box that had not taken the keyboard, and its Return

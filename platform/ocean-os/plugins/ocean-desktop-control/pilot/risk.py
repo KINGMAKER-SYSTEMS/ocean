@@ -22,10 +22,11 @@ def _rx(words):
     return re.compile(r"(?<![a-z])(?:" + "|".join(words) + r")(?![a-z])", re.I)
 
 
-# "Empty" on its own is Finder's button that empties the Trash. In front of the thing that
-# is empty it describes it: a table style called "Empty column headers", an "Empty cell".
-EMPTY_AS_COMMAND = (r"empty(?!\s+(?:column|columns|row|rows|cell|cells|table|header|headers|footer|footers|"
-                    r"line|lines|page|field|fields|slot|space|state|string|value|list)(?![a-z]))")
+# "Empty" on its own is Finder's button that empties the Trash. In front of a part of a
+# table it describes it: a table style called "Empty column headers", an "Empty cell".
+# Only those parts: "Empty Table" truncates one in a database tool, "Empty List" and
+# "Empty Page Cache" clear what they name, and all of those still stop.
+EMPTY_AS_COMMAND = r"empty(?!\s+(?:column|columns|row|rows|cell|cells|header|headers|footer|footers)(?![a-z]))"
 
 HIGH_LABEL = [
     ("sends or posts to other people", _rx([
