@@ -48,6 +48,9 @@ class Config:
     sparse_threshold: int = 6           # fewer labelled candidates than this -> add a screenshot in auto mode
     max_steps: int = 40
     max_batch: int = 5
+    # A request that is one plain command (open an app, scroll, press a key,
+    # click the one control with that name) skips the planner; see instant.py.
+    instant: bool = True
     resume_after_idle_ms: int = 1500
     settle_timeout_ms: int = 1500
     settle_ms: int = 150

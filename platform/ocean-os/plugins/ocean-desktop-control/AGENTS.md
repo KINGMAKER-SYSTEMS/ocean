@@ -56,6 +56,8 @@ Run from this directory:
 
 Verified: the plugin against a fake pilot that follows PILOT.md (and its older shapes), the stdio wire through a real subprocess, manifest parity with the live tool list (parsed with `tomllib` when available and a subset parser on 3.9), `install.sh` with and without a built helper into a temporary `OCEAN_PLUGINS_DIR`, and the pilot loop against stand-ins. The review gate has had two independent reviews; each way round it that they found is a test in `pilot/tests/test_safety.py`, and `pilot/tests/test_no_step_cards.py` and `test_no_step_cards_web.py` fail if an ordinary step would raise a review card.
 
+Read-only against the real helper on this Mac (2026-12-20, nothing posted, nothing drawn): `hello` reports Accessibility, Screen Recording, event posting and event listening granted; a Finder snapshot by pid returned 26 elements, 15 with a file path, and the window's folder from its items, in a median 12 ms round trip; a plain command (`pilot/instant.py`) went from request to a validated, rated action in a median 30 ms including the look at the screen. Those are decision times, not the time to a posted event.
+
 Not verified: a live run of the pilot and `deskd` against real apps (the one attempt, before the location memory, failed its task), whether Finder list rows report `AXURL` on this macOS (desktop icons do), the helper's on-screen review-card checks (`--visible-review`, written, not run), loading by a running Ocean daemon, any CI build, and whether a copied `bin/deskd` keeps its macOS permission grants.
 
 ## Native helper

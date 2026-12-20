@@ -26,6 +26,9 @@ COMBO_RE = re.compile(r"^(?:(?:cmd|command|ctrl|control|alt|option|opt|shift|fn)
                       r"(?:[a-z0-9]|f[0-9]{1,2}|return|enter|escape|esc|tab|space|delete|backspace|"
                       r"forward_delete|forwarddelete|up|down|left|right|home|end|pageup|pagedown|"
                       r"page_up|page_down|[`\-=\[\];',./\\])$")
+# The only folders `open` looks in for an app given by name.
+APP_DIRS = ("/Applications", "/System/Applications", "/System/Applications/Utilities",
+            "/Applications/Utilities", "~/Applications")
 MOD_NAMES = {"command": "cmd", "control": "ctrl", "option": "alt", "opt": "alt", "esc": "escape",
              "enter": "return", "backspace": "delete", "pgup": "pageup", "pgdn": "pagedown"}
 
@@ -622,9 +625,8 @@ def _open_params(name: str) -> Dict[str, Any]:
         return {"bundle_id": name}
     # A plain app name: look for the bundle in the standard application folders.
     fname = name if name.endswith(".app") else name + ".app"
-    for d in ("/Applications", "/System/Applications", "/System/Applications/Utilities",
-              "/Applications/Utilities", os.path.expanduser("~/Applications")):
-        p = os.path.join(d, fname)
+    for d in APP_DIRS:
+        p = os.path.join(os.path.expanduser(d), fname)
         if os.path.exists(p):
             return {"path": p}
     return {"path": os.path.join("/Applications", fname)}

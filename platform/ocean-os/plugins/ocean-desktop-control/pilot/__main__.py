@@ -34,6 +34,8 @@ def cmd_serve(a) -> int:
     cfg.model_timeout_s = a.model_timeout
     cfg.speak = a.speak
     cfg.keep_frames = a.keep_frames
+    if getattr(a, "no_instant", False):
+        cfg.instant = False
     cfg.resume_after_idle_ms = a.resume_after_idle_ms
     m = resolve_models(a.model_url, a.model, a.vision_model_url, a.vision_model, a.model_peer)
     if not m["url"]:
@@ -206,6 +208,8 @@ def main(argv=None) -> int:
     s.add_argument("--resume-after-idle-ms", type=int, default=1500)
     s.add_argument("--speak", action="store_true")
     s.add_argument("--keep-frames", action="store_true")
+    s.add_argument("--no-instant", action="store_true",
+                   help="ask the planner even for one plain command (open an app, scroll, press a key)")
     s.add_argument("--listen", action="store_true", help="open the microphone through the helper")
     s.add_argument("--listen-engine", default="apple", choices=("apple", "pcm"))
     s.add_argument("--stt-cmd")

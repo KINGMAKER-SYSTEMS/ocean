@@ -23,6 +23,7 @@ from .actions import (Action, InvalidAction, execute, ground, parse_reply, parse
                       split_reply, validate)
 from .deskd_client import (BadRequest, DeskdError, DeskdGone, DeskdTimeout, NotFound,
                            NotPermitted, SecureInput, Stopped, SystemPrompt, UserActive)
+from .instant import installed_apps, instant_command
 from .journal import Journal
 from .model import ModelCall, ModelCancelled, ModelClient, ModelError, ModelTimeout, ModelUnavailable
 from .observe import (DIALOG_SUBROLES, Candidate, Frame, Observation, match_candidate, observe,
@@ -95,6 +96,7 @@ class Task(object):
         self.keys = []             # type: List[str]  recent action keys, for the loop guard
         self.places = {}           # type: Dict[str, str]  "App window 'Title'" -> path
         self.seeded = False        # other apps' window locations noted once, before the first look
+        self.instant = None        # rule name, once the request was answered without the planner
         self.invalid = 0
         self.model_failures = 0
         self.refusals = 0
@@ -883,6 +885,12 @@ class Pilot(object):
         if client is None:
             self._finish(task, False, "No model is configured (see --model-url).", "failed")
             return "end"
+        instant = None
+        if self.cfg.instant and task.cycles == 0 and not task.corrections and not task.instant:
+            instant = instant_command(task.goal, ob, installed_apps() + list(ob.apps))
+            if instant:
+                task.instant = instant[0]
+                self.journal.write(task.id, "instant", {"rule": instant[0], "line": instant[1]})
         note = task.notes[:]
         task.notes = []
         call = ModelCall()
@@ -906,10 +914,11 @@ class Pilot(object):
         self._batch_moved = False
         t_last = t_plan0
         retried = False
-        tars_call = self._tars_call
+        tars_call = self._tars_call and not instant
         # reasoning is for the text planner; a screen model taking the stuck
         # step is itself the escalation
-        think = task.think_next and bool(self.cfg.stuck_reasoning) and client is self.planner
+        think = task.think_next and bool(self.cfg.stuck_reasoning) and client is self.planner \
+            and not instant
         task.think_next = False
         think_extra = {"reasoning_effort": self.cfg.stuck_reasoning} if think else None
         call_tokens = self.cfg.stuck_max_tokens if think else None
@@ -922,7 +931,8 @@ class Pilot(object):
             self._caption("Thinking this one through.", "status", 8000)
         while True:
             try:
-                gen = client.stream_reply(messages, call, call_tokens, think_extra)
+                gen = _one_reply(instant[1]) if instant else \
+                    client.stream_reply(messages, call, call_tokens, think_extra)
                 pending = []  # actions to run
                 while True:
                     tw = time.monotonic()
@@ -1036,7 +1046,7 @@ class Pilot(object):
                 break
         with self._cv:
             self._call = None
-        if raw_seen or top_obj is not None:
+        if (raw_seen or top_obj is not None) and not instant:
             task.model_failures = 0
             self.journal.write(task.id, "model_reply", {**call.stats(), "say": say,
                                                         "actions": len(raw_seen)})
@@ -1651,6 +1661,11 @@ def _reground(a: Action, ob: Observation, cur: Observation) -> Optional[Action]:
             return None
         b.to = m.idx
     return b
+
+
+def _one_reply(text):
+    """A whole reply at once, in the shape the planner's stream has."""
+    yield ("end", text)
 
 
 def _ms(observe, plan, ground, act, settle, total=None):

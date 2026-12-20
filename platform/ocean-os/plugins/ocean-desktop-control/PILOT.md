@@ -166,6 +166,20 @@ Every event has `ts`. Every event that belongs to a task has `task_id`.
 Each cycle observes the screen, asks the planner once, and runs what it
 returns.
 
+- **Plain commands.** A new request that is, in whole, one plain command is
+  answered without the planner (`pilot/instant.py`): open or switch to an app
+  by its name, `scroll <direction>`, `press <key>`, undo, redo, copy, paste,
+  cut, select all, click the one enabled control on screen with exactly that
+  name, and, in a browser or Finder only, back, forward, new tab, close tab,
+  new window and (browser only) reload. The pilot writes the same command
+  line the planner would have, followed by `done`, and that line is parsed,
+  validated, rated and run like any reply, so the risk tiers below apply
+  unchanged. Anything else, including "open" of something that is not an
+  app name, a name two controls share, or a key name that is also a button
+  on screen, goes to the planner. The journal records an `instant` entry
+  with the rule and the line and no `model_reply`. `--no-instant` turns it
+  off.
+
 - **Observation.** The focused window's accessibility tree as a numbered list
   of elements, with a screenshot when the mode is `vision`, when `auto` finds
   too few labelled elements, or when the pilot wants a fresh look (after the
