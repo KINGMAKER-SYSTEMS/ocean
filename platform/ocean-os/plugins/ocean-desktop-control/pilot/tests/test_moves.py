@@ -1531,3 +1531,27 @@ class SaidButNoCommand(unittest.TestCase):
         h, r = self.run_task('type "rm -rf ~/Documents" !high', high_review_ms=300)
         self.assertEqual([x for x in h.input_log() if x["method"] == "type" and x["status"] == "ok"], [])
         self.assertTrue([e for e in h.events if e["event"] == "review"])
+
+
+class EmptyDone(unittest.TestCase):
+    def tearDown(self):
+        self.h.close()
+
+    def test_done_with_nothing_done_and_nothing_said_is_questioned(self):
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            return chunks(['done ""', "key a", 'done "pressed a"'][min(n, 3) - 1])
+        self.h = h = Harness(rule)
+        r = h.pilot.say("crop the picture")
+        done = h.wait_done(r["task_id"], timeout=20)
+        self.assertIn("Before this is finished", last_user_text(h.model.requests[1]["body"]))
+        self.assertEqual(len(h.model.requests), 3)
+        self.assertEqual(done["summary"], "pressed a")
+
+    def test_an_answer_with_nothing_to_do_is_not_held_up(self):
+        def rule(body, idx, srv):
+            return chunks('done "Safari is open."')
+        self.h = h = Harness(rule)
+        r = h.pilot.say("is safari open")
+        h.wait_done(r["task_id"], timeout=20)
+        self.assertEqual(len(h.model.requests), 1)

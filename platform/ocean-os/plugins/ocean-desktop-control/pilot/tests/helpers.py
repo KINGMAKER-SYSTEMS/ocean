@@ -176,6 +176,7 @@ class Harness(object):
         cfg.mode = "ax"
         cfg.auto_context_s = 0
         cfg.place_search = False     # tests never walk the real home folder
+        cfg.open_wait_ms = 150
         cfg.restate = False          # one model call per look unless a test asks for the second pass
         cfg.place_index = False
         cfg.goto_panel_wait_ms = 300

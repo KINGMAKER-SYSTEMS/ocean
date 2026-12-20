@@ -248,3 +248,48 @@ class NoPrivateHosts(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReadingTheScreen(unittest.TestCase):
+    """Text on the screen is there to be read: a sentence is shown whole,
+    within a budget, and what a page says is kept when the window changes."""
+
+    def look(self, els):
+        from pilot.observe import Observation, build_candidates
+        ob = Observation()
+        ob.app, ob.window = {"name": "Preview", "bundle_id": "com.apple.Preview"}, {"title": "INV-1041.pdf"}
+        ob.candidates = build_candidates({"elements": els}, 120)
+        ob.behind = None
+        return ob
+
+    def test_a_sentence_of_static_text_is_shown_whole(self):
+        line = "Invoice INV-1041   Date: 2026-10-02   Amount due: $1,250.00   Payable to Larkspur Holdings within 30 days"
+        ob = self.look([el(1, "AXStaticText", value=line, actions=()), el(2, "AXButton", title="B" * 90)])
+        text = ob.to_text([], False)
+        self.assertIn("$1,250.00", text)
+        self.assertIn("within 30 days", text)
+        self.assertNotIn("B" * 60, text)                       # a button's name is still short
+
+    def test_the_budget_for_one_look_holds(self):
+        from pilot.observe import READING_BUDGET
+        els = [el(i, "AXStaticText", value=("word%d " % i) * 60, actions=()) for i in range(1, 60)]
+        text = self.look(els).to_text([], False)
+        self.assertLess(len(text), READING_BUDGET + 60 * 110 + 1500)
+
+    def test_what_a_page_says_is_kept_for_the_next_window(self):
+        import collections
+        from pilot.loop import _keep_text
+        seen = collections.OrderedDict()
+        page = self.look([el(i, "AXStaticText", value="Row %d: Widget %d costs $%d.00 and ships in two days" % (i, i, i * 10),
+                             actions=()) for i in range(1, 8)])
+        self.assertEqual(_keep_text(seen, page), [])
+        sheet = self.look([el(1, "AXButton", title="Add")])
+        sheet.app, sheet.window = {"name": "Numbers"}, {"title": "Untitled"}
+        kept = _keep_text(seen, sheet)
+        self.assertEqual(len(kept), 1)
+        self.assertIn("Widget 7 costs $70.00", kept[0][1])
+        # a secure field's contents never are
+        secret = self.look([el(i, "AXStaticText", value="x" * 60, actions=(), secure=True) for i in range(1, 8)])
+        secret.window = {"title": "Login"}
+        _keep_text(seen, secret)
+        self.assertNotIn("Preview: Login", seen)

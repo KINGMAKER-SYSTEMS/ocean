@@ -74,6 +74,7 @@ class Config:
     resume_after_move_ms: int = 600    # after the pointer only moved (no click, key or scroll)
     settle_timeout_ms: int = 1500
     settle_ms: int = 150
+    open_wait_ms: int = 5000       # how long to wait for a window to come up after a file is opened from a list
     drop_wait_ms: int = 2500       # how long to wait for a list to redraw after a drag and drop
     medium_review_ms: int = 4000
     high_review_ms: int = 30000

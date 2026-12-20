@@ -32,7 +32,7 @@ from .deskd_client import (BadRequest, DeskdError, DeskdGone, DeskdTimeout, NotF
 from .instant import installed_apps, instant_command
 from .journal import Journal
 from .model import ModelCall, ModelCancelled, ModelClient, ModelError, ModelTimeout, ModelUnavailable
-from .observe import (DIALOG_SUBROLES, ROW_ROLES, Candidate, Frame, Observation, changes_between, find_named, items_of,
+from .observe import (DIALOG_SUBROLES, READABLE_ROLES, ROW_ROLES, Candidate, Frame, Observation, changes_between, find_named, items_of,
                       match_candidate, observe, short_role,
                       one_line, same_element)
 from .places import PlaceIndex, file_panel, resolve_place
@@ -1764,7 +1764,8 @@ class Pilot(object):
         and goes to look at an unfinished one; asked without time to think
         it does neither. True when the check was started: the done waits."""
         n = self.cfg.done_check_after
-        if not n or task.done_checked or task.cycles < n:     # looks, not key presses: one long reply is not a long task
+        empty = task.steps == 0 and not (a.summary or "").strip()   # nothing done and nothing reported
+        if not n or task.done_checked or (task.cycles < n and not empty):   # looks, not key presses: one long reply is not a long task
             return False
         task.done_checked = True
         task.think_next = True
@@ -2380,6 +2381,8 @@ class Pilot(object):
                 self._batch_focus = g.cand
             task.drag_check = _drag_names(a, g.cand, cur) if err is None else None
             self._await_drop(task)
+            if err is None and a.do == "double_click" and g.cand is not None and g.cand.role in ROW_ROLES:
+                self._await_window(cur)
             task.last_key = key
             if task.same >= 1:
                 task.force_vision = True
@@ -2417,6 +2420,24 @@ class Pilot(object):
         if a.do == "key":
             return not is_nav_combo(a.combo or "")
         return True
+
+    def _await_window(self, before: Observation) -> None:
+        """A file opened from a list brings up its app, which can take
+        seconds (Numbers took five). Wait, up to `open_wait_ms`, until the
+        app or window in front is not the one the double-click was made in."""
+        def front(ob):
+            return ((ob.app or {}).get("name"), ob.window.get("title") if isinstance(ob.window, dict) else None)
+        was = front(before)
+        end = time.monotonic() + self.cfg.open_wait_ms / 1000.0
+        while time.monotonic() < end:
+            time.sleep(0.25)
+            try:
+                ob = observe(self.deskd, "ax", self.cfg.max_candidates, 0, False, False, None,
+                             None, self.cfg.capture_max_width)
+            except (Stopped, DeskdError):
+                return
+            if front(ob) != was:
+                return
 
     def _await_drop(self, task: Task) -> None:
         """A list takes a moment to redraw after a drop (about a second in
@@ -2721,9 +2742,17 @@ def _keep_text(seen: "collections.OrderedDict", ob: Observation) -> List[Tuple[s
     title = one_line((ob.window or {}).get("title") or "", 80) if isinstance(ob.window, dict) else ""
     here = "%s: %s" % (app, title) if title else None
     main = next((c for c in ob.candidates if c.long_value and isinstance(c.value, str) and not c.secure), None)
-    if here and main is not None and len(main.value.strip()) >= 12:
+    text = main.value.strip() if main is not None else ""
+    if main is None:
+        # no one text area: a web page, a PDF. What it says is in its text elements.
+        parts = [one_line(c.label or c.value, 300) for c in ob.candidates
+                 if c.role in READABLE_ROLES and not c.secure and isinstance(c.label or c.value, str)
+                 and (c.label or c.value).strip()]
+        joined = "\n".join(parts)
+        text = joined if len(joined) >= 200 else ""
+    if here and len(text) >= 12:
         seen.pop(here, None)
-        seen[here] = main.value.strip()[:KEPT_CHARS]
+        seen[here] = text[:KEPT_CHARS]
         while len(seen) > KEPT_DOCS:
             seen.popitem(last=False)
     out, total = [], 0

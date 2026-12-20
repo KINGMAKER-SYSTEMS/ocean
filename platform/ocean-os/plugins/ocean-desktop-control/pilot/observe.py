@@ -160,6 +160,8 @@ WEAK_ACTIONS = frozenset(["AXShowMenu", "AXScrollToVisible", "AXShowDefaultUI", 
                           "AXRaise", "AXScrollUpByPage", "AXScrollDownByPage", "AXScrollLeftByPage",
                           "AXScrollRightByPage"])
 MAX_READABLE = 40           # free-standing text lines offered per observation
+READING_MAX = 260           # characters of one piece of static text shown whole
+READING_BUDGET = 3000       # and of all of them in one look, beyond their first 48 each
 LONG_VALUE_MAX = 1500       # characters of the main text area shown to the planner
 
 
@@ -411,12 +413,21 @@ class Observation(object):
         fr = self.frame if self.image_b64 else None
         lines.append("Elements (number role \"name\" =value flags%s):"
                      % (" @x,y in 0-1000 screenshot coords" if fr is not None else ""))
+        reading = READING_BUDGET
         for c in self.candidates:
             s = "%d %s" % (c.idx, short_role(c.role))
             if c.label:
-                s += ' "%s"' % _clip(c.label, 110 if c.role in ROW_ROLES else LABEL_MAX)
+                room = 110 if c.role in ROW_ROLES else LABEL_MAX
+                if c.role in READABLE_ROLES and len(c.label) > room and reading > 0:
+                    room = min(READING_MAX, room + reading)     # text is there to be read, not just found
+                    reading -= min(len(c.label), room) - LABEL_MAX
+                s += ' "%s"' % _clip(c.label, room)
             if c.value:
-                s += " =%s" % _clip(c.value, LONG_VALUE_MAX if c.long_value else 60)
+                room = LONG_VALUE_MAX if c.long_value else 60
+                if c.role in READABLE_ROLES and not c.long_value and len(c.value) > room and reading > 0:
+                    room = min(READING_MAX, room + reading)
+                    reading -= min(len(c.value), room) - 60
+                s += " =%s" % _clip(c.value, room)
             if c.selection:
                 s += ' [selected text: "%s"]' % _clip(c.selection, 80)
             flags = []
