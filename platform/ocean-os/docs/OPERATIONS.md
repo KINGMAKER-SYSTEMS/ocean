@@ -123,8 +123,12 @@ per model at a time unless `OCEAN_LOCAL_PARALLEL` names the base URL or `*`,
 for example `OCEAN_LOCAL_PARALLEL=http://127.0.0.1:8080/v1=4` for a
 llama.cpp server started with four slots. Without the gate, a request queued
 behind another on a one-slot server receives no bytes, trips the stall timeout,
-and is re-sent while the server still runs the abandoned copy. The gate is per
-daemon process: several daemons sharing one server still queue at the server.
+and is re-sent while the server still runs the abandoned copy. The gate also
+spans processes: daemons on one host (one per seat, say) take turns through lock
+files in `OCEAN_LOCAL_GATE_DIR`, by default `ocean-model-gate` under the system
+temporary directory, so they must share that directory to share the limit. A
+crashed daemon's slot is freed by the kernel. If the directory is unusable the
+daemon logs it and gates only itself.
 
 Add a backup login in either of these ways:
 
