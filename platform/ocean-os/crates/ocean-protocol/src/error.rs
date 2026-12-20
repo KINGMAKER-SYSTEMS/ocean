@@ -281,6 +281,45 @@ mod tests {
 
     use super::*;
 
+    fn provider_error(status: u16) -> Error {
+        Error::ProviderError {
+            status,
+            body: String::new(),
+        }
+    }
+
+    fn exhausted(source: Error) -> Error {
+        Error::RetryExhausted {
+            attempts: 3,
+            source: Box::new(source),
+        }
+    }
+
+    #[test]
+    fn http_status_returns_the_provider_status() {
+        assert_eq!(provider_error(429).http_status(), Some(429));
+    }
+
+    #[test]
+    fn http_status_follows_retry_sources_recursively() {
+        assert_eq!(exhausted(provider_error(503)).http_status(), Some(503));
+        let nested = exhausted(exhausted(provider_error(500)));
+        assert_eq!(nested.http_status(), Some(500));
+        assert_eq!(exhausted(Error::Cancelled).http_status(), None);
+    }
+
+    #[test]
+    fn http_status_is_none_for_errors_without_a_status() {
+        for error in [
+            Error::Cancelled,
+            Error::Other("unknown".into()),
+            Error::MissingApiKey("provider".into()),
+            Error::StreamDropped("disconnected".into()),
+        ] {
+            assert_eq!(error.http_status(), None, "{error:?}");
+        }
+    }
+
     #[test]
     fn codex_usage_limit_is_an_exhausted_account_with_its_reset() {
         let err = Error::ProviderError {

@@ -581,10 +581,21 @@ mod tests {
     }
 
     #[test]
+    fn is_mention_char_accepts_ascii_word_chars_only() {
+        for c in ['a', 'Z', '0', '_', '.', '-'] {
+            assert!(is_mention_char(c), "{c:?}");
+        }
+        for c in ['@', ' ', '*', 'é'] {
+            assert!(!is_mention_char(c), "{c:?}");
+        }
+    }
+
+    #[test]
     fn mention_boundary_is_unicode_aware() {
         assert!(mention_start_boundary(None));
         assert!(mention_start_boundary(Some(' ')));
         assert!(!mention_start_boundary(Some('a')));
+        assert!(!mention_start_boundary(Some('5')));
         assert!(!mention_start_boundary(Some('é')));
     }
 
