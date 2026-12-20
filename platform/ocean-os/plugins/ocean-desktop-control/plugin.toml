@@ -39,7 +39,7 @@ input_schema = { type = "object", properties = { goal = { type = "string", minLe
 
 [[tool]]
 name = "desktop_redirect"
-description = "Acts on the user's desktop. Send a correction to the task that is running now, for example 'sort by name instead'. The assistant abandons the step in flight and replans. Refused when no task is running or after a stop. Also refused while a review card is open: a correction at that point would cancel the action the person is looking at, so ask the person to answer the card at the screen instead. Approving a review and resuming after a stop are done only by the person at the screen; this plugin has no tool for either."
+description = "Acts on the user's desktop. Send a correction to the task that is running now, for example 'sort by name instead'. The assistant abandons the step in flight and replans. Refused when no task is running or after a stop, and while the assistant is paused (the person is using the machine or asked it to wait). Also refused while a review card is open: a correction at that point would cancel the action the person is looking at, so ask the person to answer the card at the screen instead. Approving a review and resuming after a stop are done only by the person at the screen; this plugin has no tool for either."
 input_schema = { type = "object", properties = { text = { type = "string", minLength = 1, maxLength = 2000 } }, required = ["text"], additionalProperties = false }
 
 # ---- Stop group (separately gateable: allow stop without allowing action)

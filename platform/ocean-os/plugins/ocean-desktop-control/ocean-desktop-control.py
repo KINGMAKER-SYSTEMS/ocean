@@ -41,6 +41,7 @@ MAX_LINE_BYTES = 1_000_000  # a longer pilot line is dropped, not buffered forev
 MAX_RESULT_CHARS = 6000
 MAX_HISTORY_ENTRIES = 50
 MAX_TASK_ROWS = 50
+MAX_CALLS_IN_FLIGHT = 8  # more than this at once is a caller bug; refuse instead of piling up threads
 
 # `listening` is idle with the microphone open: a resting state, not busy.
 BUSY_STATES = {"thinking", "acting", "paused", "review"}
@@ -108,7 +109,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "desktop_redirect",
-        "description": "Acts on the user's desktop. Send a correction to the task that is running now, for example 'sort by name instead'. The assistant abandons the step in flight and replans. Refused when no task is running or after a stop. Also refused while a review card is open: a correction at that point would cancel the action the person is looking at, so ask the person to answer the card at the screen instead. " + HUMAN_ONLY,
+        "description": "Acts on the user's desktop. Send a correction to the task that is running now, for example 'sort by name instead'. The assistant abandons the step in flight and replans. Refused when no task is running or after a stop, and while the assistant is paused (the person is using the machine or asked it to wait). Also refused while a review card is open: a correction at that point would cancel the action the person is looking at, so ask the person to answer the card at the screen instead. " + HUMAN_ONLY,
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -708,6 +709,21 @@ class DesktopControl:
                         "pilot_error": {"code": error.code, "message": error.message},
                     },
                 )
+            if error.code in ("paused", "waiting_for_person"):
+                # PILOT.md: an agent cannot lift the person's pause or answer a
+                # question the assistant asked the person. Nothing was changed.
+                why = ("The person paused the assistant; only they can continue it."
+                       if error.code == "paused" else
+                       "The assistant asked the person a question and is waiting for their answer; "
+                       "an agent cannot answer it for them.")
+                return render(
+                    [why + " The request was refused and nothing was changed.", HUMAN_ONLY],
+                    {
+                        "ok": False,
+                        "refused": error.code,
+                        "pilot_error": {"code": error.code, "message": error.message},
+                    },
+                )
             if error.code == "no_review":
                 return render(
                     ["No review card is open any more; nothing was answered or cancelled."],
@@ -1004,6 +1020,17 @@ class DesktopControl:
                     ],
                     {"ok": False, "refused": "review_open", "state": state, "task_id": task.get("id"), "review_waiting": review},
                 )
+            if state == "paused":
+                # Paused means the person is using the machine or told the assistant
+                # to wait. A correction from an agent would set it moving again.
+                return render(
+                    [
+                        "The assistant is paused: the person is using the machine or asked it to wait. "
+                        "The correction was not sent. Try again once it is working again, or ask the person.",
+                        HUMAN_ONLY,
+                    ],
+                    {"ok": False, "refused": "paused", "state": state, "task_id": task.get("id")},
+                )
             if state not in ACTIVE_STATES or not task.get("id"):
                 return render(
                     [f"No task is running (state {state}); nothing to redirect. Use desktop_task to start one."],
@@ -1039,6 +1066,7 @@ class Server:
         self.control = control
         self.out = out or sys.stdout
         self.lock = threading.Lock()
+        self._slots = threading.BoundedSemaphore(MAX_CALLS_IN_FLIGHT)
 
     def write(self, response: dict[str, Any]) -> None:
         line = json.dumps(response, separators=(",", ":"), ensure_ascii=False)
@@ -1076,11 +1104,16 @@ class Server:
         if not isinstance(params, dict) or not isinstance(params.get("name"), str):
             self.write(rpc_error(message_id, -32602, "invoke_tool params must be an object with a string name"))
             return None
-        thread = threading.Thread(target=self._invoke, args=(message_id, params["name"], params.get("args")), daemon=True)
+        # A stop is never refused or queued: it does not take a slot.
+        slot = params["name"] != "desktop_stop"
+        if slot and not self._slots.acquire(blocking=False):
+            self.write(rpc_error(message_id, -32000, f"busy: {MAX_CALLS_IN_FLIGHT} calls already in flight"))
+            return None
+        thread = threading.Thread(target=self._invoke, args=(message_id, params["name"], params.get("args"), slot), daemon=True)
         thread.start()
         return thread
 
-    def _invoke(self, message_id: Any, name: str, args: Any) -> None:
+    def _invoke(self, message_id: Any, name: str, args: Any, slot: bool = False) -> None:
         try:
             response = {"jsonrpc": "2.0", "id": message_id, "result": self.control.invoke(name, args)}
         except UnknownTool as error:
@@ -1090,6 +1123,9 @@ class Server:
         except Exception as error:  # one bad call never kills the plugin
             print(f"{PLUGIN_NAME} internal error: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
             response = rpc_error(message_id, -32603, "internal plugin error")
+        finally:
+            if slot:
+                self._slots.release()
         self.write(response)
 
     def serve(self, stream: Any = None) -> int:

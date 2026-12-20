@@ -86,7 +86,8 @@ Every result is short text followed by one line of JSON, bounded to about 6 KB.
   opens between the plugin's status check and its request, the tool result
   says a review is open and only the person at the screen can answer it.
 - `desktop_task` refuses while another task runs or after a stop.
-  `desktop_redirect` refuses while a review card is open: a correction from
+  `desktop_redirect` refuses while the assistant is paused (the person is
+  using the machine or asked it to wait) and while a review card is open: a correction from
   the person would deny the action under review, and cancelling what the
   person is looking at is their decision, not an agent's. The agent is told to
   ask them.

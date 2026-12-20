@@ -648,6 +648,27 @@ class ActingToolTests(PilotTestCase):
         self.assertEqual(data["task_id"], "t5")
         self.assertEqual(self.pilot.requests[-1]["params"], {"text": "sort by name instead", "source": "agent"})
 
+    def test_redirect_refused_while_paused(self):
+        # Paused is the person's state: an agent's correction must not set it moving.
+        start_task(self.pilot, "t7", "sort")
+        self.pilot.state = "paused"
+        result = self.invoke("desktop_redirect", {"text": "continue"})
+        data = self.data(result)
+        self.assertEqual((data["ok"], data["refused"], data["task_id"]), (False, "paused", "t7"))
+        self.assertNotIn("say", self.pilot.methods())
+
+    def test_person_only_refusals_from_the_pilot_are_reported_plainly(self):
+        for code, words in (("paused", "only they can continue it"),
+                            ("waiting_for_person", "an agent cannot answer it for them")):
+            self.pilot.say_error = code
+            result = self.invoke("desktop_task", {"goal": "x", "wait_s": 1})
+            data = self.data(result)
+            self.assertEqual((data["ok"], data["refused"]), (False, code))
+            self.assertEqual(data["pilot_error"]["code"], code)
+            self.assertIn(words, result)
+            self.assertIn("nothing was changed", result)
+        self.assertFalse(set(self.pilot.methods()) & FORBIDDEN_METHODS, self.pilot.methods())
+
     def test_redirect_refused_when_listening(self):
         self.pilot.state = "listening"  # a resting state: no task to redirect
         self.assertEqual(self.data(self.invoke("desktop_redirect", {"text": "x"}))["refused"], "no_task")
@@ -828,6 +849,31 @@ class JsonRpcTests(unittest.TestCase):
         server = module.Server(module.DesktopControl(lambda: "/nonexistent/pilot.sock"), out)
         server.serve(iter(line + "\n" for line in lines))
         return [json.loads(line) for line in out.getvalue().splitlines()]
+
+    def test_calls_in_flight_are_capped_but_a_stop_always_runs(self):
+        out = io.StringIO()
+        release = threading.Event()
+
+        class Slow:
+            def invoke(self, name, args):
+                if name != "desktop_stop":
+                    release.wait(5)
+                return name
+
+        server = module.Server(Slow(), out)
+        call = lambda i, name: json.dumps({"jsonrpc": "2.0", "id": i, "method": "invoke_tool", "params": {"name": name, "args": {}}})
+        threads = [server.handle(call(i, "desktop_status")) for i in range(module.MAX_CALLS_IN_FLIGHT)]
+        self.assertTrue(all(threads))
+        self.assertIsNone(server.handle(call(100, "desktop_status")))      # over the cap: refused at once
+        stop = server.handle(call(101, "desktop_stop"))                    # a stop is never refused
+        stop.join(2)
+        replies = {r["id"]: r for r in map(json.loads, out.getvalue().splitlines())}
+        self.assertEqual(replies[100]["error"]["code"], -32000)
+        self.assertEqual(replies[101]["result"], "desktop_stop")
+        release.set()
+        for t in threads:
+            t.join(2)
+        self.assertIsNotNone(server.handle(call(102, "desktop_status")))  # slots came back
 
     def test_malformed_input_is_survived(self):
         responses = self.run_lines([
