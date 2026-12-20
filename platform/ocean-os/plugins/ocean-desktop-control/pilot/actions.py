@@ -226,7 +226,9 @@ _CMD_WORDS = {"press": "press", "click": "click", "dclick": "double_click",
               # answered by the loop from the disk (file names and the text of plain documents); touches nothing
               "search": "search", "files": "search", "locate": "search", "grep": "search",
               # answered by the loop from this Mac's own help books; touches nothing
-              "help": "help", "howto": "help", "manual": "help"}
+              "help": "help", "howto": "help", "manual": "help",
+              # answered by the loop from a look at the screen by the local screen model; touches nothing
+              "look": "look", "see": "look"}
 _RISK_MARK = {"!high": "high", "!medium": "medium", "!low": "low"}
 _CLICK_KINDS = ("click", "double_click", "right_click")
 _MOD_WORDS = {"cmd": "cmd", "command": "cmd", "shift": "shift", "alt": "alt", "option": "alt",
@@ -519,6 +521,11 @@ def _one_command(toks: List[Tuple[str, Any]]) -> Dict[str, Any]:
         q = " ".join(str(t[1]) for t in args).strip()
         if not q or len(q) > 120 or any(ch in q for ch in "\n\r\t"):
             raise InvalidAction('help needs a few words in quotes: help "combine pdfs"')
+        raw["query"] = q
+    elif do == "look":
+        q = " ".join(str(t[1]) for t in args).strip()
+        if len(q) > 160 or any(ch in q for ch in "\n\r\t"):
+            raise InvalidAction('look takes a few words in quotes, or nothing: look "the company logo"')
         raw["query"] = q
     elif do == "wait":
         if len(args) != 1 or ints[0] is None:
@@ -1015,6 +1022,22 @@ def _editor_over(send, c: Optional[Candidate], ob: Observation) -> Optional[bool
            (f[0] - 2 <= cmid[0] <= f[0] + f[2] + 2 and f[1] - 2 <= cmid[1] <= f[1] + f[3] + 2)
 
 
+# what holds a picture, a page or a drawing: where inside it a click lands is the point of the click
+_AREA_ROLES = ("AXImage", "AXScrollArea", "AXLayoutArea", "AXWebArea", "AXGroup", "AXSplitGroup", "AXCanvas",
+               "AXUnknown", "AXWindow")
+
+
+def _exact_point(a: Action, c: Candidate) -> bool:
+    """Whether a command aimed at a point acts at that point, not at the middle of
+    the element under it. A drag between two places always does: its ends are the
+    corners of what is being selected or moved. A click does when the element is an
+    area big enough that its middle is somewhere else altogether."""
+    if a.do == "drag" and not isinstance(a.to, int):
+        return True
+    f = c.frame or [0, 0, 0, 0]
+    return c.role in _AREA_ROLES and (f[2] > 200 or f[3] > 200)
+
+
 def ground(a: Action, ob: Observation) -> Grounded:
     """Resolve the action's target to an element and/or a screen point."""
     if a.target is not None:
@@ -1025,6 +1048,11 @@ def ground(a: Action, ob: Observation) -> Grounded:
             raise InvalidAction("no screen frame to resolve a point against")
         x, y = ob.frame.to_screen(a.point[0], a.point[1])
         snapped = ob.candidate_at(x, y)
+        if snapped is not None and _exact_point(a, snapped):
+            # a place inside a picture or canvas, or the start of a drag across one: the
+            # place itself, not the middle of whatever holds it. The element still goes
+            # with it, so the step is rated by what is under the pointer.
+            return Grounded(snapped, x, y, "vision")
         if snapped is not None:
             return Grounded(snapped, snapped.center[0], snapped.center[1], "vision")
         return Grounded(None, x, y, "vision")

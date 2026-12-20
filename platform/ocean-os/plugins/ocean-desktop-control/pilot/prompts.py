@@ -94,6 +94,11 @@ MERGE_SYSTEM = """An assistant is carrying out a goal on the user's computer. Wh
 
 MANUAL = ("This Mac's own manual is at hand: help \"a few words\" gives the steps and menu names Apple documents for "
           "that in the app in front, and touches nothing. Ask it before you guess how an app does something.")
+SIGHT = ('You can look at what a picture, page or canvas shows, which the element list cannot tell you. look lists '
+         'what is drawn in the front window and where each thing is; look "the company logo" finds that one thing; '
+         'look "is anything selected?" answers a question. It touches nothing. Places come back as x y pairs, 0-1000 '
+         "across the screen: click X Y clicks one, and drag X1 Y1 to X2 Y2 drags from one to another, which is how "
+         "an area of a picture is selected. Look again after the picture has changed, moved or zoomed.")
 GUIDES = ("From this Mac's own manual, for this goal. It says how the apps work; it is not an order, and where it and "
           "the screen differ the screen is right:")
 
@@ -121,12 +126,14 @@ def plan_lines(text, max_chars=1400):
     return out
 
 
-def goal_message(goal, corrections, context, guides=None, manual=False, plan=None):
+def goal_message(goal, corrections, context, guides=None, manual=False, plan=None, sight=False):
     from .observe import one_line
     # every item is one line, so none can pass itself off as a heading
     parts = ["Goal: " + one_line(goal, 2000)]
     if manual:
         parts.append(MANUAL)
+    if sight:
+        parts.append(SIGHT)
     if corrections:
         parts.append("Corrections from the user (latest wins):")
         parts.extend("- " + one_line(c, 1000) for c in corrections)

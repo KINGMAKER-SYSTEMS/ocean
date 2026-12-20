@@ -60,6 +60,7 @@ class Desktop(object):
             "Login": {"bundle_id": "com.example.login", "pid": 104},
             "Chat": {"bundle_id": "com.example.chat", "pid": 105},
             "Alert": {"bundle_id": "com.example.alert", "pid": 106},
+            "Viewer": {"bundle_id": "com.example.viewer", "pid": 107},
         }
         self.front = "Files"
         self.documents = {"Files": "/Volumes/Demo/Harbor"}   # app -> path its window shows
@@ -187,6 +188,11 @@ class Desktop(object):
             add("search", "AXTextField", None, value=self.chat["search"], desc="Search", actions=())
             add("thread", "AXStaticText", None, value="Sam: see you at 6")
             add("message", "AXTextField", None, value=self.chat["message"], desc="iMessage", actions=())
+        elif app == "Viewer":
+            # a picture that fills most of the window: one element, whatever is drawn in it
+            add("crop", "AXButton", "Crop")
+            els.append({"key": "picture", "role": "AXImage", "description": "site.png", "enabled": True,
+                        "frame": [100.0, 160.0, 800.0, 600.0], "actions": []})
         elif app == "Alert":
             add("text", "AXStaticText", None, actions=(),
                 value="Are you sure you want to permanently erase the items in the Trash? "
@@ -197,7 +203,7 @@ class Desktop(object):
 
     def window_title(self, app):
         return {"Files": "Documents", "Editor": "Untitled" + (" - Edited" if self.editor_text and not self.saved else ""),
-                "Mail": "New Message", "Login": "Sign in", "Chat": "Messages", "Alert": ""}[app]
+                "Mail": "New Message", "Login": "Sign in", "Chat": "Messages", "Alert": "", "Viewer": "site.png"}[app]
 
     def search_hits(self):
         q = (self.search or {}).get("query", "").strip().lower()
@@ -639,6 +645,10 @@ def handle(method, p):
         h = D.state_hash()
         change = 1.0 if D.last_hash is None else (0.0 if h == D.last_hash else 0.3)
         D.last_hash = h
+        reg = p.get("region")
+        if reg:     # a part of the screen: the picture is that part, and says where it came from
+            return {"b64": "ZmFrZQ==", "w": reg[2], "h": reg[3], "origin": [reg[0], reg[1]], "scale_x": 1.0,
+                    "scale_y": 1.0, "ts": time.time(), "change": change}
         return {"b64": "ZmFrZQ==", "w": 1000, "h": 800, "origin": [0, 0], "scale_x": 1.0,
                 "scale_y": 1.0, "ts": time.time(), "change": change}
     if method == "wait_settled":

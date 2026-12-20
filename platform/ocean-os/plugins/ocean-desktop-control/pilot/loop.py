@@ -183,6 +183,8 @@ class Task(object):
         self.think_next = False    # let the model reason on the next plan call (stuck)
         self.thought = 0           # plan calls made with reasoning on
         self.declined_again = 0    # times a step the person declined was sent again
+        self.looked = None         # type: Optional[str]   # what the last `look` saw, shown again for a few turns
+        self.looked_ttl = 0
         self.outline = None        # type: Optional[List[str]]   # the plan thought through before the first step
         self.planned = False       # that was tried (once per task, whatever came of it)
         self.keys = []             # type: List[str]  recent action keys, for the loop guard
@@ -1296,6 +1298,11 @@ class Pilot(object):
                             self._help_lookup(task, cur_box[0], raw)
                             stop_batch = True
                             break
+                        if raw.get("do") == "look":
+                            # what a picture shows, answered by the local screen model: nothing is touched
+                            self._look(task, cur_box[0], raw, epoch_box)
+                            stop_batch = True
+                            break
                         if raw.get("do") == "goto":
                             # a folder by name: the pilot finds it and writes the keys
                             steps = self._expand_goto(task, ob, raw, batch, cur_box)
@@ -1414,9 +1421,10 @@ class Pilot(object):
     def _messages(self, task: Task, ob: Observation):
         self._guide(task, ob)
         self._finder_search_seen(task, ob)
+        self._looked_again(task)
         goal_text = prompts.goal_message(task.goal, task.corrections, task.context,
                                          guides=list(task.guides.values()), manual=self.help is not None,
-                                         plan=task.outline)
+                                         plan=task.outline, sight=self._can_look())
         if task.prefix_hash is None:
             task.prefix_hash = hashlib.sha256((prompts.SYSTEM + goal_text).encode()).hexdigest()[:16]
             self.journal.write(task.id, "prompt_prefix", {"hash": task.prefix_hash,
@@ -1696,8 +1704,11 @@ class Pilot(object):
                     return "abandon"
                 self._call = call
             ex = grounders.request_extras(fam)
-            text, _ = self.sight.complete_text(grounders.build_messages(fam, name, b64),
-                                               max_tokens=int(ex.get("max_tokens") or 96), call=call)
+            limit = int(ex.pop("max_tokens", 96) or 96)
+            ex.pop("temperature", None)     # the client already sends 0
+            for _ in self.sight.stream(grounders.build_messages(fam, name, b64), call, limit, ex or None):
+                pass
+            text = call.text
             pt = grounders.parse(fam, text or "", int(frame.w), int(frame.h))
         except ModelCancelled:
             return "abandon"
@@ -1720,6 +1731,118 @@ class Pilot(object):
         self.journal.write(task.id, "sight", {"name": name, "found": True, "x": round(x), "y": round(y), "ms": ms,
                                               "model": self.sight.model})
         return nx, ny
+
+    def _can_look(self) -> bool:   # see LOOK_TURNS
+        return self.sight is not None and self.cfg.sight_family == "qwen"
+
+    def _looked_again(self, task: Task) -> None:
+        """What the last look saw stays in front of the planner for a few turns: it has to
+        pick a tool and then use the places, and it does not carry numbers in its head.
+        Not for longer, because the picture it describes will have changed."""
+        if task.looked and task.looked_ttl > 0:
+            task.looked_ttl -= 1
+            if not any(n.startswith(task.looked[:60]) for n in task.notes):
+                task.notes.append(task.looked)
+        elif task.looked:
+            task.looked = None
+
+    def _look(self, task: Task, cur: Observation, raw: Dict[str, Any], epoch_box: List[int]) -> Optional[str]:
+        """`look`, `look "a thing"`, `look "a question?"`: what the front window's picture,
+        page or canvas shows, from the local screen model, as a note for the planner's next
+        turn. Alone it lists what is drawn and where; with words it finds that thing; with
+        a question it answers it. Places are given in the look's own 0..1000 coordinates,
+        the ones `click X Y` and `drag X1 Y1 to X2 Y2` take, so a described part of a
+        picture can be clicked or dragged across. Only the front window is sent to the
+        model, and only to the model this session was started with. Nothing on the screen
+        is touched. Returns "abandon" when the person took over meanwhile."""
+        q = one_line(raw.get("query"), 160)
+        if not self._can_look():
+            task.invalid += 1
+            task.notes.append("look was not run: this session has no way to look at pictures. Work from the "
+                              "element list and the app's menus.")
+            return None
+        kind = "list" if not q else ("ask" if q.endswith("?") else "find")
+        t0 = time.monotonic()
+        call = ModelCall()
+        prev = None
+        boxes, answer, err, frame, digest = [], "", None, None, ""
+        try:
+            params = {"max_width": self.cfg.capture_max_width, "format": "jpeg", "quality": 0.7, "out": "b64"}
+            wf = cur.window.get("frame") if isinstance(cur.window, dict) else None
+            cap = None
+            if isinstance(wf, (list, tuple)) and len(wf) == 4 and wf[2] >= 80 and wf[3] >= 80:
+                try:        # the window alone: less for the model to read, and nothing of the person's other windows
+                    cap = self.deskd.call("capture", dict(params, region=[round(float(v)) for v in wf]))
+                except (BadRequest, NotFound):
+                    cap = None      # partly off the screen: the whole screen then
+            if not cap:
+                cap = self.deskd.call("capture", params) or {}
+            b64 = cap.get("b64")
+            if not b64:
+                raise ValueError("no screenshot")
+            frame = Frame.from_capture(cap)
+            digest = hashlib.sha256(b64.encode()).hexdigest()[:12]
+            with self._cv:
+                if self.epoch != epoch_box[0] or self.stopped:
+                    return "abandon"
+                prev, self._call = self._call, call
+            self._caption("Looking at the picture.", "status", 6000)
+            for _ in self.sight.stream(grounders.look_messages(kind, q, b64), call,
+                                       160 if kind == "ask" else 500, {"reasoning_effort": "none"}):
+                pass
+            text = grounders.strip_thinking(call.text or "")
+            if kind == "ask":
+                answer = one_line(text, 400)
+            else:
+                boxes = grounders.parse_boxes(text)
+        except ModelCancelled:
+            return "abandon"
+        except (DeskdError, ModelError, ModelTimeout, ModelUnavailable, ValueError, OSError) as e:
+            err = one_line(e, 200) or type(e).__name__
+        finally:
+            with self._cv:
+                if self._call is call:
+                    self._call = prev
+        ms = round((time.monotonic() - t0) * 1000)
+        to_norm = (cur.frame or self.display_frame or frame)
+        places = []  # type: List[Tuple[str, int, int, int, int]]
+        for label, x1, y1, x2, y2 in boxes:
+            ax, ay = to_norm.to_norm(*frame.to_screen(x1, y1))
+            bx, by = to_norm.to_norm(*frame.to_screen(x2, y2))
+            places.append((one_line(label, 60).replace(";", ",") or "(no name)", ax, ay, bx, by))
+        self.journal.write(task.id, "look", {"mode": kind, "query": q, "ms": ms, "model": self.sight.model,
+                                             "error": err, "things": [list(p) for p in places],
+                                             "answer": answer or None, "image": digest})
+        key = "look %s %s" % (q.lower(), digest)
+        again = key in task.found
+        task.found.add(key)
+        what = ('look "%s"' % q) if q else "look"
+        if err:
+            task.invalid += 1
+            task.looked, task.looked_ttl = None, 0
+            task.notes.append("%s could not be answered (%s). Work from the element list and the app's menus."
+                              % (what, err))
+            return None
+        if kind == "ask":
+            note = "Looked at the front window. %s -> %s" % (q, answer or "(no answer)")
+        elif not places:
+            note = ("Looked at the front window: %s." % ('"%s" was not seen in it' % q if q else
+                                                         "nothing drawn in it could be told apart"))
+        else:
+            first = places[0]
+            note = ("Looked at the front window%s. Each thing with its top-left and bottom-right corner, as x y on "
+                    "the screen (0-1000), as it was at that moment: %s. To select the area of one, drag from its "
+                    "first corner to its second, like drag %d %d to %d %d; to click one, click X Y in its middle. "
+                    "Look again once the picture has changed, moved or zoomed."
+                    % (' for "%s"' % q if q else "",
+                       "; ".join("%s: %d %d to %d %d" % p for p in places),
+                       first[1], first[2], first[3], first[4]))
+        task.looked, task.looked_ttl = note, (LOOK_TURNS if places else 0)
+        task.notes.append(note + (" You looked at this same picture before: act on it now." if again else ""))
+        task.recent.append("%s -> %s" % (what, ("answered" if kind == "ask" else "%d things" % len(places))))
+        if again:
+            task.invalid += 1
+        return None
 
     def _recall(self, task: Task, ob: Observation) -> Optional[str]:
         """What the notebook holds for this app and goal, once per app per
@@ -1868,7 +1991,7 @@ class Pilot(object):
             task.prefix_hash = None        # the goal text has changed: journal the new prefix
             messages[1]["content"] = prompts.goal_message(
                 task.goal, task.corrections, task.context, guides=list(task.guides.values()),
-                manual=self.help is not None, plan=task.outline)
+                manual=self.help is not None, plan=task.outline, sight=self._can_look())
             self.emit("outline", lines=[l.strip() for l in lines], ms=ms)
             numbered = [l.strip()[:80] for l in lines if l.strip()[:1].isdigit()][:8]
             if numbered and task.plan is None:
@@ -2361,10 +2484,16 @@ class Pilot(object):
         t_ground = (time.monotonic() - t0) * 1000
         at_failed = False
         risk_cand = g.cand
-        if risk_cand is None and a_run.point is not None and a_run.do in POINTER_KINDS and g.x is not None:
+        # a place inside a picture or other large area, not its middle (actions._exact_point):
+        # the area is only what holds the place, so the step is rated by what is really there
+        inside = (g.cand is not None and a_run.point is not None and g.x is not None and
+                  (abs(g.x - g.cand.center[0]) > 0.5 or abs(g.y - g.cand.center[1]) > 0.5))
+        if (risk_cand is None or inside) and a_run.point is not None and a_run.do in POINTER_KINDS and g.x is not None:
             self._at_failed = False
-            risk_cand = self._element_at(g.x, g.y)   # what is really under the point
+            real = self._element_at(g.x, g.y)   # what is really under the point
             at_failed = self._at_failed
+            if real is not None or not inside:
+                risk_cand = real
         if g.cand is not None and g.cand.grid and a_run.do in POINTER_KINDS and g.x is not None:
             # A cell is chosen with a real click, which lands on whatever is on top at that
             # point while the rating is for the cell. A button or a dialog over the cell is
@@ -3103,6 +3232,7 @@ def _keep_text(seen: "collections.OrderedDict", ob: Observation) -> List[Tuple[s
 
 
 # commands that can fall back to finding their target by sight, and what they become at a point
+LOOK_TURNS = 4     # planner turns that what a look saw stays in front of it
 _SIGHT_VERBS = {"press": "click", "click": "click", "double_click": "double_click", "right_click": "right_click"}
 _NAV_KEYS = frozenset(["up", "down", "left", "right", "pageup", "pagedown", "tab", "space", "home", "end"])
 

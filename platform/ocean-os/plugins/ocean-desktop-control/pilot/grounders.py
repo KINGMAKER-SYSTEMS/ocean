@@ -317,3 +317,53 @@ def parse(family: str, text: str, width: int, height: int, **kw) -> Optional[Poi
     if family == "tars":
         return tars_parse(text, width, height, kw.get("min_tokens", 1024), kw.get("max_tokens", 2048))
     raise ValueError("unknown grounder family %r" % family)
+
+
+# --- looking at a picture (Qwen3-VL family: boxes in 0-1000 of the image) -------
+
+LOOK_LIST = ("This is one window of a Mac app. List each distinct thing drawn in the picture, page or canvas it "
+             "shows: shapes, panels, photos, charts, blocks of text. Leave out the app's own toolbar, buttons and "
+             'title bar. Reply with only JSON: [{"label": "<a few words: colour and what it is>", '
+             '"bbox_2d": [x1, y1, x2, y2]}], at most 12 items.')
+LOOK_FIND = ('Find {target} in this screenshot. Reply with only JSON: [{{"label": "<what it is>", '
+             '"bbox_2d": [x1, y1, x2, y2]}}], one item for each match, at most 6. Reply [] if it is not there.')
+LOOK_ASK = ("Answer from what this screenshot shows, in one or two short sentences. Say so if it cannot be told "
+            "from the screenshot. The question: {target}")
+LOOK_KINDS = ("list", "find", "ask")
+
+
+def look_messages(kind: str, words: str, image_b64: str, mime: str = "image/jpeg") -> List[Dict[str, Any]]:
+    """One question to a Qwen3-VL family model about a screenshot: `list` what is
+    drawn, `find` the thing called `words`, or `ask` the question in `words`."""
+    if kind not in LOOK_KINDS:
+        raise ValueError("unknown look %r" % kind)
+    text = LOOK_LIST if kind == "list" else (LOOK_FIND if kind == "find" else LOOK_ASK).format(target=words)
+    return [{"role": "user", "content": [_image_part(image_b64, mime), {"type": "text", "text": text}]}]
+
+
+_BOX_RX = re.compile(r'"bbox_2d"\s*:\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,'
+                     r'\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]')
+_LABEL_RX = re.compile(r'"label"\s*:\s*"((?:[^"\\]|\\.)*)"')
+
+
+def parse_boxes(text: str, limit: int = 12) -> List[Tuple[str, float, float, float, float]]:
+    """(label, x1, y1, x2, y2) for each box in a reply, in the image's 0..1000
+    coordinates, corners put in order and kept inside the image. A box with no
+    area is dropped. Read item by item, so one cut-off item loses only itself."""
+    out = []  # type: List[Tuple[str, float, float, float, float]]
+    t = strip_thinking(text)
+    for item in re.findall(r"\{[^{}]*\}", t):
+        m = _BOX_RX.search(item)
+        if not m:
+            continue
+        x1, y1, x2, y2 = (max(0.0, min(1000.0, float(v))) for v in m.groups())
+        x1, x2 = min(x1, x2), max(x1, x2)
+        y1, y2 = min(y1, y2), max(y1, y2)
+        if x2 - x1 < 2 or y2 - y1 < 2:
+            continue
+        lm = _LABEL_RX.search(item)
+        label = " ".join((lm.group(1) if lm else "").replace('\\"', '"').split())[:60]
+        out.append((label, x1, y1, x2, y2))
+        if len(out) >= limit:
+            break
+    return out
