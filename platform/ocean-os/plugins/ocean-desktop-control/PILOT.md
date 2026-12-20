@@ -247,6 +247,13 @@ model. Journal files are created with mode 0600. Text typed into a
 secure field is never attempted, so never recorded; other typed text is
 truncated to 200 characters.
 
+A journal holds text read from the screen (up to 6000 characters a step), so
+it is not kept for ever. When the pilot starts it keeps the journals and
+saved frames of the 200 newest tasks and drops any older than 30 days
+(`retain_tasks`, `retain_days`; 0 turns a limit off). Only files the pilot
+named itself are removed. A state directory that already exists keeps the
+permissions it has; one the pilot creates is owner-only.
+
 ## Risk tiers
 
 Every action is classified before it runs.

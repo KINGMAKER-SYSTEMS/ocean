@@ -61,6 +61,10 @@ class Config:
     state_dir: str = DEFAULT_STATE_DIR
     socket_path: Optional[str] = None
     keep_frames: bool = False
+    # At start-up, keep the journals (and saved frames) of this many newest
+    # tasks and nothing older than this many days. 0 turns a limit off.
+    retain_tasks: int = 200
+    retain_days: int = 30
     # Before a task's first look, note where the front window of every other
     # running app is (its file or folder), within this many ms. 0 turns it off.
     seed_places_ms: int = 300

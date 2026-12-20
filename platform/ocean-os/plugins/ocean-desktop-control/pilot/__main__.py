@@ -53,7 +53,12 @@ def cmd_serve(a) -> int:
         return 2
     deskd = DeskdClient(argv=None if a.deskd_socket else argv, socket_path=a.deskd_socket,
                         stderr=sys.stderr).start()
-    pilot = Pilot(cfg, deskd, planner, vision, Journal(cfg.state_dir)).start()
+    journal = Journal(cfg.state_dir)
+    try:
+        journal.prune(cfg.retain_tasks, cfg.retain_days)
+    except OSError as e:
+        sys.stderr.write("pilot: could not prune old task journals: %s\n" % e)
+    pilot = Pilot(cfg, deskd, planner, vision, journal).start()
     stt_cmd = a.stt_cmd or default_stt_cmd()
     glue = VoiceGlue(pilot, SttEngine(stt_cmd, serve=True) if stt_cmd else None)
     if glue.stt is not None and a.listen and a.listen_engine == "pcm":

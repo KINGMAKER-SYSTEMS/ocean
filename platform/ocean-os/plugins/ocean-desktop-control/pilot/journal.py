@@ -6,6 +6,8 @@ never stores text typed into secure fields; other typed text is truncated to
 
 import json
 import os
+import re
+import stat
 import threading
 import time
 from typing import Any, Dict, List, Optional
@@ -13,7 +15,15 @@ from typing import Any, Dict, List, Optional
 from .observe import one_line
 
 
+# A task journal the pilot wrote: 20261220-142233-a1b2c3.jsonl
+TASK_FILE = re.compile(r"^(\d{8}-\d{6}-[0-9a-f]{6})\.jsonl$")
+
+
 def _mkdir_private(path: str) -> None:
+    """Create `path` owner-only. A folder that is already there is left as
+    it is: it may be one the person pointed the pilot at."""
+    if os.path.isdir(path):
+        return
     os.makedirs(path, mode=0o700, exist_ok=True)
     try:
         os.chmod(path, 0o700)
@@ -50,6 +60,82 @@ class Journal(object):
 
     def index(self, entry: Dict[str, Any]) -> None:
         self._append(self.index_path, entry)
+
+    # ---- retention -------------------------------------------------------
+    def prune(self, keep_tasks: int = 200, max_age_days: int = 30, now: Optional[float] = None) -> int:
+        """Drop the journals (and saved frames) of all but the newest
+        `keep_tasks` tasks, and of any task older than `max_age_days`. Only
+        files the pilot named itself are touched. Returns how many tasks
+        went. 0 for either limit turns that limit off."""
+        now = time.time() if now is None else now
+        found = []
+        try:
+            names = os.listdir(self.tasks_dir)
+        except OSError:
+            return 0
+        for name in names:
+            m = TASK_FILE.match(name)
+            if not m:
+                continue
+            p = os.path.join(self.tasks_dir, name)
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                found.append((st.st_mtime, m.group(1), p))
+        found.sort(reverse=True)
+        gone = []
+        for i, (mtime, tid, p) in enumerate(found):
+            too_many = keep_tasks > 0 and i >= keep_tasks
+            too_old = max_age_days > 0 and now - mtime > max_age_days * 86400.0
+            if too_many or too_old:
+                gone.append((tid, p))
+        if not gone:
+            return 0
+        with self._lock:
+            for tid, p in gone:
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+                self._drop_frames(tid)
+            dead = set(tid for tid, _ in gone)
+            try:
+                with open(self.index_path, "r", encoding="utf-8") as fh:
+                    lines = fh.readlines()
+            except OSError:
+                lines = []
+            kept = []
+            for line in lines:
+                try:
+                    tid = json.loads(line).get("id")
+                except (ValueError, AttributeError):
+                    continue
+                if tid not in dead:
+                    kept.append(line if line.endswith("\n") else line + "\n")
+            if lines:
+                tmp = self.index_path + ".tmp"
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                try:
+                    os.write(fd, "".join(kept).encode("utf-8"))
+                finally:
+                    os.close(fd)
+                os.replace(tmp, self.index_path)
+        return len(gone)
+
+    def _drop_frames(self, task_id: str) -> None:
+        d = os.path.join(self.state_dir, "frames", task_id)
+        try:
+            if not stat.S_ISDIR(os.lstat(d).st_mode):
+                return
+            for name in os.listdir(d):
+                p = os.path.join(d, name)
+                if stat.S_ISREG(os.lstat(p).st_mode):
+                    os.unlink(p)
+            os.rmdir(d)
+        except OSError:
+            pass
 
     # ---- reading ---------------------------------------------------------
     def tasks(self, limit: int = 50) -> List[Dict[str, Any]]:
