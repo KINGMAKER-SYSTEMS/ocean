@@ -22,6 +22,7 @@ from . import tars
 from .actions import (Action, InvalidAction, execute, ground, parse_reply, parse_uitars,
                       split_reply, validate, why_not_a_command)
 from . import discover
+from . import grounders
 from . import menus as menu_names
 from . import notebook as notes_mod
 from .deskd_client import (BadRequest, DeskdError, DeskdGone, DeskdTimeout, NotFound,
@@ -157,6 +158,7 @@ class Pilot(object):
         self.deskd = deskd
         self.planner = planner
         self.vision = vision
+        self.sight = None    # type: Optional[ModelClient]  # points at things the element list cannot show
         self.journal = journal or Journal(cfg.state_dir)
         self.session_id = uuid.uuid4().hex[:12]
         self._lock = threading.RLock()
@@ -1348,6 +1350,17 @@ class Pilot(object):
                 if self.epoch != epoch_box[0] or self.stopped:
                     return "abandon"
                 self._cv.wait(0.15)
+        if c is None and not same and raw.get("do") in _SIGHT_VERBS and self.sight is not None:
+            at = self._by_sight(task, cur, name if not role else "%s %s" % (name, role), epoch_box)
+            if at == "abandon":
+                return "abandon"
+            if at is not None:
+                out = {k: v for k, v in raw.items() if k not in ("name", "role")}
+                out["do"] = _SIGHT_VERBS[raw["do"]]
+                out["target"] = {"x": at[0], "y": at[1]}
+                task.notes.append('"%s" is not in the element list; it was found by looking at the screen and clicked '
+                                  "there. Check what changed before relying on it." % name)
+                return out, cur
         if c is None:
             task.invalid += 1
             what = '%s "%s"' % (raw.get("do"), name)
@@ -1366,6 +1379,53 @@ class Pilot(object):
         out = {k: v for k, v in raw.items() if k not in ("name", "role")}
         out["target"] = c.idx
         return out, cur
+
+    def _by_sight(self, task: Task, cur: Observation, name: str, epoch_box: List[int]):
+        """Where the thing called `name` is, by asking the local screen model
+        to point at it in a fresh screenshot: (x, y) in the look's own 0..1000
+        coordinates, None when it cannot say, "abandon" when the person took
+        over meanwhile. For what the element list cannot show: a drawn canvas,
+        a picture, a control with no accessible name. The click that follows
+        is checked and reviewed like any other click at a point."""
+        fam = self.cfg.sight_family
+        t0 = time.monotonic()
+        call = ModelCall()
+        try:
+            cap = self.deskd.call("capture", {"max_width": self.cfg.capture_max_width, "format": "jpeg",
+                                              "quality": 0.6, "out": "b64"}) or {}
+            b64 = cap.get("b64")
+            if not b64:
+                raise ValueError("no screenshot")
+            frame = Frame.from_capture(cap)
+            with self._cv:
+                if self.epoch != epoch_box[0] or self.stopped:
+                    return "abandon"
+                self._call = call
+            ex = grounders.request_extras(fam)
+            text, _ = self.sight.complete_text(grounders.build_messages(fam, name, b64),
+                                               max_tokens=int(ex.get("max_tokens") or 96), call=call)
+            pt = grounders.parse(fam, text or "", int(frame.w), int(frame.h))
+        except ModelCancelled:
+            return "abandon"
+        except (DeskdError, ModelError, ValueError, OSError) as e:
+            self.journal.write(task.id, "sight", {"name": name, "found": False, "error": one_line(e, 200),
+                                                  "ms": round((time.monotonic() - t0) * 1000)})
+            return None
+        finally:
+            with self._cv:
+                if self._call is call:
+                    self._call = None
+        ms = round((time.monotonic() - t0) * 1000)
+        if pt is None:
+            self.journal.write(task.id, "sight", {"name": name, "found": False, "ms": ms, "model": self.sight.model})
+            return None
+        x, y = frame.to_screen(pt.nx, pt.ny)
+        if cur.frame is None:
+            cur.frame = frame
+        nx, ny = cur.frame.to_norm(x, y)
+        self.journal.write(task.id, "sight", {"name": name, "found": True, "x": round(x), "y": round(y), "ms": ms,
+                                              "model": self.sight.model})
+        return nx, ny
 
     def _recall(self, task: Task, ob: Observation) -> Optional[str]:
         """What the notebook holds for this app and goal, once per app per
@@ -2257,6 +2317,8 @@ def _same_spot(a: Candidate, b: Candidate) -> bool:
     return inside(fa, fb) or inside(fb, fa)
 
 
+# commands that can fall back to finding their target by sight, and what they become at a point
+_SIGHT_VERBS = {"press": "click", "click": "click", "double_click": "double_click", "right_click": "right_click"}
 _NAV_KEYS = frozenset(["up", "down", "left", "right", "pageup", "pagedown", "tab", "space", "home", "end"])
 
 

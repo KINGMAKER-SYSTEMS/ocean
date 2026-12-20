@@ -8,7 +8,7 @@ from pilot.actions import (InvalidAction, normalise_combo, parse_command_line, p
 from pilot.menus import resolve, split_path, top_titles
 from pilot.observe import Observation
 from pilot.risk import classify
-from pilot.tests.helpers import Harness, chunks, find, goal_text, last_user_text
+from pilot.tests.helpers import Harness, chunks, find, goal_text, has_image, last_user_text
 
 
 class Commands(unittest.TestCase):
@@ -641,6 +641,71 @@ class Changes(unittest.TestCase):
         self.assertIn("What changed since your last reply", second)
         self.assertIn('Appeared: row "Receipts', second)
         self.assertIn('Gone: row "notes.txt', second)
+
+
+class BySight(unittest.TestCase):
+    """A name the element list does not have is looked for on the screen by
+    the local screen-pointing model, when one is configured."""
+
+    def tearDown(self):
+        h = getattr(self, "h", None)
+        if h is not None:
+            h.close()
+
+    def _run(self, replies, sight_reply, sight=True):
+        from pilot.model import ModelClient
+        seen = {"sight": 0}
+
+        def rule(body, idx, srv):
+            if has_image(body):
+                seen["sight"] += 1
+                return chunks(sight_reply)
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            return chunks(replies[min(n, len(replies)) - 1])
+        self.h = h = Harness(rule)
+        h.fake("_fake.front", {"app": "Files"})
+        if sight:
+            h.pilot.cfg.sight_family = "holo2"
+            h.pilot.sight = ModelClient(h.pilot.planner.url, "screen-model", None, 10.0, 15.0, 96)
+        r = h.pilot.say("sort these out for me please, thanks")
+        return h, h.wait_done(r["task_id"], timeout=20), seen
+
+    def _centre_of(self, h, label):
+        snap = h.deskd.call("ax_snapshot", {"scope": "focused_window", "interactive_only": False, "max_nodes": 700})
+        el = next(e for e in snap["elements"] if label in (e.get("title"), e.get("description"), e.get("value")))
+        f = el["frame"]
+        return (f[0] + f[2] / 2.0) / 1000.0 * 1000, (f[1] + f[3] / 2.0) / 800.0 * 1000
+
+    def test_a_thing_with_no_entry_is_found_by_looking(self):
+        h0 = Harness(lambda body, idx, srv: chunks('done "x"'))
+        try:
+            h0.fake("_fake.front", {"app": "Files"})
+            nx, ny = self._centre_of(h0, "Sort by Size")
+        finally:
+            h0.close()
+        h, done, seen = self._run(['click "the control that puts the biggest first"', 'done "ok"'],
+                                  '{"x": %d, "y": %d}' % (round(nx), round(ny)))
+        self.assertTrue(done["ok"], done)
+        self.assertEqual(seen["sight"], 1)
+        self.assertEqual(h.world()["sort"], "size")
+        rows = [x for x in h.pilot.journal.history(done["task_id"]) if x.get("kind") == "sight"]
+        self.assertTrue(rows and rows[0].get("found"), rows)
+        self.assertIn("found by looking at the screen", last_user_text(h.model.requests[-1]["body"]))
+
+    def test_a_name_in_the_list_never_asks_the_screen_model(self):
+        h, done, seen = self._run(['press "Sort by Size"', 'done "ok"'], '{"x": 1, "y": 1}')
+        self.assertEqual(seen["sight"], 0)
+        self.assertEqual(h.world()["sort"], "size")
+
+    def test_when_it_cannot_be_seen_either_nothing_is_clicked(self):
+        h, done, seen = self._run(['click "the purple unicorn"', 'done "gave up"'], "I cannot find that.")
+        self.assertEqual(seen["sight"], 1)
+        self.assertEqual(h.world()["sort"], "none")
+        self.assertIn('nothing on the screen is named "the purple unicorn"', last_user_text(h.model.requests[-1]["body"]))
+
+    def test_without_a_screen_model_a_missing_name_is_just_missing(self):
+        h, done, seen = self._run(['click "the purple unicorn"', 'done "gave up"'], '{"x": 500, "y": 500}', sight=False)
+        self.assertEqual(seen["sight"], 0)
 
 
 class Notebook(unittest.TestCase):

@@ -39,6 +39,7 @@ class Config:
     stuck_max_tokens: int = 1500
     # Screen models that answer in the UI-TARS format (see pilot/tars.py).
     vision_style: str = "auto"          # auto (by model name) | generic | tars
+    sight_family: str = ""              # screen-pointing model for what the element list cannot show: qwen | holo2 | guiowl | tars
     tars_min_image_tokens: int = 1024   # the serving build's image size clamp, in 28x28 patches
     tars_max_image_tokens: int = 2048
     tars_reply_tokens: int = 160

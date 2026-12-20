@@ -62,7 +62,13 @@ def cmd_serve(a) -> int:
         journal.prune(cfg.retain_tasks, cfg.retain_days)
     except OSError as e:
         sys.stderr.write("pilot: could not prune old task journals: %s\n" % e)
-    pilot = Pilot(cfg, deskd, planner, vision, journal).start()
+    pilot = Pilot(cfg, deskd, planner, vision, journal)
+    sight_url = a.sight_url or os.environ.get("DESKTOP_PILOT_SIGHT_URL")
+    sight_model = a.sight_model or os.environ.get("DESKTOP_PILOT_SIGHT_MODEL")
+    if sight_url and sight_model:
+        cfg.sight_family = a.sight_family or os.environ.get("DESKTOP_PILOT_SIGHT_FAMILY") or "qwen"
+        pilot.sight = ModelClient(sight_url, sight_model, api_key, 30.0, 45.0, 160)
+    pilot.start()
     stt_cmd = a.stt_cmd or default_stt_cmd()
     glue = VoiceGlue(pilot, SttEngine(stt_cmd, serve=True) if stt_cmd else None)
     if glue.stt is not None and a.listen and a.listen_engine == "pcm":
@@ -198,6 +204,10 @@ def main(argv=None) -> int:
     s.add_argument("--deskd-socket", help="connect to a running helper's socket instead")
     s.add_argument("--model-url")
     s.add_argument("--model")
+    s.add_argument("--sight-url", help="OpenAI-compatible endpoint of a local screen-pointing model, used "
+                                       "only to find something the element list does not show")
+    s.add_argument("--sight-model")
+    s.add_argument("--sight-family", choices=("qwen", "holo2", "guiowl", "tars"))
     s.add_argument("--vision-model-url")
     s.add_argument("--vision-model")
     s.add_argument("--model-peer", help="name of a peer in Ocean's mesh configuration")
