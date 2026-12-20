@@ -642,6 +642,40 @@ mod tests {
         r.content.first().and_then(|c| c.as_text()).unwrap_or("")
     }
 
+    #[tokio::test]
+    async fn for_cwd_with_snapshots_records_file_and_emits_hashline_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.txt");
+        fs::write(&file, "one\ntwo\n").await.unwrap();
+        let snapshots = Arc::new(Mutex::new(SnapshotStore::default()));
+        let tool = ReadTool::for_cwd_with_snapshots(dir.path().to_path_buf(), snapshots.clone());
+
+        let result = tool
+            .execute("read", json!({ "path": "note.txt" }))
+            .await
+            .unwrap();
+        let snapshot = snapshots
+            .lock()
+            .unwrap()
+            .head("note.txt")
+            .cloned()
+            .expect("read records a snapshot");
+
+        assert_eq!(snapshot.text, "one\ntwo\n");
+        assert!(body(&result).starts_with(&format!("[note.txt#{}]\n", snapshot.hash)));
+    }
+
+    #[test]
+    fn with_resources_replaces_artifact_binding() {
+        let artifacts = crate::artifacts::new_shared();
+        let tool = ReadTool::for_cwd(PathBuf::from("."))
+            .with_artifacts(artifacts)
+            .with_resources(ResourceRegistry::new());
+
+        assert!(tool.artifacts.is_none());
+        assert!(tool.resources.is_some());
+    }
+
     /// Regression: a model-supplied `offset` past EOF must return an empty read,
     /// not a `start > end` slice panic that tears the turn down.
     #[tokio::test]
