@@ -848,6 +848,24 @@ mod tests {
     }
 
     #[test]
+    fn mark_disconnected_flags_offline_without_clearing_nodes_and_replace_snapshot_reconnects() {
+        let mut graph = WorkflowGraph::default();
+        graph.replace_snapshot(snapshot(vec![node("a", ExecutionPhase::Running)]));
+        assert!(graph.connected);
+        assert_eq!(graph.active_count(), 1);
+
+        graph.mark_disconnected();
+        assert!(!graph.connected);
+        assert_eq!(graph.nodes.len(), 1);
+        assert_eq!(graph.active_count(), 1);
+
+        graph.replace_snapshot(snapshot(vec![node("a", ExecutionPhase::Running)]));
+        assert!(graph.connected);
+        assert_eq!(graph.nodes.len(), 1);
+        assert_eq!(graph.active_count(), 1);
+    }
+
+    #[test]
     fn parse_time_accepts_zulu_timestamp() {
         let expected = Utc.with_ymd_and_hms(2026, 12, 17, 10, 0, 0).unwrap();
         assert_eq!(parse_time("2026-12-17T10:00:00Z"), Some(expected));
