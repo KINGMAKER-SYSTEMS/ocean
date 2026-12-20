@@ -166,6 +166,36 @@ mod tests {
     }
 
     #[test]
+    fn browser_origins_default_trusts_builtin_origins() {
+        let origins = BrowserOrigins::default();
+        for origin in [
+            "http://localhost:5173",
+            "http://127.0.0.1:8790",
+            "http://[::1]:8080",
+            "chrome-extension://abc",
+            "tauri://localhost",
+            "https://tauri.localhost",
+        ] {
+            assert!(origins.trusts(origin), "expected to trust {origin}");
+        }
+        for origin in [
+            "https://evil.example",
+            "http://localhost.evil.com",
+            "https://my.tunnel.dev",
+        ] {
+            assert!(!origins.trusts(origin), "unexpectedly trusted {origin}");
+        }
+    }
+
+    #[test]
+    fn browser_origins_matches_operator_extras_case_insensitively() {
+        let origins = BrowserOrigins::new(vec!["https://my.tunnel.dev".into()]);
+        assert!(origins.trusts("https://my.tunnel.dev"));
+        assert!(origins.trusts("HTTPS://MY.TUNNEL.DEV"));
+        assert!(!origins.trusts("https://other.tunnel.dev"));
+    }
+
+    #[test]
     fn cors_allows_localhost_on_any_port() {
         let extra: Vec<String> = vec![];
         for o in [

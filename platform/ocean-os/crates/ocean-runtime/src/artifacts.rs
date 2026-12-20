@@ -1225,6 +1225,38 @@ mod tests {
     }
 
     #[test]
+    fn put_capture_refuses_bytes_over_total_budget_without_storing() {
+        let mut store = ArtifactStore::new(3, 1);
+
+        assert!(store.put_capture("read", vec![0, 1, 2, 3]).is_none());
+        assert_eq!(store.len(), 0);
+        assert_eq!(store.total_bytes(), 0);
+    }
+
+    #[test]
+    fn put_capture_refuses_zero_entry_budget() {
+        let mut store = ArtifactStore::new(4, 0);
+
+        assert!(store.put_capture("read", vec![0xff]).is_none());
+        assert_eq!(store.len(), 0);
+    }
+
+    #[test]
+    fn put_capture_preserves_exact_bytes_and_is_evictable() {
+        let mut store = ArtifactStore::new(4, 2);
+        let bytes = vec![0, 0xff, 0x80, b'\n'];
+
+        let id = store
+            .put_capture("read", bytes.clone())
+            .expect("capture fits");
+        assert_eq!(store.get(&id).unwrap().bytes, bytes);
+        assert!(!store.is_pinned(&id));
+
+        store.put_bytes("read", vec![1, 2, 3, 4]);
+        assert!(store.get(&id).is_none(), "capture is evictable");
+    }
+
+    #[test]
     fn fresh_store_does_not_resolve_stale_or_legacy_ids() {
         let old_ids = {
             let mut old = ArtifactStore::default();
