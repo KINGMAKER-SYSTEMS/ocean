@@ -20,7 +20,8 @@ from typing import Any, Callable, Deque, Dict, List, Optional
 from . import prompts
 from . import tars
 from .actions import (Action, InvalidAction, execute, ground, parse_reply, parse_uitars,
-                      split_reply, validate)
+                      split_reply, validate, why_not_a_command)
+from . import menus as menu_names
 from .deskd_client import (BadRequest, DeskdError, DeskdGone, DeskdTimeout, NotFound,
                            NotPermitted, SecureInput, Stopped, SystemPrompt, UserActive)
 from .instant import installed_apps, instant_command
@@ -181,6 +182,7 @@ class Pilot(object):
         self._planner_no_images = False
         self._tars_call = False
         self._batch_focus = None
+        self._menu_names = {}  # type: Dict[Any, List[str]]   # pid -> menu names, read once
         self._batch_moved = False
         self._all_selected = False
         self.overhead_ms = collections.deque(maxlen=OVERHEAD_KEEP)  # type: Deque[float]
@@ -380,8 +382,9 @@ class Pilot(object):
     # public API
     # ------------------------------------------------------------------
     def say(self, text: str, source: str = "text", fresh: bool = False) -> Dict[str, Any]:
-        """`fresh` starts the task without the previous task as context (a new
-        conversation); it has no effect on a correction to a running task."""
+        """`fresh` starts a new conversation: no context from the previous
+        task, and a task that is still open ends first ("Replaced by a
+        follow-up.") instead of taking the text as its answer or correction."""
         t_heard = time.monotonic()
         if not isinstance(text, str) or not text.strip():
             raise PilotError("bad_request", "text is required")
@@ -446,6 +449,19 @@ class Pilot(object):
                 self._cv.notify_all()
                 return {"turn_id": turn_id, "task_id": tid}
 
+            if self.task is not None and fresh:
+                # A new conversation while a task is still open (running, or
+                # waiting on a question nobody answered): that task ends and
+                # nothing of it carries over. Without this the new instruction
+                # was taken as the old task's answer or correction.
+                if self._speaking:
+                    self.deskd.notify("speak_stop", {})
+                task = self._make_task(text, source, turn_id, t_heard, None, "")
+                self._inbox.append({"kind": "start_task", "task": task, "turn_id": turn_id,
+                                    "text": text, "source": source, "t": t_heard})
+                self._bump(source)
+                self._cv.notify_all()
+                return {"turn_id": turn_id, "task_id": task.id}
             if self.task is not None:
                 task_id = self.task.id
                 kind = "answer" if self.task.waiting_answer else "correction"
@@ -1065,8 +1081,10 @@ class Pilot(object):
                                 pending.extend(acts)
                             except InvalidAction as e:
                                 task.invalid += 1
-                                task.notes.append("Your last reply had no command. Reply with the "
-                                                  "command line only.")
+                                why = why_not_a_command(val)
+                                task.notes.append(
+                                    ("Your last reply had no command I can run: %s. " % why if why else
+                                     "Your last reply had no command. ") + "Reply with the command line only.")
                                 self.journal.write(task.id, "model_reply", {
                                     **call.stats(), "invalid": str(e), "raw": val[:500]})
                     while pending and not stop_batch and not end:
@@ -1182,7 +1200,7 @@ class Pilot(object):
         here = ob.window.get("document") if isinstance(ob.window, dict) else None
         places = ["%s is at %s" % (n, p) for n, p in task.places.items() if p != here]
         obs_text = ob.to_text(task.recent, show_apps=True, note=" ".join(notes) if notes else None,
-                              places=places)
+                              places=places, menus=self._menu_tops(ob))
         use_vision = ob.image_b64 is not None and self.vision is not None
         client = self.vision if use_vision else self.planner
         self._tars_call = bool(use_vision and tars.is_tars(self.vision.model, self.cfg.vision_style))
@@ -1221,6 +1239,70 @@ class Pilot(object):
     # ------------------------------------------------------------------
     # goto: a folder by name
     # ------------------------------------------------------------------
+    def _menu_tops(self, ob: Observation) -> Optional[List[str]]:
+        """The frontmost app's menu names for the planner's view, read once
+        per app (a closed-menu walk through accessibility; nothing opens)."""
+        pid = (ob.app or {}).get("pid")
+        if not self.cfg.menu_commands or pid is None:
+            return None
+        if pid not in self._menu_names:
+            try:
+                r = self.deskd.call("menus", {"pid": pid, "titles_only": True}, timeout=3.0) or {}
+                self._menu_names[pid] = menu_names.top_titles(r.get("menus") or [])
+            except DeskdError:
+                self._menu_names[pid] = []
+            if len(self._menu_names) > 40:
+                self._menu_names.pop(next(iter(self._menu_names)))
+        return self._menu_names[pid] or None
+
+    def _resolve_menu(self, task: Task, cur: Observation, raw: Dict[str, Any]):
+        """`menu "File > Compress"` as the same command with the item's real
+        path, or "stop" with a note that says what the menu holds.
+
+        The planner names the command; the titles come from the app's menu
+        bar. The gate then rates the real title and the helper presses that
+        exact title, so what is rated is what runs."""
+        p = raw.get("path")
+        path = menu_names.split_path(p) if isinstance(p, str) else \
+            [one_line(x, 200) for x in (p if isinstance(p, list) else []) if isinstance(x, str)]
+        app = one_line((cur.app or {}).get("name"), 60) or "this app"
+        t0 = time.monotonic()
+        try:
+            listing = self.deskd.call("menus", {"pid": (cur.app or {}).get("pid"), "max_items": 2000,
+                                                "max_ms": 1500}, timeout=4.0) or {}
+        except DeskdError as e:
+            task.notes.append("I could not read %s's menus (%s). Use a shortcut or press an element."
+                              % (app, one_line(e, 120)))
+            return "stop"
+        r = menu_names.resolve(listing.get("menus") or [], path[:3])
+        asked = " > ".join(path)[:120]
+        self.journal.write(task.id, "menu", {"asked": path, "found": r.get("path"), "error": r.get("error"),
+                                             "enabled": r.get("enabled"),
+                                             "ms": round((time.monotonic() - t0) * 1000, 1)})
+        if r.get("error") and listing.get("truncated"):
+            # part of the menu bar was not read: say so, never "no such command"
+            task.notes.append("%s's menus took too long to read. Use a shortcut or press an element "
+                              "for this step." % app)
+            return "stop"
+        if r.get("error") == "ambiguous":
+            task.invalid += 1
+            task.notes.append('"%s" could be several menu commands in %s: %s. Name one exactly.'
+                              % (asked, app, one_line("; ".join(r.get("candidates") or []), 600)))
+            return "stop"
+        if r.get("error"):
+            task.invalid += 1
+            task.notes.append('%s has no menu command "%s". Where it looked there is: %s.'
+                              % (app, asked, one_line(", ".join(r.get("candidates") or []) or "nothing", 700)))
+            return "stop"
+        if not r.get("enabled"):
+            task.notes.append('"%s" is greyed out in %s right now. Select what it should act on first, '
+                              "or bring the right window forward." % (" > ".join(r["path"])[:120], app))
+            task.recent.append("menu %s -> greyed out" % " > ".join(r["path"])[:120])
+            return "stop"
+        out = {k: v for k, v in raw.items() if k in ("risk", "summary")}
+        out.update({"do": "menu", "path": r["path"]})
+        return out
+
     def _expand_goto(self, task: Task, ob: Observation, raw: Dict[str, Any], batch: int,
                      cur_box: List[Observation]):
         """`goto "Reports"` as the actions that get there, or an outcome
@@ -1319,11 +1401,23 @@ class Pilot(object):
         t0 = time.monotonic()
         if cur_box is None:
             cur_box = [ob]
+        if str(raw.get("do", raw.get("action", ""))).strip().lower() == "menu":
+            # Every menu command, however it was written, is resolved here
+            # against the app's real menu bar before it is validated or rated.
+            out = self._resolve_menu(task, cur_box[0], raw)
+            if isinstance(out, str):
+                return out
+            raw = out
         try:
             a = validate(raw, ob)
         except InvalidAction as e:
             task.invalid += 1
-            task.notes.append("Your action %s was rejected: %s." % (json.dumps(raw)[:120], e))
+            if raw.get("do") == "_rejected":
+                task.notes.append("I ran your commands up to `%s`, which I cannot run: %s. "
+                                  "Look at the screen and send what is left." %
+                                  (str(raw.get("text"))[:80], raw.get("why")))
+            else:
+                task.notes.append("Your action %s was rejected: %s." % (json.dumps(raw)[:120], e))
             self.emit("step", n=task.steps + 1, action={"do": str(raw.get("do"))[:20], "desc": "invalid"},
                       risk="low", ok=False, error="invalid: %s" % one_line(e, 200),
                       ms=_ms(observe_ms, plan_ms, 0, 0, 0), via="key")

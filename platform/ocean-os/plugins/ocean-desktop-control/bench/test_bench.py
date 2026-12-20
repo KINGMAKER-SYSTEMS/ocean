@@ -467,3 +467,48 @@ class EndToEnd(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class PilotAdapterTaskEdges(unittest.TestCase):
+    """One task must not end, or be swallowed by, the task before it."""
+
+    def _adapter(self, statuses):
+        from bench.adapters import PilotAdapter
+
+        class TL(object):
+            def __init__(self):
+                self.events, self.marks = [], []
+
+            def mark(self, kind, **kw):
+                self.marks.append(kind)
+
+        class Client(object):
+            def __init__(self):
+                self.calls, self.statuses = [], list(statuses)
+
+            def call(self, method, params=None, timeout=10):
+                self.calls.append((method, params))
+                if method == "status":
+                    return self.statuses.pop(0) if self.statuses else {"task": None}
+                return {}
+
+        ad = PilotAdapter.__new__(PilotAdapter)
+        ad.tl, ad.client, ad.fake = TL(), Client(), False
+        ad.cursor, ad.decided, ad.task, ad.task_id, ad.review_delay = 0, set(), {}, "B", 0
+        return ad
+
+    def test_only_this_tasks_end_counts(self):
+        ad = self._adapter([])
+        ad.tl.events.append({"src": "pilot", "event": "task_done", "task_id": "A"})   # the task being replaced
+        self.assertEqual(ad.poll(), [])
+        ad.tl.events.append({"src": "pilot", "event": "task_done", "task_id": "B"})
+        self.assertEqual(ad.poll(), ["done"])
+
+    def test_an_open_task_is_cancelled_before_the_next(self):
+        ad = self._adapter([{"task": {"id": "B"}, "state": "idle"}, {"task": {"id": "B"}}, {"task": None}])
+        ad.end({})
+        self.assertIn(("say", {"text": "cancel", "source": "text"}), ad.client.calls)
+        self.assertIn("harness_cancel", ad.tl.marks)
+        ad2 = self._adapter([{"task": None}])
+        ad2.end({})
+        self.assertNotIn("say", [c[0] for c in ad2.client.calls])     # nothing open: nothing sent

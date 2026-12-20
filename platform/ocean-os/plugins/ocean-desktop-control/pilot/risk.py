@@ -841,6 +841,28 @@ def _rate_form_return(v: Verdict, field: Optional[Candidate], commit_ctl: Option
 OPEN_COMBOS = _combos("cmd+o", "cmd+down", "cmd+shift+o", "cmd+alt+o")
 
 
+# Menu commands that end the session, lock the person out, or cannot be taken
+# back, whatever app they are in. Named by menu path, so they are caught even
+# though nothing with that label is on screen.
+MENU_HIGH = re.compile(r"^(?:shut ?down|restart|log ?out\b.*|sleep|lock screen|force quit.*|"
+                       r"empty (?:trash|bin).*|delete immediately.*|erase\b.*|secure empty.*|"
+                       r"reset\b.*|sign out.*|uninstall.*|install\b.*|run\b.*|"
+                       r"clear history.*|clear .*(?:data|cache|cookies).*)(?:\u2026|\.\.\.)?$", re.I)
+# "Print…" only opens the print panel (its Print button is rated there);
+# a bare "Print" prints at once.
+MENU_MEDIUM = re.compile(r"^(?:quit\b.*|move to (?:trash|bin)|revert\b.*|eject\b.*|"
+                         r"close all|hide others|print|share\b.*(?:\u2026|\.\.\.)?)$", re.I)
+
+
+def _rate_menu_path(v: Verdict, path: List[str]) -> None:
+    title = (path[-1] if path else "").strip()
+    whole = " > ".join(path)
+    if MENU_HIGH.match(title):
+        v.raise_to("high", "menu command: %s" % one_line(whole, 120))
+    elif MENU_MEDIUM.match(title):
+        v.raise_to("medium", "menu command: %s" % one_line(whole, 120))
+
+
 def classify(a, cand: Optional[Candidate], ob: Optional[Observation]) -> Verdict:
     """`a` is an actions.Action; `cand` the grounded element (or None)."""
     v = Verdict()
@@ -848,6 +870,15 @@ def classify(a, cand: Optional[Candidate], ob: Optional[Observation]) -> Verdict
     focused = ob.focused() if ob is not None else None
     if do in ("done", "ask", "wait"):
         return _model_raise(v, a)
+    if do == "menu":
+        # A menu command is a press on that menu item, rated by its real
+        # title: the loop resolved the path against the app's menu bar, and
+        # the helper presses that exact title or nothing.
+        path = list(getattr(a, "path", None) or [])
+        cand = Candidate(0, {"id": "menu", "role": "AXMenuItem", "title": path[-1] if path else "",
+                             "frame": [0, 0, 0, 0], "actions": ["AXPress"], "enabled": True})
+        do = "press"
+        _rate_menu_path(v, path)
 
     # never answer a system permission prompt
     if do not in ("open", "activate", "wait", "scroll") and is_permission_prompt(ob):

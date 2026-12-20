@@ -140,6 +140,7 @@ final class Router {
                 throw WireError("timeout", "the app under that point did not answer accessibility queries within 2.5 s")
             }
             return try r.get()
+        case "menus": return try Menus.list(p)
         case "apps": return ["apps": Apps.list()]  // only reached internally; run() answers a bare array
         case "window_at":
             // deskd extension: owner of the topmost on-screen window at a point.
@@ -159,6 +160,7 @@ final class Router {
         case "key": return try Acting.key(p)
         case "type": return try Acting.type(p)
         case "ax_press": return try AX.press(p)
+        case "menu_press": return try Menus.press(p)
         case "ax_set_value": return try AX.setValue(p)
         case "ax_focus": return try AX.focus(p)
         case "activate": return try Apps.activate(p)

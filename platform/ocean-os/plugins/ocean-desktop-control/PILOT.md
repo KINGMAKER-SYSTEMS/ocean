@@ -112,8 +112,10 @@ not a boundary against other programs running as the same user.
   Injects an utterance as if it had been heard. `task_id` is the task it was
   routed to, new or existing. A new task carries the previous task's goal,
   steps and outcome as context when that task ended less than 15 minutes ago;
-  `fresh: true` starts it without that context. `fresh` has no effect on an
-  utterance that goes to a running task. Errors: `stopped`, `review_open`,
+  `fresh: true` starts a new conversation: no context is carried, and a task
+  that is still open (running, or waiting on a question) ends first with
+  "Replaced by a follow-up." instead of taking the text as its answer or
+  correction. Errors: `stopped`, `review_open`,
   `paused` and `waiting_for_person` (these three for agent source only),
   `bad_request`.
 - `stop {}` → `{state: "stopped", already: bool}`. Always answers at once.
@@ -177,6 +179,35 @@ returns.
   `press` followed by words, a bare key name included ("Press Return to
   save" is a sentence), is not a command. A point may be written `467 520`,
   `467,520` or `(467, 520)`.
+- **A click with a key held.** `click N cmd` (also `cmd+click N`, and
+  `key cmd+click N` as planners write it) is a click with that modifier
+  (`cmd`, `shift`, `alt`, `ctrl`, joined with `+`). It is always a real
+  click at the element's centre, never an accessibility press, because the
+  key changes what the click means (add to a selection, extend it). It is
+  rated as a click on that element.
+- **Keys by name.** `plus`, `minus`, `comma`, `period`, `slash`, `greater`,
+  `less` and their like name the key; a character that needs shift (`+`,
+  `>`, `<`, `?`) becomes shift with the key it is on (`cmd+plus` is
+  `cmd+shift+=`).
+- **A reply that is good up to a point.** When the first command on a line
+  parses and a later one does not, the commands before it run and the
+  planner is told which one could not be run and why. A line whose first
+  command does not parse is still prose. When no line runs, the note names
+  the first line that began with a command word and why it failed.
+- **Menu commands by name (`menu`).** `menu "File > Compress"` names a
+  menu-bar command; the item alone (`menu "Compress"`) or its menu without
+  the submenu also works when exactly one item has that name. Every menu
+  action, however it was written, is resolved in `_act` against the
+  helper's `menus` listing (`menus.resolve`): exact title, then ignoring
+  case and a trailing ellipsis, then a title that starts with the words
+  (Finder shows `Compress “Logs”`); option-key alternates the helper marks
+  are not separate items. The action then carries the real path, the gate
+  rates the real title, and `menu_press` is sent with `exact: true`, so the
+  item that runs is the item that was rated. No match, several matches, a
+  greyed-out item, or a listing cut short each stop the batch with a note
+  (what the menu holds; "select what it should act on first"). The app's
+  menu names are shown to the planner as `Menus: ...`, read once per app
+  with `titles_only`. `menu_commands` (default true) turns the names off.
 - **Plain commands.** A new request that is, in whole, one plain command is
   answered without the planner (`pilot/instant.py`): open or switch to an app
   by its name, `scroll <direction>`, `press <key>`, undo, redo, copy, paste,
@@ -319,7 +350,14 @@ permissions it has; one the pilot creates is owner-only.
 
 ## Risk tiers
 
-Every action is classified before it runs.
+Every action is classified before it runs. A `menu` action is rated as a
+press on a menu item with the real title, plus two lists by title
+(`MENU_HIGH`, `MENU_MEDIUM` in `risk.py`): shut down, restart, log out,
+sleep, lock screen, force quit, empty trash, delete immediately, erase,
+reset, sign out, install, uninstall, run and clear history or data are
+high; quit, move to trash, revert, eject, close all, hide others, a bare
+`Print` and share are medium. `Print…` only opens the print panel, whose
+own button is rated when pressed.
 
 | Tier | Examples | Behaviour |
 |---|---|---|

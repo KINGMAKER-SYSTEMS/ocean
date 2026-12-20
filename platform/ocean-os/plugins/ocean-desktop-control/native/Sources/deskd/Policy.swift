@@ -461,3 +461,141 @@ enum OpenPolicy {
         return name
     }
 }
+
+// MARK: - Menu commands (menus, menu_press)
+
+enum MenuPolicy {
+    enum Match: Equatable {
+        case one(Int)
+        case none
+        case ambiguous([String])
+    }
+
+    /// A title as compared after an exact match fails: surrounding
+    /// whitespace and a trailing "…" or "..." dropped, lower-cased.
+    static func normalize(_ s: String) -> String {
+        var t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.hasSuffix("…") { t = String(t.dropLast()) }
+        else if t.hasSuffix("...") { t = String(t.dropLast(3)) }
+        return t.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    /// Which of `titles` the wanted text names. Stages, first that hits wins:
+    /// exact; equal after `normalize`; and, for the last path element only,
+    /// a title that starts with the wanted text and a space (Finder's
+    /// `Compress "Logs"` for `Compress`). More than one hit at the stage that
+    /// hits is `ambiguous`. Empty titles (separators) never match.
+    /// With `exact`, only the first stage runs: the title must equal the
+    /// wanted text, no case folding, trimming or prefix.
+    static func match(want: String, titles: [String], last: Bool, exact: Bool = false) -> Match {
+        func pick(_ hits: [Int]) -> Match? {
+            if hits.count == 1 { return .one(hits[0]) }
+            if hits.count > 1 { return .ambiguous(hits.map { titles[$0] }) }
+            return nil
+        }
+        let idx = titles.indices.filter { !titles[$0].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if let m = pick(idx.filter { titles[$0] == want }) { return m }
+        if exact { return .none }
+        let w = normalize(want)
+        guard !w.isEmpty else { return .none }
+        if let m = pick(idx.filter { normalize(titles[$0]) == w }) { return m }
+        if last, let m = pick(idx.filter { normalize(titles[$0]).hasPrefix(w + " ") }) { return m }
+        return .none
+    }
+
+    /// A list of titles for an error message, cut to about `cap` characters.
+    static func listText(_ titles: [String], cap: Int = 600) -> String {
+        if titles.isEmpty { return "(nothing)" }
+        var out = ""
+        for (i, t) in titles.enumerated() {
+            let piece = (i == 0 ? "" : ", ") + t
+            if out.count + piece.count > cap {
+                return out + ", … (\(titles.count - i) more)"
+            }
+            out += piece
+        }
+        return out
+    }
+
+    /// Among items that share one title (AppKit's option-key alternates,
+    /// which the accessibility tree lists next to the item they replace),
+    /// the primary one: the unique item with the fewest shift, option and
+    /// control bits. nil when that is a tie.
+    static func primary(modifiers: [Int?]) -> Int? {
+        let weights = modifiers.map { m -> Int in
+            let v = (m ?? 0) & (shiftBit | optionBit | controlBit)
+            return v.nonzeroBitCount
+        }
+        guard let least = weights.min() else { return nil }
+        let at = weights.indices.filter { weights[$0] == least }
+        return at.count == 1 ? at[0] : nil
+    }
+
+    // Menu item modifier bits (AXMenuItemCmdModifiers): command is implied
+    // unless the no-command bit is set.
+    static let shiftBit = 1 << 0, optionBit = 1 << 1, controlBit = 1 << 2, noCommandBit = 1 << 3
+
+    /// Keys with no printable character, by virtual key code.
+    static let virtualKeyNames: [Int: String] = [
+        36: "return", 76: "kpenter", 48: "tab", 49: "space", 51: "delete", 53: "escape", 117: "forwarddelete",
+        115: "home", 119: "end", 116: "pageup", 121: "pagedown", 123: "left", 124: "right", 125: "down", 126: "up",
+        122: "f1", 120: "f2", 99: "f3", 118: "f4", 96: "f5", 97: "f6", 98: "f7", 100: "f8",
+        101: "f9", 109: "f10", 103: "f11", 111: "f12",
+    ]
+
+    /// Keys shown as a glyph (AXMenuItemCmdGlyph, the Menu Manager glyph codes).
+    static let glyphNames: [Int: String] = [
+        0x02: "tab", 0x04: "kpenter", 0x09: "space", 0x0A: "forwarddelete", 0x0B: "return", 0x17: "delete", 0x1B: "escape",
+        0x62: "pageup", 0x64: "left", 0x65: "right", 0x66: "home", 0x68: "up", 0x69: "end", 0x6A: "down", 0x6B: "pagedown",
+        0x6F: "f1", 0x70: "f2", 0x71: "f3", 0x72: "f4", 0x73: "f5", 0x74: "f6", 0x75: "f7", 0x76: "f8",
+        0x77: "f9", 0x78: "f10", 0x79: "f11", 0x7A: "f12",
+    ]
+
+    /// Characters a key equivalent can carry that are not printable.
+    static let specialChars: [UInt32: String] = [
+        0x08: "delete", 0x7F: "delete", 0x0D: "return", 0x03: "kpenter", 0x09: "tab", 0x1B: "escape", 0x20: "space",
+        0xF700: "up", 0xF701: "down", 0xF702: "left", 0xF703: "right", 0xF728: "forwarddelete",
+        0xF729: "home", 0xF72B: "end", 0xF72C: "pageup", 0xF72D: "pagedown",
+        0xF704: "f1", 0xF705: "f2", 0xF706: "f3", 0xF707: "f4", 0xF708: "f5", 0xF709: "f6", 0xF70A: "f7",
+        0xF70B: "f8", 0xF70C: "f9", 0xF70D: "f10", 0xF70E: "f11", 0xF70F: "f12",
+    ]
+
+    /// Shifted characters, named as shift plus the unshifted key.
+    static let shiftedChars: [String: String] = [
+        "?": "/", ":": ";", "{": "[", "}": "]", "<": ",", ">": ".", "_": "-", "|": "\\", "\"": "'", "~": "`",
+        "!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7", "*": "8", "(": "9", ")": "0",
+    ]
+
+    /// A menu item's key equivalent as a combo the `key` method accepts
+    /// (modifiers in the order cmd, ctrl, alt, shift; then the key), or nil
+    /// when it has none or the key cannot be named. `knownKeys` is the set of
+    /// key names `key` accepts. The character wins over the virtual key,
+    /// which wins over the glyph; a virtual key is used only for keys with
+    /// no character, so an unset code 0 never reads as "a".
+    static func shortcut(char: String?, modifiers: Int?, virtualKey: Int?, glyph: Int?, knownKeys: Set<String>) -> String? {
+        let mods = modifiers ?? 0
+        var shift = mods & shiftBit != 0
+        var key: String?
+        if let c = char, !c.isEmpty {
+            let scalars = Array(c.unicodeScalars)
+            if scalars.count == 1, let special = specialChars[scalars[0].value] {
+                key = special
+            } else {
+                let lc = c.lowercased()
+                if lc == "+" { key = "plus" }
+                else if knownKeys.contains(lc), lc.count == 1 { key = lc }
+                else if let base = shiftedChars[c] { key = base; shift = true }
+            }
+        }
+        if key == nil, let vk = virtualKey { key = virtualKeyNames[vk] }
+        if key == nil, let g = glyph { key = glyphNames[g] }
+        guard let k = key else { return nil }
+        var parts: [String] = []
+        if mods & noCommandBit == 0 { parts.append("cmd") }
+        if mods & controlBit != 0 { parts.append("ctrl") }
+        if mods & optionBit != 0 { parts.append("alt") }
+        if shift { parts.append("shift") }
+        parts.append(k)
+        return parts.joined(separator: "+")
+    }
+}

@@ -13,9 +13,9 @@ from .deskd_client import NotFound, BadRequest, NotPermitted
 from .observe import Candidate, Observation, one_line
 
 KINDS = ("press", "click", "double_click", "right_click", "type", "key", "scroll", "drag",
-         "open", "activate", "wait", "done", "ask")
+         "open", "activate", "menu", "wait", "done", "ask")
 INPUT_KINDS = frozenset(["press", "click", "double_click", "right_click", "type", "key",
-                         "scroll", "drag", "open", "activate"])
+                         "scroll", "drag", "open", "activate", "menu"])
 ALIASES = {"tap": "click", "left_click": "click", "doubleclick": "double_click",
            "double": "double_click", "rightclick": "right_click", "hotkey": "key",
            "keys": "key", "press_key": "key", "keypress": "key", "write": "type",
@@ -44,7 +44,7 @@ class Refused(Exception):
 
 class Action(object):
     __slots__ = ("do", "target", "point", "text", "combo", "dx", "dy", "app", "ms", "summary",
-                 "question", "risk", "to", "raw")
+                 "question", "risk", "to", "raw", "mods", "path")
 
     def __init__(self, do):
         self.do = do
@@ -61,6 +61,8 @@ class Action(object):
         self.risk = None
         self.to = None        # drag destination: int index or (x, y)
         self.raw = None
+        self.mods = ()        # modifier keys held for a click: ("cmd",), ("shift",) ...
+        self.path = None      # a menu command: ["File", "Compress"]
 
     def describe(self, ob: Optional[Observation] = None) -> str:
         """One line for the action history, notes, captions and the journal.
@@ -86,6 +88,8 @@ class Action(object):
             return "key %s" % self.combo
         if self.do in ("open", "activate"):
             return "%s %s" % (self.do, self.app)
+        if self.do == "menu":
+            return "menu %s" % " > ".join(self.path or [])
         if self.do == "scroll":
             return "scroll%s dx=%s dy=%s" % (t, self.dx, self.dy)
         if self.do == "wait":
@@ -94,11 +98,13 @@ class Action(object):
             return "done: %s" % (self.summary or "")
         if self.do == "ask":
             return "ask: %s" % (self.question or "")
-        return "%s%s" % (self.do, t)
+        return "%s%s%s" % (self.do, t, (" +" + "+".join(self.mods)) if self.mods else "")
 
     def key(self) -> str:
-        return "%s|%s|%s|%s|%s" % (self.do, self.target, self.point, self.combo,
-                                    (self.text or "")[:80])
+        return "%s|%s|%s|%s|%s%s" % (self.do, self.target, self.point, self.combo,
+                                      (self.text or "")[:80],
+                                      ("|" + "+".join(self.mods)) if self.mods else
+                                      ("|" + ">".join(self.path)) if self.path else "")
 
     def public(self, ob: Optional[Observation] = None, secure: bool = False) -> Dict[str, Any]:
         d = {"do": self.do}  # type: Dict[str, Any]
@@ -114,6 +120,10 @@ class Action(object):
                 d[k] = v
         if self.do in ("scroll", "drag") and (self.dx or self.dy):
             d["dx"], d["dy"] = self.dx, self.dy
+        if self.mods:
+            d["modifiers"] = list(self.mods)
+        if self.path:
+            d["path"] = list(self.path)
         return d
 
 
@@ -193,9 +203,30 @@ _CMD_WORDS = {"press": "press", "click": "click", "dclick": "double_click",
               "rclick": "right_click", "right_click": "right_click", "rightclick": "right_click",
               "type": "type", "key": "key", "scroll": "scroll", "drag": "drag", "open": "open",
               "activate": "activate", "wait": "wait", "done": "done", "ask": "ask",
+              # a menu-bar command by name; the loop finds the real item first
+              "menu": "menu",
               # expanded by the loop into the go-to-folder keys before anything runs
               "goto": "goto", "go_to": "goto"}
 _RISK_MARK = {"!high": "high", "!medium": "medium", "!low": "low"}
+_CLICK_KINDS = ("click", "double_click", "right_click")
+_MOD_WORDS = {"cmd": "cmd", "command": "cmd", "shift": "shift", "alt": "alt", "option": "alt",
+              "opt": "alt", "ctrl": "ctrl", "control": "ctrl"}
+
+
+def _mods_of(tok: str) -> Optional[List[str]]:
+    """["cmd", "shift"] for "cmd+shift"; None when any part is not a modifier."""
+    out = []  # type: List[str]
+    for p in [x for x in tok.lower().strip("+").split("+") if x]:
+        m = _MOD_WORDS.get(p)
+        if m is None:
+            return None
+        if m not in out:
+            out.append(m)
+    return out or None
+
+
+def _cmd_text(toks: List[Tuple[str, Any]]) -> str:
+    return " ".join(json.dumps(v) if k == "s" else str(v) for k, v in toks)
 _INT_RE = re.compile(r"^[\[#(]?(-?\d+)[\])]?[,.]?$")
 _POINT_TOK = re.compile(r"^[\[(]?(-?\d+),(-?\d+)[\])]?[,.]?$")
 # The prompt tells the model to join at most this many commands in one reply.
@@ -255,6 +286,17 @@ def _one_command(toks: List[Tuple[str, Any]]) -> Dict[str, Any]:
     if not toks or toks[0][0] != "w":
         raise InvalidAction("not a command")
     word = toks[0][1].lower().rstrip(":")
+    mods = None  # type: Optional[List[str]]
+    # A click with a key held, as planners write it: "cmd+click 30", or as a
+    # key, "key cmd+click 30". Both are the click, with modifiers.
+    if word in ("key", "press") and len(toks) >= 3 and toks[1][0] == "w" and "+" in toks[1][1]:
+        head, _, tail = toks[1][1].lower().rpartition("+")
+        if _CMD_WORDS.get(tail) in _CLICK_KINDS + ("press",) and _mods_of(head):
+            mods, word, toks = _mods_of(head), tail, [toks[0]] + toks[2:]
+    elif "+" in word:
+        head, _, tail = word.rpartition("+")
+        if _CMD_WORDS.get(tail) in _CLICK_KINDS + ("press",) and _mods_of(head):
+            mods, word = _mods_of(head), tail
     do = _CMD_WORDS.get(word)
     if do is None:
         raise InvalidAction("not a command")
@@ -268,6 +310,15 @@ def _one_command(toks: List[Tuple[str, Any]]) -> Dict[str, Any]:
     raw = {"do": do}  # type: Dict[str, Any]
     if args and args[-1][0] == "w" and args[-1][1].lower() in _RISK_MARK:
         raw["risk"] = _RISK_MARK[args.pop()[1].lower()]
+    if do in _CLICK_KINDS + ("press",) and len(args) >= 2 and args[-1][0] == "w" and \
+            _int_tok(args[-1]) is None and _mods_of(args[-1][1]):
+        # "click 30 cmd": the modifier after the target
+        tail_mods = _mods_of(args.pop()[1]) or []
+        mods = (mods or []) + [m for m in tail_mods if m not in (mods or [])]
+    if mods:
+        if do == "press":
+            do = raw["do"] = "click"
+        raw["modifiers"] = mods
     ints = [_int_tok(t) for t in args]
 
     def target_from(k: int) -> int:
@@ -300,6 +351,13 @@ def _one_command(toks: List[Tuple[str, Any]]) -> Dict[str, Any]:
         if len(args) != k + 1 or args[k][0] != "s" or (args[k][1] == "" and k == 0):
             raise InvalidAction("type needs quoted text")
         raw["text"] = args[k][1]
+    elif do == "menu":
+        from .menus import split_path
+        # menu "File > Compress", or the same without the quotes
+        path = split_path(" ".join(str(t[1]) for t in args))
+        if not path or len(path) > 3 or (len(path) == 1 and args[0][0] != "s"):
+            raise InvalidAction('menu needs a command by name: menu "File > Save"')
+        raw["path"] = path
     elif do == "key":
         if len(args) != 1 or args[0][0] != "w":
             raise InvalidAction("key needs one combo")
@@ -374,7 +432,40 @@ def parse_command_line(line: str) -> List[Dict[str, Any]]:
     cmds = _cmd_tokens(s)
     if not cmds or len(cmds) > MAX_COMMANDS_PER_REPLY:
         raise InvalidAction("not a command line")
-    return [_one_command(c) for c in cmds]
+    out = []  # type: List[Dict[str, Any]]
+    for c in cmds:
+        try:
+            out.append(_one_command(c))
+        except InvalidAction as e:
+            if not out:
+                raise     # the first command decides whether this is a command line
+            # The commands before this one stand. The loop runs them, then
+            # tells the planner which one it could not read.
+            out.append({"do": "_rejected", "text": _cmd_text(c)[:120], "why": str(e)})
+            break
+    return out
+
+
+def why_not_a_command(body: str) -> Optional[str]:
+    """For a reply with no line that runs: the first line that starts with a
+    command word, and why it does not parse."""
+    for line in body.splitlines():
+        s = line.strip().strip("`").strip()
+        if not s:
+            continue
+        try:
+            cmds = _cmd_tokens(s)
+        except InvalidAction:
+            continue
+        if not cmds or cmds[0][0][0] != "w":
+            continue
+        if cmds[0][0][1].lower().rstrip(":").rpartition("+")[2] not in _CMD_WORDS:
+            continue
+        try:
+            _one_command(cmds[0])
+        except InvalidAction as e:
+            return "`%s` is not valid: %s" % (_cmd_text(cmds[0])[:80], e)
+    return None
 
 
 def parse_command_text(body: str) -> Tuple[Optional[str], List[Dict[str, Any]]]:
@@ -484,11 +575,28 @@ def _point(v, name="target") -> Tuple[float, float]:
     return (x, y)
 
 
+KEY_NAMES = {"plus": "+", "equals": "=", "equal": "=", "minus": "-", "hyphen": "-", "dash": "-",
+             "comma": ",", "period": ".", "dot": ".", "fullstop": ".", "slash": "/",
+             "backslash": "\\", "semicolon": ";", "quote": "'", "apostrophe": "'",
+             "backtick": "`", "grave": "`", "greater": ">", "greaterthan": ">", "less": "<",
+             "lessthan": "<", "leftbracket": "[", "rightbracket": "]", "lbracket": "[",
+             "rbracket": "]", "question": "?", "questionmark": "?", "spacebar": "space",
+             "del": "delete", "ret": "return"}
+# a character that needs shift on the keyboard, and the key it is on
+SHIFTED_KEYS = {"+": "=", ">": ".", "<": ",", "?": "/", "{": "[", "}": "]", ":": ";", "_": "-",
+                "|": "\\", "~": "`"}
+
+
 def normalise_combo(combo: str) -> str:
     parts = [p.strip().lower() for p in re.split(r"[+\-](?=.)|\s+", combo.strip()) if p.strip()]
     if not parts and combo.strip() in ("+", "-"):
         parts = [combo.strip()]
     parts = [MOD_NAMES.get(p, p) for p in parts]
+    parts = [KEY_NAMES.get(p, p) for p in parts]
+    if parts and parts[-1] in SHIFTED_KEYS:
+        # "cmd+plus", "cmd+shift+greater": the key the character is on, with shift
+        mods = parts[:-1] + ([] if "shift" in parts[:-1] else ["shift"])
+        parts = mods + [SHIFTED_KEYS[parts[-1]]]
     return "+".join(parts)
 
 
@@ -498,10 +606,20 @@ def validate(raw: Dict[str, Any], ob: Observation) -> Action:
         raise InvalidAction("missing 'do'")
     do = do.strip().lower()
     do = ALIASES.get(do, do)
+    if do == "_rejected":
+        raise InvalidAction("%s (%s)" % (raw.get("text") or "that command", raw.get("why") or "not a command"))
     if do not in KINDS:
         raise InvalidAction("unknown action %r" % do)
     a = Action(do)
     a.raw = raw
+    mods = raw.get("modifiers")
+    if mods:
+        if do == "press":
+            do = a.do = "click"
+        if do not in _CLICK_KINDS or not isinstance(mods, (list, tuple)) or \
+                any(m not in ("cmd", "shift", "alt", "ctrl") for m in mods):
+            raise InvalidAction("a held key goes on a click: click N cmd")
+        a.mods = tuple(mods)
     tgt = raw.get("target", raw.get("element", raw.get("index")))
     if tgt is not None and tgt != "":
         if isinstance(tgt, bool):
@@ -520,7 +638,16 @@ def validate(raw: Dict[str, Any], ob: Observation) -> Action:
         a.risk = risk
     if isinstance(raw.get("summary"), str):
         a.summary = raw["summary"][:300]
-    if do in ("press", "click", "double_click", "right_click"):
+    if do == "menu":
+        p = raw.get("path")
+        if isinstance(p, str):
+            from .menus import split_path
+            p = split_path(p)
+        if not isinstance(p, list) or not 1 <= len(p) <= 3 or \
+                any(not isinstance(x, str) or not x.strip() or len(x) > 200 for x in p):
+            raise InvalidAction('menu needs a command by name: menu "File > Save"')
+        a.path = [x.strip() for x in p]
+    elif do in ("press", "click", "double_click", "right_click"):
         if a.target is None and a.point is None:
             raise InvalidAction("%s needs a target" % do)
     elif do == "type":
@@ -667,7 +794,16 @@ def execute(a: Action, g: Grounded, client, guard, ob: Observation) -> Dict[str,
     via = g.via
     c = g.cand
     res = None
-    if a.do in ("press", "click"):
+    if a.mods and a.do in _CLICK_KINDS:
+        # a held key changes what the click means (add to a selection, extend
+        # it), so it is always a real click at the point, never an AX press
+        p = {"x": g.x, "y": g.y, "modifiers": list(a.mods)}
+        if a.do == "double_click":
+            p["count"] = 2
+        elif a.do == "right_click":
+            p["button"] = "right"
+        res = send("click", p)
+    elif a.do in ("press", "click"):
         if c is not None and "AXPress" in c.actions and c.enabled:
             try:
                 res = send("ax_press", {"id": c.id})
@@ -715,6 +851,14 @@ def execute(a: Action, g: Grounded, client, guard, ob: Observation) -> Dict[str,
         else:
             res = send("type", {"text": a.text})
             via = "key"
+    elif a.do == "menu":
+        # The loop resolved the path against the app's menu bar and the gate
+        # rated the real title; `exact` makes the helper press that item or
+        # nothing.
+        pid = (ob.app or {}).get("pid")
+        res = send("menu_press", {"pid": pid, "path": list(a.path or []), "expect_pid": pid,
+                                  "exact": True})
+        via = "menu"
     elif a.do == "key":
         res = send("key", {"combo": a.combo})
         via = "key"

@@ -31,13 +31,16 @@ func monoMs() -> Double {
 func round3(_ v: Double) -> Double { (v * 1000).rounded() / 1000 }
 func round1(_ v: Double) -> Double { (v * 10).rounded() / 10 }
 
-/// A wire error with a snake_case code.
+/// A wire error with a snake_case code, and optional structured `data`
+/// sent alongside `code` and `message`.
 struct WireError: Error {
     let code: String
     let message: String
-    init(_ code: String, _ message: String) {
+    let data: JSON?
+    init(_ code: String, _ message: String, data: JSON? = nil) {
         self.code = code
         self.message = message
+        self.data = data
     }
 }
 

@@ -16,7 +16,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 INPUT_METHODS = frozenset([
     "move", "click", "drag", "scroll", "key", "type",
-    "ax_press", "ax_set_value", "ax_focus", "activate", "open",
+    "ax_press", "menu_press", "ax_set_value", "ax_focus", "activate", "open",
 ])
 
 

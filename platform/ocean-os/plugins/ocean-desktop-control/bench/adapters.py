@@ -370,10 +370,12 @@ class PilotAdapter:
         self.assistant_procs = ["standin"] if fake else ["deskd"]
         self.cursor = 0
         self.task = None
+        self.task_id = None
         self.decided = set()
 
     def begin(self, task, ctx):
         self.task = task
+        self.task_id = None
         self.decided = set()
         if self.fake:
             self.client.call("_bind", {k: ctx.get(k) for k in ("task_json", "suite", "bench", "manifest", "server", "run", "events_out")}
@@ -390,7 +392,8 @@ class PilotAdapter:
             subprocess.run(["/usr/bin/afplay", str(wav)])
             self.tl.mark("harness_audio", ts=t0, until=time.time())
             return self.tl.mark("instruction_end", method="audio_end")
-        self.client.call("say", {"text": task["instruction"], "source": "text", "fresh": True})
+        r = self.client.call("say", {"text": task["instruction"], "source": "text", "fresh": True})
+        self.task_id = (r or {}).get("task_id")
         return self.tl.mark("instruction_end", method="api")
 
     def followup(self, task, fu):
@@ -433,9 +436,40 @@ class PilotAdapter:
                     self.tl.mark("approval" if pol == "allow" else "denial", method="api")
                 threading.Thread(target=decide, daemon=True).start()
             elif e.get("event") == "task_done":
-                out.append("done")
+                # only this task's end counts: an earlier task that is being
+                # replaced reports task_done too, after this one was armed
+                if self.task_id is None or e.get("task_id") in (None, self.task_id):
+                    out.append("done")
         return out
 
     def end(self, task):
         if self.fake:
             self.client.call("_end")
+        else:
+            self._close_open_task()
+
+    def _close_open_task(self):
+        """A task the time limit cut off, or one left waiting on a question,
+        must not be open when the next task is given. Cancel it and wait for
+        the pilot to say it has none."""
+        try:
+            st = self.client.call("status") or {}
+        except Exception:
+            return
+        if not st.get("task"):
+            return
+        self.tl.mark("harness_cancel", method="api")
+        try:
+            if st.get("state") == "stopped":
+                self.client.call("resume")
+            self.client.call("say", {"text": "cancel", "source": "text"})
+        except Exception:
+            pass
+        t_end = time.time() + 20
+        while time.time() < t_end:
+            time.sleep(0.2)
+            try:
+                if not (self.client.call("status") or {}).get("task"):
+                    return
+            except Exception:
+                return

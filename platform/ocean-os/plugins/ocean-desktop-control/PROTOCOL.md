@@ -19,7 +19,8 @@ Change it first, then the code.
   socket.
 - Request: `{"id": <int|string>, "method": "<name>", "params": {...}}`.
 - Response: `{"id": <same>, "result": {...}}` or
-  `{"id": <same>, "error": {"code": "<snake_case>", "message": "..."}}`.
+  `{"id": <same>, "error": {"code": "<snake_case>", "message": "...", "data"?: {...}}}`.
+  `data` is present only where a method below says so.
   `result` is an object for every method except `apps`, which answers a bare
   array.
 - Each client's requests run in order. `stop`, `state`, `hello`,
@@ -76,7 +77,8 @@ These hold no matter what a client asks. A client cannot switch them off.
    a call queued behind a long `drag` or `type` can take longer in total.
 7. **No answering the system.** While a macOS system prompt is on screen
    (a password, permission or security dialog) every acting method (`move
-   click drag scroll key type ax_press ax_set_value ax_focus activate open`)
+   click drag scroll key type ax_press menu_press ax_set_value ax_focus activate
+   open`)
    fails with `system_prompt` and posts nothing; an action under way stops
    (`preempted: true, reason: "system_prompt"`). Only the person answers the
    system. A prompt is a visible on-screen window (alpha > 0, at least
@@ -222,6 +224,48 @@ target_mismatch`. When several rules refuse at once the error is, in order:
 - `type {text, interval_ms?}`: Unicode text through keyboard events
 - `ax_press {id, action?}`: perform `AXPress` (or a named action) on an element
   from the current snapshot; no pointer movement
+- `menus {pid, max_items?, max_ms?, titles_only?}` (read-only: no safety rule applies, nothing is
+  opened or pressed) → `{menus: [{title, items: [{title, enabled, shortcut?,
+  mark?, alternate?, submenu?: [{title, enabled, shortcut?, mark?,
+  alternate?}]}]}], truncated, ms}`. Walks the app's closed menus through
+  accessibility, Apple and app menus included, in menu bar order; separators
+  are skipped; one level of submenu. Stops at `max_items` items (default 400,
+  clamped to [1, 2000]; submenu items count) or `max_ms` (default 250,
+  clamped to [50, 2000]) and then says `truncated: true`; a caller that
+  resolves a command by name must not trust a truncated listing.
+  `titles_only: true` returns the menu names with empty `items`. `shortcut` is a combo `key` accepts (`cmd+shift+n`,
+  `cmd+delete`, `cmd+shift+/`), modifiers in the order cmd, ctrl, alt, shift;
+  absent when there is none or the key has no name. `mark` is the check
+  character (`✓`). `alternate: true` marks an option-key alternate: a sibling
+  with the same title as an item with fewer modifiers. Errors: `not_found` (no
+  such pid, or no menu bar), `not_permitted`, `timeout` (the app did not
+  answer within 2.5 s).
+- `menu_press {pid, path: [menu, item] | [menu, item, subitem], expect_pid?,
+  exact?: bool}`
+  → `{ok: true, title, path: [real titles], shortcut?, unconfirmed?}`: presses
+  one menu item with `AXPress` without opening the menu on screen. Gated like
+  `ax_press` (same preflight, stop latch, review card, system prompt and
+  preemption; a preempted call returns the shape above). With `expect_pid`,
+  the frontmost app must be that pid and `pid` must equal it, else
+  `target_mismatch` and nothing is pressed. Each path element is matched
+  against the titles at its level: exact; else case-insensitively with
+  surrounding whitespace and a trailing `…` or `...` ignored; else, for the
+  last element only, a title that starts with the text and a space
+  (`Compress` finds `Compress “Logs”`). With `exact: true` only the first
+  stage runs: every element must equal the real title character for
+  character (no case folding, trimming or prefix), so the pressed item is the
+  one named. Several hits at the stage that hits
+  are `ambiguous`, except copies of one title (an item and its option-key
+  alternates), where the one with the fewest modifiers is pressed.
+  `unconfirmed: true` means the app took longer than 1 s to answer the press
+  (a modal panel it opened can do this); it may have run, so do not repeat it
+  blindly. Errors, besides the acting ones: `not_found` with `data: {level,
+  candidates}` (the titles at the level that failed, at most 40; also when
+  the last element names a submenu, then its items, or a middle one has no
+  submenu, then none), `ambiguous` with `data: {level, matches}`, `disabled`
+  with `data: {title, path}`, `timeout`. The `not_found` and `ambiguous`
+  messages also list the titles in text (about 600 characters at most), for
+  clients that keep only `code` and `message`.
 - `ax_set_value {id, value}`, `ax_focus {id}`
 - `activate {bundle_id | pid}` → `{ok, frontmost}`
 - `open {path | url | bundle_id | app}`. `app` (also accepted as `name`) is an

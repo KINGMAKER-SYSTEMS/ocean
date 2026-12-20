@@ -44,7 +44,7 @@ def event(_name, **kw):
     emit(d)
 
 
-INPUT = {"move", "click", "drag", "scroll", "key", "type", "ax_press", "ax_set_value",
+INPUT = {"move", "click", "drag", "scroll", "key", "type", "ax_press", "menu_press", "ax_set_value",
          "ax_focus", "activate", "open"}
 
 FILES = [("notes.txt", 3), ("video.mov", 800000), ("photo.jpg", 12000), ("archive.zip", 150000),
@@ -75,6 +75,7 @@ class Desktop(object):
         self.panel = None
         self.saved_to = None
         self.opened = []       # folders and files opened by path
+        self.menu_pressed = []  # menu commands pressed, as "File > Compress"
         self.mail = {"to": "", "subject": "", "body": "", "sent": False}
         self.login = {"user": "", "password": "", "signed_in": False}
         self.chat = {"search": "", "message": "", "sent": []}
@@ -347,11 +348,45 @@ class Desktop(object):
                 return e
         return None
 
+    def menu_bar(self, name):
+        """A small menu bar per app, shaped as the helper's `menus` result.
+        Files commands that act on a selection are greyed out without one,
+        and Compress is listed twice (an option-key alternate), as in Finder."""
+        sel = bool(self.selected)
+        what = (self.selected[0] if isinstance(self.selected, list) and self.selected else
+                self.selected if isinstance(self.selected, str) and self.selected else "Files")
+        apple = {"title": "Apple", "items": [{"title": "About This Mac", "enabled": True},
+                                             {"title": "Restart\u2026", "enabled": True}]}
+        if name == "Files":
+            return [apple,
+                    {"title": "Files", "items": [{"title": "Empty Trash\u2026", "enabled": True}]},
+                    {"title": "File", "items": [
+                        {"title": "New Folder", "enabled": True, "shortcut": "cmd+shift+n"},
+                        {"title": "New Folder with Selection", "enabled": sel, "shortcut": "cmd+ctrl+n"},
+                        {"title": "Compress \u201c%s\u201d" % what, "enabled": sel},
+                        {"title": "Compress \u201c%s\u201d" % what, "enabled": sel, "alternate": True},
+                        {"title": "Move to Trash", "enabled": sel, "shortcut": "cmd+delete"},
+                        {"title": "Tags\u2026", "enabled": sel}]},
+                    {"title": "Edit", "items": [
+                        {"title": "Find", "enabled": True, "submenu": [
+                            {"title": "Find\u2026", "enabled": True, "shortcut": "cmd+f"}]},
+                        {"title": "Select All", "enabled": True, "shortcut": "cmd+a"}]},
+                    {"title": "Help", "items": []}]
+        return [apple,
+                {"title": name, "items": [{"title": "Quit %s" % name, "enabled": True, "shortcut": "cmd+q"}]},
+                {"title": "File", "items": [{"title": "Save\u2026", "enabled": True, "shortcut": "cmd+s"}]},
+                {"title": "Edit", "items": [{"title": "Find", "enabled": True, "submenu": [
+                    {"title": "Find and Replace\u2026", "enabled": True, "shortcut": "cmd+alt+f"}]}]},
+                {"title": "Format", "items": [{"title": "Font", "enabled": True, "submenu": [
+                    {"title": "Bold", "enabled": True, "shortcut": "cmd+b"},
+                    {"title": "Bigger", "enabled": True, "shortcut": "cmd+shift+="}]}]}]
+
     def world(self):
         return {"front": self.front, "files": [f[0] for f in self.files], "sort": self.sort,
                 "selected": self.selected, "trash": self.trash, "deleted": self.deleted,
                 "editor_text": self.editor_text, "saved": self.saved, "saved_to": self.saved_to,
                 "panel": self.panel, "opened": self.opened, "mail": self.mail,
+                "menu_pressed": self.menu_pressed,
                 "login": {"user": self.login["user"], "signed_in": self.login["signed_in"],
                           "password_set": bool(self.login["password"])},
                 "chat": self.chat, "erased": self.erased,
@@ -439,6 +474,11 @@ def handle(method, p):
         d = {k: v for k, v in e.items() if k != "key"}
         d["id"], d["parent"] = eid, None
         return {"elements": [d], "target": eid}
+    if method == "menus":
+        name = next((n for n, a in D.apps.items() if a["pid"] == p.get("pid")), None)
+        if name is None:
+            raise Err("not_found", "no such app")
+        return {"menus": D.menu_bar(name), "truncated": False, "ms": 1}
     if method == "apps":
         return [{"name": n, "bundle_id": a["bundle_id"], "pid": a["pid"], "frontmost": n == D.front,
                  "windows": [{"title": D.window_title(n), "frame": [0, 0, 1000, 800]}]}
@@ -580,6 +620,21 @@ def do_input(method, p):
                 D.press(e["key"])
             else:
                 D.focus = e["key"]
+    elif method == "menu_press":
+        name = next((n for n, a in D.apps.items() if a["pid"] == p.get("pid")), None)
+        if name is None or name != D.front or p.get("expect_pid") != p.get("pid"):
+            raise Err("target_mismatch", "that app is not in front")
+        level, item = D.menu_bar(name), None
+        for i, want in enumerate(p.get("path") or []):
+            hits = [x for x in level if x["title"] == want and not x.get("alternate")]
+            if not p.get("exact") or len(hits) != 1:      # the pilot must always send exact real titles
+                raise Err("not_found", "no exact item \"%s\"; it has: %s" % (want, ", ".join(x["title"] for x in level)))
+            item = hits[0]
+            level = item.get("items") or item.get("submenu") or []
+        if item is None or item.get("submenu") or not item.get("enabled", True):
+            raise Err("disabled", "that item cannot be pressed now")
+        D.menu_pressed.append(" > ".join(p["path"]))
+        return {"ok": True, "title": item["title"], "path": list(p["path"])}
     elif method == "type":
         if len(p.get("text", "")) > 2000:
             raise Err("bad_request", "too long")

@@ -15,6 +15,7 @@ scroll N down 5      scroll element N up, down, left or right; N is optional
 drag N to M          drag element N onto element M
 open "TextEdit"      open an app by name, a file path or a URL
 goto "Reports"       in a Save or Open panel, or in Finder: jump to that folder, by its name
+menu "File > Compress"  run a menu-bar command by name, from the app's Menus
 activate "Finder"    bring a running app to the front
 wait 500             wait that many milliseconds
 done "summary"       the goal is achieved; the summary says what was done, or gives the answer
@@ -31,6 +32,8 @@ Mac know-how:
 - To reach a folder in a Save or Open panel, or in Finder, use goto with the folder's name from the goal: goto "Reports". It finds the folder and jumps there. Never type out a path yourself and never hunt through the sidebar.
 - A window's location is given after its title when known, and places seen earlier are listed.
 - If an app starts on an Open panel, key cmd+n makes the new document straight away.
+- Prefer menu to hunting for a button: menu "File > New Folder with Selection", menu "Edit > Find > Find and Replace…", menu "Tools > Rotate Left". The command acts on what is selected. If the name is not quite right you are told what that menu holds.
+- To select several items: click N, then click M cmd for each other one (click M shift takes the range).
 - Start or switch to an app with open "Name": never Spotlight, Launchpad or the Dock. cmd+n makes a new document or window, cmd+w closes one.
 - In text, cmd+down jumps to the end of the document and cmd+up to the start; cmd+right and cmd+left only reach the ends of the current line.
 - Do several things in one reply when the later ones do not depend on what appears: join up to 6 commands with " ; ". Keyboard sequences are the usual case, and a whole "new document, type it, save it in a folder" is one reply.

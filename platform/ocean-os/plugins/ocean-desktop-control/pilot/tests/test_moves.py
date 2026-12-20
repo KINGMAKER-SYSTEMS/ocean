@@ -1,0 +1,246 @@
+"""Replies the planner really wrote, that the pilot used to throw away."""
+import time
+import unittest
+
+from pilot.actions import InvalidAction, normalise_combo, parse_reply, validate, why_not_a_command
+from pilot.menus import resolve, split_path, top_titles
+from pilot.observe import Observation
+from pilot.risk import classify
+from pilot.tests.helpers import Harness, chunks, find, goal_text, last_user_text
+
+
+class Commands(unittest.TestCase):
+    def acts(self, text):
+        return parse_reply(text)[1]
+
+    def test_a_click_with_a_key_held_in_every_spelling(self):
+        want = [{"do": "click", "target": 28},
+                {"do": "click", "modifiers": ["cmd"], "target": 30},
+                {"do": "click", "modifiers": ["cmd"], "target": 32}]
+        for text in ("click 28 ; key cmd+click 30 ; key cmd+click 32",     # as written in a live run
+                     "click 28 ; cmd+click 30 ; click 32 cmd",
+                     "click 28 ; press 30 cmd ; command+click 32"):
+            self.assertEqual(self.acts(text), want, text)
+        self.assertEqual(self.acts("click 467,520 cmd+shift"),
+                         [{"do": "click", "modifiers": ["cmd", "shift"], "target": {"x": 467, "y": 520}}])
+        self.assertEqual(self.acts("rclick 9 ctrl")[0]["modifiers"], ["ctrl"])
+
+    def test_a_modifier_is_not_taken_from_ordinary_words(self):
+        with self.assertRaises(InvalidAction):
+            parse_reply("click 5 the button")
+        with self.assertRaises(InvalidAction):
+            parse_reply("key cmd+click")                # no target: not a command
+        self.assertEqual(self.acts("press cmd+shift+g"), [{"do": "key", "combo": "cmd+shift+g"}])
+
+    def test_keys_by_their_everyday_names(self):
+        for said, combo in (("cmd+plus", "cmd+shift+="), ("cmd++", "cmd+shift+="), ("cmd+minus", "cmd+-"),
+                            ("cmd+comma", "cmd+,"), ("cmd+shift+greater", "cmd+shift+."),
+                            ("cmd+shift+period", "cmd+shift+."), ("cmd+less", "cmd+shift+,"),
+                            ("cmd+=", "cmd+="), ("cmd+shift+g", "cmd+shift+g"), ("return", "return")):
+            self.assertEqual(normalise_combo(said), combo, said)
+        self.assertEqual(self.acts("press 7 ; key cmd+shift+greater ; key cmd+s"),   # as written in a live run
+                         [{"do": "press", "target": 7}, {"do": "key", "combo": "cmd+shift+."},
+                          {"do": "key", "combo": "cmd+s"}])
+
+    def test_a_bad_command_keeps_the_good_ones_before_it(self):
+        acts = self.acts("click 3 ; frobnicate 9 ; key return")
+        self.assertEqual(acts[0], {"do": "click", "target": 3})
+        self.assertEqual(acts[1]["do"], "_rejected")
+        self.assertEqual(acts[1]["text"], "frobnicate 9")
+        self.assertEqual(len(acts), 2)                  # nothing after the bad one
+        for prose in ("frobnicate 9 ; click 3", "Click on the Save button; then type the name"):
+            with self.assertRaises(InvalidAction):      # the first command decides
+                parse_reply(prose)
+
+    def test_why_a_reply_did_not_run(self):
+        self.assertEqual(why_not_a_command("Bigger now.\nkey cmd+shift+bigger ; key cmd+s"),
+                         "`key cmd+shift+bigger` is not valid: unsupported key combo")
+        self.assertIsNone(why_not_a_command("Just a sentence."))
+
+
+class Loop(unittest.TestCase):
+    def tearDown(self):
+        h = getattr(self, "h", None)
+        if h is not None:
+            h.close()
+
+    def test_a_held_key_click_is_a_real_click_with_the_key(self):
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            if n == 1:
+                return chunks("click %d ; key cmd+click %d" % (find(body, "notes.txt"), find(body, "report.pdf")))
+            return chunks('done "Both selected."')
+        self.h = h = Harness(rule)
+        h.fake("_fake.front", {"app": "Files"})
+        r = h.pilot.say("select notes and the report")
+        done = h.wait_done(r["task_id"], timeout=15)
+        self.assertTrue(done["ok"], done)
+        held = [x for x in h.input_log() if x["method"] == "click" and x["params"].get("modifiers")]
+        self.assertEqual([x["params"]["modifiers"] for x in held], [["cmd"]])
+        self.assertEqual(held[0]["status"], "ok")
+        steps = [x for x in h.pilot.journal.history(r["task_id"]) if x.get("event") == "step"]
+        self.assertTrue(any("+cmd" in (s.get("action") or {}).get("desc", "") for s in steps), steps)
+
+    def test_the_good_start_of_a_reply_runs_and_the_rest_is_named(self):
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            return chunks(["key cmd+a ; frobnicate 9 ; key return", 'done "ok"'][min(n, 2) - 1])
+        self.h = h = Harness(rule)
+        h.fake("_fake.front", {"app": "Editor", "focus": "text"})
+        r = h.pilot.say("tidy up the wording of this note")
+        done = h.wait_done(r["task_id"], timeout=15)
+        self.assertTrue(done["ok"], done)
+        keys = [x["params"]["combo"] for x in h.input_log() if x["method"] == "key" and x["status"] == "ok"]
+        self.assertEqual(keys, ["cmd+a"])               # the Return after the bad command never ran
+        self.assertIn("I ran your commands up to `frobnicate 9`", last_user_text(h.model.requests[1]["body"]))
+
+    def test_a_fresh_instruction_ends_a_task_left_waiting(self):
+        """A task left on an unanswered question took the next instruction as
+        its answer, and every later benchmark task with it."""
+        def rule(body, idx, srv):
+            if "second thing" in goal_text(body):
+                return chunks('done "Second done."')
+            return chunks('ask "Which one?"')
+        self.h = h = Harness(rule)
+        r1 = h.pilot.say("do the first thing")
+        t_end = time.time() + 10
+        while time.time() < t_end and not (h.pilot.task is not None and h.pilot.task.waiting_answer):
+            time.sleep(0.05)
+        self.assertTrue(h.pilot.task is not None and h.pilot.task.waiting_answer)
+        r2 = h.pilot.say("do the second thing", fresh=True)
+        self.assertNotEqual(r2["task_id"], r1["task_id"])
+        d1 = h.wait_done(r1["task_id"], timeout=10)
+        self.assertFalse(d1["ok"])
+        d2 = h.wait_done(r2["task_id"], timeout=15)
+        self.assertTrue(d2["ok"], d2)
+        self.assertNotIn("first thing", self._second(h))
+
+    def _second(self, h):
+        for q in h.model.requests:
+            if "second thing" in goal_text(q["body"]):
+                return goal_text(q["body"]) + "\n" + last_user_text(q["body"])
+        return "first thing"      # no such request: fail
+
+
+BAR = [{"title": "Apple", "items": [{"title": "About This Mac", "enabled": True},
+                                     {"title": "Log Out Sam\u2026", "enabled": True}]},
+       {"title": "Finder", "items": [{"title": "Empty Trash\u2026", "enabled": False}]},
+       {"title": "File", "items": [
+           {"title": "New Folder", "enabled": True, "shortcut": "cmd+shift+n"},
+           {"title": "New Folder with Selection (2 Items)", "enabled": True},
+           {"title": "Compress \u201cLogs\u201d", "enabled": True},
+           {"title": "Compress \u201cLogs\u201d", "enabled": True, "alternate": True},
+           {"title": "Move to Trash", "enabled": True}]},
+       {"title": "Edit", "items": [{"title": "Find", "enabled": True, "submenu": [
+           {"title": "Find\u2026", "enabled": True},
+           {"title": "Find and Replace\u2026", "enabled": True, "shortcut": "cmd+alt+f"}]}]},
+       {"title": "Help", "items": []}]
+
+
+class MenuNames(unittest.TestCase):
+    def got(self, text):
+        return resolve(BAR, split_path(text))
+
+    def test_the_real_title_however_the_command_was_named(self):
+        zip_ = ["File", "Compress \u201cLogs\u201d"]
+        for text in ("File > Compress", "Compress", "file > compress", "Finder > Compress", "File \u2192 Compress"):
+            self.assertEqual(self.got(text).get("path"), zip_, text)     # the alternate copy is not a second item
+        self.assertEqual(self.got("File > New Folder")["path"], ["File", "New Folder"])            # exact wins
+        self.assertEqual(self.got("File > New Folder with Selection")["path"][1],
+                         "New Folder with Selection (2 Items)")
+        far = ["Edit", "Find", "Find and Replace\u2026"]
+        for text in ("Edit > Find > Find and Replace", "Edit > Find and Replace", "Find and Replace..."):
+            self.assertEqual(self.got(text).get("path"), far, text)
+        self.assertEqual(self.got("Edit > Find and Replace")["shortcut"], "cmd+alt+f")
+
+    def test_what_it_will_not_guess(self):
+        r = self.got("File > New")
+        self.assertEqual(r["error"], "ambiguous")
+        self.assertEqual(len(r["candidates"]), 2)
+        r = self.got("File > Frob")
+        self.assertEqual(r["error"], "not_found")
+        self.assertIn("Move to Trash", r["candidates"])
+        self.assertEqual(self.got("Edit > Find")["error"], "not_found")      # a submenu is not a command
+        self.assertFalse(self.got("Empty Trash")["enabled"])
+        self.assertEqual(top_titles(BAR), ["Finder", "File", "Edit"])
+
+    def test_a_menu_command_is_rated_by_its_real_title(self):
+        ob = Observation()
+        ob.app, ob.window, ob.candidates, ob.by_idx = {"name": "Finder", "pid": 1}, {"title": "Bench"}, [], {}
+
+        def tier(path):
+            return classify(validate({"do": "menu", "path": path}, ob), None, ob).tier
+        for path in (["File", "Compress \u201cLogs\u201d"], ["File", "New Folder with Selection (2 Items)"],
+                     ["File", "Tags\u2026"], ["Edit", "Find", "Find and Replace\u2026"], ["Format", "Font", "Bold"],
+                     ["Tools", "Rotate Left"], ["File", "Save\u2026"], ["File", "Print\u2026"],
+                     ["Apple", "About This Mac"], ["Apple", "System Settings\u2026"], ["View", "as List"]):
+            self.assertEqual(tier(path), "low", path)
+        for path in (["File", "Move to Trash"], ["TextEdit", "Quit TextEdit"], ["File", "Print"],
+                     ["File", "Revert To"], ["File", "Eject \u201cUSB\u201d"]):
+            self.assertEqual(tier(path), "medium", path)
+        for path in (["Finder", "Empty Trash\u2026"], ["File", "Delete Immediately\u2026"],
+                     ["Apple", "Restart\u2026"], ["Apple", "Shut Down\u2026"], ["Apple", "Log Out Sam\u2026"],
+                     ["Apple", "Sleep"], ["Apple", "Lock Screen"], ["Apple", "Force Quit\u2026"],
+                     ["Message", "Send"], ["Script", "Run"], ["Safari", "Clear History\u2026"],
+                     ["Mailbox", "Erase Deleted Items"]):
+            self.assertEqual(tier(path), "high", path)
+
+    def test_a_menu_command_in_every_spelling(self):
+        self.assertEqual(parse_reply('menu "File > Compress"')[1], [{"do": "menu", "path": ["File", "Compress"]}])
+        self.assertEqual(parse_reply("menu File > New Folder with Selection")[1][0]["path"],
+                         ["File", "New Folder with Selection"])
+        self.assertEqual(parse_reply('menu "Compress"')[1][0]["path"], ["Compress"])
+        for prose in ("menu bar shows File", "menu Compress", 'menu "A > B > C > D"'):
+            with self.assertRaises(InvalidAction):
+                parse_reply(prose)
+
+
+class MenuLoop(unittest.TestCase):
+    def tearDown(self):
+        h = getattr(self, "h", None)
+        if h is not None:
+            h.close()
+
+    def _run(self, replies, say, front="Files"):
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            r = replies[min(n, len(replies)) - 1]
+            return chunks(r(body) if callable(r) else r)
+        self.h = h = Harness(rule)
+        h.fake("_fake.front", {"app": front})
+        r = h.pilot.say(say)
+        return h, r, h.wait_done(r["task_id"], timeout=15)
+
+    def test_select_then_a_menu_command_by_name(self):
+        h, r, done = self._run([lambda b: 'click %d ; menu "File > Compress"' % find(b, "report.pdf"),
+                                'done "Zipped."'], "zip the report")
+        self.assertTrue(done["ok"], done)
+        self.assertEqual(h.world()["menu_pressed"], ["File > Compress \u201creport.pdf\u201d"])
+        sent = [x for x in h.input_log() if x["method"] == "menu_press"]
+        self.assertTrue(sent[0]["params"]["exact"])                 # the rated title, or nothing
+        self.assertEqual([e for e in h.events if e["event"] == "review"], [])
+        self.assertIn("Menus: Files, File, Edit", last_user_text(h.model.requests[0]["body"]))
+
+    def test_a_greyed_out_command_is_not_pressed_and_says_why(self):
+        h, r, done = self._run(['menu "File > Compress"', 'done "Could not."'], "zip it")
+        self.assertEqual(h.world()["menu_pressed"], [])
+        self.assertIn("greyed out", last_user_text(h.model.requests[1]["body"]))
+
+    def test_a_wrong_name_gets_the_menus_contents(self):
+        h, r, done = self._run(['menu "File > Archive"', 'done "Could not."'], "zip it")
+        self.assertEqual(h.world()["menu_pressed"], [])
+        note = last_user_text(h.model.requests[1]["body"])
+        self.assertIn('no menu command "File > Archive"', note)
+        self.assertIn("New Folder with Selection", note)
+
+    def test_a_loose_name_is_rated_by_the_item_it_really_is(self):
+        """`Restart` names `Restart…`, and `Empty Trash` the real item: the
+        card is raised on the real title, and nothing is pressed without a yes."""
+        h, r, done = self._run(['menu "Restart"', 'done "Stopped."'], "restart the computer")
+        cards = [e for e in h.events if e["event"] == "review"]
+        self.assertEqual([c["risk"] for c in cards], ["high"])
+        self.assertEqual(h.world()["menu_pressed"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

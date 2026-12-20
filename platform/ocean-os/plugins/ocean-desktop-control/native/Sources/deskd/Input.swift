@@ -21,7 +21,7 @@ final class InputGate {
     enum Kind {
         case pointer    // move, click, drag, scroll
         case keyboard   // key, type
-        case ax         // ax_press, ax_focus
+        case ax         // ax_press, ax_focus, menu_press
         case axValue    // ax_set_value (also refused under secure input)
         case app        // activate, open
     }

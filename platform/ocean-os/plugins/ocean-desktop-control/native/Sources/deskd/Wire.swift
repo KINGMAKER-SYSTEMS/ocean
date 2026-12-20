@@ -89,7 +89,9 @@ final class Hub {
     }
 
     func respondError(_ sink: Sink, id: Any, _ err: WireError) {
-        let obj: JSON = ["id": id, "error": ["code": err.code, "message": err.message]]
+        var e: JSON = ["code": err.code, "message": err.message]
+        if let d = err.data { e["data"] = d }
+        let obj: JSON = ["id": id, "error": e]
         if let d = Hub.encode(obj) { sink.writeLine(d) }
     }
 

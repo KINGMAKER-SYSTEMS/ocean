@@ -354,9 +354,11 @@ class Observation(object):
                         for c in self.candidates[:12]]}
 
     def to_text(self, recent: List[str], show_apps: bool, note: Optional[str] = None,
-                places: Optional[List[str]] = None) -> str:
+                places: Optional[List[str]] = None, menus: Optional[List[str]] = None) -> str:
         lines = []
         lines.append("Frontmost app: %s" % (one_line(self.app.get("name"), 100) or "?"))
+        if menus:
+            lines.append("Menus: %s" % ", ".join(one_line(m, 40) for m in menus[:14]))
         if self.no_window:
             lines.append("Window: none. This app has no open window; use its menus or a shortcut.")
         else:

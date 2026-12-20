@@ -25,6 +25,7 @@ enum SelfTest {
         openPaths()
         appNames()
         followUps()
+        menuMatch()
         print("selftest-pure: \(cases) cases, \(failures) failures")
         return failures == 0 ? 0 : 1
     }
@@ -368,6 +369,76 @@ enum SelfTest {
         for bad in ["../Evil", "a/b", "/Applications/TextEdit", "..", "x..y", ".hidden", "~/Evil", "a:b", "", "   ", ".app", "a\u{0}b",
                     "../Evil.app", " ../Evil.app ", String(repeating: "a", count: 101)] {
             check(OpenPolicy.appName(bad) == nil, "app name '\(bad.prefix(20))' refused")
+        }
+    }
+    // MARK: menu commands
+
+    private static func menuMatch() {
+        typealias M = MenuPolicy.Match
+        let file = ["New Finder Window", "New Folder", "Open", "Compress \"Logs\"", "Move to Trash", "Get Info…", "Duplicate"]
+        check(MenuPolicy.match(want: "New Folder", titles: file, last: true) == M.one(1), "menu: exact")
+        check(MenuPolicy.match(want: "new folder", titles: file, last: true) == M.one(1), "menu: case-insensitive")
+        check(MenuPolicy.match(want: "  Duplicate ", titles: file, last: true) == M.one(6), "menu: surrounding whitespace")
+        check(MenuPolicy.match(want: "Get Info", titles: file, last: true) == M.one(5), "menu: wanted text without the ellipsis")
+        check(MenuPolicy.match(want: "Get Info...", titles: file, last: true) == M.one(5), "menu: three dots for the ellipsis")
+        check(MenuPolicy.match(want: "get info…", titles: file, last: true) == M.one(5), "menu: ellipsis and case")
+        check(MenuPolicy.match(want: "Save As", titles: ["Save", "Save As..."], last: true) == M.one(1), "menu: title with three dots")
+        check(MenuPolicy.match(want: "Save", titles: ["Save", "Save As…"], last: true) == M.one(0), "menu: exact wins over a longer title")
+        check(MenuPolicy.match(want: "Compress", titles: file, last: true) == M.one(3), "menu: prefix with a quoted name")
+        check(MenuPolicy.match(want: "compress", titles: file, last: true) == M.one(3), "menu: prefix, any case")
+        check(MenuPolicy.match(want: "Compress", titles: file, last: false) == M.none, "menu: no prefix match for a menu (not the last element)")
+        check(MenuPolicy.match(want: "Move", titles: file, last: true) == M.one(4), "menu: a single prefix match is taken")
+        check(MenuPolicy.match(want: "Move", titles: file + ["Move Window to Left"], last: true)
+              == M.ambiguous(["Move to Trash", "Move Window to Left"]), "menu: two prefix matches are ambiguous")
+        check(MenuPolicy.match(want: "Mov", titles: file, last: true) == M.none, "menu: prefix needs a whole word")
+        check(MenuPolicy.match(want: "Open", titles: ["Open", "Open"], last: true) == M.ambiguous(["Open", "Open"]), "menu: two exact titles are ambiguous")
+        check(MenuPolicy.match(want: "open", titles: ["Open…", "OPEN"], last: true) == M.ambiguous(["Open…", "OPEN"]), "menu: two loose matches are ambiguous")
+        check(MenuPolicy.match(want: "Open", titles: ["Open", "open…"], last: true) == M.one(0), "menu: one exact beats a loose match")
+        check(MenuPolicy.match(want: "Print", titles: file, last: true) == M.none, "menu: none")
+        check(MenuPolicy.match(want: "", titles: ["", "Open"], last: true) == M.none, "menu: empty want matches no separator")
+        check(MenuPolicy.match(want: "…", titles: ["…", "Open"], last: true) == M.one(0), "menu: a bare ellipsis title matches exactly")
+        check(MenuPolicy.match(want: "Edit", titles: ["Apple", "Finder", "File", "Edit", "View"], last: false) == M.one(3), "menu: menu bar title")
+        check(MenuPolicy.match(want: "Fil", titles: ["File", "Edit"], last: false) == M.none, "menu: no partial menu bar title")
+
+        check(MenuPolicy.primary(modifiers: [0, 4, 2]) == 0, "menu: the primary of an item and its alternates")
+        check(MenuPolicy.primary(modifiers: [10, 8]) == 1, "menu: no-command items: the one without option is primary")
+        check(MenuPolicy.primary(modifiers: [nil, 2]) == 0, "menu: a missing modifier set counts as none")
+        check(MenuPolicy.primary(modifiers: [2, 4]) == nil, "menu: a tie has no primary")
+        check(MenuPolicy.primary(modifiers: []) == nil, "menu: no items, no primary")
+
+        check(MenuPolicy.match(want: "New Folder", titles: file, last: true, exact: true) == M.one(1), "menu exact: equal title")
+        check(MenuPolicy.match(want: "new folder", titles: file, last: true, exact: true) == M.none, "menu exact: no case folding")
+        check(MenuPolicy.match(want: "Get Info", titles: file, last: true, exact: true) == M.none, "menu exact: no ellipsis trimming")
+        check(MenuPolicy.match(want: " Duplicate", titles: file, last: true, exact: true) == M.none, "menu exact: no whitespace trimming")
+        check(MenuPolicy.match(want: "Compress", titles: file, last: true, exact: true) == M.none, "menu exact: no prefix match")
+        check(MenuPolicy.match(want: "Compress \"Logs\"", titles: file, last: true, exact: true) == M.one(3), "menu exact: the real quoted title")
+        check(MenuPolicy.match(want: "Open", titles: ["Open", "Open"], last: true, exact: true) == M.ambiguous(["Open", "Open"]), "menu exact: copies still ambiguous to the matcher")
+        check(MenuPolicy.listText(["A", "B"]) == "A, B", "menu: candidate list text")
+        check(MenuPolicy.listText([]) == "(nothing)", "menu: empty candidate list text")
+        let long = MenuPolicy.listText(Array(repeating: "Twenty characters xx", count: 60))
+        check(long.count <= 640 && long.hasSuffix("more)"), "menu: candidate list text is capped")
+
+        let keys = Set(Keys.named.keys)
+        func sc(_ c: String?, _ m: Int?, _ vk: Int? = nil, _ g: Int? = nil) -> String? {
+            MenuPolicy.shortcut(char: c, modifiers: m, virtualKey: vk, glyph: g, knownKeys: keys)
+        }
+        check(sc("N", 0) == "cmd+n", "shortcut: cmd+n")
+        check(sc("N", 1) == "cmd+shift+n", "shortcut: cmd+shift+n")
+        check(sc("I", 2) == "cmd+alt+i", "shortcut: option")
+        check(sc("F", 4 | 2) == "cmd+ctrl+alt+f", "shortcut: control and option")
+        check(sc("F", 8 | 4) == "ctrl+f", "shortcut: no command")
+        check(sc(nil, 0) == nil, "shortcut: none")
+        check(sc("", 0, 0) == nil, "shortcut: an unset virtual key 0 is not 'a'")
+        check(sc(nil, 0, 51) == "cmd+delete", "shortcut: virtual key delete")
+        check(sc("\u{8}", 0) == "cmd+delete", "shortcut: backspace character")
+        check(sc(nil, 0, nil, 0x17) == "cmd+delete", "shortcut: delete glyph")
+        check(sc("\u{F700}", 2) == "cmd+alt+up", "shortcut: arrow function key")
+        check(sc("?", 0) == "cmd+shift+/", "shortcut: shifted character")
+        check(sc("+", 0) == "cmd+plus", "shortcut: plus")
+        check(sc(",", 0) == "cmd+,", "shortcut: comma")
+        check(sc("€", 0) == nil, "shortcut: a key that cannot be named is omitted")
+        for combo in ["cmd+n", "cmd+shift+n", "cmd+ctrl+alt+f", "ctrl+f", "cmd+delete", "cmd+alt+up", "cmd+shift+/", "cmd+plus", "cmd+,"] {
+            check((try? Keys.parse(combo)) != nil, "shortcut '\(combo)' parses as a key combo")
         }
     }
 }
