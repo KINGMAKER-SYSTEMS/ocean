@@ -154,7 +154,13 @@ returns.
   reports the file or folder a window shows (`window.document`), its path is
   given after the window title. Every such location seen during the task is
   remembered, and the last five other than the current one are listed as
-  places seen earlier.
+  places seen earlier. Before a task's first look the pilot also asks the
+  helper, once, for the front window of every other running app (title and
+  location only, no elements, nothing brought forward), so a folder or file
+  named in the goal has a known path even if its window never comes to the
+  front. The survey stops after `seed_places_ms` (default 300; 0 turns it off)
+  or `seed_places_max` (default 6) locations and writes one `places_seeded`
+  row to the journal.
 - **Reply format.** The model replies with one line of short commands joined
   by ` ; ` (`press 14`, `type 3 "Thursday" ; key return`, `open "TextEdit"`,
   `done "summary"`, `ask "question"`, ...), optionally after one line of prose
@@ -163,7 +169,7 @@ returns.
   action object, and UI-TARS style strings are still accepted. Actions start
   as soon as their command line (or, in JSON, their object) has streamed in.
 - **Batching.** At most `max_batch` (default 5) actions of one reply run
-  before the next look. A medium or high action never runs as the second or
+  before the next look; a reply with more than 5 commands is rejected whole. A medium or high action never runs as the second or
   later action of a batch: the batch ends and the planner must propose it again
   after a fresh look.
 - **No progress.** The same action twice in a row with no change on screen

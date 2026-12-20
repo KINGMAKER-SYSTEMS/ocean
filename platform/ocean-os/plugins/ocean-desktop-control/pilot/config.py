@@ -61,6 +61,10 @@ class Config:
     state_dir: str = DEFAULT_STATE_DIR
     socket_path: Optional[str] = None
     keep_frames: bool = False
+    # Before a task's first look, note where the front window of every other
+    # running app is (its file or folder), within this many ms. 0 turns it off.
+    seed_places_ms: int = 300
+    seed_places_max: int = 6
     # voice
     listen: bool = False
     stt_cmd: Optional[str] = None

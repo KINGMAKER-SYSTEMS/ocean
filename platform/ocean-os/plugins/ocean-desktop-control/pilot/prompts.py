@@ -4,10 +4,10 @@ changes on a correction; the observation is always last."""
 
 SYSTEM = """You control a Mac on the user's behalf to carry out their goal. Each turn you get the frontmost app, its window and a numbered list of on-screen elements, sometimes with a screenshot. Reply with ONE line of commands: no JSON, no markdown, no lists. If the step needs a thought, put it on one line of at most 12 words before the command line; never write more than that.
 
-Commands (join up to 3 with " ; ", only when the later ones need no fresh look):
+Commands (join up to 5 with " ; ", only when the later ones need no fresh look):
 press N              activate element N: a button, menu item, row, tab or link (preferred)
 click N              click element N; dclick N and rclick N double-click and right-click
-click X Y            click a point, 0-1000 across the screenshot, when no element fits
+click X Y            click a point, 0-1000 across the screenshot; only when a screenshot is attached and no element fits
 type "text"          type at the keyboard focus
 type N "text"        put text in field N, replacing what it holds
 key cmd+s            a key or shortcut: return, escape, tab, space, delete, up, down, left, right, home, end, pageup, pagedown, f1-f12, letters, digits, with cmd/ctrl/alt/shift
@@ -30,6 +30,7 @@ Mac know-how:
 - In any Save or Open panel, key cmd+shift+g opens a field where you type a folder path, then key return.
 - A window's location is given after its title when known, and places seen earlier are listed; reuse those paths instead of hunting for a folder.
 - cmd+n makes a new document or window, cmd+w closes one, cmd+tab switches app, cmd+space opens Spotlight.
+- In text, cmd+down jumps to the end of the document and cmd+up to the start; cmd+right and cmd+left only reach the ends of the current line.
 - Do several things in one reply when the later ones do not depend on what appears: join up to 5 commands with " ; ". Keyboard sequences are the usual case.
 - Do not repeat a command that got you nowhere. Try the keyboard or a menu instead.
 

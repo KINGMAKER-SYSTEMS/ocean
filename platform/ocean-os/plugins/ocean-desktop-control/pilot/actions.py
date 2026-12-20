@@ -199,6 +199,8 @@ _CMD_WORDS = {"press": "press", "click": "click", "dclick": "double_click",
               "activate": "activate", "wait": "wait", "done": "done", "ask": "ask"}
 _RISK_MARK = {"!high": "high", "!medium": "medium", "!low": "low"}
 _INT_RE = re.compile(r"^[\[#(]?(-?\d+)[\])]?[,.]?$")
+# The prompt tells the model to join at most this many commands in one reply.
+MAX_COMMANDS_PER_REPLY = 5
 _FENCE_LINE = re.compile(r"^`{3,}\w*$")
 
 
@@ -352,7 +354,7 @@ def parse_command_line(line: str) -> List[Dict[str, Any]]:
     if not s or s[0] in "{[" or _FENCE_LINE.match(s):
         raise InvalidAction("not a command line")
     cmds = _cmd_tokens(s)
-    if not cmds or len(cmds) > 6:
+    if not cmds or len(cmds) > MAX_COMMANDS_PER_REPLY:
         raise InvalidAction("not a command line")
     return [_one_command(c) for c in cmds]
 

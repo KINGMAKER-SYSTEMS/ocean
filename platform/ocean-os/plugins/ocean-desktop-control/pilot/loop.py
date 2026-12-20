@@ -84,6 +84,7 @@ class Task(object):
         self.thought = 0           # plan calls made with reasoning on
         self.keys = []             # type: List[str]  recent action keys, for the loop guard
         self.places = {}           # type: Dict[str, str]  "App window 'Title'" -> path
+        self.seeded = False        # other apps' window locations noted once, before the first look
         self.invalid = 0
         self.model_failures = 0
         self.refusals = 0
@@ -765,6 +766,41 @@ class Pilot(object):
                 task.first_action_ms = round((time.monotonic() - task.t0) * 1000, 1)
         return guard
 
+    def _seed_places(self, task: Task) -> None:
+        """Once per task, before the first look: note where the front window of
+        every other running app is, so a folder or file named in the goal has a
+        known path even if its window is never brought forward. Reads only
+        each window's title and location; a slow or silent app is skipped."""
+        task.seeded = True
+        if self.cfg.seed_places_ms <= 0:
+            return
+        t0 = time.monotonic()
+        deadline = t0 + self.cfg.seed_places_ms / 1000.0
+        found = 0
+        try:
+            apps = self.deskd.call("apps", {}, timeout=1.0)
+            for a in apps if isinstance(apps, list) else []:
+                if found >= self.cfg.seed_places_max or time.monotonic() >= deadline:
+                    break
+                if a.get("frontmost") or not a.get("windows") or not a.get("pid"):
+                    continue
+                try:
+                    r = self.deskd.call("ax_snapshot", {"pid": a["pid"], "scope": "focused_window",
+                                                        "max_nodes": 1, "max_depth": 1, "budget_ms": 200},
+                                        timeout=0.6)
+                except (Stopped, DeskdGone):
+                    raise
+                except (DeskdTimeout, DeskdError):
+                    continue
+                w = r.get("window") if isinstance(r, dict) else None
+                if isinstance(w, dict) and w.get("document"):
+                    task.places['%s window "%s"' % (a.get("name") or "?", w.get("title") or "")] = w["document"]
+                    found += 1
+        except (Stopped, DeskdGone, DeskdTimeout, DeskdError):
+            pass                   # the observe that follows reports a stop or a dead helper
+        self.journal.write(task.id, "places_seeded", {"n": found,
+                                                      "ms": round((time.monotonic() - t0) * 1000, 1)})
+
     def _cycle(self, task: Task, epoch0: int) -> str:
         """Observe, plan, act on up to max_batch actions. Returns "end" if the
         task is over (or handed to the user), otherwise "again"."""
@@ -772,6 +808,8 @@ class Pilot(object):
         helper_s0 = self.deskd.call_seconds
         model_wait = 0.0
         self._set_state("thinking")
+        if task.cycles == 0 and not task.seeded:
+            self._seed_places(task)
         # ---- observe
         want_image = task.force_vision or self.cfg.mode == "vision"
         try:

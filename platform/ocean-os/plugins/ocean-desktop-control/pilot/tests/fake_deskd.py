@@ -54,6 +54,7 @@ class Desktop(object):
             "Login": {"bundle_id": "com.example.login", "pid": 104},
         }
         self.front = "Files"
+        self.documents = {"Files": "/Volumes/Demo/Harbor"}   # app -> path its window shows
         self.files = list(FILES)
         self.sort = "none"
         self.selected = None
@@ -146,8 +147,24 @@ class Desktop(object):
         a = self.apps[self.front]
         return {"snapshot_id": "s%d" % self.snap_n,
                 "app": {"name": self.front, "bundle_id": a["bundle_id"], "pid": a["pid"]},
-                "window": {"title": self.window_title(self.front), "frame": [0, 0, 1000, 800]},
+                "window": self.window_info(self.front),
                 "elements": out, "truncated": False}
+
+    def window_info(self, app):
+        w = {"title": self.window_title(app), "frame": [0, 0, 1000, 800]}
+        if app in self.documents:
+            w["document"] = self.documents[app]
+        return w
+
+    def background_snapshot(self, pid):
+        """What the helper answers for `ax_snapshot {pid}` of an app that is
+        not in front: its window, no elements. Ids of the front snapshot stay."""
+        for name, a in self.apps.items():
+            if a["pid"] == pid:
+                return {"snapshot_id": "bg%d" % pid,
+                        "app": {"name": name, "bundle_id": a["bundle_id"], "pid": pid},
+                        "window": self.window_info(name), "elements": [], "truncated": True}
+        raise Err("not_found", "no app with pid %s" % pid)
 
     def element_by_id(self, eid):
         if eid not in self.ids:
@@ -300,6 +317,8 @@ def handle(method, p):
             D.guard_ms = max(250, min(5000, int(p["guard_ms"])))
         return {"guard_ms": D.guard_ms}
     if method == "ax_snapshot":
+        if p.get("pid") and p["pid"] != D.apps[D.front]["pid"]:
+            return D.background_snapshot(p["pid"])
         return D.snapshot()
     if method == "ax_at":
         e = D.hit(p.get("x", 0), p.get("y", 0))
