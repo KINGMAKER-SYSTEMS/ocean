@@ -362,7 +362,7 @@ class Observation(object):
 
     def to_text(self, recent: List[str], show_apps: bool, note: Optional[str] = None,
                 places: Optional[List[str]] = None, menus: Optional[List[str]] = None,
-                said: Optional[List[str]] = None) -> str:
+                said: Optional[List[str]] = None, changes: Optional[List[str]] = None) -> str:
         lines = []
         lines.append("Frontmost app: %s" % (one_line(self.app.get("name"), 100) or "?"))
         if self.behind:
@@ -383,6 +383,9 @@ class Observation(object):
             lines.append("Running apps: %s" % ", ".join(one_line(a, 100) for a in self.apps[:40]))
         if self.changed is not None:
             lines.append("Screen changed since last action: %s" % ("yes" if self.changed else "NO"))
+        if changes:
+            lines.append("What changed since your last reply:")
+            lines.extend("  " + one_line(x, 600) for x in changes[:8])
         if said:
             lines.append("What you said after earlier looks (your own notes; what you read then still holds):")
             lines.extend("  " + one_line(x, 200) for x in said[-4:])
@@ -539,6 +542,61 @@ def match_candidate(orig: "Candidate", ob: "Observation", tol: float = 6.0) -> O
     when there is no such element or more than one."""
     found = [c for c in ob.candidates if same_element(orig, c, tol)]
     return found[0] if len(found) == 1 else None
+
+
+def items_of(ob: "Observation") -> Dict[str, Any]:
+    """What a look showed, kept so the next look can say what changed: the
+    app, the window and every named element (with its value, if it has both
+    a name and a value)."""
+    names = {}   # type: Dict[Tuple[str, str], int]
+    values = {}  # type: Dict[Tuple[str, str], Optional[str]]
+    for c in ob.candidates:
+        text = c.label or c.value
+        if not text:
+            continue
+        k = (short_role(c.role), _clip(text, 60))
+        names[k] = names.get(k, 0) + 1
+        if c.label and c.value is not None and not c.secure:
+            values[k] = None if k in values else _clip(c.value, 60)   # None: the name is not unique
+    return {"app": ob.app.get("name"), "window": ob.window.get("title"), "names": names, "values": values,
+            "cut": bool(ob.truncated) or len(ob.candidates) >= CHANGES_CAP}
+
+
+CHANGES_CAP = 400
+
+
+def _name(k: Tuple[str, str]) -> str:
+    return '%s "%s"' % (k[0], k[1])
+
+
+def changes_between(prev: Optional[Dict[str, Any]], cur: Dict[str, Any], limit: int = 6) -> List[str]:
+    """Plain lines on what differs from the look the planner last saw, so it
+    can judge whether its step worked without clicking around to check.
+    Nothing when there is no earlier look. When either list was cut short
+    only the app and window are compared: a cut list makes things look gone."""
+    if not prev:
+        return []
+    out = []
+    if (prev.get("app") or "") != (cur.get("app") or ""):
+        return ['In front now: %s (it was %s).' % (cur.get("app") or "?", prev.get("app") or "?")]
+    if (prev.get("window") or "") != (cur.get("window") or ""):
+        out.append('The window is now "%s" (it was "%s").' % (_clip(cur.get("window") or "", 80), _clip(prev.get("window") or "", 80)))
+    if prev.get("cut") or cur.get("cut"):
+        return out
+    pn, cn = prev.get("names") or {}, cur.get("names") or {}
+    appeared = [k for k in cn if cn[k] > pn.get(k, 0)]
+    gone = [k for k in pn if pn[k] > cn.get(k, 0)]
+    if len(appeared) + len(gone) > 60:
+        return out or ["Most of the window changed."]
+    pv, cv = prev.get("values") or {}, cur.get("values") or {}
+    changed = [k for k in cv if k in pv and cv[k] is not None and pv[k] is not None and cv[k] != pv[k]]
+    for title, keys in (("Appeared", appeared), ("Gone", gone)):
+        if keys:
+            more = len(keys) - limit
+            out.append("%s: %s%s." % (title, ", ".join(_name(k) for k in keys[:limit]), " and %d more" % more if more > 0 else ""))
+    for k in changed[:limit]:
+        out.append('%s now holds "%s" (it held "%s").' % (_name(k), cv[k], pv[k]))
+    return out
 
 
 def signature_of(snapshot: Dict[str, Any]) -> str:

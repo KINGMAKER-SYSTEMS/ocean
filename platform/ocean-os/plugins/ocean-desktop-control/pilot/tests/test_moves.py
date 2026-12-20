@@ -545,6 +545,79 @@ class Renaming(unittest.TestCase):
         self.assertIn("key return", note)
 
 
+class Changes(unittest.TestCase):
+    """The planner is told what is different from the look it last saw."""
+
+    def tearDown(self):
+        h = getattr(self, "h", None)
+        if h is not None:
+            h.close()
+
+    @staticmethod
+    def _items(app="Files", window="Documents", names=(), values=None, cut=False):
+        d = {}
+        for k in names:
+            d[k] = d.get(k, 0) + 1
+        return {"app": app, "window": window, "names": d, "values": values or {}, "cut": cut}
+
+    def test_appeared_and_gone(self):
+        from pilot.observe import changes_between
+        a = self._items(names=[("row", "a.pdf"), ("row", "b.pdf"), ("button", "Share")])
+        b = self._items(names=[("row", "Receipts"), ("button", "Share")])
+        self.assertEqual(changes_between(a, b), ['Appeared: row "Receipts".', 'Gone: row "a.pdf", row "b.pdf".'])
+        self.assertEqual(changes_between(a, a), [])
+        self.assertEqual(changes_between(None, b), [])
+
+    def test_a_second_copy_of_a_name_counts(self):
+        from pilot.observe import changes_between
+        a = self._items(names=[("row", "Untitled")])
+        b = self._items(names=[("row", "Untitled"), ("row", "Untitled")])
+        self.assertEqual(changes_between(a, b), ['Appeared: row "Untitled".'])
+
+    def test_a_field_that_holds_something_new(self):
+        from pilot.observe import changes_between
+        k = ("textfield", "Save As")
+        a = self._items(names=[k], values={k: "Untitled"})
+        b = self._items(names=[k], values={k: "Lunch"})
+        self.assertEqual(changes_between(a, b), ['textfield "Save As" now holds "Lunch" (it held "Untitled").'])
+
+    def test_another_app_or_window_is_said_not_listed(self):
+        from pilot.observe import changes_between
+        a = self._items(names=[("row", "a.pdf")])
+        self.assertEqual(changes_between(a, self._items(app="Editor", names=[("button", "Save")])),
+                         ["In front now: Editor (it was Files)."])
+        out = changes_between(a, self._items(window="Receipts", names=[("row", "a.pdf"), ("row", "b.pdf")]))
+        self.assertEqual(out, ['The window is now "Receipts" (it was "Documents").', 'Appeared: row "b.pdf".'])
+
+    def test_a_list_cut_short_is_not_compared(self):
+        from pilot.observe import changes_between
+        a = self._items(names=[("row", "a.pdf"), ("row", "b.pdf")], cut=True)
+        self.assertEqual(changes_between(a, self._items(names=[("row", "a.pdf")])), [])
+
+    def test_long_lists_are_summed_up(self):
+        from pilot.observe import changes_between
+        a = self._items(names=[("row", "f%d" % i) for i in range(10)])
+        out = changes_between(a, self._items())
+        self.assertEqual(len(out), 1)
+        self.assertTrue(out[0].endswith("and 4 more."), out)
+
+    def test_the_planner_is_shown_what_its_step_did(self):
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            if n == 1:
+                return chunks('press %d ; menu "File > New Folder with Selection" ; type "Receipts" ; key return' % find(body, "notes.txt"))
+            return chunks('done "ok"')
+        self.h = h = Harness(rule)
+        h.fake("_fake.front", {"app": "Files"})
+        r = h.pilot.say("put the notes in a folder called Receipts")
+        h.wait_done(r["task_id"], timeout=20)
+        first, second = last_user_text(h.model.requests[0]["body"]), last_user_text(h.model.requests[1]["body"])
+        self.assertNotIn("What changed since your last reply", first)
+        self.assertIn("What changed since your last reply", second)
+        self.assertIn('Appeared: row "Receipts', second)
+        self.assertIn('Gone: row "notes.txt', second)
+
+
 class SearchPanel(unittest.TestCase):
     """A system search panel takes the keyboard without becoming the app in
     front. The pilot must see it, type into it and read its results."""

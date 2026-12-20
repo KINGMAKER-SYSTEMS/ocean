@@ -27,7 +27,7 @@ from .deskd_client import (BadRequest, DeskdError, DeskdGone, DeskdTimeout, NotF
 from .instant import installed_apps, instant_command
 from .journal import Journal
 from .model import ModelCall, ModelCancelled, ModelClient, ModelError, ModelTimeout, ModelUnavailable
-from .observe import (DIALOG_SUBROLES, Candidate, Frame, Observation, match_candidate, observe,
+from .observe import (DIALOG_SUBROLES, Candidate, Frame, Observation, changes_between, items_of, match_candidate, observe,
                       one_line, same_element)
 from .places import PlaceIndex, file_panel, resolve_place
 from .risk import (ORDER, bare_site, canon_combo, classify, host_was_asked_for, is_nav_combo,
@@ -91,6 +91,7 @@ class Task(object):
         self.recent = []           # type: List[str]
         self.notes = []            # type: List[str]
         self.prev_signature = None
+        self.prev_items = None       # what the look the planner last saw showed (observe.items_of)
         self.force_vision = False
         self.last_key = None
         self.same = 0
@@ -1233,8 +1234,12 @@ class Pilot(object):
         notes = list(task.notes)
         here = ob.window.get("document") if isinstance(ob.window, dict) else None
         places = ["%s is at %s" % (n, p) for n, p in task.places.items() if p != here]
+        # what this look shows that the look the planner last saw did not
+        items_now = items_of(ob)
         obs_text = ob.to_text(task.recent, show_apps=True, note=" ".join(notes) if notes else None,
-                              places=places, menus=self._menu_tops(ob), said=task.said)
+                              places=places, menus=self._menu_tops(ob), said=task.said,
+                              changes=changes_between(task.prev_items, items_now))
+        task.prev_items = items_now
         use_vision = ob.image_b64 is not None and self.vision is not None
         client = self.vision if use_vision else self.planner
         self._tars_call = bool(use_vision and tars.is_tars(self.vision.model, self.cfg.vision_style))
