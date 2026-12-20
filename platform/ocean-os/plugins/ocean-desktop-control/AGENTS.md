@@ -132,3 +132,31 @@ Both batches were 0 of 2 (hard tier so far: 3 passes in 18 cold runs). What the 
 - The planner does not know the Mac. `pilot/guide.py` has it write the help-article titles it would look for, finds candidates in this Mac's own help books (`pilot/helpbook.py`), has it pick, and shows it those steps with the goal. On six goals across Preview, Finder, Logic Pro, Numbers and QuickTime it picked the right articles in about a second. Text is the copy already on this Mac unless `--help-fetch` is given.
 - Still open: Finder's content search finds nothing on this Mac because Spotlight indexing is off, and the planner then opens Terminal to grep, which stops at a high review card. Turning indexing on is the owner's call.
 
+
+### Eighth to twelfth live hard batches (2026-12-20): what was measured
+
+Hard tier after these: 6 passes in 40 cold runs, one run per task, no notebook. None of this is a comparison with Skydive yet; that baseline has not been run.
+
+| Batch | Setup | Result |
+|---|---|---|
+| 8 | text planner, help books | 1 of 2 (Downloads tidy-up in 30 s; PDF merge 2 of 3 checks) |
+| 9 | text planner, help books | 1 of 7 (reset code from a web page into a note) |
+| 10 | + a local pointing model (Holo2-4B) for what the element list cannot show | 0 of 5; each pointing call took about 6 s |
+| 11 | text planner reasoning before every reply (`--think-always`) | 1 of 5 (three memos into one formatted document); replies 4 to 5.5 s instead of about 1.5 s; the tidy-up that passed in batch 8 failed |
+| 12 | GUI-Owl-1.5-8B (Q4 GGUF, local Ollama on an M4) acting from screenshots (`--mode vision --vision-style owl`) | 0 of 3; about 24 s a step with one earlier screenshot replayed, 11 s with none |
+
+What changed in the code because of them, all unit-tested:
+
+- Static text is shown whole up to 260 characters within a budget per look, and the text of a page or PDF is kept across an app switch (`observe.READING_MAX`, `loop._keep_text`).
+- A double-click on a list row waits up to five seconds for the window in front to change (`Pilot._await_window`); it has no unit test yet.
+- A `done` with nothing done and no summary is checked against the goal, and the second pass that writes a command for a prose-only reply may not end a task.
+- `pilot/owl.py` and `--vision-style owl`: GUI-Owl as an acting model, in its published format. `--owl-image-turns` sets how many earlier screenshots it is shown.
+
+What the runs say about the models, as observed:
+
+- More reasoning time does not help this text planner. It still cannot act on what the accessibility list does not show (spreadsheet cells, an image canvas, PDF form fields).
+- The local pointing model is right about plain targets but too slow per call on this Mac to use on every step.
+- GUI-Owl acting alone answered in its published format and chose plausible steps, but toggled a menu open and shut seven times, renamed the wrong file, and never finished a task in the time allowed. Its published 52% is for Linux desktops at full resolution; nothing here supports that figure on macOS at 1280 wide.
+- In batch 11 a Finder window for a folder outside the test area came to the front mid-task (not opened by the pilot). The pilot dropped the pending drag because its target was no longer there, sent no input to that window, and nothing in that folder changed.
+
+Open decision for the owner: a stronger brain. The choices are a larger local model on a faster machine, or a hosted model as the planner with these local hands; neither has been tried and both need his say-so.

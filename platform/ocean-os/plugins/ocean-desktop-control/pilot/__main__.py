@@ -41,6 +41,8 @@ def cmd_serve(a) -> int:
         cfg.instant = False
     if getattr(a, "think_always", False):
         cfg.think_always = True
+    if getattr(a, "owl_image_turns", None) is not None:
+        cfg.owl_image_turns = max(0, min(5, a.owl_image_turns))
     if getattr(a, "help_lookup", False):
         cfg.help_lookup = True
     if getattr(a, "help_fetch", False):
@@ -229,6 +231,8 @@ def main(argv=None) -> int:
     s.add_argument("--keep-frames", action="store_true")
     s.add_argument("--no-notebook", action="store_true",
                    help="neither recall what earlier tasks on this Mac taught nor learn from this run")
+    s.add_argument("--owl-image-turns", type=int, default=None,
+                   help="earlier screenshots replayed to a GUI-Owl acting model (default 2; fewer is faster)")
     s.add_argument("--think-always", action="store_true",
                    help="let the planner reason before every reply, not only when stuck (slower)")
     s.add_argument("--help-lookup", action="store_true",
