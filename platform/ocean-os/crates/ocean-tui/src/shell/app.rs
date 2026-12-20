@@ -63,7 +63,7 @@ use super::{
     herdr::Reporter as HerdrReporter,
     kitty, restart,
     resume::Reporter as ResumeReporter,
-    status::{self, StatusData, Tone},
+    status::{self, RecordingStatus, StatusData, Tone},
     theme::{self, g},
     tui,
 };
@@ -2271,6 +2271,14 @@ impl App {
                 .find(|entry| crate::shell::client::model_routes_match(&entry.id, id))
                 .map_or(id, |entry| entry.label.as_str())
         });
+        let recording = self
+            .chat
+            .dictation_recording_state()
+            .map(|(elapsed, level)| RecordingStatus {
+                elapsed_secs: elapsed.as_secs(),
+                level,
+                max_secs: dictation::max_capture_secs(),
+            });
         StatusData {
             model,
             health: self.health.effective(),
@@ -2279,6 +2287,7 @@ impl App {
             git: Some(&self.git_status),
             tok_per_s: self.chat.tok_per_s(),
             provider_footprint: self.chat.provider_footprint(),
+            recording,
         }
     }
 
@@ -13596,6 +13605,57 @@ mod tests {
         let segs = status::segments(&app.status_data(), 120);
         let texts: Vec<&str> = segs.iter().map(|s| s.text.as_str()).collect();
         assert_eq!(texts, vec!["kimi-k3"], "idle row returns to model-only");
+    }
+
+    #[test]
+    fn footer_shows_rec_during_active_recording_and_clears_on_stop_or_cancel() {
+        let mut app = offline_app();
+        app.dispatch(Action::SetModel("kimi-k3".into()));
+
+        let render_footer = |app: &mut App| -> String {
+            let backend = ratatui::backend::TestBackend::new(100, 1);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal
+                .draw(|frame| app.draw_status(frame, Rect::new(0, 0, 100, 1)))
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            (0..100).map(|x| buf[(x, 0)].symbol()).collect()
+        };
+
+        assert!(app.status_data().recording.is_none());
+        assert!(!render_footer(&mut app).contains("REC"));
+
+        // Starting (opening mic) does not show REC yet.
+        app.chat.update(&Action::DictationStart {
+            id: 1,
+            toggle: true,
+        });
+        assert!(app.status_data().recording.is_none());
+        assert!(!render_footer(&mut app).contains("REC"));
+
+        // Active recording populates StatusData.recording and renders REC in the footer.
+        app.chat.update(&Action::DictationCaptureStarted { id: 1 });
+        app.chat
+            .update(&Action::DictationLevel { id: 1, level: 0.65 });
+        assert!(app.status_data().recording.is_some());
+        let footer = render_footer(&mut app);
+        assert!(footer.contains("REC 0:"), "footer={footer:?}");
+
+        // Stopping (transcribing) clears the footer REC indicator.
+        app.chat.update(&Action::DictationStop { id: 1 });
+        assert!(app.status_data().recording.is_none());
+        assert!(!render_footer(&mut app).contains("REC"));
+
+        // Cancelling an active recording also clears the footer REC indicator.
+        app.chat.update(&Action::DictationStart {
+            id: 2,
+            toggle: false,
+        });
+        app.chat.update(&Action::DictationCaptureStarted { id: 2 });
+        assert!(render_footer(&mut app).contains("REC 0:"));
+        app.chat.update(&Action::DictationCancel { id: 2 });
+        assert!(app.status_data().recording.is_none());
+        assert!(!render_footer(&mut app).contains("REC"));
     }
 
     #[test]
