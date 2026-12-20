@@ -128,7 +128,9 @@ spans processes: daemons on one host (one per seat, say) take turns through lock
 files in `OCEAN_LOCAL_GATE_DIR`, by default `ocean-model-gate` under the system
 temporary directory, so they must share that directory to share the limit. A
 crashed daemon's slot is freed by the kernel. If the directory is unusable the
-daemon logs it and gates only itself.
+daemon logs it and gates only itself. A waiting turn is bounded by the round
+timeout; set `OCEAN_LOCAL_GATE_WAIT_SECS` (for a spoken or interactive seat) to
+end the wait sooner with a "local model ... is busy" error.
 
 Add a backup login in either of these ways:
 

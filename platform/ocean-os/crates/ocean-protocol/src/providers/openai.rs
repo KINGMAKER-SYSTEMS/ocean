@@ -1126,6 +1126,47 @@ async fn acquire_gate(
     model: &str,
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<GatePermit> {
+    let wait = std::env::var(LOCAL_GATE_WAIT_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .map(std::time::Duration::from_secs);
+    within_gate_wait(
+        wait,
+        model,
+        acquire_gate_unbounded(provider, base_url, model, cancel),
+    )
+    .await
+}
+
+/// Longest a turn waits for a local model slot: `OCEAN_LOCAL_GATE_WAIT_SECS`.
+/// Unset, the wait is bounded only by the round timeout. A spoken or
+/// interactive seat can set it low so a busy model is reported at once.
+pub const LOCAL_GATE_WAIT_ENV: &str = "OCEAN_LOCAL_GATE_WAIT_SECS";
+
+/// Run `admit` with an optional deadline that ends in a plain "busy" error.
+async fn within_gate_wait<T>(
+    wait: Option<std::time::Duration>,
+    model: &str,
+    admit: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let Some(wait) = wait else {
+        return admit.await;
+    };
+    tokio::time::timeout(wait, admit).await.unwrap_or_else(|_| {
+        Err(Error::Other(format!(
+            "local model {model} is busy: no free slot after {}s ({LOCAL_GATE_WAIT_ENV})",
+            wait.as_secs()
+        )))
+    })
+}
+
+async fn acquire_gate_unbounded(
+    provider: &str,
+    base_url: &str,
+    model: &str,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<GatePermit> {
     let process = acquire_mesh_gate(provider, base_url, model, cancel).await?;
     let dir = std::env::var_os(LOCAL_GATE_DIR_ENV)
         .map(std::path::PathBuf::from)
@@ -3756,6 +3797,20 @@ mod tests {
             .unwrap()
             .is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_gate_wait_limit_reports_a_busy_model_instead_of_waiting() {
+        let limit = Some(std::time::Duration::from_millis(50));
+        let busy = within_gate_wait(limit, "m:8b", std::future::pending::<Result<()>>()).await;
+        let message = busy.unwrap_err().to_string();
+        assert!(message.contains("local model m:8b is busy"), "{message}");
+        // Admitted in time, or with no limit, the permit comes through.
+        assert!(within_gate_wait(limit, "m", async { Ok(7) }).await.is_ok());
+        assert_eq!(
+            within_gate_wait(None, "m", async { Ok(7) }).await.unwrap(),
+            7
+        );
     }
 
     #[test]
