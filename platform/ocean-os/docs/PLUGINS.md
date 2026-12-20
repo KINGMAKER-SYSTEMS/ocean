@@ -83,8 +83,8 @@ pilot process, which plans each step with a local model and acts only through
 a native helper (`deskd`) that enforces user-input priority, a stop latch and
 an on-screen review for consequential actions. No tool approves a review or
 resumes after a stop; those belong to the person at the screen. It has not
-passed a live run against real apps, has not been loaded into the Ocean
-daemon, and is not built by CI. Contracts, install and test commands are in
+passed a live run against real apps, has been loaded only into a throwaway, isolated instance of the daemon
+with a stand-in desktop, never into a running daemon, and is not built by CI. Contracts, install and test commands are in
 [`../plugins/ocean-desktop-control/README.md`](../plugins/ocean-desktop-control/README.md).
 
 ---

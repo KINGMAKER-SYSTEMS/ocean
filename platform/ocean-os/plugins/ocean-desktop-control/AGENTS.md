@@ -4,7 +4,7 @@
 
 Prototype for consent-bound desktop automation on macOS (issue #466): an Ocean agent hands a goal to a local desktop assistant and follows its progress through permission-gated plugin tools. The assistant plans each step with a local model and acts through the accessibility tree, with the person at the screen able to interrupt, stop, and answer every consequential action.
 
-Status: a prototype. It has not passed a live run against real apps, it has not been loaded into the Ocean daemon, and CI does not build or test it. Everything below is verified only by the unit tests and stand-ins listed under Verification.
+Status: a prototype. It has not passed a live run against real apps, it has been loaded only into a throwaway, isolated instance of the daemon with a stand-in desktop (tools found through `search_tools`, each call held at the permission gate), never into a running daemon, and CI does not build or test it. Everything below is verified only by the unit tests and stand-ins listed under Verification.
 
 ## Ownership
 

@@ -30,4 +30,4 @@ Run the narrow commands in the owning child contract and `cargo xtask docs-check
 ## Child devlog Index
 
 - `ocean-subagents/` — permission-gated subagent lifecycle tools and offline state upgrades → `ocean-subagents/AGENTS.md`
-- `ocean-desktop-control/` — prototype: permission-gated tools that hand goals to a local macOS desktop assistant and follow it, with its native helper, pilot loop and benchmark; not yet loaded by the daemon or built by CI → `ocean-desktop-control/AGENTS.md`
+- `ocean-desktop-control/` — prototype: permission-gated tools that hand goals to a local macOS desktop assistant and follow it, with its native helper, pilot loop and benchmark; not installed in a running daemon or built by CI → `ocean-desktop-control/AGENTS.md`

@@ -3,8 +3,8 @@
 An Ocean tool plugin that lets an Ocean agent (in the TUI, the CLI or Surface)
 hand a goal to the desktop assistant on this Mac and follow its progress.
 
-**Status: prototype.** It has not passed a live run against real apps, it has
-not been loaded into the Ocean daemon, and CI does not build or test it. What
+**Status: prototype.** It has not passed a live run against real apps, it has been loaded only into a throwaway, isolated instance of the daemon
+with a stand-in desktop, never into a running daemon, and CI does not build or test it. What
 is verified is listed under [Verify](#verify): unit tests against stand-ins for
 the pilot, the helper and the model.
 
