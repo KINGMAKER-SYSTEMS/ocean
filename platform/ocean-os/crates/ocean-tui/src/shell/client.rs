@@ -1634,8 +1634,14 @@ impl DaemonClient {
     /// daemon's `steer_id` on acceptance. Callers queue the text as a
     /// follow-up turn when steering is unavailable and keep it in the composer
     /// when the daemon refuses it; `Unsupported` means the daemon predates the
-    /// steer route.
-    pub async fn steer_session(&self, session_id: &str, text: &str) -> Result<String, SteerError> {
+    /// steer route. Passing `expected_turn_id` prevents a late request from
+    /// being accepted into a successor turn's inbox.
+    pub async fn steer_session(
+        &self,
+        session_id: &str,
+        text: &str,
+        expected_turn_id: Option<RequestId>,
+    ) -> Result<String, SteerError> {
         let response = self
             .http
             .post(format!(
@@ -1643,7 +1649,7 @@ impl DaemonClient {
                 self.base, session_id
             ))
             .timeout(Duration::from_secs(10))
-            .json(&serde_json::json!({ "text": text }))
+            .json(&steer_request_body(text, expected_turn_id))
             .send()
             .await
             .map_err(|_| SteerError::Transport)?;
@@ -2246,6 +2252,14 @@ pub enum SteerError {
     Transport,
 }
 
+fn steer_request_body(text: &str, expected_turn_id: Option<RequestId>) -> serde_json::Value {
+    let mut body = serde_json::json!({ "text": text });
+    if let Some(turn_id) = expected_turn_id {
+        body["expected_turn_id"] = serde_json::json!(turn_id);
+    }
+    body
+}
+
 /// Map a steer response to its `steer_id` or a typed refusal. Pure so the
 /// status and body contract is testable without a daemon.
 pub(crate) fn classify_steer_response(
@@ -2373,11 +2387,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn steer_request_body_includes_expected_turn_id_only_when_known() {
+        assert_eq!(
+            steer_request_body("use tabs", None),
+            serde_json::json!({ "text": "use tabs" })
+        );
+        let turn_id = RequestId::new_v4();
+        assert_eq!(
+            steer_request_body("use tabs", Some(turn_id)),
+            serde_json::json!({ "text": "use tabs", "expected_turn_id": turn_id })
+        );
+    }
+
     #[tokio::test]
     async fn steer_unreachable_daemon_is_transport() {
         let client = DaemonClient::new("http://127.0.0.1:1").expect("client");
         assert_eq!(
-            client.steer_session("session-1", "use tabs").await,
+            client.steer_session("session-1", "use tabs", None).await,
             Err(SteerError::Transport)
         );
     }

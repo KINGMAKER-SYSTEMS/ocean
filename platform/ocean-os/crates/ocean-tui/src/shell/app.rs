@@ -2669,19 +2669,21 @@ impl App {
                     .chat
                     .acceptance_already_finished(*submission_id, *turn_id);
                 if already_finished {
-                    settle_interrupt_send_after_update = true;
-                    // The terminal event won the race; do not resurrect its id
-                    // as a live cancellation target after it already settled.
-                    self.active_request_id = None;
-                    self.pending_permission_submit = None;
-                    self.interrupt_pending = false;
-                    self.herdr.resolve_activity();
-                    if let Some(pending) = self.pending_new_session.as_mut() {
-                        if pending.session_id == self.session_id
-                            && pending.binding_generation == self.session_binding_generation
-                        {
-                            pending.request_id = Some(turn_id.0);
-                            settle_new_session_after_update = true;
+                    if !self.chat.has_newer_active_observed_turn(*turn_id) {
+                        settle_interrupt_send_after_update = true;
+                        // The terminal event won the race; do not resurrect its id
+                        // as a live cancellation target after it already settled.
+                        self.active_request_id = None;
+                        self.pending_permission_submit = None;
+                        self.interrupt_pending = false;
+                        self.herdr.resolve_activity();
+                        if let Some(pending) = self.pending_new_session.as_mut() {
+                            if pending.session_id == self.session_id
+                                && pending.binding_generation == self.session_binding_generation
+                            {
+                                pending.request_id = Some(turn_id.0);
+                                settle_new_session_after_update = true;
+                            }
                         }
                     }
                 } else {
@@ -3560,28 +3562,37 @@ impl App {
                     self.submit_turn(*submission_id, prompt.clone(), intent);
                 }
             }
-            Action::Steer { text } => match self.session_id {
-                Some(session_id) => {
+            Action::Steer { text } => match (self.session_id, self.active_request_id) {
+                (Some(session_id), Some(expected_turn_id)) => {
                     let client = self.client.clone();
                     let tx = self.actions_tx.clone();
                     let binding_generation = self.session_binding_generation;
+                    let turn_generation = self.chat.steer_turn_generation();
                     let text = text.clone();
                     tokio::spawn(async move {
-                        let result = client.steer_session(&session_id.to_string(), &text).await;
+                        let result = client
+                            .steer_session(&session_id.to_string(), &text, Some(expected_turn_id))
+                            .await;
                         let _ = tx.send(Action::SteerFinished {
                             session_id,
                             binding_generation,
+                            turn_generation,
                             text,
                             result,
                         });
                     });
                 }
-                // The first turn is still minting its session, so there is no
-                // open turn the daemon could steer yet: run it next instead.
-                None => {
-                    let (status, submit) = self
-                        .chat
-                        .apply_steer_result(text.clone(), &Err(SteerError::NoActiveTurn));
+                // Either the first turn is still minting its session or no
+                // active turn id has been acknowledged/observed yet: queue as
+                // a follow-up (or run immediately if idle) rather than sending
+                // an unscoped steer that could land in a successor turn's inbox.
+                _ => {
+                    let turn_generation = self.chat.steer_turn_generation();
+                    let (status, submit) = self.chat.apply_steer_result(
+                        text.clone(),
+                        &Err(SteerError::NoActiveTurn),
+                        turn_generation,
+                    );
                     self.set_notice(status);
                     follow_up = submit;
                 }
@@ -3589,6 +3600,7 @@ impl App {
             Action::SteerFinished {
                 session_id,
                 binding_generation,
+                turn_generation,
                 text,
                 result,
             } => {
@@ -3597,7 +3609,9 @@ impl App {
                 if self.session_id == Some(*session_id)
                     && self.session_binding_generation == *binding_generation
                 {
-                    let (status, submit) = self.chat.apply_steer_result(text.clone(), result);
+                    let (status, submit) =
+                        self.chat
+                            .apply_steer_result(text.clone(), result, *turn_generation);
                     self.set_notice(status);
                     follow_up = submit;
                 }
@@ -5044,6 +5058,7 @@ impl App {
         let replaces_loaded_history = !replay_first;
         if self.session_id != Some(id) || replaces_loaded_history {
             self.chat.reset_session_usage();
+            self.chat.reset_session_steer_state();
             // Switching/resuming replaces visible history. Increment even for
             // A→B→A or an explicit A→A resume so queued old envelopes cannot
             // become current merely because the UUID matches.
@@ -14766,10 +14781,12 @@ mod tests {
         let bound = AgentSessionId::new_v4();
         app.session_id = Some(bound);
         let generation = app.session_binding_generation;
+        let turn_generation = app.chat.steer_turn_generation();
 
         app.dispatch(Action::SteerFinished {
             session_id: AgentSessionId::new_v4(),
             binding_generation: generation,
+            turn_generation,
             text: "other session".into(),
             result: Ok("st-1".into()),
         });
@@ -14782,6 +14799,7 @@ mod tests {
         app.dispatch(Action::SteerFinished {
             session_id: bound,
             binding_generation: generation.wrapping_add(1),
+            turn_generation,
             text: "old binding".into(),
             result: Err(SteerError::Full),
         });
@@ -14794,6 +14812,7 @@ mod tests {
         app.dispatch(Action::SteerFinished {
             session_id: bound,
             binding_generation: generation,
+            turn_generation,
             text: "focus".into(),
             result: Ok("st-2".into()),
         });
@@ -14802,11 +14821,14 @@ mod tests {
         app.dispatch(Action::SteerFinished {
             session_id: bound,
             binding_generation: generation,
+            turn_generation,
             text: "focus again".into(),
             result: Err(SteerError::Unsupported),
         });
         assert_eq!(app.status, "steer unavailable · queued for after the turn");
     }
+
+    mod steering_delivered;
 
     #[tokio::test]
     async fn failed_first_session_mint_abandons_unbound_model_barrier_and_restores_root() {

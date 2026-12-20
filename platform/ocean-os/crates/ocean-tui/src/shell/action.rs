@@ -128,10 +128,12 @@ pub enum Action {
         text: String,
     },
     /// Async completion of a steer request for `session_id` under
-    /// `binding_generation`: the daemon's `steer_id`, or why it did not land.
+    /// `binding_generation` and `turn_generation`: the daemon's `steer_id`,
+    /// or why it did not land.
     SteerFinished {
         session_id: AgentSessionId,
         binding_generation: u64,
+        turn_generation: u64,
         text: String,
         result: Result<String, super::client::SteerError>,
     },
