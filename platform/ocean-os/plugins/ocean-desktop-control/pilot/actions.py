@@ -108,8 +108,12 @@ class Action(object):
         return "%s%s%s" % (self.do, t, (" +" + "+".join(self.mods)) if self.mods else "")
 
     def key(self) -> str:
-        return "%s|%s|%s|%s|%s%s" % (self.do, self.target, self.point, self.combo,
-                                      (self.text or "")[:80],
+        # everything that makes two commands different commands: opening one
+        # file and then another is not the same thing tried twice
+        what = "|".join(str(getattr(self, k, None)) for k in ("app", "place", "to", "dx", "dy", "query")
+                        if getattr(self, k, None) not in (None, 0, ""))
+        return "%s|%s|%s|%s|%s%s%s" % (self.do, self.target, self.point, self.combo,
+                                      (self.text or "")[:80], ("|" + what[:300]) if what else "",
                                       ("|" + "+".join(self.mods)) if self.mods else
                                       ("|" + ">".join(self.path)) if self.path else
                                       ("|#%d" % self.occurrence) if self.occurrence else "")

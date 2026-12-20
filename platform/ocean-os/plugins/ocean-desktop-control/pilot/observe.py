@@ -558,7 +558,16 @@ def match_candidate(orig: "Candidate", ob: "Observation", tol: float = 6.0) -> O
     """The one element of `ob` that is `orig` (see same_element), or None
     when there is no such element or more than one."""
     found = [c for c in ob.candidates if same_element(orig, c, tol)]
-    return found[0] if len(found) == 1 else None
+    if len(found) == 1:
+        return found[0]
+    if not found and orig is not None and orig.role in ROW_ROLES and (orig.label or "").strip():
+        # A list that scrolled (a click on a row half out of view does that)
+        # moves every row. A row is its text: the one row of the new look with
+        # exactly this text, every column of it, is the same item.
+        same = [c for c in ob.candidates if c.role == orig.role and (c.label or "") == orig.label]
+        if len(same) == 1:
+            return same[0]
+    return None
 
 
 _PLAIN_QUOTES = {0x201c: '"', 0x201d: '"', 0x201e: '"', 0x2018: "'", 0x2019: "'", 0x00ab: '"', 0x00bb: '"'}

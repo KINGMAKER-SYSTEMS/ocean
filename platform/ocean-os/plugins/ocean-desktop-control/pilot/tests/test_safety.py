@@ -740,18 +740,38 @@ class LoopGate(unittest.TestCase):
         # the text follows a shortcut that moves focus, and the return may commit: one look each
         self.assertEqual(len(looks), 2)
 
-    def test_follow_up_whose_element_is_gone_ends_the_batch(self):
+    def test_follow_up_on_a_row_that_moved_follows_the_row(self):
         def rule(body, idx, srv):
             n = srv.state["n"] = srv.state.get("n", 0) + 1
             if n == 1:
-                # Sort by Size reorders the rows: "notes.txt" moves
+                # Sort by Size reorders the rows: "notes.txt" moves. A row is
+                # its text, so the press lands on that row where it is now,
+                # never on whatever took its old place.
                 return chunks("press %d ; press %d" % (find(body, "Sort by Size"), find(body, "notes.txt")))
             return chunks('done "ok"')
         self.h = h = Harness(rule)
         r = h.pilot.say("sort and pick notes")
         h.wait_done(r["task_id"])
-        self.assertEqual(h.world()["selected"], None)
-        self.assertIn("not where it was", last_user_text(h.model.requests[1]["body"]))
+        self.assertEqual(h.world()["selected"], "notes.txt")
+
+    def test_only_a_row_with_the_same_text_counts_as_the_same_element(self):
+        from pilot.observe import Candidate, Observation, match_candidate
+
+        def ob_of(*els):
+            ob = Observation()
+            ob.candidates = [Candidate(i + 1, e) for i, e in enumerate(els)]
+            ob.by_idx = {c.idx: c for c in ob.candidates}
+            return ob
+
+        def row(name, y, role="AXRow"):
+            return {"id": name + str(y), "role": role, "title": name, "frame": [0, y, 200, 20], "actions": ["AXPress"]}
+
+        was = ob_of(row("notes.txt", 100)).candidates[0]
+        self.assertEqual(match_candidate(was, ob_of(row("big.bin", 100), row("notes.txt", 160))).label, "notes.txt")
+        self.assertIsNone(match_candidate(was, ob_of(row("big.bin", 100), row("other.txt", 160))))            # gone
+        self.assertIsNone(match_candidate(was, ob_of(row("notes.txt", 160), row("notes.txt", 220))))          # two of them
+        btn = ob_of(row("Delete", 100, "AXButton")).candidates[0]
+        self.assertIsNone(match_candidate(btn, ob_of(row("Delete", 300, "AXButton"))))    # a button elsewhere is another button
 
     def test_dialog_ok_is_high(self):
         def rule(body, idx, srv):
