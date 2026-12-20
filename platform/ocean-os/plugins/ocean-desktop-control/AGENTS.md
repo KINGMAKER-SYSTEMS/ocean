@@ -159,4 +159,20 @@ What the runs say about the models, as observed:
 - GUI-Owl acting alone answered in its published format and chose plausible steps, but toggled a menu open and shut seven times, renamed the wrong file, and never finished a task in the time allowed. Its published 52% is for Linux desktops at full resolution; nothing here supports that figure on macOS at 1280 wide.
 - In batch 11 a Finder window for a folder outside the test area came to the front mid-task (not opened by the pilot). The pilot dropped the pending drag because its target was no longer there, sent no input to that window, and nothing in that folder changed.
 
+### Thirteenth and fourteenth live hard batches (2026-12-20): the planner was blind and its hands were wrong in spreadsheets
+
+Hard-tier tally after these two: 6 passes in 48 runs, cold, one run each. No pass came from them; the causes they exposed are fixed and re-running.
+
+- Batch 13 (the helper now asks each app for its full accessibility tree): 0 of 5. Numbers shows its table cells only to a client that asks, as VoiceOver does (`AX.askForFullTree`, once per app, withdrawn at helper exit). With cells visible the sales chart reached 2 of 3 checks and all four invoices were read correctly.
+- Batch 14 (cells named by place): 0 of 3. Sales chart 2 of 3 again, this time with the exported PDF right and the chart check missed.
+- A probe on a scratch sheet settled why filling failed. Numbers accepts the accessibility press on a cell and selects nothing; a real click selects it, and one typed block with tabs and returns then fills the rows exactly. Once its table has the keyboard, Numbers also drops the header row from its cells, so rows are now counted from where the columns start.
+- A cell is listed as `B3: text` or `A6 (empty)`. Only empty cells next to what is filled are listed; any other is still reached by place (`click "D9"`, `Observation.extra`).
+- A web table lists every cell twice (under columns, then rows); it is now listed once, by row, and its rows are kept with the page's text when the window changes. Before this the planner went back and forth between the browser and the sheet eleven times because the table was never carried over.
+- The risk gate read "Empty column headers" in a table style's name as the Empty command. Empty in front of the thing that is empty is now a describing word; Empty, Empty Trash and similar still stop. This change went to an outside review.
+
+Benchmark faults found in the same batches, both mine:
+
+- Numbers saves a new document into iCloud Drive on its own. Batches 13 and 14 left four test sheets there (created 09:25 to 09:46). They were closed through the app's own prompt and moved to the Trash; nothing of the owner's was in that folder besides his four documents from 2025, which were not touched.
+- An app holding such a document does not quit politely, was forced to quit, and brought every one back at its next start, so a task could begin with an earlier task's sheet on screen (the invoice task did). Teardown now closes and discards documents created during the task by an app the task launched (`ax-close --born-after`, only when nobody touched the Mac), and the audit watches iCloud Drive.
+
 Open decision for the owner: a stronger brain. The choices are a larger local model on a faster machine, or a hosted model as the planner with these local hands; neither has been tried and both need his say-so.
