@@ -162,7 +162,7 @@ impl ResourceResolver for RecoveringArtifactResolver {
 mod tests {
     use super::*;
     use crate::artifacts::new_shared;
-    use crate::tools::resource_uri::{classify, Reference};
+    use crate::tools::resource_uri::{classify, Reference, ResourceFailure, ResourceOp};
 
     fn uri(raw: &str) -> ResourceUri {
         match classify(raw) {
@@ -239,6 +239,42 @@ mod tests {
             resolver.resolve(&uri(&format!("artifact://{id}"))),
             Err(ResolveError::NotFound),
             "a fresh store must not alias an old reference"
+        );
+    }
+
+    #[test]
+    fn registry_for_resolves_a_stored_artifact_uri() {
+        let store = new_shared();
+        let bytes = vec![0, 255, 226, 130, 172];
+        let id = store.lock().unwrap().put_bytes("bash", bytes.clone());
+        let registry = registry_for(store);
+
+        let resolved = registry
+            .resolve(&uri(&format!("artifact://{id}")), ResourceOp::Read)
+            .unwrap();
+        assert_eq!(resolved.exact_bytes(), bytes);
+        assert_eq!(resolved.uri.id, id);
+    }
+
+    #[test]
+    fn registry_for_fails_closed_for_an_unknown_id() {
+        let registry = registry_for(new_shared());
+        let unknown = uri("artifact://a1");
+        assert_eq!(
+            registry.resolve(&unknown, ResourceOp::Read),
+            Err(ResourceFailure::Resolver(
+                unknown.clone(),
+                ResolveError::NotFound
+            ))
+        );
+    }
+
+    #[test]
+    fn registry_for_does_not_resolve_other_schemes() {
+        let registry = registry_for(new_shared());
+        assert_eq!(
+            registry.resolve(&uri("session://s1"), ResourceOp::Read),
+            Err(ResourceFailure::Unregistered(ResourceKind::Session))
         );
     }
 }
