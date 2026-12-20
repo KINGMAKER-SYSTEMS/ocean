@@ -117,13 +117,16 @@ fn capture(
 
     let result = (|| -> Result<(), String> {
         let host = cpal::default_host();
+        let terminal_app = terminal_app_name_from(std::env::var("TERM_PROGRAM").ok().as_deref());
+        let terminal_app = terminal_app.as_deref();
         let device = host.default_input_device().ok_or_else(|| {
-            "no microphone input found; check System Settings → Privacy & Security → Microphone"
-                .to_string()
+            format_microphone_error("no microphone input found", None, terminal_app, None)
         })?;
-        let supported = device
-            .default_input_config()
-            .map_err(|error| microphone_error("microphone unavailable", error))?;
+        let device_name = device.name().ok();
+        let device_label = device_name.as_deref();
+        let supported = device.default_input_config().map_err(|error| {
+            microphone_error("microphone unavailable", device_label, terminal_app, error)
+        })?;
         let sample_format = supported.sample_format();
         let config: cpal::StreamConfig = supported.into();
         let sample_rate = config.sample_rate.0;
@@ -134,9 +137,16 @@ fn capture(
         let samples = Arc::new(Mutex::new(Vec::<i16>::with_capacity(initial_capacity)));
         let stream_error = Arc::new(Mutex::new(None::<String>));
         let error_slot = Arc::clone(&stream_error);
+        let callback_device = device_name.clone();
+        let callback_app = terminal_app.map(str::to_string);
         let error_callback = move |error| {
             if let Ok(mut slot) = error_slot.lock() {
-                *slot = Some(microphone_error("microphone stream failed", error));
+                *slot = Some(microphone_error(
+                    "microphone stream failed",
+                    callback_device.as_deref(),
+                    callback_app.as_deref(),
+                    error,
+                ));
             }
             let _ = commands_on_error.send(CaptureCommand::Finish);
         };
@@ -155,6 +165,8 @@ fn capture(
             channels,
             sink,
             error_callback,
+            device_label,
+            terminal_app,
         )?;
         // Device discovery/build may outlive a short hold. Honor the queued
         // release/cancel before `play()` so a late-open task never turns on the
@@ -166,9 +178,14 @@ fn capture(
             }
             Err(mpsc::TryRecvError::Empty) => {}
         }
-        stream
-            .play()
-            .map_err(|error| microphone_error("microphone permission denied", error))?;
+        stream.play().map_err(|error| {
+            microphone_error(
+                "microphone permission denied",
+                device_label,
+                terminal_app,
+                error,
+            )
+        })?;
         let _ = actions.send(Action::DictationCaptureStarted { id });
 
         let max_duration = Duration::from_secs(max_secs);
@@ -227,6 +244,8 @@ fn build_stream<E>(
     channels: usize,
     sink: CaptureSink,
     error: E,
+    device_name: Option<&str>,
+    terminal_app: Option<&str>,
 ) -> Result<cpal::Stream, String>
 where
     E: FnMut(cpal::StreamError) + Send + 'static,
@@ -288,7 +307,14 @@ where
         }
         other => return Err(format!("unsupported microphone sample format: {other:?}")),
     };
-    stream.map_err(|error| microphone_error("could not open microphone", error))
+    stream.map_err(|error| {
+        microphone_error(
+            "could not open microphone",
+            device_name,
+            terminal_app,
+            error,
+        )
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -326,9 +352,57 @@ where
     }
 }
 
+/// Friendly terminal app name for a `TERM_PROGRAM` value. Takes the value as a
+/// parameter so tests never mutate the process environment. Multiplexers are
+/// not the app macOS grants microphone access to, so they yield `None`.
+#[cfg(any(target_os = "macos", test))]
+fn terminal_app_name_from(term_program: Option<&str>) -> Option<String> {
+    let raw = term_program?.trim();
+    let name = match raw {
+        "" | "tmux" | "screen" => return None,
+        "Apple_Terminal" => "Terminal",
+        "iTerm.app" => "iTerm",
+        "vscode" => "Visual Studio Code",
+        "ghostty" => "Ghostty",
+        other => other,
+    };
+    Some(name.to_string())
+}
+
+/// One status line for a microphone failure: names the input device when
+/// known and points at the macOS Microphone permission for the terminal app.
+#[cfg(any(target_os = "macos", test))]
+fn format_microphone_error(
+    context: &str,
+    device_name: Option<&str>,
+    terminal_app: Option<&str>,
+    error: Option<&dyn std::fmt::Display>,
+) -> String {
+    let mut line = match device_name.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => format!("{context} (input device \"{name}\")"),
+        None => format!("{context} (no input device found)"),
+    };
+    if let Some(error) = error {
+        line.push_str(&format!(": {error}"));
+    }
+    let app = terminal_app
+        .map(str::trim)
+        .filter(|app| !app.is_empty())
+        .unwrap_or("your terminal app");
+    line.push_str(&format!(
+        "; grant Microphone access to {app} in System Settings → Privacy & Security → Microphone"
+    ));
+    line
+}
+
 #[cfg(target_os = "macos")]
-fn microphone_error(context: &str, error: impl std::fmt::Display) -> String {
-    format!("{context}: {error}; check System Settings → Privacy & Security → Microphone")
+fn microphone_error(
+    context: &str,
+    device_name: Option<&str>,
+    terminal_app: Option<&str>,
+    error: impl std::fmt::Display,
+) -> String {
+    format_microphone_error(context, device_name, terminal_app, Some(&error))
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -593,18 +667,58 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
-    fn microphone_error_prefixes_context_and_points_at_settings() {
-        let hint = "check System Settings → Privacy & Security → Microphone";
+    fn microphone_error_names_device_and_points_at_settings() {
+        let fix = "System Settings → Privacy & Security → Microphone";
+        let busy: &dyn std::fmt::Display = &"device busy";
         assert_eq!(
-            microphone_error("open input stream", "device busy"),
-            format!("open input stream: device busy; {hint}")
+            format_microphone_error("open input stream", Some("MacBook Pro Microphone"), None, Some(busy)),
+            format!(
+                "open input stream (input device \"MacBook Pro Microphone\"): device busy; grant Microphone access to your terminal app in {fix}"
+            )
         );
         assert_eq!(
-            microphone_error("start capture", std::io::Error::other("denied")),
-            format!("start capture: denied; {hint}")
+            format_microphone_error("start capture", Some("USB Mic"), Some("iTerm"), Some(&std::io::Error::other("denied"))),
+            format!(
+                "start capture (input device \"USB Mic\"): denied; grant Microphone access to iTerm in {fix}"
+            )
         );
-        assert_eq!(microphone_error("", 7), format!(": 7; {hint}"));
+    }
+
+    #[test]
+    fn microphone_error_without_device_or_cause_uses_missing_device_phrasing() {
+        let line =
+            format_microphone_error("no microphone input found", None, Some("Ghostty"), None);
+        assert_eq!(
+            line,
+            "no microphone input found (no input device found); grant Microphone access to Ghostty in System Settings → Privacy & Security → Microphone"
+        );
+        assert!(!line.contains(": ;"));
+        // A blank device name is treated as unknown.
+        assert!(format_microphone_error("x", Some("  "), Some(" "), None)
+            .contains("(no input device found); grant Microphone access to your terminal app"));
+    }
+
+    #[test]
+    fn terminal_app_name_maps_known_programs_and_skips_multiplexers() {
+        assert_eq!(
+            terminal_app_name_from(Some("Apple_Terminal")).as_deref(),
+            Some("Terminal")
+        );
+        assert_eq!(
+            terminal_app_name_from(Some("iTerm.app")).as_deref(),
+            Some("iTerm")
+        );
+        assert_eq!(
+            terminal_app_name_from(Some("vscode")).as_deref(),
+            Some("Visual Studio Code")
+        );
+        assert_eq!(
+            terminal_app_name_from(Some("WezTerm")).as_deref(),
+            Some("WezTerm")
+        );
+        assert_eq!(terminal_app_name_from(Some("tmux")), None);
+        assert_eq!(terminal_app_name_from(Some("  ")), None);
+        assert_eq!(terminal_app_name_from(None), None);
     }
 }

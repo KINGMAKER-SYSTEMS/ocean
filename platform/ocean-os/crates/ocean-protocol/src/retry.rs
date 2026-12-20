@@ -618,6 +618,35 @@ mod tests {
         (obs, seen)
     }
 
+    #[test]
+    fn observer_and_clone_forward_notices_in_order() {
+        let (observer, seen) = collector();
+        let clone = observer.clone();
+        let first = RetryNotice {
+            attempt: 1,
+            max_attempts: 3,
+            delay_ms: 250,
+            reason: RetryReason::RateLimited,
+        };
+        let second = RetryNotice {
+            attempt: 2,
+            max_attempts: 3,
+            delay_ms: 500,
+            reason: RetryReason::ServerError,
+        };
+
+        observer.notify(first);
+        clone.notify(second);
+
+        assert_eq!(seen.lock().unwrap().as_slice(), &[first, second]);
+    }
+
+    #[test]
+    fn observer_debug_hides_callback() {
+        let (observer, _) = collector();
+        assert_eq!(format!("{:?}", observer), "RetryObserver(..)");
+    }
+
     fn http_error() -> Error {
         Error::Other("boom".into())
     }
