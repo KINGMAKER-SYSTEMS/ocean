@@ -424,7 +424,15 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   across first-session binding and replay-reset id invalidation, and fires once
   the id becomes authoritative. Keep `busy` set until
   `TurnFinished`; cancelled turns render a quiet interrupted marker, never a
-  failed-turn notice. Overlays and dictation retain first claim on `Esc`.
+  failed-turn notice. `Ctrl+Enter` or `Esc` with composer text arms an
+  interrupt-and-send: App retains the replacement prompt until the active turn
+  settles via a terminal event, finish-before-ACK acceptance, definite send
+  rejection, or an authoritative idle sync. It then submits through
+  `begin_interrupt_send_submission`, recording the interrupted/sent marker
+  without draining the visible FIFO. First-session binding re-fences pre-ACK
+  intent; plain interrupt, `/new`, session switches, and nonterminal cancel
+  failures discard the replacement. Overlays and dictation retain first claim
+  on `Esc`. Verify: `cargo test --locked -p ocean-tui shell::app`.
   Detached scrollback keeps
   its viewport anchored when live content grows. `/compact` is an idle, bound-session action over the daemon-owned
   atomic compaction route. Replace chat only from the response's bounded public
