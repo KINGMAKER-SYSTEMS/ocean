@@ -52,7 +52,14 @@ single-threaded measurement only.
 
 ## Verification
 
+- For filtered request limits, run `cargo test -p ocean-walker --test request_limit`.
+
+- For closure-based traversal decisions, run
+  `cargo test -p ocean-walker --test for_each_entry`.
+- For direct candidate execution, run
+  `cargo test -p ocean-walker --test execute_candidates`.
 - For glob and path helpers, run `cargo test -p ocean-walker --test path_helpers`.
+- For same-filesystem helpers, run `cargo test -p ocean-walker --test root_fs`.
 - `cargo test -p ocean-walker`
 - `cargo clippy -p ocean-walker --all-targets -- -D warnings`
 - `cargo +1.88.0 test -p ocean-walker` when the pinned toolchain exists
