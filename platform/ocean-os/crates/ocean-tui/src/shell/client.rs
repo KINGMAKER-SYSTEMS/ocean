@@ -636,6 +636,93 @@ impl DaemonClient {
         }
     }
 
+    pub async fn resume_sessions(
+        &self,
+        workspace: &str,
+        include_all: bool,
+    ) -> Result<Vec<crate::shell::sessions::Session>, String> {
+        let interactive = !include_all;
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = std::collections::HashSet::new();
+        let mut sessions = Vec::new();
+        loop {
+            let mut request = self
+                .http
+                .get(format!("{}/v1/sessions", self.base))
+                .timeout(Duration::from_secs(5))
+                .query(&[("all", "true")]);
+            if interactive {
+                request = request.query(&[("interactive", "true")]);
+            }
+            if let Some(ref after) = cursor {
+                request = request.query(&[("cursor", after)]);
+            }
+            let response = request
+                .send()
+                .await
+                .map_err(|_| "daemon session list unavailable".to_string())?;
+            let value = response
+                .error_for_status()
+                .map_err(|_| "daemon session list unavailable".to_string())?
+                .json::<serde_json::Value>()
+                .await
+                .map_err(|_| "invalid daemon session list".to_string())?;
+            let summaries = value
+                .get("sessions")
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| "invalid daemon session list".to_string())?;
+            for item in summaries {
+                let Some(id) = item.get("id").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                let cwd = item
+                    .get("workspace_root")
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| item.get("cwd").and_then(serde_json::Value::as_str))
+                    .map(PathBuf::from)
+                    .unwrap_or_default();
+                let title = item
+                    .get("title")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("Ocean session")
+                    .to_string();
+                let mtime = item
+                    .get("updated_ms")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or_default()
+                    .max(0) as u64
+                    / 1000;
+                sessions.push(crate::shell::sessions::Session {
+                    worktree: cwd
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "main".into()),
+                    cwd,
+                    id: id.to_string(),
+                    title,
+                    mtime,
+                    branch: None,
+                    client_type: None,
+                    user_messages: 0,
+                    path: crate::shell::sessions::find_session_path(id),
+                });
+            }
+            cursor = value
+                .get("next_cursor")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            if cursor
+                .as_ref()
+                .is_none_or(|next| !seen_cursors.insert(next.clone()))
+            {
+                break;
+            }
+        }
+        sessions.sort_by_key(|session| std::cmp::Reverse(session.mtime));
+        Ok(sessions)
+    }
+
+    /// Reload a synchronized
     /// Reload a synchronized, identity-checked session baseline. This is the
     /// only recovery path after a compact outcome or replay anchor is uncertain.
     pub async fn refresh_compacted_session(

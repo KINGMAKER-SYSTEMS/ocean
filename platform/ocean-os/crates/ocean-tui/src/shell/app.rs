@@ -3784,9 +3784,15 @@ impl App {
                 if !self.set_active_project(cwd.clone()) {
                     return;
                 }
+                let local_path = crate::shell::sessions::find_session_path(&id.0.to_string());
+                let baseline_path = if local_path.as_os_str().is_empty() {
+                    path
+                } else {
+                    &local_path
+                };
                 self.chat
-                    .load_history(crate::shell::sessions::load_transcript(path));
-                self.bind_session_with(*id, false); // transcript came from disk
+                    .load_history(crate::shell::sessions::load_transcript(baseline_path));
+                self.bind_session_with(*id, baseline_path.as_os_str().is_empty());
                 self.rail.live_id = Some(id.0.to_string());
                 if self.compacting_session != Some(*id)
                     && !self.sessions_requiring_sync.contains(id)
@@ -5706,14 +5712,43 @@ impl App {
         let title_epoch = self.session_title_epoch;
         let root = PathBuf::from(&workspace_root);
         let tx = self.actions_tx.clone();
-        tokio::task::spawn_blocking(move || {
-            let found = crate::shell::sessions::discover_for_resume(&root, show_all);
+        let client = self.client.clone();
+        tokio::spawn(async move {
+            let remote = client.resume_sessions(&workspace_root, show_all).await;
+            let (sessions, fell_back_global) = match remote {
+                Ok(sessions) => {
+                    let scoped = sessions
+                        .iter()
+                        .any(|s| !s.cwd.as_os_str().is_empty() && s.cwd.starts_with(&root));
+                    if scoped {
+                        (
+                            sessions
+                                .into_iter()
+                                .filter(|s| s.cwd.starts_with(&root))
+                                .collect(),
+                            false,
+                        )
+                    } else {
+                        (sessions, true)
+                    }
+                }
+                Err(_) => {
+                    let found = tokio::task::spawn_blocking(move || {
+                        crate::shell::sessions::discover_for_resume(&root, show_all)
+                    })
+                    .await;
+                    match found {
+                        Ok(found) => (found.sessions, found.fell_back_global),
+                        Err(_) => (Vec::new(), false),
+                    }
+                }
+            };
             let _ = tx.send(Action::ResumeSessionsLoaded {
                 workspace_root,
                 include_all: show_all,
                 title_epoch,
-                fell_back_global: found.fell_back_global,
-                sessions: found.sessions,
+                fell_back_global,
+                sessions,
             });
         });
     }
