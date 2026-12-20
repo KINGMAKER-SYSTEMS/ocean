@@ -49,6 +49,7 @@ class Config:
     sparse_threshold: int = 6           # fewer labelled candidates than this -> add a screenshot in auto mode
     max_steps: int = 150
     max_batch: int = 12
+    max_declines: int = 2          # the review that ends a task: the first decline lets it try another way
     nudge_after_steps: int = 10   # from this many steps on, each look reminds the planner how long it has been at it
     place_search: bool = True          # goto may look a folder up on disk by name
     place_search_ms: int = 600

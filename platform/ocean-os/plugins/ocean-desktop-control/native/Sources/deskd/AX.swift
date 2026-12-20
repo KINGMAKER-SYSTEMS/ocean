@@ -196,7 +196,17 @@ enum AX {
         r.subrole == "AXSecureTextField" || r.role == "AXSecureTextField"
     }
 
-    static func element(_ id: String, _ el: AXUIElement, parent: String?, raw r: Raw, actions acts: [String]) -> JSON {
+    /// Whether a text area's styled runs are worth reading: a text area
+    /// with a non-empty string value that is not secure.
+    static func wantsStyles(_ r: Raw) -> Bool {
+        guard r.role == "AXTextArea", !isSecure(r), let s = r.value as? String else { return false }
+        return !s.isEmpty
+    }
+
+    /// `styles`: also read the styled runs of a text area (one extra call to
+    /// the app; on any failure the element simply has no `styles`).
+    static func element(_ id: String, _ el: AXUIElement, parent: String?, raw r: Raw, actions acts: [String],
+                        styles: Bool = false) -> JSON {
         var o: JSON = ["id": id, "role": r.role ?? "AXUnknown"]
         if let p = parent { o["parent"] = p } else { o["parent"] = NSNull() }
         if let s = r.subrole { o["subrole"] = s }
@@ -218,6 +228,10 @@ enum AX {
         }
         if let s = r.selected, s { o["selected"] = true }
         if !acts.isEmpty { o["actions"] = acts }
+        if styles, wantsStyles(r), let text = r.value as? String, let st = TextStyles.read(el, text: text) {
+            o["styles"] = st.runs
+            if st.more { o["styles_more"] = true }
+        }
         return o
     }
 
@@ -530,6 +544,14 @@ enum AX {
         // opening one by what it really is, not by the name shown.
         let isFinder = NSRunningApplication(processIdentifier: appPid)?.bundleIdentifier == "com.apple.finder"
         var pathLookups = 0
+        // Styled runs cost one more call per text area: at most a few per
+        // look, and only while the budget has room for a slow answer.
+        var styleReads = 0
+        func roomForStyles(_ r: Raw) -> Bool {
+            guard wantsStyles(r), styleReads < 4, budgetMs - (monoMs() - t0) > 500 else { return false }
+            styleReads += 1
+            return true
+        }
         // Breadth-first so top-level structure survives the node cap.
         var queue: [Node] = roots.map { Node(el: $0, parentId: nil, depth: 0) }
         var head = 0
@@ -555,7 +577,7 @@ enum AX {
                 } else if let r = read(fel), FocusPolicy.isTextRole(r.role), let f = r.frame, f.width >= 1, f.height >= 1,
                           screens.contains(where: { $0.intersects(f) }) {
                     let id = AXRegistry.shared.add(fel, client: client)
-                    var e = element(id, fel, parent: nil, raw: r, actions: actions(fel))
+                    var e = element(id, fel, parent: nil, raw: r, actions: actions(fel), styles: roomForStyles(r))
                     e["focused"] = true
                     e["keyboard_field"] = true   // found by asking the app, not by walking the window
                     w.lock.lock()
@@ -585,7 +607,7 @@ enum AX {
                 let acts = actions(n.el)
                 if !interactiveOnly || isInteractive(r, acts) || isRoot {
                     let id = AXRegistry.shared.add(n.el, client: client)
-                    var e = element(id, n.el, parent: n.parentId, raw: r, actions: acts)
+                    var e = element(id, n.el, parent: n.parentId, raw: r, actions: acts, styles: roomForStyles(r))
                     if isFinder, pathLookups < 300, let p = filePath(of: n.el, role: r.role, lookups: &pathLookups) {
                         e["path"] = p   // the file or folder this Finder item stands for
                     }
@@ -637,7 +659,7 @@ enum AX {
         for e in chain {
             guard let r = read(e) else { continue }
             let id = AXRegistry.shared.add(e, client: Router.currentClient())
-            elements.append(element(id, e, parent: parentId, raw: r, actions: actions(e)))
+            elements.append(element(id, e, parent: parentId, raw: r, actions: actions(e), styles: wantsStyles(r)))
             if r.role == "AXWindow", let f = r.frame {
                 windowInfo = ["title": r.title ?? NSNull(), "frame": [f.origin.x, f.origin.y, f.size.width, f.size.height]]
             }
@@ -950,5 +972,141 @@ enum Apps {
             return u
         }
         return nil
+    }
+}
+
+// MARK: text styles
+
+/// Formatting a planner cannot see in a text area's plain `value`: the runs
+/// of text that are bold, italic, underlined, struck through or set in a
+/// size other than the body size. Pure: no accessibility calls.
+enum TextStyles {
+    /// The most UTF-16 units of a text area that are read.
+    static let maxUnits = 6000
+    static let maxRuns = 40
+    static let maxText = 160
+
+    /// One attribute run as the app reported it, in order from offset 0.
+    struct Span {
+        var text: String
+        var fontName: String?      // AXFontName, and AXVisibleName when given
+        var size: Double?
+        var underline: Bool = false
+        var strike: Bool = false
+    }
+
+    private struct Style: Equatable {
+        var bold = false, italic = false, underline = false, strike = false
+        var size: Double? = nil   // only when it differs from the body size
+        var plain: Bool { !bold && !italic && !underline && !strike && size == nil }
+    }
+
+    static func isBold(_ name: String?) -> Bool {
+        guard let n = name?.lowercased() else { return false }
+        return ["bold", "semibold", "demibold", "heavy", "black"].contains { n.contains($0) }
+    }
+
+    static func isItalic(_ name: String?) -> Bool {
+        guard let n = name?.lowercased() else { return false }
+        return n.contains("italic") || n.contains("oblique")
+    }
+
+    private static func blank(_ s: String) -> Bool {
+        s.unicodeScalars.allSatisfy { CharacterSet.whitespacesAndNewlines.contains($0) }
+    }
+
+    /// The styled runs to report and whether the list was cut. Plain text
+    /// gives an empty list.
+    static func runs(_ spans: [Span]) -> (runs: [JSON], more: Bool) {
+        // The body size: the one that covers the most characters.
+        var bySize: [Double: Int] = [:]
+        for s in spans { if let z = s.size { bySize[round1(z), default: 0] += s.text.utf16.count } }
+        let body = bySize.max { a, b in a.value != b.value ? a.value < b.value : a.key > b.key }?.key
+
+        struct Group { var style: Style; var at: Int; var text: String }
+        var groups: [Group] = []
+        var cur: Group? = nil
+        var gap = ""
+        var offset = 0
+        for s in spans {
+            let start = offset
+            offset += s.text.utf16.count
+            if s.text.isEmpty { continue }
+            if blank(s.text) {
+                if cur != nil { gap += s.text }
+                continue
+            }
+            var st = Style()
+            st.bold = isBold(s.fontName)
+            st.italic = isItalic(s.fontName)
+            st.underline = s.underline
+            st.strike = s.strike
+            if let z = s.size, let b = body, abs(z - b) >= 1 { st.size = round1(z) }
+            if var c = cur, c.style == st {
+                c.text += gap + s.text
+                cur = c
+            } else {
+                if let c = cur { groups.append(c) }
+                cur = Group(style: st, at: start, text: s.text)
+            }
+            gap = ""
+        }
+        if let c = cur { groups.append(c) }
+
+        var out: [JSON] = []
+        var more = false
+        for g in groups where !g.style.plain {
+            if out.count >= maxRuns { more = true; break }
+            // Leading and trailing blanks are dropped (the offset moves with
+            // them); newlines inside the run are kept.
+            let trimmed = g.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+            let lead = g.text.utf16.count - String(g.text.drop(while: { $0.unicodeScalars.allSatisfy { CharacterSet.whitespacesAndNewlines.contains($0) } })).utf16.count
+            var text = trimmed
+            if text.count > maxText { text = String(text.prefix(maxText - 1)) + "\u{2026}" }
+            var o: JSON = ["at": g.at + lead, "text": text]
+            if g.style.bold { o["bold"] = true }
+            if g.style.italic { o["italic"] = true }
+            if g.style.underline { o["underline"] = true }
+            if g.style.strike { o["strike"] = true }
+            if let z = g.style.size { o["size"] = z }
+            out.append(o)
+        }
+        return (out, more)
+    }
+
+    /// Reads the styled runs of a text area through AXAttributedStringForRange.
+    /// Any failure gives nil: the caller then reports no styles.
+    static func read(_ el: AXUIElement, text: String) -> (runs: [JSON], more: Bool)? {
+        let ns = text as NSString
+        guard ns.length > 0 else { return nil }
+        var len = min(maxUnits, ns.length)
+        // Never cut a surrogate pair or a composed character in half.
+        if len < ns.length { len = ns.rangeOfComposedCharacterSequence(at: len).location }
+        guard len > 0 else { return nil }
+        var cfr = CFRange(location: 0, length: len)
+        guard let range = AXValueCreate(.cfRange, &cfr) else { return nil }
+        AXUIElementSetMessagingTimeout(el, AX.messagingTimeout)
+        var v: CFTypeRef?
+        guard AXUIElementCopyParameterizedAttributeValue(el, "AXAttributedStringForRange" as CFString, range, &v) == .success,
+              let raw = v, CFGetTypeID(raw) == CFAttributedStringGetTypeID() else { return nil }
+        let a = raw as! NSAttributedString
+        let s = a.string as NSString
+        var spans: [Span] = []
+        a.enumerateAttributes(in: NSRange(location: 0, length: s.length), options: []) { attrs, r, _ in
+            var sp = Span(text: s.substring(with: r))
+            var named: [String: Any] = [:]
+            for (k, val) in attrs { named[k.rawValue] = val }
+            // Keys as declared in HIServices AXTextAttributedString.h.
+            if let font = named["AXFont"] as? [String: Any] {
+                let names = [font["AXFontName"] as? String, font["AXVisibleName"] as? String].compactMap { $0 }
+                sp.fontName = names.isEmpty ? nil : names.joined(separator: " ")
+                sp.size = (font["AXFontSize"] as? NSNumber)?.doubleValue
+            }
+            if let u = named["AXUnderline"] as? NSNumber { sp.underline = u.intValue != 0 }
+            if let st = named["AXStrikethrough"] as? NSNumber { sp.strike = st.boolValue }
+            spans.append(sp)
+        }
+        return runs(spans)
     }
 }

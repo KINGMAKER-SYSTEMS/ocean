@@ -14,6 +14,7 @@ import os
 import re
 import threading
 import time
+import urllib.parse
 import uuid
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
@@ -30,12 +31,25 @@ from .deskd_client import (BadRequest, DeskdError, DeskdGone, DeskdTimeout, NotF
 from .instant import installed_apps, instant_command
 from .journal import Journal
 from .model import ModelCall, ModelCancelled, ModelClient, ModelError, ModelTimeout, ModelUnavailable
-from .observe import (DIALOG_SUBROLES, Candidate, Frame, Observation, changes_between, find_named, items_of,
+from .observe import (DIALOG_SUBROLES, ROW_ROLES, Candidate, Frame, Observation, changes_between, find_named, items_of,
                       match_candidate, observe, short_role,
                       one_line, same_element)
 from .places import PlaceIndex, file_panel, resolve_place
-from .risk import (ORDER, bare_site, canon_combo, classify, host_was_asked_for, is_nav_combo,
+from .risk import (ORDER, bare_site, canon_combo, classify, host_was_asked_for, is_nav_combo, is_shell,
                    review_text, web_host)
+
+def _norm_title(s: str) -> str:
+    return re.sub(r"\s+", " ", (s or "")).strip().casefold()
+
+
+_TERMINAL_ASKED = re.compile(r"\b(terminal|shell|command[ -]?line|console|iterm|zsh|bash|script)\b", re.I)
+
+
+def terminal_unasked(a: Action, ob: Optional[Observation], asked: str) -> bool:
+    """Typing at a shell prompt when nothing the person said mentions one.
+    The text would sit at the prompt for their next Return, so it is theirs
+    to allow even without the Return."""
+    return a.do == "type" and is_shell(ob) and not _TERMINAL_ASKED.search(asked or "")
 
 # Actions that can land on a point; a point with no element under it in the
 # snapshot is resolved with the helper's ax_at before it is classified.
@@ -116,6 +130,8 @@ class Task(object):
         self.said = []             # type: List[str]   # the planner's own remarks, carried as its working memory
         self.acted = []            # type: List[Tuple[str, str]]   # each action that ran: its key, and the screen it was chosen on
         self.repeat_warned = 0
+        self.declined = 0          # reviews the person said no to in this task
+        self.declined_what = []    # type: List[str]  # those actions, as they were described
         self.model_failures = 0
         self.refusals = 0
         self.waiting_answer = False
@@ -671,6 +687,10 @@ class Pilot(object):
     def _finish(self, task: Task, ok: bool, summary: str, state: str):
         ms = round((time.monotonic() - task.t0) * 1000, 1)
         task.state = state
+        if ok and task.declined_what:
+            # finished another way: what was refused on the way is still said
+            summary = "%s (Declined and not done: %s.)" % (summary.rstrip() or "Done.",
+                                                          "; ".join(one_line(d, 80) for d in task.declined_what[:3]))
         with self._cv:
             # detach first so an utterance arriving right after task_done starts a new task
             if self.task is task:
@@ -679,7 +699,7 @@ class Pilot(object):
             self._last_task_end = time.monotonic()
         self.emit("task_done", task=task, ok=ok, summary=summary, steps=task.steps, ms=ms,
                   first_action_ms=task.first_action_ms, ack_ms=task.ack_ms,
-                  overhead_ms_per_cycle=_median(task.overhead_ms))
+                  overhead_ms_per_cycle=_median(task.overhead_ms), declined=list(task.declined_what))
         self.journal.index({"id": task.id, "state": state, "ok": ok, "steps": task.steps,
                             "ended": round(time.time(), 3), "ms": ms, "summary": summary})
         self._caption(summary or ("Done." if ok else "Stopped."), "assistant", 6000, task=task)
@@ -1154,6 +1174,10 @@ class Pilot(object):
                             pending[0:0] = steps
                             allowance += max(0, len(steps) - 1)   # a goto counts as one command
                             continue
+                        if raw.get("do") in ("open", "activate") and not raw.get("_of"):
+                            meant = self._open_what_is_meant(task, cur_box[0], raw)
+                            if meant is not None:
+                                raw = meant
                         plan_ms = (time.monotonic() - t_last) * 1000
                         r = self._act(task, ob, raw, batch, guard, epoch_box, plan_ms,
                                       ob.ms if batch == 0 else 0.0, cur_box)
@@ -1201,8 +1225,10 @@ class Pilot(object):
             self._call = None
         if (raw_seen or top_obj is not None) and not instant:
             task.model_failures = 0
-            self.journal.write(task.id, "model_reply", {**call.stats(), "say": say,
-                                                        "actions": len(raw_seen)})
+            self.journal.write(task.id, "model_reply", {
+                **call.stats(), "say": say, "actions": len(raw_seen),
+                "cmds": [json.dumps({k: v for k, v in r.items() if k != "text"}, sort_keys=True)[:160]
+                         for r in raw_seen[:12] if isinstance(r, dict)]})
             if isinstance(say, str) and say.strip():
                 # What it read or decided is gone once the window changes,
                 # unless its own words come back to it.
@@ -1381,7 +1407,8 @@ class Pilot(object):
             if same:
                 task.notes.append('%s was not run: %d elements are named "%s": %s. Use the number of the one you mean.'
                                   % (what, len(same), name,
-                                     ", ".join("%d %s" % (x.idx, short_role(x.role)) for x in same[:6])))
+                                     ", ".join('%d %s "%s"' % (x.idx, short_role(x.role), one_line(x.label, 60))
+                                               for x in same[:6])))
             else:
                 task.notes.append('%s was not run: nothing on the screen is named "%s". Use a name or a number '
                                   "from the element list; for something not shown, find or key cmd+space." % (what, name))
@@ -1393,6 +1420,58 @@ class Pilot(object):
         out = {k: v for k, v in raw.items() if k not in ("name", "role", "num")}
         out["target"] = c.idx
         return out, cur
+
+    def _open_what_is_meant(self, task: Task, cur: Observation, raw: Dict[str, Any]):
+        """`open "report.pdf"` and `activate "report.pdf"`: the planner named
+        a file or a window where the command takes an app. The same command
+        for what it meant, or None when the name is an app, an address or a
+        path (the command already handles those) or cannot be found. A file
+        on screen is opened the way a person would, by a double click on its
+        row; one in the folder the window shows is opened by its path; an
+        open window is brought forward through the app's Window menu."""
+        name = raw.get("app")
+        if not isinstance(name, str) or not name.strip():
+            return None
+        name = name.strip()
+        low = name.casefold()
+        if name.startswith(("/", "~")) or "://" in name or web_host(name) or bare_site(name):
+            return None
+        apps = {x.casefold() for x in installed_apps()}
+        if low in apps or low + ".app" in apps or (low.endswith(".app") and low[:-4] in apps):
+            return None
+        try:
+            running = self.deskd.call("apps", {}, timeout=1.0) or []
+        except DeskdError:
+            running = []
+        if isinstance(running, dict):
+            running = running.get("apps") or []
+        if any(isinstance(x, dict) and low in ((x.get("name") or "").casefold(), (x.get("bundle_id") or "").casefold())
+               for x in running):
+            return None
+        if raw.get("do") == "open":
+            c, _ = find_named(cur, name)
+            if c is not None and c.role in ROW_ROLES:
+                return {"do": "double_click", "target": c.idx, "_of": "open"}
+            here = one_line((cur.window or {}).get("document"), 1000)
+            if here.startswith("file://"):
+                here = urllib.parse.unquote(here[7:])
+            here = os.path.expanduser(here)
+            path = os.path.join(here, name) if here.startswith("/") and os.path.isdir(here) else ""
+            if path and os.path.exists(path) and os.path.dirname(os.path.normpath(path)) == os.path.normpath(here):
+                return {"do": "open", "app": path, "_of": "open"}
+        pid = (cur.app or {}).get("pid")
+        if pid:
+            try:
+                listing = self.deskd.call("menus", {"pid": pid, "max_items": 2000, "max_ms": 800}, timeout=3.0) or {}
+            except DeskdError:
+                listing = {}
+            want = _norm_title(name)
+            hits = [p for p, _ in menu_names._leaves(listing.get("menus") or [])
+                    if len(p) == 2 and p[0] == "Window" and
+                    (_norm_title(p[1]) == want or _norm_title(p[1]).startswith(want + " "))]
+            if len(hits) == 1:
+                return {"do": "menu", "path": list(hits[0]), "_of": raw["do"]}
+        return None
 
     def _by_sight(self, task: Task, cur: Observation, name: str, epoch_box: List[int]):
         """Where the thing called `name` is, by asking the local screen model
@@ -1853,6 +1932,8 @@ class Pilot(object):
             host = web_host(a.app or "")
             if host and not host_was_asked_for(host, self._asked_text(task)) and not bare_site(a.app or ""):
                 v.raise_to("medium", "opens a web address nobody asked for")
+        if terminal_unasked(a, cur, self._asked_text(task)):
+            v.raise_to("high", "types into a terminal nobody asked for")
         if self._all_selected and (bare_type or (a.do == "key" and canon_combo(a.combo or "") in REPLACE_KEYS)):
             v.raise_to("medium", "replaces everything that is selected")
         cf = cur.focused()
@@ -1907,6 +1988,15 @@ class Pilot(object):
                               "Do not choose it again: use a keyboard shortcut, a menu, or type a "
                               "path instead." % (desc, again))
         # review
+        if v.tier in ("medium", "high") and desc in task.declined_what:
+            # the person already said no to exactly this: it is not put to them again
+            self.emit("step", n=task.steps + 1, action=pub, target=target, risk=v.tier, ok=False,
+                      error="declined (already)", ms=_ms(observe_ms, plan_ms, t_ground, 0, 0), via=g.via)
+            self._finish(task, False, "Not done: %s was declined." % (a.summary or desc), "interrupted")
+            return "end"
+        if v.tier == "medium" and task.declined:
+            # once the person has said no in a task, nothing risky in it runs on a countdown
+            v.raise_to("high", "a step was declined earlier in this task")
         if v.tier in ("medium", "high"):
             allowed, via = self._review_action(task, a_run, g, v, cur, risk_cand)
             if not allowed:
@@ -1929,8 +2019,19 @@ class Pilot(object):
                     superseded = via == "superseded" and (self._inbox or self.stopped)
                 if superseded:
                     return "abandon"
-                self._finish(task, False, "Not done: %s was declined." % (a.summary or desc), "interrupted")
-                return "end"
+                task.declined += 1
+                task.declined_what.append(desc)
+                if task.declined >= max(1, self.cfg.max_declines):
+                    self._finish(task, False, "Not done: %s was declined." % (a.summary or desc), "interrupted")
+                    return "end"
+                # "No, not that": the action is not done and must not be asked
+                # for again; the goal may still be reachable another way.
+                task.notes.append("%s %s and was not done. Do not propose it or anything like it again. If the "
+                                  "goal can be reached another way, do that; if not, say what could not be done "
+                                  "with done." % (desc, "got no answer from the person" if via == "timeout" else
+                                                  "was declined by the person"))
+                self.journal.write(task.id, "declined", {"action": desc, "n": task.declined})
+                return "stop"
             # input during the review belonged to the person answering it
             with self._cv:
                 epoch_box[0] = self.epoch

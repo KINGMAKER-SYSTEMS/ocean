@@ -134,10 +134,29 @@ These hold no matter what a client asks. A client cannot switch them off.
   `{snapshot_id, app: {name, bundle_id, pid}, window: {title, frame,
   document?} | null, elements: [{id, parent, role, subrole, title, value,
   description, placeholder, frame: [x,y,w,h], enabled, focused, selected,
-  selection?, actions: [..], secure, path?, keyboard_field?}], truncated, ms, timed_out?, unresponsive?,
+  selection?, actions: [..], secure, path?, keyboard_field?, styles?,
+  styles_more?}], truncated, ms, timed_out?, unresponsive?,
   blocked_in?, blocked_ms?, system_prompt: {owner} | null}`. `selection` is the
   text selected in the focused text field or text area (first 200
   characters), never for a secure field; absent when nothing is selected.
+  - Text formatting. An `AXTextArea` with a non-empty, non-secure value
+    carries `styles`: the runs of its text that are not plain, read with
+    `AXAttributedStringForRange` over at most the first 6000 UTF-16 units.
+    Each run is `{at, text, bold?, italic?, underline?, strike?, size?}`:
+    `at` is the UTF-16 offset of its first character, `text` is the run with
+    inner newlines kept and blanks at either end left out (cut to 160
+    characters, ending in `…` when cut), and only true flags appear. Bold
+    and italic come from the font name (Bold, Semibold, Demibold, Heavy,
+    Black; Italic, Oblique). `size` (points) appears only when it differs
+    by 1 pt or more from the body size, the size covering the most
+    characters. Plain means none of these. Neighbouring runs of one style
+    are merged, also across a gap of whitespace; whitespace-only runs are
+    dropped. At most 40 runs; `styles_more: true` when there were more.
+    An empty list when the app answered and all of the text is plain;
+    absent when the app does not answer. A
+    snapshot reads styles for at most 4 text areas and only while more than
+    500 ms of its budget is left; `ax_at` reads them for each text area in
+    its chain.
   - A panel that has the keyboard. Some panels (the system search panel is
     one) take the keyboard without becoming the frontmost application. With
     no `pid` and scope `focused_window` or `frontmost_app`, the helper asks

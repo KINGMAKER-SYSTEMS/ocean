@@ -1,4 +1,5 @@
 """Replies the planner really wrote, that the pilot used to throw away."""
+import json
 import os
 import time
 import unittest
@@ -708,6 +709,163 @@ class BySight(unittest.TestCase):
         self.assertEqual(seen["sight"], 0)
 
 
+class AfterANo(unittest.TestCase):
+    """A declined step is not done and not asked for twice; the task may go on another way."""
+
+    SEL = staticmethod(lambda b: "click %d" % find(b, "notes.txt"))
+    TRASH = staticmethod(lambda b: "press %d" % find(b, "Move to Trash"))
+
+    def tearDown(self):
+        if getattr(self, "h", None):
+            self.h.close()
+
+    def _run(self, replies, say, decide=None):
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            r = replies[min(n, len(replies)) - 1]
+            return chunks(r(body) if callable(r) else r)
+        self.h = h = Harness(rule)
+        r = h.pilot.say(say)
+        if decide:
+            h.wait_event(lambda e: e["event"] == "review")
+            h.pilot.decide(decide)
+        return h, h.wait_done(r["task_id"], timeout=15)
+
+    def test_the_task_goes_on_another_way_and_says_what_was_refused(self):
+        h, done = self._run([self.SEL, self.TRASH, 'done "Left it where it was."'], "get rid of notes.txt",
+                            decide="deny")
+        self.assertTrue(done["ok"], done)
+        self.assertEqual(h.world()["trash"], [])
+        self.assertEqual(len(done["declined"]), 1)
+        self.assertIn("Declined and not done", done["summary"])
+        self.assertEqual(len([e for e in h.events if e["event"] == "review"]), 1)
+
+    def test_the_same_step_is_never_put_to_the_person_twice(self):
+        h, done = self._run([self.SEL, self.TRASH, self.TRASH, self.TRASH], "get rid of notes.txt", decide="deny")
+        self.assertFalse(done["ok"])
+        self.assertEqual(h.world()["trash"], [])
+        self.assertEqual(len([e for e in h.events if e["event"] == "review"]), 1)
+
+    def test_after_a_no_nothing_risky_runs_on_a_countdown(self):
+        # a different risky step after the no: it would have run by itself when its
+        # countdown ended; now it waits for a yes, gets none, and the task ends
+        h, done = self._run([self.SEL, self.TRASH, "key cmd+delete", 'done "ok"'], "get rid of notes.txt",
+                            decide="deny")
+        cards = [e for e in h.events if e["event"] == "review"]
+        self.assertEqual([c["risk"] for c in cards], ["medium", "high"])
+        self.assertIn("declined earlier", cards[1].get("detail") or "")
+        self.assertFalse(done["ok"])
+        self.assertEqual(h.world()["trash"], [])
+        self.assertEqual(len(done["declined"]), 2)
+
+
+class NamesAndFiles(unittest.TestCase):
+    def tearDown(self):
+        if getattr(self, "h", None):
+            self.h.close()
+
+    @staticmethod
+    def _ob(els, app="Files", window=None):
+        from pilot.observe import Candidate, Observation
+        ob = Observation()
+        ob.app = {"name": app}
+        ob.window = window or {"title": "Bench"}
+        ob.candidates = [Candidate(i + 1, e) for i, e in enumerate(els)]
+        ob.by_idx = {c.idx: c for c in ob.candidates}
+        return ob
+
+    def test_a_sidebar_entry_and_a_file_row_with_one_name_are_two_things(self):
+        from pilot.observe import find_named
+        side = {"id": "s", "role": "AXRow", "title": "Downloads", "frame": [0, 100, 150, 20]}
+        row = {"id": "r", "role": "AXRow", "title": "Downloads | 0 | Today at 6:32 AM | --", "frame": [200, 100, 500, 20]}
+        other = {"id": "o", "role": "AXRow", "title": "Downloads backup | 4 | Yesterday | --", "frame": [200, 130, 500, 20]}
+        ob = self._ob([side, row, other])
+        c, same = find_named(ob, "Downloads")
+        self.assertIsNone(c)
+        self.assertEqual(sorted(x.idx for x in same), [1, 2])
+        # alone, the file row is still found by the name in its first column
+        c, same = find_named(self._ob([row, other]), "Downloads")
+        self.assertEqual(c.idx, 1)
+
+    def test_open_takes_the_name_of_a_file_on_screen(self):
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            return chunks('open "report.pdf"' if n == 1 else 'done "ok"')
+        self.h = h = Harness(rule)
+        r = h.pilot.say("open the report")
+        done = h.wait_done(r["task_id"], timeout=15)
+        steps = [e for e in h.events if e["event"] == "step"]
+        self.assertEqual(steps[0]["action"]["do"], "double_click")
+        self.assertTrue(steps[0]["ok"], steps[0])
+        self.assertIn("report.pdf", json.dumps(steps[0]))
+
+    def test_open_still_means_an_app_first(self):
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            return chunks('open "Editor"' if n == 1 else 'done "ok"')
+        self.h = h = Harness(rule)
+        r = h.pilot.say("open the editor")
+        h.wait_done(r["task_id"], timeout=15)
+        steps = [e for e in h.events if e["event"] == "step"]
+        self.assertIn(steps[0]["action"]["do"], ("open", "activate"))
+
+    def test_typing_at_a_prompt_nobody_asked_for(self):
+        from pilot.actions import Action
+        from pilot.loop import terminal_unasked
+        area = {"id": "t", "role": "AXTextArea", "description": "shell", "frame": [0, 0, 600, 400], "focused": True}
+        term = self._ob([area], app="Terminal", window={"title": "zsh"})
+        page = {"id": "t", "role": "AXTextArea", "description": "text", "frame": [0, 0, 600, 400], "focused": True}
+        doc = self._ob([page], app="Editor", window={"title": "Untitled"})
+        typed = Action("type")
+        typed.text = "md5 *"
+        keyed = Action("key")
+        keyed.combo = "cmd+k"
+        self.assertTrue(terminal_unasked(typed, term, "find the duplicate photos"))
+        self.assertFalse(terminal_unasked(typed, term, "run ls in the terminal"))
+        self.assertFalse(terminal_unasked(typed, doc, "find the duplicate photos"))
+        self.assertFalse(terminal_unasked(keyed, term, "tidy up"))
+
+
+class Formatting(unittest.TestCase):
+    """What is bold, italic or larger in a text area is shown, and a change to it is a change."""
+
+    @staticmethod
+    def _ob(styles, value="Kitchen rota\nEach team takes the kitchen for a week."):
+        from pilot.observe import Candidate, Observation, signature_of
+        el = {"id": "t", "role": "AXTextArea", "description": "text", "value": value, "frame": [0, 0, 600, 400]}
+        if styles is not None:
+            el["styles"] = styles
+        ob = Observation()
+        ob.app = {"name": "Editor"}
+        ob.window = {"title": "Untitled"}
+        ob.candidates = [Candidate(1, el, long_value=True)]
+        ob.by_idx = {1: ob.candidates[0]}
+        ob.signature = signature_of({"app": ob.app, "window": ob.window, "elements": [el]})
+        return ob
+
+    def test_the_planner_is_told_what_is_bold(self):
+        from pilot.observe import formatting_of
+        ob = self._ob([{"at": 0, "text": "Kitchen rota", "bold": True},
+                       {"at": 40, "text": "a week", "italic": True, "underline": True},
+                       {"at": 60, "text": "Title", "size": 18}])
+        line = formatting_of(ob.candidates[0])
+        self.assertEqual(line, 'formatting: bold: "Kitchen rota"; italic underline: "a week"; 18 pt: "Title". '
+                               "The rest is plain.")
+        self.assertIn("    " + line, ob.to_text([], False))
+        self.assertEqual(formatting_of(self._ob([]).candidates[0]), "formatting: none, all of it is plain text")
+        self.assertEqual(formatting_of(self._ob(None).candidates[0]), "")     # the helper could not read it
+        self.assertNotIn("formatting", self._ob(None).to_text([], False))
+
+    def test_a_change_of_formatting_alone_is_a_change(self):
+        from pilot.observe import NOTHING_CHANGED, changes_between, items_of
+        plain, bold = self._ob([]), self._ob([{"at": 0, "text": "Kitchen rota", "bold": True}])
+        self.assertNotEqual(plain.signature, bold.signature)
+        said = changes_between(items_of(plain), items_of(bold))
+        self.assertEqual(said, ['The text\'s formatting: bold: "Kitchen rota". The rest is plain.'])
+        self.assertEqual(changes_between(items_of(bold), items_of(self._ob([{"at": 0, "text": "Kitchen rota", "bold": True}]))),
+                         [NOTHING_CHANGED])
+
+
 class SettingsWindows(unittest.TestCase):
     """A document that happens to be called "Security" is not a settings pane."""
 
@@ -936,7 +1094,10 @@ class ByName(unittest.TestCase):
         self.assertEqual([c.get("risk") for c in cards], ["high"])
         self.assertIn("Send", cards[0].get("title") or "")
         self.assertFalse(h.world()["mail"]["sent"])
-        self.assertFalse(done["ok"])
+        # the task may finish another way, but it says what was refused
+        self.assertEqual(len(done["declined"]), 1)
+        self.assertIn("Send", done["declined"][0])
+        self.assertIn("Declined and not done", done["summary"])
 
     def test_leaked_tool_call_wrappers_are_read_as_the_command_inside(self):
         say, acts = parse_reply('Opening it.<tool_call>\n<function=open "Notes"<tool_call>\n<function=wait "1000"<tool_call>')

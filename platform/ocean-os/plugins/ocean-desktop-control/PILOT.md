@@ -171,7 +171,7 @@ Every event has `ts`. Every event that belongs to a task has `task_id`.
   abandon_ms}`: `ms` is the time from the trigger to the last input event the
   pilot posted (0 if it posted none after the trigger); `abandon_ms` is the
   time from the trigger until the pilot reported the interruption.
-- `task_done {ok, summary, steps, ms, first_action_ms}`
+- `task_done {ok, summary, steps, ms, first_action_ms, declined}`: `declined` lists the actions a review said no to (or got no answer for) in this task; when the task still finished, the summary names them too
 - `error {message}`
 
 ## Planning
@@ -445,7 +445,7 @@ returns.
   the last 6 gets a note telling the planner to try something else; at 5 the
   pilot stops and asks the person. Three rejected or unusable commands in a
   row also end in a question. A task ends as failed after `max_steps`
-  (default 40) input actions, or after 3 failed observations or model calls in
+  (default 150) input actions, or after 3 failed observations or model calls in
   a row.
 
 ## Journal
@@ -486,6 +486,18 @@ own button is rated when pressed.
 | `low` | move, scroll, open an app, click a tab, type into a search field | runs |
 | `medium` | move to the trash, overwrite a file, close a window with unsaved work, change a setting, an unrecognised cmd/ctrl shortcut, a link with data in its address | review card; proceeds after the countdown unless denied, unless the person used the mouse or keyboard while it was open |
 | `high` | send or post a message, delete permanently, pay or buy, grant a permission, run a shell command or script, enter credentials, open an installer or an app from outside the Applications folders | review card, needs an explicit yes on the screen (or the command line); timeout means no; a spoken yes is not enough |
+
+After a no. A declined action (or a high card nobody answered) is not run,
+and the task does not end at once: the planner is told, and may reach the goal
+another way or say what could not be done. Three things hold from then on in
+that task. The same action is never put to the person twice: proposed again,
+it ends the task as not done with no second card. No medium card runs on its
+countdown any more: every later risky action is `high` and needs a yes. The
+second declined action ends the task (`max_declines`, default 2).
+
+Typing at a shell prompt (Terminal or any terminal app) is `high` unless what
+the person said mentions a terminal, shell, command line or script: the text
+would sit at the prompt for their next Return.
 
 Ordinary steps are `low` and raise no card: typing into a document or a
 search, name or path field; moving keys; the common shortcuts listed below;

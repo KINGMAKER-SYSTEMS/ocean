@@ -4,6 +4,8 @@ The candidate list is general: it is built from whatever the Accessibility tree
 reports, with no knowledge of particular apps."""
 
 import hashlib
+import collections
+import json
 import re
 import time
 import unicodedata
@@ -99,7 +101,7 @@ def _clip(s: str, n: int = LABEL_MAX) -> str:
 class Candidate(object):
     __slots__ = ("idx", "id", "role", "subrole", "label", "value", "enabled", "focused",
                  "selected", "secure", "frame", "center", "actions", "long_value", "in_dialog", "path",
-                 "selection", "keyboard")
+                 "selection", "keyboard", "styles", "styles_more")
 
     def __init__(self, idx, el, label=None, long_value=False):
         self.idx = idx
@@ -117,6 +119,11 @@ class Candidate(object):
         self.keyboard = bool(el.get("keyboard_field"))
         sel = el.get("selection")
         self.selection = one_line(sel, 200) if isinstance(sel, str) and sel and not is_secure(el) else None
+        # the text runs that are not plain (bold, italic, underlined, another
+        # size), when the helper could read them: [] means it read all plain text
+        st = el.get("styles")
+        self.styles = [r for r in st if isinstance(r, dict)][:40] if isinstance(st, list) and not is_secure(el) else None
+        self.styles_more = bool(el.get("styles_more"))
         self.selected = bool(el.get("selected"))
         self.secure = is_secure(el)
         f = el.get("frame") or [0, 0, 0, 0]
@@ -427,6 +434,9 @@ class Observation(object):
                 nx, ny = fr.to_norm(c.center[0], c.center[1])
                 s += " @%d,%d" % (nx, ny)
             lines.append(s)
+            fmt = formatting_of(c)
+            if fmt:
+                lines.append("    " + fmt)
         if not self.candidates:
             lines.append("  (no accessible elements; use the screenshot)" if self.image_b64
                          else "  (no accessible elements)")
@@ -575,7 +585,11 @@ def find_named(ob: "Observation", name: str, role: Optional[str] = None
     for c in ob.candidates:
         lab = _norm_name(c.label)
         val = _norm_name(c.value) if isinstance(c.value, str) and not c.secure else ""
-        if lab == want:
+        # a list row is labelled with all its columns ("Reports | 3 items | Today"):
+        # its name is the first one, so a sidebar entry and a file row both
+        # called Reports are two things with that name, not one exact match
+        first = _norm_name(c.label.split(" | ", 1)[0]) if c.role in ROW_ROLES and " | " in (c.label or "") else ""
+        if lab == want or (first and first == want):
             tiers[0].append(c)
         elif not lab and val == want:
             tiers[1].append(c)
@@ -603,12 +617,38 @@ def _inside(pt: Tuple[float, float], fr: List[float]) -> bool:
     return fr[0] <= pt[0] <= fr[0] + fr[2] and fr[1] <= pt[1] <= fr[1] + fr[3]
 
 
+def formatting_of(c: "Candidate") -> str:
+    """One line on how a text area's text is formatted, from the styled runs
+    the helper read: what is bold, italic, underlined, struck through or in
+    another size. "" when the helper did not read them."""
+    if c.styles is None:
+        return ""
+    if not c.styles:
+        return "formatting: none, all of it is plain text"
+    kinds = collections.OrderedDict()   # type: Dict[str, List[str]]
+    for r in c.styles:
+        k = [w for w in ("bold", "italic", "underline", "strike") if r.get(w)]
+        if isinstance(r.get("size"), (int, float)) and not isinstance(r.get("size"), bool):
+            k.append("%g pt" % r["size"])
+        text = one_line(r.get("text"), 60)
+        if k and text:
+            kinds.setdefault(" ".join(k), []).append(text)
+    parts = []
+    for k, texts in kinds.items():
+        more = len(texts) - 8
+        parts.append("%s: %s%s" % (k, ", ".join('"%s"' % t for t in texts[:8]), " and %d more" % more if more > 0 else ""))
+    if not parts:
+        return ""
+    return "formatting: %s%s. The rest is plain." % ("; ".join(parts), " (more further down)" if c.styles_more else "")
+
+
 def items_of(ob: "Observation") -> Dict[str, Any]:
     """What a look showed, kept so the next look can say what changed: the
     app, the window and every named element (with its value, if it has both
     a name and a value)."""
     names = {}   # type: Dict[Tuple[str, str], int]
     values = {}  # type: Dict[Tuple[str, str], Optional[str]]
+    formats = [formatting_of(c) for c in ob.candidates if c.styles is not None]
     for c in ob.candidates:
         text = c.label or c.value
         if not text:
@@ -618,7 +658,8 @@ def items_of(ob: "Observation") -> Dict[str, Any]:
         if c.label and c.value is not None and not c.secure:
             values[k] = None if k in values else _clip(c.value, 60)   # None: the name is not unique
     return {"app": ob.app.get("name"), "window": ob.window.get("title"), "names": names, "values": values,
-            "cut": bool(ob.truncated) or len(ob.candidates) >= CHANGES_CAP, "sig": ob.signature or None}
+            "cut": bool(ob.truncated) or len(ob.candidates) >= CHANGES_CAP, "sig": ob.signature or None,
+            "formats": formats}
 
 
 CHANGES_CAP = 400
@@ -658,6 +699,9 @@ def changes_between(prev: Optional[Dict[str, Any]], cur: Dict[str, Any], limit: 
             out.append("%s: %s%s." % (title, ", ".join(_name(k) for k in keys[:limit]), " and %d more" % more if more > 0 else ""))
     for k in changed[:limit]:
         out.append('%s now holds "%s" (it held "%s").' % (_name(k), cv[k], pv[k]))
+    pf, cf = prev.get("formats"), cur.get("formats")
+    if isinstance(pf, list) and isinstance(cf, list) and len(pf) == len(cf) == 1 and pf != cf and cf[0]:
+        out.append("The text's %s" % _clip(cf[0], 300))
     if not out and prev.get("sig") and prev.get("sig") == cur.get("sig"):
         # not one element, value, focus or selection differs: the step did nothing here
         return [NOTHING_CHANGED]
@@ -675,6 +719,9 @@ def signature_of(snapshot: Dict[str, Any]) -> str:
                                               el.get("focused"), el.get("enabled"),
                                               "" if is_secure(el) else (el.get("selection") or ""))
                   ).encode("utf-8", "replace"))
+        if isinstance(el.get("styles"), list) and not is_secure(el):
+            # bold applied to a selection changes no text: it is still a change
+            h.update(json.dumps(el["styles"], sort_keys=True, default=str).encode("utf-8", "replace"))
     return h.hexdigest()[:16]
 
 

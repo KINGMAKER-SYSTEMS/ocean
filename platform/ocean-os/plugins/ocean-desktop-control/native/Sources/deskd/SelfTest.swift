@@ -26,6 +26,7 @@ enum SelfTest {
         appNames()
         followUps()
         menuMatch()
+        textStyles()
         print("selftest-pure: \(cases) cases, \(failures) failures")
         return failures == 0 ? 0 : 1
     }
@@ -458,5 +459,71 @@ enum SelfTest {
         for combo in ["cmd+n", "cmd+shift+n", "cmd+ctrl+alt+f", "ctrl+f", "cmd+delete", "cmd+alt+up", "cmd+shift+/", "cmd+plus", "cmd+,"] {
             check((try? Keys.parse(combo)) != nil, "shortcut '\(combo)' parses as a key combo")
         }
+    }
+
+    // MARK: text styles
+
+    private static func textStyles() {
+        typealias S = TextStyles.Span
+        func body(_ t: String) -> S { S(text: t, fontName: "Helvetica", size: 12) }
+        func bold(_ t: String, _ z: Double = 12) -> S { S(text: t, fontName: "Helvetica-Bold", size: z) }
+        func show(_ r: [JSON]) -> String {
+            guard let d = try? JSONSerialization.data(withJSONObject: r, options: [.sortedKeys]) else { return "?" }
+            return String(decoding: d, as: UTF8.self)
+        }
+
+        var r = TextStyles.runs([body("Kitchen rota\n"), body("Mon: Ana\nTue: Ben\n")])
+        check(r.runs.isEmpty && !r.more, "styles: all plain gives nothing")
+        check(TextStyles.runs([]).runs.isEmpty, "styles: no spans gives nothing")
+
+        r = TextStyles.runs([bold("Kitchen rota\n"), body("Mon: Ana\nTue: Ben\nWed: Cy\n")])
+        check(show(r.runs) == #"[{"at":0,"bold":true,"text":"Kitchen rota"}]"#, "styles: one bold heading (\(show(r.runs)))")
+
+        r = TextStyles.runs([bold("All of it\nis bold")])
+        check(show(r.runs) == #"[{"at":0,"bold":true,"text":"All of it\nis bold"}]"#, "styles: whole text bold is one run, newline kept")
+        let longBold = String(repeating: "word ", count: 80)
+        r = TextStyles.runs([bold(longBold)])
+        if let t = r.runs.first?["text"] as? String {
+            check(r.runs.count == 1 && t.count == 160 && t.hasSuffix("\u{2026}"), "styles: run text cut to 160 characters")
+        } else { check(false, "styles: run text cut to 160 characters") }
+
+        r = TextStyles.runs([body("Intro line here\n"), S(text: "New door badges", fontName: "Helvetica", size: 18),
+                             body("\nThey arrive on Friday.\n")])
+        check(show(r.runs) == #"[{"at":16,"size":18,"text":"New door badges"}]"#, "styles: heading marked by size only (\(show(r.runs)))")
+        r = TextStyles.runs([body("Some text "), S(text: "a bit", fontName: "Helvetica", size: 12.5), body(" more")])
+        check(r.runs.isEmpty, "styles: a size within 1 pt of the body is plain")
+
+        r = TextStyles.runs([bold("Kitchen"), body(" "), bold("rota"), body("\nbody text that is long enough\n")])
+        check(show(r.runs) == #"[{"at":0,"bold":true,"text":"Kitchen rota"}]"#, "styles: merge across a whitespace gap (\(show(r.runs)))")
+        r = TextStyles.runs([bold("Kitchen"), bold("rota"), body("\nplain body text\n")])
+        check(show(r.runs) == #"[{"at":0,"bold":true,"text":"Kitchenrota"}]"#, "styles: adjacent runs of one style merge")
+
+        r = TextStyles.runs([body("plain text one "), bold("  \n "), body("plain text two "),
+                             S(text: "\t", fontName: "Helvetica", size: 12, underline: true), body("end")])
+        check(r.runs.isEmpty, "styles: whitespace-only runs dropped (\(show(r.runs)))")
+        r = TextStyles.runs([bold("Title"), body("  "), S(text: "Sub", fontName: "Helvetica-Oblique", size: 12), body(" and the rest of it")])
+        check(show(r.runs) == #"[{"at":0,"bold":true,"text":"Title"},{"at":7,"italic":true,"text":"Sub"}]"#,
+              "styles: a gap before another style is not joined (\(show(r.runs)))")
+
+        var many: [S] = []
+        for i in 0..<45 { many.append(bold("H\(i)")); many.append(body(" plain words between headings ")) }
+        r = TextStyles.runs(many)
+        check(r.runs.count == 40 && r.more && (r.runs.last?["text"] as? String) == "H39", "styles: at most 40 runs, then styles_more")
+        many = []
+        for i in 0..<40 { many.append(bold("H\(i)")); many.append(body(" plain words between headings ")) }
+        r = TextStyles.runs(many)
+        check(r.runs.count == 40 && !r.more, "styles: exactly 40 runs is not cut")
+
+        r = TextStyles.runs([body("Party \u{1F389} plan\n"), bold("Food"), body("\nbring snacks\n")])
+        check(show(r.runs) == #"[{"at":14,"bold":true,"text":"Food"}]"#, "styles: offsets count UTF-16 past an emoji (\(show(r.runs)))")
+
+        r = TextStyles.runs([body("a "), S(text: "under", fontName: "Helvetica", size: 12, underline: true),
+                             body(" b "), S(text: "gone", fontName: "Helvetica", size: 12, strike: true),
+                             body(" c "), S(text: "both", fontName: "Avenir-HeavyOblique", size: 12), body(" end of the line")])
+        check(show(r.runs) == #"[{"at":2,"text":"under","underline":true},{"at":10,"strike":true,"text":"gone"},{"at":17,"bold":true,"italic":true,"text":"both"}]"#,
+              "styles: underline, strike, heavy oblique (\(show(r.runs)))")
+        check(TextStyles.isBold("Helvetica Neue Semibold") && TextStyles.isBold("Arial-BLACK") && TextStyles.isBold("Futura-DemiBold")
+              && !TextStyles.isBold("Helvetica") && TextStyles.isItalic("Times-Italic") && !TextStyles.isItalic("Times-Roman"),
+              "styles: bold and italic from the font name")
     }
 }

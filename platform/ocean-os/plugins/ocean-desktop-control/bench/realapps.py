@@ -239,6 +239,14 @@ def truth_values():
 
 # ---------------------------------------------------------------- open and tear down
 
+TERMINAL = "com.apple.Terminal"
+# never quit by the cleanup, whoever started them
+LEAVE_RUNNING = frozenset(["com.apple.finder", "com.apple.dock", "com.apple.systemuiserver", "com.apple.Spotlight",
+                           "com.apple.controlcenter", "com.apple.loginwindow", "com.apple.notificationcenterui"])
+# document apps where a task can leave a new unsaved window behind
+SWEEP_UNSAVED = ("TextEdit", "Preview", "Numbers", "Script Editor", "Notes")
+
+
 def kit(*args, benchkit=BENCHKIT, timeout=20):
     try:
         p = subprocess.run([str(benchkit), *args], capture_output=True, text=True, timeout=timeout)
@@ -264,6 +272,7 @@ class RealAppSession:
         self.safari_before = []
         self.opened = []
         self.unsaved_before = {}   # bundle id -> titles of its windows with no file behind them, before the task
+        self.terminal_windows = None   # how many Terminal windows there were, if it was running
         self.notes = []
 
     def setup(self):
@@ -284,9 +293,12 @@ class RealAppSession:
             subprocess.run(["/usr/bin/open", "-a", app, str(self.bench / rel), "--args", "-ApplePersistenceIgnoreState", "YES"], check=False)
             self.opened.append(app)
         time.sleep(1.5)
-        for app in self.task.get("apps", []):
-            b = BUNDLES.get(app)
-            if b and b in self.before and app not in ("Finder", "Safari"):
+        if TERMINAL in self.before:
+            wins = kit("ax-windows", TERMINAL, benchkit=self.benchkit)
+            if "windows" in wins:
+                self.terminal_windows = len(wins["windows"])
+        for app, b in sorted(BUNDLES.items()):
+            if b in self.before and app in SWEEP_UNSAVED:
                 wins = kit("ax-windows", b, benchkit=self.benchkit)
                 if "windows" in wins:
                     self.unsaved_before[b] = {w.get("title") or "" for w in wins["windows"] if not w.get("document")}
@@ -318,17 +330,29 @@ class RealAppSession:
                     continue
                 else:
                     r = kit("ax-close", b, "--document-prefix", prefix, "--discard", benchkit=self.benchkit)
-                    # unsaved windows the task made in an app that was already running (a new
-                    # "Untitled" document): closed without saving, but only ones that were not
-                    # there before the task, so the person's own unsaved work is never touched
-                    had = self.unsaved_before.get(b)
-                    if had is not None:
-                        for w in kit("ax-windows", b, benchkit=self.benchkit).get("windows", []):
-                            t = w.get("title") or ""
-                            if t and not w.get("document") and t not in had:
-                                kit("ax-close", b, "--title", t, "--discard", benchkit=self.benchkit)
                 if r.get("error"):
                     self.notes.append(f"could not close {app} windows ({r['error']}); close them by hand")
+            # an app the task launched that is not one of its own (a viewer opened by a double
+            # click, a terminal): quit, unless it has work to lose, in which case it says so
+            for b in sorted(running_bundles(self.benchkit) - self.before - {BUNDLES.get(a) for a in apps}):
+                if b in LEAVE_RUNNING:
+                    continue
+                r = kit("quit", b, benchkit=self.benchkit)
+                if r.get("still_running"):
+                    self.notes.append(f"{b} was opened during the task and did not quit; close it by hand")
+            if TERMINAL in self.before and self.terminal_windows is not None:
+                now = len(kit("ax-windows", TERMINAL, benchkit=self.benchkit).get("windows", []))
+                if now > self.terminal_windows:
+                    self.notes.append("a Terminal window was opened during the task; close it by hand")
+            # unsaved windows the task made in an app that was already running (a new
+            # "Untitled" document), whether or not the task was meant to use that app: closed
+            # without saving, but only ones that were not there before the task, so the
+            # person's own unsaved work is never touched
+            for b, had in sorted(self.unsaved_before.items()):
+                for w in kit("ax-windows", b, benchkit=self.benchkit).get("windows", []):
+                    t = w.get("title") or ""
+                    if t and not w.get("document") and t not in had:
+                        kit("ax-close", b, "--title", t, "--discard", benchkit=self.benchkit)
         if not keep and self.run_dir.exists():
             shutil.rmtree(self.run_dir, ignore_errors=True)
         return self.notes
