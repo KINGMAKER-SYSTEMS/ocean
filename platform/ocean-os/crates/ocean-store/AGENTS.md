@@ -73,8 +73,10 @@ participant retirement. One database file (`rooms.db`), one owning crate.
   checks are unit-tested without a database: exact (not prefix, superstring or
   case-folded) `authorized_agent_member_ids` membership including empty-list
   denial, and `effective_status` treating `expires_at == now` as Revoked while
-  terminal Revoked survives a future expiry. Verify with
-  `cargo test --locked -p ocean-store --lib room_resources`.
+  terminal Revoked survives a future expiry. In-memory tests call the grant
+  loader and profile reference validator directly for stored, live, unknown,
+  and revoked grants and for empty references. Verify with
+  `cargo test --locked -p ocean-store --lib room_resources::tests`.
 - `src/room_retirement.rs` owns `room_participant_aliases` and immutable
   `room_retirement_decisions`; aliases preserve frozen historical bindings.
 - `src/room_mail_drafts.rs` owns immutable draft versions, decisions and mail

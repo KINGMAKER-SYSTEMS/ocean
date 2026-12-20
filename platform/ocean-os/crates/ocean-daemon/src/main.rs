@@ -218,6 +218,8 @@ mod turn_continuation;
 /// Ephemeral OpenAI Realtime client-secret mint (voice phases 2/3) — the
 /// pure pieces behind `POST /v1/voice/realtime/client-secret`.
 mod voice_realtime;
+/// Experimental Codex app-server realtime client.
+mod voice_realtime_codex;
 /// xAI STT + TTS endpoints (voice phase 4) — the daemon holds the xAI key
 /// so the surface proxy never needs it.
 mod voice_speech;
@@ -8445,6 +8447,14 @@ async fn agent_sessions(
             let (active_turn, active_state) = active_request_for_session(&requests, s.id)
                 .map(|(id, state)| (Some(id), Some(state)))
                 .unwrap_or((None, None));
+            let grouping = ocean_core::classify_session(
+                s.client_type.as_deref(),
+                s.user_messages.unwrap_or(0),
+                s.cwd
+                    .as_deref()
+                    .or(s.workspace_root.as_deref())
+                    .unwrap_or_default(),
+            );
             AgentSessionSummary {
                 id: sdk_sid(s.id),
                 title: s.title,
@@ -8465,6 +8475,9 @@ async fn agent_sessions(
                         id: p.id.to_string(),
                         name: p.name.clone(),
                     }),
+                client_type: s.client_type.clone(),
+                session_kind: Some(grouping.kind.as_str().to_string()),
+                session_group: grouping.sub_group,
             }
         })
         .collect();
@@ -9589,7 +9602,10 @@ async fn voice_stt(
         Ok(text) => (StatusCode::OK, Json(json!({ "text": text }))),
         Err(err) => {
             tracing::warn!(error = %err, "stt upstream failed");
-            (StatusCode::BAD_GATEWAY, Json(json!({ "error": err })))
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": err.to_string() })),
+            )
         }
     }
 }

@@ -804,4 +804,34 @@ mod tests {
             "surface-operator"
         );
     }
+
+    #[test]
+    fn inspect_room_identity_reports_missing_open_and_closed_rooms() {
+        let mut s = SqliteRoomStore::open_in_memory().unwrap();
+        // A key nothing ever wrote to answers Ok(None).
+        let missing = RoomKey::new("missing");
+        assert_eq!(s.inspect_room_identity(&missing).unwrap(), None);
+        // An open room reports the identity `create` recorded, `closed: false`.
+        let key = RoomKey::new("campaigns");
+        s.create(key.clone(), "Campaigns", None, Utc::now())
+            .unwrap();
+        assert_eq!(
+            s.inspect_room_identity(&key).unwrap(),
+            Some(RoomIdentityInspection {
+                room_id: "campaigns".into(),
+                name: "Campaigns".into(),
+                closed: false,
+            })
+        );
+        // Closing the room flips only `closed`; identity fields survive.
+        s.close(&key).unwrap();
+        assert_eq!(
+            s.inspect_room_identity(&key).unwrap(),
+            Some(RoomIdentityInspection {
+                room_id: "campaigns".into(),
+                name: "Campaigns".into(),
+                closed: true,
+            })
+        );
+    }
 }
