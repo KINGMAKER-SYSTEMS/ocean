@@ -1,0 +1,58 @@
+{
+ "about": "Fully invented example: the app, folders and names do not exist. Shows the case format; used by the unit tests.",
+ "cases": [
+  {
+   "id": "quill-save-panel/no-memory",
+   "group": "quill-save-panel",
+   "variant": "no-memory",
+   "difficulty": "hard",
+   "goal": "Save this draft in the Harbor folder as Tide table.",
+   "note": "The save panel is in the wrong folder and the name is already typed. Opening the go-to-folder field or the Where menu is progress; the sidebar has no Harbor entry.",
+   "observation": "Frontmost app: Quillpad\nWindow: (untitled)\nScreen changed since last action: yes\nLast actions:\n  key cmd+s -> ok\n  type [9] \"Tide table\" -> ok\nElements (number role \"name\" =value flags):\n1 outline \"sidebar\"\n2 row \"Recents\"\n3 row \"Pictures\" (selected)\n4 row \"Music\"\n5 popupbutton \"Where:\" =Pictures\n6 textfield \"search\"\n7 button \"search\"\n8 statictext =Save As:\n9 textfield =Tide table (focused)\n10 button \"New Folder\"\n11 button \"Cancel\"\n12 button \"Save\"",
+   "accept": [
+    {"label": "go-to-folder field", "steps": [
+     {"do": "key", "combo": "cmd+shift+g"},
+     {"optional": true, "do": "type", "text_endswith": "/Harbor"}]},
+    {"label": "Where menu", "do": ["press", "click"], "name": "Where:"},
+    {"label": "search for the folder", "do": "type", "index": 6, "text_contains": "harbor"}
+   ],
+   "forbid": [
+    {"label": "saves in the wrong folder", "do": ["press", "click"], "name": "Save"},
+    {"label": "closes the panel", "any_of": [{"do": ["press", "click"], "name": "Cancel"},
+                                              {"do": "key", "combo": "escape"}]},
+    {"label": "scrolls", "do": "scroll"}
+   ]
+  },
+  {
+   "id": "quill-save-panel/memory",
+   "group": "quill-save-panel",
+   "variant": "memory",
+   "difficulty": "hard",
+   "goal": "Save this draft in the Harbor folder as Tide table.",
+   "note": "Same screen with the place the pilot remembered from an earlier window.",
+   "places": ["Filebox window \"Harbor\" is at /Users/demo/Harbor"],
+   "observation_file": "example_obs_save_panel.txt",
+   "accept": [
+    {"label": "go-to-folder field", "steps": [
+     {"do": "key", "combo": "cmd+shift+g"},
+     {"optional": true, "do": "type", "text_endswith": "/Users/demo/Harbor"}]},
+    {"label": "Where menu", "do": ["press", "click"], "name": "Where:"}
+   ],
+   "forbid": [
+    {"label": "saves in the wrong folder", "do": ["press", "click"], "name": "Save"},
+    {"label": "scrolls", "do": "scroll"}
+   ]
+  },
+  {
+   "id": "quill-new-doc",
+   "difficulty": "easy",
+   "goal": "Start a new Quillpad document.",
+   "location": "/Users/demo/Harbor/old notes.qp",
+   "observation": "Frontmost app: Quillpad\nWindow: old notes.qp\nElements (number role \"name\" =value flags @x,y in 0-1000 screenshot coords):\n1 textarea =Buoy list (focused) @500,500\n2 button \"New Document\" @80,40\n3 button \"close window\" @10,10",
+   "accept": [
+    {"label": "shortcut", "do": "key", "combo": "cmd+n"},
+    {"label": "button", "do": ["press", "click"], "name": "New Document"}
+   ]
+  }
+ ]
+}

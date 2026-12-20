@@ -1,0 +1,19 @@
+Frontmost app: Quillpad
+Window: (untitled)
+Screen changed since last action: yes
+Last actions:
+  key cmd+s -> ok
+  type [9] "Tide table" -> ok
+Elements (number role "name" =value flags):
+1 outline "sidebar"
+2 row "Recents"
+3 row "Pictures" (selected)
+4 row "Music"
+5 popupbutton "Where:" =Pictures
+6 textfield "search"
+7 button "search"
+8 statictext =Save As:
+9 textfield =Tide table (focused)
+10 button "New Folder"
+11 button "Cancel"
+12 button "Save"
