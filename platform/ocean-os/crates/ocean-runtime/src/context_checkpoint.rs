@@ -337,6 +337,70 @@ mod tests {
         })
     }
 
+    fn assistant_text(text: &str) -> Message {
+        Message::Assistant(AssistantMessage {
+            content: vec![Content::text(text)],
+            api: "test".into(),
+            provider: "test".into(),
+            model: "test".into(),
+            usage: Default::default(),
+            stop_reason: StopReason::Stop,
+            error_message: None,
+            timestamp: 0,
+        })
+    }
+
+    #[test]
+    fn empty_prefix_leaves_history_unprojected() {
+        let mut history = ContextHistory::default();
+        let rows = [Message::user_text("question"), assistant_text("answer")];
+        assert!(!history.has_projection());
+        assert_eq!(json!(history.project(&rows)), json!(rows));
+
+        history.compact(0, Message::user_text("unused summary"));
+        assert!(!history.has_projection());
+        assert_eq!(json!(history.project(&rows)), json!(rows));
+    }
+
+    #[test]
+    fn repeated_compaction_counts_the_previous_summary_as_one_visible_row() {
+        let mut history = ContextHistory::default();
+        let mut rows = vec![
+            Message::user_text("first question"),
+            assistant_text("first answer"),
+            Message::user_text("second question"),
+            assistant_text("second answer"),
+        ];
+        let summary = Message::user_text("first summary");
+        history.compact(2, summary.clone());
+        assert!(history.has_projection());
+        assert_eq!(
+            json!(history.project(&rows)),
+            json!([summary, rows[2], rows[3]])
+        );
+
+        rows.push(Message::user_text("third question"));
+        let updated = Message::user_text("second summary");
+        history.compact(2, updated.clone());
+        assert_eq!(
+            json!(history.project(&rows)),
+            json!([updated, rows[3], rows[4]])
+        );
+    }
+
+    #[test]
+    fn projection_skips_compaction_that_would_orphan_a_tool_result() {
+        let mut history = ContextHistory::default();
+        let rows = [
+            Message::user_text("read the file"),
+            request("read", json!({})),
+            result("read", "contents"),
+            assistant_text("done"),
+        ];
+        history.compact(2, Message::user_text("summary"));
+        assert_eq!(json!(history.project(&rows)), json!(rows));
+    }
+
     #[test]
     fn checkpoint_refuses_partial_batches_and_consumes_only_the_matching_id() {
         let mut open = OpenCheckpoint::default();
