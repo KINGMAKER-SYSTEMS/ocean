@@ -178,6 +178,152 @@ fn project_section_session_cwd(
         })
 }
 
+/// Drawer section for a session. Mirrors `ocean_core::SessionKind` (this
+/// wasm crate cannot depend on ocean-core): chats keep the project grouping,
+/// every other kind collapses into its own section at the bottom. Display
+/// only — no session is removed from the catalogue or touched on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum DrawerKind {
+    Chat,
+    Foreman,
+    Factory,
+    Headless,
+}
+
+impl DrawerKind {
+    fn from_daemon(kind: &str) -> Option<Self> {
+        match kind {
+            "chat" => Some(Self::Chat),
+            "foreman" => Some(Self::Foreman),
+            "factory" => Some(Self::Factory),
+            "headless" => Some(Self::Headless),
+            _ => None,
+        }
+    }
+
+    fn section_label(self) -> &'static str {
+        match self {
+            Self::Chat => "Chats",
+            Self::Foreman => "Foreman",
+            Self::Factory => "Factory runs",
+            Self::Headless => "Headless",
+        }
+    }
+
+    fn plural(self) -> &'static str {
+        match self {
+            Self::Chat => "chats",
+            Self::Foreman => "foreman threads",
+            Self::Factory => "factory runs",
+            Self::Headless => "headless runs",
+        }
+    }
+}
+
+/// `owner/repo` below a `factory/worktrees` root (same component rule as
+/// `ocean_core::is_interactive_session`), or `None`.
+fn factory_worktree_repo(path: &str) -> Option<String> {
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    let at = parts
+        .windows(2)
+        .position(|pair| pair[0] == "factory" && pair[1] == "worktrees")?;
+    Some(match &parts[at + 2..] {
+        [] => "(worktrees)".to_string(),
+        [one] => (*one).to_string(),
+        [owner, repo, ..] => format!("{owner}/{repo}"),
+    })
+}
+
+/// Section and sub-group for one session. Uses the daemon's shared-rule
+/// classification when present. Older daemons send neither `session_kind`
+/// nor `client_type` and no user-message count, so the fallback only moves
+/// what the shared rule always treats as headless: a cwd under
+/// `factory/worktrees`. Everything else stays a chat — the fallback can
+/// under-group, never hide a real conversation.
+pub(crate) fn drawer_kind(s: &SessionSummary) -> (DrawerKind, String) {
+    if let Some(kind) = s.session_kind.as_deref().and_then(DrawerKind::from_daemon) {
+        return (kind, s.session_group.clone().unwrap_or_default());
+    }
+    if let Some(repo) =
+        factory_worktree_repo(&s.cwd).or_else(|| factory_worktree_repo(session_root(s)))
+    {
+        return (DrawerKind::Factory, repo);
+    }
+    (DrawerKind::Chat, String::new())
+}
+
+const BACKGROUND_KEY_PREFIX: &str = "__bg__:";
+
+/// Whether a section is one of the collapsed non-chat sections.
+pub(crate) fn is_background_section(sec: &ProjectSection) -> bool {
+    sec.key.starts_with(BACKGROUND_KEY_PREFIX)
+}
+
+/// Non-chat session counts per kind, in section order.
+pub(crate) fn drawer_background_counts(sessions: &[SessionSummary]) -> Vec<(DrawerKind, usize)> {
+    let mut counts = std::collections::BTreeMap::<DrawerKind, usize>::new();
+    for s in sessions {
+        let (kind, _) = drawer_kind(s);
+        if kind != DrawerKind::Chat {
+            *counts.entry(kind).or_default() += 1;
+        }
+    }
+    counts.into_iter().collect()
+}
+
+fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// "2,187 factory runs, 113 foreman threads hidden in collapsed sections",
+/// or `None` when every session is a chat.
+pub(crate) fn drawer_hidden_summary(counts: &[(DrawerKind, usize)]) -> Option<String> {
+    let parts: Vec<String> = counts
+        .iter()
+        .filter(|(_, n)| *n > 0)
+        .map(|(kind, n)| format!("{} {}", thousands(*n), kind.plural()))
+        .collect();
+    (!parts.is_empty()).then(|| format!("{} hidden in collapsed sections", parts.join(", ")))
+}
+
+/// One collapsed section per (kind, sub-group), ordered foreman → factory →
+/// headless, then by sub-group; sessions newest first inside each.
+fn background_sections(sessions: Vec<(DrawerKind, String, SessionSummary)>) -> Vec<ProjectSection> {
+    let mut groups = std::collections::BTreeMap::<(DrawerKind, String), Vec<SessionSummary>>::new();
+    for (kind, group, s) in sessions {
+        groups.entry((kind, group)).or_default().push(s);
+    }
+    groups
+        .into_iter()
+        .map(|((kind, group), mut sessions)| {
+            sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            let label = if group.is_empty() {
+                kind.section_label().to_string()
+            } else {
+                format!("{} · {}", kind.section_label(), group)
+            };
+            ProjectSection {
+                key: format!("{BACKGROUND_KEY_PREFIX}{}:{group}", kind.plural()),
+                label,
+                is_project: false,
+                is_git: false,
+                sessions,
+                worktrees: None,
+                main_group: None,
+                new_session_cwd: None,
+            }
+        })
+        .collect()
+}
+
 /// Group sessions for the panel display: project-first, newest sessions
 /// first, "Other" last. Every daemon-catalogued session is retained so the
 /// desktop panel stays in parity with the TUI's persisted-session discovery.
@@ -189,10 +335,20 @@ pub(crate) fn group_for_panel(
 ) -> Vec<ProjectSection> {
     // The TUI includes persisted zero-turn drafts. Do not silently hide them
     // here: a session returned by the daemon belongs in the desktop catalogue.
+    // Non-chat sessions (factory runs, foreman threads, headless probes) are
+    // kept too, in collapsed sections appended after every chat section.
+    let mut chats: Vec<&SessionSummary> = Vec::new();
+    let mut background: Vec<(DrawerKind, String, SessionSummary)> = Vec::new();
+    for s in sessions {
+        match drawer_kind(s) {
+            (DrawerKind::Chat, _) => chats.push(s),
+            (kind, group) => background.push((kind, group, s.clone())),
+        }
+    }
 
     // Collect into sections by project membership.
     let mut sections: Vec<ProjectSection> = Vec::new();
-    for s in sessions {
+    for s in chats {
         let (key, label, is_proj) = if let Some(op) = &s.owning_project {
             let label = if op.name.trim().is_empty() {
                 op.id.clone()
@@ -389,6 +545,7 @@ pub(crate) fn group_for_panel(
         }
     });
 
+    sections.extend(background_sections(background));
     sections
 }
 
@@ -594,10 +751,16 @@ fn plan_collapse_priming(
     // Expand the active session's section(s); otherwise fall back to the first
     // (newest) section. Only the no-active fallback locks — an active session
     // keeps priming eligible so the default follows catalogue regrouping.
+    // The fallback never opens a collapsed non-chat section (factory runs,
+    // foreman threads); only an active session inside one expands it.
     let expanded: Vec<&str> = if !active_keys.is_empty() {
         active_keys
     } else {
-        vec![sections[0].key.as_str()]
+        sections
+            .iter()
+            .find(|sec| !is_background_section(sec))
+            .map(|sec| vec![sec.key.as_str()])
+            .unwrap_or_default()
     };
     let settle = active_id.is_none();
 
@@ -1126,6 +1289,10 @@ pub fn SessionsPanel(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                 </div>
 
 
+                {move || {
+                    drawer_hidden_summary(&drawer_background_counts(&session_list.get()))
+                        .map(|text| view! { <p class="sessions-panel__hidden">{text}</p> })
+                }}
                 <div class="sessions-panel__list">
                     <For
                         each=sections
@@ -1699,7 +1866,148 @@ mod tests {
             active_turn: None,
             active_state: None,
             updated_at: updated_at.to_string(),
+            client_type: None,
+            session_kind: None,
+            session_group: None,
         }
+    }
+
+    /// >100 sessions shaped like a busy AgentsWorld Mac. Mutation: stop
+    /// partitioning by `drawer_kind`, drop a background section, let the
+    /// priming fallback open a factory section, or drop the hidden summary -> RED.
+    #[test]
+    fn drawer_groups_chats_apart_from_collapsed_factory_runs_and_keeps_every_session() {
+        let projects = vec![project("repo", "Repo", "/repo")];
+        let tagged = |id: String, root: &str, kind: &str, group: &str, ts: &str| {
+            let mut s = session(&id, root, Some(root), None, None, 3, ts);
+            s.session_kind = Some(kind.to_string());
+            s.session_group = Some(group.to_string());
+            s
+        };
+        let mut sessions = Vec::new();
+        for i in 0..90 {
+            let repo = ["ocean", "agentsworld", "harbor"][i % 3];
+            sessions.push(tagged(
+                format!("run-{i}"),
+                &format!("/u/factory/worktrees/KINGMAKER-SYSTEMS/{repo}/{i}-a"),
+                "factory",
+                &format!("KINGMAKER-SYSTEMS/{repo}"),
+                &format!("2026-12-19T10:{:02}:00Z", i % 60),
+            ));
+        }
+        for i in 0..13 {
+            sessions.push(tagged(
+                format!("foreman-{i}"),
+                "/u/.local/state/factory/czar/threads",
+                "foreman",
+                "threads",
+                "2026-12-19T11:00:00Z",
+            ));
+        }
+        sessions.push(tagged(
+            "probe".into(),
+            "/u/dev",
+            "headless",
+            "untagged",
+            "2026-12-19T12:00:00Z",
+        ));
+        // Daemon-classified chats, including a legacy untagged chat.
+        for i in 0..6 {
+            sessions.push(tagged(
+                format!("chat-{i}"),
+                "/repo",
+                "chat",
+                "",
+                "2026-12-18T09:00:00Z",
+            ));
+        }
+        // Old daemon (no session_kind): factory worktree cwd still groups as a
+        // factory run; anything else stays a chat, never hidden.
+        sessions.push(session(
+            "old-run",
+            "/u/factory/worktrees/KINGMAKER-SYSTEMS/ocean/77-b",
+            None,
+            None,
+            None,
+            1,
+            "2026-12-19T13:00:00Z",
+        ));
+        sessions.push(session(
+            "old-chat",
+            "/u/dev/legacy",
+            None,
+            None,
+            None,
+            0,
+            "2026-12-01T00:00:00Z",
+        ));
+        assert!(sessions.len() > 100);
+
+        let secs = group_for_panel(&sessions, &projects, None);
+        let total: usize = secs.iter().map(section_total_sessions).sum();
+        assert_eq!(total, sessions.len(), "every session stays in the drawer");
+
+        let first_bg = secs
+            .iter()
+            .position(is_background_section)
+            .expect("background sections");
+        assert!(
+            secs[first_bg..].iter().all(is_background_section),
+            "chats first, then collapsed sections"
+        );
+        for sec in &secs[..first_bg] {
+            assert!(sec
+                .sessions
+                .iter()
+                .all(|s| drawer_kind(s).0 == DrawerKind::Chat));
+        }
+        let labels: Vec<(&str, usize)> = secs[first_bg..]
+            .iter()
+            .map(|sec| (sec.label.as_str(), section_total_sessions(sec)))
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                ("Foreman · threads", 13),
+                ("Factory runs · KINGMAKER-SYSTEMS/agentsworld", 30),
+                ("Factory runs · KINGMAKER-SYSTEMS/harbor", 30),
+                ("Factory runs · KINGMAKER-SYSTEMS/ocean", 31),
+                ("Headless · untagged", 1),
+            ]
+        );
+        assert_eq!(
+            drawer_hidden_summary(&drawer_background_counts(&sessions)).as_deref(),
+            Some(
+                "13 foreman threads, 91 factory runs, 1 headless runs hidden in collapsed sections"
+            )
+        );
+        assert_eq!(
+            drawer_hidden_summary(&[(DrawerKind::Factory, 2187)]).as_deref(),
+            Some("2,187 factory runs hidden in collapsed sections")
+        );
+
+        // Default priming opens a chat section, never a factory run section,
+        // even though factory runs are the newest sessions.
+        let plan = plan_collapse_priming(&CollapsePrimingState::default(), &secs, None);
+        let collapsed = plan.collapsed.expect("priming applies");
+        assert!(!is_background_section(&secs[0]));
+        for sec in &secs {
+            assert_eq!(
+                collapsed.contains(&sec.key),
+                sec.key != secs[0].key,
+                "{}",
+                sec.label
+            );
+        }
+        // An active factory run expands just its own section.
+        let plan = plan_collapse_priming(&CollapsePrimingState::default(), &secs, Some("run-0"));
+        let collapsed = plan.collapsed.expect("priming applies");
+        let open: Vec<&str> = secs
+            .iter()
+            .filter(|sec| !collapsed.contains(&sec.key))
+            .map(|sec| sec.label.as_str())
+            .collect();
+        assert_eq!(open, vec!["Factory runs · KINGMAKER-SYSTEMS/ocean"]);
     }
 
     #[test]

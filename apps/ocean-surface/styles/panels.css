@@ -351,6 +351,13 @@
   line-height: 1.35;
 }
 
+.sessions-panel__hidden {
+  margin: 0 0 6px;
+  color: var(--fg-3);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
 .sessions-panel__actions {
   display: flex;
   flex-direction: column;

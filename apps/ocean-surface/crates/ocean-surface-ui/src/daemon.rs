@@ -2580,6 +2580,17 @@ pub struct SessionSummary {
     pub active_state: Option<SessionRunState>,
     #[serde(default)]
     pub updated_at: String,
+    /// Client surface that created the session. Newer daemons only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_type: Option<String>,
+    /// Daemon-side `ocean_core::classify_session` section (`chat`, `foreman`,
+    /// `factory`, `headless`). Older daemons omit it; the drawer then falls
+    /// back to `sessions::drawer_kind`'s conservative heuristic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_kind: Option<String>,
+    /// Sub-group inside `session_kind` (`owner/repo` for factory runs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_group: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -12405,6 +12416,9 @@ mod tests {
             active_turn: None,
             active_state: None,
             updated_at: "2026-07-17T00:00:00Z".into(),
+            client_type: None,
+            session_kind: None,
+            session_group: None,
         };
         daemon.session_list.set(vec![sentinel.clone()]);
 

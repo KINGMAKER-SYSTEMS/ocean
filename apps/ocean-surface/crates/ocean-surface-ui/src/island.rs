@@ -558,6 +558,9 @@ mod tests {
             active_turn: None,
             active_state: None,
             updated_at: updated_at.into(),
+            client_type: None,
+            session_kind: None,
+            session_group: None,
         }
     }
 
