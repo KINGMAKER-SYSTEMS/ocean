@@ -247,4 +247,5 @@ The workspace currently contains 32 Rust packages.
   camel-case `inputSchema` key of the JSON-RPC `tools/list` payload and deserializes an
   absent `inputSchema` to `Value::Null` (serde's `Default` for `Value`); the documented
   `{}` empty-object schema is applied at the manifest seam by `ToolDecl::into_plugin_tool`.
-  Verify: `cargo test --locked -p ocean-plugin --lib plugin::tests`.
+  Verify: `cargo test --locked -p ocean-plugin --lib manifest::` and
+  `cargo test --locked -p ocean-plugin --lib plugin::tests`.
