@@ -555,6 +555,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn from_bytes_stores_valid_utf8_as_text() {
+        let uri = parse("artifact://a1", ResourceKind::Artifact).unwrap();
+        let resource = ResolvedResource::from_bytes(uri.clone(), b"hello".to_vec());
+
+        assert_eq!(resource.content, "hello");
+        assert_eq!(resource.bytes, None);
+        assert_eq!(resource.exact_bytes(), b"hello");
+        assert_eq!(resource, ResolvedResource::text(uri, "hello".to_string()));
+    }
+
+    #[test]
+    fn from_bytes_preserves_invalid_utf8_verbatim() {
+        let uri = parse("artifact://a1", ResourceKind::Artifact).unwrap();
+        let bytes = vec![0xff, 0xfe, b'a'];
+        let resource = ResolvedResource::from_bytes(uri, bytes.clone());
+
+        assert_eq!(resource.content, "");
+        assert_eq!(resource.bytes.as_ref(), Some(&bytes));
+        assert_eq!(resource.exact_bytes(), bytes.as_slice());
+    }
+
+    #[test]
+    fn from_bytes_treats_empty_input_as_text() {
+        let uri = parse("artifact://a1", ResourceKind::Artifact).unwrap();
+        let resource = ResolvedResource::from_bytes(uri, Vec::new());
+
+        assert_eq!(resource.content, "");
+        assert_eq!(resource.bytes, None);
+        assert_eq!(resource.exact_bytes(), b"");
+    }
+
+    #[test]
     fn split_scheme_requires_a_letter_and_allows_scheme_punctuation() {
         for raw in ["1abc://x", "://x", "artifact:x"] {
             assert_eq!(split_scheme(raw), None, "{raw}");
@@ -849,6 +881,40 @@ mod tests {
         assert_eq!(
             ResourceFailure::Unregistered(ResourceKind::Skill).to_string(),
             "skill:// resources are not enabled for this session"
+        );
+    }
+
+    #[test]
+    fn register_replaces_an_earlier_resolver_of_the_same_kind() {
+        let mut registry = ResourceRegistry::new();
+        assert!(!registry.has(ResourceKind::Artifact));
+        assert!(registry.get(ResourceKind::Artifact).is_none());
+        // Unregistered kinds stay absent even once another kind is registered.
+        assert!(!registry.has(ResourceKind::Skill));
+        assert!(registry.get(ResourceKind::Skill).is_none());
+
+        registry.register(Arc::new(Fixed("first")));
+        assert!(registry.has(ResourceKind::Artifact));
+        assert_eq!(registry.kinds(), vec![ResourceKind::Artifact]);
+        let uri = parse("artifact://a1", ResourceKind::Artifact).unwrap();
+        assert_eq!(
+            registry.resolve(&uri, ResourceOp::Read).unwrap().content,
+            "first"
+        );
+
+        // Registering the same kind again replaces the first resolver.
+        registry.register(Arc::new(Fixed("second")));
+        assert_eq!(registry.kinds(), vec![ResourceKind::Artifact]);
+        assert!(!registry.has(ResourceKind::Skill));
+        assert_eq!(
+            registry.resolve(&uri, ResourceOp::Read).unwrap().content,
+            "second"
+        );
+        let registered = registry.get(ResourceKind::Artifact).expect("registered");
+        assert_eq!(
+            registered.resolve(&uri).unwrap().content,
+            "second",
+            "get must hand back the replacement resolver"
         );
     }
 
