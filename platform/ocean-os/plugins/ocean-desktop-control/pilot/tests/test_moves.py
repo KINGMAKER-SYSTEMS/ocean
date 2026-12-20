@@ -242,5 +242,55 @@ class MenuLoop(unittest.TestCase):
         self.assertEqual(h.world()["menu_pressed"], [])
 
 
+class Stuck(unittest.TestCase):
+    """A planner that cannot see its step worked sends it again, forever."""
+
+    def tearDown(self):
+        h = getattr(self, "h", None)
+        if h is not None:
+            h.close()
+
+    def test_counting_repeats(self):
+        from pilot.loop import _repeats
+        def on(sig, *keys):
+            return [(k, sig) for k in keys]
+        a, b, c = "click|1|None|None|", "key|None|None|cmd+up|", "key|None|None|shift+cmd+right|"
+        self.assertEqual(_repeats(on("s", a, b, c)), 1)
+        self.assertEqual(_repeats(on("s", a, b, c) * 3), 3)
+        self.assertEqual(_repeats(on("s0", "x|1|None|None|") + on("s", a, b, c) * 4), 4)
+        self.assertEqual(_repeats(on("s", a) * 5), 1)           # one move repeated is counted where it is chosen
+        self.assertEqual(_repeats(on("s", a, b) * 5), 5)
+        # the same moves on a screen that changes each time are work, not a ring
+        self.assertEqual(_repeats([p for i in range(5) for p in on("s%d" % i, a, b)]), 1)
+        down, scroll = "key|None|None|down|", "scroll|3|None|None|"
+        self.assertEqual(_repeats(on("s", down, scroll) * 9), 1)   # reading a long page is not being stuck
+        self.assertEqual(_repeats(on("s", a, b) * 2 + on("s", c)), 1)
+
+    def test_the_same_commands_again_and_again_end_the_task(self):
+        def rule(body, idx, srv):
+            srv.state["n"] = srv.state.get("n", 0) + 1
+            return chunks("key cmd+a ; key cmd+c")
+        self.h = h = Harness(rule)
+        h.fake("_fake.front", {"app": "Editor", "focus": "text"})
+        h.pilot.say("tidy up the wording of this note")
+        h.wait_event(lambda e: e.get("event") == "caption" and
+                     "keep repeating the same steps" in (e.get("text") or ""), timeout=30)
+        self.assertEqual(len(h.model.requests), 5)
+        self.assertIn("the same commands 3 times in a row", last_user_text(h.model.requests[3]["body"]))
+
+    def test_the_selection_is_on_the_planners_screen(self):
+        from pilot.observe import Candidate
+        ob = Observation()
+        ob.app, ob.window = {"name": "TextEdit", "pid": 1}, {"title": "Launch notes"}
+        ob.candidates = [Candidate(1, {"id": "t", "role": "AXTextArea", "value": "Launch notes\nBody", "focused": True,
+                                       "selection": "Launch notes", "frame": [0, 0, 400, 300]}),
+                         Candidate(2, {"id": "p", "role": "AXTextField", "subrole": "AXSecureTextField", "focused": True,
+                                       "selection": "hunter2", "frame": [0, 310, 200, 22]})]
+        ob.by_idx = {c.idx: c for c in ob.candidates}
+        text = ob.to_text([], show_apps=False)
+        self.assertIn('[selected text: "Launch notes"]', text)
+        self.assertNotIn("hunter2", text)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -15,7 +15,7 @@ import re
 import threading
 import time
 import uuid
-from typing import Any, Callable, Deque, Dict, List, Optional
+from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 from . import prompts
 from . import tars
@@ -103,6 +103,8 @@ class Task(object):
         self.seeded = False        # other apps' window locations noted once, before the first look
         self.instant = None        # rule name, once the request was answered without the planner
         self.invalid = 0
+        self.acted = []            # type: List[Tuple[str, str]]   # each action that ran: its key, and the screen it was chosen on
+        self.repeat_warned = 0
         self.model_failures = 0
         self.refusals = 0
         self.waiting_answer = False
@@ -819,6 +821,17 @@ class Pilot(object):
             if task.steps >= self.cfg.max_steps:
                 self._finish(task, False, "Stopped after %d steps without finishing." % task.steps, "failed")
                 return
+            # One move chosen over and over is caught where it is chosen; this
+            # is the same few moves in a ring (select, select, select ...).
+            times = _repeats(task.acted)
+            if times >= 5:
+                self._ask(task, "I keep repeating the same steps without getting further. What should I do?")
+                return
+            if times >= 3 and task.repeat_warned != len(task.acted):
+                task.repeat_warned = len(task.acted)
+                task.notes.append("You have sent the same commands %d times in a row and they ran every time. "
+                                  "Sending them again changes nothing. Send the NEXT step toward the goal "
+                                  "(the change itself, then save), or done, or ask." % times)
             if task.model_failures >= 3:
                 self._finish(task, False, "The model is not answering (%s)." %
                              ((self.last_error or {}).get("message") or "timeout"), "failed")
@@ -1666,6 +1679,8 @@ class Pilot(object):
         self.emit("step", n=task.steps, action=pub, target=target, risk=v.tier, ok=err is None,
                   error=err, ms=_ms(observe_ms, plan_ms, t_ground, t_act, settle, total),
                   via=res.get("via", g.via), preempted=bool(res.get("preempted")))
+        if err is None:
+            task.acted.append((a.key(), ob.signature or ""))
         if err is not None or not raw.get("_of"):
             # the keys the pilot wrote for a goto are one line of history (the
             # goto itself), unless one of them failed
@@ -1936,6 +1951,33 @@ def _ms(observe, plan, ground, act, settle, total=None):
         total = observe + plan + ground + act + settle
     return {"observe": round(observe, 1), "plan": round(plan, 1), "ground": round(ground, 2),
             "act": round(act, 1), "settle": round(settle, 1), "total": round(total, 1)}
+
+
+_NAV_KEYS = frozenset(["up", "down", "left", "right", "pageup", "pagedown", "tab", "space", "home", "end"])
+
+
+def _repeats(acted: List[Tuple[str, str]], max_period: int = 6) -> int:
+    """How many times in a row the tail of `acted` repeats one block of two
+    to `max_period` actions, each chosen on the same screen as the time
+    before (1 when it does not repeat). The same moves on a screen that
+    keeps changing are work ("toggle it ten times"), not a ring. One action
+    repeated is counted where it is chosen. Scrolling and arrow or page keys
+    are how a long page is read, so a block of only those is not a repeat."""
+    best, n = 1, len(acted)
+    for p in range(2, max_period + 1):
+        if n < 2 * p:
+            break
+        block = acted[n - p:]
+        if len(set(k for k, _sig in block)) == 1:
+            continue
+        if all(k.split("|")[0] == "scroll" or
+               (k.split("|")[0] == "key" and k.split("|")[3].split("+")[-1] in _NAV_KEYS) for k, _sig in block):
+            continue
+        times = 1
+        while n - (times + 1) * p >= 0 and acted[n - (times + 1) * p:n - times * p] == block:
+            times += 1
+        best = max(best, times)
+    return best
 
 
 def _median(xs):

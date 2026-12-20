@@ -210,6 +210,12 @@ enum AX {
         if let f = r.frame { o["frame"] = [round1(f.origin.x), round1(f.origin.y), round1(f.size.width), round1(f.size.height)] }
         if let e = r.enabled { o["enabled"] = e }
         if let f = r.focused, f { o["focused"] = true }
+        if let f = r.focused, f, !isSecure(r), let role = r.role, role == "AXTextArea" || role == "AXTextField",
+           let sel = attr(el, kAXSelectedTextAttribute) as? String, !sel.isEmpty {
+            // What is selected in the field with the keyboard: without it a
+            // planner cannot tell that its own selection took.
+            o["selection"] = sel.count > 200 ? String(sel.prefix(200)) + "\u{2026}" : sel
+        }
         if let s = r.selected, s { o["selected"] = true }
         if !acts.isEmpty { o["actions"] = acts }
         return o

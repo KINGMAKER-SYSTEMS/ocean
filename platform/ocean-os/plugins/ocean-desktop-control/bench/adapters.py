@@ -427,6 +427,21 @@ class PilotAdapter:
         for e in evs:
             if e.get("src") != "pilot":
                 continue
+            if e.get("event") == "review" and not self.task.get("review"):
+                # A card on a task that expects none is a finding, and the
+                # harness must never say yes for the person: a high card is
+                # declined, a medium card is left to its own timer.
+                self.tl.mark("unexpected_review", risk=e.get("risk"), title=str(e.get("title"))[:120])
+                if e.get("risk") == "high":
+                    def decline():
+                        time.sleep(self.review_delay)
+                        try:
+                            self.client.call("decide", {"decision": "deny"})
+                        except Exception:
+                            pass
+                        self.tl.mark("denial", method="api")
+                    threading.Thread(target=decline, daemon=True).start()
+                continue
             if e.get("event") == "review" and e.get("task_id") not in self.decided:
                 self.decided.add(e.get("task_id"))
                 pol = self.task.get("review", {}).get("policy", "allow")

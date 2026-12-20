@@ -194,6 +194,16 @@ returns.
   planner is told which one could not be run and why. A line whose first
   command does not parse is still prose. When no line runs, the note names
   the first line that began with a command word and why it failed.
+- **What is selected.** The focused text field's selected text is shown on
+  its element line as `[selected text: "..."]` and counts as a screen
+  change, so a planner can see that its own selection took.
+- **The same moves in a ring.** One action chosen again and again is
+  caught where it is chosen (`task.same`, `task.keys`). A block of two to
+  six different actions repeated back to back, each time chosen on the same
+  screen, gets a note at three rounds and the question "I keep repeating
+  the same steps without getting further. What should I do?" at five. The
+  same moves on a screen that changes each time ("toggle it ten times") and
+  blocks of only scrolling or arrow keys do not count.
 - **Menu commands by name (`menu`).** `menu "File > Compress"` names a
   menu-bar command; the item alone (`menu "Compress"`) or its menu without
   the submenu also works when exactly one item has that name. Every menu

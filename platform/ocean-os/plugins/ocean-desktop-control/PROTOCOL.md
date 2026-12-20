@@ -134,8 +134,10 @@ These hold no matter what a client asks. A client cannot switch them off.
   `{snapshot_id, app: {name, bundle_id, pid}, window: {title, frame,
   document?} | null, elements: [{id, parent, role, subrole, title, value,
   description, placeholder, frame: [x,y,w,h], enabled, focused, selected,
-  actions: [..], secure, path?}], truncated, ms, timed_out?, unresponsive?,
-  blocked_in?, blocked_ms?, system_prompt: {owner} | null}`.
+  selection?, actions: [..], secure, path?}], truncated, ms, timed_out?, unresponsive?,
+  blocked_in?, blocked_ms?, system_prompt: {owner} | null}`. `selection` is the
+  text selected in the focused text field or text area (first 200
+  characters), never for a secure field; absent when nothing is selected.
   - In Finder, an element that stands for a file or folder carries `path`
     (its `AXURL`, or that of an item directly inside a row or cell), so a
     client can rate opening it by what it is and not by the name shown. At

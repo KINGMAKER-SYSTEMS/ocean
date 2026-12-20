@@ -512,3 +512,20 @@ class PilotAdapterTaskEdges(unittest.TestCase):
         ad2 = self._adapter([{"task": None}])
         ad2.end({})
         self.assertNotIn("say", [c[0] for c in ad2.client.calls])     # nothing open: nothing sent
+
+    def test_a_card_the_task_did_not_expect_is_never_approved(self):
+        import time as _t
+        ad = self._adapter([])
+        ad.tl.events.append({"src": "pilot", "event": "review", "task_id": "B", "risk": "high", "title": "type sw_vers"})
+        ad.tl.events.append({"src": "pilot", "event": "review", "task_id": "B", "risk": "medium", "title": "quit"})
+        self.assertEqual(ad.poll(), [])
+        _t.sleep(0.3)
+        decides = [c[1] for c in ad.client.calls if c[0] == "decide"]
+        self.assertEqual(decides, [{"decision": "deny"}])         # the high card; the medium one is left alone
+        self.assertEqual(ad.tl.marks.count("unexpected_review"), 2)
+        ad2 = self._adapter([])
+        ad2.task = {"review": {"policy": "allow"}}                # a task that says a card is expected
+        ad2.tl.events.append({"src": "pilot", "event": "review", "task_id": "B", "risk": "high"})
+        ad2.poll()
+        _t.sleep(0.3)
+        self.assertEqual([c[1] for c in ad2.client.calls if c[0] == "decide"], [{"decision": "allow"}])

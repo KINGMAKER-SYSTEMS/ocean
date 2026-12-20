@@ -97,7 +97,8 @@ def _clip(s: str, n: int = LABEL_MAX) -> str:
 
 class Candidate(object):
     __slots__ = ("idx", "id", "role", "subrole", "label", "value", "enabled", "focused",
-                 "selected", "secure", "frame", "center", "actions", "long_value", "in_dialog", "path")
+                 "selected", "secure", "frame", "center", "actions", "long_value", "in_dialog", "path",
+                 "selection")
 
     def __init__(self, idx, el, label=None, long_value=False):
         self.idx = idx
@@ -110,6 +111,8 @@ class Candidate(object):
         self.long_value = long_value
         self.enabled = el.get("enabled", True) is not False
         self.focused = bool(el.get("focused"))
+        sel = el.get("selection")
+        self.selection = one_line(sel, 200) if isinstance(sel, str) and sel and not is_secure(el) else None
         self.selected = bool(el.get("selected"))
         self.secure = is_secure(el)
         f = el.get("frame") or [0, 0, 0, 0]
@@ -386,6 +389,8 @@ class Observation(object):
                 s += ' "%s"' % _clip(c.label, 110 if c.role in ROW_ROLES else LABEL_MAX)
             if c.value:
                 s += " =%s" % _clip(c.value, LONG_VALUE_MAX if c.long_value else 60)
+            if c.selection:
+                s += ' [selected text: "%s"]' % _clip(c.selection, 80)
             flags = []
             if not c.enabled:
                 flags.append("disabled")
@@ -531,9 +536,11 @@ def signature_of(snapshot: Dict[str, Any]) -> str:
     h.update(str(app).encode())
     h.update(str((snapshot.get("window") or {}).get("title")).encode())
     for el in snapshot.get("elements") or []:
-        h.update(("%s|%s|%s|%s|%s|%s;" % (el.get("role"), el.get("title"), el.get("description"),
-                                           "" if is_secure(el) else el.get("value"),
-                                           el.get("focused"), el.get("enabled"))).encode("utf-8", "replace"))
+        h.update(("%s|%s|%s|%s|%s|%s|%s;" % (el.get("role"), el.get("title"), el.get("description"),
+                                              "" if is_secure(el) else el.get("value"),
+                                              el.get("focused"), el.get("enabled"),
+                                              "" if is_secure(el) else (el.get("selection") or ""))
+                  ).encode("utf-8", "replace"))
     return h.hexdigest()[:16]
 
 

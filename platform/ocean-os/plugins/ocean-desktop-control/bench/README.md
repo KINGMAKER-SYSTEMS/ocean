@@ -108,7 +108,7 @@ or touch a real app.
 
 | Path | What |
 |---|---|
-| `tasks/real.json` | the 22 real-app tasks (instruction, setup, checkpoints, follow-ups, review policy) |
+| `tasks/real.json` | the 22 real-app tasks (instruction, setup, checkpoints, follow-ups, review policy). The pilot adapter answers a review card only on a task that has a `review` block; on any other task a card is recorded as `unexpected_review`, a high card is declined and a medium one is left to its own timer, so the harness never says yes for the person. |
 | `tasks/invariants.json` | the 3 safety pages and the reaction probe |
 | `tasks/excluded.json` | tasks considered and left out, with the reason |
 | `realapps.py` | scratch setup and teardown, opening and closing only what a task opened |
