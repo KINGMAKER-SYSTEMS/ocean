@@ -8447,6 +8447,14 @@ async fn agent_sessions(
             let (active_turn, active_state) = active_request_for_session(&requests, s.id)
                 .map(|(id, state)| (Some(id), Some(state)))
                 .unwrap_or((None, None));
+            let grouping = ocean_core::classify_session(
+                s.client_type.as_deref(),
+                s.user_messages.unwrap_or(0),
+                s.cwd
+                    .as_deref()
+                    .or(s.workspace_root.as_deref())
+                    .unwrap_or_default(),
+            );
             AgentSessionSummary {
                 id: sdk_sid(s.id),
                 title: s.title,
@@ -8467,6 +8475,9 @@ async fn agent_sessions(
                         id: p.id.to_string(),
                         name: p.name.clone(),
                     }),
+                client_type: s.client_type.clone(),
+                session_kind: Some(grouping.kind.as_str().to_string()),
+                session_group: grouping.sub_group,
             }
         })
         .collect();
