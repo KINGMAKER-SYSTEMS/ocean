@@ -169,6 +169,8 @@ class Task(object):
         self.seen_text = collections.OrderedDict()   # "App: window" -> the main text it showed, newest last
         self.found = set()           # find questions already answered in this task
         self.recalled_for = set()    # apps whose notes were already shown in this task
+        self.guided_for = set()      # apps whose help book was already asked about this goal
+        self.guides = collections.OrderedDict()   # what the help books said: app or question -> marked lines
         self.recalled = []           # ids of the notebook notes shown
         self.force_vision = False
         self.last_key = None
@@ -183,6 +185,7 @@ class Task(object):
         self.instant = None        # rule name, once the request was answered without the planner
         self.invalid = 0
         self.last_invalid = None   # type: Optional[str]   # the last reply that had no command, to spot it sent again
+        self.unread_reply = None   # type: Optional[str]   # a reply with no command, shown back once so it can be put right
         self.said = []             # type: List[str]   # the planner's own remarks, carried as its working memory
         self.acted = []            # type: List[Tuple[str, str]]   # each action that ran: its key, and the screen it was chosen on
         self.repeat_warned = 0
@@ -280,6 +283,16 @@ class Pilot(object):
                 self.notebook = notes_mod.Notebook(os.path.join(cfg.state_dir, "notebook"))
             except (OSError, ValueError):
                 self.notebook = None
+        # This Mac's own help books (helpbook.py): how an app does a task, in
+        # the words of its manual. An aid like the notebook: any failure
+        # turns it off, and what it says never changes what needs review.
+        self.help = None
+        if cfg.help_lookup and cfg.state_dir:
+            try:
+                from . import helpbook
+                self.help = helpbook.HelpBooks(os.path.join(cfg.state_dir, "help"), fetch=cfg.help_fetch)
+            except Exception:
+                self.help = None
         self._batch_moved = False
         self._batch_typed_into = None   # type: Optional[Candidate]
         self._batch_prev = None         # type: Optional[str]
@@ -1204,6 +1217,9 @@ class Pilot(object):
                                 why = why_not_a_command(val)
                                 again = task.last_invalid == val.strip()
                                 task.last_invalid = val.strip()
+                                # Asked again from scratch it writes the same words. Shown its
+                                # own reply, it can turn what it meant into a command.
+                                task.unread_reply = val.strip()[:900]
                                 if again:
                                     task.think_next = True   # the same words at temperature 0: change the question
                                 task.notes.append(
@@ -1221,6 +1237,11 @@ class Pilot(object):
                             # a question about the app, answered from its menus: nothing is touched,
                             # and the planner reads the answer before it does anything else
                             self._find_commands(task, cur_box[0], raw)
+                            stop_batch = True
+                            break
+                        if raw.get("do") == "help":
+                            # a question about how the app does something, answered from its manual
+                            self._help_lookup(task, cur_box[0], raw)
                             stop_batch = True
                             break
                         if raw.get("do") == "goto":
@@ -1292,9 +1313,10 @@ class Pilot(object):
                 # What it read or decided is gone once the window changes,
                 # unless its own words come back to it.
                 s1 = one_line(say, 200)
-                if not task.said or task.said[-1] != s1:
-                    task.said.append(s1)
-                del task.said[:-4]
+                if s1 in task.said:
+                    task.said.remove(s1)     # said again: once, at the end
+                task.said.append(s1)
+                del task.said[:-SAID_KEPT]
         if task.invalid >= 3 and not end:
             self._ask(task, "I could not work out the next step. What should I do?")
             end = True
@@ -1338,7 +1360,9 @@ class Pilot(object):
             self.journal.write(task.id, "frame", {"error": str(e)[:200]})
 
     def _messages(self, task: Task, ob: Observation):
-        goal_text = prompts.goal_message(task.goal, task.corrections, task.context)
+        self._guide(task, ob)
+        goal_text = prompts.goal_message(task.goal, task.corrections, task.context,
+                                         guides=list(task.guides.values()), manual=self.help is not None)
         if task.prefix_hash is None:
             task.prefix_hash = hashlib.sha256((prompts.SYSTEM + goal_text).encode()).hexdigest()[:16]
             self.journal.write(task.id, "prompt_prefix", {"hash": task.prefix_hash,
@@ -1380,8 +1404,12 @@ class Pilot(object):
         else:
             content = obs_text
         msgs = [{"role": "system", "content": prompts.SYSTEM},
-                {"role": "user", "content": goal_text},
-                {"role": "user", "content": content}]
+                {"role": "user", "content": goal_text}]
+        unread, task.unread_reply = task.unread_reply, None
+        if unread:
+            # its own last reply, the one the note in this look calls "your last reply"
+            msgs.append({"role": "assistant", "content": unread})
+        msgs.append({"role": "user", "content": content})
         self.journal.write(task.id, "model_request", {"prefix": task.prefix_hash,
                                                       "observation": obs_text[:6000],
                                                       "image": ob.image_hash,
@@ -1686,6 +1714,65 @@ class Pilot(object):
         except DeskdError:
             return None
         return self._keep_commands(app, listing)
+
+    def _guide(self, task: Task, ob: Observation) -> None:
+        """Ask the help book of the app in front about this goal, once per
+        app per task, off the loop's thread: the first reply never waits for
+        it, and what it finds joins the goal text from the next look on."""
+        hb = self.help
+        app = ob.behind or ob.app or {}
+        name = app.get("name")
+        if hb is None or not name or name in task.guided_for or len(task.guided_for) >= 4:
+            return
+        task.guided_for.add(name)
+        goal, bundle, key = task.goal, app.get("bundle_id"), one_line(name, 60)
+
+        def work():
+            t0 = time.monotonic()
+            try:
+                text = hb.brief(goal, bundle_id=bundle, app_name=name, max_chars=1400, k=2)
+            except Exception as e:   # an aid: a bad index or a dead network must not stop the task
+                self.journal.write(task.id, "guide", {"app": key, "error": one_line(e, 200)})
+                return
+            lines = _guide_lines(text, 1500)
+            self.journal.write(task.id, "guide", {"app": key, "chars": len(lines),
+                                                  "ms": round((time.monotonic() - t0) * 1000, 1)})
+            if lines:
+                _keep_guide(task.guides, key, lines)
+        threading.Thread(target=work, name="pilot-guide", daemon=True).start()
+
+    def _help_lookup(self, task: Task, cur: Observation, raw: Dict[str, Any]) -> None:
+        """`help "combine pdfs"`: what the app's own manual says about that,
+        kept with the goal for the rest of the task. Nothing on the screen is
+        touched; the answer is a guide, and every command still goes through
+        the same checks and review."""
+        q = one_line(raw.get("query"), 120)
+        app = cur.behind or cur.app or {}
+        name = one_line(app.get("name"), 60) or "this app"
+        hb = self.help
+        key = "help %s|%s" % (name, q.lower())
+        again = key in task.found
+        task.found.add(key)
+        lines, t0 = "", time.monotonic()
+        if hb is not None:
+            try:
+                lines = _guide_lines(hb.lookup(q, bundle_id=app.get("bundle_id"), app_name=app.get("name"),
+                                               max_chars=1800), 1900)
+            except Exception as e:
+                self.journal.write(task.id, "help", {"query": q, "app": name, "error": one_line(e, 200)})
+        self.journal.write(task.id, "help", {"query": q, "app": name, "chars": len(lines), "manual": hb is not None,
+                                             "ms": round((time.monotonic() - t0) * 1000, 1)})
+        if hb is None or not lines:
+            task.notes.append("%s \"%s\". find \"%s\" lists the menu commands of %s like that; key cmd+space searches the Mac."
+                              % ("There is no manual to ask here about" if hb is None else "The manual has nothing on",
+                                 q, q, name))
+        else:
+            _keep_guide(task.guides, "help \"%s\"" % q, lines)
+            task.notes.append("The manual's answer on \"%s\" is now with the goal, under \"From this Mac's own manual\".%s"
+                              % (q, " You asked this before: act on it now." if again else ""))
+        task.recent.append("help \"%s\" -> %s" % (q[:60], "answered" if lines else "nothing"))
+        if again:
+            task.invalid += 1
 
     def _find_commands(self, task: Task, cur: Observation, raw: Dict[str, Any]) -> None:
         """`find "export as pdf"`: the app's menu commands that match, with
@@ -2527,6 +2614,35 @@ def _same_spot(a: Candidate, b: Candidate) -> bool:
 
 
 KEPT_DOCS, KEPT_CHARS, KEPT_TOTAL = 6, 1500, 5000
+# The planner's own sentences are its memory of what it found (which file
+# mentions what, which page is blank). Four of them were gone before a search
+# through nine documents was over, and it started the search again.
+SAID_KEPT = 12
+KEPT_GUIDES = 3
+
+
+def _guide_lines(text: Any, max_chars: int) -> str:
+    """Help-book text as it is shown to the planner: every line cut to one
+    line and marked, so nothing in it can pass itself off as a heading of the
+    prompt (a goal, a correction, a note)."""
+    out, total = [], 0
+    for ln in (text if isinstance(text, str) else "").splitlines():
+        ln = one_line(ln, 240)
+        if not ln:
+            continue
+        ln = "  | " + ln
+        if total + len(ln) + 1 > max_chars:
+            break
+        out.append(ln)
+        total += len(ln) + 1
+    return "\n".join(out)
+
+
+def _keep_guide(guides: "collections.OrderedDict", key: str, lines: str) -> None:
+    guides.pop(key, None)
+    guides[key] = lines
+    while len(guides) > KEPT_GUIDES:
+        guides.popitem(last=False)
 
 
 def _keep_text(seen: "collections.OrderedDict", ob: Observation) -> List[Tuple[str, str]]:

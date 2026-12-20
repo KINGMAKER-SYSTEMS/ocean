@@ -222,7 +222,9 @@ _CMD_WORDS = {"press": "press", "click": "click", "dclick": "double_click",
               # expanded by the loop into the go-to-folder keys before anything runs
               "goto": "goto", "go_to": "goto",
               # answered by the loop from the app's own menus; touches nothing
-              "find": "find", "commands": "find"}
+              "find": "find", "commands": "find",
+              # answered by the loop from this Mac's own help books; touches nothing
+              "help": "help", "howto": "help", "manual": "help"}
 _RISK_MARK = {"!high": "high", "!medium": "medium", "!low": "low"}
 _CLICK_KINDS = ("click", "double_click", "right_click")
 _MOD_WORDS = {"cmd": "cmd", "command": "cmd", "shift": "shift", "alt": "alt", "option": "alt",
@@ -505,6 +507,11 @@ def _one_command(toks: List[Tuple[str, Any]]) -> Dict[str, Any]:
         q = " ".join(str(t[1]) for t in args).strip()
         if not q or len(q) > 120 or any(ch in q for ch in "\n\r\t"):
             raise InvalidAction('find needs a few words in quotes: find "export as pdf"')
+        raw["query"] = q
+    elif do == "help":
+        q = " ".join(str(t[1]) for t in args).strip()
+        if not q or len(q) > 120 or any(ch in q for ch in "\n\r\t"):
+            raise InvalidAction('help needs a few words in quotes: help "combine pdfs"')
         raw["query"] = q
     elif do == "wait":
         if len(args) != 1 or ints[0] is None:

@@ -1406,3 +1406,37 @@ class AsWritten(unittest.TestCase):
             self.assertEqual((a.target, a.to), (1, 3), line)
         with self.assertRaises(InvalidAction):
             validate(parse_command_line('drag "nothing.txt" to "Documents"')[0], ob)
+
+
+class WorkingMemory(unittest.TestCase):
+    def tearDown(self):
+        self.h.close()
+
+    def test_a_reply_with_no_command_is_shown_back_once(self):
+        prose = "The folder is open. I should open the Mail folder next.\n\nLet me open the Mail folder."
+
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            return chunks(prose if n == 1 else "wait 20" if n == 2 else 'done "ok"')
+        self.h = h = Harness(rule)
+        r = h.pilot.say("look in mail")
+        h.wait_done(r["task_id"])
+        m1, m2, m3 = (q["body"]["messages"] for q in h.model.requests[:3])
+        self.assertEqual([m["role"] for m in m1], ["system", "user", "user"])
+        self.assertEqual([m["role"] for m in m2], ["system", "user", "assistant", "user"])
+        self.assertEqual(m2[2]["content"], prose)
+        self.assertIn("Your last reply had no command", last_user_text(h.model.requests[1]["body"]))
+        self.assertEqual([m["role"] for m in m3], ["system", "user", "user"])      # once
+
+    def test_what_it_said_twelve_looks_ago_is_still_with_it(self):
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            if n <= 9:
+                return chunks("File %d mentions Larkspur.\nwait 10" % n)
+            return chunks('done "ok"')
+        self.h = h = Harness(rule)
+        r = h.pilot.say("which files mention it")
+        h.wait_done(r["task_id"])
+        seen = last_user_text(h.model.requests[9]["body"])
+        for n in range(1, 10):
+            self.assertIn("File %d mentions Larkspur." % n, seen)

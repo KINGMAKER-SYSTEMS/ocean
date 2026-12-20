@@ -397,7 +397,7 @@ class Observation(object):
             lines.extend("  " + one_line(x, 600) for x in changes[:8])
         if said:
             lines.append("What you said after earlier looks (your own notes; what you read then still holds):")
-            lines.extend("  " + one_line(x, 200) for x in said[-4:])
+            lines.extend("  " + one_line(x, 200) for x in said[-12:])
         if kept:
             lines.append("Text you saw earlier in this task in other windows (kept for you: no need to go back and look):")
             for where, text in kept:

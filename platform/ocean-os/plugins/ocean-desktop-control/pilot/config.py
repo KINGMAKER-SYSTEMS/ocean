@@ -61,6 +61,8 @@ class Config:
     goto_panel_wait_ms: int = 1500     # how long goto waits for a Save or Open panel to appear
     menu_commands: bool = True         # `menu "File > Save"`, and the app's menu names in the planner's view
     name_wait_ms: int = 900            # how long a later command of a reply waits for the element it names to appear
+    help_lookup: bool = False          # read this Mac's own help books for how an app does a task (helpbook.py)
+    help_fetch: bool = True            # fetch a topic's steps from Apple's help site when not cached (only the topic id goes out)
     notebook: bool = True              # learn from finished tasks on this Mac and recall what fits (notebook.py)
     goto_field_wait_ms: int = 400      # for the go-to-folder field to open before typing into it
     # A request that is one plain command (open an app, scroll, press a key,

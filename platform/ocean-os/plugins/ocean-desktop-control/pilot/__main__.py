@@ -39,6 +39,10 @@ def cmd_serve(a) -> int:
         cfg.notebook = False
     if getattr(a, "no_instant", False):
         cfg.instant = False
+    if getattr(a, "help_lookup", False):
+        cfg.help_lookup = True
+    if getattr(a, "help_offline", False):
+        cfg.help_fetch = False
     cfg.resume_after_idle_ms = a.resume_after_idle_ms
     m = resolve_models(a.model_url, a.model, a.vision_model_url, a.vision_model, a.model_peer)
     if not m["url"]:
@@ -223,6 +227,10 @@ def main(argv=None) -> int:
     s.add_argument("--keep-frames", action="store_true")
     s.add_argument("--no-notebook", action="store_true",
                    help="neither recall what earlier tasks on this Mac taught nor learn from this run")
+    s.add_argument("--help-lookup", action="store_true",
+                   help="read this Mac's own help books for how an app does a task, as hints for the planner")
+    s.add_argument("--help-offline", action="store_true",
+                   help="with --help-lookup: use only help text already on this Mac, fetch nothing")
     s.add_argument("--no-instant", action="store_true",
                    help="ask the planner even for one plain command (open an app, scroll, press a key)")
     s.add_argument("--listen", action="store_true", help="open the microphone through the helper")
