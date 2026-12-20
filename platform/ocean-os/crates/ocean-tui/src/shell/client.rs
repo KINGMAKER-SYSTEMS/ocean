@@ -960,7 +960,6 @@ impl DaemonClient {
 
     /// `POST /v1/component/event` — deliver a user interaction event for a
     /// rendered component to a waiting `component_wait` tool call.
-    #[allow(dead_code)]
     pub async fn post_component_event(
         &self,
         session_id: AgentSessionId,
@@ -995,7 +994,6 @@ impl DaemonClient {
 
     /// Convenience wrapper around [`Self::post_component_event`] for `confirm`
     /// component responses.
-    #[allow(dead_code)]
     pub async fn post_confirm_event(
         &self,
         session_id: AgentSessionId,
@@ -1015,7 +1013,6 @@ fn confirm_event_payload(confirmed: bool) -> serde_json::Value {
 }
 
 /// Build the JSON payload expected by `POST /v1/component/event`.
-#[allow(dead_code)]
 pub fn component_event_body(
     session_id: AgentSessionId,
     component_id: &str,
@@ -1030,7 +1027,6 @@ pub fn component_event_body(
 
 /// Build the `POST /v1/component/event` JSON payload for a `confirm`
 /// component response.
-#[allow(dead_code)]
 pub fn confirm_component_event_body(
     session_id: AgentSessionId,
     component_id: &str,
