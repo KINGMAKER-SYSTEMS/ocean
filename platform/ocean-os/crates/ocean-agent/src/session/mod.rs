@@ -2379,6 +2379,9 @@ mod history_search_tests {
 }
 
 #[cfg(test)]
+mod autotitle;
+
+#[cfg(test)]
 mod title_tests {
     use super::*;
 
