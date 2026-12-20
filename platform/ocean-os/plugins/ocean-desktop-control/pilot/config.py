@@ -39,7 +39,8 @@ class Config:
     think_always: bool = False          # let the planner reason before every reply, not only when stuck (slower; for measuring)
     stuck_max_tokens: int = 1500
     # Screen models that answer in the UI-TARS format (see pilot/tars.py).
-    vision_style: str = "auto"          # auto (by model name) | generic | tars
+    vision_style: str = "auto"          # auto (by model name) | generic | tars | owl
+    owl_image_turns: int = 2            # earlier screenshots replayed to a GUI-Owl acting model (each costs time and context)
     sight_family: str = ""              # screen-pointing model for what the element list cannot show: qwen | holo2 | guiowl | tars
     tars_min_image_tokens: int = 1024   # the serving build's image size clamp, in 28x28 patches
     tars_max_image_tokens: int = 2048

@@ -19,7 +19,7 @@ import uuid
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 from . import prompts
-from . import tars
+from . import owl, tars
 from .actions import (Action, InvalidAction, execute, ground, parse_reply, parse_uitars,
                       split_reply, validate, why_not_a_command)
 from . import discover
@@ -164,6 +164,8 @@ class Task(object):
         self.cycles = 0
         self.first_action_ms = None  # type: Optional[float]
         self.recent = []           # type: List[str]
+        self.owl_turns = []        # type: List[Dict[str, Any]]   # acting screen model: its reply, sentence and picture per step
+        self.owl_pointer = None    # where that model's last pointer action left the cursor, 0..1000
         self.notes = []            # type: List[str]
         self.prev_signature = None
         self.prev_items = None       # what the look the planner last saw showed (observe.items_of)
@@ -276,6 +278,7 @@ class Pilot(object):
         self.display_frame = None  # type: Optional[Frame]
         self._planner_no_images = False
         self._tars_call = False
+        self._owl_call = False
         self._batch_focus = None
         self._menu_names = {}  # type: Dict[Any, List[str]]   # pid -> menu names, read once
         self._commands = {}    # type: Dict[Any, Any]         # pid -> discover.Index of the app's menu commands
@@ -1135,7 +1138,8 @@ class Pilot(object):
         self._batch_prev = None         # the kind of the last action of this reply that ran
         t_last = t_plan0
         retried = False
-        tars_call = self._tars_call and not instant
+        owl_call = self._owl_call and not instant
+        tars_call = (self._tars_call or owl_call) and not instant   # any model that acts from the picture in its own format
         # reasoning is for the text planner; a screen model taking the stuck
         # step is itself the escalation
         think = (task.think_next or self.cfg.think_always) and bool(self.cfg.stuck_reasoning) and client is self.planner \
@@ -1146,6 +1150,10 @@ class Pilot(object):
         if tars_call:
             think_extra = {"reasoning_effort": None}
             call_tokens = self.cfg.tars_reply_tokens
+        if owl_call:
+            ex = owl.request_extras()
+            call_tokens = int(ex.pop("max_tokens", 0)) or self.cfg.tars_reply_tokens
+            think_extra = dict(ex, reasoning_effort=None)
         if think:
             task.thought += 1
             self.journal.write(task.id, "thinking", {"effort": self.cfg.stuck_reasoning})
@@ -1199,7 +1207,18 @@ class Pilot(object):
                     elif kind == "end":
                         if not raw_seen:
                             try:
-                                if tars_call:
+                                if owl_call:
+                                    s2, calls = owl.parse(val)     # InvalidAction when there is no call in it
+                                    fr = ob.frame
+                                    fw, fh = (int(fr.w), int(fr.h)) if fr else (0, 0)
+                                    acts = owl.convert(calls[:1], fw, fh, task.owl_pointer, s2)
+                                    task.owl_turns.append({"reply": val, "action": s2 or "", "image": ob.image_b64})
+                                    for t in task.owl_turns[:-(self.cfg.owl_image_turns + 1)]:
+                                        t.pop("image", None)       # older steps are replayed as one line each
+                                    task.owl_pointer = owl.pointer_after(calls[:1], task.owl_pointer, fw, fh)
+                                    if s2:
+                                        self._caption(s2, "assistant", 4000)
+                                elif tars_call:
                                     acts = parse_uitars(val)
                                     if not acts:
                                         raise InvalidAction("no action in reply: %r" % val.strip()[:160])
@@ -1401,7 +1420,21 @@ class Pilot(object):
         task.last_look = obs_text
         use_vision = ob.image_b64 is not None and self.vision is not None
         client = self.vision if use_vision else self.planner
-        self._tars_call = bool(use_vision and tars.is_tars(self.vision.model, self.cfg.vision_style))
+        self._owl_call = bool(use_vision and owl.is_owl(self.vision.model, self.cfg.vision_style))
+        self._tars_call = bool(use_vision and not self._owl_call and
+                               tars.is_tars(self.vision.model, self.cfg.vision_style))
+        if self._owl_call:
+            # a model trained to operate a computer from the picture: the goal, its own earlier
+            # steps and pictures, and what the pilot has to tell it, in the layout it was trained on
+            goal = one_line(task.goal, 2000)
+            if task.corrections:
+                goal += " (Corrections, latest wins: %s)" % "; ".join(one_line(c, 400) for c in task.corrections)
+            msgs = owl.messages(goal, task.owl_turns, ob.image_b64, " ".join(notes) if notes else None,
+                                list(task.guides.values()) or None, self.cfg.owl_image_turns)
+            self.journal.write(task.id, "model_request", {
+                "prefix": task.prefix_hash, "style": "owl", "model": client.model, "turns": len(task.owl_turns),
+                "image": ob.image_hash, "observation": obs_text[:6000]})
+            return msgs, client
         if self._tars_call:
             # this kind of model decides from the picture alone, in its own format
             msgs = tars.messages(goal_text, task.recent, ob.image_b64,

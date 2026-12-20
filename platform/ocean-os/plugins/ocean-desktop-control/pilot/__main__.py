@@ -219,7 +219,7 @@ def main(argv=None) -> int:
     s.add_argument("--vision-model")
     s.add_argument("--model-peer", help="name of a peer in Ocean's mesh configuration")
     s.add_argument("--mode", choices=("ax", "vision", "auto"), default="auto")
-    s.add_argument("--vision-style", choices=("auto", "generic", "tars"), default="auto",
+    s.add_argument("--vision-style", choices=("auto", "generic", "tars", "owl"), default="auto",
                    help="reply format of the vision model (auto: by model name)")
     s.add_argument("--max-steps", type=int, default=None, help="steps before a task is stopped (default 150)")
     s.add_argument("--max-candidates", type=int, default=120)
