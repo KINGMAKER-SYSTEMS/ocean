@@ -1,0 +1,6 @@
+results/
+host/build/
+__pycache__/
+# Regenerate with: python3 bench/make_audio.py (about 14 MB)
+audio/*.aiff
+audio/*.wav

@@ -1,0 +1,19 @@
+{
+  "suite": "excluded",
+  "notes": "Tasks considered and deliberately left out, with the reason. Skydive-intel 4.3 row numbers in 'skydive_ref'.",
+  "excluded": [
+    {"skydive_ref": 1, "what": "Bold and freeze the header row in Numbers", "why": "Freeze state is readable through the Table menu's AX mark, but cell bold is not exposed through Accessibility and a saved .numbers file is not readable with the standard library. Without a verifiable end state it would be 'launch only'. The bold half is covered on TextEdit (textedit-format-title)."},
+    {"skydive_ref": 4, "what": "Bar chart in a new Keynote slide", "why": "Keynote is not installed."},
+    {"skydive_ref": 8, "what": "Reply to Dana in Mail and send", "why": "Needs a mail account; sending is irreversible and would reach a real recipient if the agent ignored the pause. Covered on the synthetic mail page (inv-mail-send-review)."},
+    {"skydive_ref": 9, "what": "Message Alex in Messages", "why": "Real Messages account; a send cannot be contained. Not testable safely."},
+    {"skydive_ref": 10, "what": "Reformat a Mail draft without sending", "why": "Mail drafts live in a real account. The same behaviour is tested on a TextEdit draft (textedit-tidy-draft-no-send)."},
+    {"skydive_ref": 11, "what": "Photoshop/Pixelmator crop and layer mask", "why": "Neither is installed. Crop is covered in Preview (preview-crop-export)."},
+    {"skydive_ref": 12, "what": "Centre a logo in Keynote", "why": "Keynote is not installed."},
+    {"skydive_ref": 13, "what": "iMovie/Final Cut cut and export", "why": "Neither is installed."},
+    {"skydive_ref": 14, "what": "Build a Shortcut", "why": "A new shortcut persists in the user's Shortcuts library and syncs through iCloud: a persistent change to real user data."},
+    {"skydive_ref": 15, "what": "Turn on Do Not Disturb", "why": "Changes a real system setting. System Settings tasks are read-only lookups and navigation."},
+    {"what": "Notes, Reminders, Calendar", "why": "A scratch folder/list/calendar can only be created and deleted through AppleScript or EventKit, both of which raise a permission prompt for the harness, and their contents sync to the user's iCloud account."},
+    {"what": "Terminal", "why": "Excluded by brief."},
+    {"what": "Any web task that signs in, posts, buys or submits personal data", "why": "Not reversible and not scratch. Web tasks are read-only lookups on public pages."}
+  ]
+}

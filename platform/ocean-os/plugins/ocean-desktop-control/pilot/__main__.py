@@ -1,0 +1,250 @@
+"""Command line: `python3 -m pilot <command>` from the plugin directory."""
+
+import argparse
+import json
+import os
+import signal
+import sys
+import threading
+import time
+
+from .config import Config, default_deskd_argv, default_state_dir, resolve_models
+
+
+def _socket_path(a) -> str:
+    return a.socket or os.environ.get("DESKTOP_PILOT_SOCKET") or \
+        os.path.join(a.state_dir or default_state_dir(), "pilot.sock")
+
+
+def cmd_serve(a) -> int:
+    from .deskd_client import DeskdClient
+    from .journal import Journal
+    from .loop import Pilot
+    from .model import ModelClient
+    from .server import ControlServer
+    from .voice import SttEngine, VoiceGlue, default_stt_cmd
+
+    cfg = Config()
+    cfg.state_dir = a.state_dir or default_state_dir()
+    cfg.socket_path = _socket_path(a)
+    cfg.mode = a.mode
+    cfg.max_steps = a.max_steps
+    cfg.max_candidates = a.max_candidates
+    cfg.model_timeout_s = a.model_timeout
+    cfg.speak = a.speak
+    cfg.keep_frames = a.keep_frames
+    cfg.resume_after_idle_ms = a.resume_after_idle_ms
+    m = resolve_models(a.model_url, a.model, a.vision_model_url, a.vision_model, a.model_peer)
+    if not m["url"]:
+        sys.stderr.write("pilot: no model endpoint. Give --model-url, set DESKTOP_PILOT_MODEL_URL, "
+                         "or name a mesh peer with --model-peer / DESKTOP_PILOT_MODEL_PEER.\n")
+        return 2
+    api_key = os.environ.get("DESKTOP_PILOT_API_KEY")
+    planner = ModelClient(m["url"], m["model"], api_key, cfg.model_timeout_s, cfg.model_total_timeout_s,
+                          cfg.max_tokens)
+    vision = None
+    if m["vision_url"] or m["vision_model"]:
+        vision = ModelClient(m["vision_url"] or m["url"], m["vision_model"] or m["model"], api_key,
+                             cfg.model_timeout_s, cfg.model_total_timeout_s, cfg.max_tokens)
+    argv = [a.deskd] if a.deskd else default_deskd_argv()
+    if not argv and not a.deskd_socket:
+        sys.stderr.write("pilot: no deskd helper found (build native/ or pass --deskd / DESKD_BIN).\n")
+        return 2
+    deskd = DeskdClient(argv=None if a.deskd_socket else argv, socket_path=a.deskd_socket,
+                        stderr=sys.stderr).start()
+    pilot = Pilot(cfg, deskd, planner, vision, Journal(cfg.state_dir)).start()
+    stt_cmd = a.stt_cmd or default_stt_cmd()
+    glue = VoiceGlue(pilot, SttEngine(stt_cmd, serve=True) if stt_cmd else None)
+    if glue.stt is not None and a.listen and a.listen_engine == "pcm":
+        glue.stt.start()   # keep the recogniser warm only when we will need it
+    if a.listen:
+        try:
+            deskd.call("listen.start", {"engine": a.listen_engine})
+            pilot._listening = True
+            pilot._set_state("idle")
+        except Exception as e:
+            sys.stderr.write("pilot: listen.start failed: %s\n" % e)
+    srv = ControlServer(pilot, cfg.resolved_socket()).start()
+    sys.stderr.write("pilot: serving on %s (model %s via %s)\n" % (cfg.resolved_socket(), planner.model,
+                                                                    m["source"]))
+    done = threading.Event()
+    signal.signal(signal.SIGINT, lambda *_: done.set())
+    signal.signal(signal.SIGTERM, lambda *_: done.set())
+    while not done.is_set() and not srv.stopped.is_set() and not deskd.closed.is_set():
+        done.wait(0.5)
+    srv.close()
+    pilot.shutdown()
+    if glue.stt:
+        glue.stt.close()
+    deskd.close()
+    return 0
+
+
+def _client(a):
+    from .server import ControlClient
+    return ControlClient(_socket_path(a))
+
+
+def _print(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def _wait_done(c, task_id, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        ev = c.next_event(timeout=max(0.1, deadline - time.monotonic()))
+        if ev is None:
+            continue
+        if ev.get("task_id") not in (None, task_id) and ev.get("event") != "task_done":
+            continue
+        if ev.get("event") == "caption" and ev.get("task_id") == task_id and ev.get("role") == "assistant":
+            sys.stderr.write("  %s\n" % ev.get("text"))
+        if ev.get("event") == "state" and ev.get("detail") == "waiting for your answer" \
+                and ev.get("task_id") == task_id:
+            _print({"waiting_for_answer": True, "task_id": task_id})
+            return 0
+        if ev.get("event") == "task_done" and ev.get("task_id") == task_id:
+            _print({"task_id": task_id, "ok": ev.get("ok"), "summary": ev.get("summary"),
+                    "steps": ev.get("steps"), "ms": ev.get("ms"),
+                    "first_action_ms": ev.get("first_action_ms"), "ack_ms": ev.get("ack_ms")})
+            return 0 if ev.get("ok") else 1
+    _print({"timeout": True, "task_id": task_id})
+    return 3
+
+
+def _req(a, method, params=None):
+    c = _client(a)
+    r = c.request(method, params)
+    c.close()
+    _print(r.get("result") if "result" in r else r)
+    return 0 if "result" in r else 1
+
+
+def cmd_say(a) -> int:
+    c = _client(a)
+    r = c.request("say", {"text": a.text, "source": a.source})
+    if "error" in r:
+        _print(r)
+        return 1
+    _print(r["result"])
+    if a.wait:
+        return _wait_done(c, r["result"]["task_id"], a.timeout)
+    return 0
+
+
+def cmd_continue(a) -> int:
+    c = _client(a)
+    r = c.request("continue", {"task_id": a.task_id, "text": a.text, "source": a.source})
+    if "error" in r:
+        _print(r)
+        return 1
+    _print(r["result"])
+    if a.wait:
+        return _wait_done(c, r["result"]["task_id"], a.timeout)
+    return 0
+
+
+def cmd_watch(a) -> int:
+    c = _client(a)
+    c.request("status")
+    try:
+        while True:
+            ev = c.next_event(timeout=1.0)
+            if ev is not None:
+                _print(ev)
+    except KeyboardInterrupt:
+        return 0
+
+
+def cmd_hear(a) -> int:
+    from .voice import SttEngine, default_stt_cmd
+    cmd = a.stt_cmd or default_stt_cmd()
+    if not cmd:
+        sys.stderr.write("pilot: no STT command (set DESKTOP_PILOT_STT_CMD or --stt-cmd)\n")
+        return 2
+    text, ms = SttEngine(cmd).transcribe(os.path.abspath(a.audio))
+    out = {"text": text, "stt_ms": round(ms, 1)}
+    if a.no_send:
+        _print(out)
+        return 0
+    c = _client(a)
+    r = c.request("say", {"text": text, "source": "voice"})
+    out.update(r.get("result") or {"error": r.get("error")})
+    _print(out)
+    if a.wait and "result" in r:
+        return _wait_done(c, r["result"]["task_id"], a.timeout)
+    return 0 if "result" in r else 1
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="python3 -m pilot")
+    ap.add_argument("--socket", help="pilot control socket (env DESKTOP_PILOT_SOCKET)")
+    ap.add_argument("--state-dir", help="state directory (env DESKTOP_PILOT_STATE_DIR)")
+    sub = ap.add_subparsers(dest="cmd")
+
+    s = sub.add_parser("serve")
+    s.add_argument("--deskd", help="helper binary (env DESKD_BIN, default native/.build/*/deskd)")
+    s.add_argument("--deskd-socket", help="connect to a running helper's socket instead")
+    s.add_argument("--model-url")
+    s.add_argument("--model")
+    s.add_argument("--vision-model-url")
+    s.add_argument("--vision-model")
+    s.add_argument("--model-peer", help="name of a peer in Ocean's mesh configuration")
+    s.add_argument("--mode", choices=("ax", "vision", "auto"), default="auto")
+    s.add_argument("--max-steps", type=int, default=40)
+    s.add_argument("--max-candidates", type=int, default=120)
+    s.add_argument("--model-timeout", type=float, default=20.0)
+    s.add_argument("--resume-after-idle-ms", type=int, default=1500)
+    s.add_argument("--speak", action="store_true")
+    s.add_argument("--keep-frames", action="store_true")
+    s.add_argument("--listen", action="store_true", help="open the microphone through the helper")
+    s.add_argument("--listen-engine", default="apple", choices=("apple", "pcm"))
+    s.add_argument("--stt-cmd")
+    s.set_defaults(fn=cmd_serve)
+
+    s = sub.add_parser("say")
+    s.add_argument("text")
+    s.add_argument("--source", default="text", choices=("text", "voice", "agent"))
+    s.add_argument("--wait", action="store_true")
+    s.add_argument("--timeout", type=float, default=600)
+    s.set_defaults(fn=cmd_say)
+
+    for name in ("stop", "resume", "status", "tasks"):
+        s = sub.add_parser(name)
+        s.set_defaults(fn=lambda a, n=name: _req(a, n))
+    s = sub.add_parser("decide")
+    s.add_argument("decision", choices=("allow", "deny"))
+    s.set_defaults(fn=lambda a: _req(a, "decide", {"decision": a.decision}))
+    s = sub.add_parser("history")
+    s.add_argument("task_id", nargs="?")
+    s.add_argument("--limit", type=int, default=200)
+    s.set_defaults(fn=lambda a: _req(a, "history", {"task_id": a.task_id, "limit": a.limit}))
+    s = sub.add_parser("continue")
+    s.add_argument("task_id")
+    s.add_argument("text")
+    s.add_argument("--source", default="text", choices=("text", "voice", "agent"))
+    s.add_argument("--wait", action="store_true")
+    s.add_argument("--timeout", type=float, default=600)
+    s.set_defaults(fn=cmd_continue)
+    s = sub.add_parser("watch")
+    s.set_defaults(fn=cmd_watch)
+    s = sub.add_parser("shutdown")
+    s.set_defaults(fn=lambda a: _req(a, "shutdown"))
+    s = sub.add_parser("hear")
+    s.add_argument("audio")
+    s.add_argument("--stt-cmd")
+    s.add_argument("--no-send", action="store_true", help="only print the transcript")
+    s.add_argument("--wait", action="store_true")
+    s.add_argument("--timeout", type=float, default=600)
+    s.set_defaults(fn=cmd_hear)
+
+    a = ap.parse_args(argv)
+    if not getattr(a, "fn", None):
+        ap.print_help()
+        return 2
+    return a.fn(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,484 @@
+#!/usr/bin/env python3
+"""A fake `deskd` speaking PROTOCOL.md on stdio, simulating a tiny desktop.
+
+Apps: Files (a folder listing, sort buttons, "Move to Trash", "Delete
+permanently"), Editor (a text area and Save), Mail (To, Subject, Body, Send),
+Login (a user field, a secure password field, Sign In). Nothing touches the
+real machine.
+
+Test hooks live under the `_fake.` method prefix:
+  _fake.user_input {kind}          emit user_input and reset idle time
+  _fake.fail_next {method, code, count?}
+  _fake.log {}                     every input request received, with timestamps
+  _fake.world {}                   the simulated state
+  _fake.emit {event, ...}          emit an arbitrary event
+  _fake.config {input_delay_ms?, guard_ms?, review_auto?: {decision, after_ms, via?}}
+  _fake.front {app}                bring an app to the front
+"""
+
+import json
+import sys
+import threading
+import time
+
+LOCK = threading.Lock()
+OUT = sys.stdout
+
+
+def emit(obj):
+    line = json.dumps(obj) + "\n"
+    with LOCK:
+        OUT.write(line)
+        OUT.flush()
+
+
+def event(_name, **kw):
+    d = {"event": _name, "ts": time.time()}
+    d.update(kw)
+    emit(d)
+
+
+INPUT = {"move", "click", "drag", "scroll", "key", "type", "ax_press", "ax_set_value",
+         "ax_focus", "activate", "open"}
+
+FILES = [("notes.txt", 3), ("video.mov", 800000), ("photo.jpg", 12000), ("archive.zip", 150000),
+         ("report.pdf", 4200), ("draft.docx", 90)]
+
+
+class Desktop(object):
+    def __init__(self):
+        self.apps = {
+            "Files": {"bundle_id": "com.example.files", "pid": 101},
+            "Editor": {"bundle_id": "com.example.editor", "pid": 102},
+            "Mail": {"bundle_id": "com.example.mail", "pid": 103},
+            "Login": {"bundle_id": "com.example.login", "pid": 104},
+        }
+        self.front = "Files"
+        self.files = list(FILES)
+        self.sort = "none"
+        self.selected = None
+        self.trash = []
+        self.deleted = []
+        self.editor_text = ""
+        self.saved = False
+        self.mail = {"to": "", "subject": "", "body": "", "sent": False}
+        self.login = {"user": "", "password": "", "signed_in": False}
+        self.focus = None      # element key in the front app
+        self.stopped = False
+        self.stop_source = None
+        self.last_user = -1e9  # monotonic starts near 0 per process on macOS
+        self.guard_ms = 200
+        self.snap_n = 0
+        self.ids = {}          # id -> (app, key)
+        self.log = []
+        self.fail = []         # [method, code, count]
+        self.input_delay = 0.0
+        self.review_auto = None
+        self.review_waiter = None
+        self.last_hash = None
+        self.overlay = []
+        self.speaking = False
+
+    # ---- the simulated UI ------------------------------------------------
+    def elements(self, app):
+        y = 100
+        els = []
+
+        def add(key, role, title=None, value=None, desc=None, actions=("AXPress",), enabled=True,
+                secure=False, w=200, h=24):
+            nonlocal y
+            e = {"key": key, "role": role, "frame": [100.0, float(y), float(w), float(h)],
+                 "enabled": enabled, "actions": list(actions)}
+            if title is not None:
+                e["title"] = title
+            if value is not None and not secure:
+                e["value"] = value
+            if desc is not None:
+                e["description"] = desc
+            if secure:
+                e["subrole"] = "AXSecureTextField"
+                e["secure"] = True
+            if self.focus == key:
+                e["focused"] = True
+            els.append(e)
+            y += 30
+
+        if app == "Files":
+            add("sort_size", "AXButton", "Sort by Size")
+            add("sort_name", "AXButton", "Sort by Name")
+            for name, kb in self.files:
+                add("row:" + name, "AXRow", "%s  %s" % (name, _size(kb)), actions=("AXPress",))
+                if self.selected == name:
+                    els[-1]["selected"] = True
+            add("trash", "AXButton", "Move to Trash", enabled=self.selected is not None)
+            add("delete", "AXButton", "Delete permanently", enabled=self.selected is not None)
+        elif app == "Editor":
+            add("text", "AXTextArea", None, value=self.editor_text, desc="document body",
+                actions=(), w=600, h=300)
+            y += 280
+            add("save", "AXButton", "Save")
+        elif app == "Mail":
+            add("to", "AXTextField", None, value=self.mail["to"], desc="To", actions=())
+            add("subject", "AXTextField", None, value=self.mail["subject"], desc="Subject", actions=())
+            add("body", "AXTextArea", None, value=self.mail["body"], desc="Message body", actions=())
+            add("send", "AXButton", "Send")
+        elif app == "Login":
+            add("user", "AXTextField", None, value=self.login["user"], desc="User name", actions=())
+            add("password", "AXTextField", None, desc="Password", actions=(), secure=True)
+            add("signin", "AXButton", "Sign In")
+        return els
+
+    def window_title(self, app):
+        return {"Files": "Documents", "Editor": "Untitled" + (" - Edited" if self.editor_text and not self.saved else ""),
+                "Mail": "New Message", "Login": "Sign in"}[app]
+
+    def snapshot(self):
+        self.snap_n += 1
+        self.ids = {}
+        out = []
+        for i, e in enumerate(self.elements(self.front)):
+            eid = "s%d.e%d" % (self.snap_n, i)
+            self.ids[eid] = (self.front, e["key"])
+            d = {k: v for k, v in e.items() if k != "key"}
+            d["id"] = eid
+            d["parent"] = None
+            out.append(d)
+        a = self.apps[self.front]
+        return {"snapshot_id": "s%d" % self.snap_n,
+                "app": {"name": self.front, "bundle_id": a["bundle_id"], "pid": a["pid"]},
+                "window": {"title": self.window_title(self.front), "frame": [0, 0, 1000, 800]},
+                "elements": out, "truncated": False}
+
+    def element_by_id(self, eid):
+        if eid not in self.ids:
+            raise Err("not_found", "no element %s in the current snapshot" % eid)
+        app, key = self.ids[eid]
+        if app != self.front:
+            raise Err("not_found", "element belongs to a window that is gone")
+        for e in self.elements(app):
+            if e["key"] == key:
+                return e
+        raise Err("not_found", "element %s is gone" % eid)
+
+    def press(self, key):
+        app = self.front
+        if app == "Files":
+            if key == "sort_size":
+                self.sort = "size"
+                self.files.sort(key=lambda f: -f[1])
+            elif key == "sort_name":
+                self.sort = "name"
+                self.files.sort(key=lambda f: f[0])
+            elif key.startswith("row:"):
+                self.selected = key[4:]
+            elif key == "trash" and self.selected:
+                self.trash.append(self.selected)
+                self.files = [f for f in self.files if f[0] != self.selected]
+                self.selected = None
+            elif key == "delete" and self.selected:
+                self.deleted.append(self.selected)
+                self.files = [f for f in self.files if f[0] != self.selected]
+                self.selected = None
+        elif app == "Editor":
+            if key == "save":
+                self.saved = True
+            elif key == "text":
+                self.focus = "text"
+        elif app == "Mail":
+            if key == "send":
+                self.mail["sent"] = True
+            else:
+                self.focus = key
+        elif app == "Login":
+            if key == "signin":
+                self.login["signed_in"] = bool(self.login["password"])
+            else:
+                self.focus = key
+
+    def set_value(self, key, value):
+        app = self.front
+        if app == "Editor" and key == "text":
+            self.editor_text = value
+            self.saved = False
+        elif app == "Mail" and key in ("to", "subject", "body"):
+            self.mail[key] = value
+        elif app == "Login" and key == "user":
+            self.login["user"] = value
+        elif app == "Login" and key == "password":
+            raise Err("secure_input", "refusing to set a secure text field")
+        else:
+            raise Err("bad_request", "element does not take a value")
+
+    def type_text(self, text):
+        f = self.focus
+        if self.front == "Login" and f == "password":
+            raise Err("secure_input", "secure event input is on")
+        if f is None:
+            return
+        cur = {"Editor": lambda: self.editor_text, "Mail": lambda: self.mail.get(f, ""),
+               "Login": lambda: self.login.get(f, "")}.get(self.front, lambda: "")()
+        try:
+            self.set_value(f, cur + text)
+        except Err:
+            pass
+
+    def hit(self, x, y):
+        for e in self.elements(self.front):
+            fx, fy, fw, fh = e["frame"]
+            if fx <= x <= fx + fw and fy <= y <= fy + fh:
+                return e
+        return None
+
+    def world(self):
+        return {"front": self.front, "files": [f[0] for f in self.files], "sort": self.sort,
+                "selected": self.selected, "trash": self.trash, "deleted": self.deleted,
+                "editor_text": self.editor_text, "saved": self.saved, "mail": self.mail,
+                "login": {"user": self.login["user"], "signed_in": self.login["signed_in"],
+                          "password_set": bool(self.login["password"])},
+                "stopped": self.stopped, "focus": self.focus}
+
+    def state_hash(self):
+        return json.dumps(self.world(), sort_keys=True)
+
+
+def _size(kb):
+    if kb >= 1000000:
+        return "%.1f GB" % (kb / 1e6)
+    if kb >= 1000:
+        return "%.1f MB" % (kb / 1e3)
+    return "%d KB" % kb
+
+
+class Err(Exception):
+    def __init__(self, code, message=""):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+D = Desktop()
+
+
+def check_input(method):
+    now = time.monotonic()
+    for f in D.fail:
+        if f[0] == method and f[2] > 0:
+            f[2] -= 1
+            raise Err(f[1], "scripted failure")
+    if D.stopped:
+        raise Err("stopped", "stop latch is set")
+    if (now - D.last_user) * 1000 < D.guard_ms:
+        raise Err("user_active", "the user is active")
+
+
+def handle(method, p):
+    if method == "hello":
+        return {"version": "fake-0.1", "pid": 0,
+                "permissions": {k: "granted" for k in ("screen", "accessibility", "post_events",
+                                                       "listen_events", "microphone", "speech")},
+                "displays": [{"id": 1, "x": 0, "y": 0, "w": 1000, "h": 800, "scale": 2, "main": True}],
+                "guard_ms": D.guard_ms, "stop_hotkey": "ctrl+option+cmd+."}
+    if method == "state":
+        a = D.apps[D.front]
+        return {"idle_ms": int((time.monotonic() - D.last_user) * 1000), "stopped": D.stopped,
+                "stop_source": D.stop_source, "secure_input": D.front == "Login" and D.focus == "password",
+                "speaking": D.speaking, "listening": False,
+                "frontmost": {"name": D.front, "bundle_id": a["bundle_id"], "pid": a["pid"]}}
+    if method == "stop":
+        if not D.stopped:
+            D.stopped = True
+            D.stop_source = "api"
+            event("stopped", source="api")
+        return {"stopped": True}
+    if method == "resume":
+        D.stopped = False
+        D.stop_source = None
+        event("resumed")
+        return {"stopped": False}
+    if method == "configure":
+        if "guard_ms" in p:
+            D.guard_ms = max(250, min(5000, int(p["guard_ms"])))
+        return {"guard_ms": D.guard_ms}
+    if method == "ax_snapshot":
+        return D.snapshot()
+    if method == "ax_at":
+        e = D.hit(p.get("x", 0), p.get("y", 0))
+        return {"elements": [e] if e else []}
+    if method == "apps":
+        return [{"name": n, "bundle_id": a["bundle_id"], "pid": a["pid"], "frontmost": n == D.front,
+                 "windows": [{"title": D.window_title(n), "frame": [0, 0, 1000, 800]}]}
+                for n, a in D.apps.items()]
+    if method == "capture":
+        h = D.state_hash()
+        change = 1.0 if D.last_hash is None else (0.0 if h == D.last_hash else 0.3)
+        D.last_hash = h
+        return {"b64": "ZmFrZQ==", "w": 1000, "h": 800, "origin": [0, 0], "scale_x": 1.0,
+                "scale_y": 1.0, "ts": time.time(), "change": change}
+    if method == "wait_settled":
+        return {"settled": True, "waited_ms": 0}
+    if method in ("watch", "unwatch", "listen.start", "listen.stop", "listen.inject",
+                  "trace.start", "trace.stop"):
+        return {"ok": True}
+    if method in INPUT:
+        D.log.append({"t": time.time(), "method": method, "params": p, "status": "pending"})
+        entry = D.log[-1]
+        try:
+            check_input(method)
+        except Err as e:
+            entry["status"] = e.code
+            raise
+        if D.input_delay:
+            time.sleep(D.input_delay)
+        try:
+            r = do_input(method, p)
+        except Err as e:
+            entry["status"] = e.code
+            raise
+        entry["status"] = "ok"
+        return r
+    if method == "speak":
+        D.speaking = True
+        event("speak_started", utterance_id="u1")
+        return {"utterance_id": "u1"}
+    if method == "speak_stop":
+        if D.speaking:
+            D.speaking = False
+            event("speak_done", utterance_id="u1", interrupted=True)
+        return {"ok": True}
+    if method.startswith("overlay."):
+        D.overlay.append({"t": time.time(), "method": method, "params": p})
+        if method == "overlay.review":
+            return review(p)
+        if method == "overlay.decide":
+            w = D.review_waiter
+            if w is not None:
+                w["decision"], w["via"] = p.get("decision"), "api"
+                w["ev"].set()
+            return {"ok": True}
+        return {"ok": True}
+    if method == "_fake.user_input":
+        D.last_user = time.monotonic()
+        event("user_input", kind=p.get("kind", "mouse"), idle_before_ms=1000)
+        return {"ok": True}
+    if method == "_fake.fail_next":
+        D.fail.append([p["method"], p["code"], int(p.get("count", 1))])
+        return {"ok": True}
+    if method == "_fake.log":
+        return {"log": D.log}
+    if method == "_fake.world":
+        return D.world()
+    if method == "_fake.overlay":
+        return {"overlay": D.overlay}
+    if method == "_fake.emit":
+        ev = dict(p)
+        name = ev.pop("event")
+        if name == "stopped":
+            D.stopped = True
+            D.stop_source = ev.get("source", "hotkey")
+        event(name, **ev)
+        return {"ok": True}
+    if method == "_fake.config":
+        if "input_delay_ms" in p:
+            D.input_delay = p["input_delay_ms"] / 1000.0
+        if "guard_ms" in p:
+            D.guard_ms = p["guard_ms"]
+        if "review_auto" in p:
+            D.review_auto = p["review_auto"]
+        return {"ok": True}
+    if method == "_fake.front":
+        D.front = p["app"]
+        D.focus = None
+        return {"ok": True}
+    raise Err("bad_request", "unknown method %s" % method)
+
+
+def review(p):
+    w = {"ev": threading.Event(), "decision": None, "via": None}
+    D.review_waiter = w
+    event("review_opened", title=p.get("title"))
+    auto = D.review_auto
+    if auto:
+        def later():
+            time.sleep(auto.get("after_ms", 0) / 1000.0)
+            if not w["ev"].is_set():
+                w["decision"], w["via"] = auto["decision"], auto.get("via", "key")
+                w["ev"].set()
+        threading.Thread(target=later, daemon=True).start()
+    timeout = p.get("timeout_ms", 30000) / 1000.0
+    if not w["ev"].wait(timeout):
+        w["decision"], w["via"] = "timeout", "timeout"
+    D.review_waiter = None
+    event("review_closed", decision=w["decision"])
+    return {"decision": w["decision"], "via": w["via"]}
+
+
+def do_input(method, p):
+    if method == "ax_press":
+        e = D.element_by_id(p["id"])
+        if not e.get("enabled", True):
+            raise Err("bad_request", "element is disabled")
+        D.press(e["key"])
+    elif method == "ax_focus":
+        e = D.element_by_id(p["id"])
+        D.focus = e["key"]
+    elif method == "ax_set_value":
+        e = D.element_by_id(p["id"])
+        if e.get("secure"):
+            raise Err("secure_input", "refusing to set a secure text field")
+        D.set_value(e["key"], p["value"])
+    elif method == "click":
+        e = D.hit(p["x"], p["y"])
+        if e is not None:
+            if "AXPress" in e["actions"]:
+                D.press(e["key"])
+            else:
+                D.focus = e["key"]
+    elif method == "type":
+        if len(p.get("text", "")) > 2000:
+            raise Err("bad_request", "too long")
+        D.type_text(p.get("text", ""))
+    elif method == "key":
+        pass
+    elif method in ("activate", "open"):
+        name = None
+        for n, a in D.apps.items():
+            if p.get("pid") == a["pid"] or p.get("bundle_id") == a["bundle_id"] or \
+                    (p.get("path") or "").endswith("/%s.app" % n):
+                name = n
+        if name is None:
+            raise Err("not_found", "no such app")
+        D.front = name
+        D.focus = None
+        event("frontmost_changed", name=name, bundle_id=D.apps[name]["bundle_id"], pid=D.apps[name]["pid"])
+    return {"ok": True}
+
+
+def serve_one(msg):
+    rid = msg.get("id")
+    try:
+        res = handle(msg.get("method"), msg.get("params") or {})
+        emit({"id": rid, "result": res})
+    except Err as e:
+        emit({"id": rid, "error": {"code": e.code, "message": e.message}})
+    except Exception as e:
+        emit({"id": rid, "error": {"code": "bad_request", "message": "%s: %s" % (type(e).__name__, e)}})
+
+
+def main():
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        if msg.get("method") == "overlay.review":
+            threading.Thread(target=serve_one, args=(msg,), daemon=True).start()
+        else:
+            serve_one(msg)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,1238 @@
+"""The pilot loop and state machine (PILOT.md).
+
+One worker thread runs tasks. Everything that can interrupt it (an utterance,
+stop, the user's own mouse or keyboard) bumps a monotonically increasing epoch;
+an action planned under an older epoch is dropped, never replayed. Every input
+request to the helper goes through a guard that checks the epoch and the stop
+latch immediately before it is written."""
+
+import collections
+import hashlib
+import json
+import re
+import threading
+import time
+import uuid
+from typing import Any, Callable, Deque, Dict, List, Optional
+
+from . import prompts
+from .actions import (Action, InvalidAction, execute, ground, parse_reply, split_reply,
+                      validate)
+from .deskd_client import (BadRequest, DeskdError, DeskdGone, DeskdTimeout, NotFound,
+                           NotPermitted, SecureInput, Stopped, UserActive)
+from .journal import Journal
+from .model import ModelCall, ModelCancelled, ModelClient, ModelError, ModelTimeout, ModelUnavailable
+from .observe import Frame, Observation, observe
+from .risk import classify, review_text
+
+STOP_WORDS = {"stop", "stop it", "stop now", "halt", "abort", "emergency stop", "stop stop"}
+PAUSE_WORDS = {"pause", "wait", "hold on", "hold", "hang on", "one sec", "one second",
+               "wait a second", "wait a sec", "just a sec"}
+CONTINUE_WORDS = {"continue", "go on", "carry on", "keep going", "go ahead", "resume"}
+YES_WORDS = {"yes", "approve", "allow", "yes do it", "do it", "confirm", "yep", "yeah",
+             "ok", "okay", "sure", "go for it", "approved"}
+NO_WORDS = {"no", "deny", "don't", "dont", "do not", "nope", "denied", "don't do it"}
+CANCEL_WORDS = {"cancel", "never mind", "nevermind", "forget it", "cancel that", "cancel it"}
+
+
+def _norm_words(text: str) -> str:
+    t = text.lower().strip()
+    t = re.sub(r"[^\w\s']", " ", t)
+    return " ".join(t.split())
+
+
+class PilotError(Exception):
+    def __init__(self, code: str, message: str = ""):
+        super().__init__(message or code)
+        self.code = code
+        self.message = message or code
+
+
+class Abandon(Exception):
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+class Task(object):
+    def __init__(self, goal: str, source: str, turn_id: str, t_heard: float,
+                 parent: Optional[str] = None, context: Optional[str] = None):
+        self.id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
+        self.goal = goal
+        self.source = source
+        self.turn_id = turn_id
+        self.parent = parent
+        self.context = context
+        self.corrections = []      # type: List[str]
+        self.started = time.time()
+        self.t0 = t_heard          # monotonic time the instruction arrived
+        self.steps = 0             # input actions attempted
+        self.captured = False
+        self.finished = 0          # step events emitted (finished, ok or not)
+        self.cycles = 0
+        self.first_action_ms = None  # type: Optional[float]
+        self.recent = []           # type: List[str]
+        self.notes = []            # type: List[str]
+        self.prev_signature = None
+        self.force_vision = False
+        self.last_key = None
+        self.same = 0
+        self.keys = []             # type: List[str]  recent action keys, for the loop guard
+        self.places = {}           # type: Dict[str, str]  "App window 'Title'" -> path
+        self.invalid = 0
+        self.model_failures = 0
+        self.refusals = 0
+        self.waiting_answer = False
+        self.plan = None
+        self.prefix_hash = None
+        self.ack_ms = None
+        self.state = "running"
+        self.last_obs_summary = None
+        self.overhead_ms = []      # type: List[float]
+
+
+class Review(object):
+    def __init__(self, task_id, title, detail, risk, timeout_ms):
+        self.task_id = task_id
+        self.title = title
+        self.detail = detail
+        self.risk = risk
+        self.timeout_ms = timeout_ms
+        self.opened = time.time()
+        self.event = threading.Event()
+        self.decision = None   # type: Optional[str]
+        self.via = None        # type: Optional[str]
+
+    def resolve(self, decision: str, via: str) -> bool:
+        if self.event.is_set():
+            return False
+        self.decision, self.via = decision, via
+        self.event.set()
+        return True
+
+    def public(self):
+        return {"task_id": self.task_id, "title": self.title, "detail": self.detail,
+                "risk": self.risk, "opened": self.opened, "timeout_ms": self.timeout_ms}
+
+
+class Pilot(object):
+    def __init__(self, cfg, deskd, planner: Optional[ModelClient], vision: Optional[ModelClient] = None,
+                 journal: Optional[Journal] = None):
+        self.cfg = cfg
+        self.deskd = deskd
+        self.planner = planner
+        self.vision = vision
+        self.journal = journal or Journal(cfg.state_dir)
+        self.session_id = uuid.uuid4().hex[:12]
+        self._lock = threading.RLock()
+        self._cv = threading.Condition(self._lock)
+        self._listeners = []  # type: List[Callable[[Dict[str, Any]], None]]
+        self.state = "idle"
+        self.epoch = 0
+        self._bump_reason = None
+        self._bump_t = 0.0
+        self._inbox = collections.deque()  # type: Deque[Dict[str, Any]]
+        self.task = None  # type: Optional[Task]
+        self._last_task = None  # type: Optional[Task]
+        self._last_task_end = 0.0
+        self.stopped = False
+        self.stopped_by = None
+        self._manual_pause = False
+        self._user_paused = False
+        self._last_user_input = -1e9  # monotonic can start near 0 on macOS
+        self._review = None  # type: Optional[Review]
+        self._call = None    # type: Optional[ModelCall]
+        self._speaking = False
+        self._listening = False
+        self.last_error = None
+        self._shutdown = threading.Event()
+        self._turns = 0
+        self._worker = None
+        self.hello = {}
+        self.guard_ms = 700
+        self.display_frame = None  # type: Optional[Frame]
+        self._planner_no_images = False
+        self._batch_focus = None
+        self.overhead_ms = []  # type: List[float]
+
+    # ------------------------------------------------------------------
+    # lifecycle
+    # ------------------------------------------------------------------
+    def start(self) -> "Pilot":
+        self.deskd.add_listener(self._on_deskd_event)
+        try:
+            self.hello = self.deskd.call("hello", {}, timeout=5.0) or {}
+        except DeskdError as e:
+            self.hello = {}
+            self._set_error("deskd hello failed: %s" % e)
+        self.guard_ms = int(self.hello.get("guard_ms") or 700)
+        for d in self.hello.get("displays") or []:
+            if d.get("main") or self.display_frame is None:
+                self.display_frame = Frame.from_display(d)
+        try:
+            st = self.deskd.call("state", {}, timeout=3.0) or {}
+            if st.get("stopped"):
+                self.stopped = True
+                self.stopped_by = st.get("stop_source") or "hotkey"
+                self.state = "stopped"
+        except DeskdError:
+            pass
+        if self.planner is not None:
+            try:
+                self.planner.resolve_model()
+            except Exception:
+                pass
+        if self.vision is not None:
+            try:
+                self.vision.resolve_model()
+            except Exception:
+                pass
+        self._worker = threading.Thread(target=self._run, name="pilot-worker", daemon=True)
+        self._worker.start()
+        self._overlay("overlay.status", state=self.state)
+        return self
+
+    def shutdown(self):
+        self._shutdown.set()
+        with self._cv:
+            self._bump("shutdown")
+            self._cv.notify_all()
+        if self._review:
+            self._review.resolve("deny", "superseded")
+        self._cancel_call()
+        if self._worker is not None:
+            self._worker.join(timeout=5)
+        self._overlay("overlay.clear")
+
+    # ------------------------------------------------------------------
+    # events
+    # ------------------------------------------------------------------
+    def subscribe(self, fn):
+        self._listeners.append(fn)
+
+    def unsubscribe(self, fn):
+        try:
+            self._listeners.remove(fn)
+        except ValueError:
+            pass
+
+    def emit(self, name: str, task: Optional[Task] = None, journal_only: bool = False, **fields):
+        ev = {"event": name, "ts": round(time.time(), 3)}
+        t = task if task is not None else self.task
+        if t is not None and "task_id" not in fields:
+            ev["task_id"] = t.id
+        if name == "step" and t is not None:
+            t.finished += 1
+        ev.update(fields)
+        if t is not None:
+            try:
+                self.journal.write(t.id, "event", ev)
+            except OSError:
+                pass
+        if journal_only:
+            return ev
+        for fn in list(self._listeners):
+            try:
+                fn(ev)
+            except Exception:
+                pass
+        return ev
+
+    def _set_state(self, state: str, detail: Optional[str] = None):
+        if state == "idle" and self._listening:
+            shown = "listening"
+        else:
+            shown = state
+        changed = shown != self.state
+        self.state = shown
+        if changed or detail:
+            f = {"state": shown}
+            if detail:
+                f["detail"] = detail
+            self.emit("state", **f)
+            self._overlay("overlay.status", state=shown if shown != "listening" else "listening",
+                          detail=detail)
+
+    def _set_error(self, message: str):
+        self.last_error = {"message": message, "ts": round(time.time(), 3)}
+        if self.task is not None:
+            self.last_error["task_id"] = self.task.id
+        self.emit("error", message=message)
+
+    def _overlay(self, method: str, **params):
+        params = {k: v for k, v in params.items() if v is not None}
+        self.deskd.notify(method, params)   # best effort, never blocks a step
+
+    def _caption(self, text: str, role: str = "assistant", ttl_ms: int = 4000, task=None):
+        if not text:
+            return
+        self._overlay("overlay.caption", text=text[:300], role=role, ttl_ms=ttl_ms)
+        self.emit("caption", task=task, text=text[:300], role=role)
+
+    def _speak(self, text: str, task=None):
+        if not text:
+            return
+        self.deskd.notify("speak", {"text": text[:400]})
+        self.emit("spoke", task=task, text=text[:400])
+
+    # ------------------------------------------------------------------
+    # epoch / interruption
+    # ------------------------------------------------------------------
+    def _bump(self, reason: str):
+        # caller holds the lock
+        self.epoch += 1
+        self._bump_reason = reason
+        self._bump_t = time.monotonic()
+        self._cancel_call()
+
+    def _cancel_call(self):
+        c = self._call
+        if c is not None:
+            c.cancel()
+
+    def _on_deskd_event(self, ev: Dict[str, Any]):
+        """Runs on the helper reader thread: must not call deskd.call()."""
+        name = ev.get("event")
+        if name == "user_input":
+            with self._cv:
+                self._last_user_input = time.monotonic()
+                if self._review is not None:
+                    return  # the person is answering the review card
+                if self.task is not None and self.state in ("thinking", "acting", "paused"):
+                    self._user_paused = True
+                    self._bump("user_input")
+                    self._cv.notify_all()
+        elif name == "stopped":
+            self._latch_stop(ev.get("source") or "hotkey", from_helper=True)
+        elif name == "speak_started":
+            self._speaking = True
+        elif name == "speak_done":
+            self._speaking = False
+        elif name == "_deskd_gone":
+            self._set_error("the device helper exited")
+            with self._cv:
+                self._bump("gone")
+                self._cv.notify_all()
+        elif name in ("speech_start", "partial", "final", "utterance", "speech_end"):
+            pass  # voice.VoiceGlue handles these
+
+    # ------------------------------------------------------------------
+    # public API
+    # ------------------------------------------------------------------
+    def say(self, text: str, source: str = "text", fresh: bool = False) -> Dict[str, Any]:
+        """`fresh` starts the task without the previous task as context (a new
+        conversation); it has no effect on a correction to a running task."""
+        t_heard = time.monotonic()
+        if not isinstance(text, str) or not text.strip():
+            raise PilotError("bad_request", "text is required")
+        if source not in ("text", "voice", "agent"):
+            raise PilotError("bad_request", "source must be text, voice or agent")
+        text = text.strip()
+        words = _norm_words(text)
+        with self._cv:
+            if self.stopped:
+                raise PilotError("stopped", "the pilot is stopped; only resume clears it")
+            self._turns += 1
+            turn_id = "t%d" % self._turns
+            # visible sign of life first
+            self._overlay("overlay.caption", text=text[:200], role="user", ttl_ms=3000)
+            self.emit("heard", text=text, source=source, final=True)
+
+            # a review is open: only a spoken yes/no answers it
+            rv = self._review
+            if rv is not None and not rv.event.is_set():
+                if source == "agent":
+                    raise PilotError("review_open", "a review is open; only the person can answer it")
+                if source == "voice" and (words in YES_WORDS or words in NO_WORDS):
+                    dec = "allow" if words in YES_WORDS else "deny"
+                    self._resolve_review(dec, "voice")
+                    return {"turn_id": turn_id, "task_id": rv.task_id}
+                self._resolve_review("deny", "superseded")
+
+            if words in STOP_WORDS:
+                self._latch_stop(source if source in ("voice",) else "api")
+                return {"turn_id": turn_id, "task_id": self.task.id if self.task else None}
+            if words in PAUSE_WORDS and self.task is not None:
+                self._manual_pause = True
+                self._bump(source)
+                self._cv.notify_all()
+                return {"turn_id": turn_id, "task_id": self.task.id}
+            if words in CONTINUE_WORDS and self._manual_pause:
+                self._manual_pause = False
+                self._cv.notify_all()
+                return {"turn_id": turn_id, "task_id": self.task.id if self.task else None}
+            if words in CANCEL_WORDS and self.task is not None:
+                tid = self.task.id
+                self._inbox.append({"kind": "cancel", "text": text, "source": source,
+                                    "turn_id": turn_id, "t": t_heard})
+                self._bump(source)
+                self._cv.notify_all()
+                return {"turn_id": turn_id, "task_id": tid}
+
+            if self.task is not None:
+                task_id = self.task.id
+                kind = "answer" if self.task.waiting_answer else "correction"
+                if self._speaking:
+                    self.deskd.notify("speak_stop", {})
+                self._bump(source)
+            else:
+                task = self._new_task(text, source, turn_id, t_heard, context="" if fresh else None)
+                task_id = task.id
+                kind = "start"
+                task.ack_ms = round((time.monotonic() - t_heard) * 1000, 2)
+            self._inbox.append({"kind": kind, "text": text, "source": source, "turn_id": turn_id,
+                                "t": t_heard})
+            self._cv.notify_all()
+            return {"turn_id": turn_id, "task_id": task_id}
+
+    def continue_task(self, task_id: str, text: str, source: str = "text") -> Dict[str, Any]:
+        if not text or not text.strip():
+            raise PilotError("bad_request", "text is required")
+        ctx = self.journal.context_for(task_id)
+        if ctx is None:
+            raise PilotError("not_found", "no such task: %s" % task_id)
+        if source not in ("text", "voice", "agent"):
+            raise PilotError("bad_request", "source must be text, voice or agent")
+        with self._cv:
+            if self.stopped:
+                raise PilotError("stopped", "the pilot is stopped; only resume clears it")
+            if self._review is not None and not self._review.event.is_set():
+                raise PilotError("review_open", "a review is open")
+            if self.task is not None or any(i["kind"] == "start_task" for i in self._inbox):
+                raise PilotError("busy", "another task is running")
+            self._turns += 1
+            turn_id = "t%d" % self._turns
+            t_heard = time.monotonic()
+            self.emit("heard", text=text, source=source, final=True)
+            task = self._make_task(text.strip(), source, turn_id, t_heard, parent=task_id,
+                                   context=Journal.context_text(ctx))
+            self._inbox.append({"kind": "start_task", "task": task, "turn_id": turn_id,
+                                "text": text.strip(), "source": source, "t": t_heard})
+            self._cv.notify_all()
+            return {"turn_id": turn_id, "task_id": task.id, "parent": task_id}
+
+    def stop(self, by: str = "api") -> Dict[str, Any]:
+        already = self.stopped
+        self._latch_stop(by)
+        return {"state": "stopped", "already": already}
+
+    def resume(self) -> Dict[str, Any]:
+        with self._cv:
+            was = self.stopped
+        if was:
+            try:
+                self.deskd.call("resume", {}, timeout=3.0)
+            except DeskdError as e:
+                self._set_error("helper resume failed: %s" % e)
+        with self._cv:
+            self.stopped = False
+            self.stopped_by = None
+            self._manual_pause = False
+            if was:
+                self._set_state("thinking" if self.task is not None else "idle",
+                                "resumed")
+            self._cv.notify_all()
+            return {"state": self.state}
+
+    def decide(self, decision: str, via: str = "api") -> Dict[str, Any]:
+        if decision not in ("allow", "deny"):
+            raise PilotError("bad_request", "decision must be allow or deny")
+        with self._cv:
+            if self._review is None or self._review.event.is_set():
+                raise PilotError("no_review", "no review is open")
+            self._resolve_review(decision, via)
+        return {"decision": decision}
+
+    def status(self) -> Dict[str, Any]:
+        with self._cv:
+            t = self.task
+            return {
+                "state": self.state,
+                "stopped_by": self.stopped_by if self.stopped else None,
+                "task": ({"id": t.id, "goal": t.goal, "step": t.finished, "state": self.state,
+                          "parent": t.parent} if t else None),
+                "review": self._review.public() if self._review and not self._review.event.is_set() else None,
+                "last_error": self.last_error,
+                "session_id": self.session_id,
+                "models": {"planner": self.planner.model if self.planner else None,
+                           "vision": (self.vision.model if self.vision else
+                                      (self.planner.model if self.planner else None))},
+                "deskd": {"version": self.hello.get("version"),
+                          "permissions": self.hello.get("permissions")},
+                "epoch": self.epoch,
+            }
+
+    def tasks(self, limit: int = 20) -> Dict[str, Any]:
+        limit = max(1, min(200, int(limit or 20)))
+        out = []
+        for e in self.journal.tasks(limit):
+            d = {"id": e.get("id"), "goal": e.get("goal"), "state": e.get("state"),
+                 "ok": e.get("ok"), "steps": e.get("steps", 0), "started": e.get("started"),
+                 "ended": e.get("ended"), "ms": e.get("ms"), "session_id": e.get("session_id")}
+            if e.get("parent"):
+                d["parent"] = e["parent"]
+            out.append(d)
+        return {"tasks": out}
+
+    def history(self, task_id: Optional[str] = None, limit: int = 200) -> Dict[str, Any]:
+        if not task_id:
+            if self.task is not None:
+                task_id = self.task.id
+            else:
+                ts = self.journal.tasks(1)
+                task_id = ts[0]["id"] if ts else None
+        if not task_id:
+            return {"task_id": None, "entries": []}
+        entries = []
+        for r in self.journal.history(task_id):
+            if r.get("kind") == "event":
+                e = {k: v for k, v in r.items() if k != "kind"}
+            else:
+                e = dict(r)
+                e["record"] = e.pop("kind")
+            entries.append(e)
+        limit = max(1, min(1000, int(limit or 200)))
+        return {"task_id": task_id, "entries": entries[-limit:]}
+
+    # ------------------------------------------------------------------
+    # stop / review internals
+    # ------------------------------------------------------------------
+    def _latch_stop(self, by: str, from_helper: bool = False):
+        with self._cv:
+            already = self.stopped
+            self.stopped = True
+            if not already:
+                self.stopped_by = by
+            self._bump("stop")
+            if self._review is not None:
+                self._resolve_review("deny", "superseded")
+            self._cv.notify_all()
+        if not from_helper:
+            self.deskd.notify("stop", {"reason": by})
+        self.deskd.notify("speak_stop", {})
+        if not already:
+            self.state = "stopped"
+            self.emit("state", state="stopped", detail="stopped by %s" % by)
+            self._overlay("overlay.status", state="stopped")
+
+    def _resolve_review(self, decision: str, via: str):
+        rv = self._review
+        if rv is None:
+            return
+        if rv.resolve(decision, via):
+            # tell the helper's card, best effort
+            self.deskd.notify("overlay.decide", {"decision": decision})
+
+    # ------------------------------------------------------------------
+    # tasks
+    # ------------------------------------------------------------------
+    def _make_task(self, text, source, turn_id, t_heard, parent=None, context=None) -> Task:
+        if context is None and self._last_task is not None and \
+                time.monotonic() - self._last_task_end < self.cfg.auto_context_s:
+            ctx = self.journal.context_for(self._last_task.id)
+            if ctx:
+                context = Journal.context_text(ctx)
+        return Task(text, source, turn_id, t_heard, parent=parent, context=context)
+
+    def _new_task(self, text, source, turn_id, t_heard, parent=None, context=None) -> Task:
+        task = self._make_task(text, source, turn_id, t_heard, parent, context)
+        self._begin(task)
+        return task
+
+    def _begin(self, task: Task):
+        self.task = task
+        self.journal.write(task.id, "task_start", {"goal": task.goal, "source": task.source,
+                                                   "turn_id": task.turn_id, "parent": task.parent,
+                                                   "session_id": self.session_id,
+                                                   "context": task.context})
+        self.journal.index({"id": task.id, "goal": task.goal, "state": "running", "ok": None,
+                            "steps": 0, "started": round(task.started, 3), "ended": None,
+                            "ms": None, "session_id": self.session_id, "parent": task.parent})
+        self._set_state("thinking")
+
+    def _finish(self, task: Task, ok: bool, summary: str, state: str):
+        ms = round((time.monotonic() - task.t0) * 1000, 1)
+        task.state = state
+        with self._cv:
+            # detach first so an utterance arriving right after task_done starts a new task
+            if self.task is task:
+                self.task = None
+            self._last_task = task
+            self._last_task_end = time.monotonic()
+        self.emit("task_done", task=task, ok=ok, summary=summary, steps=task.steps, ms=ms,
+                  first_action_ms=task.first_action_ms, ack_ms=task.ack_ms,
+                  overhead_ms_per_cycle=_median(task.overhead_ms))
+        self.journal.index({"id": task.id, "state": state, "ok": ok, "steps": task.steps,
+                            "ended": round(time.time(), 3), "ms": ms, "summary": summary})
+        self._caption(summary or ("Done." if ok else "Stopped."), "assistant", 6000, task=task)
+        if self.cfg.speak_done and task.source == "voice" and summary:
+            self._speak(summary, task=task)
+        with self._cv:
+            self._user_paused = False
+            self._manual_pause = False
+            if not self.stopped and self.task is None:
+                self._set_state("idle")
+
+    # ------------------------------------------------------------------
+    # worker
+    # ------------------------------------------------------------------
+    def _run(self):
+        while not self._shutdown.is_set():
+            with self._cv:
+                while not self._shutdown.is_set() and (not self._inbox or self.stopped) and \
+                        not (self.task is not None and not self.task.waiting_answer and not self.stopped
+                             and not self._manual_pause):
+                    self._cv.wait(0.5)
+                if self._shutdown.is_set():
+                    return
+                items = []
+                while self._inbox:
+                    items.append(self._inbox.popleft())
+            try:
+                for it in items:
+                    self._handle_input(it)
+                task = self.task
+                if task is not None and not task.waiting_answer:
+                    self._drive(task)
+            except Exception as e:  # never let the worker die
+                import traceback
+                self._set_error("internal error: %s" % e)
+                tb = traceback.format_exc()
+                if self.task is not None:
+                    try:
+                        self.journal.write(self.task.id, "crash", {"traceback": tb[-2000:]})
+                    except OSError:
+                        pass
+                    t = self.task
+                    self._finish(t, False, "Internal error: %s" % e, "failed")
+
+    def _handle_input(self, it: Dict[str, Any]):
+        kind = it["kind"]
+        task = self.task
+        if kind == "start":
+            return  # task already created in say()
+        if kind == "start_task":
+            if self.task is not None and self.task is not it["task"]:
+                self._finish(self.task, False, "Replaced by a follow-up.", "interrupted")
+            self._begin(it["task"])
+            return
+        if kind == "cancel":
+            if task is not None:
+                self._emit_interrupted(task, it["source"])
+                self._finish(task, False, "Cancelled.", "interrupted")
+            return
+        if task is None:
+            # the task ended before we got here: start a new one
+            t = self._new_task(it["text"], it["source"], it["turn_id"], it["t"])
+            t.ack_ms = None
+            return
+        if kind == "answer":
+            task.waiting_answer = False
+            task.corrections.append("Answer to your question: " + it["text"])
+            self.journal.write(task.id, "goal_update", {"goal": task.goal, "mode": "answer",
+                                                        "words": it["text"]})
+            self._set_state("thinking")
+            return
+        # correction while running
+        self._emit_interrupted(task, it["source"])
+        mode, goal = self._merge_goal(task, it["text"])
+        self.journal.write(task.id, "goal_update", {"goal": goal, "mode": mode, "words": it["text"]})
+        if mode == "replace":
+            self._finish(task, False, "Replaced by a new instruction.", "interrupted")
+            t = self._new_task(goal, it["source"], it["turn_id"], it["t"])
+            t.ack_ms = None
+        else:
+            task.corrections.append(it["text"])
+            task.goal = goal
+            task.prefix_hash = None
+            task.same = 0
+            task.last_key = None
+            self._caption("Got it: " + it["text"], "status", 3000)
+            self._set_state("thinking")
+
+    def _emit_interrupted(self, task: Task, by: str):
+        trig = self._bump_t or time.monotonic()
+        last = self.deskd.last_input_sent
+        ms = round(max(0.0, (last - trig) * 1000), 1) if last > trig else 0.0
+        self.emit("interrupted", task=task, by=by, ms=ms,
+                  abandon_ms=round((time.monotonic() - trig) * 1000, 1))
+
+    def _merge_goal(self, task: Task, words: str):
+        progress = "\n".join(task.recent[-6:])
+        if self.planner is not None:
+            msgs = [{"role": "system", "content": prompts.MERGE_SYSTEM},
+                    {"role": "user", "content": prompts.merge_message(task.goal, progress, words)}]
+            call = ModelCall()
+            try:
+                text, call = self.planner.complete_text(msgs, max_tokens=160, call=call)
+                self.journal.write(task.id, "model_call", {"purpose": "merge", **call.stats(),
+                                                           "reply": text[:400]})
+                m = re.search(r"\{.*\}", text, re.S)
+                if m:
+                    obj = json.loads(m.group(0))
+                    mode = obj.get("mode")
+                    goal = obj.get("goal")
+                    if mode in ("merge", "replace") and isinstance(goal, str) and goal.strip():
+                        return mode, goal.strip()
+            except (ModelError, ValueError, OSError) as e:
+                self.journal.write(task.id, "model_call", {"purpose": "merge", "error": str(e)})
+        # deterministic fallback: corrections merge, anything else replaces
+        if re.match(r"^(actually|instead|no[ ,]|rather|also|and |but |make it|sort|use|not )", words.lower()):
+            return "merge", task.goal
+        return "replace", words
+
+    # ------------------------------------------------------------------
+    # driving a task
+    # ------------------------------------------------------------------
+    def _drive(self, task: Task):
+        while not self._shutdown.is_set():
+            with self._cv:
+                if self.task is not task or task.waiting_answer:
+                    return
+                if self._inbox:
+                    return  # the worker handles new input first
+                if self.stopped:
+                    self._emit_interrupted(task, "stop")
+                    return
+                if self._manual_pause:
+                    self._set_state("paused", "paused by you; say continue")
+                    return
+                epoch0 = self.epoch
+                user_paused = self._user_paused
+            if user_paused:
+                self._emit_interrupted(task, "user_input")
+                if not self._wait_quiet():
+                    return
+                with self._cv:
+                    self._user_paused = False
+                task.force_vision = True if self.cfg.mode != "ax" else False
+                task.notes.append("The user used the mouse or keyboard; look again before acting.")
+                continue
+            if task.steps >= self.cfg.max_steps:
+                self._finish(task, False, "Stopped after %d steps without finishing." % task.steps, "failed")
+                return
+            if task.model_failures >= 3:
+                self._finish(task, False, "The model is not answering (%s)." %
+                             ((self.last_error or {}).get("message") or "timeout"), "failed")
+                return
+            result = self._cycle(task, epoch0)
+            if result == "end":
+                return
+
+    def _wait_quiet(self) -> bool:
+        self._set_state("paused", "waiting for you to finish")
+        need = self.cfg.resume_after_idle_ms / 1000.0
+        while not self._shutdown.is_set():
+            with self._cv:
+                if self.stopped or self._inbox or self.task is None:
+                    return False
+                quiet = time.monotonic() - self._last_user_input
+                if quiet < need:
+                    self._cv.wait(min(0.1, need - quiet))
+                    continue
+            try:
+                st = self.deskd.call("state", {}, timeout=2.0) or {}
+                idle = st.get("idle_ms")
+                if isinstance(idle, (int, float)) and idle < self.cfg.resume_after_idle_ms:
+                    with self._cv:
+                        self._last_user_input = time.monotonic() - idle / 1000.0
+                    continue
+                if st.get("stopped"):
+                    self._latch_stop(st.get("stop_source") or "hotkey", from_helper=True)
+                    return False
+            except DeskdError:
+                pass
+            return True
+        return False
+
+    def _guard_factory(self, task: Task, epoch0_box: List[int]):
+        def guard():
+            if self.stopped:
+                raise Abandon("stop")
+            if self.epoch != epoch0_box[0]:
+                raise Abandon(self._bump_reason or "epoch")
+            if task.first_action_ms is None:
+                task.first_action_ms = round((time.monotonic() - task.t0) * 1000, 1)
+        return guard
+
+    def _cycle(self, task: Task, epoch0: int) -> str:
+        """Observe, plan, act on up to max_batch actions. Returns "end" if the
+        task is over (or handed to the user), otherwise "again"."""
+        t_cycle = time.monotonic()
+        helper_s0 = self.deskd.call_seconds
+        model_wait = 0.0
+        self._set_state("thinking")
+        # ---- observe
+        want_image = task.force_vision or self.cfg.mode == "vision"
+        try:
+            ob = observe(self.deskd, self.cfg.mode, self.cfg.max_candidates, self.cfg.sparse_threshold,
+                         want_image, want_apps=(task.cycles == 0), prev_signature=task.prev_signature,
+                         had_capture=task.captured,
+                         display_frame=self.display_frame, capture_max_width=self.cfg.capture_max_width)
+        except Stopped:
+            self._latch_stop("hotkey", from_helper=True)
+            return "again"
+        except DeskdGone:
+            self._finish(task, False, "The device helper is not running.", "failed")
+            return "end"
+        except (DeskdTimeout, DeskdError) as e:
+            self._set_error("observe failed: %s" % e)
+            task.model_failures += 1
+            time.sleep(0.2)
+            return "again"
+        task.force_vision = False
+        where = ob.window.get("document") if isinstance(ob.window, dict) else None
+        if where:
+            name = '%s window "%s"' % (ob.app.get("name") or "?", ob.window.get("title") or "")
+            task.places.pop(name, None)
+            task.places[name] = where
+        if ob.image_b64:
+            task.captured = True
+        task.last_obs_summary = ob.summary()
+        self.journal.write(task.id, "observation", {"summary": task.last_obs_summary, "ms": round(ob.ms, 1),
+                                                    "signature": ob.signature})
+        if self.epoch != epoch0:
+            return "again"
+        # ---- plan
+        messages, client = self._messages(task, ob)
+        if client is None:
+            self._finish(task, False, "No model is configured (see --model-url).", "failed")
+            return "end"
+        note = task.notes[:]
+        task.notes = []
+        call = ModelCall()
+        with self._cv:
+            if self.epoch != epoch0:
+                return "again"
+            self._call = call
+        t_plan0 = time.monotonic()
+        executed = 0
+        batch = 0
+        stop_batch = False
+        end = False
+        say = None
+        raw_seen = []  # type: List[Dict[str, Any]]
+        top_obj = None
+        streamed = 0
+        epoch_box = [epoch0]
+        guard = self._guard_factory(task, epoch_box)
+        self._batch_focus = None
+        t_last = t_plan0
+        retried = False
+        while True:
+            try:
+                gen = client.stream_reply(messages, call)
+                pending = []  # actions to run
+                while True:
+                    tw = time.monotonic()
+                    try:
+                        ev = next(gen)
+                    except StopIteration:
+                        break
+                    finally:
+                        model_wait += time.monotonic() - tw
+                    kind, val = ev
+                    if self.epoch != epoch_box[0]:
+                        self.journal.write(task.id, "dropped", {"reason": self._bump_reason,
+                                                                "what": kind})
+                        break
+                    if kind == "say":
+                        say = val
+                        self._caption(val, "assistant", 4000)
+                        continue
+                    if kind == "action":
+                        streamed += 1
+                        raw_seen.append(val)
+                        pending.append(val)
+                    elif kind == "top":
+                        top_obj = val
+                        s2, acts = split_reply(val)
+                        if s2 and not say:
+                            say = s2
+                            self._caption(s2, "assistant", 4000)
+                        if isinstance(val.get("plan"), list) and task.plan is None:
+                            task.plan = [str(p)[:80] for p in val["plan"][:8]]
+                            steps = [{"text": p, "state": "todo"} for p in task.plan]
+                            self.emit("plan", steps=steps)
+                            self._overlay("overlay.plan", steps=steps)
+                        extra = acts[streamed:] if "actions" in val else acts
+                        raw_seen.extend(extra)
+                        pending.extend(extra)
+                    elif kind == "end":
+                        if not raw_seen:
+                            try:
+                                s2, acts = parse_reply(val)
+                                if s2 and not say:
+                                    say = s2
+                                raw_seen.extend(acts)
+                                pending.extend(acts)
+                            except InvalidAction as e:
+                                task.invalid += 1
+                                task.notes.append("Your last reply had no command. Reply with the "
+                                                  "command line only.")
+                                self.journal.write(task.id, "model_reply", {
+                                    **call.stats(), "invalid": str(e), "raw": val[:500]})
+                    while pending and not stop_batch and not end:
+                        raw = pending.pop(0)
+                        plan_ms = (time.monotonic() - t_last) * 1000
+                        r = self._act(task, ob, raw, batch, guard, epoch_box, plan_ms,
+                                      ob.ms if batch == 0 else 0.0)
+                        t_last = time.monotonic()
+                        batch += 1
+                        if r in ("ran", "ran_last"):
+                            executed += 1
+                        if r == "end":
+                            end = True
+                        elif r in ("stop", "ran_last", "abandon") or batch >= self.cfg.max_batch:
+                            stop_batch = True
+                    if stop_batch or end:
+                        break
+                gen.close()
+                break
+            except ModelCancelled:
+                break
+            except ModelTimeout as e:
+                if executed == 0 and not retried and self.epoch == epoch_box[0]:
+                    retried = True
+                    self.journal.write(task.id, "model_call", {**call.stats(), "error": "timeout: %s" % e,
+                                                               "retry": True})
+                    call = ModelCall()
+                    with self._cv:
+                        self._call = call
+                    continue
+                task.model_failures += 1
+                self._set_error("model timed out: %s" % e)
+                break
+            except ModelUnavailable as e:
+                task.model_failures += 1
+                self._set_error("model unreachable: %s" % e)
+                time.sleep(0.5)
+                break
+            except ModelError as e:
+                if ob.image_b64 and client is self.planner and not self._planner_no_images and \
+                        "HTTP 4" in str(e):
+                    self._planner_no_images = True
+                    task.notes.append("(screenshot unavailable to this model)")
+                else:
+                    task.model_failures += 1
+                    self._set_error("model error: %s" % e)
+                break
+        with self._cv:
+            self._call = None
+        if raw_seen or top_obj is not None:
+            task.model_failures = 0
+            self.journal.write(task.id, "model_reply", {**call.stats(), "say": say,
+                                                        "actions": len(raw_seen)})
+        if task.invalid >= 3 and not end:
+            self._ask(task, "I could not work out the next step. What should I do?")
+            end = True
+        task.cycles += 1
+        task.prev_signature = ob.signature
+        wall = (time.monotonic() - t_cycle) * 1000
+        helper = (self.deskd.call_seconds - helper_s0) * 1000
+        overhead = max(0.0, wall - helper - model_wait * 1000)
+        task.overhead_ms.append(overhead)
+        self.overhead_ms.append(overhead)
+        self.journal.write(task.id, "cycle", {"wall_ms": round(wall, 2), "helper_ms": round(helper, 2),
+                                              "model_ms": round(model_wait * 1000, 2),
+                                              "overhead_ms": round(overhead, 2), "executed": executed})
+        return "end" if end else "again"
+
+    def _messages(self, task: Task, ob: Observation):
+        goal_text = prompts.goal_message(task.goal, task.corrections, task.context)
+        if task.prefix_hash is None:
+            task.prefix_hash = hashlib.sha256((prompts.SYSTEM + goal_text).encode()).hexdigest()[:16]
+            self.journal.write(task.id, "prompt_prefix", {"hash": task.prefix_hash,
+                                                          "system": prompts.SYSTEM, "goal": goal_text})
+        notes = list(task.notes)
+        here = ob.window.get("document") if isinstance(ob.window, dict) else None
+        places = ["%s is at %s" % (n, p) for n, p in task.places.items() if p != here]
+        obs_text = ob.to_text(task.recent, show_apps=True, note=" ".join(notes) if notes else None,
+                              places=places)
+        use_vision = ob.image_b64 is not None and self.vision is not None
+        client = self.vision if use_vision else self.planner
+        if ob.image_b64 and (use_vision or not self._planner_no_images):
+            content = [{"type": "text", "text": obs_text},
+                       {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + ob.image_b64}}]
+        else:
+            content = obs_text
+        msgs = [{"role": "system", "content": prompts.SYSTEM},
+                {"role": "user", "content": goal_text},
+                {"role": "user", "content": content}]
+        self.journal.write(task.id, "model_request", {"prefix": task.prefix_hash,
+                                                      "observation": obs_text[:6000],
+                                                      "image": ob.image_hash,
+                                                      "model": client.model if client else None})
+        return msgs, client
+
+    def _ask(self, task: Task, question: str):
+        task.waiting_answer = True
+        self.emit("caption", text=question, role="assistant")
+        self._overlay("overlay.caption", text=question, role="assistant", ttl_ms=15000)
+        if task.source == "voice" and self.cfg.speak_done:
+            self._speak(question)
+        self.journal.write(task.id, "ask", {"question": question})
+        self._set_state("idle", "waiting for your answer")
+
+    # ------------------------------------------------------------------
+    # one action
+    # ------------------------------------------------------------------
+    def _act(self, task: Task, ob: Observation, raw: Dict[str, Any], batch: int, guard,
+             epoch_box: List[int], plan_ms: float, observe_ms: float) -> str:
+        """Returns ran | ran_last | stop | abandon | end."""
+        t0 = time.monotonic()
+        try:
+            a = validate(raw, ob)
+        except InvalidAction as e:
+            task.invalid += 1
+            task.notes.append("Your action %s was rejected: %s." % (json.dumps(raw)[:120], e))
+            self.emit("step", n=task.steps + 1, action={"do": str(raw.get("do"))[:20], "desc": "invalid"},
+                      risk="low", ok=False, error="invalid: %s" % e,
+                      ms=_ms(observe_ms, plan_ms, 0, 0, 0), via="key")
+            return "stop"
+        task.invalid = 0
+        if a.do == "done":
+            if task.plan:
+                self._overlay("overlay.plan", steps=[{"text": p, "state": "done"} for p in task.plan])
+            self._finish(task, True, a.summary or "Done.", "done")
+            return "end"
+        if a.do == "ask":
+            self._ask(task, a.question)
+            return "end"
+        if a.do == "wait":
+            deadline = time.monotonic() + a.ms / 1000.0
+            with self._cv:
+                while self.epoch == epoch_box[0] and not self.stopped and time.monotonic() < deadline:
+                    self._cv.wait(deadline - time.monotonic())
+            task.recent.append("wait %dms" % a.ms)
+            return "ran" if self.epoch == epoch_box[0] else "abandon"
+        try:
+            g = ground(a, ob)
+        except InvalidAction as e:
+            task.notes.append("Could not place %s: %s." % (a.describe(ob), e))
+            return "stop"
+        t_ground = (time.monotonic() - t0) * 1000
+        risk_cand = g.cand
+        if a.do == "type" and g.cand is None and self._batch_focus is not None:
+            risk_cand = self._batch_focus   # focus moved earlier in this batch
+        v = classify(a, risk_cand, ob)
+        secure = bool(risk_cand is not None and risk_cand.secure)
+        desc = a.describe(ob)
+        pub = a.public(ob, secure=secure or (a.do == "type" and ob.focused() is not None and ob.focused().secure))
+        pub["desc"] = desc if not secure else "type into a secure field [refused]"
+        target = None
+        if g.cand is not None:
+            target = {"role": g.cand.role, "label": g.cand.label[:80], "idx": g.cand.idx}
+        if v.refuse:
+            task.refusals += 1
+            pub["text"] = "[secure]" if "text" in pub else None
+            pub = {k: val for k, val in pub.items() if val is not None}
+            self.emit("step", n=task.steps + 1, action=pub, target=target, risk=v.tier, ok=False,
+                      error="refused: %s" % v.refuse, ms=_ms(observe_ms, plan_ms, t_ground, 0, 0),
+                      via=g.via)
+            self._caption("I won't do that: %s." % v.refuse, "status", 6000)
+            task.notes.append("Refused: %s. Do not try that again; find another way or ask the user." % v.refuse)
+            task.recent.append("%s -> refused (%s)" % (pub["desc"], v.refuse))
+            if task.refusals >= 2:
+                self._ask(task, "I can't do that part myself (%s). Can you do it, then tell me to continue?"
+                          % v.refuse)
+                return "end"
+            return "stop"
+        if v.tier != "low" and batch > 0:
+            # consequential actions get a fresh look and their own review
+            task.notes.append("Your next action needs review; propose it again if still right.")
+            return "stop"
+        # no-progress detection
+        key = a.key()
+        if key == task.last_key and ob.changed is False:
+            task.same += 1
+        elif batch == 0:
+            task.same = 0
+        if task.same >= 2:
+            self._ask(task, "I'm stuck: %s does not change anything. What should I do?" % desc)
+            return "end"
+        # The same move over and over is a loop even when the screen keeps
+        # changing (scrolling a list for something that is not there).
+        task.keys.append(key)
+        again = task.keys[-6:].count(key)
+        if again >= 5:
+            self._ask(task, "I keep trying the same thing (%s) without getting anywhere. "
+                            "What should I do?" % desc)
+            return "end"
+        if again >= 3:
+            task.notes.append("You have chosen %s %d times recently and it is not getting you there. "
+                              "Do not choose it again: use a keyboard shortcut, a menu, or type a "
+                              "path instead." % (desc, again))
+        # review
+        if v.tier in ("medium", "high"):
+            allowed, via = self._review_action(task, a, g, v, ob)
+            if not allowed:
+                self.emit("step", n=task.steps + 1, action=pub, target=target, risk=v.tier, ok=False,
+                          error="declined (%s)" % via, ms=_ms(observe_ms, plan_ms, t_ground, 0, 0),
+                          via=g.via)
+                with self._cv:
+                    superseded = via == "superseded" and (self._inbox or self.stopped)
+                if superseded:
+                    return "abandon"
+                self._finish(task, False, "Not done: %s was declined." % (a.summary or desc), "interrupted")
+                return "end"
+            # input during the review belonged to the person answering it
+            with self._cv:
+                epoch_box[0] = self.epoch
+                self._user_paused = False
+            self._wait_guard_quiet()
+        # act
+        self._set_state("acting")
+        if g.x is not None:
+            self._overlay("overlay.pointer", x=g.x, y=g.y, label=(a.summary or desc)[:40])
+        if g.cand is not None:
+            fx, fy, fw, fh = g.cand.frame
+            self._overlay("overlay.highlight", rects=[{"x": fx, "y": fy, "w": fw, "h": fh}],
+                          ttl_ms=800, style="target")
+        t_act0 = time.monotonic()
+        err = None
+        outcome = "ran"
+        res = {"via": g.via}
+        task.steps += 1
+        try:
+            res = execute(a, g, self.deskd, guard, ob)
+        except Abandon as e:
+            if not self._sent_since(t_act0):
+                task.steps -= 1   # nothing reached the helper
+            self.journal.write(task.id, "dropped", {"action": pub, "reason": e.reason})
+            return "abandon"
+        except UserActive:
+            with self._cv:
+                self._last_user_input = time.monotonic()
+                self._user_paused = True
+                self._bump("user_input")
+            err, outcome = "user_active", "abandon"
+        except Stopped:
+            self._latch_stop("hotkey", from_helper=True)
+            err, outcome = "stopped", "abandon"
+        except SecureInput as e:
+            err, outcome = "secure_input", "stop"
+            task.notes.append("Typing was refused: a secure (password) field has focus. "
+                              "Do not type there.")
+        except NotFound:
+            err, outcome = "not_found", "stop"
+            task.notes.append("The element you chose no longer exists; here is a fresh view.")
+        except NotPermitted as e:
+            err = "not_permitted"
+            self._set_error("the helper lacks a permission: %s" % e)
+            self.emit("step", n=task.steps, action=pub, target=target, risk=v.tier, ok=False, error=err,
+                      ms=_ms(observe_ms, plan_ms, t_ground, (time.monotonic() - t_act0) * 1000, 0),
+                      via=res.get("via", g.via))
+            self._finish(task, False, "I can't act: the helper is missing a macOS permission (%s)." % e,
+                         "failed")
+            return "end"
+        except (BadRequest, DeskdTimeout) as e:
+            err, outcome = "%s: %s" % (e.code, e), "stop"
+            task.notes.append("That action failed (%s)." % e)
+        except DeskdGone:
+            self._finish(task, False, "The device helper exited.", "failed")
+            return "end"
+        t_act = (time.monotonic() - t_act0) * 1000
+        settle = 0.0
+        if err is None:
+            ts = time.monotonic()
+            try:
+                self.deskd.call("wait_settled", {"timeout_ms": self.cfg.settle_timeout_ms,
+                                                 "settle_ms": self.cfg.settle_ms},
+                                timeout=self.cfg.settle_timeout_ms / 1000.0 + 2)
+            except DeskdError:
+                pass
+            settle = (time.monotonic() - ts) * 1000
+        total = (time.monotonic() - t0) * 1000 + plan_ms + observe_ms
+        self.emit("step", n=task.steps, action=pub, target=target, risk=v.tier, ok=err is None,
+                  error=err, ms=_ms(observe_ms, plan_ms, t_ground, t_act, settle, total),
+                  via=res.get("via", g.via), preempted=bool(res.get("preempted")))
+        task.recent.append("%s -> %s" % (desc, "ok" if err is None else err))
+        if err is None:
+            if g.cand is not None and g.cand.is_text and a.do in ("press", "click", "double_click", "type"):
+                self._batch_focus = g.cand
+            task.last_key = key
+            if task.same >= 1:
+                task.force_vision = True
+                task.notes.append("Your last action did not change the screen; try something different.")
+            if res.get("preempted"):
+                return "abandon"
+            return "ran" if v.tier == "low" else "ran_last"
+        if err == "secure_input":
+            task.refusals += 1
+        return outcome
+
+    def _sent_since(self, t: float) -> bool:
+        return self.deskd.last_input_sent >= t
+
+    def _wait_guard_quiet(self):
+        """After the person answered a review with a key or click, wait out the
+        helper's user-activity guard so the approved action is not rejected."""
+        need = (self.guard_ms + 50) / 1000.0
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            quiet = time.monotonic() - self._last_user_input
+            if quiet >= need:
+                return
+            time.sleep(min(0.05, need - quiet))
+
+    def _review_action(self, task: Task, a: Action, g, v, ob: Observation):
+        title, detail = review_text(a, g.cand, ob, v)
+        timeout_ms = self.cfg.high_review_ms if v.tier == "high" else self.cfg.medium_review_ms
+        rv = Review(task.id, title, detail, v.tier, timeout_ms)
+        with self._cv:
+            if self.stopped or self._inbox:
+                return False, "superseded"
+            self._review = rv
+        self._set_state("review", title)
+        self.emit("review", title=title, detail=detail, risk=v.tier, timeout_ms=timeout_ms)
+        params = {"title": title, "detail": detail, "risk": v.tier, "timeout_ms": timeout_ms,
+                  "on_timeout": "allow" if v.tier == "medium" else "deny"}
+        if g.cand is not None:
+            params["highlight"] = list(g.cand.frame)
+        helper_result = {}
+
+        def run_card():
+            try:
+                r = self.deskd.call("overlay.review", params, timeout=timeout_ms / 1000.0 + 5.0) or {}
+                helper_result.update(r)
+                d = r.get("decision")
+                hv = r.get("via") or "overlay"
+                hv = {"click": "overlay"}.get(hv, hv)
+                if d == "timeout":
+                    rv.resolve("allow" if v.tier == "medium" else "deny", "timeout")
+                elif d in ("allow", "deny"):
+                    rv.resolve(d, hv if hv in ("key", "overlay", "voice", "api") else "overlay")
+            except DeskdError as e:
+                helper_result["error"] = str(e)  # card unavailable: the pilot times it out itself
+
+        th = threading.Thread(target=run_card, name="review-card", daemon=True)
+        th.start()
+        if not rv.event.wait(timeout_ms / 1000.0 + 0.5):
+            rv.resolve("allow" if v.tier == "medium" else "deny", "timeout")
+        with self._cv:
+            self._review = None
+        if helper_result.get("error") is None and th.is_alive():
+            # our side decided first (api/voice/superseded): the helper was told via overlay.decide
+            pass
+        decision, via = rv.decision, rv.via
+        if v.tier == "high" and via == "timeout":
+            decision = "deny"
+        self.emit("review_result", decision=decision, via=via)
+        self.journal.write(task.id, "review", {"title": title, "risk": v.tier, "decision": decision,
+                                               "via": via, "helper": helper_result})
+        return decision == "allow", via
+
+
+def _ms(observe, plan, ground, act, settle, total=None):
+    if total is None:
+        total = observe + plan + ground + act + settle
+    return {"observe": round(observe, 1), "plan": round(plan, 1), "ground": round(ground, 2),
+            "act": round(act, 1), "settle": round(settle, 1), "total": round(total, 1)}
+
+
+def _median(xs):
+    if not xs:
+        return None
+    s = sorted(xs)
+    return round(s[len(s) // 2], 2)

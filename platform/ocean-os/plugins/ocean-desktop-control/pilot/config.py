@@ -1,0 +1,133 @@
+"""Configuration and endpoint resolution.
+
+Resolution order for the model endpoint: CLI flags, then environment
+(DESKTOP_PILOT_MODEL_URL / DESKTOP_PILOT_MODEL, optional
+DESKTOP_PILOT_VISION_MODEL_URL / DESKTOP_PILOT_VISION_MODEL), then a named peer
+from Ocean's mesh configuration (env OCEAN_MESH_PEERS or the file
+~/.config/ocean-rs/mesh.env, format ``name=url,name=url``). The mesh file is
+only ever read. No hostname or address is hard-coded here.
+"""
+
+import os
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional
+
+PLUGIN_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_STATE_DIR = os.path.expanduser("~/.local/state/ocean/desktop-control")
+MESH_FILE = os.path.expanduser("~/.config/ocean-rs/mesh.env")
+
+
+@dataclass
+class Config:
+    # helper
+    deskd_argv: Optional[List[str]] = None
+    deskd_socket: Optional[str] = None
+    deskd_call_timeout_s: float = 10.0
+    # model
+    model_url: Optional[str] = None
+    model: Optional[str] = None
+    vision_model_url: Optional[str] = None
+    vision_model: Optional[str] = None
+    api_key: Optional[str] = None
+    model_timeout_s: float = 20.0       # time allowed to the first token / between chunks
+    model_total_timeout_s: float = 60.0
+    max_tokens: int = 300
+    # loop
+    mode: str = "auto"                  # ax | vision | auto
+    max_candidates: int = 120
+    sparse_threshold: int = 6           # fewer labelled candidates than this -> add a screenshot in auto mode
+    max_steps: int = 40
+    max_batch: int = 5
+    resume_after_idle_ms: int = 1500
+    settle_timeout_ms: int = 1500
+    settle_ms: int = 150
+    medium_review_ms: int = 4000
+    high_review_ms: int = 30000
+    capture_max_width: int = 1280
+    speak: bool = False                 # speak step status aloud (captions are always shown)
+    speak_done: bool = True             # speak the summary / questions for voice-started tasks
+    auto_context_s: int = 900           # include the previous task as context if it ended this recently
+    # storage / sockets
+    state_dir: str = DEFAULT_STATE_DIR
+    socket_path: Optional[str] = None
+    keep_frames: bool = False
+    # voice
+    listen: bool = False
+    stt_cmd: Optional[str] = None
+    stt_serve: bool = False
+    extra: Dict[str, str] = field(default_factory=dict)
+
+    def resolved_socket(self) -> str:
+        return self.socket_path or os.path.join(self.state_dir, "pilot.sock")
+
+
+def parse_mesh_peers(text: str) -> Dict[str, str]:
+    """Parse ``name=url,name=url`` (also tolerates newlines, comments and a
+    leading ``OCEAN_MESH_PEERS=`` assignment as found in env files)."""
+    peers: Dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        if line.startswith("OCEAN_MESH_PEERS="):
+            line = line[len("OCEAN_MESH_PEERS="):]
+        line = line.strip().strip('"').strip("'")
+        for part in line.split(","):
+            part = part.strip()
+            if "=" not in part:
+                continue
+            name, url = part.split("=", 1)
+            name, url = name.strip(), url.strip()
+            if name and url and "://" in url:
+                peers[name] = url
+    return peers
+
+
+def mesh_peers(env: Optional[Dict[str, str]] = None, mesh_file: str = MESH_FILE) -> Dict[str, str]:
+    env = os.environ if env is None else env
+    if env.get("OCEAN_MESH_PEERS"):
+        return parse_mesh_peers(env["OCEAN_MESH_PEERS"])
+    try:
+        with open(mesh_file, "r", encoding="utf-8") as fh:
+            return parse_mesh_peers(fh.read())
+    except OSError:
+        return {}
+
+
+def resolve_models(cli_url: Optional[str], cli_model: Optional[str],
+                   cli_vision_url: Optional[str], cli_vision_model: Optional[str],
+                   peer: Optional[str] = None,
+                   env: Optional[Dict[str, str]] = None,
+                   mesh_file: str = MESH_FILE) -> Dict[str, Optional[str]]:
+    env = os.environ if env is None else env
+    url = cli_url or env.get("DESKTOP_PILOT_MODEL_URL")
+    source = "cli" if cli_url else ("env" if url else None)
+    if not url:
+        peer = peer or env.get("DESKTOP_PILOT_MODEL_PEER")
+        peers = mesh_peers(env, mesh_file)
+        if peer and peer in peers:
+            url, source = peers[peer], "mesh:" + peer
+    model = cli_model or env.get("DESKTOP_PILOT_MODEL")
+    vurl = cli_vision_url or env.get("DESKTOP_PILOT_VISION_MODEL_URL")
+    vmodel = cli_vision_model or env.get("DESKTOP_PILOT_VISION_MODEL")
+    return {"url": url, "model": model, "vision_url": vurl, "vision_model": vmodel,
+            "source": source}
+
+
+def default_deskd_argv(env: Optional[Dict[str, str]] = None) -> Optional[List[str]]:
+    env = os.environ if env is None else env
+    if env.get("DESKD_BIN"):
+        return [env["DESKD_BIN"]]
+    for p in (os.path.join(PLUGIN_DIR, "bin", "deskd"),
+              os.path.join(PLUGIN_DIR, "native", ".build", "release", "deskd"),
+              os.path.join(PLUGIN_DIR, "native", ".build", "debug", "deskd")):
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return [p]
+    return None
+
+
+def default_state_dir(env: Optional[Dict[str, str]] = None) -> str:
+    env = os.environ if env is None else env
+    return env.get("DESKTOP_PILOT_STATE_DIR") or DEFAULT_STATE_DIR

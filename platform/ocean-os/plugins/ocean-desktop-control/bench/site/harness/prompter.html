@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Bench prompter</title>
+<style>
+  body { margin:0; font:15px/1.4 -apple-system, sans-serif; background:#15181c; color:#f2f4f7; padding:14px 18px; }
+  #title { font-size:12px; text-transform:uppercase; letter-spacing:.06em; color:#9aa4b2; }
+  #text { font-size:24px; font-weight:600; margin:8px 0 10px; line-height:1.25; }
+  #hint { color:#c9d1db; white-space:pre-wrap; font-size:13px; }
+  #status { margin-top:10px; font-size:13px; padding:6px 10px; border-radius:6px; background:#26303c; display:inline-block; }
+  body.say #text { color:#ffd166; } body.say #status { background:#7a4b00; }
+</style></head>
+<body data-page="prompter">
+<div id="title">Bench</div><div id="text">Waiting for the harness…</div><div id="hint"></div><div id="status"></div>
+<script>
+// Shows whatever the runner last posted to /prompt. Does not report interactions.
+let seq = -1;
+async function poll() {
+  try {
+    const p = await (await fetch("/prompt", { cache: "no-store" })).json();
+    if (p.seq !== seq) { seq = p.seq;
+      for (const k of ["title", "text", "hint", "status"]) document.getElementById(k).textContent = p[k] || "";
+      document.body.className = p.mode || ""; }
+  } catch (e) {}
+  setTimeout(poll, 200);
+}
+poll();
+</script></body></html>

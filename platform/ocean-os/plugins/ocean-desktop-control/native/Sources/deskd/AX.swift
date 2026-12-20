@@ -1,0 +1,684 @@
+import Foundation
+import AppKit
+import ApplicationServices
+
+/// Element ids handed out by `ax_snapshot` / `ax_at`, valid until the next snapshot.
+final class AXRegistry {
+    static let shared = AXRegistry()
+    private let lock = NSLock()
+    private struct Space { var gen = 0; var next = 0; var map: [String: AXUIElement] = [:] }
+    private var spaces: [Int: Space] = [:]
+
+    /// Ids are per client: one client's snapshot never invalidates another's.
+    func newSnapshot(client: Int) -> String {
+        lock.lock(); defer { lock.unlock() }
+        var sp = spaces[client] ?? Space()
+        sp.gen += 1
+        sp.next = 0
+        sp.map.removeAll(keepingCapacity: true)
+        spaces[client] = sp
+        return "c\(client)s\(sp.gen)"
+    }
+
+    func add(_ el: AXUIElement, client: Int) -> String {
+        lock.lock(); defer { lock.unlock() }
+        var sp = spaces[client] ?? Space()
+        sp.next += 1
+        let id = "c\(client)s\(sp.gen)e\(sp.next)"
+        sp.map[id] = el
+        spaces[client] = sp
+        return id
+    }
+
+    func get(_ id: String, client: Int) -> AXUIElement? {
+        lock.lock(); defer { lock.unlock() }
+        return spaces[client]?.map[id]
+    }
+
+    func forget(client: Int) {
+        lock.lock(); spaces[client] = nil; lock.unlock()
+    }
+}
+
+/// Runs a blocking accessibility call on its own thread so a hung app can
+/// never hold a request (or the client's queue) past `seconds`.
+func axBounded<T>(_ seconds: Double, _ body: @escaping () -> T) -> T? {
+    let box = BlockingBox<T>()
+    let sem = DispatchSemaphore(value: 0)
+    let client = Router.currentClient()
+    let t = Thread {
+        Thread.current.threadDictionary["deskd.client"] = client
+        box.result = .success(body())
+        sem.signal()
+    }
+    t.name = "deskd.ax"
+    t.start()
+    if sem.wait(timeout: .now() + seconds) == .timedOut { return nil }
+    return try? box.result?.get()
+}
+
+enum AX {
+    static let systemWide = AXUIElementCreateSystemWide()
+    /// Per-call IPC timeout so a hung app cannot block deskd.
+    static let messagingTimeout: Float = 0.35
+
+    static func setup() {
+        AXUIElementSetMessagingTimeout(systemWide, messagingTimeout)
+    }
+
+    static let attrs: [String] = [
+        kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXValueAttribute,
+        kAXDescriptionAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXEnabledAttribute,
+        kAXFocusedAttribute, kAXSelectedAttribute, kAXChildrenAttribute, kAXPlaceholderValueAttribute,
+        "AXVisibleRows",
+    ]
+    static let attrsCF = attrs as CFArray
+
+    static let interactiveRoles: Set<String> = [
+        "AXButton", "AXCheckBox", "AXRadioButton", "AXTextField", "AXTextArea", "AXComboBox",
+        "AXPopUpButton", "AXMenuButton", "AXMenuItem", "AXMenuBarItem", "AXSlider", "AXLink",
+        "AXDisclosureTriangle", "AXIncrementor", "AXTab", "AXSearchField", "AXCell", "AXRow",
+        "AXSwitch", "AXColorWell", "AXDateField", "AXStepper", "AXSegmentedControl", "AXDockItem",
+    ]
+
+    struct Node {
+        let el: AXUIElement
+        let parentId: String?
+        let depth: Int
+    }
+
+    struct Raw {
+        var role: String?
+        var subrole: String?
+        var title: String?
+        var value: Any?
+        var description: String?
+        var placeholder: String?
+        var frame: CGRect?
+        var enabled: Bool?
+        var focused: Bool?
+        var selected: Bool?
+        var children: [AXUIElement] = []
+    }
+
+    static func isAXError(_ v: AnyObject) -> Bool {
+        if CFGetTypeID(v) == AXValueGetTypeID() {
+            return AXValueGetType(v as! AXValue) == .axError
+        }
+        return false
+    }
+
+    static func read(_ el: AXUIElement) -> Raw? {
+        AXUIElementSetMessagingTimeout(el, messagingTimeout)
+        var out: CFArray?
+        let err = AXUIElementCopyMultipleAttributeValues(el, attrsCF, AXCopyMultipleAttributeOptions(rawValue: 0), &out)
+        guard err == .success, let arr = out as? [AnyObject], arr.count == attrs.count else { return nil }
+        func v(_ i: Int) -> AnyObject? {
+            let x = arr[i]
+            if x is NSNull || isAXError(x) { return nil }
+            return x
+        }
+        var r = Raw()
+        r.role = v(0) as? String
+        r.subrole = v(1) as? String
+        r.title = v(2) as? String
+        r.value = v(3)
+        r.description = v(4) as? String
+        var pos = CGPoint.zero, size = CGSize.zero
+        var havePos = false, haveSize = false
+        if let p = v(5), CFGetTypeID(p) == AXValueGetTypeID() {
+            havePos = AXValueGetValue(p as! AXValue, .cgPoint, &pos)
+        }
+        if let s = v(6), CFGetTypeID(s) == AXValueGetTypeID() {
+            haveSize = AXValueGetValue(s as! AXValue, .cgSize, &size)
+        }
+        if havePos && haveSize { r.frame = CGRect(origin: pos, size: size) }
+        r.enabled = (v(7) as? NSNumber)?.boolValue
+        r.focused = (v(8) as? NSNumber)?.boolValue
+        r.selected = (v(9) as? NSNumber)?.boolValue
+        let kids = (v(10) as? [AnyObject]) ?? []
+        r.placeholder = v(11) as? String
+        let visibleRows = v(12) as? [AnyObject]
+        var children: [AXUIElement] = []
+        // For tables and outlines walk only the visible rows (plus non-row
+        // children such as headers), never all 10k rows.
+        if let rows = visibleRows, r.role == "AXTable" || r.role == "AXOutline" {
+            for k in kids where CFGetTypeID(k) == AXUIElementGetTypeID() {
+                let ke = k as! AXUIElement
+                var role: CFTypeRef?
+                if AXUIElementCopyAttributeValue(ke, kAXRoleAttribute as CFString, &role) == .success,
+                   (role as? String) == "AXRow" { continue }
+                children.append(ke)
+            }
+            for k in rows where CFGetTypeID(k) == AXUIElementGetTypeID() { children.append(k as! AXUIElement) }
+        } else {
+            for k in kids where CFGetTypeID(k) == AXUIElementGetTypeID() { children.append(k as! AXUIElement) }
+        }
+        r.children = children
+        return r
+    }
+
+    static func actions(_ el: AXUIElement) -> [String] {
+        AXUIElementSetMessagingTimeout(el, messagingTimeout)
+        var names: CFArray?
+        guard AXUIElementCopyActionNames(el, &names) == .success, let a = names as? [String] else { return [] }
+        return a
+    }
+
+    static func valueString(_ v: Any?, secure: Bool) -> Any? {
+        if secure { return nil }
+        guard let v = v else { return nil }
+        if let s = v as? String {
+            return s.count > 500 ? String(s.prefix(500)) + "…" : s
+        }
+        if let n = v as? NSNumber {
+            if CFGetTypeID(n) == CFBooleanGetTypeID() { return n.boolValue }
+            return n.doubleValue
+        }
+        if let a = v as? NSAttributedString {
+            let s = a.string
+            return s.count > 500 ? String(s.prefix(500)) + "…" : s
+        }
+        if CFGetTypeID(v as AnyObject) == AXValueGetTypeID() {
+            let axv = v as! AXValue
+            var p = CGPoint.zero, sz = CGSize.zero, rg = CFRange()
+            switch AXValueGetType(axv) {
+            case .cgPoint: if AXValueGetValue(axv, .cgPoint, &p) { return [p.x, p.y] }
+            case .cgSize: if AXValueGetValue(axv, .cgSize, &sz) { return [sz.width, sz.height] }
+            case .cfRange: if AXValueGetValue(axv, .cfRange, &rg) { return [rg.location, rg.length] }
+            default: break
+            }
+        }
+        return nil
+    }
+
+    static func isSecure(_ r: Raw) -> Bool {
+        r.subrole == "AXSecureTextField" || r.role == "AXSecureTextField"
+    }
+
+    static func element(_ id: String, _ el: AXUIElement, parent: String?, raw r: Raw, actions acts: [String]) -> JSON {
+        var o: JSON = ["id": id, "role": r.role ?? "AXUnknown"]
+        if let p = parent { o["parent"] = p } else { o["parent"] = NSNull() }
+        if let s = r.subrole { o["subrole"] = s }
+        if let t = r.title, !t.isEmpty { o["title"] = t }
+        if let v = valueString(r.value, secure: isSecure(r)) {
+            if let s = v as? String { if !s.isEmpty { o["value"] = s } } else { o["value"] = v }
+        }
+        if isSecure(r) { o["secure"] = true }
+        if let d = r.description, !d.isEmpty { o["description"] = d }
+        if let ph = r.placeholder, !ph.isEmpty { o["placeholder"] = ph }
+        if let f = r.frame { o["frame"] = [round1(f.origin.x), round1(f.origin.y), round1(f.size.width), round1(f.size.height)] }
+        if let e = r.enabled { o["enabled"] = e }
+        if let f = r.focused, f { o["focused"] = true }
+        if let s = r.selected, s { o["selected"] = true }
+        if !acts.isEmpty { o["actions"] = acts }
+        return o
+    }
+
+    static func isInteractive(_ r: Raw, _ acts: [String]) -> Bool {
+        if let role = r.role, interactiveRoles.contains(role) { return true }
+        return acts.contains { $0 != "AXShowMenu" && $0 != "AXScrollToVisible" && $0 != "AXShowDefaultUI" && $0 != "AXShowAlternateUI" }
+    }
+
+    static func pidOf(_ el: AXUIElement) -> pid_t? {
+        var pid: pid_t = 0
+        return AXUIElementGetPid(el, &pid) == .success ? pid : nil
+    }
+
+    static func appInfo(_ pid: pid_t) -> JSON {
+        let app = NSRunningApplication(processIdentifier: pid)
+        return ["name": app?.localizedName ?? NSNull(), "bundle_id": app?.bundleIdentifier ?? NSNull(), "pid": Int(pid)]
+    }
+
+    static func attr(_ el: AXUIElement, _ name: String) -> AnyObject? {
+        AXUIElementSetMessagingTimeout(el, messagingTimeout)
+        var v: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, name as CFString, &v) == .success, let x = v else { return nil }
+        return x as AnyObject
+    }
+
+    static func axElement(_ o: AnyObject?) -> AXUIElement? {
+        guard let o = o, CFGetTypeID(o) == AXUIElementGetTypeID() else { return nil }
+        return (o as! AXUIElement)
+    }
+
+    // MARK: snapshot
+
+    /// Partial results shared between a snapshot walker and its caller.
+    final class Walk {
+        let lock = NSLock()
+        var elements: [JSON] = []
+        var windowInfo: JSON = [:]
+        var truncated = false
+        var error: WireError?
+        var abandoned = false
+        var unresponsive = false
+        var lastPhase = "start"
+        func isAbandoned() -> Bool { lock.lock(); defer { lock.unlock() }; return abandoned }
+    }
+
+    private static let stuckLock = NSLock()
+    private static var stuckPids: [pid_t: Double] = [:]   // pid -> since (mono ms)
+
+    static func snapshot(_ p: Params) throws -> JSON {
+        guard AXIsProcessTrusted() else { throw WireError("not_permitted", "Accessibility permission not granted") }
+        let scope = try p.oneOf("scope", ["focused_window", "frontmost_app", "menu_bar", "all"], default: "focused_window") ?? "focused_window"
+        let maxNodes = min(5000, max(1, try p.int("max_nodes") ?? 400))
+        let maxDepth = min(100, max(1, try p.int("max_depth") ?? 30))
+        let interactiveOnly = try p.bool("interactive_only") ?? false
+        let budgetMs = min(8000, max(200, try p.double("budget_ms") ?? 2500))
+        let t0 = monoMs()
+        var appPid: pid_t
+        if let pidParam = try p.int("pid") {
+            appPid = pid_t(pidParam)
+        } else {
+            guard let front = onMain({ NSWorkspace.shared.frontmostApplication }) else {
+                throw WireError("not_found", "no frontmost application")
+            }
+            appPid = front.processIdentifier
+        }
+        let client = Router.currentClient()
+        let snapId = AXRegistry.shared.newSnapshot(client: client)
+        var res: JSON = ["snapshot_id": snapId, "app": appInfo(appPid)]
+
+        // An earlier walk of this app is still blocked inside an AX call:
+        // answer at once instead of stacking another blocked thread.
+        stuckLock.lock()
+        let stuckSince = stuckPids[appPid]
+        stuckLock.unlock()
+        if let since = stuckSince {
+            res["window"] = NSNull()
+            res["elements"] = [JSON]()
+            res["truncated"] = true
+            res["timed_out"] = true
+            res["blocked_ms"] = Int(monoMs() - since)
+            res["ms"] = round1(monoMs() - t0)
+            return res
+        }
+
+        let w = Walk()
+        let done = DispatchSemaphore(value: 0)
+        let th = Thread {
+            walk(w, scope: scope, appPid: appPid, client: client, maxNodes: maxNodes, maxDepth: maxDepth,
+                 interactiveOnly: interactiveOnly, t0: t0, budgetMs: budgetMs)
+            stuckLock.lock(); stuckPids[appPid] = nil; stuckLock.unlock()
+            done.signal()
+        }
+        th.name = "deskd.ax.walk"
+        th.start()
+        let finished = done.wait(timeout: .now() + (budgetMs + 250) / 1000) == .success
+        w.lock.lock()
+        if !finished {
+            w.abandoned = true
+            stuckLock.lock(); stuckPids[appPid] = monoMs(); stuckLock.unlock()
+            dlog("ax_snapshot of pid \(appPid) still blocked in \(w.lastPhase) after \(Int(budgetMs)) ms; returning partial")
+        }
+        let err = w.error
+        let elements = w.elements
+        let windowInfo = w.windowInfo
+        let truncated = w.truncated || !finished
+        let phase = w.lastPhase
+        let unresponsive = w.unresponsive
+        w.lock.unlock()
+        if let e = err, elements.isEmpty { throw e }
+        res["window"] = windowInfo.isEmpty ? NSNull() : windowInfo
+        res["elements"] = elements
+        res["truncated"] = truncated
+        res["ms"] = round1(monoMs() - t0)
+        if unresponsive {
+            res["timed_out"] = true
+            res["unresponsive"] = true
+        }
+        if !finished {
+            res["timed_out"] = true
+            res["blocked_in"] = phase
+        } else if truncated && monoMs() - t0 >= budgetMs {
+            res["timed_out"] = true
+        }
+        return res
+    }
+
+    private static func walk(_ w: Walk, scope: String, appPid: pid_t, client: Int, maxNodes: Int, maxDepth: Int,
+                             interactiveOnly: Bool, t0: Double, budgetMs: Double) {
+        func phase(_ s: String) { w.lock.lock(); w.lastPhase = s; w.lock.unlock() }
+        func fail(_ e: WireError) { w.lock.lock(); w.error = e; w.lock.unlock() }
+        let appEl = AXUIElementCreateApplication(appPid)
+        AXUIElementSetMessagingTimeout(appEl, messagingTimeout)
+        var roots: [AXUIElement] = []
+        phase("roots")
+        switch scope {
+        case "frontmost_app":
+            roots = [appEl]
+        case "menu_bar":
+            guard let mb = axElement(attr(appEl, kAXMenuBarAttribute)) else { return fail(WireError("not_found", "app has no menu bar")) }
+            roots = [mb]
+        case "all":
+            let apps = onMain { NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular && !$0.isHidden } }
+            let ordered = [appPid] + apps.map { $0.processIdentifier }.filter { $0 != appPid }
+            for pid in ordered {
+                let a = AXUIElementCreateApplication(pid)
+                AXUIElementSetMessagingTimeout(a, messagingTimeout)
+                roots.append(a)
+            }
+        default:
+            var win = axElement(attr(appEl, kAXFocusedWindowAttribute)) ?? axElement(attr(appEl, kAXMainWindowAttribute))
+            if win == nil, let ws = attr(appEl, kAXWindowsAttribute) as? [AnyObject], let first = ws.first { win = axElement(first) }
+            guard let wnd = win else {
+                var role: CFTypeRef?
+                let err = AXUIElementCopyAttributeValue(appEl, kAXRoleAttribute as CFString, &role)
+                if err == .cannotComplete {
+                    // The app is not answering (busy main thread, a modal
+                    // panel service): an empty, truncated answer, not an error.
+                    w.lock.lock(); w.unresponsive = true; w.truncated = true; w.lock.unlock()
+                    return
+                }
+                return fail(WireError("not_found", "the app has no window"))
+            }
+            roots = [wnd]
+            if let r = read(wnd) {
+                var info: JSON = ["title": r.title ?? NSNull()]
+                if let f = r.frame { info["frame"] = [f.origin.x, f.origin.y, f.size.width, f.size.height] } else { info["frame"] = NSNull() }
+                // Where the window's document or folder lives, when the app says (AXDocument is a file URL).
+                if let doc = attr(wnd, "AXDocument") as? String, let u = URL(string: doc), u.isFileURL {
+                    info["document"] = u.path
+                }
+                w.lock.lock(); w.windowInfo = info; w.lock.unlock()
+            }
+        }
+        let screens = Screens.bounds()
+        var visited = 0
+        // Breadth-first so top-level structure survives the node cap.
+        var queue: [Node] = roots.map { Node(el: $0, parentId: nil, depth: 0) }
+        var head = 0
+        var count = 0
+        var truncated = false
+        defer { w.lock.lock(); w.truncated = w.truncated || truncated || head < queue.count; w.lock.unlock() }
+        while head < queue.count {
+            if w.isAbandoned() { truncated = true; return }
+            if count >= maxNodes { truncated = true; return }
+            if monoMs() - t0 > budgetMs { truncated = true; return }
+            let n = queue[head]
+            head += 1
+            visited += 1
+            if visited > maxNodes * 20 { truncated = true; return }
+            phase("read node \(visited)")
+            guard let r = read(n.el) else { continue }
+            var emitId: String? = nil
+            var skipChildren = false
+            let zeroOrNone = r.frame.map { $0.width < 1 || $0.height < 1 } ?? true
+            let offscreen = r.frame.map { f in !screens.contains { $0.intersects(f) } } ?? false
+            if offscreen && !zeroOrNone { skipChildren = true }
+            let isRoot = n.depth == 0
+            if (!zeroOrNone && !offscreen) || isRoot {
+                phase("actions of node \(visited)")
+                let acts = actions(n.el)
+                if !interactiveOnly || isInteractive(r, acts) || isRoot {
+                    let id = AXRegistry.shared.add(n.el, client: client)
+                    let e = element(id, n.el, parent: n.parentId, raw: r, actions: acts)
+                    w.lock.lock()
+                    if !w.abandoned { w.elements.append(e) }
+                    w.lock.unlock()
+                    count += 1
+                    emitId = id
+                }
+            }
+            if !skipChildren && n.depth + 1 <= maxDepth {
+                let pid = emitId ?? n.parentId
+                for c in r.children { queue.append(Node(el: c, parentId: pid, depth: n.depth + 1)) }
+            } else if !skipChildren && !r.children.isEmpty {
+                truncated = true
+            }
+        }
+    }
+
+    static func at(_ p: Params) throws -> JSON {
+        guard AXIsProcessTrusted() else { throw WireError("not_permitted", "Accessibility permission not granted") }
+        let x = try p.reqDouble("x"), y = try p.reqDouble("y")
+        var hit: AXUIElement?
+        let err = AXUIElementCopyElementAtPosition(systemWide, Float(x), Float(y), &hit)
+        guard err == .success, var el = hit else { throw WireError("not_found", "no element at (\(Int(x)), \(Int(y)))") }
+        if pidOf(el) == getpid() {
+            throw WireError("not_found", "only deskd's overlay is at that point")
+        }
+        var chain: [AXUIElement] = [el]
+        var guardCount = 0
+        while let parent = axElement(attr(el, kAXParentAttribute)), guardCount < 60 {
+            chain.append(parent)
+            el = parent
+            guardCount += 1
+        }
+        chain.reverse()  // root (application) first, hit element last
+        var elements: [JSON] = []
+        var parentId: String? = nil
+        var windowInfo: JSON = [:]
+        for e in chain {
+            guard let r = read(e) else { continue }
+            let id = AXRegistry.shared.add(e, client: Router.currentClient())
+            elements.append(element(id, e, parent: parentId, raw: r, actions: actions(e)))
+            if r.role == "AXWindow", let f = r.frame {
+                windowInfo = ["title": r.title ?? NSNull(), "frame": [f.origin.x, f.origin.y, f.size.width, f.size.height]]
+            }
+            parentId = id
+        }
+        let pid = chain.last.flatMap(pidOf) ?? 0
+        return [
+            "app": appInfo(pid),
+            "window": windowInfo.isEmpty ? NSNull() : windowInfo,
+            "elements": elements,
+            "target": parentId ?? NSNull(),
+            "truncated": false,
+        ]
+    }
+
+    // MARK: acting on elements (through the gate)
+
+    static func lookup(_ p: Params) throws -> AXUIElement {
+        let id = try p.reqString("id")
+        guard let el = AXRegistry.shared.get(id, client: Router.currentClient()) else {
+            throw WireError("not_found", "element '\(id)' is not in this client's current snapshot")
+        }
+        return el
+    }
+
+    static func press(_ p: Params) throws -> JSON {
+        let el = try lookup(p)
+        let action = try p.string("action") ?? (kAXPressAction as String)
+        guard action.hasPrefix("AX"), action.count < 64 else { throw badRequest("action must be an AX action name") }
+        return try InputGate.shared.run(.ax) { ctx in
+            try InputGate.shared.checkpoint(ctx)
+            let err = AXUIElementPerformAction(el, action as CFString)
+            guard err == .success else { throw WireError(err == .actionUnsupported ? "bad_request" : "not_found", "AX action \(action) failed (\(err.rawValue))") }
+            return [:]
+        }
+    }
+
+    static func setValue(_ p: Params) throws -> JSON {
+        let el = try lookup(p)
+        guard let raw = p.raw["value"], !(raw is NSNull) else { throw badRequest("missing 'value'") }
+        if let s = raw as? String, s.count > 2000 { throw badRequest("value refuses more than 2000 characters") }
+        if let r = read(el), isSecure(r) { throw WireError("secure_input", "refusing to set a secure text field") }
+        let cfv: CFTypeRef
+        if let s = raw as? String { cfv = s as CFString }
+        else if let n = raw as? NSNumber { cfv = n }
+        else { throw badRequest("value must be a string, number or boolean") }
+        return try InputGate.shared.run(.axValue) { ctx in
+            try InputGate.shared.checkpoint(ctx)
+            let err = AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, cfv)
+            guard err == .success else { throw WireError("bad_request", "setting AXValue failed (\(err.rawValue))") }
+            return [:]
+        }
+    }
+
+    static func focus(_ p: Params) throws -> JSON {
+        let el = try lookup(p)
+        return try InputGate.shared.run(.ax) { ctx in
+            try InputGate.shared.checkpoint(ctx)
+            let err = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            guard err == .success else { throw WireError("bad_request", "setting AXFocused failed (\(err.rawValue))") }
+            return [:]
+        }
+    }
+}
+
+// MARK: - apps, activate, open
+
+enum Apps {
+    static func list() -> [JSON] {
+        let apps = onMain { NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular } }
+        let frontPid = onMain { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+        var windowsByPid: [pid_t: [JSON]] = [:]
+        if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
+            for w in list {
+                guard let pid = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                      (w[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+                      let bd = w[kCGWindowBounds as String] as? NSDictionary,
+                      let r = CGRect(dictionaryRepresentation: bd as CFDictionary) else { continue }
+                let title = w[kCGWindowName as String] as? String
+                windowsByPid[pid, default: []].append(["title": title ?? NSNull(), "frame": [r.origin.x, r.origin.y, r.width, r.height]])
+            }
+        }
+        return apps.map { a in
+            [
+                "name": a.localizedName ?? NSNull(),
+                "bundle_id": a.bundleIdentifier ?? NSNull(),
+                "pid": Int(a.processIdentifier),
+                "frontmost": a.processIdentifier == frontPid,
+                "windows": windowsByPid[a.processIdentifier] ?? [],
+            ]
+        }
+    }
+
+    static func frontmost() -> JSON {
+        guard let a = onMain({ NSWorkspace.shared.frontmostApplication }) else { return [:] }
+        return ["name": a.localizedName ?? NSNull(), "bundle_id": a.bundleIdentifier ?? NSNull(), "pid": Int(a.processIdentifier)]
+    }
+
+    static func activate(_ p: Params) throws -> JSON {
+        var target: NSRunningApplication?
+        if let pid = try p.int("pid") {
+            target = NSRunningApplication(processIdentifier: pid_t(pid))
+        } else if let bid = try p.string("bundle_id") {
+            target = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first
+        } else {
+            throw badRequest("activate needs 'bundle_id' or 'pid'")
+        }
+        guard let app = target, !app.isTerminated else { throw WireError("not_found", "no such running application") }
+        return try InputGate.shared.run(.app) { ctx in
+            try InputGate.shared.checkpoint(ctx)
+            _ = onMain { app.activate(options: [.activateAllWindows]) }
+            var front = false
+            for i in 0..<20 {
+                try InputGate.shared.pause(ctx, ms: 25)
+                if onMain({ NSWorkspace.shared.frontmostApplication?.processIdentifier }) == app.processIdentifier { front = true; break }
+                if i == 3 {
+                    // Cooperative activation can be refused for an accessory
+                    // app; ask the target through Accessibility instead.
+                    let el = AXUIElementCreateApplication(app.processIdentifier)
+                    AXUIElementSetMessagingTimeout(el, AX.messagingTimeout)
+                    AXUIElementSetAttributeValue(el, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+                }
+            }
+            return ["frontmost": front]
+        }
+    }
+
+    static let refusedExtensions: Set<String> = [
+        "command", "tool", "sh", "bash", "zsh", "csh", "py", "rb", "pl", "terminal", "workflow",
+        "scpt", "scptd", "applescript", "pkg", "mpkg", "action", "prefpane", "mobileconfig", "dmg", "jar",
+    ]
+    static let allowedSchemes: Set<String> = ["http", "https", "mailto", "x-apple.systempreferences"]
+
+    static func open(_ p: Params) throws -> JSON {
+        if let path = try p.string("path") {
+            let url = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+            let fm = FileManager.default
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { throw WireError("not_found", "no such file") }
+            let ext = url.pathExtension.lowercased()
+            if refusedExtensions.contains(ext) {
+                throw WireError("not_permitted", "refusing to open .\(ext) files (they can run code)")
+            }
+            if !isDir.boolValue && fm.isExecutableFile(atPath: url.path) {
+                throw WireError("not_permitted", "refusing to open an executable file")
+            }
+            return try InputGate.shared.run(.app) { ctx in
+                try InputGate.shared.checkpoint(ctx)
+                let ok = onMain { NSWorkspace.shared.open(url) }
+                return ["ok": ok]
+            }
+        }
+        if let s = try p.string("url") {
+            guard let url = URL(string: s), let scheme = url.scheme?.lowercased() else { throw badRequest("bad url") }
+            guard allowedSchemes.contains(scheme) else {
+                throw WireError("not_permitted", "refusing url scheme '\(scheme)' (allowed: \(allowedSchemes.sorted().joined(separator: ", ")))")
+            }
+            return try InputGate.shared.run(.app) { ctx in
+                try InputGate.shared.checkpoint(ctx)
+                let ok = onMain { NSWorkspace.shared.open(url) }
+                return ["ok": ok]
+            }
+        }
+        if let bid = try p.string("bundle_id") {
+            guard let appURL = onMain({ NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) }) else {
+                throw WireError("not_found", "no application with bundle id \(bid)")
+            }
+            return try launch(appURL)
+        }
+        if let name = try p.string("app") ?? p.string("name") {
+            guard let appURL = appURL(named: name) else {
+                throw WireError("not_found", "no application named '\(name)'")
+            }
+            return try launch(appURL)
+        }
+        throw badRequest("open needs 'path', 'url', 'bundle_id' or 'app'")
+    }
+
+    private static func launch(_ appURL: URL) throws -> JSON {
+        return try InputGate.shared.run(.app) { ctx in
+            try InputGate.shared.checkpoint(ctx)
+            let sem = DispatchSemaphore(value: 0)
+            var failure: String?
+            var launched: NSRunningApplication?
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = true
+            NSWorkspace.shared.openApplication(at: appURL, configuration: cfg) { app, err in
+                failure = err?.localizedDescription
+                launched = app
+                sem.signal()
+            }
+            if sem.wait(timeout: .now() + 8) == .timedOut { return ["ok": true, "pending": true] }
+            if let f = failure { throw WireError("not_found", f) }
+            var r: JSON = ["ok": true]
+            if let a = launched {
+                r["pid"] = Int(a.processIdentifier)
+                r["bundle_id"] = a.bundleIdentifier ?? NSNull()
+            }
+            return r
+        }
+    }
+
+    /// An application by its display name ("TextEdit", "Notes", "textedit.app"),
+    /// looked up in the standard application folders only. Never a path.
+    static func appURL(named raw: String) -> URL? {
+        var name = raw.trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty, name.count <= 100, !name.contains("/"), !name.hasPrefix(".") else { return nil }
+        if name.lowercased().hasSuffix(".app") { name = String(name.dropLast(4)) }
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.path
+        let dirs = ["/Applications", "/System/Applications", "/System/Applications/Utilities",
+                    "/Applications/Utilities", home + "/Applications", "/System/Library/CoreServices"]
+        // Exact (case-insensitive) file name first.
+        for d in dirs {
+            guard let items = try? fm.contentsOfDirectory(atPath: d) else { continue }
+            if let hit = items.first(where: { $0.lowercased() == name.lowercased() + ".app" }) {
+                return URL(fileURLWithPath: d).appendingPathComponent(hit)
+            }
+        }
+        // Then a running app with that localized name.
+        let running = onMain { NSWorkspace.shared.runningApplications }
+        if let a = running.first(where: { ($0.localizedName ?? "").lowercased() == name.lowercased() }), let u = a.bundleURL {
+            return u
+        }
+        return nil
+    }
+}

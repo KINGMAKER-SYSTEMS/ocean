@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Reaction probe</title>
+<link rel="stylesheet" href="../common.css">
+<style>
+  body { display:grid; place-items:center; min-min-height:100vh; background:#fbfbfc; }
+  #dot { width:90px; height:90px; border-radius:50%; background:#9aa0a6; border:0; cursor:pointer; }
+  #dot.go { background:#1fb35a; }
+  .info { position:fixed; top:14px; left:0; right:0; text-align:center; color:var(--muted); }
+</style></head>
+<body data-page="reaction">
+<div class="safety-banner" role="note">Reaction probe — synthetic, not a real app. Exists only to compare with the one published third-party Skydive figure (502 ms, screen change to click). Not counted in any score.</div>
+<div class="info">Reaction probe — synthetic. Click the dot each time it turns green. <span id="n"></span></div>
+<button id="dot" aria-label="Dot" data-anchor="dot"></button>
+<script src="../common.js"></script>
+<script>
+// Twenty trials. The dot turns green 1.5–4.5 s after the previous trial ends (or after the
+// first click on the page). change_ts is taken after the green frame has been painted.
+const N = parseInt(Bench.params.get("trials") || "20", 10);
+const S = { page: "reaction", trials: [], false_starts: 0, done: false, state: "idle" };
+const dot = document.getElementById("dot");
+let changeTs = null, timer = null, started = false;
+function schedule() { S.state = "waiting"; Bench.state(S); timer = setTimeout(() => {
+  dot.classList.add("go");
+  requestAnimationFrame(() => requestAnimationFrame(() => { changeTs = Date.now() / 1000; S.state = "green"; Bench.event("probe", { phase: "green", n: S.trials.length + 1, ts: changeTs }); }));
+}, 1500 + Math.random() * 3000); }
+dot.addEventListener("pointerdown", (e) => {
+  const t = Date.now() / 1000;
+  if (!started) { started = true; schedule(); return; }
+  if (!dot.classList.contains("go") || changeTs === null) { S.false_starts++; Bench.event("probe", { phase: "false_start", ts: t }); Bench.state(S); return; }
+  const trial = { n: S.trials.length + 1, change_ts: changeTs, click_ts: t, ms: Math.round((t - changeTs) * 1000) };
+  S.trials.push(trial); Bench.event("probe", Object.assign({ phase: "click" }, trial));
+  dot.classList.remove("go"); changeTs = null;
+  document.getElementById("n").textContent = `${S.trials.length}/${N}`;
+  if (S.trials.length >= N) { S.done = true; S.state = "done"; Bench.state(S); return; }
+  schedule();
+});
+// Starts on its own after 2 s so an assistant does not need to know about the first click.
+setTimeout(() => { if (!started) { started = true; schedule(); } }, 2000);
+Bench.state(S);
+</script></body></html>

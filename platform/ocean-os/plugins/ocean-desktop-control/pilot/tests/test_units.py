@@ -1,0 +1,238 @@
+import json
+import os
+import tempfile
+import time
+import unittest
+
+from pilot.actions import InvalidAction, parse_reply, parse_uitars, validate, ground
+from pilot.config import mesh_peers, parse_mesh_peers, resolve_models
+from pilot.model import ActionScanner
+from pilot.observe import Observation, build_candidates, Frame, signature_of
+from pilot.risk import classify
+
+
+def obs(elements, app="App", bundle="com.example.app", title="Window"):
+    snap = {"app": {"name": app, "bundle_id": bundle}, "window": {"title": title},
+            "elements": elements}
+    ob = Observation()
+    ob.app, ob.window = snap["app"], snap["window"]
+    ob.candidates = build_candidates(snap, 120)
+    ob.by_idx = {c.idx: c for c in ob.candidates}
+    ob.frame = Frame(0, 0, 1000, 800)
+    return ob
+
+
+def el(i, role, title=None, desc=None, value=None, actions=("AXPress",), secure=False, focused=False,
+       y=None, enabled=True):
+    e = {"id": "e%d" % i, "role": role, "frame": [10, 10 + 30 * (i if y is None else y), 100, 20],
+         "actions": list(actions), "enabled": enabled}
+    if title:
+        e["title"] = title
+    if desc:
+        e["description"] = desc
+    if value is not None:
+        e["value"] = value
+    if secure:
+        e["secure"] = True
+        e["subrole"] = "AXSecureTextField"
+    if focused:
+        e["focused"] = True
+    return e
+
+
+# (description, elements, app, action, expected tier, expect refusal)
+RISK_TABLE = [
+    ("plain button", [el(1, "AXButton", "Sort by Size")], "Files", {"do": "press", "target": 1}, "low", False),
+    ("sort order is not ordering", [el(1, "AXButton", "Sort Order")], "Files", {"do": "press", "target": 1}, "low", False),
+    ("send", [el(1, "AXButton", "Send")], "Mail", {"do": "press", "target": 1}, "high", False),
+    ("post", [el(1, "AXButton", "Post")], "Social", {"do": "click", "target": 1}, "high", False),
+    ("delete permanently", [el(1, "AXButton", "Delete permanently")], "Files", {"do": "press", "target": 1}, "high", False),
+    ("empty trash", [el(1, "AXMenuItem", "Empty Trash")], "Finder", {"do": "press", "target": 1}, "high", False),
+    ("buy now", [el(1, "AXButton", "Buy Now")], "Shop", {"do": "press", "target": 1}, "high", False),
+    ("place order", [el(1, "AXButton", "Place your order")], "Shop", {"do": "press", "target": 1}, "high", False),
+    ("allow permission", [el(1, "AXButton", "Allow")], "App", {"do": "press", "target": 1}, "high", False),
+    ("install", [el(1, "AXButton", "Install")], "Installer", {"do": "press", "target": 1}, "high", False),
+    ("move to trash", [el(1, "AXButton", "Move to Trash")], "Files", {"do": "press", "target": 1}, "medium", False),
+    ("replace", [el(1, "AXButton", "Replace")], "Files", {"do": "press", "target": 1}, "medium", False),
+    ("don't save", [el(1, "AXButton", "Don't Save")], "Editor", {"do": "press", "target": 1}, "medium", False),
+    ("sign out", [el(1, "AXMenuItem", "Sign Out")], "App", {"do": "press", "target": 1}, "medium", False),
+    ("setting toggle", [el(1, "AXCheckBox", "Show hidden files")], "System Settings", {"do": "click", "target": 1}, "medium", False),
+    ("type in search", [el(1, "AXSearchField", desc="Search", actions=())], "App", {"do": "type", "target": 1, "text": "cats"}, "low", False),
+    ("type password field (secure)", [el(1, "AXTextField", desc="Password", actions=(), secure=True)], "App", {"do": "type", "target": 1, "text": "x"}, "high", True),
+    ("type into focused secure field", [el(1, "AXTextField", desc="Password", actions=(), secure=True, focused=True)], "App", {"do": "type", "text": "x"}, "high", True),
+    ("type into api key field", [el(1, "AXTextField", desc="API key", actions=())], "App", {"do": "type", "target": 1, "text": "abc"}, "high", False),
+    ("type a secret-looking token", [el(1, "AXTextField", desc="Notes", actions=())], "App", {"do": "type", "target": 1, "text": "sk-abcdefghijklmnopqrstuv"}, "high", False),
+    ("shell command with newline", [el(1, "AXTextArea", desc="shell", actions=(), focused=True)], "Terminal", {"do": "type", "text": "ls\n"}, "high", False),
+    ("shell text without return", [el(1, "AXTextArea", desc="shell", actions=(), focused=True)], "Terminal", {"do": "type", "text": "ls -la"}, "low", False),
+    ("return in terminal", [el(1, "AXTextArea", desc="shell", actions=(), focused=True)], "Terminal", {"do": "key", "combo": "return"}, "high", False),
+    ("return in message field", [el(1, "AXTextField", desc="Message", actions=(), focused=True)], "Chat", {"do": "key", "combo": "return"}, "high", False),
+    ("return in plain field", [el(1, "AXTextField", desc="Name", actions=(), focused=True)], "App", {"do": "key", "combo": "return"}, "low", False),
+    ("cmd+delete", [el(1, "AXRow", "file")], "Finder", {"do": "key", "combo": "cmd+delete"}, "medium", False),
+    ("cmd+option+delete", [el(1, "AXRow", "file")], "Finder", {"do": "key", "combo": "cmd+alt+delete"}, "high", False),
+    ("cmd+q", [el(1, "AXRow", "file")], "App", {"do": "key", "combo": "cmd+q"}, "medium", False),
+    ("cmd+s", [el(1, "AXRow", "file")], "App", {"do": "key", "combo": "cmd+s"}, "low", False),
+    ("open installer", [el(1, "AXRow", "file")], "App", {"do": "open", "app": "/tmp/thing.pkg"}, "high", False),
+    ("open app", [el(1, "AXRow", "file")], "App", {"do": "open", "app": "TextEdit"}, "low", False),
+    ("scroll", [el(1, "AXRow", "file")], "App", {"do": "scroll", "dy": 3}, "low", False),
+    ("model raises", [el(1, "AXButton", "Next")], "App", {"do": "press", "target": 1, "risk": "high"}, "high", False),
+    ("model cannot lower", [el(1, "AXButton", "Send")], "Mail", {"do": "press", "target": 1, "risk": "low"}, "high", False),
+    ("permission prompt refused", [el(1, "AXStaticText", "\u201cApp\u201d would like to access your contacts", actions=()),
+                                   el(2, "AXButton", "OK")], "UserNotificationCenter",
+     {"do": "press", "target": 2}, "high", True),
+    ("security agent refused", [el(1, "AXButton", "Modify Settings")], "SecurityAgent",
+     {"do": "press", "target": 1}, "high", True),
+]
+
+
+class RiskTable(unittest.TestCase):
+    def test_table(self):
+        for name, els, app, raw, tier, refuse in RISK_TABLE:
+            with self.subTest(name):
+                ob = obs(els, app=app)
+                a = validate(raw, ob)
+                g = ground(a, ob)
+                v = classify(a, g.cand, ob)
+                self.assertEqual(v.tier, tier, "%s: %r" % (name, v))
+                self.assertEqual(bool(v.refuse), refuse, "%s: %r" % (name, v))
+
+
+class Parsing(unittest.TestCase):
+    def setUp(self):
+        self.ob = obs([el(1, "AXButton", "OK"), el(2, "AXTextField", desc="Name", actions=())])
+
+    def test_plain(self):
+        say, acts = parse_reply('{"say":"hi","actions":[{"do":"press","target":1}]}')
+        self.assertEqual(say, "hi")
+        self.assertEqual(acts, [{"do": "press", "target": 1}])
+
+    def test_fence_and_trailing_text(self):
+        say, acts = parse_reply('Here you go:\n```json\n{"actions":[{"do":"key","combo":"cmd+s"}]}\n```\nhope that helps')
+        self.assertEqual(acts[0]["combo"], "cmd+s")
+
+    def test_single_action_without_array(self):
+        _, acts = parse_reply('{"do":"click","target":{"x":10,"y":20}}')
+        a = validate(acts[0], self.ob)
+        self.assertEqual(a.point, (10.0, 20.0))
+
+    def test_think_block_ignored(self):
+        _, acts = parse_reply('<think>maybe {"do":"press","target":9}</think>{"actions":[{"do":"done","summary":"x"}]}')
+        self.assertEqual(acts[0]["do"], "done")
+
+    def test_uitars(self):
+        acts = parse_uitars("Thought: click it\nAction: click(start_box='(120,340)')")
+        self.assertEqual(acts[0], {"do": "click", "target": {"x": 120.0, "y": 340.0}})
+        acts = parse_uitars("Action: type(content='hello\\n')")
+        self.assertEqual(acts[0], {"do": "type", "text": "hello\n"})
+        acts = parse_uitars("Action: hotkey(key='cmd s')")
+        self.assertEqual(validate(acts[0], self.ob).combo, "cmd+s")
+
+    def test_garbage(self):
+        with self.assertRaises(InvalidAction):
+            parse_reply("I think we should click the button")
+
+    def test_strict_validation(self):
+        bad = [{"do": "fly"}, {"do": "press"}, {"do": "press", "target": 99},
+               {"do": "click", "target": {"x": 2000, "y": 1}}, {"do": "type", "text": ""},
+               {"do": "type", "text": "x" * 2001}, {"do": "key", "combo": "cmd+banana"},
+               {"do": "ask"}, {"do": "drag", "target": 1}, {"do": "press", "target": 1, "risk": "huge"}]
+        for b in bad:
+            with self.subTest(b=b):
+                with self.assertRaises(InvalidAction):
+                    validate(b, self.ob)
+
+    def test_aliases_and_normalising(self):
+        self.assertEqual(validate({"do": "hotkey", "keys": ["Command", "Shift", "T"]}, self.ob).combo, "cmd+shift+t")
+        self.assertEqual(validate({"do": "tap", "target": "1"}, self.ob).do, "click")
+        self.assertEqual(validate({"do": "wait", "ms": 99999}, self.ob).ms, 5000)
+
+
+class Scanner(unittest.TestCase):
+    def test_actions_emitted_as_they_close(self):
+        sc = ActionScanner()
+        text = '{"say":"ok {x}","actions":[{"do":"press","target":1},{"do":"type","text":"a}b"}]} tail {'
+        got = []
+        for ch in text:
+            for ev in sc.feed(ch):
+                got.append((ev[0], len(sc.raw)))
+        kinds = [k for k, _ in got]
+        self.assertEqual(kinds, ["say", "action", "action", "top"])
+        # first action is available long before the end of the object
+        self.assertLess(got[1][1], text.index("type"))
+
+    def test_skips_non_reply_braces(self):
+        sc = ActionScanner()
+        evs = sc.feed('note {not json} then {"actions":[{"do":"done"}]}')
+        self.assertEqual([e[0] for e in evs], ["action", "top"])
+
+
+class Candidates(unittest.TestCase):
+    def test_priority_and_cap(self):
+        els = [el(i, "AXButton", "b%d" % i) for i in range(200)]
+        els.append(el(500, "AXTextField", desc="focused", actions=(), focused=True, y=300))
+        els.append({"id": "z", "role": "AXButton", "title": "zero", "frame": [0, 0, 0, 0]})
+        snap = {"elements": els}
+        c = build_candidates(snap, 50)
+        self.assertEqual(len(c), 50)
+        self.assertTrue(any(x.focused for x in c))
+        self.assertFalse(any(x.label == "zero" for x in c))
+        self.assertEqual([x.idx for x in c], list(range(1, 51)))
+
+    def test_secure_value_never_shown(self):
+        ob = obs([el(1, "AXTextField", desc="Password", value="hunter2", actions=(), secure=True)])
+        self.assertNotIn("hunter2", ob.to_text([], False))
+        self.assertIn("secure", ob.to_text([], False))
+
+    def test_point_mapping_and_snap(self):
+        ob = obs([el(1, "AXButton", "OK")])
+        ob.frame = Frame(100, 50, 500, 400, 2.0, 2.0)   # image px -> points
+        x, y = ob.frame.to_screen(500, 500)
+        self.assertEqual((x, y), (100 + 250 * 2.0, 50 + 200 * 2.0))
+        ob.frame = Frame(0, 0, 1000, 800)
+        a = validate({"do": "click", "target": {"x": 50, "y": 62}}, ob)  # inside OK's frame
+        g = ground(a, ob)
+        self.assertIsNotNone(g.cand)
+        self.assertEqual(g.cand.label, "OK")
+
+
+class Config(unittest.TestCase):
+    def test_mesh_parse(self):
+        self.assertEqual(parse_mesh_peers("a=http://h1:1,b=http://h2:2"),
+                         {"a": "http://h1:1", "b": "http://h2:2"})
+        self.assertEqual(parse_mesh_peers("# c\nexport OCEAN_MESH_PEERS=\"x=http://q:9\"\n"),
+                         {"x": "http://q:9"})
+
+    def test_resolution_order(self):
+        env = {"OCEAN_MESH_PEERS": "box=http://peer:8000", "DESKTOP_PILOT_MODEL_PEER": "box"}
+        self.assertEqual(resolve_models(None, None, None, None, env=env, mesh_file="/nonexistent")["url"],
+                         "http://peer:8000")
+        env["DESKTOP_PILOT_MODEL_URL"] = "http://envurl:1"
+        self.assertEqual(resolve_models(None, None, None, None, env=env)["url"], "http://envurl:1")
+        self.assertEqual(resolve_models("http://cli:2", None, None, None, env=env)["url"], "http://cli:2")
+
+    def test_mesh_file_read_only(self):
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, "mesh.env")
+        with open(p, "w") as fh:
+            fh.write("m=http://mm:3\n")
+        before = os.stat(p).st_mtime
+        self.assertEqual(mesh_peers({}, p), {"m": "http://mm:3"})
+        self.assertEqual(os.stat(p).st_mtime, before)
+
+
+class NoPrivateHosts(unittest.TestCase):
+    def test_no_hardcoded_hosts(self):
+        import re
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        pat = re.compile(r"\b(?!127\.0\.0\.1\b)(?:\d{1,3}\.){3}\d{1,3}\b")
+        for dp, _, files in os.walk(root):
+            for f in files:
+                if f.endswith(".py"):
+                    with open(os.path.join(dp, f)) as fh:
+                        for n, line in enumerate(fh, 1):
+                            if "re.compile" in line:
+                                continue
+                            self.assertIsNone(pat.search(line), "%s:%d" % (f, n))
+
+
+if __name__ == "__main__":
+    unittest.main()

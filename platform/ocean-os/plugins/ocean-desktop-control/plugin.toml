@@ -1,0 +1,50 @@
+name = "ocean-desktop-control"
+version = "0.1.0"
+entry = "ocean-desktop-control.py"
+
+# Read-only: desktop_status, desktop_tasks, desktop_history, desktop_wait.
+# Acting: desktop_task, desktop_redirect.
+# Stop: desktop_stop. Its own group: allow it without allowing action.
+# There is deliberately no tool that approves a review, resumes after a stop,
+# or changes the pilot configuration. Keep identical to TOOLS in the entry script.
+
+# ---- Read-only group
+
+[[tool]]
+name = "desktop_status"
+description = "Read-only. Report whether the desktop assistant is running and what it is doing: state (idle, listening, thinking, acting, paused, review, stopped), the current task, its step count, any review card waiting on screen (title, detail, risk), and the last error. When a review is waiting, tell the user to look at the screen: only they can answer it."
+input_schema = { type = "object", properties = {}, additionalProperties = false }
+
+[[tool]]
+name = "desktop_tasks"
+description = "Read-only. List recent desktop assistant tasks, newest first: id, goal, state, outcome, steps, and duration. Use the id with desktop_history, desktop_wait, or desktop_task continue_task_id.'"
+input_schema = { type = "object", properties = { limit = { type = "integer", minimum = 1, maximum = 50, description = "Rows to return; default 10." } }, additionalProperties = false }
+
+[[tool]]
+name = "desktop_history"
+description = "Read-only. The step journal of one desktop assistant task: each step's action, target, risk tier, outcome, and timing, plus reviews, interruptions, errors, and the final result. Model prompts are never returned. Defaults to the current or most recent task."
+input_schema = { type = "object", properties = { task_id = { type = "string", minLength = 1, maxLength = 200 }, limit = { type = "integer", minimum = 1, maximum = 50, description = "Most recent entries to return; default 20." } }, additionalProperties = false }
+
+[[tool]]
+name = "desktop_wait"
+description = "Read-only. Follow a desktop assistant task for up to wait_s seconds (default 20, max 25) and return its result, or an in-progress snapshot if it is still running. Returns early when the task finishes, stops, or opens a review card. Call again while it is in progress."
+input_schema = { type = "object", properties = { task_id = { type = "string", minLength = 1, maxLength = 200 }, wait_s = { type = "number", minimum = 0, maximum = 25 } }, required = ["task_id"], additionalProperties = false }
+
+# ---- Acting group
+
+[[tool]]
+name = "desktop_task"
+description = "Acts on the user's desktop. Give the desktop assistant a goal to carry out on this Mac, then follow it for up to wait_s seconds (default 20, max 25). Returns the result, or an in-progress snapshot with the task id to pass to desktop_wait. Pass continue_task_id to start a follow-up task that carries an earlier task's goal, steps, and outcome. Refuses while another task is running (use desktop_redirect) or after a stop. Consequential steps open a review card on screen that only the user can answer. Approving a review and resuming after a stop are done only by the person at the screen; this plugin has no tool for either."
+input_schema = { type = "object", properties = { goal = { type = "string", minLength = 1, maxLength = 2000, description = "What the assistant should do, in plain words." }, wait_s = { type = "number", minimum = 0, maximum = 25 }, continue_task_id = { type = "string", minLength = 1, maxLength = 200 } }, required = ["goal"], additionalProperties = false }
+
+[[tool]]
+name = "desktop_redirect"
+description = "Acts on the user's desktop. Send a correction to the task that is running now, for example 'sort by name instead'. The assistant abandons the step in flight and replans. Refused when no task is running or after a stop. Also refused while a review card is open: a correction at that point would cancel the action the person is looking at, so ask the person to answer the card at the screen instead. Approving a review and resuming after a stop are done only by the person at the screen; this plugin has no tool for either."
+input_schema = { type = "object", properties = { text = { type = "string", minLength = 1, maxLength = 2000 } }, required = ["text"], additionalProperties = false }
+
+# ---- Stop group (separately gateable: allow stop without allowing action)
+
+[[tool]]
+name = "desktop_stop"
+description = "Stop group, separate from acting. Stop the desktop assistant at once: cut speech, abandon the step in flight, and latch the stop. Returns immediately. Safe to allow on its own. After a stop, only the person at the screen can resume."
+input_schema = { type = "object", properties = {}, additionalProperties = false }
