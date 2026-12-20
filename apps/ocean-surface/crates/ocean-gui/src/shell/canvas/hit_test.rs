@@ -267,6 +267,54 @@ mod tests {
         assert!(mapped.x.is_finite() && mapped.y.is_finite());
     }
 
+    #[test]
+    fn scale_multiplies_canvas_lengths_by_zoom() {
+        // Zoom 1.0 leaves lengths unchanged, regardless of pan.
+        let identity = ViewportTransform::new(Viewport {
+            x: 25.0,
+            y: -5.0,
+            zoom: 1.0,
+        });
+        assert_eq!(identity.scale(0.0), 0.0);
+        assert_eq!(identity.scale(8.0), 8.0);
+        // A non-1 zoom scales lengths by the zoom factor alone.
+        let zoomed = ViewportTransform::new(Viewport {
+            x: 100.0,
+            y: 100.0,
+            zoom: 2.5,
+        });
+        assert_eq!(zoomed.scale(8.0), 20.0);
+        assert_eq!(zoomed.scale(0.5), 1.25);
+    }
+
+    // ---- rect fill convention ---------------------------------------------
+
+    #[test]
+    fn rect_contains_includes_top_left_and_excludes_bottom_right() {
+        let rect = Rect::new(100.0, 50.0, 80.0, 40.0);
+        // Top-left corner is inside (inclusive top-left edge).
+        assert!(rect_contains(&rect, Vec2::new(100.0, 50.0)));
+        // Points before the left/top edges are outside.
+        assert!(!rect_contains(&rect, Vec2::new(99.0, 70.0)));
+        assert!(!rect_contains(&rect, Vec2::new(120.0, 49.0)));
+        // Right edge x == rect.x + rect.w is exclusive.
+        assert!(!rect_contains(&rect, Vec2::new(180.0, 70.0)));
+        // Bottom edge y == rect.y + rect.h is exclusive.
+        assert!(!rect_contains(&rect, Vec2::new(120.0, 90.0)));
+        // Just inside the bottom-right corner is inside.
+        assert!(rect_contains(&rect, Vec2::new(179.0, 89.0)));
+        // Far outside.
+        assert!(!rect_contains(&rect, Vec2::new(300.0, 300.0)));
+    }
+
+    #[test]
+    fn rect_contains_is_always_false_for_zero_size_rect() {
+        let rect = Rect::new(10.0, 10.0, 0.0, 0.0);
+        assert!(!rect_contains(&rect, Vec2::new(10.0, 10.0)));
+        assert!(!rect_contains(&rect, Vec2::new(11.0, 11.0)));
+        assert!(!rect_contains(&rect, Vec2::new(9.0, 9.0)));
+    }
+
     // ---- hit testing ------------------------------------------------------
 
     #[test]

@@ -500,14 +500,8 @@ fn log_readiness_summary(longhouse_mode: LonghouseMode) {
     let livekit_tokens_ready =
         is_set("LIVEKIT_URL") && is_set("LIVEKIT_API_KEY") && is_set("LIVEKIT_API_SECRET");
 
-    // STT: streaming (Deepgram, feature-gated) preferred; batch (xAI) fallback.
-    let stt = if cfg!(feature = "deepgram-stt") && is_set("DEEPGRAM_API_KEY") {
-        "deepgram-streaming"
-    } else if is_set("XAI_API_KEY") {
-        "xai-batch"
-    } else {
-        "none"
-    };
+    // STT: the lane the voice handlers will actually use (see `stt_readiness`).
+    let stt = stt_readiness();
 
     // TTS: the active lane speaks via xAI (feature-gated) using XAI_API_KEY.
     let tts = if is_set("XAI_API_KEY") { "xai" } else { "none" };
@@ -528,7 +522,9 @@ fn log_readiness_summary(longhouse_mode: LonghouseMode) {
         } else {
             "unconfigured"
         },
-        stt,
+        stt = stt.provider,
+        stt_ready = stt.ready,
+        stt_reason = stt.reason.unwrap_or("ready"),
         tts,
         providers = if providers.is_empty() {
             "<none with creds>".to_string()
@@ -539,6 +535,133 @@ fn log_readiness_summary(longhouse_mode: LonghouseMode) {
         live_audio_loop = cfg!(feature = "livekit-tap"),
         "startup config validated; optional-feature readiness summary"
     );
+}
+
+/// Which speech-to-text lane the voice handlers will use, and whether
+/// dictation is ready. `provider` mirrors the runtime order — the Deepgram
+/// streaming lane first (only when the `deepgram-stt` feature is built), then
+/// the xAI batch lane. `ready` is *dictation* readiness (issue #1717 review):
+/// it tracks the xAI credential `POST /v1/voice/stt` — the transcription seam
+/// every first-party surface uses — actually requires, independent of the
+/// streaming lane. A Deepgram key alone runs the live-call streaming loop but
+/// cannot transcribe dictation, so `ready` stays false and `reason` names the
+/// missing xAI credential. The xAI key is resolved exactly as `/v1/voice/stt`
+/// resolves it (env first, then the Ocean auth file), so the boot log names
+/// the real cause when voice breaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SttReadiness {
+    pub(crate) provider: &'static str,
+    pub(crate) ready: bool,
+    pub(crate) reason: Option<&'static str>,
+}
+
+pub(crate) fn stt_readiness() -> SttReadiness {
+    let streaming_lane = cfg!(feature = "deepgram-stt") && is_set("DEEPGRAM_API_KEY");
+    if ocean_providers::resolve_xai_api_key().is_some() {
+        return SttReadiness {
+            provider: if streaming_lane {
+                "deepgram-streaming"
+            } else {
+                "xai-batch"
+            },
+            ready: true,
+            reason: None,
+        };
+    }
+    let reason = if streaming_lane {
+        "deepgram streaming configured but dictation needs an xAI credential (XAI_API_KEY / auth file)"
+    } else if is_set("DEEPGRAM_API_KEY") {
+        "DEEPGRAM_API_KEY set but deepgram-stt feature is off; no xAI key"
+    } else {
+        "no XAI_API_KEY in env or Ocean auth file"
+    };
+    SttReadiness {
+        provider: if streaming_lane {
+            "deepgram-streaming"
+        } else {
+            "none"
+        },
+        ready: false,
+        reason: Some(reason),
+    }
+}
+
+/// The `/health` `stt.provider` wire value for an STT lane (issue #1717). The
+/// boot summary logs the precise lane (`deepgram-streaming` / `xai-batch`);
+/// the wire field carries the coarse provider family the issue pins
+/// (`deepgram` / `xai` / `none`) so voice clients can branch without parsing
+/// build-specific lane names.
+pub(crate) fn stt_wire_provider(lane: &str) -> &'static str {
+    match lane {
+        "deepgram-streaming" => "deepgram",
+        "xai-batch" => "xai",
+        _ => "none",
+    }
+}
+
+/// Upper bound on how long `/health` waits for the credential-file read behind
+/// STT readiness (issue #1717 review). The auth file is optional configuration:
+/// a slow or stalled filesystem must fail the probe fast, never the installer's
+/// two-second health checks on an otherwise healthy daemon.
+const STT_READINESS_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Single-flight permit for the auth-file read behind STT readiness (issue
+/// #1717 review). `/health` is polled, and a timed-out probe must not merely
+/// abandon its still-running blocking read — every abandoned probe would start
+/// another one until Tokio's shared blocking pool is exhausted. The permit is
+/// moved INTO the blocking task, so it stays held until the read itself
+/// finishes; while it is out, further probes degrade to not-ready instead of
+/// queueing more reads.
+static STT_READ_PERMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+/// The STT lane the environment alone selects, without touching the
+/// filesystem. Keeps the degraded `provider` meaningful while the credential
+/// read is pending or has timed out.
+fn stt_env_lane() -> &'static str {
+    if cfg!(feature = "deepgram-stt") && is_set("DEEPGRAM_API_KEY") {
+        "deepgram-streaming"
+    } else {
+        "xai-batch"
+    }
+}
+
+/// Async [`stt_readiness`] for request paths (issue #1717 review): the env
+/// sniffing stays inline (cheap, lock-free), but the only blocking part — the
+/// Ocean auth-file read and JSON parse — rides `spawn_blocking` under a bounded
+/// wait. On timeout or join failure the field degrades to not ready with an
+/// explicit reason instead of stalling the health probe. The xAI env fast path
+/// never touches the filesystem; a Deepgram key alone is NOT dictation-ready
+/// (dictation needs the xAI credential, which may live only in the auth file),
+/// so that configuration takes the bounded read too.
+pub(crate) async fn stt_readiness_bounded() -> SttReadiness {
+    // Env-only fast path: the resolver returns from env without reading the
+    // auth file, so no blocking worker is needed.
+    if is_set("XAI_API_KEY") {
+        return stt_readiness();
+    }
+    let degraded = |reason: &'static str| SttReadiness {
+        provider: stt_env_lane(),
+        ready: false,
+        reason: Some(reason),
+    };
+    // One outstanding credential read at a time (see `STT_READ_PERMIT`).
+    let permit = match STT_READ_PERMIT.try_acquire() {
+        Ok(permit) => permit,
+        Err(_) => {
+            return degraded("xAI credential check already in progress; set XAI_API_KEY in env")
+        }
+    };
+    // The permit moves into the task: it is released only when the read
+    // finishes, never when this probe times out or its handle is dropped.
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        stt_readiness()
+    });
+    match tokio::time::timeout(STT_READINESS_TIMEOUT, task).await {
+        Ok(Ok(readiness)) => readiness,
+        Ok(Err(_)) => degraded("xAI credential check failed; set XAI_API_KEY in env"),
+        Err(_) => degraded("xAI credential check timed out; set XAI_API_KEY in env"),
+    }
 }
 
 /// The `longhouse=` field of the readiness summary for a boot mode. Pure, so
@@ -1079,6 +1202,166 @@ mod tests {
                 "unsupported"
             );
         }
+    }
+
+    /// Startup STT readiness reports the lane the voice handler will use, and
+    /// an xAI key kept only in the Ocean auth file counts as ready.
+    #[test]
+    fn stt_readiness_resolves_xai_key_from_env_or_auth_file() {
+        let _g = crate::tests::process_env_guard();
+        let _restore = crate::tests::TestEnvRestore::capture(ALL_VARS);
+        let _auth = crate::tests::TestEnvRestore::capture(&["OCEAN_AUTH_FILE"]);
+        clear_all();
+        let tmp = tempfile::tempdir().unwrap();
+        let auth = tmp.path().join("auth.json");
+        std::fs::write(
+            &auth,
+            r#"{"providers":{"xai":{"api_key":"synthetic-xai"}}}"#,
+        )
+        .unwrap();
+        env::set_var("OCEAN_AUTH_FILE", &auth);
+
+        // Auth-file-only xAI key: the handler resolves it, so the log must too.
+        assert_eq!(
+            stt_readiness(),
+            SttReadiness {
+                provider: "xai-batch",
+                ready: true,
+                reason: None,
+            }
+        );
+
+        // Env key is also honoured.
+        env::set_var("OCEAN_AUTH_FILE", tmp.path().join("missing.json"));
+        env::set_var("XAI_API_KEY", "synthetic-env");
+        assert_eq!(stt_readiness().provider, "xai-batch");
+        env::remove_var("XAI_API_KEY");
+
+        // No key anywhere: none, not ready, with a reason.
+        assert_eq!(
+            stt_readiness(),
+            SttReadiness {
+                provider: "none",
+                ready: false,
+                reason: Some("no XAI_API_KEY in env or Ocean auth file"),
+            }
+        );
+        clear_all();
+    }
+
+    /// A Deepgram key alone must not report dictation ready (issue #1717
+    /// review): `/v1/voice/stt` — the transcription seam every first-party
+    /// surface's dictation uses — needs an xAI credential even when the
+    /// Deepgram streaming lane is configured. The provider still names the
+    /// configured lane so the client knows streaming could run.
+    #[test]
+    fn stt_readiness_deepgram_alone_is_not_dictation_ready() {
+        let _g = crate::tests::process_env_guard();
+        let _restore = crate::tests::TestEnvRestore::capture(ALL_VARS);
+        let _auth = crate::tests::TestEnvRestore::capture(&["OCEAN_AUTH_FILE"]);
+        clear_all();
+        env::set_var("OCEAN_AUTH_FILE", "/nonexistent/ocean-auth.json");
+        env::set_var("DEEPGRAM_API_KEY", "synthetic-deepgram");
+        let readiness = stt_readiness();
+        if cfg!(feature = "deepgram-stt") {
+            assert_eq!(readiness.provider, "deepgram-streaming");
+        } else {
+            assert_eq!(readiness.provider, "none");
+        }
+        assert!(
+            !readiness.ready,
+            "a Deepgram key alone must not pass the dictation preflight"
+        );
+        assert!(readiness.reason.unwrap().contains("xAI"));
+        clear_all();
+    }
+
+    /// The `/health` wire provider is the coarse family (`deepgram`/`xai`/
+    /// `none`), not the build-specific lane name the boot summary logs.
+    #[test]
+    fn stt_wire_provider_maps_lanes_to_provider_families() {
+        assert_eq!(stt_wire_provider("deepgram-streaming"), "deepgram");
+        assert_eq!(stt_wire_provider("xai-batch"), "xai");
+        assert_eq!(stt_wire_provider("none"), "none");
+    }
+
+    /// The request-path resolver (`stt_readiness_bounded`) resolves the same
+    /// lanes as [`stt_readiness`]: env-only keys stay on the inline fast path,
+    /// and a missing key yields not-ready with a reason (no credential
+    /// material in it) instead of blocking the health probe on the auth file.
+    #[tokio::test]
+    async fn stt_readiness_bounded_matches_stt_readiness_lanes() {
+        let _g = crate::tests::process_env_guard_async().await;
+        let _restore = crate::tests::TestEnvRestore::capture(ALL_VARS);
+        let _auth = crate::tests::TestEnvRestore::capture(&["OCEAN_AUTH_FILE"]);
+        clear_all();
+        env::set_var("OCEAN_AUTH_FILE", "/nonexistent/ocean-auth.json");
+
+        // Env key: inline fast path, ready, filesystem never touched.
+        env::set_var("XAI_API_KEY", "synthetic-env");
+        let bounded = stt_readiness_bounded().await;
+        assert_eq!(bounded.provider, "xai-batch");
+        assert!(bounded.ready);
+        assert_eq!(bounded.reason, None);
+        env::remove_var("XAI_API_KEY");
+
+        // No key anywhere: same verdict as the sync helper, with a reason.
+        let bounded = stt_readiness_bounded().await;
+        assert_eq!(bounded, stt_readiness());
+        assert!(!bounded.ready);
+        assert!(bounded.reason.unwrap().contains("no XAI_API_KEY"));
+
+        clear_all();
+    }
+
+    /// Regression for the review's P2 (issue #1717): a timed-out probe must
+    /// not abandon its still-running blocking read and let the next probe
+    /// spawn another one — polled health checks would exhaust Tokio's shared
+    /// blocking pool. The permit stays held until the read finishes, so a
+    /// probe that arrives while a read is pending degrades immediately and
+    /// never queues a second blocking task.
+    #[tokio::test]
+    async fn stt_readiness_bounded_single_flights_the_credential_read() {
+        let _g = crate::tests::process_env_guard_async().await;
+        let _restore = crate::tests::TestEnvRestore::capture(ALL_VARS);
+        let _auth = crate::tests::TestEnvRestore::capture(&["OCEAN_AUTH_FILE"]);
+        clear_all();
+        env::set_var("OCEAN_AUTH_FILE", "/nonexistent/ocean-auth.json");
+        env::remove_var("XAI_API_KEY");
+        env::remove_var("DEEPGRAM_API_KEY");
+
+        // Acquire the single permit the way an in-flight read holds it (with a
+        // short retry so a read left over from a concurrent test can't flake
+        // this), then prove a concurrent probe degrades without spawning a
+        // blocking task on the shared pool.
+        let held = {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                match tokio::sync::Semaphore::try_acquire(&STT_READ_PERMIT) {
+                    Ok(permit) => break permit,
+                    Err(_) if std::time::Instant::now() < deadline => {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await
+                    }
+                    Err(_) => panic!("stt readiness permit never became available"),
+                }
+            }
+        };
+        let bounded = stt_readiness_bounded().await;
+        assert!(
+            !bounded.ready,
+            "a probe while a credential read is pending must degrade, not queue"
+        );
+        assert!(
+            bounded.reason.unwrap().contains("already in progress"),
+            "reason must name the in-flight read, got: {:?}",
+            bounded.reason
+        );
+        drop(held);
+
+        // Once the permit is back, the probe resolves normally again.
+        let bounded = stt_readiness_bounded().await;
+        assert_eq!(bounded, stt_readiness());
+        clear_all();
     }
 
     /// The consult switch accepts the same spellings the turn gate does, and
