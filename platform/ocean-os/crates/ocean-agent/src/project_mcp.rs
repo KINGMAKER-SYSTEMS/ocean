@@ -352,7 +352,103 @@ pub(crate) async fn close(leases: Vec<ProjectConnection>) {
 
 #[cfg(test)]
 mod validation_tests {
-    use super::{literal, valid_credential};
+    use super::{literal, valid_credential, validate_approvals};
+    use crate::config::{DaemonConfig, ProjectCompatibility, ProjectMcpApproval, ProjectSource};
+
+    fn granted_config(count: usize) -> DaemonConfig {
+        let grant = ProjectCompatibility {
+            root: "/project".into(),
+            sources: vec![ProjectSource::Codex],
+        };
+        let project_mcp = (0..count)
+            .map(|i| ProjectMcpApproval {
+                root: grant.root.clone(),
+                source: ProjectSource::Codex,
+                name: format!("server-{i}"),
+                command: if cfg!(windows) {
+                    r"C:\bin\node.exe".into()
+                } else {
+                    "/usr/bin/node".into()
+                },
+                args: vec!["server.js".into()],
+                credential_env: vec![],
+            })
+            .collect();
+        DaemonConfig {
+            project_compatibility: vec![grant],
+            project_mcp,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn validate_approvals_accepts_empty_config() {
+        validate_approvals(&DaemonConfig::default()).unwrap();
+    }
+
+    #[test]
+    fn validate_approvals_accepts_granted_server() {
+        validate_approvals(&granted_config(1)).unwrap();
+    }
+
+    #[test]
+    fn validate_approvals_requires_matching_root_and_source() {
+        let mut config = granted_config(1);
+        for grant in [
+            None,
+            Some(ProjectCompatibility {
+                root: "/other".into(),
+                sources: vec![ProjectSource::Codex],
+            }),
+            Some(ProjectCompatibility {
+                root: "/project".into(),
+                sources: vec![ProjectSource::Claude],
+            }),
+        ] {
+            config.project_compatibility = grant.into_iter().collect();
+            let error = validate_approvals(&config).unwrap_err();
+            assert!(error.to_string().contains("missing compatibility grant"));
+        }
+    }
+
+    #[test]
+    fn validate_approvals_rejects_invalid_name() {
+        let mut config = granted_config(1);
+        config.project_mcp[0].name = "bad name".into();
+        let error = validate_approvals(&config).unwrap_err();
+        assert!(error.to_string().contains("invalid names"));
+    }
+
+    #[test]
+    fn validate_approvals_rejects_duplicate_name() {
+        let mut config = granted_config(2);
+        config.project_mcp[1].name = config.project_mcp[0].name.clone();
+        let error = validate_approvals(&config).unwrap_err();
+        assert!(error.to_string().contains("invalid names"));
+    }
+
+    #[test]
+    fn validate_approvals_limits_each_root_to_eight_servers() {
+        validate_approvals(&granted_config(8)).unwrap();
+        let error = validate_approvals(&granted_config(9)).unwrap_err();
+        assert!(error.to_string().contains("invalid names"));
+    }
+
+    #[test]
+    fn validate_approvals_rejects_relative_command() {
+        let mut config = granted_config(1);
+        config.project_mcp[0].command = "node".into();
+        let error = validate_approvals(&config).unwrap_err();
+        assert!(error.to_string().contains("invalid command"));
+    }
+
+    #[test]
+    fn validate_approvals_rejects_nonliteral_args() {
+        let mut config = granted_config(1);
+        config.project_mcp[0].args = vec!["$HOME/server.js".into()];
+        let error = validate_approvals(&config).unwrap_err();
+        assert!(error.to_string().contains("invalid args"));
+    }
 
     #[test]
     fn valid_credential_rejects_empty_and_reserved_names() {
