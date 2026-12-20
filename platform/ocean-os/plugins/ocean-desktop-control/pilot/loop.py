@@ -1036,7 +1036,8 @@ class Pilot(object):
         while True:
             try:
                 gen = _one_reply(instant[1]) if instant else \
-                    client.stream_reply(messages, call, call_tokens, think_extra)
+                    client.stream_reply(messages, call, call_tokens, think_extra,
+                                        None if (tars_call or think) else (self.cfg.prose_lines_max or None))
                 pending = []  # actions to run
                 allowance = 0  # extra batch room for commands the pilot expanded
                 while True:

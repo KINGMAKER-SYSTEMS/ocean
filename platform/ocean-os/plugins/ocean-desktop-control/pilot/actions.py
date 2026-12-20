@@ -481,9 +481,31 @@ def why_not_a_command(body: str) -> Optional[str]:
     return None
 
 
+# A whole line that only says the goal is met, as a planner writes it when it
+# forgets the command: "# Goal Achieved", "Task complete.", "All done."
+_PROSE_DONE = re.compile(
+    r"^[#>*_\s]*(?:the\s+)?(?:(?:goal|task|job|request)\s+(?:is\s+|has\s+been\s+|was\s+)?(?:now\s+)?"
+    r"(?:achieved|accomplished|complete|completed|done|finished)|all\s+done|finished)[\s*_.!]*$", re.I)
+
+
+def prose_done(line: str) -> bool:
+    """True for a short line that says nothing but that the goal is met."""
+    return len(line) <= 60 and bool(_PROSE_DONE.match(line.strip()))
+
+
+def done_from_prose(lines: List[str]) -> Dict[str, Any]:
+    """The done action for a reply that said so in prose. The summary is the
+    first other sentence it wrote, if any."""
+    rest = [re.sub(r"^[#>*_\s-]+|[*_\s]+$", "", l) for l in lines if l.strip() and not prose_done(l)]
+    return {"do": "done", "summary": (rest[0][:200] if rest and rest[0] else "Done.")}
+
+
 def parse_command_text(body: str) -> Tuple[Optional[str], List[Dict[str, Any]]]:
-    """First command line in a reply; any prose before it is the status line."""
+    """First command line in a reply; any prose before it is the status line.
+    A reply with no command at all that says in so many words that the goal
+    is met is the done command."""
     said = []  # type: List[str]
+    prose = []  # type: List[str]
     for line in body.splitlines():
         s = line.strip()
         if not s or _FENCE_LINE.match(s):
@@ -491,10 +513,13 @@ def parse_command_text(body: str) -> Tuple[Optional[str], List[Dict[str, Any]]]:
         try:
             acts = parse_command_line(s)
         except InvalidAction:
+            prose.append(s)
             if len(said) < 3:
                 said.append(s)
             continue
         return (" ".join(said)[:300] or None), acts
+    if any(prose_done(p) for p in prose):
+        return None, [done_from_prose(prose)]
     return None, []
 
 

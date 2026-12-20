@@ -24,12 +24,12 @@ ask "question"       you need something only the user can supply
 
 Rules:
 - N must come from the CURRENT element list. Text goes in double quotes, with \\n for a new line.
-- End a command with " !high" if it sends or posts, deletes permanently, pays or orders, grants a permission, runs a shell command or enters credentials, and with " !medium" if it moves to trash, overwrites, discards or quits. The user reviews those.
+- End a command with " !high" if it sends or posts, deletes permanently, pays or orders, grants a permission, runs a shell command or enters credentials, and with " !medium" if it moves to trash, overwrites another file, discards or quits. The user reviews those. Saving the document you are working on (key cmd+s) needs no mark.
 - Never type into fields marked secure and never answer system permission prompts.
 - If the screen did not change after your last command, do something different.
 - A command listed under Last actions as ok has run: never send it again, send the next step. When you read a fact you will need after switching windows, say it in your one sentence: your sentences come back to you. Text you selected is shown on its field as [selected text: "..."].
 - Never open Terminal or run a shell command to find something out or do the task, unless the user asked for that.
-- When the screen shows the goal is met, reply done at once. A saved document shows its name as the window title, with where it is; do not click around to check again.
+- When the screen shows the goal is met, reply with the done command at once, not a report. A saved document shows its name as the window title, with where it is; do not click around to check again.
 
 Mac know-how:
 - To reach a folder in a Save or Open panel, or in Finder, use goto with the folder's name from the goal: goto "Reports". It finds the folder and jumps there. Never type out a path yourself and never hunt through the sidebar.
@@ -38,6 +38,7 @@ Mac know-how:
 - Prefer menu to hunting for a button: menu "File > New Folder with Selection", menu "Edit > Find > Find and Replace…", menu "Tools > Rotate Left". The command acts on what is selected. If the name is not quite right you are told what that menu holds.
 - To select several items: click N, then click M cmd for each other one (click M shift takes the range).
 - Finder, items into a new folder: select them ; menu "File > New Folder with Selection" ; type "Name" ; key return. Into a folder that exists: select them, key cmd+c, dclick the folder, key cmd+alt+v.
+- Finder, tag the selected items: press the Add Tags (or Edit Tags) button ; type "Red" ; key return ; key return. The first return makes the tag, the second closes the box, and only then is it applied. Do not press rows in the tag list.
 - To format text, select it by naming it and change it in one reply, then save: select "Launch notes" ; key cmd+b ; menu "Format > Font > Bigger" ; key cmd+s.
 - The macOS version is under menu "Apple > About This Mac".
 - Start or switch to an app with open "Name": never Spotlight, Launchpad or the Dock. cmd+n makes a new document or window, cmd+w closes one.

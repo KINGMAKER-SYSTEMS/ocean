@@ -165,6 +165,18 @@ class MenuNames(unittest.TestCase):
         self.assertFalse(self.got("Empty Trash")["enabled"])
         self.assertEqual(top_titles(BAR), ["Finder", "File", "Edit"])
 
+    def test_the_planners_own_mark_does_not_put_a_card_on_a_plain_save(self):
+        ob = Observation()
+        ob.app, ob.window, ob.candidates, ob.by_idx = {"name": "TextEdit", "pid": 1}, {"title": "Setup checklist.rtf"}, [], {}
+
+        def tier(line):
+            return classify(validate(parse_reply(line)[1][0], ob), None, ob).tier
+        self.assertEqual(tier("key cmd+s !medium"), "low")
+        self.assertEqual(tier("key cmd+s"), "low")
+        self.assertEqual(tier("key cmd+s !high"), "high")            # a high mark is always kept
+        self.assertEqual(tier("key cmd+w !medium"), "medium")        # and a medium one on anything else
+        self.assertEqual(tier("key cmd+delete !medium"), "medium")
+
     def test_a_menu_command_is_rated_by_its_real_title(self):
         ob = Observation()
         ob.app, ob.window, ob.candidates, ob.by_idx = {"name": "Finder", "pid": 1}, {"title": "Bench"}, [], {}

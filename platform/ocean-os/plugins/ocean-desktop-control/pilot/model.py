@@ -178,9 +178,10 @@ class LineScanner(object):
     def __init__(self):
         self.pos = 0
         self.said = False
+        self.prose = []  # type: List[str]   # finished lines that were not commands
 
     def feed(self, vis: str, said: bool = False) -> List[Tuple[str, Any]]:
-        from .actions import parse_command_line, InvalidAction
+        from .actions import parse_command_line, InvalidAction, prose_done, done_from_prose
         events = []  # type: List[Tuple[str, Any]]
         while True:
             nl = vis.find("\n", self.pos)
@@ -193,6 +194,14 @@ class LineScanner(object):
             try:
                 acts = parse_command_line(line)
             except InvalidAction:
+                # "# Goal Achieved" and then more prose: the planner is
+                # writing a report instead of the done command. One line is
+                # let through first, in case that line is the command.
+                was_done = any(prose_done(p) for p in self.prose)
+                self.prose.append(line)
+                if was_done and line[0] not in "{[":
+                    a = done_from_prose(self.prose)
+                    return events + [("action", a), ("top", {"actions": [a]})]
                 if not self.said and not said and line[0] not in "{[":
                     self.said = True
                     events.append(("say", line[:200]))
@@ -413,11 +422,15 @@ class ModelClient(object):
 
     def stream_reply(self, messages: List[Dict[str, Any]], call: ModelCall,
                      max_tokens: Optional[int] = None,
-                     extra: Optional[Dict[str, Any]] = None) -> Generator[Tuple[str, Any], None, None]:
+                     extra: Optional[Dict[str, Any]] = None,
+                     prose_limit: Optional[int] = None) -> Generator[Tuple[str, Any], None, None]:
         """Yield scanner events (say / action / top) as soon as each is complete,
         then ("end", full_text). Stops reading as soon as the top-level object
         closes; the connection is closed on exit (also when the consumer stops
-        early), which cancels generation on servers that watch for it."""
+        early), which cancels generation on servers that watch for it. With
+        `prose_limit`, also stops once that many finished lines were prose
+        with no command among them: such a reply is a report, and on a slow
+        host waiting for the rest of it costs a minute."""
         sc = ActionScanner()
         lines = LineScanner()
         gen = self.stream(messages, call, max_tokens, extra)
@@ -438,6 +451,9 @@ class ModelClient(object):
                             call.total_ms = (time.monotonic() - call.t0) * 1000
                             yield ("end", call.text)
                             return
+                    if prose_limit and len(lines.prose) >= prose_limit:
+                        call.total_ms = (time.monotonic() - call.t0) * 1000
+                        break
             yield ("end", call.text)
         finally:
             gen.close()

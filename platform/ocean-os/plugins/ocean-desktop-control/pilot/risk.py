@@ -1043,6 +1043,11 @@ def _rate_label(v: Verdict, cand: Optional[Candidate], lab: str, high_only: bool
 
 def _model_raise(v: Verdict, a) -> Verdict:
     r = getattr(a, "risk", None)
+    if r == "medium" and getattr(a, "do", None) == "key" and canon_combo(getattr(a, "combo", None) or "") == "cmd+s":
+        # A planner reads "overwrites" into saving the document it was asked
+        # to edit. cmd+s is the gate's to rate; a Replace or Don't Save
+        # button that follows is rated by its own title. !high is still kept.
+        return v
     if r in ORDER and ORDER[r] > ORDER[v.tier]:
         v.raise_to(r, "planner marked it %s" % r)
     return v

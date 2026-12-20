@@ -203,6 +203,16 @@ returns.
   sent. Checked live in TextEdit: 17 ms, selection read back. A JSON
   action `{"do": "select", "target": N}` without text is still the click
   some planners mean by it.
+- **A report in place of `done`.** A planner that finishes sometimes writes
+  "# Goal Achieved" and a summary and never sends the command; on a slow
+  host the pilot then sat a minute reading it. A short line that says only
+  that the goal is met, followed by more prose, is now the `done` command
+  (the next sentence is its summary), and a reply of four finished lines
+  with no command is cut off there (`prose_lines_max`; not for the vision
+  model's own format or a reasoning call).
+- **A plain save raises no card.** A planner's `!medium` on `key cmd+s` is
+  ignored: it read "overwrites" into saving the document it was asked to
+  edit. `!high` is kept, and so is a medium mark on anything else.
 - **The same unreadable reply twice.** At temperature 0 a planner that is
   told its reply cannot run sends it again. The second time the note says
   so in different words and the next call may reason, so the prompt it

@@ -99,6 +99,61 @@ class LineScannerTests(unittest.TestCase):
         ev = self._run(['{"actions":[{"do":"press","target":4}]}\n'])
         self.assertEqual([e[0] for e in ev], ["action", "top"])
 
+    def test_a_report_that_says_the_goal_is_met_is_the_done_command(self):
+        ev = self._run(["# Goal Achieved\n", "\n", "The note was saved as Launch update.\n", "- typed it\n"])
+        self.assertEqual(ev[0], ("say", "# Goal Achieved"))
+        self.assertEqual(ev[1], ("action", {"do": "done", "summary": "The note was saved as Launch update."}))
+        self.assertEqual(ev[2][0], "top")
+        self.assertEqual(len(ev), 3)   # the rest of the report is never read
+
+    def test_goal_met_then_the_done_command_keeps_its_summary(self):
+        ev = self._run(["The goal is achieved.\n", 'done "macOS Tahoe 26.5.2"\n'])
+        self.assertEqual(ev[1], ("action", {"do": "done", "summary": "macOS Tahoe 26.5.2"}))
+
+    def test_what_counts_as_saying_the_goal_is_met(self):
+        from pilot.actions import prose_done
+        for yes in ("# Goal Achieved", "Task complete.", "**The task is now complete**", "All done!",
+                    "The goal has been achieved.", "Finished."):
+            self.assertTrue(prose_done(yes), yes)
+        for no in ("The note is typed. Now save it.", "Goal: achieved later",
+                   "The task is complete, but the save panel is still open so press Save",
+                   "I achieved the goal of opening TextEdit, next save", "Done with the first file, now the second"):
+            self.assertFalse(prose_done(no), no)
+
+    def test_a_whole_reply_with_no_command_that_says_done(self):
+        self.assertEqual(parse_reply("Task complete.")[1], [{"do": "done", "summary": "Done."}])
+
+
+class ProseCutoff(unittest.TestCase):
+    """A reply that is only a report is not read to the end."""
+
+    def _client(self, pieces):
+        from pilot.model import ModelCall, ModelClient
+        c = ModelClient("http://127.0.0.1:9/v1", "m")
+        seen = []
+
+        def stream(messages, call, max_tokens=None, extra=None):
+            for p in pieces:
+                seen.append(p)
+                call.text += p
+                yield p
+        c.stream = stream
+        return c, ModelCall(), seen
+
+    def test_stops_after_the_limit_of_prose_lines(self):
+        pieces = ["I looked at the window.\n", "It has a toolbar.\n", "There is a sidebar.\n",
+                  "The files are listed.\n", "Fifth line.\n", "press 4\n"]
+        c, call, seen = self._client(pieces)
+        ev = list(c.stream_reply([], call, prose_limit=4))
+        self.assertEqual([e[0] for e in ev], ["say", "end"])
+        self.assertEqual(len(seen), 4)
+
+    def test_no_limit_reads_to_the_command(self):
+        pieces = ["One.\n", "Two.\n", "Three.\n", "Four.\n", "Five.\n", "press 4\n"]
+        c, call, seen = self._client(pieces)
+        ev = list(c.stream_reply([], call))
+        self.assertEqual([e[0] for e in ev], ["say", "action", "top", "end"])
+
 
 
 class ClearField(unittest.TestCase):
