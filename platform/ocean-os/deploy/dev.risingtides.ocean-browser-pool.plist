@@ -16,12 +16,21 @@
     <string>__POOL_PORT__</string>
     <string>--advertise-host</string>
     <string>__POOL_ADVERTISE_HOST__</string>
+    <!-- One argv string: pool_service.py shlex-splits the command prefix. -->
     <string>--docker</string>
     <string>docker --context colima-ocean-browsers</string>
     <string>--image</string>
     <string>ocean-browser:latest</string>
     <string>--seed-root</string>
     <string>__OCEAN_HOME__/.local/share/ocean/browser-pool/seeds</string>
+    <string>--gateway-host</string>
+    <string>__POOL_ADVERTISE_HOST__</string>
+    <string>--gateway-port</string>
+    <string>__POOL_GATEWAY_PORT__</string>
+    <!-- The engine-side disk check measures the VM's 40 GiB docker disk, which
+         already holds the image; 5 GiB leaves room for many sessions. -->
+    <string>--min-free-gb</string>
+    <string>5</string>
   </array>
   <key>WorkingDirectory</key>
   <string>__OCEAN_HOME__/.local/share/ocean/browser-pool</string>

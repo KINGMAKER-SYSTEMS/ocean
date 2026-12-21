@@ -6,13 +6,15 @@ umask 077
 
 usage() {
   cat <<'USAGE'
-Usage: install-browser-pool.sh [--bind ADDRESS] [--port PORT]
+Usage: install-browser-pool.sh [--bind ADDRESS] [--port PORT] [--gateway-port PORT]
        install-browser-pool.sh --uninstall [--purge]
 
 Run the browser pool in a dedicated Colima VM under a macOS LaunchAgent.
   --bind ADDRESS  IPv4 address to listen on (default: `tailscale ip -4`);
                   0.0.0.0 (every interface) is accepted only when given here
   --port PORT     Listen port, 1-65535 (default: 8765)
+  --gateway-port PORT
+                  Session gateway port on the advertised address, 1-65535 (default: 8766)
   --uninstall     Unload the LaunchAgent and stop the ocean-browsers VM
   --purge         Also delete the VM, the pool files and the token; requires --uninstall
   -h, --help      Show this help
@@ -23,15 +25,17 @@ fail() { echo "FATAL: $*" >&2; exit 1; }
 usage_error() { echo "ERROR: $*" >&2; usage >&2; exit 64; }
 BIND=""
 PORT="8765"
+GATEWAY_PORT="8766"
 UNINSTALL=0
 PURGE=0
 while [[ "$#" -gt 0 ]]; do
   case "$1" in
-    --bind|--port)
+    --bind|--port|--gateway-port)
       [[ "$#" -ge 2 && -n "$2" && "$2" != -* ]] || usage_error "$1 requires a value."
       case "$1" in
         --bind) BIND="$2" ;;
         --port) PORT="$2" ;;
+        --gateway-port) GATEWAY_PORT="$2" ;;
       esac
       shift 2 ;;
     --uninstall) UNINSTALL=1; shift ;;
@@ -48,6 +52,10 @@ IPV4_RE="^$OCTET\\.$OCTET\\.$OCTET\\.$OCTET$"
 [[ "$PORT" =~ ^[0-9]{1,5}$ ]] || usage_error "Port must be numeric, 1-65535."
 PORT=$((10#$PORT))
 [[ "$PORT" -ge 1 && "$PORT" -le 65535 ]] || usage_error "Port must be 1-65535."
+[[ "$GATEWAY_PORT" =~ ^[0-9]{1,5}$ ]] || usage_error "Gateway port must be numeric, 1-65535."
+GATEWAY_PORT=$((10#$GATEWAY_PORT))
+[[ "$GATEWAY_PORT" -ge 1 && "$GATEWAY_PORT" -le 65535 ]] || usage_error "Gateway port must be 1-65535."
+[[ "$GATEWAY_PORT" != "$PORT" ]] || usage_error "--gateway-port must differ from --port."
 if [[ "$UNINSTALL" == 0 ]]; then
   HEALTH_ATTEMPTS="${OCEAN_BROWSER_POOL_HEALTH_ATTEMPTS:-30}"
   [[ "$HEALTH_ATTEMPTS" =~ ^[0-9]{1,4}$ && "$((10#$HEALTH_ATTEMPTS))" -ge 1 ]] || \
@@ -72,19 +80,21 @@ VM_HOST_DISK_GIB=$((VM_DISK_GIB + VM_ROOT_DISK_GIB))
 # Colima keeps every VM disk under COLIMA_HOME; export it so the guard and colima agree.
 export COLIMA_HOME="${COLIMA_HOME:-$HOME/.colima}"
 POOL_DIR="$HOME/.local/share/ocean/browser-pool"
-SERVICE_DST="$POOL_DIR/pool_service.py"
+# pool_service.py imports gateway.py from its own directory; both are copied
+# out of the checkout and promoted or restored together.
+POOL_FILES=(pool_service.py gateway.py)
 LOG_DIR="$HOME/Library/Logs/ocean-browser-pool"
 TOKEN_FILE="$HOME/.config/ocean-rs/browser-pool.env"
 PLIST_DST="$HOME/Library/LaunchAgents/$LABEL.plist"
 LOCK="$HOME/.local/share/ocean/.browser-pool-install-lock"
 PLIST_BACKUP=""
-SERVICE_BACKUP=""
-SERVICE_CREATED=0
+FILE_BACKUP=("" "")
+FILE_CREATED=(0 0)
 KEEP_BACKUP=0
 PROMOTING=0
 LOCK_HELD=0
 PLIST_TMP=""
-SERVICE_TMP=""
+FILE_TMP=("" "")
 TOKEN_TMP=""
 cleanup() {
   local status=$?
@@ -95,14 +105,16 @@ cleanup() {
       echo "Restored previous LaunchAgent configuration and supervision." >&2
     else
       KEEP_BACKUP=1
-      echo "FATAL: previous supervision recovery is unproven; backup: ${PLIST_BACKUP:-none}${SERVICE_BACKUP:+; service backup: $SERVICE_BACKUP}." >&2
+      echo "FATAL: previous supervision recovery is unproven; backup: ${PLIST_BACKUP:-none}; service backups: ${FILE_BACKUP[*]}." >&2
     fi
   fi
   [[ -z "$PLIST_TMP" ]] || rm -f "$PLIST_TMP"
-  [[ -z "$SERVICE_TMP" ]] || rm -f "$SERVICE_TMP"
+  for i in 0 1; do
+    [[ -z "${FILE_TMP[i]}" ]] || rm -f "${FILE_TMP[i]}"
+    if [[ -n "${FILE_BACKUP[i]}" && "$KEEP_BACKUP" == 0 ]]; then rm -f "${FILE_BACKUP[i]}"; fi
+  done
   [[ -z "$TOKEN_TMP" ]] || rm -f "$TOKEN_TMP"
   if [[ -n "$PLIST_BACKUP" && "$KEEP_BACKUP" == 0 ]]; then rm -f "$PLIST_BACKUP"; fi
-  if [[ -n "$SERVICE_BACKUP" && "$KEEP_BACKUP" == 0 ]]; then rm -f "$SERVICE_BACKUP"; fi
   if [[ "$LOCK_HELD" == 1 ]]; then rmdir "$LOCK"; fi
   exit "$status"
 }
@@ -226,8 +238,9 @@ fi
 LAUNCH_PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 PATH="$LAUNCH_PATH" command -v docker >/dev/null || \
   fail "The docker CLI is required on the LaunchAgent PATH; run brew install docker."
-SERVICE_SRC="$REPO/ops/browser-pool/pool_service.py"
-[[ -f "$SERVICE_SRC" ]] || fail "Missing $SERVICE_SRC."
+for file in "${POOL_FILES[@]}"; do
+  [[ -f "$REPO/ops/browser-pool/$file" ]] || fail "Missing $REPO/ops/browser-pool/$file."
+done
 
 # An older Colima without these flags would silently mount the operator's home
 # or size the root disk on its own; refuse instead.
@@ -258,7 +271,9 @@ if [[ "$NEEDED_KIB" -gt "$FREE_KIB" ]]; then
   fail "The $PROFILE VM can use up to $VM_HOST_DISK_GIB GiB ($VM_DISK_GIB GiB data + $VM_ROOT_DISK_GIB GiB root) and needs $((NEEDED_KIB / 1024 / 1024)) GiB more; only $((FREE_KIB / 1024 / 1024)) GiB is free."
 fi
 mkdir -p "$POOL_DIR/seeds" "$LOG_DIR" "$(dirname "$PLIST_DST")" "$(dirname "$TOKEN_FILE")"
-[[ ! -d "$SERVICE_DST" ]] || fail "Service destination is a directory: $SERVICE_DST"
+for file in "${POOL_FILES[@]}"; do
+  [[ ! -d "$POOL_DIR/$file" ]] || fail "Service destination is a directory: $POOL_DIR/$file"
+done
 
 # The token lives in an owner-only env file next to federation.env and mesh.env.
 # It is never printed and never passed as a process argument.
@@ -330,6 +345,7 @@ sed -e "s|__OCEAN_HOME__|$RENDER_HOME|g" \
   -e "s|__PYTHON3_BIN__|$RENDER_PYTHON|g" \
   -e "s|__POOL_BIND__|$BIND|g" \
   -e "s|__POOL_PORT__|$PORT|g" \
+  -e "s|__POOL_GATEWAY_PORT__|$GATEWAY_PORT|g" \
   -e "s|__POOL_ADVERTISE_HOST__|$ADVERTISE|g" \
   -e "s|__POOL_TOKEN__|$RENDER_TOKEN|g" \
   "$REPO/deploy/$LABEL.plist" > "$PLIST_TMP"
@@ -337,8 +353,10 @@ plutil -lint "$PLIST_TMP" >/dev/null || fail "Rendered LaunchAgent is not a vali
 if grep -Eq '__[[:alnum:]_]+__' "$PLIST_TMP"; then
   fail "Unresolved placeholders in rendered LaunchAgent."
 fi
-SERVICE_TMP="$(mktemp "$POOL_DIR/.pool_service.XXXXXX")"
-cp "$SERVICE_SRC" "$SERVICE_TMP"
+for i in 0 1; do
+  FILE_TMP[i]="$(mktemp "$POOL_DIR/.pool_service.XXXXXX")"
+  cp "$REPO/ops/browser-pool/${POOL_FILES[i]}" "${FILE_TMP[i]}"
+done
 
 # Snapshot the service copy and supervision before changing either of them.
 WAS_LOADED=0
@@ -353,21 +371,26 @@ if [[ -e "$PLIST_DST" ]]; then
 elif [[ "$WAS_LOADED" == 1 ]]; then
   fail "Cannot safely reload a loaded job without its previous plist."
 fi
-if [[ -e "$SERVICE_DST" ]]; then
-  SERVICE_BACKUP="$(mktemp "$POOL_DIR/.pool_service.backup.XXXXXX")"
-  cp -p "$SERVICE_DST" "$SERVICE_BACKUP"
-else
-  SERVICE_CREATED=1
-fi
+for i in 0 1; do
+  if [[ -e "$POOL_DIR/${POOL_FILES[i]}" ]]; then
+    FILE_BACKUP[i]="$(mktemp "$POOL_DIR/.pool_service.backup.XXXXXX")"
+    cp -p "$POOL_DIR/${POOL_FILES[i]}" "${FILE_BACKUP[i]}"
+  else
+    FILE_CREATED[i]=1
+  fi
+done
 
 restore_previous() {
   # Restore disk state even if launchd observation/recovery is unavailable.
-  if [[ -n "$SERVICE_BACKUP" ]]; then
-    mv -f "$SERVICE_BACKUP" "$SERVICE_DST" || return 1
-    SERVICE_BACKUP=""
-  elif [[ "$SERVICE_CREATED" == 1 ]]; then
-    rm -f "$SERVICE_DST" || return 1
-  fi
+  local i
+  for i in 0 1; do
+    if [[ -n "${FILE_BACKUP[i]}" ]]; then
+      mv -f "${FILE_BACKUP[i]}" "$POOL_DIR/${POOL_FILES[i]}" || return 1
+      FILE_BACKUP[i]=""
+    elif [[ "${FILE_CREATED[i]}" == 1 ]]; then
+      rm -f "$POOL_DIR/${POOL_FILES[i]}" || return 1
+    fi
+  done
   if [[ -n "$PLIST_BACKUP" ]]; then
     [[ -n "$PLIST_TMP" ]] || PLIST_TMP="$(mktemp "$(dirname "$PLIST_DST")/.ocean-browser-pool.XXXXXX")" || return 1
     cp "$PLIST_BACKUP" "$PLIST_TMP" || return 1
@@ -393,16 +416,26 @@ managed_job_pid() {
   printf '%s\n' "$pid"
 }
 
-# Require the supervised PID to be the sole IPv4 listener on $BIND:$PORT.
+# Require PID $1 to be the sole IPv4 listener reachable on $2:$3.
 listener_owned_by_pid() {
-  local expected="$1" output pids
+  local expected="$1" host="$2" port="$3" output pids
   [[ "$expected" =~ ^[0-9]+$ ]] || return 1
-  output="$(lsof -nP -i4TCP:"$PORT" -sTCP:LISTEN -F pn 2>/dev/null)" || return 1
-  pids="$(printf '%s\n' "$output" | awk -v port="$PORT" -v bind="$BIND" '
+  output="$(lsof -nP -i4TCP:"$port" -sTCP:LISTEN -F pn 2>/dev/null)" || return 1
+  pids="$(printf '%s\n' "$output" | awk -v port="$port" -v bind="$host" '
     /^p/ { pid = ($0 ~ /^p[0-9]+$/) ? substr($0, 2) : ""; next }
     pid != "" && ($0 == ("n" bind ":" port) || $0 == ("n*:" port)) { print pid }
   ' | sort -u)" || return 1
   [[ "$pids" == "$expected" ]]
+}
+
+# The API and the session gateway (bound to the advertised address) both belong to the job.
+listeners_owned_by_pid() {
+  listener_owned_by_pid "$1" "$BIND" "$PORT" && listener_owned_by_pid "$1" "$ADVERTISE" "$GATEWAY_PORT"
+}
+
+# With our job unloaded, any IPv4 listener left on the port belongs to someone else.
+port_taken() {
+  lsof -nP -i4TCP:"$1" -sTCP:LISTEN -F p 2>/dev/null | grep -q '^p'
 }
 
 # Proves the managed job owns the listener and answers an authorized /health.
@@ -411,13 +444,13 @@ wait_for_health() {
   local url="http://$ADVERTISE:$PORT/health" attempt status="" job_pid="" verified_pid=""
   for ((attempt=1; attempt<=HEALTH_ATTEMPTS; attempt++)); do
     job_pid="$(managed_job_pid)" || job_pid=""
-    if [[ -n "$job_pid" ]] && listener_owned_by_pid "$job_pid"; then
+    if [[ -n "$job_pid" ]] && listeners_owned_by_pid "$job_pid"; then
       status="$(printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | \
         curl -q -sS --noproxy '*' -o /dev/null -w '%{http_code}' \
         --connect-timeout 2 --max-time 10 -K - "$url" 2>/dev/null)" || status=""
       if [[ "$status" == 200 ]]; then
         verified_pid="$(managed_job_pid)" || verified_pid=""
-        if [[ "$verified_pid" == "$job_pid" ]] && listener_owned_by_pid "$job_pid"; then
+        if [[ "$verified_pid" == "$job_pid" ]] && listeners_owned_by_pid "$job_pid"; then
           return 0
         fi
       fi
@@ -430,8 +463,16 @@ wait_for_health() {
 
 PROMOTING=1
 if unload_if_loaded; then
-  mv -f "$SERVICE_TMP" "$SERVICE_DST" || exit 1
-  SERVICE_TMP=""
+  for port in "$PORT" "$GATEWAY_PORT"; do
+    if port_taken "$port"; then
+      echo "FATAL: another process listens on port $port; free it or choose another port." >&2
+      exit 1
+    fi
+  done
+  for i in 0 1; do
+    mv -f "${FILE_TMP[i]}" "$POOL_DIR/${POOL_FILES[i]}" || exit 1
+    FILE_TMP[i]=""
+  done
   mv -f "$PLIST_TMP" "$PLIST_DST" || exit 1
   PLIST_TMP=""
 else
@@ -444,6 +485,7 @@ else
 fi
 echo "Browser pool answered http://$ADVERTISE:$PORT/health."
 echo "Set the daemon's [browser] pool_url to http://$ADVERTISE:$PORT"
+echo "The session gateway listens on $ADVERTISE:$GATEWAY_PORT."
 echo "The pool token is OCEAN_BROWSER_POOL_TOKEN in $TOKEN_FILE (owner-only; not printed)."
 echo "Installed $LABEL on $BIND:$PORT with the $PROFILE VM and $IMAGE."
 echo "The $PROFILE VM can use up to $VM_HOST_DISK_GIB GiB of host disk ($VM_DISK_GIB GiB data + $VM_ROOT_DISK_GIB GiB root) under $COLIMA_HOME."

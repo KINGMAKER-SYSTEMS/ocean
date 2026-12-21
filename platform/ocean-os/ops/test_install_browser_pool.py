@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import shlex
 import shutil
 import stat
 import subprocess
@@ -115,6 +116,8 @@ if name == "launchctl":
         state["loaded"] = True
         state["active_host"] = argv[argv.index("--host") + 1]
         state["active_port"] = argv[argv.index("--port") + 1]
+        state["active_gateway_host"] = argv[argv.index("--gateway-host") + 1]
+        state["active_gateway_port"] = argv[argv.index("--gateway-port") + 1]
         state["service_token"] = plist["EnvironmentVariables"]["OCEAN_BROWSER_POOL_TOKEN"]
         state["next_pid"] = state.get("next_pid", 5100) + 1
         state["job_pid"] = state["next_pid"]
@@ -122,10 +125,18 @@ if name == "launchctl":
     end(98)
 if name == "lsof":
     port = args[1].split(":", 1)[1]
-    if not (state.get("loaded") and state.get("active_port") == port):
+    entries = []
+    if state.get("loaded") and state.get("active_port") == port:
+        entries.append((state["job_pid"], state["active_host"]))
+    if (state.get("loaded") and state.get("active_gateway_port") == port
+            and not state.get("gateway_unbound")):
+        entries.append((state["job_pid"], state["active_gateway_host"]))
+    if port in state.get("foreign_ports", []):
+        entries.append((999, "0.0.0.0"))
+    if not entries:
         end(1)
-    host = state["active_host"]
-    end(0, f"p{state['job_pid']}\nf3\nn{'*' if host == '0.0.0.0' else host}:{port}")
+    end(0, "\n".join(f"p{pid}\nf3\nn{'*' if host == '0.0.0.0' else host}:{port}"
+                     for pid, host in entries))
 if name == "curl":
     config = sys.stdin.read()
     state["health_url"] = args[-1]
@@ -159,6 +170,7 @@ class BrowserPoolInstaller(unittest.TestCase):
         (self.repo / "ops/browser-pool").mkdir(parents=True)
         (self.repo / "deploy").mkdir()
         (self.repo / "ops/browser-pool/pool_service.py").write_text("# fixture service v1\n")
+        (self.repo / "ops/browser-pool/gateway.py").write_text("# fixture gateway v1\n")
         self.script = self.repo / "ops" / SOURCE.name
         self.script.write_text(SOURCE.read_text().replace(
             "$HOME", "$OCEAN_POOL_FIXTURE_HOME").replace(
@@ -194,6 +206,7 @@ class BrowserPoolInstaller(unittest.TestCase):
         self.plist = self.home / f"Library/LaunchAgents/{LABEL}.plist"
         self.pool = self.home / ".local/share/ocean/browser-pool"
         self.service = self.pool / "pool_service.py"
+        self.gateway = self.pool / "gateway.py"
         self.token_file = self.home / ".config/ocean-rs/browser-pool.env"
 
     def configure(self, **values):
@@ -237,6 +250,9 @@ class BrowserPoolInstaller(unittest.TestCase):
                  ("--bind", "256.1.1.1"), ("--bind", "01.2.3.4"), ("--bind", "1.2.3"),
                  ("--bind", "::1")]
         cases += [("--port", p) for p in ("0", "65536", "abc", "-1", "1.2", "")]
+        cases += [("--gateway-port", p) for p in ("0", "65536", "abc", "-1", "1.2", "")]
+        cases += [("--gateway-port",), ("--gateway-port", "8765"),
+                  ("--port", "9000", "--gateway-port", "09000")]
         for args in cases:
             with self.subTest(args=args):
                 self.assertEqual(self.run_script(*args, ok=False).returncode, 64)
@@ -261,7 +277,11 @@ class BrowserPoolInstaller(unittest.TestCase):
             shutil.which("python3", path=self.env["PATH"]), str(self.service),
             "--host", TAILNET, "--port", "8765", "--advertise-host", TAILNET,
             "--docker", "docker --context colima-ocean-browsers",
-            "--image", "ocean-browser:latest", "--seed-root", str(self.pool / "seeds")])
+            "--image", "ocean-browser:latest", "--seed-root", str(self.pool / "seeds"),
+            "--gateway-host", TAILNET, "--gateway-port", "8766", "--min-free-gb", "5"])
+        # pool_service.py shlex-splits --docker; it must stay one argv string.
+        docker = plist["ProgramArguments"][plist["ProgramArguments"].index("--docker") + 1]
+        self.assertEqual(shlex.split(docker), ["docker", "--context", "colima-ocean-browsers"])
         self.assertEqual(plist["WorkingDirectory"], str(self.pool))
         self.assertTrue(plist["KeepAlive"])
         self.assertTrue(plist["RunAtLoad"])
@@ -269,7 +289,9 @@ class BrowserPoolInstaller(unittest.TestCase):
                               ("StandardErrorPath", "stderr.log")):
             self.assertEqual(plist[key], str(self.home / "Library/Logs/ocean-browser-pool" / filename))
         self.assertEqual(self.service.read_text(), "# fixture service v1\n")
-        for path in (self.plist, self.token_file, self.service):
+        self.assertEqual(self.gateway.read_text(), "# fixture gateway v1\n")
+        self.assertIn(f"session gateway listens on {TAILNET}:8766", result.stdout)
+        for path in (self.plist, self.token_file, self.service, self.gateway):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600, path)
         self.assertEqual(stat.S_IMODE((self.pool / "seeds").stat().st_mode), 0o700)
         self.assertIn(f"pool_url to http://{TAILNET}:8765", result.stdout)
@@ -373,11 +395,12 @@ class BrowserPoolInstaller(unittest.TestCase):
 
     def test_explicit_bind_skips_tailscale(self):
         self.configure(tailscale_status=1)
-        self.run_script("--bind", "127.0.0.1", "--port", "08766")
+        self.run_script("--bind", "127.0.0.1", "--port", "08767")
         argv = self.rendered()["ProgramArguments"]
         self.assertEqual(argv[argv.index("--host") + 1], "127.0.0.1")
-        self.assertEqual(argv[argv.index("--port") + 1], "8766")
+        self.assertEqual(argv[argv.index("--port") + 1], "8767")
         self.assertEqual(argv[argv.index("--advertise-host") + 1], "127.0.0.1")
+        self.assertEqual(argv[argv.index("--gateway-host") + 1], "127.0.0.1")
         self.assertEqual(self.calls("tailscale"), [])
 
     def test_every_interface_only_when_explicit_and_advertises_tailnet(self):
@@ -386,6 +409,7 @@ class BrowserPoolInstaller(unittest.TestCase):
         argv = self.rendered()["ProgramArguments"]
         self.assertEqual(argv[argv.index("--host") + 1], "0.0.0.0")
         self.assertEqual(argv[argv.index("--advertise-host") + 1], TAILNET)
+        self.assertEqual(argv[argv.index("--gateway-host") + 1], TAILNET)
         self.configure(tailscale_status=1)
         self.assertIn("needs a Tailscale", self.run_script("--bind", "0.0.0.0", ok=False).stderr)
 
@@ -433,6 +457,7 @@ class BrowserPoolInstaller(unittest.TestCase):
         self.assertIn("did not answer HTTP 200", result.stderr)
         self.assertFalse(self.plist.exists())
         self.assertFalse(self.service.exists())
+        self.assertFalse(self.gateway.exists())
         self.assertFalse(self.state()["loaded"])
         self.assert_no_staging()
 
@@ -440,13 +465,47 @@ class BrowserPoolInstaller(unittest.TestCase):
         self.run_script()
         previous = self.plist.read_bytes()
         (self.repo / "ops/browser-pool/pool_service.py").write_text("# fixture service v2\n")
+        (self.repo / "ops/browser-pool/gateway.py").write_text("# fixture gateway v2\n")
         self.configure(health_status=503)
         self.run_script("--port", "8799", ok=False)
         self.assertEqual(self.plist.read_bytes(), previous)
         self.assertEqual(self.service.read_text(), "# fixture service v1\n")
+        self.assertEqual(self.gateway.read_text(), "# fixture gateway v1\n")
         self.assertTrue(self.state()["loaded"])
         self.assertEqual(self.state()["active_port"], "8765")
         self.assert_no_staging()
+
+    def test_gateway_port_is_rendered_and_must_be_owned_by_the_job(self):
+        self.run_script("--gateway-port", "09001")
+        argv = self.rendered()["ProgramArguments"]
+        self.assertEqual(argv[argv.index("--gateway-port") + 1], "9001")
+        self.assertEqual(self.state()["active_gateway_port"], "9001")
+        previous = self.plist.read_bytes()
+        self.configure(gateway_unbound=True)
+        result = self.run_script("--gateway-port", "9002", ok=False)
+        self.assertIn("did not answer HTTP 200", result.stderr)
+        self.assertEqual(self.plist.read_bytes(), previous)
+        self.assertEqual(self.state()["active_gateway_port"], "9001")
+        self.assert_no_staging()
+
+    def test_missing_gateway_source_is_refused_before_changes(self):
+        (self.repo / "ops/browser-pool/gateway.py").unlink()
+        self.assertIn("gateway.py", self.run_script(ok=False).stderr)
+        self.assertEqual(self.calls("colima", "start"), [])
+        self.assertFalse(self.token_file.exists())
+
+    def test_foreign_listener_on_either_port_restores_previous_supervision(self):
+        self.run_script()
+        previous = self.plist.read_bytes()
+        for port in ("8765", "8766"):
+            with self.subTest(port=port):
+                self.configure(foreign_ports=[port])
+                result = self.run_script(ok=False)
+                self.assertIn(f"another process listens on port {port}", result.stderr)
+                self.assertEqual(self.plist.read_bytes(), previous)
+                self.assertTrue(self.state()["loaded"])
+                self.assert_no_staging()
+        self.assertEqual(self.state()["bootstraps"], 3)  # first install + one recovery per case
 
     def test_uninstall_unloads_agent_and_stops_vm_but_keeps_token(self):
         self.run_script()
