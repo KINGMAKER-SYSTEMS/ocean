@@ -619,3 +619,12 @@ Hard tier, counted by `bench/tally.py`: 79 passes in 236 runs, 17 of 33 tasks pa
 - **A local model on a shared server is only as fast as the queue.** Batch 56 (9 of 14) and this one differ by who else was using it. An assistant meant to feel instant needs a lane of its own there, or a model on the machine it runs on. The server has another owner; nothing on it was changed.
 
 Hard tier, counted by `bench/tally.py`: 82 passes in 264 runs, 17 of 33 tasks passed at least once, 17 run. 20 of those runs ended because the model server stopped answering; without them, 82 passes in 244. No Skydive baseline has been run.
+
+### Batch 58 (2026-12-21, 15:40): started on a quiet server, which did not stay quiet
+
+1 of 9 run: activity-monitor-pid passed. The batch starts only when the planner answers two one-word requests within 5 s each; it did at 15:40, and within minutes replies took 14 to 75 s in the middle. Four runs got no answer, and after the second two in a row the bench stopped the batch, as it now should. Those runs gave up after 129 s instead of 367 s. The other four ran out of time (collect, calculator, dedupe) or gave up asking (crop) on replies of 20 to 76 s.
+
+- The planner cannot move to this Mac: its file is 36 GB and its picture reader 3.9 GB, and this Mac has 32 GB of memory. The small models here were tried as the planner earlier and are not one.
+- **Live testing is now held up by the shared server**, not by the assistant. What would move it: a lane on the Studio that other work cannot fill (its owner's call), or runs at hours when nobody else is using it.
+
+Hard tier, counted by `bench/tally.py`: 83 passes in 273 runs, 17 of 33 tasks passed at least once, 17 run. 24 of those runs ended because the model server stopped answering; without them, 83 passes in 249. No Skydive baseline has been run.
