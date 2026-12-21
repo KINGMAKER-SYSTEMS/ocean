@@ -399,6 +399,28 @@ mod tests {
     }
 
     #[test]
+    fn grantable_accepts_every_lever_grant_name() {
+        for (grant, _, _) in LEVERS {
+            assert!(grantable(grant), "{grant} must be grantable");
+        }
+    }
+
+    #[test]
+    fn grantable_rejects_unknown_malformed_and_url_op_names() {
+        for name in [
+            "",
+            "agentsworld_",
+            "AGENTSWORLD_STATUS",
+            "agentsworld_status ",
+            "agentsworld_delete_repo",
+            "status",
+            "land_pr",
+        ] {
+            assert!(!grantable(name), "{name:?} must not be grantable");
+        }
+    }
+
+    #[test]
     fn agentsworld_floor_allowance_is_rolling_and_shared_by_the_agent() {
         let now = Instant::now();
         let mut calls = CallWindows::new();
