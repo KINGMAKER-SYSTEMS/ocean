@@ -689,12 +689,12 @@ fn select_project_instruction(
 #[cfg(test)]
 mod tests {
     use super::{
-        append_room_history_context, append_room_mail_context, append_room_memory_context,
-        assemble_system_prompt, build_turn_system_prompt, cli_surface_prompt,
-        load_surface_profile_from, serving_route_line, state_from_provider_config, surface_dir,
-        surface_flag, tui_surface_prompt, voice_surface_prompt, web_surface_prompt,
-        PromptMemoryContext, ProviderConfig, ProviderId, RuntimeState, TUI_SURFACE_PROMPT,
-        WEB_SURFACE_COMPONENT_PROMPT,
+        append_folder_agent_instructions, append_room_history_context, append_room_mail_context,
+        append_room_memory_context, assemble_system_prompt, build_turn_system_prompt,
+        cli_surface_prompt, load_surface_profile_from, serving_route_line,
+        state_from_provider_config, surface_dir, surface_flag, tui_surface_prompt,
+        voice_surface_prompt, web_surface_prompt, PromptMemoryContext, ProviderConfig, ProviderId,
+        RuntimeState, TUI_SURFACE_PROMPT, WEB_SURFACE_COMPONENT_PROMPT,
     };
     use ocean_context::{ClaimStatus, Provenance};
     use ocean_memory::{
@@ -717,6 +717,47 @@ mod tests {
             account_id: None,
         })
         .unwrap()
+    }
+
+    #[test]
+    fn folder_agent_instructions_append_after_existing_prompt() {
+        let original = "existing system prompt";
+        let mut prompt = original.to_owned();
+
+        append_folder_agent_instructions(&mut prompt, "follow these rules");
+
+        assert!(prompt.starts_with(original));
+        assert_eq!(
+            prompt,
+            "existing system prompt\n\n[folder-agent instructions]\nfollow these rules\n[end folder-agent instructions]\n"
+        );
+    }
+
+    #[test]
+    fn folder_agent_instructions_append_to_empty_prompt() {
+        let mut prompt = String::new();
+
+        append_folder_agent_instructions(&mut prompt, "follow these rules");
+
+        assert_eq!(
+            prompt,
+            "\n\n[folder-agent instructions]\nfollow these rules\n[end folder-agent instructions]\n"
+        );
+    }
+
+    #[test]
+    fn folder_agent_instructions_append_twice_in_order() {
+        let original = "existing system prompt";
+        let mut prompt = original.to_owned();
+
+        append_folder_agent_instructions(&mut prompt, "first rules");
+        append_folder_agent_instructions(&mut prompt, "second rules");
+
+        assert!(prompt.starts_with(original));
+        assert_eq!(
+            prompt,
+            "existing system prompt\n\n[folder-agent instructions]\nfirst rules\n[end folder-agent instructions]\n\n\n[folder-agent instructions]\nsecond rules\n[end folder-agent instructions]\n"
+        );
     }
 
     #[test]
