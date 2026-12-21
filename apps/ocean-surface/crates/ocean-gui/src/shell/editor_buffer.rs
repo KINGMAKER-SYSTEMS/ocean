@@ -835,4 +835,120 @@ mod tests {
         assert!(buffer.is_dirty());
         assert_eq!(buffer.state_marker, 2);
     }
+
+    #[test]
+    fn delete_backward_is_noop_at_start_and_removes_one_char_otherwise() {
+        let mut buffer = TextBuffer::new_saved("héllo");
+        assert!(!buffer.delete_backward());
+        assert_eq!(buffer.text(), "héllo");
+        assert!(!buffer.is_dirty());
+
+        // Cursor after the two-byte "é" removes exactly that one char.
+        buffer.move_to_line_column(0, 2);
+        assert!(buffer.delete_backward());
+        assert_eq!(buffer.text(), "hllo");
+        assert_eq!(buffer.cursor_char_offset(), 1);
+        assert!(buffer.is_dirty());
+    }
+
+    #[test]
+    fn delete_forward_is_noop_at_end_and_removes_one_char_otherwise() {
+        let mut buffer = TextBuffer::new_saved("héllo");
+        buffer.move_to_end();
+        assert!(!buffer.delete_forward());
+        assert_eq!(buffer.text(), "héllo");
+        assert!(!buffer.is_dirty());
+
+        buffer.move_to_line_column(0, 1);
+        assert!(buffer.delete_forward());
+        assert_eq!(buffer.text(), "hllo");
+        assert_eq!(buffer.cursor_char_offset(), 1);
+    }
+
+    #[test]
+    fn move_left_and_right_stay_put_at_the_edges_and_step_over_multibyte_chars() {
+        let mut buffer = TextBuffer::new_saved("aéb");
+        buffer.move_left();
+        assert_eq!(buffer.cursor_char_offset(), 0);
+
+        buffer.move_right();
+        buffer.move_right();
+        assert_eq!(buffer.cursor_char_offset(), 2);
+        buffer.move_left();
+        assert_eq!(buffer.cursor_char_offset(), 1);
+
+        buffer.move_to_end();
+        buffer.move_right();
+        assert_eq!(buffer.cursor_char_offset(), 3);
+    }
+
+    #[test]
+    fn move_up_and_down_keep_column_clamped_to_line_length() {
+        let mut buffer = TextBuffer::new_saved("abcdef\nxy\nabcd");
+        buffer.move_to_line_column(0, 5);
+
+        buffer.move_down(false);
+        assert_eq!(
+            buffer.cursor_position(),
+            EditorCursor { line: 1, column: 2 }
+        );
+        buffer.move_down(false);
+        assert_eq!(
+            buffer.cursor_position(),
+            EditorCursor { line: 2, column: 2 }
+        );
+
+        // Already on the last line: no movement.
+        buffer.move_down(false);
+        assert_eq!(
+            buffer.cursor_position(),
+            EditorCursor { line: 2, column: 2 }
+        );
+
+        buffer.move_up(false);
+        buffer.move_up(false);
+        assert_eq!(
+            buffer.cursor_position(),
+            EditorCursor { line: 0, column: 2 }
+        );
+
+        // Already on the first line: no movement.
+        buffer.move_up(false);
+        assert_eq!(
+            buffer.cursor_position(),
+            EditorCursor { line: 0, column: 2 }
+        );
+    }
+
+    #[test]
+    fn move_to_start_and_end_jump_to_buffer_bounds() {
+        let mut buffer = TextBuffer::new_saved("one\ntwo");
+        buffer.move_to_end();
+        assert_eq!(buffer.cursor_char_offset(), 7);
+        assert_eq!(
+            buffer.cursor_position(),
+            EditorCursor { line: 1, column: 3 }
+        );
+
+        buffer.move_to_start();
+        assert_eq!(buffer.cursor_char_offset(), 0);
+        assert_eq!(
+            buffer.cursor_position(),
+            EditorCursor { line: 0, column: 0 }
+        );
+    }
+
+    #[test]
+    fn all_lines_and_line_count_include_trailing_empty_line() {
+        let buffer = TextBuffer::new_saved("a\nb\n");
+        assert_eq!(buffer.line_count(), 3);
+        assert_eq!(buffer.all_lines(), vec!["a", "b", ""]);
+    }
+
+    #[test]
+    fn word_count_splits_on_any_whitespace() {
+        assert_eq!(TextBuffer::new_saved("  one two\nthree ").word_count(), 3);
+        assert_eq!(TextBuffer::new_saved("").word_count(), 0);
+        assert_eq!(TextBuffer::new_saved(" \n\t ").word_count(), 0);
+    }
 }

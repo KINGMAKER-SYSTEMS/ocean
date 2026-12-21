@@ -1,5 +1,14 @@
 # ocean-daemon — HTTP Daemon
 
+## Voice STT upstream core (#1783)
+
+`voice_speech.rs` owns typed, sanitized STT provider errors, provider/local-kind
+selection, duration-scaled request timeouts, multipart builders, and the
+injectable-URL `transcribe`/shared `stt_post` path. The production route remains
+xAI-only and supplies `XAI_STT_URL`. Verify with
+`cargo test --locked -p ocean-daemon --bin ocean-daemon voice_speech`.
+
+
 ## Purpose
 
 This crate owns the long-running Ocean HTTP service on `:4780`, including API routes, SSE event streaming, daemon runtime authority, and client-facing turn orchestration.
@@ -543,6 +552,29 @@ target.
   The route carries a route-specific `DefaultBodyLimit` of
   `voice_speech::MAX_STT_AUDIO_BYTES` (12 MiB) so a 5-minute 16 kHz mono WAV
   (~9.6 MB) is accepted; larger bodies return `413 Payload Too Large`.
+- `src/voice_speech.rs` classifies STT request, transport, HTTP status and
+  malformed-success errors. Only transport failures and 5xx warrant fallback.
+  Deferred request-builder failures stay local request errors; successful JSON
+  must be valid UTF-8. Redact the supplied credential from HTTP error details
+  before Unicode-safe truncation, so echoed keys never reach logs or clients.
+  Its OpenAI multipart client uses `whisper-1`, English and JSON with format-specific
+  MIME metadata.
+- `POST /v1/voice/stt` is xAI-first with an OpenAI (`whisper-1`) fallback via
+  `voice_speech::transcribe_with_fallback`. xAI is tried when `XAI_API_KEY` /
+  auth.json `xai` resolves; OpenAI is used when xAI has no key or fails with a
+  transport error or 5xx. Other xAI errors (4xx, request, malformed) return 502
+  prefixed `xAI: ` without calling OpenAI. The OpenAI key comes only from
+  `ocean_providers::resolve_openai_realtime_api_key` (dedicated voice credential);
+  the route must never read the agent `openai` provider block. Responses: `200
+  {"text"}`, `503` naming both credential sources when neither key exists (checked
+  before the empty-body `400`), `502 {"error"}` on failure (`xAI: ...`,
+  `OpenAI: ...`, or `xAI: ...; OpenAI: ...` when both ran). The answering provider
+  is logged as `tracing::info!(provider = "xai"|"openai", "voice stt answered")`;
+  fallback and failures log at `warn`. Verify with
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon voice`.
+  `/health` `stt.ready` and the boot summary use the same keys: an xAI key or the
+  dedicated OpenAI voice key is dictation-ready (lane `openai-batch`, wire
+  provider `openai`, when only the OpenAI key resolves).
 - `POST /v1/voice/realtime/client-secret` resolves only the dedicated Realtime
   voice credential (`OCEAN_OPENAI_REALTIME_API_KEY`,
   `OPENAI_REALTIME_API_KEY`, or auth-file `openai-realtime.api_key`). It must
@@ -1350,6 +1382,10 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
 - Manual daemon health check when route/startup behavior changes: `curl http://127.0.0.1:4780/health`
 
 ## Child devlog Index
+
+- `tests/voice_speech/openai_client.rs` — OpenAI STT multipart, loopback HTTP
+  and structured failure classification fixtures, including credential redaction,
+  deferred builder failures and invalid UTF-8 → `src/voice_speech.rs`.
 
 - [Call HTTP adapters](../../docs/specs/2026-12-15-ocean-daemon-calls-extraction-manifest.md) and
   [call sessions](../../docs/specs/2026-12-15-ocean-daemon-call-session-extraction-manifest.md) → `src/calls.rs`.
