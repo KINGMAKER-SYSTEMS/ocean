@@ -47,6 +47,12 @@ done
 PORT=$((10#$PORT))
 [[ "$PORT" -ge 1 && "$PORT" -le 65535 ]] || usage_error "Port must be 1-65535."
 [[ -z "$EXPECTED_SHA" || "$EXPECTED_SHA" =~ ^[a-fA-F0-9]{64}$ ]] || usage_error "SHA-256 must be 64 hexadecimal digits."
+if [[ "$UNINSTALL" == 0 ]]; then
+  HEALTH_ATTEMPTS="${OCEAN_WHISPER_HEALTH_ATTEMPTS:-30}"
+  [[ "$HEALTH_ATTEMPTS" =~ ^[0-9]{1,4}$ && "$((10#$HEALTH_ATTEMPTS))" -ge 1 ]] || \
+    usage_error "OCEAN_WHISPER_HEALTH_ATTEMPTS must be a positive integer."
+  HEALTH_ATTEMPTS=$((10#$HEALTH_ATTEMPTS))
+fi
 [[ "$(uname -s)" == Darwin ]] || fail "This installer requires macOS."
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -56,12 +62,15 @@ MODEL_DIR="$HOME/.local/share/ocean/whisper"
 PLIST_DST="$HOME/Library/LaunchAgents/$LABEL.plist"
 CONVERSION_DIR="$HOME/Library/Caches/ocean-whisper"
 PLIST_BACKUP=""
+MODEL_BACKUP=""
+MODEL_CREATED=0
 KEEP_BACKUP=0
 PROMOTING=0
 LOCK_HELD=0
 LOCK="$HOME/.local/share/ocean/.whisper-install-lock"
 MODEL_TMP=""
 PLIST_TMP=""
+HEALTH_DIR=""
 cleanup() {
   local status=$?
   trap '' INT TERM
@@ -71,12 +80,14 @@ cleanup() {
       echo "Restored previous LaunchAgent configuration and supervision." >&2
     else
       KEEP_BACKUP=1
-      echo "FATAL: previous supervision recovery is unproven; backup: ${PLIST_BACKUP:-none}." >&2
+      echo "FATAL: previous supervision recovery is unproven; backup: ${PLIST_BACKUP:-none}${MODEL_BACKUP:+; model backup: $MODEL_BACKUP}." >&2
     fi
   fi
   [[ -z "$MODEL_TMP" ]] || rm -f "$MODEL_TMP"
   [[ -z "$PLIST_TMP" ]] || rm -f "$PLIST_TMP"
+  [[ -z "$HEALTH_DIR" ]] || rm -rf "$HEALTH_DIR"
   if [[ -n "$PLIST_BACKUP" && "$KEEP_BACKUP" == 0 ]]; then rm -f "$PLIST_BACKUP"; fi
+  if [[ -n "$MODEL_BACKUP" && "$KEEP_BACKUP" == 0 ]]; then rm -f "$MODEL_BACKUP"; fi
   if [[ "$LOCK_HELD" == 1 ]]; then rmdir "$LOCK"; fi
   exit "$status"
 }
@@ -118,6 +129,73 @@ bootstrap_unloaded() {
   return 1
 }
 
+# Write a 1-second silent 16 kHz mono 16-bit PCM WAV (32,044 bytes) to $1.
+generate_silent_wav() {
+  python3 - "$1" <<'PY' || return 1
+import sys
+import wave
+
+with wave.open(sys.argv[1], "wb") as wav:
+    wav.setnchannels(1)
+    wav.setsampwidth(2)
+    wav.setframerate(16000)
+    wav.writeframes(b"\x00\x00" * 16000)
+PY
+}
+
+# Return the running PID supervised by launchd for $LABEL.
+managed_job_pid() {
+  local info pid
+  info="$(launchctl print "$DOMAIN/$LABEL" 2>/dev/null)" || return 1
+  pid="$(printf '%s\n' "$info" | awk '
+    /^\tstate = running$/ { running = 1 }
+    /^\tpid = [0-9]+$/ { pid = $3 }
+    END { if (running && pid + 0 > 0) print pid }
+  ')"
+  [[ -n "$pid" ]] || return 1
+  printf '%s\n' "$pid"
+}
+
+# Require the supervised PID to be the sole listener reachable on 127.0.0.1:$PORT.
+listener_owned_by_pid() {
+  local expected="$1" output pids
+  [[ "$expected" =~ ^[0-9]+$ ]] || return 1
+  output="$(lsof -nP -i4TCP:"$PORT" -sTCP:LISTEN -F pn 2>/dev/null)" || return 1
+  pids="$(printf '%s\n' "$output" | awk -v port="$PORT" '
+    /^p/ { pid = ($0 ~ /^p[0-9]+$/) ? substr($0, 2) : ""; next }
+    pid != "" && ($0 == ("n127.0.0.1:" port) || $0 == ("n*:" port)) { print pid }
+  ' | sort -u)" || return 1
+  [[ "$pids" == "$expected" ]]
+}
+
+# Proves the managed job owns the listener, loaded the model, and answers /inference.
+wait_for_inference() {
+  local url="http://127.0.0.1:$PORT/inference" tmp_base="${TMPDIR:-/tmp}" wav attempt status="" job_pid="" verified_pid=""
+  HEALTH_DIR="$(mktemp -d "${tmp_base%/}/ocean-whisper-health.XXXXXX")" || return 1
+  wav="$HEALTH_DIR/silence.wav"
+  generate_silent_wav "$wav" || { echo "FATAL: cannot generate the silent WAV." >&2; return 1; }
+  for ((attempt=1; attempt<=HEALTH_ATTEMPTS; attempt++)); do
+    job_pid="$(managed_job_pid)" || job_pid=""
+    if [[ -n "$job_pid" ]] && listener_owned_by_pid "$job_pid"; then
+      # Ignore user curl defaults (-q first) and stream the WAV on stdin so special
+      # characters in TMPDIR cannot interfere with curl's -F multipart parser.
+      status="$(curl -q -sS --noproxy 127.0.0.1 -o /dev/null -w '%{http_code}' \
+        --connect-timeout 2 --max-time 30 \
+        -F "file=@-;filename=silence.wav;type=audio/wav" -F "response_format=json" \
+        "$url" < "$wav" 2>/dev/null)" || status=""
+      if [[ "$status" == 200 ]]; then
+        verified_pid="$(managed_job_pid)" || verified_pid=""
+        if [[ "$verified_pid" == "$job_pid" ]] && listener_owned_by_pid "$job_pid"; then
+          return 0
+        fi
+      fi
+    fi
+    [[ "$attempt" == "$HEALTH_ATTEMPTS" ]] || sleep 1
+  done
+  echo "FATAL: $LABEL did not answer HTTP 200 on $url after $HEALTH_ATTEMPTS attempts; see $HOME/Library/Logs/ocean-whisper/stderr.log." >&2
+  return 1
+}
+
 unload_if_loaded() {
   if job_absent "$LABEL"; then return 0; else
     [[ "$?" == 1 ]] || return 1
@@ -141,7 +219,7 @@ if [[ "$UNINSTALL" == 1 ]]; then
   exit 0
 fi
 
-export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
+export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:/usr/sbin"
 command -v brew >/dev/null || fail "Homebrew is required; install it before running this script."
 if ! brew list --formula whisper-cpp >/dev/null 2>&1; then
   brew install whisper-cpp
@@ -187,8 +265,6 @@ if ! model_matches "$MODEL_PATH"; then
     "$MODEL_URL/resolve/main/ggml-$MODEL.bin" 2>/dev/null || fail "Model download failed."
   model_matches "$MODEL_TMP" || fail "Downloaded model SHA-256 mismatch; existing model was not replaced."
   [[ ! -d "$MODEL_PATH" ]] || fail "Model destination became a directory: $MODEL_PATH"
-  mv -f "$MODEL_TMP" "$MODEL_PATH"
-  MODEL_TMP=""
 fi
 
 # Conversion recordings are private and cleared by the launch wrapper at restart.
@@ -216,7 +292,7 @@ plutil -lint "$PLIST_TMP"
 if grep -Eq '__[[:alnum:]_]+__' "$PLIST_TMP"; then
   fail "Unresolved placeholders in rendered LaunchAgent."
 fi
-# Snapshot disk configuration and supervision before changing either.
+# Snapshot disk configuration, model, and supervision before changing any of them.
 WAS_LOADED=0
 if job_absent "$LABEL"; then :; else
   [[ "$?" == 1 ]] || exit 1
@@ -229,9 +305,27 @@ if [[ -e "$PLIST_DST" ]]; then
 elif [[ "$WAS_LOADED" == 1 ]]; then
   fail "Cannot safely reload a loaded job without its previous plist."
 fi
+if [[ -n "$MODEL_TMP" ]]; then
+  [[ ! -d "$MODEL_PATH" ]] || fail "Model destination became a directory: $MODEL_PATH"
+  if [[ -e "$MODEL_PATH" || -L "$MODEL_PATH" ]]; then
+    MODEL_BACKUP="$(mktemp "$MODEL_DIR/.download.backup.XXXXXX")"
+    if ! ln -Pf "$MODEL_PATH" "$MODEL_BACKUP" 2>/dev/null; then
+      cp -Pp "$MODEL_PATH" "$MODEL_BACKUP"
+    fi
+  else
+    MODEL_CREATED=1
+  fi
+fi
 
 restore_previous() {
   # Restore disk state even if launchd observation/recovery is unavailable.
+  if [[ -n "$MODEL_BACKUP" ]]; then
+    mv -f "$MODEL_BACKUP" "$MODEL_PATH" || return 1
+    rm -f "$MODEL_BACKUP" || return 1
+    MODEL_BACKUP=""
+  elif [[ "$MODEL_CREATED" == 1 ]]; then
+    rm -f "$MODEL_PATH" || return 1
+  fi
   if [[ -n "$PLIST_BACKUP" ]]; then
     [[ -n "$PLIST_TMP" ]] || PLIST_TMP="$(mktemp "$(dirname "$PLIST_DST")/.ocean-whisper.XXXXXX")" || return 1
     cp "$PLIST_BACKUP" "$PLIST_TMP" || return 1
@@ -245,10 +339,22 @@ restore_previous() {
 }
 
 PROMOTING=1
-if unload_if_loaded && mv -f "$PLIST_TMP" "$PLIST_DST" && bootstrap_unloaded "$LABEL" "$PLIST_DST"; then
-  PROMOTING=0
+if unload_if_loaded; then
+  if [[ -n "$MODEL_TMP" ]]; then
+    [[ ! -d "$MODEL_PATH" ]] || exit 1
+    mv -f "$MODEL_TMP" "$MODEL_PATH" || exit 1
+    MODEL_TMP=""
+  fi
+  mv -f "$PLIST_TMP" "$PLIST_DST" || exit 1
   PLIST_TMP=""
 else
   exit "$?"
 fi
+if bootstrap_unloaded "$LABEL" "$PLIST_DST" && wait_for_inference; then
+  PROMOTING=0
+else
+  exit "$?"
+fi
+echo "whisper-server answered http://127.0.0.1:$PORT/inference."
+echo "Set voice.stt.local_url to http://127.0.0.1:$PORT/inference"
 echo "Installed $LABEL on 127.0.0.1:$PORT using ggml-$MODEL.bin."
