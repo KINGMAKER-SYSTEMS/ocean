@@ -279,5 +279,117 @@ class ComputerUseTasksTest(unittest.TestCase):
         self.reject(lambda d: d["tasks"].pop(), "at least 20")
 
 
+class ComputerUseScoreTest(unittest.TestCase):
+    def outcome(self, **fields):
+        base = {
+            "check_passed": False, "steps": 3, "step_budget": 10, "timed_out": False,
+            "model_error": None, "repeated_action_count": 0, "last_tool_error": None,
+        }
+        return {**base, **fields}
+
+    def result(self, name, passed, steps, seconds, failure_class):
+        return {"id": name, "passed": passed, "steps": steps, "seconds": seconds, "failure_class": failure_class}
+
+    def test_class_names_are_fixed(self):
+        self.assertEqual(runner.FAILURE_CLASSES, (
+            "wrong_click", "target_not_visible", "stalled", "model_error",
+            "step_budget_hit", "check_failed", "none"))
+
+    def test_each_class(self):
+        cases = {
+            "none": {"check_passed": True},
+            "model_error": {"model_error": "boom"},
+            "stalled": {"repeated_action_count": 3},
+            "step_budget_hit": {"steps": 10},
+            "target_not_visible": {"last_tool_error": "element not found in perception map"},
+            "wrong_click": {"last_tool_error": "click landed; no state change"},
+            "check_failed": {},
+        }
+        for expected, fields in cases.items():
+            with self.subTest(expected):
+                self.assertEqual(runner.classify(self.outcome(**fields)), expected)
+
+    def test_stalled_triggers(self):
+        self.assertEqual(runner.classify(self.outcome(timed_out=True)), "stalled")
+        self.assertEqual(runner.classify(self.outcome(repeated_action_count=2)), "check_failed")
+        self.assertEqual(runner.classify(self.outcome(repeated_action_count=7)), "stalled")
+
+    def test_not_visible_variants(self):
+        for text in ("unresolved element e12", "Perception map is empty", "no such element"):
+            with self.subTest(text):
+                self.assertEqual(runner.classify(self.outcome(last_tool_error=text)), "target_not_visible")
+
+    def test_precedence(self):
+        everything = self.outcome(
+            model_error="x", timed_out=True, repeated_action_count=5, steps=10,
+            last_tool_error="element not found; no state change")
+        self.assertEqual(runner.classify({**everything, "check_passed": True}), "none")
+        self.assertEqual(runner.classify(everything), "model_error")
+        del everything["model_error"]
+        self.assertEqual(runner.classify(everything), "stalled")
+        everything.update(timed_out=False, repeated_action_count=0)
+        self.assertEqual(runner.classify(everything), "step_budget_hit")
+        everything["steps"] = 2
+        self.assertEqual(runner.classify(everything), "target_not_visible")
+        everything["last_tool_error"] = "no state change"
+        self.assertEqual(runner.classify(everything), "wrong_click")
+        everything["last_tool_error"] = None
+        self.assertEqual(runner.classify(everything), "check_failed")
+
+    def test_summarize_empty(self):
+        summary = runner.summarize([])
+        self.assertEqual(summary["total"], 0)
+        self.assertEqual(summary["passed"], 0)
+        self.assertEqual(summary["success_rate"], 0)
+        self.assertEqual(summary["avg_steps"], 0)
+        self.assertEqual(summary["failure_counts"], dict.fromkeys(runner.FAILURE_CLASSES, 0))
+
+    def test_summarize_all_pass_and_all_fail(self):
+        passing = [self.result("a", True, 2, 1.0, "none"), self.result("b", True, 4, 2.0, "none")]
+        summary = runner.summarize(passing)
+        self.assertEqual((summary["success_rate"], summary["avg_steps"], summary["passed"]), (1.0, 3.0, 2))
+        self.assertEqual(summary["failure_counts"]["none"], 2)
+        failing = [self.result("a", False, 5, 1.0, "stalled"), self.result("b", False, 7, 2.0, "model_error")]
+        summary = runner.summarize(failing)
+        self.assertEqual((summary["success_rate"], summary["avg_steps"], summary["passed"]), (0.0, 6.0, 0))
+        self.assertEqual(summary["failure_counts"]["stalled"], 1)
+        self.assertEqual(summary["failure_counts"]["model_error"], 1)
+
+    def test_summarize_rounding(self):
+        results = [
+            self.result("a", True, 1, 1.0, "none"),
+            self.result("b", False, 1, 1.0, "check_failed"),
+            self.result("c", False, 2, 1.0, "check_failed"),
+        ]
+        summary = runner.summarize(results)
+        self.assertEqual(summary["success_rate"], 0.3333)
+        self.assertEqual(summary["avg_steps"], 1.33)
+        self.assertEqual(summary["failure_counts"]["check_failed"], 2)
+
+    def test_render_table_exact(self):
+        results = [
+            self.result("browser-01", True, 4, 12.34, "none"),
+            self.result("file-02", False, 15, 60.0, "step_budget_hit"),
+        ]
+        expected = (
+            "id          result  steps  seconds  class\n"
+            "browser-01  pass    4      12.3     none\n"
+            "file-02     fail    15     60.0     step_budget_hit\n"
+            "passed 1/2  success_rate 50.0%  avg_steps 9.50\n"
+            "wrong_click: 0\n"
+            "target_not_visible: 0\n"
+            "stalled: 0\n"
+            "model_error: 0\n"
+            "step_budget_hit: 1\n"
+            "check_failed: 0\n"
+            "none: 1\n"
+        )
+        self.assertEqual(runner.render_table(runner.summarize(results), results), expected)
+
+    def test_render_table_empty(self):
+        text = runner.render_table(runner.summarize([]), [])
+        self.assertTrue(text.startswith("id  result  steps  seconds  class\npassed 0/0  success_rate 0.0%  avg_steps 0.00\n"))
+
+
 if __name__ == "__main__":
     unittest.main()

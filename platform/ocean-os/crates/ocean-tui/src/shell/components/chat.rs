@@ -47,8 +47,38 @@ const DRAWER_BODY_ROWS: usize = 40;
 /// Kill-ring depth (⌃U / ⌃K push, ⌃Y yanks the newest).
 const KILL_RING_CAP: usize = 10;
 
-/// Footer hint shown while an agent turn is running.
-const BUSY_FOOTER_HINT: &str = "enter steer · alt+enter queue · esc interrupt";
+/// Footer hint shown while an agent turn is running and the composer is blank
+/// (`Esc` only stops; `Ctrl+Enter` is inert until there is text).
+const BUSY_FOOTER_HINT: &str =
+    "enter steer · alt+enter queue · ctrl+enter interrupt & send · esc stop";
+
+/// Same hint when the composer holds a draft: `Esc` then interrupts and sends
+/// the draft once the turn settles instead of only stopping.
+const BUSY_FOOTER_HINT_DRAFT: &str =
+    "enter steer · alt+enter queue · ctrl+enter/esc interrupt & send";
+
+/// Pick the fullest busy hint whose complete labels fit `width` cells, falling
+/// back to the interrupt shortcuts alone, then to a symbol form, so narrow
+/// panes never clip a shortcut mid-label.
+fn busy_footer_hint(draft: bool, width: usize) -> &'static str {
+    let tiers: [&'static str; 3] = if draft {
+        [
+            BUSY_FOOTER_HINT_DRAFT,
+            "ctrl+enter/esc interrupt & send",
+            "^↵/esc interrupt & send",
+        ]
+    } else {
+        [
+            BUSY_FOOTER_HINT,
+            "ctrl+enter interrupt & send · esc stop",
+            "^↵ interrupt & send · esc stop",
+        ]
+    };
+    tiers
+        .into_iter()
+        .find(|hint| UnicodeWidthStr::width(*hint) <= width)
+        .unwrap_or(tiers[2])
+}
 
 /// How a submit key (`Enter`, `Alt+Enter`, or `Tab`) routes while a turn is
 /// running: plain Enter steers the active turn, while Alt+Enter and Tab append
@@ -106,10 +136,6 @@ enum Turn {
     /// the daemon's `steer_id`. `pending` stays true until the turn reports
     /// the steer delivered.
     Steer {
-        #[allow(
-            dead_code,
-            reason = "read when the turn reports the steer delivered (#1722)"
-        )]
         steer_id: String,
         text: String,
         pending: bool,
@@ -480,7 +506,19 @@ pub struct ChatComponent {
     project_command_submission: Option<u64>,
     accepted_submission_id: Option<u64>,
     accepted_turn_id: Option<AgentTurnId>,
+    /// Turn id observed from the bound session's latest `TurnStarted`, so
+    /// adopted turns (without a local submission) still gate `TurnFinished`
+    /// settlement on the active turn id.
+    observed_turn_id: Option<AgentTurnId>,
     finished_while_awaiting_ack: Vec<(AgentTurnId, AgentTurnStatus)>,
+    /// Monotonic generation advanced whenever a turn settles or the session
+    /// binding resets, so a late `SteerFinished` from a settled turn cannot
+    /// acquire pending styling against a successor turn.
+    steer_turn_generation: u64,
+    /// `steer_id`s whose `SteeringDelivered` event arrived before the
+    /// corresponding `SteerFinished` HTTP response, scoped to the current
+    /// session binding and active turn.
+    early_delivered_steer_ids: VecDeque<String>,
     /// Byte-index cursor position in the composer. `None` means trailing
     /// (at `input.len()`), which is also the Default so `chat_with` and
     /// direct `input = …` writes all self-seat at the end.
@@ -576,6 +614,10 @@ pub struct ChatComponent {
     /// Confirm answers whose `/v1/component/event` POST is in flight:
     /// component id -> the mount sequence that submitted it.
     confirm_in_flight: HashMap<String, u64>,
+    /// Focused button per unresolved confirm: component id -> `true` for
+    /// `[Y]`, `false` for `[N]`. Absent means the default `[Y]` focus; a new
+    /// mount resets it.
+    confirm_focus: HashMap<String, bool>,
     /// Transient microphone UI. The draft and byte cursor remain untouched
     /// behind the meter until generation-tagged text chunks arrive.
     dictation: DictationUi,
@@ -726,7 +768,15 @@ pub(crate) fn sanitize_line(s: &str) -> String {
 /// Project the portable `component_render` contract into a compact terminal
 /// artifact. This is intentionally a pure local projection: the JSON is not
 /// added to model context and no terminal layout data crosses the daemon.
-fn component_lines(kind: &str, props: &serde_json::Value, width: usize) -> Vec<Line<'static>> {
+///
+/// `confirm_focus` is the focused button of an answerable confirm (`true` for
+/// `[Y]`); it is highlighted. `None` renders both buttons plainly.
+fn component_lines(
+    kind: &str,
+    props: &serde_json::Value,
+    width: usize,
+    confirm_focus: Option<bool>,
+) -> Vec<Line<'static>> {
     let title = props
         .get("title")
         .or_else(|| props.get("label"))
@@ -864,18 +914,20 @@ fn component_lines(kind: &str, props: &serde_json::Value, width: usize) -> Vec<L
             for text in body.lines().take(2) {
                 lines.push(row(truncate_to_width(&sanitize_line(text), inner), color));
             }
-            if let Some(confirm_label) = props.get("confirm_label").and_then(|v| v.as_str()) {
-                let cancel_label = props
-                    .get("cancel_label")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("n");
-                lines.push(row(
-                    format!("[Y] {confirm_label}  [N] {cancel_label}"),
-                    theme::FG,
-                ));
-            } else {
-                lines.push(row("[Y] confirm  [N] cancel".into(), theme::FG));
-            }
+            let (yes, no) = match props.get("confirm_label").and_then(|v| v.as_str()) {
+                Some(confirm_label) => {
+                    let cancel_label = props
+                        .get("cancel_label")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("n");
+                    (
+                        format!("[Y] {confirm_label}"),
+                        format!("[N] {cancel_label}"),
+                    )
+                }
+                None => ("[Y] confirm".to_string(), "[N] cancel".to_string()),
+            };
+            lines.push(confirm_buttons_line(&yes, &no, confirm_focus, inner));
         }
         "table" => {
             let columns = props
@@ -1062,6 +1114,33 @@ fn component_lines(kind: &str, props: &serde_json::Value, width: usize) -> Vec<L
     lines
 }
 
+/// One confirm button row: `[Y] …  [N] …`, clipped to `inner` cells, with the
+/// focused button reversed.
+fn confirm_buttons_line(yes: &str, no: &str, focus: Option<bool>, inner: usize) -> Line<'static> {
+    let style = |focused: bool| {
+        let base = Style::default().fg(theme::FG);
+        if focused {
+            base.add_modifier(Modifier::REVERSED)
+        } else {
+            base
+        }
+    };
+    let yes = truncate_to_width(&sanitize_line(yes), inner);
+    let left = inner.saturating_sub(UnicodeWidthStr::width(yes.as_str()));
+    let mut spans = vec![
+        Span::styled("  │ ", Style::default().fg(theme::EDGE)),
+        Span::styled(yes, style(focus == Some(true))),
+    ];
+    if left > 2 {
+        spans.push(Span::styled("  ", Style::default().fg(theme::FG)));
+        spans.push(Span::styled(
+            truncate_to_width(&sanitize_line(no), left - 2),
+            style(focus == Some(false)),
+        ));
+    }
+    Line::from(spans)
+}
+
 /// Transcript projection for components that can own image pixels. Pinned
 /// components intentionally keep the compact `component_lines` projection;
 /// only scrollable transcript galleries reserve graphics rows.
@@ -1070,8 +1149,9 @@ fn component_projection(
     props: &serde_json::Value,
     width: usize,
     image_base: &Path,
+    confirm_focus: Option<bool>,
 ) -> (Vec<Line<'static>>, Vec<LogicalImage>) {
-    let base = component_lines(kind, props, width);
+    let base = component_lines(kind, props, width, confirm_focus);
     if kind != "gallery" {
         return (base, Vec::new());
     }
@@ -2001,6 +2081,7 @@ impl ChatComponent {
     /// strictly after the fence re-establishes any newer active turn.
     pub fn load_history(&mut self, msgs: Vec<crate::shell::sessions::HistoryMsg>) {
         self.reset_session_usage();
+        self.reset_session_steer_state();
         self.turns = msgs
             .into_iter()
             .map(|m| {
@@ -2019,6 +2100,7 @@ impl ChatComponent {
         self.pending_submission_id = None;
         self.accepted_submission_id = None;
         self.accepted_turn_id = None;
+        self.observed_turn_id = None;
         self.finished_while_awaiting_ack.clear();
         self.queued_prompts.clear();
         self.clear_queue_pause();
@@ -2230,6 +2312,7 @@ impl ChatComponent {
         self.next_submission_id = self.next_submission_id.wrapping_add(1);
         let submission_id = self.next_submission_id;
         self.pending_submission_id = Some(submission_id);
+        self.observed_turn_id = None;
         Action::SubmitPrompt {
             submission_id,
             prompt,
@@ -2247,20 +2330,101 @@ impl ChatComponent {
         count
     }
 
-    /// Apply the daemon's answer to a steer of `text`. Returns the status
-    /// line text and, when a fallback lands on an idle chat, the submission
-    /// that runs the text now instead of leaving it stranded in the queue.
+    /// Current turn generation used to correlate async `SteerFinished`
+    /// responses with the turn they were sent for.
+    pub fn steer_turn_generation(&self) -> u64 {
+        self.steer_turn_generation
+    }
+
+    /// Clear steer correlation state when the visible session binding changes
+    /// so early delivery events cannot leak across bindings and superseded
+    /// steers cannot stay pending.
+    pub(crate) fn reset_session_steer_state(&mut self) {
+        self.early_delivered_steer_ids.clear();
+        self.steer_turn_generation = self.steer_turn_generation.wrapping_add(1);
+    }
+
+    /// Mark the pending steer line with `steer_id` delivered. If delivery
+    /// arrives before `SteerFinished` creates its row, retain the id (bounded
+    /// and scoped to the current session binding/turn) so acceptance creates it
+    /// already delivered. Unknown ids never affect existing rows.
+    fn mark_steer_delivered(&mut self, steer_id: &str) {
+        const MAX_EARLY_DELIVERED_STEERS: usize = 64;
+        let mut matched = false;
+        for turn in &mut self.turns {
+            if let Turn::Steer {
+                steer_id: id,
+                pending,
+                ..
+            } = turn
+            {
+                if id == steer_id {
+                    *pending = false;
+                    matched = true;
+                }
+            }
+        }
+        if !matched
+            && !self
+                .early_delivered_steer_ids
+                .iter()
+                .any(|id| id == steer_id)
+        {
+            if self.early_delivered_steer_ids.len() >= MAX_EARLY_DELIVERED_STEERS {
+                self.early_delivered_steer_ids.pop_front();
+            }
+            self.early_delivered_steer_ids
+                .push_back(steer_id.to_owned());
+        }
+    }
+
+    fn take_early_delivered_steer(&mut self, steer_id: &str) -> bool {
+        if let Some(pos) = self
+            .early_delivered_steer_ids
+            .iter()
+            .position(|id| id == steer_id)
+        {
+            self.early_delivered_steer_ids.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Drop the pending styling from every steer line still pending, discard
+    /// early delivery ids from the settled turn, and advance the steer turn
+    /// generation so late responses for this turn cannot mark pending against
+    /// a successor turn.
+    fn settle_pending_steers(&mut self) {
+        for turn in &mut self.turns {
+            if let Turn::Steer { pending, .. } = turn {
+                *pending = false;
+            }
+        }
+        self.early_delivered_steer_ids.clear();
+        self.steer_turn_generation = self.steer_turn_generation.wrapping_add(1);
+    }
+
+    /// Apply the daemon's answer to a steer of `text` sent under
+    /// `turn_generation`. Returns the status line text and, when a fallback
+    /// lands on an idle chat, the submission that runs the text now instead of
+    /// leaving it stranded in the queue.
     pub fn apply_steer_result(
         &mut self,
         text: String,
         result: &Result<String, SteerError>,
+        turn_generation: u64,
     ) -> (String, Option<Action>) {
         match steer_outcome(result) {
             SteerOutcome::Pending { steer_id } => {
+                let already_delivered = self.take_early_delivered_steer(&steer_id);
+                let pending = !already_delivered
+                    && self.busy
+                    && turn_generation == self.steer_turn_generation;
                 self.turns.push(Turn::Steer {
                     steer_id,
                     text,
-                    pending: true,
+                    pending,
                 });
                 self.scroll_back = 0;
                 ("steering sent".into(), None)
@@ -2313,6 +2477,7 @@ impl ChatComponent {
         self.next_submission_id = self.next_submission_id.wrapping_add(1);
         let submission_id = self.next_submission_id;
         self.pending_submission_id = Some(submission_id);
+        self.observed_turn_id = None;
         self.busy = true;
         Some(Action::SubmitPrompt {
             submission_id,
@@ -2673,7 +2838,11 @@ impl ChatComponent {
     }
 
     pub fn turn_finished_resolves_activity(&self, turn_id: AgentTurnId) -> bool {
-        self.pending_submission_id.is_none() || self.accepted_turn_id == Some(turn_id)
+        if self.pending_submission_id.is_some() {
+            self.accepted_turn_id == Some(turn_id)
+        } else {
+            self.observed_turn_id.is_none_or(|active| active == turn_id)
+        }
     }
 
     pub fn acceptance_already_finished(&self, submission_id: u64, turn_id: AgentTurnId) -> bool {
@@ -2682,6 +2851,16 @@ impl ChatComponent {
                 .finished_while_awaiting_ack
                 .iter()
                 .any(|(finished_id, _)| *finished_id == turn_id)
+    }
+
+    pub fn has_newer_active_observed_turn(&self, turn_id: AgentTurnId) -> bool {
+        self.observed_turn_id.is_some_and(|observed| {
+            observed != turn_id
+                && !self
+                    .finished_while_awaiting_ack
+                    .iter()
+                    .any(|(finished_id, _)| *finished_id == observed)
+        })
     }
 
     #[cfg(test)]
@@ -2972,6 +3151,7 @@ impl ChatComponent {
             self.next_submission_id = self.next_submission_id.wrapping_add(1);
             let submission_id = self.next_submission_id;
             self.pending_submission_id = Some(submission_id);
+            self.observed_turn_id = None;
             self.project_command_submission = Some(submission_id);
             return Some(Action::SubmitProjectCommand {
                 submission_id,
@@ -3181,11 +3361,13 @@ impl ChatComponent {
     fn forget_confirm(&mut self, component_id: &str) {
         self.confirm_mounts.remove(component_id);
         self.confirm_in_flight.remove(component_id);
+        self.confirm_focus.remove(component_id);
     }
 
     fn clear_confirm_tracking(&mut self) {
         self.confirm_mounts.clear();
         self.confirm_in_flight.clear();
+        self.confirm_focus.clear();
     }
 
     /// Drop confirm tracking for ids no longer shown inline or pinned.
@@ -3201,6 +3383,29 @@ impl ChatComponent {
             .collect();
         self.confirm_mounts.retain(|id, _| live.contains(id));
         self.confirm_in_flight.retain(|id, _| live.contains(id));
+        self.confirm_focus.retain(|id, _| live.contains(id));
+    }
+
+    /// The confirm that answer keys target and its focused button (`true`
+    /// for `[Y]`), for highlighting.
+    fn focused_confirm(&self) -> Option<(String, bool)> {
+        let id = self.newest_pending_confirm()?;
+        let focus = self.confirm_focus.get(&id).copied().unwrap_or(true);
+        Some((id, focus))
+    }
+
+    /// Mark a confirm answer in flight for its current mount and ask App to
+    /// post it. The card settles only on `ComponentConfirmResult` `Ok`.
+    fn submit_confirm(&mut self, component_id: String, confirmed: bool) -> Action {
+        let seq = match self.confirm_mounts.get(&component_id) {
+            Some(seq) => *seq,
+            None => self.stamp_confirm(&component_id),
+        };
+        self.confirm_in_flight.insert(component_id.clone(), seq);
+        Action::ComponentConfirm {
+            component_id,
+            confirmed,
+        }
     }
 
     /// The newest unresolved confirm across the transcript and the pinned
@@ -3243,6 +3448,7 @@ impl ChatComponent {
 
     fn clear_for_new_session(&mut self) {
         self.reset_session_usage();
+        self.reset_session_steer_state();
         self.turns.clear();
         self.md.clear();
         self.clear_tool_ui_state();
@@ -3258,6 +3464,7 @@ impl ChatComponent {
         self.pending_submission_id = None;
         self.accepted_submission_id = None;
         self.accepted_turn_id = None;
+        self.observed_turn_id = None;
         self.finished_while_awaiting_ack.clear();
     }
 
@@ -3265,6 +3472,19 @@ impl ChatComponent {
     #[cfg(test)]
     pub(crate) fn last_reply_for_test(&self) -> Option<String> {
         self.last_reply()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn steer_pending_flags_for_test(&self) -> Vec<(String, bool)> {
+        self.turns
+            .iter()
+            .filter_map(|turn| match turn {
+                Turn::Steer {
+                    steer_id, pending, ..
+                } => Some((steer_id.clone(), *pending)),
+                _ => None,
+            })
+            .collect()
     }
 
     fn last_reply(&self) -> Option<String> {
@@ -3726,15 +3946,27 @@ impl Component for ChatComponent {
                     if self.confirm_in_flight.contains_key(&component_id) {
                         return None;
                     }
-                    let seq = match self.confirm_mounts.get(&component_id) {
-                        Some(seq) => *seq,
-                        None => self.stamp_confirm(&component_id),
-                    };
-                    self.confirm_in_flight.insert(component_id.clone(), seq);
-                    return Some(Action::ComponentConfirm {
-                        component_id,
-                        confirmed,
-                    });
+                    return Some(self.submit_confirm(component_id, confirmed));
+                }
+            }
+        }
+        // Confirm buttons: with an idle, empty composer, unmodified ←/→ move
+        // focus between [Y] and [N] on the newest unresolved confirm and Enter
+        // submits the focused choice through the same in-flight path. Once
+        // the card is answered or while its POST is in flight these keys keep
+        // their normal meaning.
+        if key.modifiers.is_empty()
+            && matches!(key.code, KeyCode::Left | KeyCode::Right | KeyCode::Enter)
+            && self.input.is_empty()
+            && !self.dictation.replaces_composer()
+        {
+            if let Some((component_id, focus)) = self.focused_confirm() {
+                if !self.confirm_in_flight.contains_key(&component_id) {
+                    if key.code == KeyCode::Enter {
+                        return Some(self.submit_confirm(component_id, focus));
+                    }
+                    self.confirm_focus.insert(component_id, !focus);
+                    return None;
                 }
             }
         }
@@ -4091,6 +4323,7 @@ impl Component for ChatComponent {
                 self.next_submission_id = self.next_submission_id.wrapping_add(1);
                 let submission_id = self.next_submission_id;
                 self.pending_submission_id = Some(submission_id);
+                self.observed_turn_id = None;
                 Some(Action::SubmitPrompt {
                     submission_id,
                     prompt: text,
@@ -4375,6 +4608,8 @@ impl Component for ChatComponent {
             self.project_command_submission = None;
             self.busy = busy;
             if !busy {
+                self.observed_turn_id = None;
+                self.settle_pending_steers();
                 // Definite refusal leaves no turn to settle a pre-ACK stop.
                 // A separately pending model save still owns its barrier.
                 self.clear_non_model_queue_pause();
@@ -4400,6 +4635,8 @@ impl Component for ChatComponent {
             if !self.rollback_optimistic_user(*submission_id, prompt) {
                 return None;
             }
+            self.observed_turn_id = None;
+            self.settle_pending_steers();
             self.busy = false;
             // Definite pre-execution rejection is not a failed turn. A pre-ACK
             // stop/uncertainty owner is moot because no request exists, but an
@@ -4478,11 +4715,17 @@ impl Component for ChatComponent {
                     .finished_while_awaiting_ack
                     .iter()
                     .find_map(|(finished_id, status)| (finished_id == turn_id).then_some(*status));
+                let newer_observed_active =
+                    finished_before_ack.is_some() && self.has_newer_active_observed_turn(*turn_id);
                 if finished_before_ack.is_some() {
                     self.pending_submission_id = None;
                     self.accepted_submission_id = None;
                     self.accepted_turn_id = None;
-                    self.busy = false;
+                    if !newer_observed_active {
+                        self.observed_turn_id = None;
+                        self.settle_pending_steers();
+                        self.busy = false;
+                    }
                 } else {
                     // Keep the tag through the matching TurnFinished so an
                     // already-queued resume probe cannot replace this admitted
@@ -4491,7 +4734,7 @@ impl Component for ChatComponent {
                     self.accepted_turn_id = Some(*turn_id);
                 }
                 self.finished_while_awaiting_ack.clear();
-                if let Some(status) = finished_before_ack {
+                if let Some(status) = finished_before_ack.filter(|_| !newer_observed_active) {
                     if let Some(next) = self.submit_next_queued_prompt() {
                         return Some(next);
                     }
@@ -4586,7 +4829,10 @@ impl Component for ChatComponent {
         }
         if let Action::AgentEvent(evt) = action {
             match evt.as_ref() {
-                AgentTurnEvent::TurnStarted { model, .. } => {
+                AgentTurnEvent::SteeringDelivered { steer_id, .. } => {
+                    self.mark_steer_delivered(steer_id);
+                }
+                AgentTurnEvent::TurnStarted { turn_id, model, .. } => {
                     // A fresh turn invalidates the previous throughput reading.
                     self.last_tok_per_s = None;
                     self.last_provider_footprint = None;
@@ -4595,6 +4841,12 @@ impl Component for ChatComponent {
                     if let Some(m) = model {
                         self.model = Some(m.clone());
                     }
+                    if self.observed_turn_id.is_some_and(|prev| prev != *turn_id)
+                        || self.accepted_turn_id.is_some_and(|prev| prev != *turn_id)
+                    {
+                        self.settle_pending_steers();
+                    }
+                    self.observed_turn_id = Some(*turn_id);
                     self.busy = true;
                 }
                 // Failover honesty (OCEAN-275): the daemon rerouted this turn to
@@ -4713,6 +4965,7 @@ impl Component for ChatComponent {
                         // A new mount must not be settled by the previous
                         // mount's answer.
                         self.confirm_in_flight.remove(component_id);
+                        self.confirm_focus.remove(component_id);
                         self.stamp_confirm(component_id);
                     } else {
                         self.forget_confirm(component_id);
@@ -4741,6 +4994,7 @@ impl Component for ChatComponent {
                     // outlive it and imply the next turn is struggling too.
                     self.retry_status = None;
                     let matches_accepted_submission = self.accepted_turn_id == Some(*turn_id);
+                    let authoritative_finish = self.turn_finished_resolves_activity(*turn_id);
                     if matches_accepted_submission {
                         self.pending_submission_id = None;
                         self.accepted_submission_id = None;
@@ -4753,7 +5007,11 @@ impl Component for ChatComponent {
                             self.finished_while_awaiting_ack.remove(0);
                         }
                     }
-                    if self.pending_submission_id.is_none() || matches_accepted_submission {
+                    if authoritative_finish {
+                        self.observed_turn_id = None;
+                        // A steer the turn never reported delivered must not stay
+                        // pending after the turn ends.
+                        self.settle_pending_steers();
                         self.busy = false;
                     }
                     self.last_tok_per_s = *tokens_per_second;
@@ -4897,10 +5155,28 @@ impl Component for ChatComponent {
         let body = panel::draw(frame, transcript_area, "", None, self.focused);
 
         // ── pinned component (between transcript and composer) ───────────────
-        if let Some(Turn::Component { kind, props, .. }) = &self.pinned {
+        let focused_confirm = self.focused_confirm();
+        let confirm_focus_of = |id: &str, kind: &str, resolved: &Option<bool>| {
+            focused_confirm
+                .as_ref()
+                .filter(|(fid, _)| fid == id && kind == "confirm" && resolved.is_none())
+                .map(|(_, focus)| *focus)
+        };
+        if let Some(Turn::Component {
+            id,
+            kind,
+            props,
+            resolved,
+        }) = &self.pinned
+        {
             if pinned_lines > 0 {
                 let pinned_area = chunks[1];
-                let pinned_rows = component_lines(kind, props, pinned_area.width as usize);
+                let pinned_rows = component_lines(
+                    kind,
+                    props,
+                    pinned_area.width as usize,
+                    confirm_focus_of(id, kind, resolved),
+                );
                 let max_rows = (pinned_lines as usize).saturating_sub(1).max(1);
                 let trimmed: Vec<Line> = if pinned_rows.len() > max_rows {
                     let mut t = pinned_rows[..max_rows].to_vec();
@@ -5095,10 +5371,10 @@ impl Component for ChatComponent {
                     lines.extend(block_lines);
                 }
                 Turn::Component {
+                    id,
                     kind,
                     props,
                     resolved,
-                    ..
                 } => {
                     if kind == "confirm" && resolved.is_some() {
                         let confirmed = resolved.unwrap_or(false);
@@ -5137,8 +5413,13 @@ impl Component for ChatComponent {
                             Style::default().fg(theme::EDGE),
                         )));
                     } else {
-                        let (component_lines, mut component_images) =
-                            component_projection(kind, props, body.width as usize, image_base);
+                        let (component_lines, mut component_images) = component_projection(
+                            kind,
+                            props,
+                            body.width as usize,
+                            image_base,
+                            confirm_focus_of(id, kind, resolved),
+                        );
                         let line_base = lines.len();
                         for image in &mut component_images {
                             image.line += line_base;
@@ -5581,9 +5862,19 @@ impl Component for ChatComponent {
             body.width.saturating_sub(2),
         );
         frame.render_widget(para.scroll((scroll, 0)), body);
-        // Idle footer stays blank; while a turn is running, surface the busy
-        // steer/queue/interrupt key hint.
-        let footer = if self.busy { BUSY_FOOTER_HINT } else { "" };
+        // Idle and idle-scrolled footers stay blank; only while a turn is
+        // running does the footer carry the plain steer/queue/interrupt-and-send
+        // key hint (no counters or activity copy; that is the status row's job).
+        // The hint is withheld while an overlay or dictation owns the keys, since
+        // `Ctrl+Enter` / `Esc` then act on that control instead.
+        let footer = if self.busy && !self.overlay_active() && !self.dictation_blocks_input() {
+            busy_footer_hint(
+                !self.input.trim().is_empty(),
+                usize::from(transcript_area.width.saturating_sub(2)),
+            )
+        } else {
+            ""
+        };
         panel::footer(frame, transcript_area, footer);
 
         if self.dictation.replaces_composer() {
@@ -6050,6 +6341,7 @@ mod tests {
             "chart",
             &json!({ "title": "load\ttrend", "series": [{"value": 1}, {"value": 4}] }),
             40,
+            None,
         );
         assert!(lines.len() >= 3);
         assert!(lines.iter().any(|line| line.to_string().contains('█')));
@@ -6059,6 +6351,7 @@ mod tests {
             "gallery",
             &json!({ "title": "x\u{1b}[31m", "images": [{"caption": "a\tb", "src": "x\r.png"}] }),
             30,
+            None,
         );
         assert!(hostile.iter().all(|line| {
             let text = line.to_string();
@@ -7764,9 +8057,14 @@ mod tests {
         chat.busy = true;
         let busy = render_chat_to_string(&mut chat, 80, 12);
         assert!(
-            !busy.contains("streaming"),
+            busy.contains("ctrl+enter interrupt & send"),
+            "busy footer shows the interrupt-and-send hint, got: {busy:?}"
+        );
+        assert!(
+            !busy.contains("streaming") && !busy.contains("lines back"),
             "activity belongs to the bottom status row, not the chat footer"
         );
+        chat.busy = false;
         // Detached from the live tail: still blank — no scroll counter either.
         for i in 0..30 {
             chat.turns.push(Turn::User(format!("turn {i}")));
@@ -9025,7 +9323,9 @@ mod tests {
             ..Default::default()
         };
         chat.turns.push(Turn::User("root".into()));
-        let (status, submit) = chat.apply_steer_result("focus on tests".into(), &Ok("st-7".into()));
+        let gen = chat.steer_turn_generation();
+        let (status, submit) =
+            chat.apply_steer_result("focus on tests".into(), &Ok("st-7".into()), gen);
         assert_eq!(status, "steering sent");
         assert!(submit.is_none());
         assert!(chat.queued_prompts.is_empty());
@@ -9041,6 +9341,239 @@ mod tests {
         );
     }
 
+    fn steering_delivered(steer_id: &str) -> Action {
+        Action::AgentEvent(Box::new(AgentTurnEvent::SteeringDelivered {
+            session_id: AgentSessionId(Uuid::nil()),
+            turn_id: AgentTurnId(Uuid::nil()),
+            steer_id: steer_id.into(),
+            text: "focus on tests".into(),
+        }))
+    }
+
+    #[test]
+    fn steering_delivered_flips_matching_pending_line_and_ignores_unknown_ids() {
+        let mut chat = ChatComponent {
+            busy: true,
+            ..Default::default()
+        };
+        let gen = chat.steer_turn_generation();
+        chat.apply_steer_result("one".into(), &Ok("st-1".into()), gen);
+        chat.apply_steer_result("two".into(), &Ok("st-2".into()), gen);
+
+        chat.update(&steering_delivered("st-unknown"));
+        assert_eq!(
+            chat.steer_pending_flags_for_test(),
+            vec![("st-1".into(), true), ("st-2".into(), true)]
+        );
+
+        chat.update(&steering_delivered("st-2"));
+        assert_eq!(
+            chat.steer_pending_flags_for_test(),
+            vec![("st-1".into(), true), ("st-2".into(), false)]
+        );
+        let rendered = render_chat_to_string(&mut chat, 80, 12);
+        assert!(
+            rendered.contains("steering: one  · pending"),
+            "got: {rendered:?}"
+        );
+        assert!(rendered.contains("steering: two"), "got: {rendered:?}");
+        assert!(
+            !rendered.contains("steering: two  · pending"),
+            "got: {rendered:?}"
+        );
+    }
+
+    #[test]
+    fn steering_delivered_turn_end_settles_still_pending_steers() {
+        let mut chat = ChatComponent {
+            busy: true,
+            ..Default::default()
+        };
+        let gen = chat.steer_turn_generation();
+        chat.apply_steer_result("one".into(), &Ok("st-1".into()), gen);
+        chat.update(&turn_finished(AgentTurnStatus::Completed, None));
+        assert_eq!(
+            chat.steer_pending_flags_for_test(),
+            vec![("st-1".into(), false)]
+        );
+        let rendered = render_chat_to_string(&mut chat, 80, 12);
+        assert!(rendered.contains("steering: one"), "got: {rendered:?}");
+        assert!(
+            !rendered.contains("steering: one  · pending"),
+            "got: {rendered:?}"
+        );
+    }
+
+    #[test]
+    fn steering_delivered_before_acceptance_reconciles_to_delivered() {
+        let mut chat = ChatComponent {
+            busy: true,
+            ..Default::default()
+        };
+        let gen = chat.steer_turn_generation();
+        // Delivery event reaches chat before the steer HTTP response.
+        chat.update(&steering_delivered("st-early"));
+        chat.apply_steer_result("early steer".into(), &Ok("st-early".into()), gen);
+        assert_eq!(
+            chat.steer_pending_flags_for_test(),
+            vec![("st-early".into(), false)]
+        );
+
+        // Resetting session steer state drops buffered early ids so a new
+        // binding cannot inherit them.
+        chat.update(&steering_delivered("st-reused"));
+        chat.reset_session_steer_state();
+        let next_gen = chat.steer_turn_generation();
+        chat.apply_steer_result(
+            "new binding steer".into(),
+            &Ok("st-reused".into()),
+            next_gen,
+        );
+        assert_eq!(
+            chat.steer_pending_flags_for_test(),
+            vec![("st-early".into(), false), ("st-reused".into(), true)]
+        );
+    }
+
+    #[test]
+    fn steering_delivered_gates_settlement_on_authoritative_finish_and_finish_before_ack() {
+        // Accepted submission: an unrelated late TurnFinished keeps the turn
+        // busy and leaves pending steers intact; the matching finish settles them.
+        let mut chat = ChatComponent::default();
+        chat.seed_pending_submission_for_test(1);
+        let current_turn = AgentTurnId::new_v4();
+        let stale_turn = AgentTurnId::new_v4();
+        chat.update(&Action::TurnAccepted {
+            submission_id: 1,
+            turn_id: current_turn,
+        });
+        let gen = chat.steer_turn_generation();
+        chat.apply_steer_result("stay pending".into(), &Ok("st-1".into()), gen);
+
+        chat.update(&turn_finished_for(
+            stale_turn,
+            AgentTurnStatus::Completed,
+            None,
+        ));
+        assert!(chat.busy);
+        assert_eq!(
+            chat.steer_pending_flags_for_test(),
+            vec![("st-1".into(), true)]
+        );
+
+        chat.update(&turn_finished_for(
+            current_turn,
+            AgentTurnStatus::Completed,
+            None,
+        ));
+        assert!(!chat.busy);
+        assert_eq!(
+            chat.steer_pending_flags_for_test(),
+            vec![("st-1".into(), false)]
+        );
+
+        // Finish-before-ACK: TurnFinished arrives while awaiting TurnAccepted.
+        // Steers stay pending until matching TurnAccepted confirms completion.
+        let mut pre_ack = ChatComponent::default();
+        pre_ack.seed_pending_submission_for_test(2);
+        let fast_turn = AgentTurnId::new_v4();
+        let pre_ack_gen = pre_ack.steer_turn_generation();
+        pre_ack.apply_steer_result("pre-ack steer".into(), &Ok("st-2".into()), pre_ack_gen);
+        pre_ack.update(&turn_finished_for(
+            fast_turn,
+            AgentTurnStatus::Completed,
+            None,
+        ));
+        assert!(pre_ack.busy);
+        assert_eq!(
+            pre_ack.steer_pending_flags_for_test(),
+            vec![("st-2".into(), true)]
+        );
+        pre_ack.update(&Action::TurnAccepted {
+            submission_id: 2,
+            turn_id: fast_turn,
+        });
+        assert!(!pre_ack.busy);
+        assert_eq!(
+            pre_ack.steer_pending_flags_for_test(),
+            vec![("st-2".into(), false)]
+        );
+    }
+
+    #[test]
+    fn steering_delivered_late_acceptance_after_successor_turn_stays_non_pending() {
+        let mut chat = ChatComponent::default();
+        chat.seed_pending_submission_for_test(1);
+        let first_turn = AgentTurnId::new_v4();
+        chat.update(&Action::TurnAccepted {
+            submission_id: 1,
+            turn_id: first_turn,
+        });
+        chat.seed_queued_prompt_for_test("follow-up");
+        let first_gen = chat.steer_turn_generation();
+
+        // Turn 1 finishes and immediately starts the queued follow-up turn.
+        let next = chat.update(&turn_finished_for(
+            first_turn,
+            AgentTurnStatus::Completed,
+            None,
+        ));
+        assert!(matches!(
+            next,
+            Some(Action::SubmitPrompt { prompt, .. }) if prompt == "follow-up"
+        ));
+        assert!(chat.busy);
+
+        // Late steer HTTP response from Turn 1 must not appear pending against Turn 2.
+        chat.apply_steer_result("from turn 1".into(), &Ok("st-old".into()), first_gen);
+        // A steer sent during Turn 2 gets the new generation and starts pending.
+        let second_gen = chat.steer_turn_generation();
+        chat.apply_steer_result("from turn 2".into(), &Ok("st-new".into()), second_gen);
+        assert_eq!(
+            chat.steer_pending_flags_for_test(),
+            vec![("st-old".into(), false), ("st-new".into(), true)]
+        );
+    }
+
+    #[test]
+    fn steering_delivered_adopted_turn_ignores_late_unrelated_turn_finished() {
+        let mut chat = ChatComponent::default();
+        let observed_turn = AgentTurnId::new_v4();
+        let stale_turn = AgentTurnId::new_v4();
+        // Observed turn from another client: no local pending_submission_id.
+        chat.update(&Action::AgentEvent(Box::new(AgentTurnEvent::TurnStarted {
+            session_id: AgentSessionId(Uuid::nil()),
+            turn_id: observed_turn,
+            model: None,
+        })));
+        let gen = chat.steer_turn_generation();
+        chat.apply_steer_result("adopted steer".into(), &Ok("st-1".into()), gen);
+
+        chat.update(&turn_finished_for(
+            stale_turn,
+            AgentTurnStatus::Completed,
+            None,
+        ));
+        assert!(chat.busy);
+        assert_eq!(chat.steer_turn_generation(), gen);
+        assert_eq!(
+            chat.steer_pending_flags_for_test(),
+            vec![("st-1".into(), true)]
+        );
+
+        chat.update(&turn_finished_for(
+            observed_turn,
+            AgentTurnStatus::Completed,
+            None,
+        ));
+        assert!(!chat.busy);
+        assert_ne!(chat.steer_turn_generation(), gen);
+        assert_eq!(
+            chat.steer_pending_flags_for_test(),
+            vec![("st-1".into(), false)]
+        );
+    }
+
     #[test]
     fn steer_fallback_queues_behind_a_busy_turn_and_runs_now_when_idle() {
         for err in [
@@ -9053,7 +9586,8 @@ mod tests {
                 busy: true,
                 ..Default::default()
             };
-            let (status, submit) = busy.apply_steer_result("focus".into(), &Err(err));
+            let gen = busy.steer_turn_generation();
+            let (status, submit) = busy.apply_steer_result("focus".into(), &Err(err), gen);
             assert_eq!(status, "steer unavailable · queued for after the turn");
             assert!(submit.is_none());
             assert_eq!(
@@ -9073,8 +9607,9 @@ mod tests {
         // The turn finished before the daemon answered: run the text now
         // instead of stranding it in a queue nothing will drain.
         let mut idle = ChatComponent::default();
+        let gen = idle.steer_turn_generation();
         let (status, submit) =
-            idle.apply_steer_result("focus".into(), &Err(SteerError::NoActiveTurn));
+            idle.apply_steer_result("focus".into(), &Err(SteerError::NoActiveTurn), gen);
         assert_eq!(status, "steer unavailable · sent as the next turn");
         assert!(matches!(
             submit,
@@ -9090,8 +9625,9 @@ mod tests {
             busy: true,
             ..Default::default()
         };
+        let gen = chat.steer_turn_generation();
         let (status, submit) =
-            chat.apply_steer_result("too much".into(), &Err(SteerError::TooLong));
+            chat.apply_steer_result("too much".into(), &Err(SteerError::TooLong), gen);
         assert_eq!(
             status,
             "steer too long for the daemon · kept in the composer"
@@ -9104,7 +9640,9 @@ mod tests {
             input: "new draft".into(),
             ..Default::default()
         };
-        let (status, _) = drafted.apply_steer_result("refused".into(), &Err(SteerError::Rejected));
+        let gen = drafted.steer_turn_generation();
+        let (status, _) =
+            drafted.apply_steer_result("refused".into(), &Err(SteerError::Rejected), gen);
         assert_eq!(status, "daemon rejected the steer · kept in the composer");
         assert_eq!(drafted.input, "refused\nnew draft");
         assert!(drafted.queued_prompts.is_empty());
@@ -9127,9 +9665,78 @@ mod tests {
         chat.busy = true;
         let busy = render_chat_to_string(&mut chat, 80, 12);
         assert!(
-            busy.contains("enter steer · alt+enter queue · esc interrupt"),
+            busy.contains(BUSY_FOOTER_HINT),
             "busy footer must show exact hint, got: {busy:?}"
         );
+        assert!(
+            busy.contains("ctrl+enter interrupt & send · esc stop"),
+            "busy footer lists the interrupt-and-send shortcut, got: {busy:?}"
+        );
+        chat.busy = false;
+        let cleared = render_chat_to_string(&mut chat, 80, 12);
+        assert!(
+            !cleared.contains("interrupt & send"),
+            "footer returns to blank when busy clears, got: {cleared:?}"
+        );
+    }
+
+    #[test]
+    fn busy_footer_hint_hidden_while_overlay_or_dictation_owns_keys() {
+        let mut chat = ChatComponent::default();
+        chat.turns.push(Turn::User("hi".into()));
+        chat.busy = true;
+
+        chat.input = "/".into();
+        assert!(chat.overlay_active(), "bare `/` opens the command palette");
+        let palette = render_chat_to_string(&mut chat, 80, 20);
+        assert!(
+            !palette.contains("interrupt & send"),
+            "palette owns Ctrl+Enter/Esc, got: {palette:?}"
+        );
+
+        chat.input.clear();
+        chat.dictation.phase = DictationPhase::Recording;
+        let dictating = render_chat_to_string(&mut chat, 80, 20);
+        assert!(
+            !dictating.contains("interrupt & send"),
+            "dictation owns Esc, got: {dictating:?}"
+        );
+
+        chat.dictation.phase = DictationPhase::Idle;
+        let normal = render_chat_to_string(&mut chat, 80, 20);
+        assert!(normal.contains("interrupt & send"), "got: {normal:?}");
+    }
+
+    #[test]
+    fn busy_footer_distinguishes_esc_stop_from_send_and_fits_narrow_panes() {
+        let mut chat = ChatComponent::default();
+        chat.turns.push(Turn::User("hi".into()));
+        chat.busy = true;
+
+        let blank = render_chat_to_string(&mut chat, 80, 12);
+        assert!(
+            blank.contains("esc stop"),
+            "blank composer stops: {blank:?}"
+        );
+
+        chat.input = "draft".into();
+        let draft = render_chat_to_string(&mut chat, 80, 12);
+        assert!(
+            draft.contains(BUSY_FOOTER_HINT_DRAFT) && !draft.contains("esc stop"),
+            "draft composer: esc sends, got: {draft:?}"
+        );
+
+        for (input, full) in [
+            ("", "ctrl+enter interrupt & send · esc stop"),
+            ("draft", "ctrl+enter/esc interrupt & send"),
+        ] {
+            chat.input = input.into();
+            let narrow = render_chat_to_string(&mut chat, 60, 12);
+            assert!(
+                narrow.contains(full),
+                "60-col pane keeps whole shortcut labels, got: {narrow:?}"
+            );
+        }
     }
 
     #[test]
@@ -10522,5 +11129,112 @@ mod tests {
 
         let retry = chat.handle_key(key(KeyCode::Char('n')));
         assert!(is_confirm(&retry, "c1", false), "{retry:?}");
+    }
+
+    // ── confirm button focus (#1732) ────────────────────────────────────────
+
+    fn is_any_confirm(action: &Option<Action>) -> bool {
+        matches!(action, Some(Action::ComponentConfirm { .. }))
+    }
+
+    #[test]
+    fn confirm_enter_submits_default_confirm_focus_once() {
+        let mut chat = ChatComponent::default();
+        chat.update(&confirm_render("c1", "ship it", false));
+        assert_eq!(chat.focused_confirm(), Some(("c1".to_string(), true)));
+
+        let enter = chat.handle_key(key(KeyCode::Enter));
+        assert!(is_confirm(&enter, "c1", true), "{enter:?}");
+        assert_eq!(confirm_state(&chat, "c1"), None);
+
+        // In flight: focus keys and Enter no longer drive the card.
+        assert!(!is_any_confirm(&chat.handle_key(key(KeyCode::Enter))));
+        assert!(chat.handle_key(key(KeyCode::Right)).is_none());
+        assert_eq!(chat.focused_confirm(), Some(("c1".to_string(), true)));
+    }
+
+    #[test]
+    fn confirm_left_right_toggle_focus_and_enter_submits_it() {
+        let mut chat = ChatComponent::default();
+        chat.update(&confirm_render("c1", "ship it", false));
+        assert!(chat.handle_key(key(KeyCode::Right)).is_none());
+        assert_eq!(chat.focused_confirm(), Some(("c1".to_string(), false)));
+        let decline = chat.handle_key(key(KeyCode::Enter));
+        assert!(is_confirm(&decline, "c1", false), "{decline:?}");
+
+        // A failed post leaves the card answerable with its focus kept.
+        chat.update(&confirm_result("c1", false, Err("HTTP 500".into())));
+        assert_eq!(chat.focused_confirm(), Some(("c1".to_string(), false)));
+        assert!(chat.handle_key(key(KeyCode::Left)).is_none());
+        let confirm = chat.handle_key(key(KeyCode::Enter));
+        assert!(is_confirm(&confirm, "c1", true), "{confirm:?}");
+
+        // Left alone also moves focus off the default button.
+        let mut chat = ChatComponent::default();
+        chat.update(&confirm_render("c2", "drop it", true));
+        assert!(chat.handle_key(key(KeyCode::Left)).is_none());
+        let pinned = chat.handle_key(key(KeyCode::Enter));
+        assert!(is_confirm(&pinned, "c2", false), "{pinned:?}");
+    }
+
+    #[test]
+    fn confirm_focus_highlights_only_the_focused_button() {
+        let props = json!({ "body": "ship it", "confirm_label": "ship", "cancel_label": "hold" });
+        let button_style = |focus: Option<bool>, label: &str| {
+            component_lines("confirm", &props, 60, focus)
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .find(|span| span.content.contains(label))
+                .map(|span| span.style.add_modifier.contains(Modifier::REVERSED))
+                .expect("button span")
+        };
+        assert!(button_style(Some(true), "[Y] ship"));
+        assert!(!button_style(Some(true), "[N] hold"));
+        assert!(!button_style(Some(false), "[Y] ship"));
+        assert!(button_style(Some(false), "[N] hold"));
+        assert!(!button_style(None, "[Y] ship"));
+        assert!(!button_style(None, "[N] hold"));
+
+        let row = component_lines("confirm", &props, 60, Some(true))
+            .into_iter()
+            .find(|line| line.to_string().contains("[Y]"))
+            .expect("button row");
+        assert_eq!(row.to_string(), "  │ [Y] ship  [N] hold");
+
+        // A re-render resets focus to the default button.
+        let mut chat = ChatComponent::default();
+        chat.update(&confirm_render("c1", "first", false));
+        chat.handle_key(key(KeyCode::Right));
+        chat.update(&confirm_render("c1", "second", false));
+        assert_eq!(chat.focused_confirm(), Some(("c1".to_string(), true)));
+    }
+
+    #[test]
+    fn confirm_answered_releases_left_right_enter() {
+        let mut chat = ChatComponent::default();
+        chat.update(&confirm_render("c1", "ship it", false));
+        let enter = chat.handle_key(key(KeyCode::Enter));
+        assert!(is_confirm(&enter, "c1", true), "{enter:?}");
+        chat.update(&confirm_result("c1", true, Ok(())));
+        assert_eq!(confirm_state(&chat, "c1"), Some(true));
+        assert_eq!(chat.focused_confirm(), None);
+
+        for code in [KeyCode::Left, KeyCode::Right, KeyCode::Enter] {
+            assert!(!is_any_confirm(&chat.handle_key(key(code))), "{code:?}");
+        }
+        assert_eq!(confirm_state(&chat, "c1"), Some(true));
+    }
+
+    #[test]
+    fn confirm_keys_keep_composer_behavior_when_draft_is_present() {
+        let mut chat = ChatComponent::default();
+        chat.update(&confirm_render("c1", "ship it", false));
+        chat.input = "hello".into();
+
+        assert!(chat.handle_key(key(KeyCode::Left)).is_none());
+        assert_eq!(chat.cursor, Some(4));
+        assert_eq!(chat.focused_confirm(), Some(("c1".to_string(), true)));
+        assert!(!is_any_confirm(&chat.handle_key(key(KeyCode::Enter))));
+        assert_eq!(confirm_state(&chat, "c1"), None);
     }
 }
