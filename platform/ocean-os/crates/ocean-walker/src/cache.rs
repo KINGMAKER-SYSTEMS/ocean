@@ -669,6 +669,104 @@ mod tests {
         }
     }
 
+    #[test]
+    fn parallel_for_each_init_serial_path_uses_one_state_in_order() {
+        let items: Vec<usize> = (0..super::PARALLEL_MIN_FILES - 1).collect();
+        let init_calls = AtomicUsize::new(0);
+        let visits = Arc::new(super::Mutex::new(Vec::<usize>::new()));
+        let recorder = Arc::clone(&visits);
+        let result: Result<(), String> = super::parallel_for_each_init(
+            &items,
+            || {
+                init_calls.fetch_add(1, Ordering::Relaxed);
+                Arc::clone(&recorder)
+            },
+            |state, item| {
+                state.lock().push(*item);
+                Ok(())
+            },
+        );
+        result.expect("serial path should visit every item");
+        assert_eq!(init_calls.load(Ordering::Relaxed), 1);
+        let recorded = visits.lock().clone();
+        assert_eq!(
+            recorded, items,
+            "serial path should thread one state through every item in order"
+        );
+    }
+
+    #[test]
+    fn parallel_for_each_init_serial_path_stops_at_first_error() {
+        let items: Vec<usize> = (0..8).collect();
+        let visits = Arc::new(super::Mutex::new(Vec::<usize>::new()));
+        let recorder = Arc::clone(&visits);
+        let result: Result<(), String> = super::parallel_for_each_init(
+            &items,
+            || Arc::clone(&recorder),
+            |state, item| {
+                state.lock().push(*item);
+                if *item == 2 {
+                    Err("stop at 2".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(result, Err("stop at 2".to_string()));
+        let recorded = visits.lock().clone();
+        assert_eq!(
+            recorded,
+            vec![0, 1, 2],
+            "serial path should not visit items after the first error"
+        );
+    }
+
+    #[test]
+    fn parallel_for_each_init_visits_every_item_exactly_once() {
+        // At and above the threshold the walk runs on the pool when
+        // `walk_workers() > 1` and serially otherwise; every item is visited
+        // exactly once either way.
+        for len in [super::PARALLEL_MIN_FILES, super::PARALLEL_MIN_FILES + 7] {
+            let items: Vec<usize> = (0..len).collect();
+            let visits: Vec<AtomicUsize> = (0..len).map(|_| AtomicUsize::new(0)).collect();
+            let result: Result<(), ()> = super::parallel_for_each_init(
+                &items,
+                || (),
+                |_state, item| {
+                    visits[*item].fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
+            );
+            result.expect("walk should visit every item");
+            for (index, count) in visits.iter().enumerate() {
+                assert_eq!(
+                    count.load(Ordering::Relaxed),
+                    1,
+                    "item {index} of {len} should be visited exactly once"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cache_config_getters_match_env_uint_bounds() {
+        // Each getter must equal the env-clamped value for its exact
+        // `env_uint(name, default, min, max)` parameters, which also places it
+        // within those bounds. The environment is only read, never mutated.
+        assert_eq!(
+            super::cache_ttl_ms(),
+            super::env_uint("FS_SCAN_CACHE_TTL_MS", 1_000, 0, u64::MAX)
+        );
+        assert_eq!(
+            super::empty_recheck_ms(),
+            super::env_uint("FS_SCAN_EMPTY_RECHECK_MS", 200, 0, u64::MAX)
+        );
+        assert_eq!(
+            super::max_cache_entries(),
+            super::env_uint("FS_SCAN_CACHE_MAX_ENTRIES", 16, 0, usize::MAX)
+        );
+    }
+
     fn scan_options(
         include_hidden: bool,
         use_gitignore: bool,
@@ -1141,5 +1239,39 @@ mod tests {
             multi_worker
         );
         assert_eq!(super::should_parallelize(usize::MAX), multi_worker);
+    }
+
+    #[test]
+    fn with_walk_pool_returns_operation_value() {
+        assert_eq!(super::with_walk_pool(|| 41 + 1), 42);
+
+        let text = super::with_walk_pool(|| String::from("walker"));
+        assert_eq!(text, "walker");
+
+        let values = super::with_walk_pool(|| vec![1_u32, 2, 3]);
+        assert_eq!(values, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn with_walk_pool_runs_on_walker_pool_or_calling_thread() {
+        let caller = std::thread::current().id();
+        let workers = super::walk_workers();
+        let (thread_id, pool_index, pool_threads) = super::with_walk_pool(|| {
+            (
+                std::thread::current().id(),
+                rayon::current_thread_index(),
+                rayon::current_num_threads(),
+            )
+        });
+
+        if workers > 1 {
+            // Ran inside the dedicated walker pool, not the global Rayon pool.
+            assert_ne!(thread_id, caller);
+            assert!(pool_index.is_some());
+            assert_eq!(pool_threads, workers);
+        } else {
+            // Serial fallback executes on the calling thread.
+            assert_eq!(thread_id, caller);
+        }
     }
 }

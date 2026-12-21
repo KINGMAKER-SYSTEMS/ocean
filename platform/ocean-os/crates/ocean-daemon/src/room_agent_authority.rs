@@ -2757,6 +2757,30 @@ mod tests {
     // inherent `is_open`.
     use ocean_store::RoomStore as _;
 
+    #[test]
+    fn api_error_constructors_map_status_and_code() {
+        let table: [(fn(&'static str) -> ApiError, StatusCode); 6] = [
+            (ApiError::bad_request, StatusCode::BAD_REQUEST),
+            (ApiError::forbidden, StatusCode::FORBIDDEN),
+            (ApiError::not_found, StatusCode::NOT_FOUND),
+            (ApiError::conflict, StatusCode::CONFLICT),
+            (
+                ApiError::service_unavailable,
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (ApiError::internal, StatusCode::INTERNAL_SERVER_ERROR),
+        ];
+        for (construct, expected) in table {
+            let error = construct("sample_code");
+            assert_eq!(error.code(), "sample_code");
+            assert_eq!(error.status, expected);
+            let (status, body) = error.response();
+            assert_eq!(status, expected);
+            assert_eq!(body.0["error"], "sample_code");
+            assert_eq!(body.0["ok"], false);
+        }
+    }
+
     /// The write half of the audit link-forgery vector, pinned where the id is
     /// minted rather than where it is rendered. This covers the bound and the
     /// character set; that the two ROUTES actually call the guard is pinned over
