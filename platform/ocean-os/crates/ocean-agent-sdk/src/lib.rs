@@ -543,6 +543,16 @@ pub struct AgentSessionSummary {
     pub git_branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owning_project: Option<AgentOwningProject>,
+    /// Client surface that created/drove the session, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_type: Option<String>,
+    /// Display category from `ocean_core::classify_session`
+    /// (`chat`, `foreman`, `factory`, `headless`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_kind: Option<String>,
+    /// `owner/repo` sub-group for factory sessions, when the cwd names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_group: Option<String>,
 }
 
 /// Response payload for `GET /v1/agent/sessions`.
@@ -1919,6 +1929,7 @@ pub const NATIVE_SLASH_NAMES: &[&str] = &[
     "/desk",
     "/beam",
     "/models",
+    "/rename",
     "/model",
     "/thinking",
     "/advisor",

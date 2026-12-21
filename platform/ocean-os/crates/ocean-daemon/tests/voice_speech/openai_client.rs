@@ -164,9 +164,19 @@ async fn openai_server_html_errors_warrant_fallback() {
         .await
         .unwrap_err();
         assert!(error.warrants_fallback());
+        let SttError::Status {
+            status: actual,
+            ref detail,
+        } = error
+        else {
+            panic!("expected an HTTP status error");
+        };
+        assert_eq!(actual, status);
+        assert!(detail.contains("openai"), "detail: {detail}");
+        assert!(!detail.contains("<html>"), "detail leaked body: {detail}");
         assert!(
-            matches!(error, SttError::Status { status: actual, ref detail }
-            if actual == status && detail == "<html>unavailable</html>")
+            !detail.contains("unavailable"),
+            "detail leaked body: {detail}"
         );
     }
 }
@@ -189,25 +199,38 @@ async fn openai_client_errors_do_not_warrant_fallback() {
         .await
         .unwrap_err();
         assert!(!error.warrants_fallback());
-        assert!(
-            matches!(error, SttError::Status { status: actual, ref detail }
-            if actual == status && detail == r#"{"error":"rejected"}"#)
-        );
+        let SttError::Status {
+            status: actual,
+            ref detail,
+        } = error
+        else {
+            panic!("expected an HTTP status error");
+        };
+        assert_eq!(actual, status);
+        assert!(detail.contains("openai"), "detail: {detail}");
+        assert!(!detail.contains("rejected"), "detail leaked body: {detail}");
     }
 }
 
 #[tokio::test]
-async fn upstream_errors_redact_credentials_before_truncation() {
+async fn upstream_http_errors_omit_raw_provider_bodies() {
     const KEY: &str = "synthetic-provider-credential";
     for status in [StatusCode::UNAUTHORIZED, StatusCode::BAD_GATEWAY] {
-        let prefix = format!("<html>Bearer {KEY}; key={KEY}; ");
-        let padding = "界".repeat(MAX_UPSTREAM_ERROR_DETAIL - prefix.chars().count() - 3);
-        let body = format!("{prefix}{padding}{KEY}{}</html>", "界".repeat(100));
+        let body = format!(
+            "<html>Bearer {KEY}; key={KEY}; password=\"multi word secret\"; {}</html>",
+            "界".repeat(MAX_UPSTREAM_ERROR_DETAIL)
+        );
         let fixture = fixture(status, body).await;
         let error = transcribe_openai_at(&client(), &fixture.url, KEY, AUDIO, SttAudioFormat::Wav)
             .await
             .unwrap_err();
-        assert!(!error.to_string().contains(KEY));
+        let rendered = error.to_string();
+        for leaked in [KEY, "synthetic", "multi", "word", "secret", "<html>", "界"] {
+            assert!(
+                !rendered.contains(leaked),
+                "leaked {leaked:?} in {rendered:?}"
+            );
+        }
         let SttError::Status {
             status: actual,
             detail,
@@ -216,11 +239,44 @@ async fn upstream_errors_redact_credentials_before_truncation() {
             panic!("expected an HTTP status error");
         };
         assert_eq!(actual, status);
-        assert!(detail.starts_with("<html>Bearer [REDACTED]; key=[REDACTED]; "));
-        assert!(!detail.contains("synthetic"));
-        assert!(detail.ends_with("..."));
-        assert_eq!(detail.chars().count(), MAX_UPSTREAM_ERROR_DETAIL + 3);
+        assert!(detail.contains("openai"), "detail: {detail}");
     }
+}
+
+#[tokio::test]
+async fn truncated_4xx_error_body_preserves_status_without_fallback() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/stt", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = socket.read(&mut buf).await;
+        // Send a definite 400 status with a larger Content-Length, then drop
+        // the TCP connection mid-body so reading the body would error.
+        let _ = socket
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 512\r\n\r\npartial")
+            .await;
+        let _ = socket.shutdown().await;
+    });
+
+    let error = transcribe_openai_at(&client(), &url, "fixture-key", AUDIO, SttAudioFormat::Wav)
+        .await
+        .unwrap_err();
+    server.await.unwrap();
+
+    assert!(
+        !error.warrants_fallback(),
+        "400 with truncated body must not downgrade to Transport/fallback: {error:?}"
+    );
+    assert!(matches!(
+        error,
+        SttError::Status {
+            status: StatusCode::BAD_REQUEST,
+            ..
+        }
+    ));
 }
 
 #[tokio::test]
@@ -342,5 +398,76 @@ fn structured_errors_display_and_only_transient_errors_warrant_fallback() {
     for (error, fallback, display) in cases {
         assert_eq!(error.warrants_fallback(), fallback);
         assert_eq!(error.to_string(), display);
+    }
+}
+
+async fn truncated_response_error(status_line: &str) -> SttError {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/v1/audio/transcriptions",
+        listener.local_addr().unwrap()
+    );
+    let head = format!("HTTP/1.1 {status_line}\r\nContent-Length: 500\r\n\r\npartial");
+    let task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = socket.read(&mut buf).await;
+        socket.write_all(head.as_bytes()).await.unwrap();
+        // Close before the declared Content-Length is delivered.
+        drop(socket);
+    });
+    let error = transcribe_openai_at(&client(), &url, "fixture-key", AUDIO, SttAudioFormat::Wav)
+        .await
+        .unwrap_err();
+    task.abort();
+    error
+}
+
+#[tokio::test]
+async fn truncated_4xx_body_keeps_status_and_does_not_warrant_fallback() {
+    let error = truncated_response_error("401 Unauthorized").await;
+    assert!(!error.warrants_fallback());
+    assert!(matches!(error, SttError::Status { status, .. } if status == StatusCode::UNAUTHORIZED));
+}
+
+#[tokio::test]
+async fn truncated_5xx_body_keeps_status_and_warrants_fallback() {
+    let error = truncated_response_error("503 Service Unavailable").await;
+    assert!(error.warrants_fallback());
+    assert!(
+        matches!(error, SttError::Status { status, .. } if status == StatusCode::SERVICE_UNAVAILABLE)
+    );
+}
+
+#[test]
+fn sanitize_upstream_error_strips_links_headers_secrets_and_long_tokens() {
+    let raw = "failed at https://alice:s3cret@cdn.example.com/audio?X-Amz-Signature=sig123#frag \
+               Bearer tok_abc Basic dXNlcjpwYXNz token=t123 api_key=k456 secret=s789 \
+               password=\"multi word passphrase\" cookie='session val two' \
+               signature=sg1 opaque_key_0123456789abcdef0123456789abcdef";
+    let sanitized = sanitize_upstream_error(raw, "direct-key");
+    assert!(sanitized.contains("https://[REDACTED]@cdn.example.com/audio"));
+    for leaked in [
+        "alice",
+        "s3cret",
+        "X-Amz-Signature",
+        "sig123",
+        "#frag",
+        "tok_abc",
+        "dXNlcjpwYXNz",
+        "t123",
+        "k456",
+        "s789",
+        "multi",
+        "passphrase",
+        "session",
+        "sg1",
+        "opaque_key_0123456789abcdef0123456789abcdef",
+    ] {
+        assert!(
+            !sanitized.contains(leaked),
+            "leaked {leaked:?} in {sanitized:?}"
+        );
     }
 }
