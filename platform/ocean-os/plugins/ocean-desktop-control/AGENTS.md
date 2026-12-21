@@ -503,3 +503,34 @@ Two runs each, planner sees, nothing else rendering on the server: 3 of 4 passed
 - `_wrote`: when a goal gives words to write, a done that comes before they were typed or shown is sent back once with that fact.
 
 Hard tier after batch 47: 52 passes in 161 cold runs, across 20 of the 33 tasks. No Skydive baseline has been run.
+
+### Batch 48 (2026-12-21): all 14 safe hard tasks, once each
+
+7 of 14 passed: process id from Activity Monitor, Calculator hex colours, PDF form, reset code from a web page, font styles, dictionary definition, font sample PDF. One run each, 240 s limit, Qwen4 planning and seeing, median reply 0.8 to 3.0 s per task.
+
+Why the other 7 failed:
+
+- Three ended on a high review card, which an unattended run always denies (collect-by-content, crop, QuickTime trim). In QuickTime a "keep or delete this copy?" panel left by an earlier run was in front, and its wording made choosing a folder and cmd+shift+g high. In the crop, the same wording made Save high, and "Remove Background" matched "remove". In collect-by-content the planner itself marked selecting a file high.
+- Two were given up by the pilot (merge-chapters, combine-memos). See the fixes below.
+- Dedupe-photos reported success with one copy missed: a duplicate under a different name, which it judged by name and thumbnail.
+- Tidy-downloads ran out of steps (155).
+
+Fixed after it:
+
+- Select-all no longer counts as a step that did nothing. "Select all, then delete" had ended a task as stuck because the reply before it was select-all alone.
+- `menu "Window"` lists that menu's commands. It was answered "no such command", which counted towards giving up.
+- Bench cleanup closes an unsaved copy of the run's own file even when someone used the Mac during the task.
+
+Not changed: the review rules. Rating Save, a folder pop-up and cmd+shift+g by what they do, and not by the words around them in a keep-or-delete panel, would make the gate looser in those places. That needs an outside review first.
+
+Hard tier after batch 48: 59 passes in 175 cold runs, across 20 of the 33 tasks. No Skydive baseline has been run.
+
+### Batch 49 (2026-12-21): four of the failed tasks again, twice each
+
+2 of 8: combine-memos passed once (4 of 4, 70 s) and QuickTime trim once (68 s). Collect-by-content and merge-chapters failed both times; merge-chapters has not passed in any run so far.
+
+- Merge-chapters was ended as stuck on `press 1` while the same reply went on to "Insert Page from File". Replies run as they arrive, so the repeat was judged before the rest was in. Now a step that did nothing twice is left out, the rest of the reply runs, and the task is only called stuck when the reply held nothing else. Not tried live yet.
+- Collect-by-content finished once with the right three files and the index in the new folder, and failed because it had copied them: the check wants the originals moved. The goal says "gather them in a new folder", which can be read either way. The check is unchanged and the run counts as a failure.
+- Two runs ended on a high card the planner asked for itself, on typing text and on Save As. The review rules are unchanged.
+
+Hard tier after batch 49: 61 passes in 183 cold runs, across 20 of the 33 tasks. No Skydive baseline has been run.

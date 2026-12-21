@@ -323,6 +323,17 @@ class Stuck(unittest.TestCase):
         self.assertNotIn("did not change the screen; try something different", last_user_text(h.model.requests[2]["body"]))
         self.assertNotIn("It is still selected", last_user_text(h.model.requests[3]["body"]))   # it was not the last step
 
+    def test_a_repeat_with_more_behind_it_is_not_being_stuck(self):
+        h, r = self._editor(["key cmd+left", "key cmd+left", "key cmd+left ; key cmd+c", 'done "Copied."'])
+        done = h.wait_done(r["task_id"], timeout=20)
+        self.assertTrue(done["ok"], done)
+        self.assertIn("cmd+c", [x["params"].get("combo") for x in h.input_log() if x["method"] == "key"])
+
+    def test_the_same_step_alone_three_times_is(self):
+        h, r = self._editor(["key cmd+left"])
+        h.wait_event(lambda e: e.get("event") == "caption" and "I'm stuck: key cmd+left" in (e.get("text") or ""), timeout=20)
+        self.assertEqual(len(h.model.requests), 3)
+
     def test_select_all_alone_for_ever_still_ends(self):
         h, r = self._editor(["key cmd+a"])
         h.wait_event(lambda e: e.get("event") == "caption" and "What should I do?" in (e.get("text") or "")

@@ -205,6 +205,7 @@ class Task(object):
         self.force_vision = False
         self.last_key = None
         self.just_selected = False  # the last step that ran was select-all
+        self.stuck_on = None        # a first command that did nothing twice already, until its reply is complete
         self.same = 0
         self.think_next = False    # let the model reason on the next plan call (stuck)
         self.thought = 0           # plan calls made with reasoning on
@@ -1435,6 +1436,10 @@ class Pilot(object):
             else:
                 self._ask(task, "I could not work out the next step. What should I do?")
                 end = True
+        if task.stuck_on and not end and len(raw_seen) <= 1:
+            self._ask(task, "I'm stuck: %s does not change anything. What should I do?" % task.stuck_on)
+            end = True
+        task.stuck_on = None
         if task.just_selected and not end:
             # the reply ended on it, and the element list cannot show a selection
             task.notes.append("key cmd+a selected everything where the cursor is, even if the list below does not "
@@ -2999,9 +3004,17 @@ class Pilot(object):
         if batch == 0:
             task.same = task.same + 1 if key == task.last_key and ob.changed is False and not task.pic_moved \
                 and not selects_all else 0
-        if task.same >= 2:
-            self._ask(task, "I'm stuck: %s does not change anything. What should I do?" % desc)
-            return "end"
+        if task.same >= 2 and batch == 0:
+            # Replies run as they arrive, so whether more follows this repeat is not known yet. Live, a
+            # task was ended as stuck on "press 1" while the rest of that reply was the way out. The
+            # repeat itself is left out (it ran twice on this very screen), and the reply is judged
+            # when it is complete. What follows is grounded, rated and reviewed as always.
+            if v.tier != "low":
+                self._ask(task, "I'm stuck: %s does not change anything. What should I do?" % desc)
+                return "end"
+            task.stuck_on = desc
+            self.journal.write(task.id, "repeat_skipped", {"action": desc})
+            return "ran"
         if (task.same == 1 and a.do in ("press", "click") and not a.mods and g.x is not None and g.cand is not None
                 and not g.cand.grid and not g.cand.is_text and "AXPress" in g.cand.actions):
             # This element's own press action ran on this very screen and nothing came of it: some
