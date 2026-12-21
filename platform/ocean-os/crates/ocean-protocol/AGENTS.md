@@ -264,6 +264,10 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
 
 ## Verification
 
+- `cargo test --locked -p ocean-protocol --test streaming_timeouts_env` covers
+  process-environment overrides, default fallback, and whitespace trimming for
+  `StreamingTimeouts::from_env` in an isolated test binary.
+
 - `cargo test -p ocean-protocol types::` covers retry configuration fallback and the exact Kimi K3 hub route.
 
 - `cargo test -p ocean-protocol error::` covers HTTP status lookup through nested retry errors and failures without a status.

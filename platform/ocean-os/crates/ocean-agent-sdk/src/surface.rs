@@ -414,6 +414,102 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn target_component_returns_id_for_component_mutations() {
+        let id = ComponentId::new("c1");
+        let patches = [
+            SurfacePatch::UpsertComponent {
+                component: CanvasComponentPatch {
+                    id: id.clone(),
+                    kind: "card".into(),
+                    rect: None,
+                    z_index: None,
+                    content: Value::Null,
+                    metadata: Value::Null,
+                },
+            },
+            SurfacePatch::MoveComponent {
+                component_id: id.clone(),
+                x: 10.0,
+                y: 20.0,
+            },
+            SurfacePatch::ResizeComponent {
+                component_id: id.clone(),
+                width: 100.0,
+                height: 50.0,
+            },
+            SurfacePatch::DeleteComponent {
+                component_id: id.clone(),
+            },
+        ];
+
+        for patch in patches {
+            assert_eq!(patch.target_component(), Some(&id), "{patch:?}");
+        }
+    }
+
+    #[test]
+    fn target_component_returns_none_for_other_patches() {
+        let id = ComponentId::new("c1");
+        let edge_id = EdgeId::new("e1");
+        let patches = [
+            SurfacePatch::Connect {
+                edge: CanvasEdgePatch {
+                    id: edge_id.clone(),
+                    from: Endpoint {
+                        component_id: id.clone(),
+                        port: None,
+                    },
+                    to: Endpoint {
+                        component_id: ComponentId::new("c2"),
+                        port: None,
+                    },
+                    kind: None,
+                    label: None,
+                    metadata: Value::Null,
+                },
+            },
+            SurfacePatch::Disconnect { edge_id },
+            SurfacePatch::Focus {
+                target: FocusTarget::Component {
+                    component_id: id.clone(),
+                },
+            },
+            SurfacePatch::Select {
+                ids: vec![id.clone()],
+            },
+            SurfacePatch::SetViewport {
+                viewport: Viewport::default(),
+            },
+            SurfacePatch::Layout {
+                target: LayoutTarget::Component {
+                    component_id: id.clone(),
+                },
+                strategy: LayoutStrategy::Grid,
+            },
+            SurfacePatch::Group {
+                frame_id: ComponentId::new("f1"),
+                children: vec![id],
+            },
+        ];
+
+        for patch in patches {
+            assert_eq!(patch.target_component(), None, "{patch:?}");
+        }
+    }
+
+    #[test]
+    fn actor_ref_constructors_set_kind_and_optional_id() {
+        let human = ActorRef::human(Some("u1".into()));
+        assert_eq!(human.kind, "human");
+        assert_eq!(human.id.as_deref(), Some("u1"));
+        assert_eq!(human.label, None);
+
+        let agent = ActorRef::agent(None);
+        assert_eq!(agent.kind, "agent");
+        assert_eq!(agent.id, None);
+    }
+
     /// The canonical `upsert_component` JSON must deserialize into
     /// `SurfacePatch::UpsertComponent`.
     #[test]
