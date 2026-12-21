@@ -147,6 +147,20 @@ request again (that would queue a second copy behind the first); the turn fails
 once, and can fail over to `OCEAN_LOCAL_FALLBACK`. A reply that has already
 sent its `finish_reason` is kept even if the closing `[DONE]` comes late.
 
+To pick these numbers from real timings, run the opt-in probe while the model
+host is otherwise idle:
+`OCEAN_TIMING_URL=http://127.0.0.1:11434/v1 OCEAN_TIMING_MODEL=<model> cargo test -p ocean-protocol --test local_timing_probe -- --ignored --nocapture`.
+Optional: `OCEAN_TIMING_PROVIDER` (default `ollama`), `OCEAN_TIMING_CONCURRENCY`
+(default 2), `OCEAN_TIMING_PROMPT_TOKENS` (default 2000) and
+`OCEAN_TIMING_REPORT` (a file to save the report to). It accepts only plain
+`http` to a loopback host or a literal IP. It sends one cold request, one warm
+request, then the concurrent ones, and prints a TSV of time to headers, time to
+first token and total time per request, plus whether the server ran the
+concurrent requests one after another. Raise `OCEAN_LOCAL_FIRST_TOKEN_SECS` for
+the run if a cold load might take longer than 600s. When it ends, unload the
+model with the command the report prints (`ollama stop <model>`, or stop a
+server you started by its own PID).
+
 Add a backup login in either of these ways:
 
 - Sign in through the daemon with an account label:
