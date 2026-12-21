@@ -282,7 +282,8 @@ class AccessAndSeedTests(PoolServiceTests):
 
     def test_seed_inside_root_resolves(self):
         self.assertEqual(self.pool.resolve_seed(str(self.seed_root / "default")), str((self.seed_root / "default").resolve()))
-        self.assertEqual(self.pool.resolve_seed(str(self.seed_root)), str(self.seed_root))
+        for root in (self.seed_root, self.seed_root / "default" / ".."):  # the root itself is not a seed
+            self.assertPoolError(403, "seed_outside_root", lambda: self.pool.resolve_seed(str(root)))
 
     def test_seed_outside_root_is_403_even_via_dotdot(self):
         self.assertPoolError(403, "seed_outside_root", lambda: self.pool.resolve_seed(str(self.root / "outside")))
@@ -1580,6 +1581,18 @@ class EntryPointTests(PoolServiceTests):
                 patch.object(pool, "primary_ipv4", return_value="8.8.4.4"):  # public: not probed
             targets, _ = pool.isolation_targets(Server(), None)
         self.assertEqual(len(targets), 2)
+
+    def test_main_keeps_the_token_out_of_child_environments(self):
+        seen = {}
+
+        def remember(*args, **kwargs):
+            seen["token_in_env"] = "OCEAN_BROWSER_POOL_TOKEN" in os.environ
+            return []
+
+        with patch.object(self.runtime, "list_containers", side_effect=remember):
+            status, server, _ = self.run_main(["--port", "0", "--no-isolation-check"])
+        self.assertEqual((status, seen["token_in_env"]), (0, False))
+        server.service.authorize(f"Bearer {TOKEN}")  # the service still has it
 
     def test_main_without_a_gateway_keeps_direct_links(self):
         status, server, _ = self.run_main(["--port", "0", "--no-gateway", "--no-isolation-check"])

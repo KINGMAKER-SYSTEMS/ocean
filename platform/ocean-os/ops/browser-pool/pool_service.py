@@ -701,8 +701,8 @@ class PoolService:
             raise PoolError(400, "invalid_seed", "seed profile not found") from exc
         if not candidate.is_dir():
             raise PoolError(400, "invalid_seed", "seed profile must be a directory")
-        if candidate != self._seed_root and not candidate.is_relative_to(self._seed_root):
-            raise PoolError(403, "seed_outside_root", "seed profile must be inside the seed root")
+        if candidate == self._seed_root or not candidate.is_relative_to(self._seed_root):
+            raise PoolError(403, "seed_outside_root", "seed profile must be a directory inside the seed root")
         return str(candidate)
 
     # Leases -----------------------------------------------------------------
@@ -1123,11 +1123,6 @@ class MethodNotAllowed(PoolError):
         self.allowed = allowed
 
 
-def _url_host(host):
-    """Bracket an IPv6 literal so it can sit in a URL authority."""
-    return f"[{host}]" if ":" in host and not host.startswith("[") else host
-
-
 class PoolHandler(BaseHTTPRequestHandler):
     """The lease API. Every endpoint, ``/health`` included, requires the bearer token.
 
@@ -1484,6 +1479,8 @@ def main(argv=None):
         token = require_token(args.token)
     except PoolError as exc:
         parser.error(f"--token / OCEAN_BROWSER_POOL_TOKEN: {exc.message}")
+    # Children (the docker CLI, the egress-fix command) inherit os.environ: they never need the token.
+    os.environ.pop("OCEAN_BROWSER_POOL_TOKEN", None)
     docker = shlex.split(args.docker)
     if not docker:
         parser.error("--docker must name a command")
