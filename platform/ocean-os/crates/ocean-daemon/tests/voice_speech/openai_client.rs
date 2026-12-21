@@ -344,3 +344,42 @@ fn structured_errors_display_and_only_transient_errors_warrant_fallback() {
         assert_eq!(error.to_string(), display);
     }
 }
+
+async fn truncated_response_error(status_line: &str) -> SttError {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/v1/audio/transcriptions",
+        listener.local_addr().unwrap()
+    );
+    let head = format!("HTTP/1.1 {status_line}\r\nContent-Length: 500\r\n\r\npartial");
+    let task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = socket.read(&mut buf).await;
+        socket.write_all(head.as_bytes()).await.unwrap();
+        // Close before the declared Content-Length is delivered.
+        drop(socket);
+    });
+    let error = transcribe_openai_at(&client(), &url, "fixture-key", AUDIO, SttAudioFormat::Wav)
+        .await
+        .unwrap_err();
+    task.abort();
+    error
+}
+
+#[tokio::test]
+async fn truncated_4xx_body_keeps_status_and_does_not_warrant_fallback() {
+    let error = truncated_response_error("401 Unauthorized").await;
+    assert!(!error.warrants_fallback());
+    assert!(matches!(error, SttError::Status { status, .. } if status == StatusCode::UNAUTHORIZED));
+}
+
+#[tokio::test]
+async fn truncated_5xx_body_keeps_status_and_warrants_fallback() {
+    let error = truncated_response_error("503 Service Unavailable").await;
+    assert!(error.warrants_fallback());
+    assert!(
+        matches!(error, SttError::Status { status, .. } if status == StatusCode::SERVICE_UNAVAILABLE)
+    );
+}
