@@ -1718,6 +1718,41 @@ mod tests {
         }
     }
 
+    // ---- edge_anchors ------------------------------------------------------
+
+    fn anchor_pairs(rect: Rect) -> Vec<(f32, f32)> {
+        edge_anchors(&rect).iter().map(|p| (p.x, p.y)).collect()
+    }
+
+    #[test]
+    fn edge_anchors_returns_top_right_bottom_left_midpoints_in_order() {
+        let anchors = anchor_pairs(Rect::new(10.0, 20.0, 100.0, 40.0));
+        assert_eq!(
+            anchors,
+            vec![(60.0, 20.0), (110.0, 40.0), (60.0, 60.0), (10.0, 40.0)]
+        );
+    }
+
+    #[test]
+    fn edge_anchors_zero_size_rect_collapses_to_origin() {
+        let anchors = anchor_pairs(Rect::new(7.0, 9.0, 0.0, 0.0));
+        assert_eq!(anchors, vec![(7.0, 9.0); 4]);
+    }
+
+    #[test]
+    fn edge_anchors_handles_negative_coordinates() {
+        let anchors = anchor_pairs(Rect::new(-50.0, -30.0, 20.0, 10.0));
+        assert_eq!(
+            anchors,
+            vec![
+                (-40.0, -30.0),
+                (-30.0, -25.0),
+                (-40.0, -20.0),
+                (-50.0, -25.0)
+            ]
+        );
+    }
+
     // ---- per-kind styling --------------------------------------------------
 
     #[test]

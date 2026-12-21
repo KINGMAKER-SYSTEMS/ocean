@@ -175,6 +175,37 @@ mod tests {
         net::TcpListener,
     };
 
+    #[test]
+    fn logout_outcome_messages_match_remote_revocation() {
+        for removed in [true, false] {
+            for (remote_revocation, expected) in [
+                (RemoteRevocation::NotRequired, "Signed out."),
+                (RemoteRevocation::Confirmed, "Signed out."),
+                (
+                    RemoteRevocation::Unconfirmed,
+                    "Signed out locally. Remote revocation was not confirmed; disconnect the app in ChatGPT Settings.",
+                ),
+            ] {
+                let outcome = LogoutOutcome {
+                    removed,
+                    remote_revocation,
+                };
+                assert_eq!(outcome.message(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn remote_revocation_serializes_as_snake_case() {
+        for (remote_revocation, expected) in [
+            (RemoteRevocation::NotRequired, "\"not_required\""),
+            (RemoteRevocation::Confirmed, "\"confirmed\""),
+            (RemoteRevocation::Unconfirmed, "\"unconfirmed\""),
+        ] {
+            assert_eq!(serde_json::to_string(&remote_revocation).unwrap(), expected);
+        }
+    }
+
     // status zero closes the connection to exercise a transport failure.
     async fn fixture(
         statuses: Vec<u16>,

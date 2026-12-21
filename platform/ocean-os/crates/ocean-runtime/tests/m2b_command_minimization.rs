@@ -656,7 +656,8 @@ async fn positive_programs(h: &Harness) {
 }
 
 async fn positive_simple_commands(h: &Harness) {
-    let cases: Vec<(&str, &str, Program, Vec<&str>, String, i32)> = vec![
+    type Case<'a> = (&'a str, &'a str, Program, Vec<&'a str>, String, i32);
+    let cases: Vec<Case> = vec![
         (
             "cargo",
             "cargo test -p foo",
