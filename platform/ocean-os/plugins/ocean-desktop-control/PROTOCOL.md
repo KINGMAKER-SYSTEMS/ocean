@@ -330,6 +330,13 @@ target_mismatch`. When several rules refuse at once the error is, in order:
   accept a value and keep what it had (a spreadsheet's cell editor does); a
   caller must not report the text as entered on `applied: false`. The key is
   left out when the text cannot be read.
+  `ax_set_value` with a number (a slider, a stepper) sets a number and answers
+  `{applied: bool, value?, min?, max?, settable?}`: what the control holds
+  afterwards, its range when the app gives one, and whether the value landed
+  within 2% of the range (of the value, with no range). `applied: false` with
+  no error when the attribute cannot be set or the app kept what it had.
+- `ax_value {id}` (read-only) → `{value?, min?, max?, settable?}` for a
+  control that holds a number.
   `ax_focus` answers `{focused: bool}`: whether the keyboard is in that
   element after the request (its own AXFocused, or the app's focused element
   is it or a direct child). An app can accept the request and leave the

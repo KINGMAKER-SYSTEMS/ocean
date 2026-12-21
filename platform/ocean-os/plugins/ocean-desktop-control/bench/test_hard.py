@@ -528,6 +528,7 @@ class FakeDesk:
         self.wins = {}          # bundle -> [{"title", "document", "frame"}]
         self.calls = []
         self.stubborn = set()   # bundles that ignore a polite quit
+        self.asks = set()       # bundles that refuse a polite quit while a window with no file is open
         self.sticky = set()     # window titles that answer a close and stay (a trim still in progress)
         self.folder_existed_at_close = []
 
@@ -573,7 +574,8 @@ class FakeDesk:
         if cmd == "quit":
             b = rest[0]
             forced = "--force" in rest and b in self.stubborn
-            if b not in self.stubborn or forced:
+            unsaved = b in self.asks and any(not w.get("document") for w in self.wins.get(b, []))
+            if (b not in self.stubborn and not unsaved) or forced:
                 self.apps = [a for a in self.apps if a["bundle"] != b]
             return {"requested": 1, "still_running": int(any(a["bundle"] == b for a in self.apps)), "forced": forced}
         return {}
@@ -752,6 +754,15 @@ class UnattendedCleanupTests(unittest.TestCase):
         self.assertTrue(any("Archive Utility" in n and "forced" in n for n in notes), notes)
         self.assertTrue(any(n.startswith("Preview did not quit") for n in notes), notes)
         self.assertTrue(any("apps opened during the task" in n and "Archive Utility" in n and "Preview" not in n for n in notes), notes)
+
+    def test_an_unsaved_window_in_an_app_the_task_launched_is_closed_so_the_app_quits(self):
+        self.desk.add_app("Finder", "com.apple.finder", 100)
+        self.desk.add_app("Preview", "com.apple.Preview", 603, [{"title": "Untitled", "document": ""}])
+        self.desk.asks = {"com.apple.Preview"}
+        s = self.session(apps=("Finder", "Preview"), before=[])
+        notes = s.teardown()
+        self.assertFalse(any(a["bundle"] == "com.apple.Preview" for a in self.desk.apps), self.desk.calls)
+        self.assertFalse(any("did not quit" in n for n in notes), notes)
 
     def test_nothing_is_forced_when_the_person_used_the_mac_during_the_task(self):
         self.desk.add_app("Finder", "com.apple.finder", 100)

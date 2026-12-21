@@ -683,3 +683,52 @@ class FilePanelFolder(unittest.TestCase):
             self.assertEqual(panels.written([mine], "invoices", t0, wait_s=0.0), os.path.join(mine, "invoices.csv"))
             self.assertEqual(panels.written([mine], "invoices.csv", t0, wait_s=0.0), os.path.join(mine, "invoices.csv"))
             self.assertIsNone(panels.written([mine], "INV-1041", time.time() + 60, wait_s=0.0))   # there before, not written now
+
+
+class SetNumber(unittest.TestCase):
+    """Typing into a slider sets the number it holds, and never reports a value that is not there."""
+
+    class C(object):
+        idx, id, role = 6, "s1", "AXSlider"
+
+        def __init__(self, frame=(100.0, 50.0, 200.0, 20.0)):
+            self.frame = list(frame)
+
+    def test_a_number_the_app_takes_is_set_through_accessibility(self):
+        from pilot.actions import _set_number
+        calls = []
+
+        def send(m, p):
+            calls.append((m, p))
+            return {"applied": True, "value": 3.2, "min": 0, "max": 12}
+        self.assertEqual(_set_number(send, self.C(), "3.2"), ({"ok": True}, "ax"))
+        self.assertEqual(calls, [("ax_set_value", {"id": "s1", "value": 3.2})])     # a number, not its text
+
+    def test_an_app_that_keeps_its_value_gets_the_knob_dragged_to_where_the_number_lies(self):
+        from pilot.actions import _set_number
+        state, calls = {"v": 0.0}, []
+
+        def send(m, p):
+            calls.append((m, p))
+            if m == "drag":
+                state["v"] = (p["to"][0] - 100.0) / 200.0 * 10
+            return {"applied": False, "value": state["v"], "min": 0, "max": 10}
+        self.assertEqual(_set_number(send, self.C(), "2,5"), ({"ok": True}, "drag"))
+        drag = [p for m, p in calls if m == "drag"][0]
+        self.assertEqual((drag["from"], drag["to"]), ([100.0, 60.0], [150.0, 60.0]))
+
+    def test_a_control_that_does_not_move_is_never_reported_as_set(self):
+        from pilot.actions import _set_number
+        from pilot.deskd_client import BadRequest
+
+        def send(m, p):
+            return {"applied": False, "value": 1.0, "min": 0, "max": 10}
+        with self.assertRaises(BadRequest) as e:
+            _set_number(send, self.C(), "7")
+        self.assertIn("holds 1 after its knob was dragged, not 7", str(e.exception))
+        with self.assertRaises(BadRequest) as e:               # only the knob's own frame is known: nothing to drag along
+            _set_number(send, self.C((68.0, 159.0, 12.0, 34.0)), "7")
+        self.assertIn("did not take 7 (it holds 1)", str(e.exception))
+        with self.assertRaises(BadRequest) as e:
+            _set_number(send, self.C(), "loud")
+        self.assertEqual(e.exception.code, "not_a_number")

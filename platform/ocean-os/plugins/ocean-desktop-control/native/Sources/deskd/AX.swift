@@ -777,11 +777,48 @@ enum AX {
         }
     }
 
+    /// The number a control holds, its range when the app gives one, and whether it can be set.
+    static func numberInfo(_ el: AXUIElement) -> JSON {
+        var out: JSON = [:]
+        if let n = attr(el, kAXValueAttribute) as? NSNumber { out["value"] = n.doubleValue }
+        if let n = attr(el, kAXMinValueAttribute) as? NSNumber { out["min"] = n.doubleValue }
+        if let n = attr(el, kAXMaxValueAttribute) as? NSNumber { out["max"] = n.doubleValue }
+        var settable: DarwinBoolean = false
+        if AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable) == .success {
+            out["settable"] = settable.boolValue
+        }
+        return out
+    }
+
+    static func value(_ p: Params) throws -> JSON { numberInfo(try lookup(p)) }
+
     static func setValue(_ p: Params) throws -> JSON {
         let el = try lookup(p)
         guard let raw = p.raw["value"], !(raw is NSNull) else { throw badRequest("missing 'value'") }
         if let s = raw as? String, s.count > 2000 { throw badRequest("value refuses more than 2000 characters") }
         if let r = read(el), isSecure(r) { throw WireError("secure_input", "refusing to set a secure text field") }
+        if let n = raw as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() {
+            // A slider or a stepper holds a number. It is set as one and read back, with its range, so a
+            // caller knows whether the control moved: some apps answer success and keep what they had.
+            let want = n.doubleValue
+            return try InputGate.shared.run(.axValue) { ctx in
+                try InputGate.shared.checkpoint(ctx)
+                var info = numberInfo(el)
+                if (info["settable"] as? Bool) == false { info["applied"] = false; return info }
+                guard AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, n) == .success else {
+                    info["applied"] = false; return info
+                }
+                usleep(40_000)
+                info = numberInfo(el)
+                if let now = info["value"] as? Double {
+                    let span = ((info["max"] as? Double) ?? 0) - ((info["min"] as? Double) ?? 0)
+                    info["applied"] = abs(now - want) <= (span > 0 ? span * 0.02 : max(0.01, abs(want) * 0.02))
+                } else {
+                    info["applied"] = false
+                }
+                return info
+            }
+        }
         let cfv: CFTypeRef
         if let s = raw as? String { cfv = s as CFString }
         else if let n = raw as? NSNumber { cfv = n }

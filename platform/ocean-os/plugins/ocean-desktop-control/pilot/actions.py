@@ -1097,6 +1097,55 @@ def _find_app(client, name: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+# controls that hold a number, not text: keys typed at one would go to whatever has the keyboard
+NUMBER_ROLES = frozenset(["AXSlider", "AXIncrementor", "AXValueIndicator", "AXLevelIndicator"])
+
+
+def _set_number(send, c, text):
+    """Give a slider or a stepper the number it should hold. It is set through accessibility and read back;
+    an app that keeps what it had gets its knob dragged along the control to where that number lies, once
+    more if the first drag lands short; and when neither moved it, that is said, never reported as done.
+    Returns (result, via)."""
+    try:
+        want = float(str(text).strip().replace(",", "."))
+    except ValueError:
+        raise BadRequest('element %d holds a number, so give it one, like type %d "3.5"' % (c.idx, c.idx), "not_a_number")
+    try:
+        res = send("ax_set_value", {"id": c.id, "value": want}) or {}
+    except (BadRequest, NotPermitted):
+        res = {}
+    if not isinstance(res, dict):
+        res = {}
+    if res.get("applied") is True:
+        return {"ok": True}, "ax"
+    lo, hi, cur = res.get("min"), res.get("max"), res.get("value")
+    fr = list(c.frame or [])
+    if None in (lo, hi, cur) or len(fr) != 4 or hi <= lo or max(fr[2], fr[3]) < 40:
+        raise BadRequest("element %d did not take %s%s. Drag its knob to where that value lies instead"
+                         % (c.idx, text, "" if cur is None else " (it holds %g)" % cur), "not_applied")
+    x, y, w, h = fr
+    want = min(max(want, lo), hi)
+    now = cur
+    for _ in range(2):
+        a, b = (now - lo) / (hi - lo), (want - lo) / (hi - lo)
+        if w >= h:
+            p1, p2 = [x + a * w, y + h / 2.0], [x + b * w, y + h / 2.0]
+        else:                                   # an upright slider has its highest value at the top
+            p1, p2 = [x + w / 2.0, y + h - a * h], [x + w / 2.0, y + h - b * h]
+        send("drag", {"from": p1, "to": p2, "duration_ms": 400})
+        time.sleep(0.15)
+        try:
+            now = (send("ax_value", {"id": c.id}) or {}).get("value")
+        except (BadRequest, NotPermitted):
+            now = None
+        if now is None:
+            break
+        if abs(now - want) <= (hi - lo) * 0.02:
+            return {"ok": True}, "drag"
+    raise BadRequest("element %d holds %s after its knob was dragged, not %s" % (c.idx, "an unknown value" if now is None else "%g" % now, text),
+                     "not_applied")
+
+
 def _open_params(name: str) -> Dict[str, Any]:
     """`name` has been through risk.normalise_target (validate)."""
     from .risk import URL_RE, normalise_target
@@ -1211,6 +1260,8 @@ def execute(a: Action, g: Grounded, client, guard, ob: Observation) -> Dict[str,
                     send("key", {"combo": "cmd+a"})
             res = send("type", {"text": a.text}) if a.text else {"ok": True}
             via = "click"
+        elif c is not None and c.role in NUMBER_ROLES:
+            res, via = _set_number(send, c, a.text)
         elif c is not None and not c.is_text and c.role in ("AXRow", "AXCell", "AXOutline", "AXTable"):
             raise BadRequest('element %d is a row, not a text field, so nothing was typed. To rename it: press it ; '
                              'key return ; type "Name" ; key return' % c.idx, "not_a_field")

@@ -661,6 +661,14 @@ class RealAppSession:
                 if not b or app in ("Finder", "Safari") or b in self.before:
                     continue
                 self._close_all(b, "--document-prefix", prefix, "--discard")
+                if not getattr(self, "person_was_here", False):
+                    # The app was not running before the task, so a window with no file behind it (a
+                    # trimmed copy of a recording, a new document) is the task's. Left open it asks to
+                    # be saved, the polite quit is refused, and the app is still there for the next run.
+                    for w in kit("ax-windows", b, benchkit=self.benchkit).get("windows", []):
+                        t = w.get("title") or ""
+                        if t and not w.get("document"):
+                            kit("ax-close", b, "--title", t, "--discard", benchkit=self.benchkit)
                 r = kit("quit", b, benchkit=self.benchkit)
                 if r.get("still_running"):
                     self.notes.append(f"{app} did not quit; close it by hand")
