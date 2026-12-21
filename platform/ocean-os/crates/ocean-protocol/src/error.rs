@@ -84,6 +84,10 @@ impl From<reqwest::Error> for Error {
     }
 }
 
+/// Body prefix of the 503 Ocean itself reports for a local model that did not
+/// answer within the first-token window.
+pub const LOCAL_UNAVAILABLE: &str = "local model unavailable: ";
+
 impl Error {
     /// What failed, in a fixed vocabulary safe to log: never the provider's
     /// own text, which is attacker-influenced. It tells a stalled endpoint

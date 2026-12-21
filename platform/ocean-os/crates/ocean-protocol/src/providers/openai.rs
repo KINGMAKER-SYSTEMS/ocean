@@ -395,14 +395,69 @@ struct CompletionTokensDetails {
 
 pub struct OpenAiProvider {
     client: reqwest::Client,
+    /// For local routes: the transport idle window is the local first-token
+    /// window, so a long prefill or a model loading its weights is waited for.
+    /// Once tokens flow, the stream loop enforces the normal stall window
+    /// between them.
+    local_client: reqwest::Client,
+}
+
+/// Longest a local route may stay silent before its first token:
+/// `OCEAN_LOCAL_FIRST_TOKEN_SECS`. Unset, empty, zero or invalid means
+/// [`DEFAULT_LOCAL_FIRST_TOKEN_SECS`]. Never shorter than the stall window.
+pub const LOCAL_FIRST_TOKEN_ENV: &str = "OCEAN_LOCAL_FIRST_TOKEN_SECS";
+
+/// Ten minutes: a long prompt's prefill or a cold weight load on a large local
+/// model can outlast the 120s stall window.
+pub const DEFAULT_LOCAL_FIRST_TOKEN_SECS: u64 = 600;
+
+fn local_first_token_window(stall: std::time::Duration) -> std::time::Duration {
+    first_token_window_from(std::env::var(LOCAL_FIRST_TOKEN_ENV).ok().as_deref(), stall)
+}
+
+fn first_token_window_from(raw: Option<&str>, stall: std::time::Duration) -> std::time::Duration {
+    let configured = raw
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .unwrap_or(DEFAULT_LOCAL_FIRST_TOKEN_SECS);
+    std::time::Duration::from_secs(configured).max(stall)
+}
+
+/// A route served from this machine or its mesh: the named local providers,
+/// and `openai-compatible` on a loopback URL. Everything else is a cloud route
+/// and keeps the plain transport timeouts.
+fn local_provider(provider: &str, base_url: &str) -> bool {
+    match provider {
+        "mesh" | "ollama" | "llama-cpp" => true,
+        "openai-compatible" => loopback_url(base_url),
+        _ => false,
+    }
+}
+
+/// True when `base_url` points at this machine.
+fn loopback_url(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url) else {
+        return false;
+    };
+    match url.host() {
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
 }
 
 impl OpenAiProvider {
     pub fn new() -> Self {
         // OCEAN-221: streaming SSE client with connect + idle (read) timeouts
         // and NO total request timeout, so long completions are never cut off.
+        let stall = crate::http::StreamingTimeouts::from_env().stall;
         Self {
             client: crate::http::streaming_client(),
+            local_client: crate::http::streaming_client_builder()
+                .read_timeout(local_first_token_window(stall))
+                .build()
+                .expect("build local streaming reqwest client"),
         }
     }
 }
@@ -1052,6 +1107,8 @@ impl Provider for OpenAiProvider {
         let cancel = options.cancel.clone();
         let extra_headers: BTreeMap<String, String> = options.headers.clone();
         // Held until the response stream ends or is dropped.
+        let local_route = local_provider(&model.provider, &base_url);
+        let stall = crate::http::StreamingTimeouts::from_env().stall;
         let mesh_permit = if model.provider == "mesh" {
             Some(acquire_mesh_gate(&base_url, &model.id, cancel.as_ref()).await?)
         } else {
@@ -1063,7 +1120,12 @@ impl Provider for OpenAiProvider {
             cancel.as_ref(),
             options.retry_observer.as_ref(),
             |_| {
-                let client = self.client.clone();
+                let client = if local_route {
+                    self.local_client.clone()
+                } else {
+                    self.client.clone()
+                };
+                let model_id = model.id.clone();
                 let url = url.clone();
                 let api_key = api_key.clone();
                 let body = body.clone();
@@ -1082,14 +1144,28 @@ impl Provider for OpenAiProvider {
                     let r = match req.json(&body).send().await {
                         Ok(r) => r,
                         Err(e) => {
-                            return if e.is_timeout() || e.is_connect() {
+                            // A local server that let the first-token window
+                            // pass without answering is busy or hung, not a
+                            // network blip: re-sending would queue a second copy
+                            // behind the first and wait the whole window again.
+                            // Fail once (an availability error, so the turn can
+                            // still fail over to another route).
+                            return if e.is_timeout() && local_route {
+                                Attempt::Fatal(Error::ProviderError {
+                                    status: 503,
+                                    body: format!(
+                                        "{}{model_id} sent nothing within the first-token window",
+                                        crate::error::LOCAL_UNAVAILABLE
+                                    ),
+                                })
+                            } else if e.is_timeout() || e.is_connect() {
                                 Attempt::Retry {
                                     error: Error::from(e),
                                     retry_after: None,
                                 }
                             } else {
                                 Attempt::Fatal(Error::from(e))
-                            }
+                            };
                         }
                     };
                     let status = r.status();
@@ -1151,8 +1227,30 @@ impl Provider for OpenAiProvider {
             let mut saw_terminal = false;
             let mut usage = Usage::default();
             let mut response_model: Option<String> = None;
+            // Local routes: silence before the first token is bounded by the
+            // first-token window (the transport's idle timeout); after it, by
+            // the stall window, enforced here.
+            let mut token_started = false;
 
-            while let Some(ev) = sse.next().await {
+            loop {
+                let next = if local_route && token_started {
+                    match tokio::time::timeout(stall, sse.next()).await {
+                        Ok(next) => next,
+                        // The reply already finished (finish_reason seen);
+                        // only the closing [DONE] is late. Keep the reply.
+                        Err(_) if saw_terminal => break,
+                        Err(_) => {
+                            yield Err(Error::StreamDropped(format!(
+                                "local model sent nothing for {}s after tokens began",
+                                stall.as_secs()
+                            )));
+                            return;
+                        }
+                    }
+                } else {
+                    sse.next().await
+                };
+                let Some(ev) = next else { break };
                 if let Some(c) = &cancel_for_stream {
                     if c.is_cancelled() {
                         yield Err(Error::Cancelled);
@@ -1225,6 +1323,10 @@ impl Provider for OpenAiProvider {
                         saw_terminal = true;
                     }
                     if let Some(delta) = choice.delta {
+                        token_started |= delta.reasoning_content.as_deref().is_some_and(|t| !t.is_empty())
+                            || delta.refusal.as_deref().is_some_and(|t| !t.is_empty())
+                            || delta.content.as_deref().is_some_and(|t| !t.is_empty())
+                            || !delta.tool_calls.is_empty();
                         // Reasoning / chain-of-thought (DeepSeek reasoner & v4-pro,
                         // OpenAI o-series). Streams as its own block ahead of text.
                         if let Some(r) = delta.reasoning_content {
@@ -3478,6 +3580,44 @@ mod tests {
         )
         .await;
         assert!(matches!(next, Ok(Ok(_))));
+    }
+
+    #[test]
+    fn first_token_window_defaults_overrides_and_never_undercuts_the_stall() {
+        use std::time::Duration;
+        let stall = Duration::from_secs(120);
+        let default = Duration::from_secs(DEFAULT_LOCAL_FIRST_TOKEN_SECS);
+        for raw in [None, Some(""), Some("0"), Some("-3"), Some("soon")] {
+            assert_eq!(first_token_window_from(raw, stall), default, "{raw:?}");
+        }
+        assert_eq!(
+            first_token_window_from(Some(" 900 "), stall),
+            Duration::from_secs(900)
+        );
+        assert_eq!(first_token_window_from(Some("30"), stall), stall);
+    }
+
+    #[test]
+    fn only_local_routes_get_the_first_token_window() {
+        for provider in ["mesh", "ollama", "llama-cpp"] {
+            assert!(local_provider(provider, "http://10.0.0.5:11434/v1"));
+        }
+        for url in [
+            "http://127.0.0.1:8080/v1",
+            "http://localhost:8080/v1",
+            "http://[::1]:8080/v1",
+        ] {
+            assert!(local_provider("openai-compatible", url), "{url}");
+        }
+        assert!(!local_provider(
+            "openai-compatible",
+            "https://api.example.com/v1"
+        ));
+        assert!(!local_provider(
+            "openai-compatible",
+            "http://10.0.0.5:8080/v1"
+        ));
+        assert!(!local_provider("openai", "http://127.0.0.1:8080/v1"));
     }
 
     #[test]
