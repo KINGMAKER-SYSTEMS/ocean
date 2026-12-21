@@ -127,6 +127,13 @@ and is re-sent while the server still runs the abandoned copy. The gate also
 spans processes: daemons on one host (one per seat, say) take turns through lock
 files in `OCEAN_LOCAL_GATE_DIR`, by default `ocean-model-gate` under the system
 temporary directory, so they must share that directory to share the limit.
+The queue is per URL and model. When one server is reached by more than one
+URL (a direct port and a relay, say), name it in `OCEAN_LOCAL_SERVER` as
+`url=name` entries, comma-separated (for example
+`http://127.0.0.1:8110/v1=ds41u,http://100.113.218.15:8001/v1=ds41u`), so both
+URLs share one queue per model. Nothing is merged unless named there. The slot
+count still comes from the URL's `OCEAN_LOCAL_PARALLEL` entry, so give the
+aliases the same count.
 Waiters are served in arrival order, so a long agent loop on one seat cannot
 starve a voice turn on another. A crashed daemon's slot and place in line are
 freed by the kernel. If the directory is unusable the

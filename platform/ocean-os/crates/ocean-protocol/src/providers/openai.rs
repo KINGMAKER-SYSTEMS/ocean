@@ -1132,6 +1132,28 @@ struct GatePermit {
 }
 
 /// FNV-1a: a lock file name that every Ocean build on the host agrees on.
+/// Opt-in names for servers reached by more than one URL, as `url=name`
+/// entries separated by commas (same form as [`LOCAL_PARALLEL_ENV`]). URLs
+/// given one name share the host-wide queue for each model. Aliases cannot be
+/// seen from a URL (a relay and a direct port look unrelated), so nothing is
+/// merged unless named here.
+pub const LOCAL_SERVER_ENV: &str = "OCEAN_LOCAL_SERVER";
+
+/// The host-wide gate key: by server name when `spec` names `base_url`,
+/// otherwise by the URL itself.
+fn host_gate_key(spec: &str, base_url: &str, model: &str) -> u64 {
+    let url = base_url.trim_end_matches('/');
+    let name = spec.split(',').find_map(|entry| {
+        let (key, name) = entry.split_once('=')?;
+        let name = name.trim();
+        (key.trim().trim_end_matches('/') == url && !name.is_empty()).then_some(name)
+    });
+    match name {
+        Some(name) => gate_key(&format!("server:{name}"), model),
+        None => gate_key(base_url, model),
+    }
+}
+
 fn gate_key(base_url: &str, model: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in base_url
@@ -1424,7 +1446,11 @@ async fn acquire_host_slot(
     if let Err(error) = std::fs::create_dir_all(dir) {
         return degrade(error);
     }
-    let key = gate_key(base_url, model);
+    let key = host_gate_key(
+        &std::env::var(LOCAL_SERVER_ENV).unwrap_or_default(),
+        base_url,
+        model,
+    );
     let slots = slots.max(1);
     let ticket = match take_ticket(dir, key) {
         Ok(ticket) => ticket,
@@ -4339,6 +4365,36 @@ mod tests {
         assert_eq!(
             within_gate_wait(None, "m", async { Ok(7) }).await.unwrap(),
             7
+        );
+    }
+
+    /// Two URLs named as one server share a queue per model; anything not
+    /// named keeps its own queue, as before.
+    #[test]
+    fn urls_named_as_one_server_share_a_gate() {
+        let spec = "http://127.0.0.1:8110/v1=ds41u, http://100.113.218.15:8001/v1/=ds41u";
+        let direct = host_gate_key(spec, "http://127.0.0.1:8110/v1", "m");
+        let relay = host_gate_key(spec, "http://100.113.218.15:8001/v1", "m");
+        assert_eq!(direct, relay);
+        assert_ne!(
+            direct,
+            host_gate_key(spec, "http://127.0.0.1:8110/v1", "n"),
+            "per model"
+        );
+        assert_eq!(
+            host_gate_key(spec, "http://127.0.0.1:11434/v1", "m"),
+            gate_key("http://127.0.0.1:11434/v1", "m"),
+            "an unnamed URL is unchanged"
+        );
+        assert_eq!(
+            host_gate_key("", "http://a/v1", "m"),
+            gate_key("http://a/v1", "m"),
+            "unset is unchanged"
+        );
+        assert_eq!(
+            host_gate_key("http://a/v1=", "http://a/v1", "m"),
+            gate_key("http://a/v1", "m"),
+            "an empty name is ignored"
         );
     }
 
