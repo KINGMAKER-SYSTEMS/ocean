@@ -39,7 +39,7 @@ from .places import FILE_PANEL_BUTTONS, PlaceIndex, file_panel, resolve_place
 from . import panels
 from . import search as file_search
 from .risk import (ORDER, bare_site, canon_combo, classify, host_was_asked_for, is_nav_combo, is_return_combo,
-                   is_shell, review_text, web_host)
+                   is_shell, review_text, web_host, trashes_open_file)
 
 def _norm_title(s: str) -> str:
     return re.sub(r"\s+", " ", (s or "")).strip().casefold()
@@ -58,6 +58,7 @@ def terminal_unasked(a: Action, ob: Optional[Observation], asked: str) -> bool:
 # snapshot is resolved with the helper's ax_at before it is classified.
 POINTER_KINDS = frozenset(["press", "click", "double_click", "right_click", "type", "drag"])
 SELECT_ALL = canon_combo("cmd+a")
+_EDIT_KEYS = frozenset(canon_combo(k) for k in ("delete", "forward_delete", "cmd+delete", "cmd+v", "cmd+x"))
 _ASKED_PANEL = re.compile(r"^key cmd\+(?:shift\+|alt\+)*[so] -> ok")
 # After select-all, these replace or remove everything selected.
 REPLACE_KEYS = frozenset(canon_combo(k) for k in ("delete", "forwarddelete", "forward_delete", "cmd+x", "cmd+v"))
@@ -154,6 +155,31 @@ def _only_picks(ob: Observation, raw: Dict[str, Any]) -> bool:
                               or c.subrole in WINDOW_BUTTON_SUBROLES)
 
 
+_EDIT_WORD = re.compile(r"^(?:insert|delete|remove|rotate|crop|flip|paste|cut|adjust|resize|replace|move|add|trim|clear)\b", re.I)
+_LOOK_MENUS = frozenset(["apple", "file", "view", "window", "go", "help", "history", "bookmarks"])
+
+
+def _edits(ob: Observation, raw: Dict[str, Any]) -> bool:
+    """Whether a command changes what is in the open file, as far as its own words say: used for a
+    file that is only to be read, where pressing, finding, selecting and copying are all ordinary."""
+    do = raw.get("do")
+    c = ob.by_idx.get(raw["target"]) if isinstance(raw.get("target"), int) else None
+    f = c or ob.focused()
+    if do == "type":
+        return f is not None and f.role == "AXTextArea"
+    if do == "drag":
+        return c is not None and (c.role in ROW_ROLES or c.role in ("AXCell", "AXStaticText", "AXImage")) \
+            and isinstance(raw.get("to"), int)
+    if do == "key":
+        in_field = f is not None and f.is_text and f.role != "AXTextArea"
+        return canon_combo(str(raw.get("combo") or "")) in _EDIT_KEYS and not in_field
+    if do == "menu":
+        p = [str(x).strip() for x in raw.get("path") or []]
+        return bool(p) and p[0].lower() not in _LOOK_MENUS and any(_EDIT_WORD.match(x) for x in p[1:] or p)
+    return do in ("press", "click") and c is not None and c.role in ("AXButton", "AXMenuItem") and \
+        bool(_EDIT_WORD.match((c.label or "").strip()))
+
+
 def _front_file(ob: Observation) -> Optional[str]:
     """The path of the file the front window has open, or None (no file, a folder, a web page)."""
     d = one_line((ob.window or {}).get("document"), 1000) if isinstance(ob.window, dict) else ""
@@ -215,6 +241,7 @@ class Task(object):
         self.force_vision = False
         self.last_key = None
         self.just_selected = False  # the last step that ran was select-all
+        self.trash_told = False     # told once that a command trashes the open file, not the selection
         self.stuck_on = None        # a first command that did nothing twice already, until its reply is complete
         self.same = 0
         self.think_next = False    # let the model reason on the next plan call (stuck)
@@ -1637,10 +1664,13 @@ class Pilot(object):
         if "duplicate" in names or (do == "key" and str(raw.get("combo")).lower() in ("cmd+shift+s", "shift+cmd+s")):
             k["done"] = True            # the planner is making one itself
             return None
-        if do not in CHANGES_A_FILE or names[:1] == ["file"] or _only_picks(ob, raw):
+        if do not in CHANGES_A_FILE or names[:1] == ["file"] or _only_picks(ob, raw) or \
+                (do == "key" and not _edits(ob, raw)):
             return None
         k["ready"].wait(self.cfg.keep_wait_s)
-        if k["word"] != "copy":
+        # A file the request only reads has to stay as it is just as much. Looking around in it is
+        # fine; live, the planner built the new document inside one, and the original was changed.
+        if k["word"] != "copy" and not (k["word"] == "read" and _edits(ob, raw)):
             return None
         k["done"] = True
         name = one_line(os.path.basename(path), 80)
@@ -2997,6 +3027,13 @@ class Pilot(object):
                           % v.refuse)
                 return "end"
             return "stop"
+        if not task.trash_told and trashes_open_file(a, cur):
+            # Told before anyone is asked: the planner nearly always means the part it selected.
+            task.trash_told = True
+            task.notes.append("%s was not run: here it moves the whole open file to the Trash. To take out only what is "
+                              "selected (a page, a shape, some text), send key delete." % desc)
+            self.journal.write(task.id, "dropped", {"action": desc, "reason": "would trash the open file"})
+            return "stop"
         if v.tier != "low" and batch > 0:
             # Consequential actions get a fresh look and their own review. One
             # that was held back in the last reply and is proposed again, even
@@ -3683,7 +3720,7 @@ def _ms(observe, plan, ground, act, settle, total=None):
 
 # Kinds of action after which a field may be about to take the keyboard.
 # commands that can change the document in front; keys are left out, most only move or select
-CHANGES_A_FILE = frozenset(["type", "drag", "press", "click", "double_click", "select", "menu"])
+CHANGES_A_FILE = frozenset(["type", "drag", "press", "click", "double_click", "select", "menu", "key"])
 OPENS_A_FIELD = frozenset(["menu", "key", "press", "click", "double_click"])
 
 

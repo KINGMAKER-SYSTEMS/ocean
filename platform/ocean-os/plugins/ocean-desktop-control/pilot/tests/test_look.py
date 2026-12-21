@@ -516,8 +516,40 @@ class KeepTheOriginal(unittest.TestCase):
                (("press", 1), ("click", 2), ("press", 3), ("click", 4), ("drag", 1), ("press", 99))]
         self.assertEqual(got, [True, True, False, False, False, False])
 
-    def test_a_file_the_request_changes_or_reads_is_not_copied(self):
-        for word in ("change", "read", "I think it depends"):
+    def test_a_file_that_is_only_read_is_copied_when_it_is_about_to_be_edited(self):
+        """Live: three PDFs were to be joined, two were judged only read, and the joining was done
+        inside one of them."""
+        h, done = self._run("read", ['click "document body" ; key cmd+a ; key cmd+c', 'click "document body" ; type "one"',
+                                     'click "document body" ; type "two"', 'done "ok"'])
+        self.assertTrue(done["ok"], done)
+        self.assertEqual(h.world()["menu_pressed"], ["File > Duplicate"])
+        self.assertEqual([x["method"] for x in h.input_log() if x["method"] in ("menu_press", "type_text")][:1], ["menu_press"])
+        self.assertIn("Made a copy of", last_user_text(self.plans[2]))       # looking and copying made none
+        self.assertNotIn("one", h.world()["editor_text"])
+        self.assertIn("two", h.world()["editor_text"])
+
+    def test_what_counts_as_an_edit(self):
+        fd, self.path = tempfile.mkstemp()
+        os.close(fd)
+        from pilot.loop import _edits
+        from pilot.observe import Candidate, Observation
+        ob = Observation()
+        els = [("AXRow", "Page 1"), ("AXRow", "Page 2"), ("AXTextArea", ""), ("AXTextField", "Search"), ("AXButton", "Rotate"),
+               ("AXButton", "Zoom In"), ("AXMenuItem", "Insert Page from File\u2026")]
+        ob.candidates = [Candidate(i + 1, {"id": str(i), "role": r, "title": t, "frame": [0, 0, 9, 9]}) for i, (r, t) in enumerate(els)]
+        ob.by_idx = {c.idx: c for c in ob.candidates}
+        yes = [{"do": "drag", "target": 1, "to": 2}, {"do": "type", "target": 3}, {"do": "key", "combo": "delete"},
+               {"do": "key", "combo": "cmd+delete"}, {"do": "key", "combo": "cmd+v"}, {"do": "press", "target": 5},
+               {"do": "press", "target": 7}, {"do": "menu", "path": ["Edit", "Insert", "Page from File\u2026"]},
+               {"do": "menu", "path": ["Tools", "Rotate Left"]}]
+        no = [{"do": "type", "target": 4}, {"do": "key", "combo": "cmd+c"}, {"do": "key", "combo": "cmd+a"}, {"do": "press", "target": 6},
+              {"do": "key", "combo": "delete", "target": 4}, {"do": "menu", "path": ["Edit", "Copy"]}, {"do": "press", "target": 1},
+              {"do": "menu", "path": ["Edit", "Find", "Find\u2026"]}, {"do": "menu", "path": ["View", "Rotate Left"]}, {"do": "scroll"}]
+        self.assertEqual([r for r in yes if not _edits(ob, r)], [])
+        self.assertEqual([r for r in no if _edits(ob, r)], [])
+
+    def test_a_file_the_request_changes_is_not_copied(self):
+        for word in ("change", "I think it depends"):
             h, done = self._run(word, ['click "document body" ; type "one"', 'done "ok"'])
             self.assertEqual(h.world()["menu_pressed"], [], word)
             self.assertIn("one", h.world()["editor_text"])

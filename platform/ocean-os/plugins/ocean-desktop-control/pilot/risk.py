@@ -438,6 +438,27 @@ def is_finder(ob: Optional[Observation]) -> bool:
     return bundle == "com.apple.finder" or name == "finder"
 
 
+def trashes_open_file(a, ob: Optional[Observation]) -> bool:
+    """cmd+delete, or a "Move to Trash" command, in an app that has a file open: the file itself goes
+    to the Trash, not the part of it that is selected. Live, a planner sent it to take one page out of
+    a PDF and the PDF was gone from its folder. In Finder it is the ordinary way to bin what is
+    selected, and with the cursor in a line of text it deletes to the start of the line."""
+    if ob is None or is_finder(ob) or not isinstance(ob.window, dict):
+        return False
+    doc = ob.window.get("document")
+    doc = unquote(urlsplit(doc).path) if isinstance(doc, str) and doc.startswith("file:") else doc
+    if not isinstance(doc, str) or not doc or os.path.isdir(doc) or \
+            not (os.path.isfile(doc) or os.path.splitext(doc)[1]):
+        return False                    # nothing open, or a folder: a file manager bins what is selected
+    if a.do == "menu":
+        return bool(re.match(r"^\s*move\b.*\bto (?:the )?(?:trash|bin)\b", (list(a.path or []) or [""])[-1], re.I))
+    if a.do != "key":
+        return False
+    key, mods = _combo_parts(a.combo or "")
+    f = ob.focused()
+    return key == "delete" and mods == {"cmd"} and not (f is not None and f.is_text)
+
+
 def is_notebook(ob: Optional[Observation]) -> bool:
     if ob is None:
         return False
@@ -910,6 +931,9 @@ def classify(a, cand: Optional[Candidate], ob: Optional[Observation]) -> Verdict
                              "frame": [0, 0, 0, 0], "actions": ["AXPress"], "enabled": True})
         do = "press"
         _rate_menu_path(v, path)
+
+    if trashes_open_file(a, ob):
+        v.raise_to("high", "moves the open file itself to the Trash")
 
     # never answer a system permission prompt
     if do not in ("open", "activate", "wait", "scroll") and is_permission_prompt(ob):

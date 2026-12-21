@@ -334,6 +334,18 @@ class Stuck(unittest.TestCase):
         h.wait_event(lambda e: e.get("event") == "caption" and "I'm stuck: key cmd+left" in (e.get("text") or ""), timeout=20)
         self.assertEqual(len(h.model.requests), 3)
 
+    def test_trashing_the_open_file_is_explained_before_anyone_is_asked(self):
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            return chunks(["key cmd+delete", 'done "Left it."'][min(n, 2) - 1])
+        self.h = h = Harness(rule)
+        h.fake("_fake.config", {"documents": {"Files": "/Users/sam/Book.pdf"}})
+        h.fake("_fake.front", {"app": "Files"})
+        h.wait_done(h.pilot.say("take out the second page")["task_id"], timeout=20)
+        self.assertEqual([x for x in h.input_log() if x["method"] == "key"], [])
+        self.assertEqual([e for e in h.events if e["event"] == "review"], [])
+        self.assertIn("moves the whole open file to the Trash", last_user_text(h.model.requests[1]["body"]))
+
     def test_select_all_alone_for_ever_still_ends(self):
         h, r = self._editor(["key cmd+a"])
         h.wait_event(lambda e: e.get("event") == "caption" and "What should I do?" in (e.get("text") or "")

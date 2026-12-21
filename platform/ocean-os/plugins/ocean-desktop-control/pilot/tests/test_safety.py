@@ -160,6 +160,24 @@ def find_idx(ob, label):
     raise AssertionError(label)
 
 
+class TrashTheOpenFile(unittest.TestCase):
+    """cmd+delete in an app with a file open bins the file, whatever is selected in it."""
+    def at(self, app, doc, *els):
+        ob = ob_with(app, "chapter-1.pdf", list(els))
+        ob.window = {"title": "chapter-1.pdf", "document": doc}
+        return ob
+
+    def test_it_always_needs_a_yes_outside_finder(self):
+        ob = self.at("Preview", "/Users/sam/chapter-1.pdf", btn("Zoom In"))
+        self.assertEqual(tiers("key cmd+delete", ob), ["high"])
+        self.assertEqual(tiers('menu "Edit > Move Selected Page to Trash"', ob), ["high"])
+        self.assertEqual(tiers("key delete", ob), ["low"])
+        self.assertEqual(tiers("key cmd+delete", self.at("Finder", "/Users/sam", btn("Back"))), ["medium"])
+        self.assertEqual(tiers("key cmd+delete", self.at("Preview", None, btn("Zoom In"))), ["medium"])
+        self.assertEqual(tiers("key cmd+delete", self.at("Commander", "/usr/share", btn("Back"))), ["medium"])   # a folder
+        self.assertEqual(tiers("key cmd+delete", self.at("Preview", "file:///Users/sam/My%20Book.pdf", btn("Zoom In"))), ["high"])
+
+
 class Labels(unittest.TestCase):
     def test_payment_and_one_word_buttons(self):
         shop = ob_with("Safari", "Checkout", [btn("Continue to payment"), btn("Get"), btn("Redeem"),

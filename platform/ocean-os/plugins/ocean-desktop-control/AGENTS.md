@@ -534,3 +534,23 @@ Hard tier after batch 48: 59 passes in 175 cold runs, across 20 of the 33 tasks.
 - Two runs ended on a high card the planner asked for itself, on typing text and on Save As. The review rules are unchanged.
 
 Hard tier after batch 49: 61 passes in 183 cold runs, across 20 of the 33 tasks. No Skydive baseline has been run.
+
+### Batch 50 (2026-12-21): merge, memos and the trim, twice each
+
+2 of 6: combine-memos passed both times (the first run took 230 s in all; in the second the checks were met at 70 s). Merge-chapters and QuickTime trim failed both times.
+
+- Both trims ended on `File > Export As > Audio Only`, which the planner marked high itself. The review rules are unchanged.
+- Merge-chapters, first run: clicking a page to look at it made a copy of that chapter, and the task was lost in the copy's save dialogs. A press that only picks something out (a row, a page in a list, a line of text, the close button) no longer makes a copy.
+- Merge-chapters, second run: all three chapters went into Book.pdf, but the blank page was never found, and the task ended as "Done.". `search` now reads PDFs page by page with the reader macOS has (30 files in about 90 ms) and says which page the words are on. A task that ends without a word after being asked to check itself is reported as unsure.
+
+Hard tier after batch 50: 63 passes in 189 cold runs, across 20 of the 33 tasks. No Skydive baseline has been run.
+
+### Batch 51 (2026-12-21): merge three times, and it harmed the originals
+
+0 of 3, with a chapter file changed or gone in two of the runs (scratch files). The other tasks meant for this batch did not run: one task id was misspelled and the bench refused the list.
+
+- `cmd+delete`, sent to take a page out of a PDF, moved the PDF itself to the Trash. It was a medium card, which goes ahead by itself after 4 s. Outside Finder, with a file open, it is now high, and the planner is first told what it does and that `key delete` removes the selection. The same goes for a "Move to Trash" menu command.
+- The new document was built inside a chapter that the copy question had judged "read", and only "copy" was protected. A file the request only reads is now copied before a command that edits it (typing in its text, delete, paste, moving a page, Insert or Rotate commands). Looking, finding, selecting and copying make no copy. The question got 20 of 20 right on new requests, 12 of them edits, at 0.2 s each.
+- The planner also loses its place in this task: it opens and closes the same windows and asks for the same look several times. That is not fixed. Merge-chapters has not passed in any run.
+
+Hard tier after batch 51: 63 passes in 192 cold runs, across 20 of the 33 tasks. No Skydive baseline has been run.
