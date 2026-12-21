@@ -134,6 +134,11 @@ URL (a direct port and a relay, say), name it in `OCEAN_LOCAL_SERVER` as
 URLs share one queue per model. Nothing is merged unless named there. The slot
 count still comes from the URL's `OCEAN_LOCAL_PARALLEL` entry, so give the
 aliases the same count.
+`ocean-daemon --gate-status` prints one line per queue on this host, as
+`model-gate <key> live L/S, queued N, oldest pending <age>`, removes tickets
+left by exited processes on the way, and exits 1 with `STUCK` when turns have
+waited 15 minutes while a slot is free. A waiting turn logs the same line when
+its wait starts and each minute after.
 Waiters are served in arrival order, so a long agent loop on one seat cannot
 starve a voice turn on another. A crashed daemon's slot and place in line are
 freed by the kernel. If the directory is unusable the

@@ -970,6 +970,23 @@ async fn main() -> anyhow::Result<()> {
         println!("{}", version_line());
         return Ok(());
     }
+    // `--gate-status` prints one line per local model queue on this host and
+    // exits: non-zero when a line is STUCK (turns wait while a slot is free).
+    #[cfg(unix)]
+    if gate_status_requested(env::args_os().skip(1)) {
+        let dir = ocean_protocol::providers::openai::local_gate_dir();
+        let queues = ocean_protocol::providers::openai::gate_status(&dir)?;
+        if queues.is_empty() {
+            println!("model-gate {}: no queues", dir.display());
+        }
+        for queue in &queues {
+            println!("{queue}");
+        }
+        if queues.iter().any(|queue| queue.stuck()) {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
 
     // OCEAN-274: render per-turn span context so concurrent turns are
     // distinguishable in the logs.
@@ -2211,6 +2228,11 @@ async fn root(
 /// Only the first argument counts; the daemon takes no other arguments.
 fn version_requested(mut args: impl Iterator<Item = std::ffi::OsString>) -> bool {
     matches!(args.next(), Some(arg) if arg == "--version" || arg == "-V")
+}
+
+/// True when the daemon was started as `ocean-daemon --gate-status`.
+fn gate_status_requested(mut args: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    matches!(args.next(), Some(arg) if arg == "--gate-status")
 }
 
 /// `ocean-daemon <rev>`: retained for the supervised updater's artifact check.
@@ -10156,6 +10178,22 @@ fn event_type_name(event: &OceanEvent) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gate_status_flag_is_only_the_first_argument() {
+        let args = |v: &[&str]| {
+            v.iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>()
+                .into_iter()
+        };
+        assert!(super::gate_status_requested(args(&["--gate-status"])));
+        assert!(!super::gate_status_requested(args(&[
+            "serve",
+            "--gate-status"
+        ])));
+        assert!(!super::gate_status_requested(args(&[])));
+    }
+
     #[test]
     fn only_a_leading_version_flag_skips_startup() {
         let args = |list: &[&str]| {

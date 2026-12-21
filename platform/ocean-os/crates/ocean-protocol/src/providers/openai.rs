@@ -1226,9 +1226,7 @@ async fn acquire_gate_unbounded(
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<GatePermit> {
     let process = acquire_mesh_gate(provider, base_url, model, cancel).await?;
-    let dir = std::env::var_os(LOCAL_GATE_DIR_ENV)
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(default_gate_dir);
+    let dir = local_gate_dir();
     let host = acquire_host_slot(
         &dir,
         gate_capacity(provider, base_url),
@@ -1337,6 +1335,137 @@ fn take_ticket(dir: &std::path::Path, key: u64) -> std::io::Result<Ticket> {
     Ok(Ticket { path, _lock: lock })
 }
 
+/// The host-wide gate directory: `OCEAN_LOCAL_GATE_DIR`, else the default
+/// under the system temporary directory.
+pub fn local_gate_dir() -> std::path::PathBuf {
+    std::env::var_os(LOCAL_GATE_DIR_ENV)
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(default_gate_dir)
+}
+
+/// One host-wide gate queue as found on disk, keyed by its gate key.
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateStatus {
+    pub key: u64,
+    /// Slots held right now.
+    pub live: usize,
+    /// Slot files seen (the largest count any process has used for this key).
+    pub slots: usize,
+    /// Turns waiting in line.
+    pub queued: usize,
+    /// How long the oldest waiting turn has waited.
+    pub oldest: Option<std::time::Duration>,
+    /// Dead tickets (their owner exited) removed while reading.
+    pub healed: usize,
+}
+
+/// A waiter older than this with a slot free means the line is not moving.
+#[cfg(unix)]
+pub const GATE_STUCK_AFTER: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+#[cfg(unix)]
+impl GateStatus {
+    /// Turns wait while a slot is free: the line is not moving.
+    pub fn stuck(&self) -> bool {
+        self.queued > 0
+            && self.live < self.slots
+            && self.oldest.is_some_and(|age| age >= GATE_STUCK_AFTER)
+    }
+}
+
+#[cfg(unix)]
+impl std::fmt::Display for GateStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "model-gate {:016x} live {}/{}, queued {}, oldest pending {}",
+            self.key,
+            self.live,
+            self.slots,
+            self.queued,
+            self.oldest
+                .map_or_else(|| "-".to_string(), |age| format!("{}s", age.as_secs())),
+        )?;
+        if self.healed > 0 {
+            write!(f, ", removed {} dead tickets", self.healed)?;
+        }
+        if self.stuck() {
+            write!(f, ", STUCK")?;
+        }
+        Ok(())
+    }
+}
+
+/// Read every queue in the gate directory. Dead tickets are removed on the
+/// way (the same repair a waiter makes), so a line blocked only by them moves
+/// again; what is left and still stuck is reported as STUCK.
+#[cfg(unix)]
+pub fn gate_status(dir: &std::path::Path) -> std::io::Result<Vec<GateStatus>> {
+    use std::collections::BTreeMap;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut queues: BTreeMap<u64, GateStatus> = BTreeMap::new();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(text) = name.to_str() else { continue };
+        let Some((key, rest)) = text.split_once('-') else {
+            continue;
+        };
+        let Ok(key) = u64::from_str_radix(key, 16) else {
+            continue;
+        };
+        let status = queues.entry(key).or_insert(GateStatus {
+            key,
+            live: 0,
+            slots: 0,
+            queued: 0,
+            oldest: None,
+            healed: 0,
+        });
+        let path = dir.join(&name);
+        if let Some(stamp) = rest.strip_prefix("t-") {
+            match try_lock_file(&path, false) {
+                Ok(Some(_dead)) => {
+                    let _ = std::fs::remove_file(&path);
+                    status.healed += 1;
+                }
+                Ok(None) => {
+                    status.queued += 1;
+                    let born: u128 = stamp.get(..24).and_then(|n| n.parse().ok()).unwrap_or(now);
+                    let age = std::time::Duration::from_nanos(
+                        u64::try_from(now.saturating_sub(born)).unwrap_or(u64::MAX),
+                    );
+                    status.oldest = Some(status.oldest.map_or(age, |old| old.max(age)));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        } else if rest.ends_with(".lock") {
+            status.slots += 1;
+            // Free slots are taken and dropped at once; a waiter that polls in
+            // that instant simply tries again on its next poll.
+            match try_lock_file(&path, false) {
+                Ok(Some(_free)) => {}
+                Ok(None) => status.live += 1,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => status.slots -= 1,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(queues
+        .into_values()
+        .filter(|q| q.slots > 0 || q.queued > 0)
+        .collect())
+}
+
 /// A pending ticket lives only between being created and being moved into
 /// line, a few microseconds. One that is old and unlocked belongs to a process
 /// that died in between: remove it. A young one is left alone, since its owner
@@ -1439,6 +1568,22 @@ async fn acquire_host_slot(
     model: &str,
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<Option<std::fs::File>> {
+    let key = host_gate_key(
+        &std::env::var(LOCAL_SERVER_ENV).unwrap_or_default(),
+        base_url,
+        model,
+    );
+    acquire_host_key(dir, slots, key, cancel).await
+}
+
+/// [`acquire_host_slot`] for an already-computed gate key.
+#[cfg(unix)]
+async fn acquire_host_key(
+    dir: &std::path::Path,
+    slots: usize,
+    key: u64,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<Option<std::fs::File>> {
     let degrade = |error: std::io::Error| {
         tracing::warn!(%error, dir = %dir.display(), "model gate unusable; gating this process only");
         Ok(None)
@@ -1446,11 +1591,6 @@ async fn acquire_host_slot(
     if let Err(error) = std::fs::create_dir_all(dir) {
         return degrade(error);
     }
-    let key = host_gate_key(
-        &std::env::var(LOCAL_SERVER_ENV).unwrap_or_default(),
-        base_url,
-        model,
-    );
     let slots = slots.max(1);
     let ticket = match take_ticket(dir, key) {
         Ok(ticket) => ticket,
@@ -1461,10 +1601,27 @@ async fn acquire_host_slot(
     // letting the turn in would run it beside the slot's holder. Only an error
     // that lasts GATE_RECOVERY falls back to the per-process gate.
     let mut failing_since: Option<std::time::Instant> = None;
+    let mut next_report = std::time::Instant::now();
     loop {
         match poll_host_slot(dir, key, slots, &ticket.path) {
             Ok(Some(file)) => return Ok(Some(file)),
-            Ok(None) => failing_since = None,
+            Ok(None) => {
+                failing_since = None;
+                // Say where the line stands when the wait starts, then each
+                // minute while it lasts.
+                if std::time::Instant::now() >= next_report {
+                    next_report = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                    if let Ok(queues) = gate_status(dir) {
+                        for queue in queues.iter().filter(|q| q.key == key) {
+                            if queue.stuck() {
+                                tracing::warn!(%queue, "model gate waiting");
+                            } else {
+                                tracing::info!(%queue, "model gate waiting");
+                            }
+                        }
+                    }
+                }
+            }
             Err(error) => {
                 let since = *failing_since.get_or_insert_with(std::time::Instant::now);
                 if since.elapsed() >= GATE_RECOVERY {
@@ -4366,6 +4523,75 @@ mod tests {
             within_gate_wait(None, "m", async { Ok(7) }).await.unwrap(),
             7
         );
+    }
+
+    /// The status line counts a held slot and a waiting turn, removes a dead
+    /// ticket on the way, and calls a line with a free slot and an old waiter
+    /// STUCK.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gate_status_reports_live_queued_and_heals_dead_tickets() {
+        let dir = std::env::temp_dir().join(format!("ocean-gate-status-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            gate_status(&dir).unwrap().is_empty(),
+            "no directory is no queues"
+        );
+        let key = host_gate_key("", "http://127.0.0.1:9/v1", "m");
+        let held = acquire_host_key(&dir, 1, key, None).await.unwrap();
+        let waiting = take_ticket(&dir, key).unwrap();
+        // A dead ticket: on disk, nobody holds its lock.
+        std::fs::write(
+            dir.join(format!("{key:016x}-t-{:024}-{:010}-{:020}", 1, 1, 1)),
+            b"",
+        )
+        .unwrap();
+        let status = gate_status(&dir).unwrap();
+        assert_eq!(status.len(), 1);
+        let line = &status[0];
+        assert_eq!(
+            (line.live, line.slots, line.queued, line.healed),
+            (1, 1, 1, 1)
+        );
+        assert!(!line.stuck());
+        assert!(line.to_string().starts_with(&format!(
+            "model-gate {key:016x} live 1/1, queued 1, oldest pending "
+        )));
+        let stuck = GateStatus {
+            live: 0,
+            oldest: Some(GATE_STUCK_AFTER),
+            ..line.clone()
+        };
+        assert!(stuck.stuck() && stuck.to_string().ends_with(", STUCK"));
+        drop((held, waiting));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// End to end: a turn on a server's relay URL waits while its direct URL
+    /// holds the slot, once both are named as one server; unnamed, they don't.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_named_alias_waits_for_the_holder_on_the_other_url() {
+        let dir = std::env::temp_dir().join(format!("ocean-gate-alias-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (direct, relay) = ("http://127.0.0.1:8110/v1", "http://100.113.218.15:8001/v1");
+        for (spec, shared) in [
+            (format!("{direct}=ds41u,{relay}=ds41u"), true),
+            (String::new(), false),
+        ] {
+            let held = acquire_host_key(&dir, 1, host_gate_key(&spec, direct, "m"), None)
+                .await
+                .unwrap();
+            assert!(held.is_some());
+            let other = tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                acquire_host_key(&dir, 1, host_gate_key(&spec, relay, "m"), None),
+            )
+            .await;
+            assert_eq!(other.is_err(), shared, "spec {spec:?}: waited = shared");
+            drop(held);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Two URLs named as one server share a queue per model; anything not
