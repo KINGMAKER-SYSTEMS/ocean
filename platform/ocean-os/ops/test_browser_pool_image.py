@@ -42,6 +42,28 @@ class BrowserPoolImageContract(unittest.TestCase):
         self.assertIn("-localhost -rfbport \"${VNC_PORT}\"", self.entrypoint)
         self.assertIn("\"0.0.0.0:${NOVNC_PORT}\"", self.entrypoint)
 
+    def test_pool_vnc_secrets_come_from_a_tmpfs_file_x11vnc_deletes(self):
+        # The pool (pool_service.py) writes "<control>\n__BEGIN_VIEWONLY__\n<view>\n"
+        # over `docker exec` stdin; x11vnc(1) -passwdfile treats passwords after
+        # that marker as view-only, and the rm: prefix deletes the file once read.
+        self.assertIn('wait_for_owned_file "${OCEAN_BROWSER_VNC_SECRETS}"', self.entrypoint)
+        self.assertIn('"${OCEAN_BROWSER_VNC_SECRETS}" != /tmp/*', self.entrypoint)
+        self.assertIn('VNC_AUTH=(-passwdfile "rm:${VNC_PASSFILE}")', self.entrypoint)
+        self.assertIn('"${VNC_AUTH[@]}" -forever -shared', self.entrypoint)
+        self.assertLess(
+            self.entrypoint.index('wait_for_owned_file "${OCEAN_BROWSER_VNC_SECRETS}"'),
+            self.entrypoint.index("start x11vnc"),
+        )
+        self.assertNotIn("-viewpasswd", self.entrypoint)
+        self.assertNotIn("-passwd ", self.entrypoint)
+
+    def test_secret_file_wait_is_bounded_and_rejects_links_and_foreign_files(self):
+        start = self.entrypoint.index("wait_for_owned_file() {")
+        body = self.entrypoint[start:self.entrypoint.index("\n}\n", start)]
+        self.assertIn("seq 1 300", body)
+        self.assertIn('! -L "${path}"', body)
+        self.assertIn('-O "${path}"', body)
+
     def test_refuses_to_start_without_tmpfs_tmp(self):
         self.assertIn("/proc/mounts", self.entrypoint)
         self.assertIn('$3 == "tmpfs"', self.entrypoint)

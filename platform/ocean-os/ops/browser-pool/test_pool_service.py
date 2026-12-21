@@ -32,14 +32,17 @@ class FakeRuntime:
         self.removals = 0
         self.created_count = 0
         self.volumes = set()
+        self.vnc_passwords = {}
 
-    def create(self, session_id, headful, seed_profile=None):
+    def create(self, session_id, headful, seed_profile=None, vnc_passwords=None):
         if self.fail_create:
             raise pool.RuntimeUnavailable("docker run exited 125")
         self.created.append((session_id, headful, seed_profile))
+        self.vnc_passwords[session_id] = vnc_passwords
         self.created_count += 1
         self.volumes.add(pool.volume_for(session_id))
-        return pool.Container(session_id, f"cid-{session_id}", 40000 + self.created_count, 50000 + self.created_count)
+        return pool.Container(session_id, f"cid-{session_id}", 40000 + self.created_count,
+                              50000 + self.created_count, f"/devtools/browser/fake-{session_id}")
 
     def remove(self, container):
         self.removals += 1
@@ -254,6 +257,83 @@ class AccessAndSeedTests(PoolServiceTests):
         self.assertEqual(self.pool.leases(), [])
 
 
+class VncAndDocumentTests(PoolServiceTests):
+    def test_each_lease_gets_distinct_control_and_view_passwords_passed_to_runtime(self):
+        alpha = self.pool.acquire("alpha")
+        beta = self.pool.acquire("beta")
+        self.assertEqual(self.runtime.vnc_passwords["alpha"], (alpha.vnc_password, alpha.view_password))
+        for lease in (alpha, beta):
+            self.assertRegex(lease.vnc_password, r"^[A-Za-z0-9]{8}$")
+            self.assertRegex(lease.view_password, r"^[A-Za-z0-9]{8}$")
+            self.assertNotEqual(lease.vnc_password, lease.view_password)
+        self.assertNotEqual(alpha.vnc_password, beta.vnc_password)
+        self.assertNotIn(alpha.vnc_password, repr(alpha))
+        self.assertNotIn(alpha.view_password, repr(alpha))
+
+    def test_new_vnc_passwords_never_returns_equal_pair(self):
+        letters = iter("A" * 16 + "A" * 8 + "B" * 8)
+        with patch.object(pool.secrets, "choice", side_effect=lambda alphabet: next(letters)):
+            self.assertEqual(pool.new_vnc_passwords(), ("AAAAAAAA", "BBBBBBBB"))
+
+    def test_vnc_passfile_marks_the_second_password_view_only(self):
+        self.assertEqual(pool.vnc_passfile("Ctl12345", "View6789"), "Ctl12345\n__BEGIN_VIEWONLY__\nView6789\n")
+        for control, view in (("Ctl12345", "Ctl12345"), ("short", "View6789"), ("Ctl1234\n", "View6789"),
+                              ("Ctl12345", "View678#"), (None, "View6789")):
+            with self.assertRaises(ValueError):
+                pool.vnc_passfile(control, view)
+
+    def test_session_document_contract(self):
+        lease = self.pool.acquire("alpha")
+        control, view = lease.vnc_password, lease.view_password
+        self.assertEqual(pool.session_document(lease, "127.0.0.1"), {
+            "cdp_ws_url": "ws://127.0.0.1:40001/devtools/browser/fake-alpha",
+            "vnc_url": f"http://127.0.0.1:50001/vnc.html#autoconnect=1&view_only=0&password={control}",
+            "vnc_view_url": f"http://127.0.0.1:50001/vnc.html#autoconnect=1&view_only=1&password={view}",
+            "expires_at": pool.format_utc(NOW + pool.DEFAULT_TTL_SECONDS),
+        })
+
+    def test_session_document_keeps_secrets_out_of_the_query_string(self):
+        document = pool.session_document(self.pool.acquire("alpha"), "127.0.0.1")
+        for key in ("vnc_url", "vnc_view_url"):
+            self.assertNotIn("?", document[key])
+            self.assertIn("#", document[key])
+            self.assertLess(document[key].index("#"), document[key].index("password="))
+
+    def test_session_document_brackets_ipv6_advertise_host(self):
+        document = pool.session_document(self.pool.acquire("alpha"), "::1")
+        self.assertTrue(document["cdp_ws_url"].startswith("ws://[::1]:40001/"))
+        self.assertTrue(document["vnc_view_url"].startswith("http://[::1]:50001/vnc.html#"))
+
+    def test_renewed_lease_document_carries_the_new_expiry(self):
+        self.pool.acquire("alpha")
+        self.now += 100
+        document = pool.session_document(self.pool.renew("alpha"), "127.0.0.1")
+        self.assertEqual(document["expires_at"], pool.format_utc(NOW + 100 + pool.DEFAULT_TTL_SECONDS))
+
+    def test_list_sessions_shape_order_and_in_flight_exclusion(self):
+        self.assertEqual(self.pool.list_sessions("127.0.0.1"), {"sessions": []})
+        beta = self.pool.acquire("beta", headful=True)
+        self.now += 5
+        alpha = self.pool.acquire("alpha")
+        self.pool._leases["gamma"] = pool.Lease("gamma", 0.0, 0.0)  # reservation still launching
+        listed = self.pool.list_sessions("127.0.0.1")["sessions"]
+        self.assertEqual([s["session_id"] for s in listed], ["beta", "alpha"])
+        self.assertEqual(listed[0], {
+            "session_id": "beta",
+            "vnc_url": pool.session_document(beta, "127.0.0.1")["vnc_url"],
+            "vnc_view_url": pool.session_document(beta, "127.0.0.1")["vnc_view_url"],
+            "expires_at": pool.format_utc(NOW + pool.DEFAULT_TTL_SECONDS),
+            "headful": True,
+        })
+        self.assertFalse(listed[1]["headful"])
+        self.assertIn(alpha.view_password, listed[1]["vnc_view_url"])
+
+    def test_list_sessions_drops_released_sessions(self):
+        self.pool.acquire("alpha")
+        self.pool.release("alpha")
+        self.assertEqual(self.pool.list_sessions("127.0.0.1"), {"sessions": []})
+
+
 class HealthTests(PoolServiceTests):
     def test_health_ok(self):
         self.pool.acquire("alpha")
@@ -280,8 +360,11 @@ class DockerRuntimeContractTests(unittest.TestCase):
         self.calls = []
         self.answers = {}
 
+        self.kwargs = []
+
         def fake_run(command, **kwargs):
             self.calls.append(command)
+            self.kwargs.append((command, kwargs))
             reply = self.answers.get(command[-1] if command[1:2] != ["cp"] and False else self._key(command))
             if isinstance(reply, Exception):
                 raise reply
@@ -316,10 +399,12 @@ class DockerRuntimeContractTests(unittest.TestCase):
                 "--label", "ocean.browser-pool.session=s1",
                 "--memory", "2g",
                 "--cpus", "1.5",
+                "--tmpfs", "/tmp",
                 "--publish", "127.0.0.1::9222",
                 "--publish", "127.0.0.1::6080",
                 "--env", "OCEAN_BROWSER_PROFILE=/profile",
                 "--env", "OCEAN_BROWSER_HEADLESS=1",
+                "--env", "OCEAN_BROWSER_VNC_SECRETS=/tmp/ocean-vnc-secrets",
                 "--mount", "type=volume,source=ocean-browser-profile-s1,target=/profile",
                 "ocean-browser:latest",
             ],
@@ -328,6 +413,7 @@ class DockerRuntimeContractTests(unittest.TestCase):
         args = runtime.run_args("s1", False)
         self.assertNotIn("--volume", args)
         self.assertFalse(any(":" in a and a.startswith("/") for a in args))
+        self.assertFalse(any("PASSWORD" in a for a in args))
 
     def test_module_constants(self):
         self.assertEqual(pool.DEFAULT_IMAGE, "ocean-browser:latest")
@@ -341,15 +427,21 @@ class DockerRuntimeContractTests(unittest.TestCase):
         self.assertEqual(pool.MIN_TOKEN_LENGTH, 16)
         self.assertEqual(pool.volume_for("s1"), "ocean-browser-profile-s1")
 
-    def test_create_copies_seed_then_starts_container(self):
-        runtime = pool.DockerRuntime()
+    def _ready_runtime(self, **kwargs):
+        runtime = pool.DockerRuntime(**kwargs)
         self.answers[("volume", "create")] = ("ocean-browser-profile-s1\n", "", 0)
         self.answers[("create", "--name")] = ("helper123\n", "", 0)
         self.answers[("run", "--detach")] = ("abc123\n", "", 0)
         self.answers[("port", "9222/tcp")] = ("127.0.0.1:49153\n", "", 0)
         self.answers[("port", "6080/tcp")] = ("127.0.0.1:49154\n", "", 0)
-        container = runtime.create("s1", True, "/seeds/default")
-        self.assertEqual(container, pool.Container("s1", "abc123", 49153, 49154))
+        return runtime
+
+    def test_create_copies_seed_then_starts_container(self):
+        runtime = self._ready_runtime()
+        with patch.object(runtime, "_get_json", return_value=self.VERSION) as get_json:
+            container = runtime.create("s1", True, "/seeds/default", vnc_passwords=self.PASSWORDS)
+        get_json.assert_called_once_with("http://127.0.0.1:49153/json/version")
+        self.assertEqual(container, pool.Container("s1", "abc123", 49153, 49154, "/devtools/browser/guid-1"))
         keys = [self._key(c) for c in self.calls]
         self.assertEqual(keys[0], ("volume", "create"))
         self.assertEqual(self.calls[0], ["docker", "volume", "create", "ocean-browser-profile-s1"])
@@ -360,13 +452,52 @@ class DockerRuntimeContractTests(unittest.TestCase):
         self.assertEqual(self.calls[3], ["docker", "rm", "--force", "helper123"])
         self.assertEqual(self.calls[4], ["docker", *runtime.run_args("s1", True)])
         self.assertIn("OCEAN_BROWSER_HEADLESS=0", self.calls[4])
+        self.assertEqual(self.calls[5][:4], ["docker", "exec", "--interactive", "abc123"])
+
+    VERSION = {"webSocketDebuggerUrl": "ws://127.0.0.1:49153/devtools/browser/guid-1"}
+    PASSWORDS = ("Ctl12345", "View6789")
+
+    def test_vnc_secrets_travel_on_exec_stdin_never_argv(self):
+        runtime = self._ready_runtime()
+        with patch.object(runtime, "_get_json", return_value=self.VERSION):
+            runtime.create("s1", False, vnc_passwords=self.PASSWORDS)
+        execs = [(c, kw) for c, kw in self.kwargs if c[1] == "exec"]
+        self.assertEqual(len(execs), 1)
+        command, kwargs = execs[0]
+        self.assertEqual(kwargs["input"], "Ctl12345\n__BEGIN_VIEWONLY__\nView6789\n")
+        self.assertEqual(command[-1], "/tmp/ocean-vnc-secrets")
+        for call in self.calls:
+            self.assertFalse(any("Ctl12345" in a or "View6789" in a for a in call), call)
+
+    def test_create_discards_the_session_when_cdp_never_answers(self):
+        runtime = self._ready_runtime(ready_seconds=0)
+        with patch.object(runtime, "_get_json", side_effect=ConnectionRefusedError()):
+            with self.assertRaises(pool.RuntimeUnavailable) as caught:
+                runtime.create("s1", False, vnc_passwords=self.PASSWORDS)
+        self.assertEqual(caught.exception.message, "browser never became ready")
+        self.assertEqual([c[1:4] for c in self.calls[-2:]],
+                         [["rm", "--force", "ocean-browser-s1"], ["volume", "rm", "ocean-browser-profile-s1"]])
+
+    def test_cdp_readiness_retries_until_a_browser_target_appears(self):
+        runtime = pool.DockerRuntime()
+        answers = [OSError("refused"), {"Browser": "x"}, ["not", "a", "dict"],
+                   {"webSocketDebuggerUrl": "ws://h/devtools/page/1"},
+                   {"webSocketDebuggerUrl": "ws://127.0.0.1:1/devtools/browser/abc"}]
+        with patch.object(runtime, "_get_json", side_effect=answers), patch.object(pool.time, "sleep") as sleep:
+            self.assertEqual(runtime._cdp_path(1), "/devtools/browser/abc")
+        self.assertEqual(sleep.call_count, 4)
+
+    def test_create_without_vnc_passwords_is_refused_before_docker(self):
+        with self.assertRaises(ValueError):
+            pool.DockerRuntime().create("s1", False)
+        self.assertEqual(self.calls, [])
 
     def test_failed_create_discards_container_and_volume(self):
         runtime = pool.DockerRuntime()
         self.answers[("volume", "create")] = ("ocean-browser-profile-s1\n", "", 0)
         self.answers[("run", "--detach")] = ("", "docker: daemon error", 125)
         with self.assertRaises(pool.RuntimeUnavailable):
-            runtime.create("s1", False)
+            runtime.create("s1", False, vnc_passwords=self.PASSWORDS)
         self.assertEqual(self.calls[0], ["docker", "volume", "create", "ocean-browser-profile-s1"])
         self.assertEqual(self.calls[1][:2], ["docker", "run"])
         tail = [c[1:4] for c in self.calls[2:]]
@@ -377,7 +508,7 @@ class DockerRuntimeContractTests(unittest.TestCase):
         runtime = pool.DockerRuntime(("docker-missing-xyz",))
         with patch.object(pool.subprocess, "run", side_effect=FileNotFoundError("docker-missing-xyz")):
             with self.assertRaises(pool.RuntimeUnavailable):
-                runtime.create("s1", False)
+                runtime.create("s1", False, vnc_passwords=self.PASSWORDS)
 
     def test_remove_succeeds_only_once_volume_is_confirmed_gone(self):
         runtime = pool.DockerRuntime()

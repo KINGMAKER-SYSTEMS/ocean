@@ -102,6 +102,18 @@ sys.exit(0 if banner.startswith(b"RFB ") else 1)
   return 1
 }
 
+# Succeeds once a regular file owned by this user exists at the path, within
+# the bounded retries.
+wait_for_owned_file() {
+  local path="$1" attempt
+  for attempt in $(seq 1 300); do
+    [[ -f "${path}" && ! -L "${path}" && -O "${path}" ]] && return 0
+    sleep 0.1
+  done
+  echo "browser-pool: timed out waiting for ${path}" >&2
+  return 1
+}
+
 # Fails if any started child has already exited.
 require_children_running() {
   local pid
@@ -118,19 +130,36 @@ wait_for_socket "/tmp/.X11-unix/X${DISPLAY_VALUE#:}"
 
 DISPLAY="${DISPLAY_VALUE}" start openbox --sm-disable
 
-# VNC password: VNC_PASSWORD when provided, otherwise random per container.
-if [[ -n "${VNC_PASSWORD:-}" ]]; then
-  vnc_secret="${VNC_PASSWORD}"
+# VNC passwords. Under the pool, OCEAN_BROWSER_VNC_SECRETS names (it never
+# holds) a tmpfs path that the pool fills over `docker exec` stdin with an
+# x11vnc password file: the control password, then __BEGIN_VIEWONLY__ and the
+# view-only password. The secrets never appear in the environment, argv,
+# `docker inspect` or the writable overlay, and x11vnc deletes the file once
+# read (rm:). Standalone: VNC_PASSWORD when provided, otherwise random per
+# container, printed once to the log.
+if [[ -n "${OCEAN_BROWSER_VNC_SECRETS:-}" ]]; then
+  if [[ "${OCEAN_BROWSER_VNC_SECRETS}" != /tmp/* || "${OCEAN_BROWSER_VNC_SECRETS}" == *..* ]]; then
+    echo "browser-pool: OCEAN_BROWSER_VNC_SECRETS must be a path under /tmp" >&2
+    exit 1
+  fi
+  wait_for_owned_file "${OCEAN_BROWSER_VNC_SECRETS}"
+  mv "${OCEAN_BROWSER_VNC_SECRETS}" "${VNC_PASSFILE}"
+  VNC_AUTH=(-passwdfile "rm:${VNC_PASSFILE}")
 else
-  vnc_secret="$(openssl rand -hex 4)"
-  echo "browser-pool: generated VNC password: ${vnc_secret}"
+  if [[ -n "${VNC_PASSWORD:-}" ]]; then
+    vnc_secret="${VNC_PASSWORD}"
+  else
+    vnc_secret="$(openssl rand -hex 4)"
+    echo "browser-pool: generated VNC password: ${vnc_secret}"
+  fi
+  x11vnc -storepasswd "${vnc_secret}" "${VNC_PASSFILE}" >/dev/null 2>&1
+  unset vnc_secret
+  VNC_AUTH=(-rfbauth "${VNC_PASSFILE}")
 fi
-x11vnc -storepasswd "${vnc_secret}" "${VNC_PASSFILE}" >/dev/null 2>&1
-unset vnc_secret
 
 # x11vnc listens on loopback only; noVNC is the sole exposed VNC path.
 start x11vnc -display "${DISPLAY_VALUE}" -localhost -rfbport "${VNC_PORT}" \
-  -rfbauth "${VNC_PASSFILE}" -forever -shared -noxdamage -quiet
+  "${VNC_AUTH[@]}" -forever -shared -noxdamage -quiet
 
 start websockify --web "${NOVNC_WEB}" "0.0.0.0:${NOVNC_PORT}" "127.0.0.1:${VNC_PORT}"
 

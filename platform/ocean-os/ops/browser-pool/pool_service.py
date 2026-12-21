@@ -6,21 +6,27 @@ pool. ``DockerRuntime`` is the only code that talks to Docker, and it does so
 through the ``docker`` command line so ``--context colima`` and friends work
 unchanged. ``PoolService`` owns the leases and never touches Docker directly,
 which is what keeps the lease model testable without a daemon. There is no
-HTTP layer here yet.
+HTTP layer here yet; ``session_document`` and ``PoolService.list_sessions``
+build the documents it returns.
 """
 
 from __future__ import annotations
 
 import hmac
+import json
 import os
 import re
+import secrets
 import shutil
+import string
 import subprocess
 import threading
 import time
-from dataclasses import dataclass
+import urllib.request
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 # Image and container contract. Every value the browser image and the daemon
 # rely on is pinned here; change the image and these together.
@@ -37,12 +43,22 @@ DEFAULT_JOB = "ocean-browser-pool"
 PROFILE_TARGET = "/profile"
 PROFILE_ENV = "OCEAN_BROWSER_PROFILE"
 HEADLESS_ENV = "OCEAN_BROWSER_HEADLESS"
+# The VNC passwords reach the container over ``docker exec`` stdin and land at
+# this tmpfs path; the environment only carries the path, never a secret.
+VNC_SECRETS_ENV = "OCEAN_BROWSER_VNC_SECRETS"
+VNC_SECRETS_PATH = "/tmp/ocean-vnc-secrets"
+# VNC authentication only uses the first 8 characters of a password.
+VNC_PASSWORD_LENGTH = 8
+VNC_PASSWORD_ALPHABET = string.ascii_letters + string.digits
+VNC_PASSWORD_PATTERN = re.compile(r"[A-Za-z0-9]{%d}" % VNC_PASSWORD_LENGTH)
+VIEW_ONLY_MARKER = "__BEGIN_VIEWONLY__"
 
 # Pool policy defaults.
 DEFAULT_MAX_SESSIONS = 20
 DEFAULT_TTL_SECONDS = 30 * 60
 DEFAULT_MIN_FREE_GB = 30
 MIN_TOKEN_LENGTH = 16
+DEFAULT_READY_SECONDS = 90.0
 
 BYTES_PER_GB = 1 << 30
 SESSION_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
@@ -76,6 +92,7 @@ class Container:
     container_id: str
     cdp_port: int
     vnc_port: int
+    cdp_path: str = ""  # browser target Chromium reported once ready: /devtools/browser/<id>
 
 
 @dataclass
@@ -91,11 +108,55 @@ class Lease:
     expires_at: float
     container: Container | None = None
     headful: bool = False
+    vnc_password: str = field(default="", repr=False)
+    view_password: str = field(default="", repr=False)
 
 
 def volume_for(session_id):
     """Named Docker volume that holds the session's copied profile."""
     return VOLUME_PREFIX + session_id
+
+
+def new_vnc_passwords():
+    """Two distinct random VNC passwords: (control, view-only)."""
+    while True:
+        control, view = ("".join(secrets.choice(VNC_PASSWORD_ALPHABET) for _ in range(VNC_PASSWORD_LENGTH))
+                         for _ in range(2))
+        if control != view:
+            return control, view
+
+
+def vnc_passfile(control, view):
+    """x11vnc ``-passwdfile`` text: the control password, then the view-only one after the marker."""
+    if (not all(isinstance(p, str) and VNC_PASSWORD_PATTERN.fullmatch(p) for p in (control, view))
+            or control == view):
+        raise ValueError("VNC passwords must be two distinct 8-character alphanumeric strings")
+    return f"{control}\n{VIEW_ONLY_MARKER}\n{view}\n"
+
+
+def _url_host(host):
+    """``host`` ready for a URL authority: IPv6 literals are bracketed."""
+    return f"[{host}]" if ":" in host and not host.startswith("[") else host
+
+
+def session_document(lease, advertise_host):
+    """The document POST /sessions (201) and POST /sessions/{id}/renew (200) return.
+
+    ``advertise_host`` is where clients reach the published loopback ports.
+    The noVNC links carry their password in the URL fragment, which browsers
+    never send to a server, so it stays out of access logs; noVNC reads
+    ``password``, ``autoconnect`` and ``view_only`` from the fragment first.
+    ``view_only`` is explicit in both links because noVNC stores it per origin.
+    """
+    container = lease.container
+    host = _url_host(advertise_host)
+    novnc = f"http://{host}:{container.vnc_port}/vnc.html#autoconnect=1"
+    return {
+        "cdp_ws_url": f"ws://{host}:{container.cdp_port}{container.cdp_path}",
+        "vnc_url": f"{novnc}&view_only=0&password={lease.vnc_password}",
+        "vnc_view_url": f"{novnc}&view_only=1&password={lease.view_password}",
+        "expires_at": format_utc(lease.expires_at),
+    }
 
 
 def format_utc(epoch_seconds):
@@ -140,14 +201,16 @@ class DockerRuntime:
     text.
     """
 
-    def __init__(self, command=("docker",), image=DEFAULT_IMAGE, job=DEFAULT_JOB, timeout=120.0):
+    def __init__(self, command=("docker",), image=DEFAULT_IMAGE, job=DEFAULT_JOB, timeout=120.0,
+                 ready_seconds=DEFAULT_READY_SECONDS):
         self.command = tuple(command)
         self.image = image
         self.job = job
         self.timeout = timeout
+        self.ready_seconds = ready_seconds
 
-    def run(self, *args, check=True):
-        """Run ``docker <args>`` and return the CompletedProcess with text output."""
+    def run(self, *args, check=True, input=None):
+        """Run ``docker <args>`` (``input`` goes to stdin) and return the CompletedProcess with text output."""
         command = [*self.command, *args]
         try:
             result = subprocess.run(
@@ -156,6 +219,7 @@ class DockerRuntime:
                 encoding="utf-8",
                 errors="replace",
                 timeout=self.timeout,
+                input=input,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise RuntimeUnavailable(f"docker {args[0] if args else ''} could not run") from exc
@@ -169,7 +233,10 @@ class DockerRuntime:
         """Exact ``docker run`` arguments (after the command prefix) for one browser.
 
         Loopback-only ephemeral host ports, no host mounts: the profile is a
-        named volume populated by copy, never a bind mount.
+        named volume populated by copy, never a bind mount. ``/tmp`` is a
+        tmpfs, which the image's entrypoint requires for its profile and VNC
+        secrets. The environment names where the VNC secrets will appear; the
+        secrets themselves arrive over ``docker exec`` stdin after start.
         """
         return [
             "run", "--detach",
@@ -178,10 +245,12 @@ class DockerRuntime:
             "--label", f"{SESSION_LABEL}={session_id}",
             "--memory", MEMORY_LIMIT,
             "--cpus", CPU_LIMIT,
+            "--tmpfs", "/tmp",
             "--publish", f"127.0.0.1::{CDP_PORT}",
             "--publish", f"127.0.0.1::{VNC_PORT}",
             "--env", f"{PROFILE_ENV}={PROFILE_TARGET}",
             "--env", f"{HEADLESS_ENV}={'0' if headful else '1'}",
+            "--env", f"{VNC_SECRETS_ENV}={VNC_SECRETS_PATH}",
             "--mount", f"type=volume,source={volume_for(session_id)},target={PROFILE_TARGET}",
             self.image,
         ]
@@ -213,12 +282,49 @@ class DockerRuntime:
                 return int(host_port)
         raise RuntimeUnavailable(f"no host port published for {container_port}/tcp")
 
-    def create(self, session_id, headful, seed_profile=None):
+    def _deliver_vnc_secrets(self, container_id, vnc_passwords):
+        """Write the x11vnc password file into the container's tmpfs over stdin, atomically.
+
+        Nothing secret is in argv, the environment or ``docker inspect``; the
+        entrypoint waits for the file and x11vnc deletes it once read.
+        """
+        self.run(
+            "exec", "--interactive", container_id,
+            "sh", "-c", 'umask 077 && cat > "$1.part" && mv "$1.part" "$1"', "sh", VNC_SECRETS_PATH,
+            input=vnc_passfile(*vnc_passwords),
+        )
+
+    def _get_json(self, url):
+        """GET ``url`` without any environment proxy and decode the JSON body."""
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(url, timeout=2) as response:
+            return json.loads(response.read(1 << 16))
+
+    def _cdp_path(self, cdp_port):
+        """Wait (bounded) until Chromium answers ``/json/version``; return its browser target path."""
+        deadline = time.monotonic() + self.ready_seconds
+        while True:
+            try:
+                ws_url = self._get_json(f"http://127.0.0.1:{cdp_port}/json/version")["webSocketDebuggerUrl"]
+                path = urlsplit(ws_url).path
+                if path.startswith("/devtools/browser/"):
+                    return path
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                pass
+            if time.monotonic() >= deadline:
+                raise RuntimeUnavailable("browser never became ready")
+            time.sleep(0.5)
+
+    def create(self, session_id, headful, seed_profile=None, vnc_passwords=None):
         """Create the session volume, copy the seed profile in, start the browser.
 
-        Any failure after the volume exists tears the session down before it
-        propagates, so a failed launch leaves neither container nor volume.
+        ``vnc_passwords`` is the (control, view-only) pair handed to x11vnc.
+        Returns once CDP answers. Any failure after the volume exists tears
+        the session down before it propagates, so a failed launch leaves
+        neither container nor volume.
         """
+        if vnc_passwords is None:
+            raise ValueError("create needs the session's VNC passwords")
         volume = volume_for(session_id)
         self.run("volume", "create", volume)
         try:
@@ -227,12 +333,10 @@ class DockerRuntime:
             container_id = self.run(*self.run_args(session_id, headful)).stdout.strip()
             if not container_id:
                 raise RuntimeUnavailable("docker run returned no container id")
-            return Container(
-                session_id,
-                container_id,
-                self._host_port(container_id, CDP_PORT),
-                self._host_port(container_id, VNC_PORT),
-            )
+            self._deliver_vnc_secrets(container_id, vnc_passwords)
+            cdp_port = self._host_port(container_id, CDP_PORT)
+            vnc_port = self._host_port(container_id, VNC_PORT)
+            return Container(session_id, container_id, cdp_port, vnc_port, self._cdp_path(cdp_port))
         except Exception:
             self.discard(session_id)
             raise
@@ -345,13 +449,34 @@ class PoolService:
         with self._lock:
             return list(self._leases.values())
 
+    def list_sessions(self, advertise_host):
+        """The GET /sessions document: every launched lease, oldest first, with its noVNC links.
+
+        In-flight reservations are left out; they have no container to watch yet.
+        """
+        with self._lock:
+            leases = sorted((l for l in self._leases.values() if l.container is not None),
+                            key=lambda l: (l.created_at, l.session_id))
+            sessions = []
+            for lease in leases:
+                document = session_document(lease, advertise_host)
+                sessions.append({
+                    "session_id": lease.session_id,
+                    "vnc_url": document["vnc_url"],
+                    "vnc_view_url": document["vnc_view_url"],
+                    "expires_at": document["expires_at"],
+                    "headful": lease.headful,
+                })
+            return {"sessions": sessions}
+
     def acquire(self, session_id, seed_profile=None, headful=False):
         """Lease a browser for ``session_id``: reserved first, then launched.
 
         Reservations count against ``max_sessions`` and the disk floor is
         checked before anything is created. A failed launch frees its
         reservation; a session released mid-launch has its late container
-        removed instead of leaked.
+        removed instead of leaked. Each lease gets a fresh control and
+        view-only VNC password.
         """
         require_session_id(session_id)
         seed = self.resolve_seed(seed_profile) if seed_profile is not None else None
@@ -367,8 +492,9 @@ class PoolService:
             if free_gb < self.min_free_gb:
                 raise PoolError(507, "low_disk", f"{free_gb:.1f} GB free is below the {self.min_free_gb} GB floor")
             self._leases[session_id] = Lease(session_id, 0.0, 0.0, None, bool(headful))
+        vnc_passwords = new_vnc_passwords()
         try:
-            container = self._runtime.create(session_id, bool(headful), seed)
+            container = self._runtime.create(session_id, bool(headful), seed, vnc_passwords=vnc_passwords)
         except Exception as exc:
             with self._lock:
                 self._leases.pop(session_id, None)
@@ -379,6 +505,7 @@ class PoolService:
             lease = self._leases.get(session_id)
             if lease is not None:
                 lease.container = container
+                lease.vnc_password, lease.view_password = vnc_passwords
                 lease.created_at = self._clock()
                 lease.expires_at = lease.created_at + self.ttl_seconds
                 return lease
