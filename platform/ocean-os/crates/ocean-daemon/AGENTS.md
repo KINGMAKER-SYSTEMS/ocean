@@ -1,5 +1,15 @@
 # ocean-daemon — HTTP Daemon
 
+## Voice STT upstream core (#1783)
+
+`voice_speech.rs` owns typed, sanitized STT provider errors, provider/local-kind
+selection, duration-scaled request timeouts, multipart builders, and the
+injectable-URL `transcribe`/shared `stt_post` path. `POST /v1/voice/stt`
+supplies `XAI_STT_URL` for xAI and falls back to OpenAI (`transcribe_openai`)
+via `resolve_openai_realtime_api_key()`. Verify with
+`cargo test --locked -p ocean-daemon --bin ocean-daemon voice_speech`.
+
+
 ## Purpose
 
 This crate owns the long-running Ocean HTTP service on `:4780`, including API routes, SSE event streaming, daemon runtime authority, and client-facing turn orchestration.
@@ -544,13 +554,31 @@ target.
   `voice_speech::MAX_STT_AUDIO_BYTES` (12 MiB) so a 5-minute 16 kHz mono WAV
   (~9.6 MB) is accepted; larger bodies return `413 Payload Too Large`.
 - `src/voice_speech.rs` classifies STT request, transport, HTTP status and
-  malformed-success errors. Only transport failures and 5xx warrant fallback.
-  Deferred request-builder failures stay local request errors; successful JSON
-  must be valid UTF-8. Redact the supplied credential from HTTP error details
-  before Unicode-safe truncation, so echoed keys never reach logs or clients.
-  Its OpenAI multipart client uses `whisper-1`, English and JSON with format-specific
-  MIME metadata; `/v1/voice/stt` remains xAI-only until fallback policy is wired.
-  Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon voice`.
+  malformed-success errors. Only transport/timeout failures and 5xx warrant
+  fallback. Deferred request-builder failures stay local request errors;
+  successful JSON must be valid UTF-8. HTTP errors are classified directly from
+  the status without reading or forwarding raw provider bodies, and
+  `sanitize_upstream_error` strips credentials, links, headers, and opaque
+  tokens from local transport/parse details before Unicode-safe truncation.
+  Its OpenAI multipart client (`transcribe_openai`) uses `whisper-1`, English
+  and JSON with format-specific MIME metadata.
+- `POST /v1/voice/stt` is xAI-first with an OpenAI (`whisper-1`) fallback via
+  `voice_speech::transcribe_with_fallback`, bounded auth-file credential lookups
+  (`startup::resolve_*_stt_key_bounded`), and a shared 95s/55s timeout deadline.
+  xAI (`transcribe`) is tried when `XAI_API_KEY` / auth.json `xai` resolves;
+  OpenAI is used when xAI has no key or fails with a transport/timeout error or
+  5xx. Other xAI errors (4xx, request, malformed) return 502 prefixed `xAI: `
+  without calling OpenAI. The OpenAI key comes only from
+  `ocean_providers::resolve_openai_realtime_api_key` (dedicated voice credential);
+  the route must never read the agent `openai` provider block. Responses: `200
+  {"text"}`, `503` naming both credential sources when neither key exists (checked
+  before the empty-body `400`), `502 {"error"}` on failure (`xAI: ...`,
+  `OpenAI: ...`, or `xAI: ...; OpenAI: ...` when both ran). The answering provider
+  is logged as `tracing::info!(provider = "xai"|"openai", "voice stt answered")`;
+  fallback and failures log at `warn`. `startup::stt_readiness` and `/health`
+  `stt` recognize both xAI (`xai-batch`/`xai`) and OpenAI Realtime
+  (`openai-batch`/`openai`) while keeping Deepgram-only not ready. Verify with
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon voice` and `stt_readiness`.
 - `POST /v1/voice/realtime/client-secret` resolves only the dedicated Realtime
   voice credential (`OCEAN_OPENAI_REALTIME_API_KEY`,
   `OPENAI_REALTIME_API_KEY`, or auth-file `openai-realtime.api_key`). It must
@@ -754,6 +782,7 @@ target.
 - `POST /v1/rooms/persistent/{key}/outbox/retry` is the strict retry adapter: accepts `{ "client_event_id": "<id>" }`, returns 202 on durable requeue, 403 revoked, 404 for an unknown room or item, 409 pending/local, 400 for malformed or non-object body, or sanitized store 500 on internal error. No network or provider calls; the adapter owns only HTTP validation, store lookup, and wake publication.
 - `longhouse_preparation.rs` owns only the directory-scoped prepare/inspect/workflow HTTP request/projection adapters; its state projection carries no runtime execution handle. Preserve Axum methods/default envelopes, PR #292 exact-token evidence and redaction, cwd roots/cache choice, and all three `spawn_blocking` fail-open lanes. Keep route composition, librarian query/fetch, compatibility subagent spec, and all governance/title/escrow/recall state in `main.rs`; ranking/cache algorithms remain in `ocean-longhouse`. The deferred cached skill-path symlink-retarget finding must be resolved separately before any librarian extraction.
 - `longhouse_turn_preparation.rs` owns only the fresh default-on opt-out gate, deterministic advisory rendering/application, fixed 250 ms deadline, and cached read-only `TurnPrep` selection inside one blocking closure. Keep all three call sites in `main.rs` with exact caller-cwd, request/permit/acknowledgement, event/runtime, raw-versus-guided prompt, and browser-layer order. The exact call-site guard counts production preparation/application calls only; it pins the legacy registration-aware handlers and the agent turn’s resolved cwd, session lease, lifecycle scope, and raw-prompt title before runtime execution. Verify with `cargo test --locked -p ocean-daemon tests::longhouse_turn_preparation_call_sites_and_order_are_exact`. Helper-owned warnings remain fixed-field, while delegated loader path logs, unsanitized advisory names/descriptions, and uncancelled timed-out work behind the process-wide cache lock remain documented separate risks rather than extraction scope.
+  Run `cargo test -p ocean-daemon longhouse_turn_preparation::` for missing and empty cwd defaults, checkout grants, and project skill source mappings.
 - `longhouse_topics.rs` owns only the detached scripted demo producer and read-only topic list/detail HTTP adapters over the existing `AppState::{agent_events,longhouse}` handles. Preserve the immediate acknowledgement, exact 17-event/delay/content/ID/tally sequence, projection-before-publication with no lock across publish/await, demo skip-on-poison/live-publication asymmetry, list/detail poison recovery, and exact UUID/error/envelope behavior. Keep `longhouse_routes()`, `AppState`, startup's one registry shared with runtime extensions, HTTP/SSE composition, and every title/escrow/revoker/recall/breach/board control path in `main.rs`; do not add a helper, registry, service seam, or broader governance authority here.
 - `longhouse_governance_control.rs` owns only the exact 13-definition claim/revoke/recall/breach/board HTTP adapter boundary. Revoke/recall/breach/board have no caller-authentication extractor: Host/browser-write guards and CORS are the current deployment posture, not authentication. Recall deduplicates caller-supplied voter UUIDs and omitted/zero threshold clamps to one; accepted live-title breach reports accrue persisted strikes, while a post-close report returns 200 with zero strikes rather than 409; board state is an in-memory projection whose poisoned second lock can skip mutation while still publishing and returning success. Preserve these characterized behaviors without endorsing them; keep `AppState`, route composition, Revoker/recall construction, and title storage in composition.
 - `longhouse_convene.rs` owns only the real convene HTTP handler, its request type, and the federation parser: ready-model admission against `known_models_with_readiness` (audit-grade rosters, never silent fallback), the awaited `ocean_longhouse::convene` council over the production provider wire with the `SystemClock`, registry-first projection (`ingest` before `bus.emit`, std Mutex guard dropped before any await), the durable firekeeper grant plus `bind_decision` into `AppState.titles`, and one-time raw-token delivery in the direct HTTP response only — the token and durable title id never appear on any bus frame, event, or projection. `converged` reflects grant success (grant failure maps a converged council to `converged: false`); grant-success/bind-failure still delivers the token. The deterministic characterization (`convene_converged_council_grants_binds_and_delivers_the_raw_token`) uses only the production GLM configuration seam (`OCEAN_GLM_BASE_URL` + `OCEAN_GLM_API_KEY`) against a loopback OpenAI-compatible endpoint; do not add a resolver, clock, or handle seam. Keep `longhouse_routes()`, both convene mounts, `AppState`, startup registry/title construction, and SSE/bus policy in `main.rs`; council/quorum/title algorithms remain in `ocean-longhouse`.
@@ -1362,6 +1391,10 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
 - `tests/voice_speech/openai_client.rs` — OpenAI STT multipart, loopback HTTP
   and structured failure classification fixtures, including credential redaction,
   deferred builder failures and invalid UTF-8 → `src/voice_speech.rs`.
+- `tests/voice_speech/stt_fallback.rs` — `POST /v1/voice/stt` handler-level
+  fallback order fixtures (xAI first, OpenAI fallback on missing xAI key / 5xx /
+  transport error, no fallback on 4xx, 503 naming both missing credentials,
+  provider logging) → `src/main.rs`.
 
 - [Call HTTP adapters](../../docs/specs/2026-12-15-ocean-daemon-calls-extraction-manifest.md) and
   [call sessions](../../docs/specs/2026-12-15-ocean-daemon-call-session-extraction-manifest.md) → `src/calls.rs`.
@@ -1415,6 +1448,10 @@ Verify with `cargo test --locked -p ocean-daemon room_tools::tests::outbound_url
 
 Issue #1238 adds direct, network-free tests for `bounded_text`, `url_ip_host`,
 and `is_loopback_host`. Verify with `cargo test -p ocean-daemon room_tools`.
+
+Issue #1986 directly tests `RoomTurnBinding::require_grant` for granted and
+ungranted capabilities and cancellation overriding a grant. Verify with
+`cargo test -p ocean-daemon room_tools::`.
 
 Issue #692: outbound Room tool fixtures must persist the Human owner, bootstrap
 the package-derived Agent and its attribution, then authorize the explicit

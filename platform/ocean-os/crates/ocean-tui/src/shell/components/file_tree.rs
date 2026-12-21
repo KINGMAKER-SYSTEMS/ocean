@@ -339,4 +339,58 @@ mod tests {
         assert_eq!(depth_prefix(3), guide.repeat(3));
         assert_eq!(depth_prefix(5).matches(guide).count(), 5);
     }
+
+    #[test]
+    fn set_root_with_the_same_root_keeps_tree_and_scroll() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "").unwrap();
+        let mut component = FileTreeComponent::new(dir.path().to_path_buf());
+        component.tree.selected = 1;
+        component.scroll = 7;
+
+        component.set_root(dir.path().to_path_buf());
+
+        assert_eq!(component.tree.root, dir.path());
+        assert_eq!(component.tree.selected, 1);
+        assert_eq!(component.scroll, 7);
+    }
+
+    #[test]
+    fn set_root_with_a_different_root_replaces_tree_and_resets_scroll() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        std::fs::write(first.path().join("old.txt"), "").unwrap();
+        std::fs::write(second.path().join("new.txt"), "").unwrap();
+        std::fs::write(second.path().join("other.txt"), "").unwrap();
+        let mut component = FileTreeComponent::new(first.path().to_path_buf());
+        component.tree.selected = 0;
+        component.scroll = 7;
+
+        component.set_root(second.path().to_path_buf());
+
+        assert_eq!(component.tree.root, second.path());
+        assert_eq!(component.scroll, 0);
+        let names: Vec<_> = component
+            .tree
+            .entries
+            .iter()
+            .map(|e| e.path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["new.txt", "other.txt"]);
+    }
+
+    #[test]
+    fn rescan_reports_false_when_unchanged_and_true_after_a_new_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "").unwrap();
+        let mut component = FileTreeComponent::new(dir.path().to_path_buf());
+
+        assert!(!component.rescan());
+
+        std::fs::write(dir.path().join("b.txt"), "").unwrap();
+        assert!(component.rescan());
+        assert_eq!(component.tree.entries.len(), 2);
+        assert!(!component.rescan());
+    }
 }

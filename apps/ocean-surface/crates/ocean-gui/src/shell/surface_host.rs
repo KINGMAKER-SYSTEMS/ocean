@@ -445,4 +445,35 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn host_bounds_visible_needs_at_least_one_pixel_per_axis() {
+        fn bounds(width: f64, height: f64) -> HostBounds {
+            HostBounds {
+                x: 0.0,
+                y: 0.0,
+                width,
+                height,
+            }
+        }
+
+        assert!(bounds(1.0, 1.0).visible());
+        assert!(!bounds(0.0, 100.0).visible());
+        assert!(!bounds(100.0, 0.0).visible());
+        assert!(!bounds(0.99, 50.0).visible());
+        assert!(!bounds(-10.0, -10.0).visible());
+        assert!(!bounds(50.0, -2.0).visible());
+    }
+
+    #[test]
+    fn host_bounds_visible_ignores_origin_position() {
+        let bounds = HostBounds {
+            x: -640.0,
+            y: -360.0,
+            width: 1280.0,
+            height: 720.0,
+        };
+
+        assert!(bounds.visible());
+    }
 }

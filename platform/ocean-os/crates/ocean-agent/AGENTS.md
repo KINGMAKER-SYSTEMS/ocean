@@ -556,6 +556,8 @@ transcripts by session id.
 
 ## Verification
 
+- `cargo test -p ocean-agent --test new_session_client_type` covers preservation
+  of present client types and the headless fallback for absent or blank values.
 - `cargo test -p ocean-agent session::` covers Recall hit ordering and phrase
   normalization, plus the persisted workspace-folder slug format.
 
@@ -593,7 +595,9 @@ transcripts by session id.
 - `cargo test -p ocean-agent save_removes_orphaned_duplicate_session_files_across_buckets --locked`
 - `cargo test -p ocean-agent project::tests --locked` — concurrent thread/process
   mutations, complete reader snapshots, and temp-file failure cleanup.
-- `cargo test --locked -p ocean-agent --lib project_instruction`
+- `cargo test --locked -p ocean-agent --lib project_instruction::` covers direct
+  workspace boundary resolution, ancestor traversal, and confined reads, as
+  well as project skill snapshots.
 - `cargo test -p ocean-agent room_history --locked`
 - `cargo test -p ocean-agent room_mail::tests` — page-limit clamping, Unicode
   truncation and message ID bounds; sourced list/read/search data, readable
@@ -648,3 +652,7 @@ execution context while retaining the original durable prompt.
   the parent's title and source; `session_display_title` applies the same
   preamble stripping to legacy titles and first-user fallback text. Validate
   with `cargo test --locked -p ocean-agent --lib session::title_tests`.
+- Auto-title prompt tests pin the system instruction to an unquoted,
+  punctuation-free 3-7 word title and preserve multiline or empty conversation
+  excerpts verbatim. Validate with
+  `cargo test --locked -p ocean-agent session::autotitle::`.

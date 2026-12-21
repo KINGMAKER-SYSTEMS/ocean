@@ -1240,4 +1240,38 @@ mod tests {
         );
         assert_eq!(super::should_parallelize(usize::MAX), multi_worker);
     }
+
+    #[test]
+    fn with_walk_pool_returns_operation_value() {
+        assert_eq!(super::with_walk_pool(|| 41 + 1), 42);
+
+        let text = super::with_walk_pool(|| String::from("walker"));
+        assert_eq!(text, "walker");
+
+        let values = super::with_walk_pool(|| vec![1_u32, 2, 3]);
+        assert_eq!(values, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn with_walk_pool_runs_on_walker_pool_or_calling_thread() {
+        let caller = std::thread::current().id();
+        let workers = super::walk_workers();
+        let (thread_id, pool_index, pool_threads) = super::with_walk_pool(|| {
+            (
+                std::thread::current().id(),
+                rayon::current_thread_index(),
+                rayon::current_num_threads(),
+            )
+        });
+
+        if workers > 1 {
+            // Ran inside the dedicated walker pool, not the global Rayon pool.
+            assert_ne!(thread_id, caller);
+            assert!(pool_index.is_some());
+            assert_eq!(pool_threads, workers);
+        } else {
+            // Serial fallback executes on the calling thread.
+            assert_eq!(thread_id, caller);
+        }
+    }
 }
