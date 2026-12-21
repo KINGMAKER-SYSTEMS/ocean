@@ -220,9 +220,12 @@ mod turn_continuation;
 mod voice_realtime;
 /// Experimental Codex app-server realtime client.
 mod voice_realtime_codex;
-/// xAI STT + TTS endpoints (voice phase 4) — the daemon holds the xAI key
-/// so the surface proxy never needs it.
+/// xAI STT + TTS endpoints with OpenAI STT fallback — the daemon holds
+/// provider credentials so the surface proxy never needs them.
 mod voice_speech;
+#[cfg(test)]
+#[path = "../tests/voice_speech/stt_fallback.rs"]
+mod voice_stt_fallback_tests;
 #[cfg(windows)]
 mod windows_skill_file;
 /// Pure ordinary agent-turn and session-read cwd/workspace policy.
@@ -9649,16 +9652,80 @@ where
     ))
 }
 
-/// Transcribe raw audio bytes via xAI STT with OpenAI fallback (voice phase 4).
-/// The daemon holds the provider keys; the surface proxy forwards `/api/stt` here so the browser
-/// never touches the provider credential.
+/// Transcribe raw audio bytes via xAI STT with OpenAI transcription fallback
+/// (voice phase 4). The daemon holds the provider keys; the surface proxy
+/// forwards `/api/stt` here so the browser never touches the provider
+/// credential. Fallback order: xAI, then OpenAI (`resolve_openai_realtime_api_key`)
+/// when xAI is unconfigured or returns a transport/timeout/5xx error, then 503
+/// naming both.
 async fn voice_stt(
     State(_state): State<AppState>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> (StatusCode, Json<Value>) {
-    let xai_key = ocean_providers::resolve_xai_api_key();
-    let openai_key = ocean_providers::resolve_openai_realtime_api_key();
+    let attempt_timeout =
+        voice_speech::stt_timeout_for_clip_len(body.len()).min(voice_speech::STT_ATTEMPT_TIMEOUT);
+    voice_stt_inner(
+        &headers,
+        &body,
+        (voice_speech::STT_TOTAL_TIMEOUT, attempt_timeout),
+        startup::resolve_xai_stt_key_bounded,
+        startup::resolve_openai_stt_key_bounded,
+        |key, audio, format, timeout| async move {
+            voice_speech::transcribe(&key, audio, format, voice_speech::XAI_STT_URL, timeout).await
+        },
+        |key, audio, format| async move {
+            voice_speech::transcribe_openai(&key, audio, format).await
+        },
+    )
+    .await
+}
+
+async fn run_stt_attempt<E, F, Fut>(
+    deadline: tokio::time::Instant,
+    attempt_timeout: std::time::Duration,
+    timeout_err: impl FnOnce(&'static str) -> E,
+    run: F,
+) -> Result<String, E>
+where
+    F: FnOnce(std::time::Duration) -> Fut,
+    Fut: std::future::Future<Output = Result<String, E>>,
+{
+    let budget = deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .min(attempt_timeout);
+    if budget.is_zero() {
+        return Err(timeout_err("stt request deadline exhausted"));
+    }
+    tokio::time::timeout(budget, run(budget))
+        .await
+        .unwrap_or_else(|_| Err(timeout_err("stt upstream request timed out")))
+}
+
+async fn voice_stt_inner<'a, FXK, FXKF, FOK, FOKF, FX, FXF, FO, FOF>(
+    headers: &HeaderMap,
+    body: &'a [u8],
+    timeouts: (std::time::Duration, std::time::Duration),
+    resolve_xai_key: FXK,
+    resolve_openai_key: FOK,
+    call_xai: FX,
+    call_openai: FO,
+) -> (StatusCode, Json<Value>)
+where
+    FXK: FnOnce() -> FXKF,
+    FXKF: std::future::Future<Output = Option<String>>,
+    FOK: FnOnce() -> FOKF,
+    FOKF: std::future::Future<Output = Option<String>>,
+    FX: FnOnce(String, &'a [u8], voice_speech::SttAudioFormat, std::time::Duration) -> FXF,
+    FXF: std::future::Future<Output = Result<String, voice_speech::SttUpstreamError>>,
+    FO: FnOnce(String, &'a [u8], voice_speech::SttAudioFormat) -> FOF,
+    FOF: std::future::Future<Output = Result<String, voice_speech::SttError>>,
+{
+    let (total_timeout, attempt_timeout) = timeouts;
+    let deadline = tokio::time::Instant::now() + total_timeout;
+
+    let xai_key = resolve_xai_key().await;
+    let openai_key = resolve_openai_key().await;
     if xai_key.is_none() && openai_key.is_none() {
         let (status, body) = voice_speech::stt_response(voice_speech::SttOutcome::NoCredential);
         return (status, Json(body));
@@ -9676,22 +9743,28 @@ async fn voice_stt(
             .get(header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok()),
     );
-    let audio = &body[..];
     let outcome = voice_speech::transcribe_with_fallback(
         xai_key,
         openai_key,
         |key| async move {
-            voice_speech::transcribe(
-                &key,
-                audio,
-                audio_format,
-                voice_speech::XAI_STT_URL,
-                voice_speech::stt_timeout_for_clip_len(audio.len()),
+            run_stt_attempt(
+                deadline,
+                attempt_timeout,
+                |_| voice_speech::SttUpstreamError::Timeout,
+                |budget| call_xai(key, body, audio_format, budget),
             )
             .await
             .map_err(voice_speech::SttError::from_xai)
         },
-        |key| async move { voice_speech::transcribe_openai(&key, audio, audio_format).await },
+        |key| async move {
+            run_stt_attempt(
+                deadline,
+                attempt_timeout,
+                |msg| voice_speech::SttError::Transport(msg.into()),
+                |_| call_openai(key, body, audio_format),
+            )
+            .await
+        },
     )
     .await;
     let (status, body) = voice_speech::stt_response(outcome);
@@ -17046,7 +17119,7 @@ mod tests {
 
     /// Build a minimal AppState carrying real `requests`/`permissions`/`events`
     /// registries for direct handler-level tests. No runtime turn is run.
-    fn permission_test_state() -> AppState {
+    pub(super) fn permission_test_state() -> AppState {
         let tmp = tempfile::tempdir().expect("tempdir");
         std::env::set_var("OCEAN_MODEL", "fake-ok");
         // Inject this helper's on-disk root directly. Mutating the process-wide
@@ -31261,11 +31334,15 @@ esac
         let _g = process_env_guard_async().await;
         let _restore = crate::tests::TestEnvRestore::capture(&[
             "XAI_API_KEY",
+            "OCEAN_OPENAI_REALTIME_API_KEY",
+            "OPENAI_REALTIME_API_KEY",
             "DEEPGRAM_API_KEY",
             "OCEAN_AUTH_FILE",
             "OCEAN_MODEL",
         ]);
         std::env::remove_var("XAI_API_KEY");
+        std::env::remove_var("OCEAN_OPENAI_REALTIME_API_KEY");
+        std::env::remove_var("OPENAI_REALTIME_API_KEY");
         std::env::remove_var("DEEPGRAM_API_KEY");
         let auth = tempfile::tempdir().expect("auth dir");
         let auth_file = auth.path().join("auth.json");
@@ -31307,11 +31384,15 @@ esac
         let _g = process_env_guard_async().await;
         let _restore = crate::tests::TestEnvRestore::capture(&[
             "XAI_API_KEY",
+            "OCEAN_OPENAI_REALTIME_API_KEY",
+            "OPENAI_REALTIME_API_KEY",
             "DEEPGRAM_API_KEY",
             "OCEAN_AUTH_FILE",
             "OCEAN_MODEL",
         ]);
         std::env::remove_var("XAI_API_KEY");
+        std::env::remove_var("OCEAN_OPENAI_REALTIME_API_KEY");
+        std::env::remove_var("OPENAI_REALTIME_API_KEY");
         std::env::remove_var("DEEPGRAM_API_KEY");
         std::env::set_var("OCEAN_AUTH_FILE", "/nonexistent/ocean-auth.json");
 
