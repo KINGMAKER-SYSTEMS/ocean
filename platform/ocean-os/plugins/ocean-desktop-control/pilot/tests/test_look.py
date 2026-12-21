@@ -24,6 +24,10 @@ class Boxes(unittest.TestCase):
 
     def test_no_boxes_in_prose_or_thought(self):
         self.assertEqual(grounders.parse_boxes("I cannot see a logo here."), [])
+        # a box whose list is closed with the wrong bracket is still read
+        self.assertEqual(grounders.parse_boxes('[{"label": "yellow border", "bbox_2d": [26, 214, 967, 750}, '
+                                               '{"label": "white block", "bbox_2d": [271, 268, 651, 696}]'),
+                         [("yellow border", 26.0, 214.0, 967.0, 750.0), ("white block", 271.0, 268.0, 651.0, 696.0)])
         self.assertEqual(grounders.parse_boxes('<think>{"bbox_2d": [1, 2, 300, 400]}</think>[]'), [])
 
     def test_the_three_questions(self):

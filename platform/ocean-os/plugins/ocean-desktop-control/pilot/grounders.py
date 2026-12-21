@@ -361,8 +361,10 @@ def look_messages(kind: str, words: str, image_b64: str, mime: str = "image/jpeg
     return [{"role": "user", "content": [_image_part(image_b64, mime), {"type": "text", "text": text}]}]
 
 
+# The closing bracket is not asked for: one model writes [26, 214, 967, 750} when it lists many boxes fast,
+# and every box of such a reply was being thrown away.
 _BOX_RX = re.compile(r'"bbox_2d"\s*:\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,'
-                     r'\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]')
+                     r'\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*(?=[\]}])')
 _LABEL_RX = re.compile(r'"label"\s*:\s*"((?:[^"\\]|\\.)*)"')
 
 
