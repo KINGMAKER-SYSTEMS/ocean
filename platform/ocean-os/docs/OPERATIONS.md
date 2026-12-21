@@ -132,7 +132,10 @@ starve a voice turn on another. A crashed daemon's slot and place in line are
 freed by the kernel. If the directory is unusable the
 daemon logs it and gates only itself. A waiting turn is bounded by the round
 timeout; set `OCEAN_LOCAL_GATE_WAIT_SECS` (for a spoken or interactive seat) to
-end the wait sooner with a "local model ... is busy" error.
+end the wait sooner with a "local model ... is busy" error. That error is a 503,
+so the turn moves to the next route in `OCEAN_LOCAL_FALLBACK` when one is set.
+A local route, including `openai-compatible` on a loopback URL, never falls
+back to a hosted model.
 
 A local route also waits longer for its first token than for later ones: a long
 prompt's prefill or a model loading its weights can outlast the 120s stall

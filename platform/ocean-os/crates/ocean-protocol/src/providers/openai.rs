@@ -1182,11 +1182,17 @@ async fn within_gate_wait<T>(
     let Some(wait) = wait else {
         return admit.await;
     };
+    // A 503: the model is unavailable right now, which makes the turn eligible
+    // for `OCEAN_LOCAL_FALLBACK` (local routes only) like any other overloaded
+    // server, and is not recorded as the model being unusable.
     tokio::time::timeout(wait, admit).await.unwrap_or_else(|_| {
-        Err(Error::Other(format!(
-            "local model {model} is busy: no free slot after {}s ({LOCAL_GATE_WAIT_ENV})",
-            wait.as_secs()
-        )))
+        Err(Error::ProviderError {
+            status: 503,
+            body: format!(
+                "local model {model} is busy: no free slot after {}s ({LOCAL_GATE_WAIT_ENV})",
+                wait.as_secs()
+            ),
+        })
     })
 }
 
@@ -4007,6 +4013,48 @@ mod tests {
             .filter(|name| name.contains("-t-") || name.contains("-p-"))
             .collect();
         assert!(left.is_empty(), "{left:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A busy local model is an availability failure, so the turn can fail
+    /// over to `OCEAN_LOCAL_FALLBACK`; a cancelled wait is not, so it never
+    /// does.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_busy_model_can_fail_over_and_a_cancelled_wait_cannot() {
+        let busy = within_gate_wait(
+            Some(std::time::Duration::from_millis(30)),
+            "m:8b",
+            std::future::pending::<Result<()>>(),
+        )
+        .await
+        .unwrap_err();
+        assert!(busy.is_retryable_availability(), "{busy}");
+        assert_eq!(busy.http_status(), Some(503));
+        assert!(
+            busy.to_string().contains("local model m:8b is busy"),
+            "{busy}"
+        );
+
+        let dir = std::env::temp_dir().join(format!("ocean-gate-cancel-{}", std::process::id()));
+        let url = "http://127.0.0.1:9/v1";
+        let held = acquire_host_slot(&dir, 1, url, "m", None).await.unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let waiter = within_gate_wait(
+            Some(std::time::Duration::from_secs(5)),
+            "m",
+            acquire_host_slot(&dir, 1, url, "m", Some(&cancel)),
+        );
+        let started = std::time::Instant::now();
+        let (result, ()) = tokio::join!(waiter, async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            cancel.cancel();
+        });
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::Cancelled), "{error}");
+        assert!(!error.is_retryable_availability());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        drop(held);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
