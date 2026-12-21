@@ -24,7 +24,7 @@
 //! - `<kind>_action_failed:` the pool answered `422`, `502` or `504`
 
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -91,6 +91,9 @@ impl PhoneState {
     }
 }
 
+/// Held while one action of a box is at the pool.
+type BoxQueue = Arc<tokio::sync::Mutex<()>>;
+
 /// Device-side state kept beside the browser leases.
 #[derive(Default)]
 pub(super) struct DeviceState {
@@ -101,6 +104,9 @@ pub(super) struct DeviceState {
     /// Sessions holding a device box whose last turn has ended, and when.
     /// Ocean has no "session ended" event, so this is the release signal.
     turn_ended: Mutex<HashMap<String, Instant>>,
+    /// One queue per box: this daemon sends a box one action at a time, so
+    /// an action never waits inside the pool, where a takeover cannot stop it.
+    queues: Mutex<HashMap<(BoxKind, String), BoxQueue>>,
 }
 
 #[derive(Deserialize)]
@@ -201,9 +207,15 @@ impl RemoteBrowserPool {
         if refused() {
             return Err(operator_control_text(kind));
         }
+        // The pool runs one action at a time per box and knows nothing about
+        // takeovers: an action queued there would still run after the
+        // operator took the box. So the wait happens here, and the takeover
+        // is checked again once it is this action's turn.
+        let queue = self.box_queue(kind, session_id);
+        let _turn = queue.lock().await;
         self.ensure_device_lease(kind, session_id).await?;
-        // Leasing can take minutes (a phone boots). If the operator took the
-        // box over meanwhile, this call must not act on it.
+        // Waiting and leasing can take minutes (a phone boots). If the
+        // operator took the box over meanwhile, this call must not act on it.
         if refused() {
             return Err(operator_control_text(kind));
         }
@@ -326,6 +338,7 @@ impl RemoteBrowserPool {
         lock(&self.devices.phones).clear();
         lock(&self.devices.desktop_used).clear();
         lock(&self.devices.turn_ended).clear();
+        lock(&self.devices.queues).clear();
     }
 
     /// A turn of `session_id` started: its device boxes are in use again.
@@ -424,6 +437,15 @@ impl RemoteBrowserPool {
         let mut turn_ended = lock(&self.devices.turn_ended);
         turn_ended
             .retain(|session_id, _| self.has_phone(session_id) || self.desktop_in_use(session_id));
+        drop(turn_ended);
+        // A queue nobody is waiting in, for a box that is gone, is dropped.
+        lock(&self.devices.queues).retain(|(kind, session_id), queue| {
+            Arc::strong_count(queue) > 1
+                || match kind {
+                    BoxKind::Desktop => self.has_lease(session_id),
+                    BoxKind::Phone => self.has_phone(session_id),
+                }
+        });
     }
 
     async fn ensure_device_lease(&self, kind: BoxKind, session_id: &str) -> Result<(), String> {
@@ -457,6 +479,13 @@ impl RemoteBrowserPool {
                 })
             }
         }
+    }
+
+    fn box_queue(&self, kind: BoxKind, session_id: &str) -> BoxQueue {
+        lock(&self.devices.queues)
+            .entry((kind, session_id.to_string()))
+            .or_default()
+            .clone()
     }
 
     fn touch_device(&self, kind: BoxKind, session_id: &str) {
@@ -1345,6 +1374,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_action_waits_its_turn_here_and_a_takeover_meanwhile_stops_it() {
+        for kind in [BoxKind::Desktop, BoxKind::Phone] {
+            let pool = MockPool::start(respond).await;
+            let remote = Arc::new(RemoteBrowserPool::new(pool.config()));
+            remote
+                .device_action(kind, "s1", "screenshot", &json!({}), false)
+                .await
+                .unwrap();
+            let tap_count = |pool: &MockPool| {
+                pool.seen()
+                    .iter()
+                    .filter(|request| request.body["action"] == "tap")
+                    .count()
+            };
+            // Another action of this box is running at the pool.
+            let queue = remote.box_queue(kind, "s1");
+            let running = queue.lock().await;
+            let waiting = {
+                let remote = remote.clone();
+                tokio::spawn(async move {
+                    remote
+                        .device_action(kind, "s1", "tap", &json!({}), true)
+                        .await
+                })
+            };
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(tap_count(&pool), 0, "the tap is not sent while it waits");
+            // A different box is not held up.
+            remote
+                .device_action(kind, "s2", "tap", &json!({}), true)
+                .await
+                .unwrap();
+            assert_eq!(tap_count(&pool), 1);
+
+            remote.take_over_box(kind, "s1", false).unwrap();
+            drop(running);
+            let blocked = waiting.await.unwrap().unwrap_err();
+            let word = format!("{}_operator_control:", kind.as_str());
+            assert!(blocked.starts_with(&word), "{blocked}");
+            assert_eq!(
+                tap_count(&pool),
+                1,
+                "the waiting tap never reached the pool"
+            );
+
+            // Handed back, the queue is free again.
+            assert!(remote.release_takeover_box(kind, "s1"));
+            remote
+                .device_action(kind, "s1", "tap", &json!({}), true)
+                .await
+                .unwrap();
+            assert_eq!(tap_count(&pool), 2);
+        }
+    }
+
+    #[tokio::test]
     async fn an_older_pool_is_refused_clearly_and_never_ends_a_takeover() {
         // An older pool: `kind` is ignored (a desktop box comes back) and
         // there are no action routes.
@@ -1434,6 +1519,17 @@ mod tests {
         assert!(
             lock(&remote.devices.turn_ended).is_empty(),
             "no mark is kept"
+        );
+        let mut queues: Vec<String> = lock(&remote.devices.queues)
+            .keys()
+            .map(|(_, session_id)| session_id.clone())
+            .collect();
+        queues.sort();
+        queues.dedup();
+        assert_eq!(
+            queues,
+            ["again", "working"],
+            "queues of released boxes are dropped"
         );
     }
 
