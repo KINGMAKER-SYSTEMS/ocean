@@ -1257,6 +1257,16 @@ fn try_lock_file(path: &std::path::Path, create: bool) -> std::io::Result<Option
     }
 }
 
+/// True while `path` still names the inode `file` has open.
+#[cfg(unix)]
+fn still_named(path: &std::path::Path, file: &std::fs::File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(path), file.metadata()) {
+        (Ok(named), Ok(open)) => named.dev() == open.dev() && named.ino() == open.ino(),
+        _ => false,
+    }
+}
+
 /// A waiter's place in line: a locked ticket file named by arrival time.
 /// Removed when the waiter is admitted, cancelled or dropped.
 #[cfg(unix)]
@@ -1379,6 +1389,14 @@ fn poll_host_slot(
     for slot in 0..slots {
         let path = dir.join(format!("{key:016x}-{slot}.lock"));
         if let Some(file) = try_lock_file(&path, true)? {
+            // Removed or replaced between open and lock: the lock excludes no
+            // one, so try again on the next poll.
+            if !still_named(&path, &file) {
+                continue;
+            }
+            // Mark it just used so an age-based temp cleaner leaves it alone
+            // while held. Best effort: the lock is what excludes.
+            let _ = file.set_modified(std::time::SystemTime::now());
             return Ok(Some(file));
         }
     }
@@ -4174,6 +4192,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A temp cleaner removes slot files by age. Taking a slot marks the file
+    /// as just used, so an idle-for-days file taken for a turn is not removed
+    /// under its holder (which would let the next waiter in beside it).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn taking_a_slot_marks_its_lock_file_as_just_used() {
+        let dir = std::env::temp_dir().join(format!("ocean-gate-touch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let url = "http://127.0.0.1:9/v1";
+        drop(acquire_host_slot(&dir, 1, url, "m", None).await.unwrap());
+        let slot = dir.join(format!("{:016x}-0.lock", gate_key(url, "m")));
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(10 * 24 * 3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&slot)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let held = acquire_host_slot(&dir, 1, url, "m", None).await.unwrap();
+        assert!(held.is_some());
+        let age = std::fs::metadata(&slot)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .elapsed()
+            .unwrap();
+        assert!(
+            age < std::time::Duration::from_secs(60),
+            "slot file still looks {age:?} old"
+        );
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A slot whose file was removed or replaced after it was opened is not a
+    /// slot: its lock no longer excludes anyone who opens the path.
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_on_a_removed_slot_file_is_not_held() {
+        let dir = std::env::temp_dir().join(format!("ocean-gate-inode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("slot.lock");
+        let file = try_lock_file(&path, true).unwrap().unwrap();
+        assert!(still_named(&path, &file));
+        std::fs::remove_file(&path).unwrap();
+        assert!(!still_named(&path, &file));
+        std::fs::write(&path, b"").unwrap();
+        assert!(
+            !still_named(&path, &file),
+            "a new file at the same path is not ours"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A brief error on the gate directory while a turn waits must not let
     /// that turn in while another holds the slot; the wait carries on once the
     /// directory is usable again.
@@ -4181,6 +4253,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_brief_gate_dir_error_does_not_let_a_waiter_jump_the_holder() {
         use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root ignores directory permissions, so no error can be injected");
+            return;
+        }
         let dir = std::env::temp_dir().join(format!("ocean-gate-outage-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let url = "http://127.0.0.1:9/v1";
