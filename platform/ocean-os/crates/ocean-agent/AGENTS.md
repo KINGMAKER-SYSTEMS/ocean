@@ -32,8 +32,10 @@ transcripts by session id.
   was completely enumerated. Missing optional source directories remain valid;
   read, canonicalization, or bounded-enumeration failures retain diagnostics but
   clear combined commands and bodies, so unknown cross-source duplicates cannot
-  reach daemon session admission. Native source precedence and workspace trust
-  remain enforced. Verify with `cargo test --locked -p ocean-agent project_command::tests`.
+  reach daemon session admission. The public expansion wrapper reloads grants
+  from daemon configuration and surfaces configuration and argument-bound errors.
+  Native source precedence and workspace trust remain enforced. Verify with
+  `cargo test --locked -p ocean-agent project_command::tests`.
 - `run_prompt` derives model identity from the effective provider attempt, including
   retries after a reroute. The turn system prompt names the wire
   model, provider route, and endpoint hostname or configured mesh peer when
@@ -648,3 +650,7 @@ execution context while retaining the original durable prompt.
   the parent's title and source; `session_display_title` applies the same
   preamble stripping to legacy titles and first-user fallback text. Validate
   with `cargo test --locked -p ocean-agent --lib session::title_tests`.
+- Auto-title prompt tests pin the system instruction to an unquoted,
+  punctuation-free 3-7 word title and preserve multiline or empty conversation
+  excerpts verbatim. Validate with
+  `cargo test --locked -p ocean-agent session::autotitle::`.

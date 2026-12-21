@@ -1008,6 +1008,75 @@ mod tests {
         }
     }
 
+    /// Scratch room root for direct `confine` checks: the tempdir path is
+    /// canonicalized first and the root is built from it with plain
+    /// components, so it is already canonical and holds a real `sub/x.txt`.
+    fn confine_fixture() -> (tempfile::TempDir, PathBuf) {
+        let tmp = fixture_tempdir();
+        let root = std::fs::canonicalize(tmp.path()).unwrap().join("root");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/x.txt"), "inside").unwrap();
+        (tmp, root)
+    }
+
+    #[test]
+    fn confine_refuses_absolute_paths() {
+        let (_tmp, root) = confine_fixture();
+        let absolute = root.join("x.txt");
+        assert_eq!(
+            confine(&root, absolute.to_str().unwrap()),
+            Err(ConfineRefusal::NotRelative)
+        );
+    }
+
+    #[test]
+    fn confine_refuses_dot_and_dot_dot_components() {
+        let (_tmp, root) = confine_fixture();
+        for relative in ["a/../b", "./a"] {
+            assert_eq!(
+                confine(&root, relative),
+                Err(ConfineRefusal::NotRelative),
+                "relative: {relative:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn confine_refuses_missing_paths() {
+        let (_tmp, root) = confine_fixture();
+        assert_eq!(confine(&root, "missing.txt"), Err(ConfineRefusal::NotFound));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confine_refuses_symlink_escape() {
+        let (tmp, root) = confine_fixture();
+        let outside = std::fs::canonicalize(tmp.path()).unwrap().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "outside").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("sub/escape.txt"))
+            .unwrap();
+        assert_eq!(
+            confine(&root, "sub/escape.txt"),
+            Err(ConfineRefusal::Escapes)
+        );
+    }
+
+    #[test]
+    fn confine_accepts_real_file_under_root() {
+        let (_tmp, root) = confine_fixture();
+        let confined = confine(&root, "sub/x.txt").unwrap();
+        assert_eq!(
+            confined,
+            std::fs::canonicalize(root.join("sub/x.txt")).unwrap()
+        );
+        assert!(
+            confined.starts_with(&root),
+            "confined: {}",
+            confined.display()
+        );
+    }
+
     struct TestAdmission;
     impl RoomResourceAdmission for TestAdmission {
         fn admitted_room_key(&self) -> &str {
