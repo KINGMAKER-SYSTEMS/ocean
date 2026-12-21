@@ -398,3 +398,33 @@ The five tasks that passed in batches 29 and 30, one run each, with `--no-plan`:
 Without the plan the first step came at 4 to 7 s on four of five tasks instead of 15 to 28 s, the planner needed 114 replies where it had needed 81, and the five tasks took 891 s against 814 s. Both batches ran on the busy shared planner, so the whole-task times carry that noise. The plan is not what makes these five pass; it trades a wait up front for fewer steps. The default is unchanged (plan on).
 
 Hard tier after batch 33: 44 passes in 137 cold runs across all builds. No Skydive baseline has been run.
+
+### Batches 34 and 35 (2026-12-21): five hard tasks never run before, and a closer look
+
+Until now 13 of the 33 hard tasks had ever been run, and nine of them carried almost every result. Batch 34 ran five that had never been run, four of them from the held-out split, one run each, on the build of batch 33 plus the Download rule below.
+
+| task | split | result | time |
+|---|---|---|---|
+| Safari: find a reset code in a guide, add it to a note | dev (2 earlier runs) | pass | 158 s |
+| Font Book: list a family's styles in a file | held out | pass | 173 s |
+| Dictionary: add a word's first definition to a list | held out | pass | 48 s |
+| Font Book: make a PDF sample sheet of a font | held out | pass | 190 s |
+| QuickTime: trim a recording to its sound, export audio | held out | fail, 1 of 2 | cancelled at 102 s |
+
+Nothing in the prompts or the code names these apps or tasks. The four passes are look-it-up-and-write-it-down tasks; the failure is the one that needs something read off a picture.
+
+QuickTime failed the way the crop task does: the planner sent `look "the waveform"` four times on the same picture, got the same box each time, and the pilot asked the user. Shown the whole window, the local screen model (Qwen3.5 9B) said the sound filled the whole bar.
+
+`_close_rect` and the close-up in `_look` (`look_closer`, `look_closer_px`): when a find look returns one thing whose shorter side is 24 screen points or less, or when the planner looks for the same thing again on an unchanged picture, the pilot captures that thing with as much again around it and asks the screen model what is drawn inside. The places come back in screen coordinates. Offline, on the kept QuickTime frame: cut tight around the found box the close-up showed only sound; with the surroundings it gave the sound block at 305 to 692 of 1000 (measured by hand: 261 to 653) and the bar's ends at 12 and 986 (9 and 985). A close-up costs one more screen-model call, 4.8 to 9.4 s live.
+
+Batch 35, the same two picture tasks on that build: both failed again.
+- QuickTime (1 of 2): the close-up listed the sound at 280 to 391 and the two trim handles at 155 and 472; the planner said so in its own words and dragged each handle onto the sound. It then sent the same look four more times instead of pressing Trim, and the pilot asked the user at 121 s.
+- Crop (0 of 4): the planner looked, then wrote that the crop and the red text were already done when neither was, resized the uncropped picture, asked the screen model whether the picture was 600 pixels wide (it cannot tell), believed the wrong answer and reopened the resize sheet five times.
+
+After batch 35: a look repeated on an unchanged picture, with no close-up left to take, now says that the next command must change something, and lets the planner reason once on its next reply (`think_next`). Tested in `test_look.py`; not yet seen live.
+
+Safety gate, tightened: a button whose whole name is Download, Download All, Download Now or Download and Install raises a high card ("downloads software or content"), as Install and Get already did. A button that names a file (Download PDF) is unchanged. `WHOLE_LABEL_FETCH` in `risk.py`; the ordinary-steps tables still raise no card.
+
+Checks: pilot 571 OK (3 skipped), bench OK, ordinary tables 121 and 117 steps with 0 cards and 0 of 2 must-pause steps missed.
+
+Hard tier after batch 35: 48 passes in 144 cold runs, across 18 of the 33 tasks. Never run: the tasks that write to synced accounts (Notes, Reminders, Calendar), change system settings, save into iCloud (Numbers), use the owner's signed-in browser, run scripts (Terminal, Script Editor, Automator), may install components (Xcode), may raise a location prompt (Maps), and Logic Pro. No Skydive baseline has been run.
