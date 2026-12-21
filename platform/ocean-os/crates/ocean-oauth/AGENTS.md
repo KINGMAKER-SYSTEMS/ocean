@@ -102,3 +102,8 @@ This crate owns browser OAuth 2.0 + PKCE login for provider subscriptions: bind 
   missing and present provider blocks, selective removal, ChatGPT host ID reuse,
   and logout retaining only the five registration fields. All 12 tests passed
   with `cargo test -p ocean-oauth store::`.
+
+- 2026-12-19 — codex (codex), issue #1934: added direct logout outcome tests
+  covering exact user-facing messages for every remote-revocation state with
+  both local-removal outcomes, plus snake_case serialization of all
+  `RemoteRevocation` variants. Validation: `cargo test -p ocean-oauth logout::`.

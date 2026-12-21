@@ -350,6 +350,69 @@ mod tests {
         serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap()
     }
 
+    fn env_with(key: &str, dir: &Path) -> ProviderEnv {
+        ProviderEnv {
+            vars: [(key.to_owned(), dir.to_string_lossy().into_owned())]
+                .into_iter()
+                .collect(),
+            ..ProviderEnv::default()
+        }
+    }
+
+    fn record_current_refusal(store: &RefusalStore, account: &RefusalAccount) {
+        store
+            .record(
+                account,
+                Some(MODEL),
+                refused(UnreadyReason::QuotaExhausted, None),
+                crate::unix_epoch_secs(),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn projection_for_env_reads_ocean_config_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RefusalStore::in_config_dir(dir.path());
+        let account = account_key(&ProviderId::OpenAi, Some(&credential("abc")));
+        record_current_refusal(&store, &account);
+
+        let projection = RefusalProjection::for_env(&env_with("OCEAN_CONFIG_DIR", dir.path()));
+
+        assert_eq!(
+            projection.lookup(&account, MODEL).map(|item| item.reason),
+            Some(UnreadyReason::QuotaExhausted)
+        );
+    }
+
+    #[test]
+    fn projection_for_env_prefers_empty_ocean_config_dir_over_home() {
+        let empty = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let store = RefusalStore::in_config_dir(&home.path().join(".config/ocean-rs"));
+        let account = account_key(&ProviderId::OpenAi, Some(&credential("abc")));
+        record_current_refusal(&store, &account);
+        let mut env = env_with("OCEAN_CONFIG_DIR", empty.path());
+        env.vars.insert(
+            "HOME".to_owned(),
+            home.path().to_string_lossy().into_owned(),
+        );
+
+        let projection = RefusalProjection::for_env(&env);
+
+        assert!(projection.lookup(&account, MODEL).is_none());
+    }
+
+    #[test]
+    fn projection_for_env_is_empty_without_a_refusal_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let account = account_key(&ProviderId::OpenAi, Some(&credential("abc")));
+
+        let projection = RefusalProjection::for_env(&env_with("OCEAN_CONFIG_DIR", dir.path()));
+
+        assert!(projection.lookup(&account, MODEL).is_none());
+    }
+
     #[test]
     fn a_recorded_refusal_survives_reopening_the_store() {
         let (dir, store, _fixture) = new_store();

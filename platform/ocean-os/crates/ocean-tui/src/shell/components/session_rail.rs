@@ -159,9 +159,33 @@ impl SessionRailComponent {
         (i < self.rows().len()).then_some(i)
     }
 
+    pub fn root(&self) -> &std::path::Path {
+        &self.root
+    }
+
+    pub fn set_session_title(&mut self, session_id: &str, title: &str) -> bool {
+        let mut found = false;
+        for session in self
+            .groups
+            .iter_mut()
+            .flat_map(|d| d.branches.iter_mut())
+            .flat_map(|b| b.sessions.iter_mut())
+            .filter(|s| s.id == session_id)
+        {
+            session.title = title.to_string();
+            found = true;
+        }
+        found
+    }
+
     pub fn refresh(&mut self) {
+        self.replace_sessions(discover(&self.root));
+    }
+
+    pub fn replace_sessions(&mut self, sessions: Vec<Session>) {
         // Preserve expansion across a rescan: dir keys, and dir+branch
         // composite keys (a NUL join — neither side can contain one).
+        let had_groups = !self.groups.is_empty();
         let dirs_open: Vec<String> = self
             .groups
             .iter()
@@ -178,8 +202,8 @@ impl SessionRailComponent {
                     .map(move |b| format!("{}\u{0}{}", d.key, b.key))
             })
             .collect();
-        self.groups = build_groups(&self.root, discover(&self.root));
-        if !dirs_open.is_empty() || !branches_open.is_empty() {
+        self.groups = build_groups(&self.root, sessions);
+        if had_groups {
             for dir in &mut self.groups {
                 dir.expanded = dirs_open.contains(&dir.key);
                 for branch in &mut dir.branches {

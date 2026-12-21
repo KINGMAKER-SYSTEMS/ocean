@@ -1062,4 +1062,36 @@ mod tests {
         assert!(tally_slots(&json!({ "tally": "x" })).is_empty());
         assert!(tally_slots(&json!({})).is_empty());
     }
+
+    // ---- default_size -----------------------------------------------------
+
+    #[test]
+    fn default_size_is_exact_for_every_template() {
+        let expected = [
+            (Template::BriefCard, (320.0, 220.0)),
+            (Template::WorkflowNode, (200.0, 96.0)),
+            (Template::KanbanColumn, (260.0, 480.0)),
+            (Template::StoryboardFrame, (320.0, 200.0)),
+            (Template::StatTile, (160.0, 96.0)),
+            (Template::LonghouseProposal, (340.0, 240.0)),
+        ];
+        for (t, size) in expected {
+            assert_eq!(t.default_size(), size, "{}", t.name());
+        }
+    }
+
+    #[test]
+    fn default_size_is_positive_for_every_template() {
+        for t in [
+            Template::BriefCard,
+            Template::WorkflowNode,
+            Template::KanbanColumn,
+            Template::StoryboardFrame,
+            Template::StatTile,
+            Template::LonghouseProposal,
+        ] {
+            let (w, h) = t.default_size();
+            assert!(w > 0.0 && h > 0.0, "{} size {w}x{h}", t.name());
+        }
+    }
 }
