@@ -169,7 +169,7 @@ mod observatory_adapter;
 /// First Ocean Buddy attachment-event ingress and watch result-card response.
 mod ocean_buddy;
 
-/// Operator-authenticated coding-plan logins over HTTP (web identity program M3).
+/// Operator watch and take-over of leased browser computers.
 mod browser_boxes;
 /// Scoped observer authentication extractor and startup state.
 mod observatory_auth;
@@ -177,6 +177,7 @@ mod observatory_auth;
 mod persistent_rooms;
 /// Project registry CRUD, pagination, git enrichment, and session association adapters.
 mod project_registry;
+/// Operator-authenticated coding-plan logins over HTTP (web identity program M3).
 mod provider_auth;
 /// In-memory quorum-of-recall tally storage and bounded synchronous mutations.
 mod recall_registry;
