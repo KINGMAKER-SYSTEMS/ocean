@@ -85,6 +85,9 @@ def cmd_serve(a) -> int:
         one = (planner.host, planner.port, planner.base_path, planner.model) == \
             (pilot.sight.host, pilot.sight.port, pilot.sight.base_path, pilot.sight.model)
         cfg.planner_sees = one and not a.no_planner_sees
+    sys.stderr.write("pilot: eyes: %s\n" % (
+        "none, it cannot look at the screen (set --sight-url and --sight-model)" if pilot.sight is None and vision is None
+        else "%s%s" % ((pilot.sight or vision).model, ", in the planner's own request" if cfg.planner_sees else "")))
     pilot.start()
     stt_cmd = a.stt_cmd or default_stt_cmd()
     glue = VoiceGlue(pilot, SttEngine(stt_cmd, serve=True) if stt_cmd else None)
