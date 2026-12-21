@@ -188,6 +188,83 @@ def validate_computer_use_tasks(doc, root=None):
         validate_task_check(name, task["check"])
 
 
+FAILURE_CLASSES = (
+    "wrong_click",
+    "target_not_visible",
+    "stalled",
+    "model_error",
+    "step_budget_hit",
+    "check_failed",
+    "none",
+)
+STALL_REPEATS = 3
+NOT_VISIBLE_ERROR = re.compile(
+    r"not found|no such element|missing element|unresolved|cannot resolve|could not resolve"
+    r"|unknown element|not visible|no element|empty perception|perception map is empty",
+    re.IGNORECASE,
+)
+WRONG_CLICK_ERROR = re.compile(
+    r"no state change|state did not change|unchanged|expected state|wrong element|wrong click",
+    re.IGNORECASE,
+)
+
+
+def classify(outcome):
+    """Return the failure class of one computer-use run (pure; no I/O)."""
+    if outcome.get("check_passed"):
+        return "none"
+    if outcome.get("model_error"):
+        return "model_error"
+    if outcome.get("timed_out") or outcome.get("repeated_action_count", 0) >= STALL_REPEATS:
+        return "stalled"
+    if outcome.get("steps", 0) >= outcome.get("step_budget", float("inf")):
+        return "step_budget_hit"
+    error = outcome.get("last_tool_error") or ""
+    if NOT_VISIBLE_ERROR.search(error):
+        return "target_not_visible"
+    if WRONG_CLICK_ERROR.search(error):
+        return "wrong_click"
+    return "check_failed"
+
+
+def summarize(results):
+    """Aggregate per-task results: dicts with id, passed, steps, seconds, failure_class."""
+    total = len(results)
+    passed = sum(1 for result in results if result["passed"])
+    counts = dict.fromkeys(FAILURE_CLASSES, 0)
+    for result in results:
+        counts[result["failure_class"]] += 1
+    return {
+        "success_rate": round(passed / total, 4) if total else 0.0,
+        "avg_steps": round(sum(result["steps"] for result in results) / total, 2) if total else 0.0,
+        "total": total,
+        "passed": passed,
+        "failure_counts": counts,
+    }
+
+
+def render_table(summary, results):
+    """Plain-text table: one row per task, then the summary and one count per class."""
+    rows = [("id", "result", "steps", "seconds", "class")]
+    for result in results:
+        rows.append((
+            str(result["id"]),
+            "pass" if result["passed"] else "fail",
+            str(result["steps"]),
+            f"{result['seconds']:.1f}",
+            result["failure_class"],
+        ))
+    widths = [max(len(row[i]) for row in rows) for i in range(5)]
+    lines = ["  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip() for row in rows]
+    lines.append(
+        f"passed {summary['passed']}/{summary['total']}"
+        f"  success_rate {summary['success_rate'] * 100:.1f}%"
+        f"  avg_steps {summary['avg_steps']:.2f}"
+    )
+    lines.extend(f"{name}: {summary['failure_counts'][name]}" for name in FAILURE_CLASSES)
+    return "\n".join(lines) + "\n"
+
+
 def validate_candidate(suite, endpoint, model, profile, timeout, cost):
     if model not in MODELS.get(endpoint, ()):
         raise EvalError(f"{model!r} is unavailable on the selected offline endpoint")

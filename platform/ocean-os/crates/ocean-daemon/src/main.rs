@@ -169,6 +169,8 @@ mod observatory_adapter;
 /// First Ocean Buddy attachment-event ingress and watch result-card response.
 mod ocean_buddy;
 
+/// Operator watch and take-over of leased browser computers.
+mod browser_boxes;
 /// Scoped observer authentication extractor and startup state.
 mod observatory_auth;
 /// Durable persistent-room HTTP lifecycle, paging, and auto-convene adapter.
@@ -905,6 +907,13 @@ fn app_router(
         .route("/v1/fs/file", get(fs_file))
         .route("/v1/browser/screencast", get(browser_screencast))
         .route("/v1/browser/input", post(browser_input))
+        // Operator watch + take-over of leased browser computers. The two
+        // takeover methods are operator-gated inside the handlers.
+        .route("/v1/browser/boxes", get(browser_boxes::list))
+        .route(
+            "/v1/browser/boxes/{session_id}/takeover",
+            post(browser_boxes::takeover).delete(browser_boxes::release),
+        )
         .route("/v1/model", get(model_get).post(model_set))
         .route("/v1/models/load", post(model_load::model_load))
         .route("/v1/models", get(models_list))
@@ -1598,7 +1607,13 @@ async fn main() -> anyhow::Result<()> {
     // being ignored. `supervised_drain` enforces both; on the happy path it just
     // awaits `drain_request_tasks` and returns.
     supervised_drain(&drain_requests, shutdown_grace(), shutdown_hard_ceiling()).await;
-    plugin_shutdown.shutdown_plugins().await?;
+    // Plugin children are reaped first so that step always fits the service
+    // manager's exit window. Then close every per-session browser and give
+    // leased browser computers back to the pool (bounded; see
+    // `shutdown_browsers`), so nothing outlives the daemon.
+    let plugins = plugin_shutdown.shutdown_plugins().await;
+    plugin_shutdown.shutdown_browsers().await;
+    plugins?;
     Ok(())
 }
 
@@ -1994,6 +2009,9 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/fs/file",
         "GET /v1/browser/screencast",
         "POST /v1/browser/input",
+        "GET /v1/browser/boxes",
+        "POST /v1/browser/boxes/{session_id}/takeover",
+        "DELETE /v1/browser/boxes/{session_id}/takeover",
         "GET /v1/model",
         "POST /v1/model",
         "POST /v1/models/load",
@@ -2168,6 +2186,9 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/fs/file",
             "GET /v1/browser/screencast",
             "POST /v1/browser/input",
+            "GET /v1/browser/boxes",
+            "POST /v1/browser/boxes/{session_id}/takeover",
+            "DELETE /v1/browser/boxes/{session_id}/takeover",
             "GET /v1/model",
             "POST /v1/model",
             "POST /v1/models/load",
@@ -32501,10 +32522,11 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 158 includes local background Ollama preloading (#1026).
+        // 161 = 158 (through local background Ollama preloading, #1026) plus
+        // the three browser-box watch and take-over routes.
         assert_eq!(
             banner.len(),
-            158,
+            161,
             "route baseline changed; review the manifest"
         );
 
@@ -33314,6 +33336,60 @@ esac
              rule (per-reader room state, a roster-asserted identity, the daemon-held room \
              bearer, the invite code, the publish token or loopback trust)"
         );
+    }
+
+    /// The browser-box routes are mounted on the production router: the
+    /// listing reads like the session listing, both takeover methods refuse a
+    /// request without the operator header, and an operator asking about a
+    /// session with no leased browser gets the documented 404.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn router_contract_browser_boxes_listing_is_open_and_takeover_is_operator_gated() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = route_contract_state(&tmp).await;
+        let app =
+            app_router(BrowserOrigins::default(), AllowedHosts::default(), true).with_state(state);
+        let call = |method: &'static str, uri: &'static str, operator: Option<&'static str>| {
+            let app = app.clone();
+            async move {
+                let mut request = Request::builder().method(method).uri(uri);
+                if let Some(key) = operator {
+                    request = request.header("x-ocean-operator", key);
+                }
+                let response = app
+                    .oneshot(request.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body: serde_json::Value = serde_json::from_slice(
+                    &axum::body::to_bytes(response.into_body(), usize::MAX)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap_or(serde_json::Value::Null);
+                (status, body)
+            }
+        };
+
+        let (status, body) = call("GET", "/v1/browser/boxes", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({ "boxes": [] }));
+
+        for method in ["POST", "DELETE"] {
+            let uri = "/v1/browser/boxes/session-1/takeover";
+            let (status, body) = call(method, uri, None).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{method}");
+            assert_eq!(body["error"], "operator_credential_missing", "{method}");
+
+            let (status, _) = call(method, uri, Some("wrong-key")).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method}");
+
+            let (status, body) = call(method, uri, Some("test-room-operator")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method}");
+            assert_eq!(body["error"], "browser_box_not_found", "{method}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

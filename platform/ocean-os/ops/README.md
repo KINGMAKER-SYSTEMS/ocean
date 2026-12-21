@@ -130,7 +130,7 @@ including unignored new files, and test output.
   an outstanding turn or verifier at interruption is reported as interrupted
   and the remaining cases continue without resubmitting that work. To retry
   an interrupted case, create a fresh run.
-- `eval-fixtures/computer-use/tasks.json` is the fixed 20-task computer-use set (browser pages under `pages/`, file tasks with seeded files); `validate_computer_use_tasks` in `ocean_eval.py` enforces its schema. No runner yet.
+- `eval-fixtures/computer-use/tasks.json` is the fixed 20-task computer-use set (browser pages under `pages/`, file tasks with seeded files); `validate_computer_use_tasks` in `ocean_eval.py` enforces its schema. `classify`, `summarize` and `render_table` in the same module are the pure scoring layer (failure classes, success rate, per-task table); no runner yet.
 
 ```sh
 python3 -B -m unittest discover -s ops -p test_ocean_eval.py
@@ -140,9 +140,9 @@ OCEAN_EVAL_TEST_DAEMON="$PWD/target/debug/ocean-daemon" \
 
 ## Browser pool
 
-`ops/browser-pool/pool_service.py` holds the runtime abstraction and the
-in-memory lease model the daemon's remote-browser backend will lease from.
-Python std-lib only; there is no HTTP layer yet, so nothing serves the pool.
+`ops/browser-pool/pool_service.py` holds the runtime abstraction, the
+in-memory lease model and the bearer-authenticated HTTP lease API the daemon's
+remote-browser backend leases from. Python std-lib only.
 
 `DockerRuntime` is the only code that talks to Docker. It runs the `docker`
 command line through a configurable argv prefix, so `DockerRuntime(("docker",
@@ -186,6 +186,49 @@ is what keeps the model testable without a daemon.
   `reconcile()` removes pool containers no lease owns. `drain()` refuses new
   leases and tears everything down. `health()` reports status, session count,
   the disk floor and free space without raising.
+
+### Lease API
+
+`PoolHandler` serves HTTP/1.1 with keep-alive. Every endpoint, `/health`
+included, requires `Authorization: Bearer <token>` (compared in constant time)
+and answers 401 otherwise, so the endpoint never leaks the host's Docker state.
+Bodies are capped at 64 KiB (`MAX_BODY_BYTES`): a larger `Content-Length` is
+413, a malformed one or a chunked body is 400, and both close the connection.
+Errors are `{"error": <code>, "message": <text>}`; a `PoolError` keeps its own
+status (409 duplicate session, 429 pool full, 503 draining or runtime
+unavailable, 507 low disk, 403 seed outside the root).
+
+| Method and path | Body | Success |
+| --- | --- | --- |
+| `POST /sessions` | `{session_id, seed_profile?, headful?}` | 201 `{cdp_ws_url, vnc_url, expires_at}` |
+| `DELETE /sessions/{id}` | none | 200 `{session_id, status: "released"}` |
+| `POST /sessions/{id}/renew` | none | 200 `{session_id, expires_at}` |
+| `GET /health` | none | 200, the `PoolService.health()` document |
+
+An invalid session id, bad JSON or a non-boolean `headful` is 400 and never
+reaches the runtime. Unknown paths are 404; a known path with the wrong method
+is 405 with an `Allow` header. `cdp_ws_url` is `ws://<advertise host>:<port>`
+(read `/json/version` there for the browser's debugger URL), `vnc_url` is the
+noVNC page, and `expires_at` is RFC 3339 UTC.
+
+Start the pool with `python3 platform/ocean-os/ops/browser-pool/pool_service.py`.
+It binds the socket before touching Docker, removes containers no lease owns,
+and exits 1 when the runtime is unreachable. A background sweep expires idle
+leases every 60 seconds; SIGINT or SIGTERM stops serving and drains the pool.
+
+| Flag | Default |
+| --- | --- |
+| `--host` | `$OCEAN_BROWSER_POOL_HOST`, else `127.0.0.1` |
+| `--port` | `$OCEAN_BROWSER_POOL_PORT`, else `8765` |
+| `--token` | `$OCEAN_BROWSER_POOL_TOKEN`; required, at least 16 bearer characters |
+| `--max-sessions` | `20` |
+| `--ttl-seconds` | `1800` |
+| `--min-free-gb` | `30` |
+| `--image` | `ocean-browser:latest` |
+| `--docker` | `docker`; a command prefix such as `docker --context colima` |
+| `--advertise-host` | `$OCEAN_BROWSER_POOL_ADVERTISE_HOST`, else the bind host (`127.0.0.1` for a wildcard bind) |
+| `--seed-root` | `$OCEAN_BROWSER_POOL_SEED_ROOT`, else `~/.ocean/browser-pool/seeds` |
+| `--job-label` | `$AGENTSWORLD_JOB`, else `ocean-browser-pool` |
 
 Run the checks from `platform/ocean-os`; no Docker is required:
 
@@ -365,6 +408,56 @@ docker network rm ocean-browser-pool-session-1
   with about 90 MB of resources) and its Mesa and GTK stack are most of it.
   The amd64 build was not run on this host.
 - Contract checks: `cd platform/ocean-os/ops && python3 -B -m unittest test_browser_pool_image`.
+
+## Phone pool (prototype)
+
+Status: a design and an offline prototype. Nothing is deployed, no phone has
+ever been started, and no Docker image has been built. The design is in
+[`docs/specs/2026-12-21-ocean-vm-phone-box.md`](../docs/specs/2026-12-21-ocean-vm-phone-box.md).
+
+`ops/phone-pool/` holds code for a disposable Android phone per agent session.
+`PhoneRuntime` extends the browser pool's `DockerRuntime`, so an unchanged
+`PoolService` can lease phones. Each session is two containers on its own
+Docker network:
+
+- The phone: a privileged redroid container (`redroid/redroid:14.0.0_64only-240527`)
+  with `/data` on a named volume.
+- The viewer: an unprivileged sidecar (`ocean-phone-viewer`) that shares the
+  phone's network namespace. It runs adb, scrcpy on Xvfb, x11vnc and noVNC
+  (port 6080). The phone's adb port 5555 is never published. Only noVNC is
+  published, on `127.0.0.1`.
+
+The viewer has a control VNC password and a separate view-only one, so x11vnc
+itself enforces view-only. Agent actions run adb inside the viewer from a
+closed list: `tap`, `swipe`, `type`, `key`, `open_url`, `launch`,
+`install_apk`, `screenshot`, `ui_dump`, `list_packages` and `screen_size`.
+Arguments are checked and shell-quoted first. Apps that need Google Play
+services do not work, and nothing here passes Play Integrity.
+
+Still to build: the HTTP `kind` field, the daemon `phone_*` tools and the
+operator grid tiles. The HTTP and daemon parts are not in this prototype.
+
+Stage 0 is the one-time operator step on the host that will run phones. Do it
+before anything else. It needs the host owner's OK on a shared machine.
+
+1. Create a dedicated VM with no host mounts:
+   `colima start --profile ocean-phones --vm-type vz --arch aarch64 --cpus 8 --memory 16 --disk 40 --mount none --runtime docker`.
+2. Install `linux-modules-extra-$(uname -r)` in the VM, make `binder_linux`
+   load at boot with `devices=binder,hwbinder,vndbinder`, and load it now.
+3. Pull the pinned redroid image and build `ocean-phone-viewer` from
+   `ops/phone-pool` (it needs the `SCRCPY_SERVER_SHA256` build argument).
+4. Run the proof commands in section 7 of the spec (`uname -r`, `dpkg -s`,
+   `modprobe`, `ls /dev/binder*`, `getconf PAGESIZE`, `/proc/filesystems`,
+   `docker images`). If the page size is not 4096 or the binder devices are
+   missing, stop: the design does not hold on that host.
+
+The exact commands are in section 8 of the spec. Checks run offline, with no
+Docker:
+
+```sh
+cd platform/ocean-os
+python3 -B -m unittest discover -s ops/phone-pool -p 'test_*.py'
+```
 
 ## Run from source
 
