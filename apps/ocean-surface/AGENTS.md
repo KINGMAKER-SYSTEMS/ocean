@@ -27,10 +27,19 @@ its approval controls on that card. Verify with
 
 ## Room device action projections
 
-`rooms.rs` decodes additive `device_action_grants` lists, defaulting missing
-fields to empty. The native consent bridge forwards eligible package declarations
-without changing authorization intents; `rooms_workspace/agents.rs` labels these
-as eligible (not grants) and displays held grants on binding rows on every host.
+`rooms.rs` decodes additive `grantable_capabilities` and `device_action_grants`
+lists (defaulting missing fields to empty). The native consent bridge forwards
+eligible declarations without changing authorization intents; `agents.rs` labels
+eligible device actions, renders default-off capability grant checkboxes next to
+Activation (deduplicated, disabled with the editability lock, bounded by
+`MAX_CONSENT_GRANTS_DIALOG_CHARS` matching `ocean-tauri`'s `MAX_DIALOG_CAPS_CHARS`),
+and displays held grants on binding rows. `.rooms-workspace__consent` bounds its
+height and column width above `.rooms-workspace__right-list`. Confirming forwards
+checked grants as `roomCapabilityGrants` via `host::room_consent_authorize`; an
+authorize-time `invalid_request` keeps the draft editable, while definitive grant
+refusals (including `github_read_profile_pin_required` and `room_owner_required`
+with `github_read`) stay on the draft with fresh-review retry (unbound Local
+agents expose `Review`, bootstrapping unowned ones first).
 The daemon's committed preview and binding fixtures cover empty and populated
 lists, and the decoder tests also cover responses that omit the field. Run
 `cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui wire_fixtures`;
