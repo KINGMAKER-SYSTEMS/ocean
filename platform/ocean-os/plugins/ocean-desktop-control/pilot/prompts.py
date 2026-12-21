@@ -127,10 +127,10 @@ PLAN = ("Your plan for this goal. You wrote it at the start, with time to think:
 # with the plan's own words as its report. The "Done when:" line already says what the end is.
 # one word about one file that was there before the task (loop._keep_ask)
 KEEP_SYSTEM = ("You read a request about files on a Mac and one file it involves. Decide what happens to that one file. "
-               "Answer with one word. change: the request is carried out in this file itself, so its content ends up "
-               "different. copy: the request makes a different file out of this one by altering it, so the altering must "
-               "be done in a copy and this file must end up exactly as it was. read: this file is only looked at. "
-               "When this file itself is to be corrected and also exported, the word is change.")
+               "Answer with one word. change: this file itself is to be edited, fixed or added to, so its content ends up "
+               "different, even if a copy or a PDF of it is wanted as well. copy: the request makes a different file out of "
+               "this one by altering it, so the altering must be done in a copy and this file must end up exactly as it was. "
+               "read: this file is only looked at.")
 
 
 def keep_ask(goal: str, name: str) -> str:

@@ -480,3 +480,13 @@ Hard tier after batch 40: 48 passes in 148 cold runs, across 18 of the 33 tasks.
 Checks: pilot 589 OK (3 skipped).
 
 Hard tier after batch 45: 48 passes in 155 cold runs, across 18 of the 33 tasks. QuickTime trimming 0 of 11. No Skydive baseline has been run.
+
+### Batch 46 (2026-12-21): QuickTime trimming passes once
+
+No other work on the server, planner sees, one run each.
+
+- QuickTime trim: pass, 2 of 2 in 51 s, the first pass in 12 runs. It looked at the waveform in trim mode, dragged both handles, trimmed, exported and used the folder note.
+- Crop: 2 of 4 in 111 s (206 s in batch 45). It pressed the text tool, never typed the word, and then reported the word as there. The original was changed again: the side question answered "change" for this request and for the QuickTime one.
+- The side question's last sentence caused that answer and is gone; "change" is defined more exactly instead. Offline: both requests right, 31 of 32 over the table and twelve requests written afterwards. The copy step itself has still not been seen live.
+
+Hard tier after batch 46: 49 passes in 157 cold runs, across 19 of the 33 tasks. No Skydive baseline has been run.
