@@ -585,3 +585,13 @@ Hard tier after batch 52: 67 passes in 198 cold runs, across 20 of the 33 tasks.
 - `search "words" in "/a/long/path"` was refused for its length. A search may now name any folder in the home folder by its path.
 
 Hard tier, counted by `bench/tally.py`: 69 passes in 216 runs, 16 of 33 tasks passed at least once, 17 run. No Skydive baseline has been run.
+
+### Batch 55 (2026-12-21): the same three, twice each
+
+1 of 6: duplicate photos passed one of two (189 s), its first pass; merge-chapters 0 of 2, crop-annotate 0 of 2. Limit 600 s. The first step came after 7 to 9 s in the photo runs, about 25 s before; in the two Preview tasks it still took 31 to 54 s, spent on looking.
+
+- One crop run asked `find "crop"` four times in a row and gave up after 33 s. 25 of the 206 recorded tasks ended with the same command three times running, 13 of them a question. A question asked twice (find, a menu's contents, search, help) now gets a turn with time to think, as a repeated look already did. Replayed on 13 real repeats: 4 repeated as before, none with thinking. Taking the planner's own "let me find..." remarks out of its notes was tried too and made no difference (4 of 13), so that was not kept.
+- The failed photo run moved eight pictures. The drags took the files they named; the choice was a guess, after two looks had run out of time and lost all they had listed. A look that runs out of time now keeps what it has and says there may be more.
+- Both crop and merge runs lost a step to a high card (Save in a keep-or-delete panel, Edit > Delete on a page of the assistant's own copy, OK on a notice). The rules for those cards are unchanged.
+
+Hard tier, counted by `bench/tally.py`: 70 passes in 222 runs, 17 of 33 tasks passed at least once, 17 run. No Skydive baseline has been run.

@@ -2136,7 +2136,7 @@ class Pilot(object):
         call = ModelCall()
         prev = None
         boxes, answer, err, frame, digest, cached = [], "", None, None, "", None
-        shown = False
+        shown = cut = False
         inner, closer_ms = None, None   # what a close-up of the one thing found shows inside it, as screen points
         try:
             b64, frame, digest = self._window_shot(cur)
@@ -2155,9 +2155,16 @@ class Pilot(object):
                         return "abandon"
                     prev, self._call = self._call, call
                 self._caption("Looking at the picture.", "status", 6000)
-                for _ in self.sight.stream(grounders.look_messages(kind, q, b64), call,
-                                           {"ask": 160, "find": 1100}.get(kind, 500), {"reasoning_effort": "none"}):
-                    pass
+                try:
+                    for _ in self.sight.stream(grounders.look_messages(kind, q, b64), call,
+                                               {"ask": 160, "find": 1100}.get(kind, 500), {"reasoning_effort": "none"}):
+                        pass
+                except ModelTimeout:
+                    # On a busy machine a list of 13 pictures ran out of time twice, everything it had
+                    # named was thrown away, and the planner went on by guessing: keep what is there.
+                    cut = kind != "ask" and bool(grounders.parse_boxes(call.text or ""))
+                    if not cut:
+                        raise
                 text = grounders.strip_thinking(call.text or "")
                 if kind == "ask":
                     answer = one_line(text, 400)
@@ -2196,7 +2203,7 @@ class Pilot(object):
                             closer_ms = round((time.monotonic() - t1) * 1000)
                     except (DeskdError, ModelError, ModelTimeout, ModelUnavailable, ValueError, OSError):
                         inner = None       # the look itself stands; the close-up can be tried again
-            if not shown:
+            if not shown and not cut:
                 task.look_cache[(digest, kind, q.lower())] = (list(boxes), answer, inner)
         except ModelCancelled:
             return "abandon"
@@ -2220,6 +2227,8 @@ class Pilot(object):
         row = {"mode": kind, "query": q, "ms": ms, "model": self.sight.model, "error": err,
                "things": [list(p) for p in places], "answer": answer or None, "image": digest,
                "cached": cached is not None}
+        if cut:
+            row["cut"] = True
         if inner is not None:
             row["inside"] = [list(p) for p in inside]
         if closer_ms is not None:
@@ -2251,7 +2260,7 @@ class Pilot(object):
                     % (' for "%s"' % q if q else "",
                        "; ".join("%s: %d %d to %d %d" % p for p in places),
                        first[1], first[2], first[3], first[4]))
-            if kind == "find" and len(places) >= grounders.LOOK_MANY:
+            if cut or (kind == "find" and len(places) >= grounders.LOOK_MANY):
                 note += " The list stops at %d: there may be more. Scroll or ask for a part of them." % len(places)
             if inside:
                 note += (" A closer look at %s shows, inside it: %s. To move one of these (a handle to an edge, a knob "
@@ -2616,6 +2625,7 @@ class Pilot(object):
         task.recent.append("help \"%s\" -> %s" % (q[:60], "answered" if lines else "nothing"))
         if again:
             task.invalid += 1
+            task.think_next = True      # replayed on 13 real repeats: 4 went on repeating as before, none with this
 
     def _find_commands(self, task: Task, cur: Observation, raw: Dict[str, Any]) -> None:
         """`find "export as pdf"`: the app's menu commands that match, with
@@ -2650,6 +2660,7 @@ class Pilot(object):
         task.recent.append('find "%s" -> %d commands' % (q[:60], len(hits)))
         if again:
             task.invalid += 1
+            task.think_next = True      # replayed on 13 real repeats: 4 went on repeating as before, none with this
 
     def _finder_search_seen(self, task: Task, ob: Observation) -> None:
         """Finder is showing a search for some words: say what the disk has for them. Finder
@@ -2719,6 +2730,7 @@ class Pilot(object):
         self._caption('Searching files for "%s"' % q[:60], "status", 2500)
         if again:
             task.invalid += 1
+            task.think_next = True      # replayed on 13 real repeats: 4 went on repeating as before, none with this
 
     def _resolve_menu(self, task: Task, cur: Observation, raw: Dict[str, Any]):
         """`menu "File > Compress"` as the same command with the item's real
@@ -2767,6 +2779,7 @@ class Pilot(object):
             task.recent.append('menu "%s" -> listed %d commands' % (holds[0], len(holds[1])))
             if again:
                 task.invalid += 1
+                task.think_next = True      # replayed on 13 real repeats: 4 went on repeating as before, none with this
             return "stop"
         if r.get("error"):
             task.invalid += 1

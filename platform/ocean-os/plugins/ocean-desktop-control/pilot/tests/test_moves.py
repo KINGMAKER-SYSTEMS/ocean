@@ -293,6 +293,15 @@ class MenuLoop(unittest.TestCase):
         self.assertEqual((efforts[0], efforts[1]), (h.pilot.cfg.stuck_reasoning, "none"))
         self.assertLess(time.monotonic() - t0, 12)
 
+    def test_a_question_asked_twice_is_thought_about(self):
+        """25 of 206 recorded tasks ended with the same command three times running."""
+        for line in ('find "compress"', 'menu "File"', 'search "report"'):
+            with self.subTest(line):
+                h, r, done = self._run([line, line, 'done "Looked."'], "what is there")
+                efforts = [q["body"].get("reasoning_effort") for q in h.model.requests][:3]
+                self.assertEqual(efforts, ["none", "none", h.pilot.cfg.stuck_reasoning])
+                h.close()
+
     def test_a_loose_name_is_rated_by_the_item_it_really_is(self):
         """`Restart` names `Restart…`, and `Empty Trash` the real item: the
         card is raised on the real title, and nothing is pressed without a yes."""

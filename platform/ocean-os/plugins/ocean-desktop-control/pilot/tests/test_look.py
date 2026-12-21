@@ -65,21 +65,21 @@ class Look(unittest.TestCase):
         if h is not None:
             h.close()
 
-    def _run(self, replies, sight_reply, sight="qwen"):
+    def _run(self, replies, sight_reply, sight="qwen", slow=None):
         from pilot.model import ModelClient
         self.sight_bodies = bodies = []
 
         def rule(body, idx, srv):
             if has_image(body):
                 bodies.append(body)
-                return chunks(sight_reply)
+                return chunks(sight_reply, *(slow or (12, 0.0)))
             n = srv.state["n"] = srv.state.get("n", 0) + 1
             return chunks(replies[min(n, len(replies)) - 1])
         self.h = h = Harness(rule)
         h.fake("_fake.front", {"app": "Files"})
         if sight:
             h.pilot.cfg.sight_family = sight
-            h.pilot.sight = ModelClient(h.pilot.planner.url, "screen-model", None, 10.0, 15.0, 96)
+            h.pilot.sight = ModelClient(h.pilot.planner.url, "screen-model", None, 10.0, 1.0 if slow else 15.0, 96)
         r = h.pilot.say(GOAL)
         return h, h.wait_done(r["task_id"], timeout=20)
 
@@ -137,6 +137,16 @@ class Look(unittest.TestCase):
             self.assertNotIn("red pic-24.png", note)
             self.assertEqual("there may be more" in note, cut)
             h.close()
+
+    def test_a_look_that_runs_out_of_time_keeps_what_it_had_named(self):
+        many = json.dumps([{"label": "red pic-%d.png" % i, "bbox_2d": [i * 30, 100, i * 30 + 20, 200]} for i in range(20)])
+        h, done = self._run(['look "the pictures"', 'done "ok"'], many, slow=(120, 0.12))
+        note = self._planner_texts(h)[1]
+        self.assertIn("red pic-1.png", note)
+        self.assertNotIn("red pic-19.png", note)
+        self.assertIn("there may be more", note)
+        row = [x for x in h.pilot.journal.history(done["task_id"]) if x.get("kind") == "look"][0]
+        self.assertTrue(row["cut"] and not row["error"], row)
 
     def test_the_question_has_no_blank_to_copy(self):
         for words in (grounders.LOOK_FIND, ):
