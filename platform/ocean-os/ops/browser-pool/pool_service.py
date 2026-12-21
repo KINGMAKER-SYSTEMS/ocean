@@ -13,6 +13,7 @@ build the documents it returns.
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -39,6 +40,7 @@ JOB_LABEL = "agentsworld.job"
 SESSION_LABEL = "ocean.browser-pool.session"
 NAME_PREFIX = "ocean-browser-"
 VOLUME_PREFIX = "ocean-browser-profile-"
+NETWORK_PREFIX = "ocean-browser-net-"
 DEFAULT_JOB = "ocean-browser-pool"
 PROFILE_TARGET = "/profile"
 PROFILE_ENV = "OCEAN_BROWSER_PROFILE"
@@ -64,7 +66,8 @@ BYTES_PER_GB = 1 << 30
 SESSION_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 TOKEN_PATTERN = re.compile(r"[A-Za-z0-9\-._~+/]+=*")  # RFC 6750 b64token
 PORT_MAPPING = re.compile(r"([\d.]+):(\d+)->(\d+)/tcp")
-LIST_FORMAT = '{{.ID}}\t{{.Label "%s"}}\t{{.Ports}}' % SESSION_LABEL
+LIST_FORMAT = '{{.ID}}\t{{.Label "%s"}}\t{{.State}}\t{{.Ports}}' % SESSION_LABEL
+NETWORK_LIST_FORMAT = '{{.Name}}\t{{.Label "%s"}}' % SESSION_LABEL
 
 
 class PoolError(Exception):
@@ -93,6 +96,7 @@ class Container:
     cdp_port: int
     vnc_port: int
     cdp_path: str = ""  # browser target Chromium reported once ready: /devtools/browser/<id>
+    running: bool = True  # False when Docker lists the container as anything but running
 
 
 @dataclass
@@ -117,6 +121,11 @@ def volume_for(session_id):
     return VOLUME_PREFIX + session_id
 
 
+def network_for(session_id):
+    """User-defined Docker network that isolates one session (CDP has no authentication)."""
+    return NETWORK_PREFIX + session_id
+
+
 def new_vnc_passwords():
     """Two distinct random VNC passwords: (control, view-only)."""
     while True:
@@ -134,6 +143,24 @@ def vnc_passfile(control, view):
     return f"{control}\n{VIEW_ONLY_MARKER}\n{view}\n"
 
 
+def require_advertise_host(host):
+    """Return ``host`` when it is an IP literal or ``localhost``; refuse anything else loudly.
+
+    Chromium's DevTools endpoint rejects requests whose Host header is a DNS
+    name (DNS-rebinding protection), so a ``cdp_ws_url`` built on a hostname
+    would never connect.
+    """
+    if host == "localhost":
+        return host
+    try:
+        ipaddress.ip_address(host.strip("[]") if isinstance(host, str) else host)
+    except ValueError:
+        raise PoolError(500, "invalid_advertise_host",
+                        f"advertise host must be an IP address or localhost, not {host!r}: "
+                        "Chromium DevTools refuses connections addressed to a DNS name") from None
+    return host
+
+
 def _url_host(host):
     """``host`` ready for a URL authority: IPv6 literals are bracketed."""
     return f"[{host}]" if ":" in host and not host.startswith("[") else host
@@ -149,7 +176,7 @@ def session_document(lease, advertise_host):
     ``view_only`` is explicit in both links because noVNC stores it per origin.
     """
     container = lease.container
-    host = _url_host(advertise_host)
+    host = _url_host(require_advertise_host(advertise_host))
     novnc = f"http://{host}:{container.vnc_port}/vnc.html#autoconnect=1"
     return {
         "cdp_ws_url": f"ws://{host}:{container.cdp_port}{container.cdp_path}",
@@ -184,6 +211,11 @@ def _nearest_existing(path):
     while not path.exists():
         path = path.parent
     return path
+
+
+def _same_container(a, b):
+    """``docker ps`` prints short ids and ``docker run`` full ones: equal when one prefixes the other."""
+    return bool(a) and bool(b) and (a.startswith(b) or b.startswith(a))
 
 
 def _host_ports(ports):
@@ -233,7 +265,11 @@ class DockerRuntime:
         """Exact ``docker run`` arguments (after the command prefix) for one browser.
 
         Loopback-only ephemeral host ports, no host mounts: the profile is a
-        named volume populated by copy, never a bind mount. ``/tmp`` is a
+        named volume populated by copy, never a bind mount. Each session runs
+        on its own user-defined network, never the default bridge: CDP has no
+        authentication, and Docker does not route between bridge networks, so
+        one box cannot reach another while egress and the published loopback
+        ports keep working. ``/tmp`` is a
         tmpfs, which the image's entrypoint requires for its profile and VNC
         secrets. The environment names where the VNC secrets will appear; the
         secrets themselves arrive over ``docker exec`` stdin after start.
@@ -243,6 +279,7 @@ class DockerRuntime:
             "--name", NAME_PREFIX + session_id,
             "--label", f"{JOB_LABEL}={self.job}",
             "--label", f"{SESSION_LABEL}={session_id}",
+            "--network", network_for(session_id),
             "--memory", MEMORY_LIMIT,
             "--cpus", CPU_LIMIT,
             "--tmpfs", "/tmp",
@@ -282,6 +319,14 @@ class DockerRuntime:
                 return int(host_port)
         raise RuntimeUnavailable(f"no host port published for {container_port}/tcp")
 
+    def _network_args(self, session_id):
+        return [
+            "network", "create",
+            "--label", f"{JOB_LABEL}={self.job}",
+            "--label", f"{SESSION_LABEL}={session_id}",
+            network_for(session_id),
+        ]
+
     def _deliver_vnc_secrets(self, container_id, vnc_passwords):
         """Write the x11vnc password file into the container's tmpfs over stdin, atomically.
 
@@ -316,18 +361,19 @@ class DockerRuntime:
             time.sleep(0.5)
 
     def create(self, session_id, headful, seed_profile=None, vnc_passwords=None):
-        """Create the session volume, copy the seed profile in, start the browser.
+        """Create the session volume and network, copy the seed profile in, start the browser.
 
         ``vnc_passwords`` is the (control, view-only) pair handed to x11vnc.
         Returns once CDP answers. Any failure after the volume exists tears
-        the session down before it propagates, so a failed launch leaves
-        neither container nor volume.
+        the session down before it propagates, so a failed launch leaves no
+        container, volume or network.
         """
         if vnc_passwords is None:
             raise ValueError("create needs the session's VNC passwords")
         volume = volume_for(session_id)
         self.run("volume", "create", volume)
         try:
+            self.run(*self._network_args(session_id))
             if seed_profile is not None:
                 self._seed(session_id, seed_profile)
             container_id = self.run(*self.run_args(session_id, headful)).stdout.strip()
@@ -346,6 +392,7 @@ class DockerRuntime:
         try:
             self.run("rm", "--force", NAME_PREFIX + session_id, check=False)
             self.run("volume", "rm", volume_for(session_id), check=False)
+            self.run("network", "rm", network_for(session_id), check=False)
         except PoolError:
             pass
 
@@ -353,16 +400,43 @@ class DockerRuntime:
         text = self.run("volume", "ls", "--filter", f"name={volume}", "--format", "{{.Name}}").stdout
         return volume in text.split()
 
+    def _network_exists(self, network):
+        text = self.run("network", "ls", "--filter", f"name={network}", "--format", "{{.Name}}").stdout
+        return network in text.split()
+
     def remove(self, container):
-        """Remove the container and its volume; succeed only once the volume is confirmed gone."""
+        """Remove the container, its volume and network; succeed only once both are confirmed gone."""
         volume = volume_for(container.session_id)
         self.run("rm", "--force", container.container_id, check=False)
         self.run("volume", "rm", volume, check=False)
+        self.remove_network(container.session_id)
         if self._volume_exists(volume):
             raise RuntimeUnavailable(f"volume {volume} still present after removal")
 
+    def remove_network(self, session_id):
+        """Remove the session's network; succeed only once it is confirmed gone."""
+        network = network_for(session_id)
+        self.run("network", "rm", network, check=False)
+        if self._network_exists(network):
+            raise RuntimeUnavailable(f"network {network} still present after removal")
+
+    def list_networks(self):
+        """Session ids of every network carrying this pool's job and session labels."""
+        text = self.run(
+            "network", "ls",
+            "--filter", f"label={SESSION_LABEL}",
+            "--filter", f"label={JOB_LABEL}={self.job}",
+            "--format", NETWORK_LIST_FORMAT,
+        ).stdout
+        sessions = []
+        for line in text.splitlines():
+            name, _, session_id = line.partition("\t")
+            if session_id and name == network_for(session_id):
+                sessions.append(session_id)
+        return sessions
+
     def list_containers(self):
-        """Every container carrying this pool's job and session labels, with its published host ports."""
+        """Every container carrying this pool's job and session labels, with its state and host ports."""
         text = self.run(
             "ps", "--all",
             "--filter", f"label={SESSION_LABEL}",
@@ -372,11 +446,12 @@ class DockerRuntime:
         records = []
         for line in text.splitlines():
             fields = line.split("\t")
-            if len(fields) != 3:
+            if len(fields) != 4:
                 continue
-            container_id, session_id, ports = fields
+            container_id, session_id, state, ports = fields
             host = _host_ports(ports)
-            records.append(Container(session_id, container_id, host.get(CDP_PORT, 0), host.get(VNC_PORT, 0)))
+            records.append(Container(session_id, container_id, host.get(CDP_PORT, 0), host.get(VNC_PORT, 0),
+                                     running=state == "running"))
         return records
 
     def disk_free_gb(self):
@@ -533,28 +608,48 @@ class PoolService:
         return lease
 
     def expire_idle(self):
-        """Remove every lease whose container outlived its TTL; returns how many expired."""
+        """Remove every lease whose container outlived its TTL; returns how many expired.
+
+        The lease is dropped even when removal fails, so what is left shows up
+        as an orphan and the next ``reconcile`` retries it.
+        """
         with self._lock:
             expired = self._expire_locked()
-            failure = None
-            for lease in expired:
-                try:
-                    self._remove(lease.container)
-                except PoolError as exc:
-                    failure = failure or exc
-            if failure is not None:
-                raise failure
+            self._remove_all([lease.container for lease in expired])
             return len(expired)
 
     def reconcile(self):
-        """Remove pool containers no lease owns; returns how many were removed."""
+        """Converge Docker and the leases; returns how many containers were removed.
+
+        Removes pool containers no lease owns, ends leases whose container
+        exited or vanished (removing its container, volume and network and
+        freeing the slot), then removes pool networks no lease owns.
+        In-flight reservations are left alone. Every removal is attempted
+        before the first failure is raised, so one stuck container never
+        shields the rest.
+        """
         with self._lock:
-            removed = 0
-            for container in self._runtime.list_containers():
-                if container.session_id not in self._leases:
-                    self._remove(container)
-                    removed += 1
-            return removed
+            listed = self._runtime.list_containers()
+            doomed = [c for c in listed if c.session_id not in self._leases]
+            for lease in list(self._leases.values()):
+                if lease.container is None:
+                    continue
+                match = next((c for c in listed if _same_container(c.container_id, lease.container.container_id)), None)
+                if match is None or not match.running:
+                    del self._leases[lease.session_id]
+                    doomed.append(lease.container)
+            failure = None
+            try:
+                self._remove_all(doomed)
+            except PoolError as exc:
+                failure = exc
+            try:
+                self._remove_orphan_networks()
+            except PoolError as exc:
+                failure = failure or exc
+            if failure is not None:
+                raise failure
+            return len(doomed)
 
     def drain(self):
         """Refuse new leases, release every lease and remove every pool container."""
@@ -562,9 +657,10 @@ class PoolService:
             self._draining = True
             leases = list(self._leases.values())
             self._leases.clear()
-        for lease in leases:
-            if lease.container is not None:
-                self._remove(lease.container)
+        try:
+            self._remove_all([lease.container for lease in leases if lease.container is not None])
+        except PoolError:
+            pass  # what failed is an orphan now: reconcile below retries it and raises if it stays
         return len(leases) + self.reconcile()
 
     def health(self):
@@ -602,6 +698,32 @@ class PoolService:
         for lease in expired:
             del self._leases[lease.session_id]
         return expired
+
+    def _remove_orphan_networks(self):
+        """Remove pool networks whose session holds no lease (a launch or removal died midway). Lock held."""
+        failure = None
+        for session_id in self._runtime.list_networks():
+            if session_id in self._leases:
+                continue
+            try:
+                self._runtime.remove_network(session_id)
+            except PoolError as exc:
+                failure = failure or exc
+            except Exception:
+                failure = failure or RuntimeUnavailable("network removal failed")
+        if failure is not None:
+            raise failure
+
+    def _remove_all(self, containers):
+        """Remove each container, attempting all of them; raise the first failure afterwards."""
+        failure = None
+        for container in containers:
+            try:
+                self._remove(container)
+            except PoolError as exc:
+                failure = failure or exc
+        if failure is not None:
+            raise failure
 
     def _remove(self, container):
         try:
