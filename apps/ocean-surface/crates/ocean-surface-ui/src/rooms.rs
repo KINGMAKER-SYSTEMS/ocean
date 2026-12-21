@@ -29,7 +29,7 @@
 //! than threading rooms state through the `Daemon` handle — so it never touches
 //! the live agent loop / session SSE code.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use futures_util::future::Either;
 use futures_util::StreamExt;
@@ -1149,6 +1149,15 @@ impl Rooms {
         self.consent.try_set(None);
         self.revoke_attempt.try_set(None);
         self.add_agent_in_flight.try_set(None);
+        self.clear_consent_draft_status();
+    }
+
+    fn clear_consent_draft_status(&self) {
+        self.status.try_update(|s| {
+            if s == INVALID_GRANTS_STATUS {
+                s.clear();
+            }
+        });
     }
 
     /// An explicit replacement action first cancels all old native decisions.
@@ -2383,6 +2392,42 @@ impl Rooms {
         });
     }
 
+    pub fn toggle_consent_capability_grant(&self, capability: String) {
+        let mut changed = false;
+        self.consent.update(|c| {
+            if let Some(c) = c {
+                changed = c.toggle_capability_grant(&capability);
+            }
+        });
+        if changed {
+            self.clear_consent_draft_status();
+        }
+    }
+
+    fn apply_consent_authorize_step(&self, step: ConsentStep) {
+        let reason = step.retry_review.then(|| {
+            step.status
+                .clone()
+                .unwrap_or_else(|| consent_error_text("refused"))
+        });
+        self.consent.update(|c| match c {
+            Some(c) if step.keep_draft || step.retry_review => {
+                c.busy = false;
+                if step.lock_draft {
+                    c.lock_activation();
+                }
+                if let Some(r) = reason {
+                    c.mark_consumed(r);
+                }
+            }
+            _ => *c = None,
+        });
+        match (step.retry_review, step.status) {
+            (false, Some(text)) => self.status.set(text),
+            _ => self.clear_consent_draft_status(),
+        }
+    }
+
     /// Run native confirmation + digest-guarded authorization for the frozen
     /// consent, carrying the sheet's activation choice. A committed or unknown
     /// outcome always refreshes authoritative bindings for the room it was
@@ -2395,9 +2440,14 @@ impl Rooms {
         let Some(draft) = self.consent.get_untracked() else {
             return;
         };
-        if draft.busy {
+        if draft.busy || draft.consumed_reason.is_some() {
             return;
         }
+        if !draft.grants_fit_dialog() {
+            self.status.set(INVALID_GRANTS_STATUS.into());
+            return;
+        }
+        let call = draft.authorize_call();
         let key = draft.preview.room.clone();
         if !self.room_is_current(draft.room_generation, &key) {
             self.dismiss_consent();
@@ -2425,8 +2475,9 @@ impl Rooms {
                 return;
             }
             let Some(result) = crate::host::room_consent_authorize(
-                &draft.preview.consent_id,
-                draft.activation.wire(),
+                &call.consent_id,
+                call.activation_policy,
+                &call.room_capability_grants,
             )
             .await
             else {
@@ -2434,24 +2485,12 @@ impl Rooms {
             };
             let room_current = me.consent_room_is_current(&request);
             let owns_draft = me.consent_request_is_current(&request);
-            let step = consent_step(&result);
+            let step = consent_authorize_step(&result, &call.room_capability_grants);
             if step.refresh && room_current {
                 me.fetch_agent_bindings();
             }
             if owns_draft {
-                if step.keep_draft {
-                    me.consent.update(|c| {
-                        if let Some(c) = c {
-                            c.busy = false;
-                            c.lock_activation();
-                        }
-                    });
-                } else {
-                    me.consent.set(None);
-                }
-                if let Some(text) = step.status {
-                    me.status.set(text);
-                }
+                me.apply_consent_authorize_step(step);
             }
         });
     }
@@ -2496,7 +2535,10 @@ impl Rooms {
             if !me.consent_room_is_current(&request) {
                 return;
             }
-            let step = consent_step(&result);
+            let mut step = consent_step(&result);
+            if matches!(&result, Err(c) if c == "invalid_request") {
+                step.status = Some("Ocean could not revoke the agent.".into());
+            }
             if step.refresh {
                 me.fetch_agent_bindings();
             }
@@ -4479,9 +4521,11 @@ fn short_time(ts: &str) -> String {
 
 // ---- Room agent bindings, consent and invocation (ocean-private #65) -------
 
-/// Registry-backed device declarations eligible for authorization, not held grants.
+/// Registry-backed capability and device declarations eligible for authorization, not held grants.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct RoomAgentPackagePreview {
+    #[serde(default)]
+    pub grantable_capabilities: Vec<String>,
     #[serde(default)]
     pub device_action_grants: Vec<String>,
 }
@@ -4584,6 +4628,26 @@ impl ConsentActivation {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsentAuthorizeCall {
+    pub consent_id: String,
+    pub activation_policy: &'static str,
+    pub room_capability_grants: Vec<String>,
+}
+
+pub(crate) const MAX_CONSENT_GRANTS_DIALOG_CHARS: usize = 1024;
+
+fn consent_grants_fit_dialog<'a>(grants: impl IntoIterator<Item = &'a str>) -> bool {
+    grants
+        .into_iter()
+        .enumerate()
+        .try_fold(0usize, |acc, (i, c)| {
+            let n = acc.saturating_add(c.chars().count() + usize::from(i > 0) * 2);
+            (!c.contains(" (+") && n <= MAX_CONSENT_GRANTS_DIALOG_CHARS).then_some(n)
+        })
+        .is_some()
+}
+
 /// A frozen native consent preview held for explicit authorization.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RoomConsentDraft {
@@ -4594,10 +4658,14 @@ pub struct RoomConsentDraft {
     /// (`preview.activation_policy`: the daemon default for a new binding,
     /// the current policy for a reauthorization).
     pub activation: ConsentActivation,
+    /// Checked capability grants (default empty; bounded by the dialog budget).
+    pub capability_grants: BTreeSet<String>,
     /// Set once a decision reached the daemon with an unknown outcome: the
     /// shell replays that decision id only with the same body, so the sheet
     /// stops offering a different choice for it.
     pub activation_locked: bool,
+    /// Set when a definitive grant refusal consumed this decision id.
+    pub consumed_reason: Option<String>,
 }
 
 impl RoomConsentDraft {
@@ -4612,27 +4680,83 @@ impl RoomConsentDraft {
             room_generation,
             busy: false,
             activation,
+            capability_grants: BTreeSet::new(),
             activation_locked: false,
+            consumed_reason: None,
         }
     }
 
     /// Adopt the sheet's choice. Refused (returns `false`) while the decision
     /// is in flight or after it reached the daemon once.
     pub fn choose_activation(&mut self, activation: ConsentActivation) -> bool {
-        if self.busy || self.activation_locked {
+        if !self.activation_editable() {
             return false;
         }
         self.activation = activation;
         true
     }
 
+    pub fn grantable_capabilities(&self) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let p = &self.preview.package_preview;
+        let all = p
+            .grantable_capabilities
+            .iter()
+            .chain(&p.device_action_grants);
+        all.filter(|c| seen.insert(c.as_str())).cloned().collect()
+    }
+
+    pub fn grants_fit_dialog(&self) -> bool {
+        consent_grants_fit_dialog(self.capability_grants.iter().map(String::as_str))
+    }
+
+    pub fn can_toggle_capability_grant(&self, capability: &str) -> bool {
+        let p = &self.preview.package_preview;
+        let known = p
+            .grantable_capabilities
+            .iter()
+            .chain(&p.device_action_grants)
+            .any(|c| c == capability);
+        let fits = self.capability_grants.contains(capability)
+            || consent_grants_fit_dialog(
+                self.capability_grants
+                    .iter()
+                    .map(String::as_str)
+                    .chain([capability]),
+            );
+        self.activation_editable() && known && fits
+    }
+
+    pub fn toggle_capability_grant(&mut self, capability: &str) -> bool {
+        if !self.can_toggle_capability_grant(capability) {
+            return false;
+        }
+        if !self.capability_grants.remove(capability) {
+            self.capability_grants.insert(capability.to_string());
+        }
+        true
+    }
+
+    pub fn authorize_call(&self) -> ConsentAuthorizeCall {
+        ConsentAuthorizeCall {
+            consent_id: self.preview.consent_id.clone(),
+            activation_policy: self.activation.wire(),
+            room_capability_grants: self.capability_grants.iter().cloned().collect(),
+        }
+    }
+
     /// Whether the sheet's radios take input right now.
     pub fn activation_editable(&self) -> bool {
-        !self.busy && !self.activation_locked
+        !self.busy && !self.activation_locked && self.consumed_reason.is_none()
     }
 
     fn lock_activation(&mut self) {
         self.activation_locked = true;
+    }
+
+    fn mark_consumed(&mut self, reason: String) {
+        self.activation_locked = true;
+        self.consumed_reason = Some(reason);
     }
 }
 
@@ -4953,10 +5077,12 @@ pub(crate) fn invocation_state_from(status: u16, body: &serde_json::Value) -> In
 }
 
 /// What a native consent result means for the page.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ConsentStep {
     pub refresh: bool,
     pub keep_draft: bool,
+    pub lock_draft: bool,
+    pub retry_review: bool,
     pub status: Option<String>,
 }
 
@@ -4965,11 +5091,22 @@ pub(crate) struct ConsentStep {
 /// could not be decoded (`invalid_reply`). Their result is unknown.
 const POST_SEND_ERRORS: [&str; 2] = ["consent_task_failed", "invalid_reply"];
 
+const INVALID_GRANTS_STATUS: &str = "That grant selection could not be confirmed.";
+
+const GRANT_REFUSAL_CODES: [&str; 4] = [
+    "github_read_profile_pin_required",
+    "capability_not_grantable",
+    "capability_not_requested",
+    "invalid_capability",
+];
+
 fn unknown_consent_step() -> ConsentStep {
     ConsentStep {
         refresh: true,
         keep_draft: true,
+        lock_draft: true,
         status: Some("Ocean did not hear back from the daemon.".into()),
+        ..ConsentStep::default()
     }
 }
 
@@ -4980,29 +5117,53 @@ pub(crate) fn consent_step(
         Ok(outcome) => match outcome.state.as_str() {
             "applied" => ConsentStep {
                 refresh: true,
-                keep_draft: false,
-                status: None,
+                ..ConsentStep::default()
             },
-            "declined" => ConsentStep {
-                refresh: false,
-                keep_draft: false,
-                status: None,
-            },
+            "declined" => ConsentStep::default(),
             "unknown" => unknown_consent_step(),
             _ => ConsentStep {
                 refresh: true,
-                keep_draft: false,
                 status: Some(consent_error_text(
                     outcome.code.as_deref().unwrap_or("refused"),
                 )),
+                ..ConsentStep::default()
             },
         },
         Err(code) if POST_SEND_ERRORS.contains(&code.as_str()) => unknown_consent_step(),
         Err(code) => ConsentStep {
-            refresh: false,
-            keep_draft: false,
             status: Some(consent_error_text(code)),
+            ..ConsentStep::default()
         },
+    }
+}
+
+pub(crate) fn consent_authorize_step(
+    result: &Result<crate::host::RoomConsentOutcome, String>,
+    grants: &[String],
+) -> ConsentStep {
+    match result {
+        Ok(o) if !matches!(o.state.as_str(), "applied" | "declined" | "unknown") => {
+            let code = o.code.as_deref().unwrap_or("refused");
+            let gh_owner =
+                code == "room_owner_required" && grants.iter().any(|g| g == "github_read");
+            let status = if gh_owner {
+                "Only a room owner can grant github_read.".into()
+            } else {
+                consent_error_text(code)
+            };
+            ConsentStep {
+                refresh: true,
+                retry_review: gh_owner || GRANT_REFUSAL_CODES.contains(&code),
+                status: Some(status),
+                ..ConsentStep::default()
+            }
+        }
+        Err(c) if c == "invalid_request" => ConsentStep {
+            keep_draft: true,
+            status: Some(INVALID_GRANTS_STATUS.into()),
+            ..ConsentStep::default()
+        },
+        _ => consent_step(result),
     }
 }
 
@@ -5011,6 +5172,16 @@ pub(crate) fn consent_error_text(code: &str) -> String {
         "definition_digest_mismatch" => "The agent changed since this review.",
         "owner_not_eligible" | "room_owner_required" => "Only the agent's owner can authorize it.",
         "agent_binding_exists" => "This agent is already authorized.",
+        "github_read_profile_pin_required" => {
+            "Pin a repository on this room before granting github_read."
+        }
+        "capability_not_grantable" => {
+            "One of the selected capabilities cannot be granted in this room."
+        }
+        "capability_not_requested" => {
+            "One of the selected capabilities is not requested by this agent."
+        }
+        "invalid_capability" => "One of the selected capabilities is invalid.",
         "consent_expired" | "consent_invalidated" => "This review expired.",
         "daemon_unreachable" => "Ocean could not reach the daemon.",
         "consent_unavailable" => "Agent authorization is unavailable here.",
@@ -8649,10 +8820,33 @@ mod tests {
             assert_eq!(lost, unknown, "{code}");
         }
         let broken = consent_step(&Err("operator_credential_not_private".into()));
-        assert!(!broken.refresh);
+        assert!(!broken.refresh && !broken.keep_draft && !broken.retry_review);
         assert_eq!(
             broken.status.as_deref(),
             Some("The operator credential is unavailable.")
+        );
+        let inv = consent_authorize_step(&Err("invalid_request".into()), &[]);
+        assert!(inv.keep_draft && !inv.lock_draft && !inv.retry_review);
+        assert_eq!(inv.status.as_deref(), Some(INVALID_GRANTS_STATUS));
+        let non_auth = consent_step(&Err("invalid_request".into()));
+        assert!(!non_auth.keep_draft && non_auth.status.as_deref() != Some(INVALID_GRANTS_STATUS));
+        for code in GRANT_REFUSAL_CODES {
+            let r = consent_authorize_step(&outcome("refused", Some(code)), &[]);
+            assert!(r.refresh && !r.keep_draft && r.retry_review, "{code}");
+            assert_eq!(r.status.as_deref(), Some(consent_error_text(code).as_str()));
+        }
+        let owner_refusal = outcome("refused", Some("room_owner_required"));
+        let gh = consent_authorize_step(&owner_refusal, &["github_read".into()]);
+        assert!(gh.refresh && !gh.keep_draft && gh.retry_review);
+        assert_eq!(
+            gh.status.as_deref(),
+            Some("Only a room owner can grant github_read.")
+        );
+        let plain = consent_authorize_step(&owner_refusal, &["room_post".into()]);
+        assert!(plain.refresh && !plain.keep_draft && !plain.retry_review);
+        assert_eq!(
+            plain.status.as_deref(),
+            Some("Only the agent's owner can authorize it.")
         );
     }
 
@@ -8747,6 +8941,83 @@ mod tests {
             code: None,
         }));
         assert!(unknown.keep_draft);
+    }
+
+    #[test]
+    fn consent_draft_capability_grants_default_empty_toggle_and_feed_authorize_call() {
+        let p: crate::host::RoomConsentPreview = serde_json::from_value(serde_json::json!({
+            "consent_id": "c-grants", "room": "room", "package_id": "builder",
+            "agent_member_id": "agent-builder-1", "owner_member_id": "member-owner",
+            "display_name": "Builder", "definition_digest": "sha256:00",
+            "requested_capabilities": ["room_post", "file_issue"],
+            "grantable_capabilities": ["room_post", "device:studio:status"],
+            "device_action_grants": ["device:studio:status", "device:studio:restart"],
+            "mode": "authorize", "activation_policy": "explicit_only", "expires_in_ms": 120000
+        }))
+        .unwrap();
+        let mut d = RoomConsentDraft::new(p, 7);
+        let grants = |d: &RoomConsentDraft| d.authorize_call().room_capability_grants;
+        assert!(d.capability_grants.is_empty() && grants(&d).is_empty());
+        assert_eq!(
+            d.grantable_capabilities(),
+            ["room_post", "device:studio:status", "device:studio:restart"]
+        );
+        assert!(
+            !d.toggle_capability_grant("file_issue") && !d.toggle_capability_grant("shell.exec")
+        );
+        assert!(
+            d.toggle_capability_grant("room_post")
+                && d.toggle_capability_grant("device:studio:restart")
+        );
+        assert_eq!(grants(&d), ["device:studio:restart", "room_post"]);
+        assert!(d.toggle_capability_grant("room_post"));
+        assert_eq!(grants(&d), ["device:studio:restart"]);
+        d.busy = true;
+        assert!(!d.toggle_capability_grant("room_post"));
+        d.busy = false;
+        d.lock_activation();
+        assert!(!d.toggle_capability_grant("device:studio:restart"));
+
+        let big: Vec<String> = (0..42)
+            .map(|i| format!("device:studio:status_{i:02}"))
+            .collect();
+        let mut p2 = d.preview;
+        p2.package_preview = RoomAgentPackagePreview {
+            grantable_capabilities: vec![],
+            device_action_grants: big.clone(),
+        };
+        let mut lg = RoomConsentDraft::new(p2, 7);
+        assert!(big[..41].iter().all(|c| lg.toggle_capability_grant(c)));
+        assert!(lg.grants_fit_dialog() && !lg.toggle_capability_grant(&big[41]));
+        assert!(lg.toggle_capability_grant(&big[0]) && lg.toggle_capability_grant(&big[41]));
+        lg.mark_consumed("Pin a repository on this room before granting github_read.".into());
+        assert!(!lg.activation_editable() && !lg.toggle_capability_grant(&big[41]));
+
+        Owner::new().with(|| {
+            let r = Rooms::for_test("http://127.0.0.1:4242");
+            let out = |s: &str, c: Option<&str>| {
+                Ok(crate::host::RoomConsentOutcome {
+                    state: s.into(),
+                    status: None,
+                    code: c.map(str::to_string),
+                })
+            };
+            r.consent
+                .set(Some(RoomConsentDraft::new(lg.preview.clone(), 7)));
+            r.status.set(INVALID_GRANTS_STATUS.into());
+            let pin = consent_authorize_step(
+                &out("refused", Some("github_read_profile_pin_required")),
+                &["github_read".into()],
+            );
+            r.apply_consent_authorize_step(pin);
+            assert!(
+                r.consent.get_untracked().unwrap().consumed_reason.is_some()
+                    && r.status.get_untracked().is_empty()
+            );
+            r.status.set(INVALID_GRANTS_STATUS.into());
+            r.apply_consent_authorize_step(consent_authorize_step(&out("applied", None), &[]));
+            assert!(r.consent.get_untracked().is_none() && r.status.get_untracked().is_empty());
+        });
     }
 }
 
