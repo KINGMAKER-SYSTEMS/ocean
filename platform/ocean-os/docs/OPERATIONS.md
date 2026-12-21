@@ -134,6 +134,10 @@ URL (a direct port and a relay, say), name it in `OCEAN_LOCAL_SERVER` as
 URLs share one queue per model. Nothing is merged unless named there. The slot
 count still comes from the URL's `OCEAN_LOCAL_PARALLEL` entry, so give the
 aliases the same count.
+Each model still has its own queue on a named server. To cap the server as a
+whole (one GPU shared by several models), set `OCEAN_LOCAL_SERVER_PARALLEL` to
+`name=n` entries; a turn then takes its model slot first and a server slot
+second, always in that order.
 `ocean-daemon --gate-status` prints one line per queue on this host, as
 `model-gate <key> live L/S, queued N, oldest pending <age>`, removes tickets
 left by exited processes on the way, and exits 1 with `STUCK` when turns have
