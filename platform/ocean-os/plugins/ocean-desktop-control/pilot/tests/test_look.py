@@ -520,6 +520,34 @@ class KeepTheOriginal(unittest.TestCase):
         self.assertIn("one", h.world()["editor_text"])
 
 
+class SaidButNotWritten(unittest.TestCase):
+    """A report that words are written, when they were never typed or shown, is sent back once with that fact."""
+    def _run(self, replies, goal='write "ship it" in the note'):
+        n = []
+
+        def rule(body, idx, srv):
+            n.append(body)
+            return chunks(replies[min(len(n), len(replies)) - 1])
+        h = Harness(rule)
+        self.addCleanup(h.close)
+        h.fake("_fake.front", {"app": "Editor"})
+        r = h.pilot.say(goal)
+        return h, h.wait_done(r["task_id"], timeout=20), n
+
+    def test_it_is_told_and_then_types_them(self):
+        h, done, n = self._run(['done "ship it is in the note"', 'click "document body" ; type "Ship it"',
+                                'done "ship it is in the note"'])
+        self.assertTrue(done["ok"], done)
+        self.assertIn('"ship it" has not been typed', last_user_text(n[1]))
+        self.assertIn("Ship it", h.world()["editor_text"])
+        self.assertEqual(len(n), 3)
+
+    def test_it_is_told_only_once(self):
+        h, done, n = self._run(['done "ship it is in the note"'])
+        self.assertLessEqual(sum('has not been typed' in last_user_text(b) for b in n), 1)
+        self.assertLessEqual(len(n), 3)
+
+
 class PlannerSees(unittest.TestCase):
     """One model plans and reads pictures: the front window's picture goes into its own request."""
     def tearDown(self):

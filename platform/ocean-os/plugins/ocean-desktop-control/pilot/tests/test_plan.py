@@ -187,6 +187,12 @@ class DoubtedDone(unittest.TestCase):
         self.assertEqual(_done_doubt("All finished.", self.places, plan, 4, 5, 8), (None, []))
         self.assertEqual(_done_doubt("", self.places, None, 9, 2, 8), ("empty", []))
         self.assertEqual(_done_doubt("All finished.", self.places, None, 9, 8, 8), ("long", []))
+
+    def test_the_words_a_goal_asks_to_have_written(self):
+        from pilot.loop import _to_write
+        self.assertEqual(_to_write("Crop it, write APPROVED on it in red, and export the result as a JPEG."), ["APPROVED"])
+        self.assertEqual(_to_write('Add the title "Harbor Notes" and type \u201csee you\u201d below.'), ["Harbor Notes", "see you"])
+        self.assertEqual(_to_write("Add PDF copies of the report and put it in the Sorted folder. What does the README say?"), [])
         lines = prompts.plan_lines("Plan:\n1. Player: menu Edit > Trim\n2. Player: done — the file is there.\n3. Done.\n"
                                    "Done when: the file is there.")
         self.assertEqual([l.strip() for l in lines], ["1. Player: menu Edit > Trim", "Done when: the file is there."])

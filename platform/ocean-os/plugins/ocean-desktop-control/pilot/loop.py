@@ -229,7 +229,9 @@ class Task(object):
         self.invalid = 0
         self.last_invalid = None   # type: Optional[str]   # the last reply that had no command, to spot it sent again
         self.unread_reply = None   # type: Optional[str]   # a reply with no command, shown back once so it can be put right
+        self.to_write = None       # words the goal asks to have written -> whether they were typed or seen (_wrote)
         self.done_checked = False  # a long task's "done" is checked against the goal once
+        self.done_unwritten = False  # told once that words it was asked to write were never typed
         self.done_missing = 0      # times a "done" was refused for naming a file that is not there
         self.last_look = ""        # the look the planner was last shown, for the second pass on a reply with no command
         self.restated = 0
@@ -1481,6 +1483,7 @@ class Pilot(object):
                                        prev_items.get("window") != items_now.get("window") or
                                        set(prev_items.get("names") or {}) != set(items_now.get("names") or {}))
         task.pic_moved = None
+        _wrote(task, [v for c in ob.by_idx.values() for v in (c.label, c.value)])
         self._picture_since(task, ob, listed)
         pic = self._planner_picture(task, ob)
         task.pic_sent = pic is not None
@@ -2412,7 +2415,10 @@ class Pilot(object):
         # that no folder of this task holds: live, a task ended after three steps with the plan's
         # last line as its report, naming an export that was never made.
         why, missing = _done_doubt(a.summary, task.places, task.plan, task.steps, task.cycles, n)
-        if why == "missing":
+        unwritten = [w for w, there in (task.to_write or {}).items() if not there] if why != "missing" else []
+        if unwritten and not task.done_unwritten:
+            why, missing, task.done_unwritten = "unwritten", unwritten[:4], True
+        elif why == "missing":
             if task.done_missing >= 2:
                 return False
             task.done_missing += 1
@@ -2426,8 +2432,15 @@ class Pilot(object):
                               "that (looked in %s). It has not been made. Do the steps that make it, and send done only "
                               "after the screen shows it." % (", ".join(missing), ", ".join(
                                   '"%s"' % os.path.basename(d) for d in panels.known_dirs(task.places)[:4])))
+        elif why == "unwritten":
+            task.notes.append("You said this is done, but %s has not been typed in this task and no text on the screen "
+                              "has shown it: it is not written anywhere yet. A tool that adds a text box puts in a "
+                              "placeholder; the words still have to be typed over it. Do that, then repeat any step that "
+                              "saved or exported the result." % " and ".join('"%s"' % w for w in missing))
         else:
             task.notes.append(prompts.DONE_CHECK)
+        if task.look_shot is not None and task.pic_watch < 2:
+            task.pic_watch = 2          # what it says is on a picture is checked with the picture in front of it
         self.journal.write(task.id, "done_check", {"summary": one_line(a.summary, 200), "steps": task.steps,
                                                    "why": why, "missing": missing})
         return True
@@ -3074,6 +3087,8 @@ class Pilot(object):
                                  "button": one_line(g.cand.label, 20) if by_button else "Save", "t": time.time()}
         try:
             res = execute(a_run, g, self.deskd, guard, cur)
+            if a_run.do == "type":
+                _wrote(task, [a_run.text])
         except Abandon as e:
             if not self._sent_since(t_act0):
                 task.steps -= 1   # nothing reached the helper
@@ -3471,6 +3486,9 @@ _FILE_NAME = re.compile(r"^[^/:]{1,200}\.[A-Za-z0-9]{1,8}$")
 _MADE_EXT = frozenset(("txt rtf rtfd md pdf doc docx pages xls xlsx csv tsv numbers key ppt pptx png jpg jpeg gif heic "
                        "tif tiff bmp svg webp mp3 m4a wav aif aiff flac aac caf mp4 mov m4v avi mkv zip dmg json xml "
                        "html htm plist ics vcf eml epub band logicx psd sketch").split())
+_WRITE_WORDS = re.compile(
+    r"\b(?:[Ww]rite|[Tt]ype|[Pp]ut|[Aa]dd|[Ee]nter|[Ii]nsert|[Ss]tamp|[Ss]aying|[Ss]ays)\s+(?:the\s+(?:words?|text|title|"
+    r"heading|line)\s+)?(?:\"([^\"]{2,80})\"|\u201c([^\u201d]{2,80})\u201d|'([^']{2,80})'|([A-Z]{3,}(?:\s+[A-Z]{2,})*)\b)")
 _FILE_WORD = re.compile(r"(?<![\w/.\-])([\w][\w\-]*(?:\.[\w\-]+)*\.([A-Za-z][A-Za-z0-9]{1,5}))(?![\w])")
 
 
@@ -3486,6 +3504,28 @@ def _in_places(places: Dict[str, str], name: str) -> bool:
         if any(os.path.exists(os.path.join(d, s, name)) for s in subs if os.path.isdir(os.path.join(d, s))):
             return True
     return False
+
+
+def _to_write(goal: str) -> List[str]:
+    """The words a goal asks to have written, when it gives them exactly: in quotes, or in capitals."""
+    out = []  # type: List[str]
+    for m in _WRITE_WORDS.finditer(goal or ""):
+        w = one_line(next(g for g in m.groups() if g), 80).strip(" .,;:")
+        if w and w.lower() not in _MADE_EXT and w not in out:
+            out.append(w)
+    return out[:6]
+
+
+def _wrote(task: "Task", texts) -> None:
+    """Mark the words the goal asks for that are in `texts`: what was typed, or what the screen shows."""
+    if task.to_write is None:
+        task.to_write = {w: False for w in _to_write(task.goal)}
+    if all(task.to_write.values()):
+        return
+    seen = "\n".join(t for t in texts if isinstance(t, str)).lower()
+    for w in task.to_write:
+        if w.lower() in seen:
+            task.to_write[w] = True
 
 
 def _done_doubt(summary, places, plan, steps, cycles, after):
