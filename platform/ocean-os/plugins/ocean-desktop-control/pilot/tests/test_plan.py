@@ -190,3 +190,18 @@ class DoubtedDone(unittest.TestCase):
         lines = prompts.plan_lines("Plan:\n1. Player: menu Edit > Trim\n2. Player: done — the file is there.\n3. Done.\n"
                                    "Done when: the file is there.")
         self.assertEqual([l.strip() for l in lines], ["1. Player: menu Edit > Trim", "Done when: the file is there."])
+
+
+class WindowDragged(unittest.TestCase):
+    def test_a_drag_that_only_moved_the_window_is_said_so(self):
+        from pilot.loop import _window_moved
+
+        class Ob(object):
+            def __init__(self, title, frame):
+                self.window = {"title": title, "frame": frame}
+        before = ("interview.wav", [50, 81, 710, 135])
+        told = _window_moved(before, Ob("interview.wav", [152, 81, 710, 135]))
+        self.assertIn("moved the window itself (+102 across, +0 down)", told)
+        self.assertIsNone(_window_moved(before, Ob("interview.wav", [50, 81, 710, 135])))      # it stayed
+        self.assertIsNone(_window_moved(before, Ob("interview.wav", [50, 81, 900, 300])))      # resized: not a move
+        self.assertIsNone(_window_moved(before, Ob("Untitled", [152, 81, 710, 135])))          # another window

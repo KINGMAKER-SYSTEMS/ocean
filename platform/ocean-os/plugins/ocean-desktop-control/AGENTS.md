@@ -440,3 +440,25 @@ Hard tier after batch 35: 48 passes in 144 cold runs, across 18 of the 33 tasks.
 Checks: pilot 572 OK (3 skipped), bench 99 OK, ordinary tables 121 and 117 steps with 0 cards and 0 of 2 must-pause steps missed.
 
 Hard tier after batch 37: 48 passes in 145 cold runs, across 18 of the 33 tasks. No Skydive baseline has been run.
+
+### Batches 38 to 40 (2026-12-21): QuickTime three more times, and three things the pilot got wrong
+
+Each run failed 1 of 2, each for a different reason, and each showed a defect in the pilot rather than only in the planner.
+
+- Batch 38 (390 s): no drag left the app (the new rule held). The planner worked out where the sound was and sent `type 6 "3.68"`, `type 7 "8.82"` to the two trim sliders, six times; every step was reported done and neither slider moved. It trimmed the start only and exported 8 s. Cause: the pilot sent a slider its value as text, the helper set a string, could not read a number back as a string, and answered nothing, which the pilot took for success.
+  - Helper: `ax_set_value` with a number sets a number, reads it back with the control's range and answers `{applied, value, min, max, settable}`; `ax_value {id}` reads it.
+  - Pilot (`_set_number` in `actions.py`): `type` on a slider, stepper or level sets the number; when the app keeps its value the knob is dragged along the control to where the number lies (twice at most, only when the control's frame is the track, 40 points or more); when neither moved it the step fails with the value it holds.
+  - Checked live on a scratch recording (01:37): both trim sliders went from 0 and 12 to 3.2 and 7.9 and the handles moved. Their frames are the 12-point knobs, so for them only the accessibility path applies.
+  - Five automatic list looks in that run took 12 to 17 s each on this Mac's vision model (65 s of 390). Not changed.
+- Bench: QuickTime was left running after every run, because the trimmed unsaved copy refused the polite quit. Teardown now closes windows with no file behind them in an app the task launched (not when the person used the Mac during the task).
+- Batch 39 (36 s): after play, pause and one drag the planner sent `done` with a report naming `interview.m4a` as exported. Nothing had been trimmed or exported. The report was the last line of its own plan, which was a `done` step; the done check only ran for tasks of 8 looks or more.
+  - `_done_doubt`: a `done` is checked against the goal when its report names a file (by a list of file endings) that no folder seen in the task, or a folder directly inside one, holds. The planner is told that as a fact, up to twice per task. It is also checked once when fewer than half the plan's steps were run, and as before when it says nothing or the task was long.
+  - `plan_lines` drops a numbered step that is only `done`; the "Done when:" line stays.
+- Batch 40 (324 s, cancelled): the planner never entered trim mode. It dragged on the picture of the waveform four times, which in the player moves the window: the window went right each time and ended mostly off the screen, where a later drag failed with "not on any display". One drag at the window's corner was refused by the place rule (it belonged to another app).
+  - `_window_moved`: after a drag, when the window in front has the same title and size and another origin, the planner is told the drag moved the window itself, by how much, and that places from earlier looks moved with it. Not yet seen live.
+
+QuickTime trimming stands at 0 passes in 8 runs. The five runs of this night each ended differently (whole route with stray drags; start trimmed only; false done; window dragged away), which is the planner's run-to-run variance and not one fault to fix.
+
+Checks: pilot 579 OK (3 skipped), bench 100 OK, ordinary tables 121 and 117 steps with 0 cards and 0 of 2 must-pause steps missed.
+
+Hard tier after batch 40: 48 passes in 148 cold runs, across 18 of the 33 tasks. No Skydive baseline has been run.

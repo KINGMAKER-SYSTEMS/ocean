@@ -128,6 +128,22 @@ def _drag_names(a, cand: Optional[Candidate], ob: Observation) -> Optional[Dict[
             "window": ob.window.get("title") if isinstance(ob.window, dict) else None}
 
 
+def _window_moved(wc, ob: Observation) -> Optional[str]:
+    """One plain line when a drag moved the window itself instead of something in it. Live, a planner that
+    meant to select part of a recording dragged the player's window across the screen four times, and off it."""
+    w = ob.window if isinstance(ob.window, dict) else {}
+    title, fr = wc
+    now = list(w.get("frame") or [])
+    if w.get("title") != title or len(fr) != 4 or len(now) != 4:
+        return None
+    dx, dy = now[0] - fr[0], now[1] - fr[1]
+    if max(abs(dx), abs(dy)) < 4 or abs(now[2] - fr[2]) > 2 or abs(now[3] - fr[3]) > 2:
+        return None
+    return ("Your drag moved the window itself (%+d across, %+d down) and changed nothing inside it: the place you "
+            "dragged from is not a control. Do not drag there again. Places from earlier looks moved with the window: "
+            "look again before using one." % (round(dx), round(dy)))
+
+
 def _drag_outcome(dc: Dict[str, Any], ob: Observation) -> Optional[str]:
     """One plain line on whether the rows that were dragged left the list."""
     if (ob.window.get("title") if isinstance(ob.window, dict) else None) != dc.get("window"):
@@ -217,6 +233,7 @@ class Task(object):
         self.look_cache = {}       # type: Dict[Tuple[str, str, str], Tuple[list, str, Optional[list]]]  # an unchanged picture, asked again
         self.held_back = None      # type: Optional[Tuple[str, int]]  a risky step held back mid-reply, and in which cycle
         self.drag_check = None     # type: Optional[Dict[str, Any]]  rows a drag and drop should have moved
+        self.win_check = None      # (title, frame) of the window in front before a drag, to tell if the drag moved it
         self.model_failures = 0
         self.refusals = 0
         self.waiting_answer = False
@@ -1455,6 +1472,10 @@ class Pilot(object):
                          "done with what you found, or ask." % task.steps)
         dc, task.drag_check = task.drag_check, None
         told = _drag_outcome(dc, ob) if dc else None
+        if told:
+            notes.append(told)
+        wc, task.win_check = task.win_check, None
+        told = _window_moved(wc, ob) if wc else None
         if told:
             notes.append(told)
         notes.extend(self._panel_notes(task, ob))
@@ -3002,6 +3023,8 @@ class Pilot(object):
             if g.cand is not None and g.cand.is_text and a.do in ("press", "click", "double_click", "type"):
                 self._batch_focus = g.cand
             task.drag_check = _drag_names(a, g.cand, cur) if err is None else None
+            if a.do == "drag" and err is None and isinstance(cur.window, dict):
+                task.win_check = (cur.window.get("title"), list(cur.window.get("frame") or []))
             self._await_drop(task)
             if err is None and a.do == "double_click" and g.cand is not None and g.cand.role in ROW_ROLES:
                 self._await_window(cur)
