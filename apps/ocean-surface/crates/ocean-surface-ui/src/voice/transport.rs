@@ -317,4 +317,34 @@ mod tests {
             SttOutcome::Report(m) if m == "no transcript heard"
         ));
     }
+
+    // The daemon URL lives in a thread-local, so each case runs on its own
+    // thread to start from a clean (nothing installed) state.
+    fn on_fresh_thread(f: impl FnOnce() + Send + 'static) {
+        std::thread::spawn(f).join().expect("test thread panicked");
+    }
+
+    #[test]
+    fn daemon_base_is_empty_when_nothing_installed() {
+        on_fresh_thread(|| assert_eq!(daemon_base(), ""));
+    }
+
+    #[test]
+    fn daemon_base_returns_installed_url() {
+        on_fresh_thread(|| {
+            install_daemon_url(RwSignal::new("http://127.0.0.1:4780".into()));
+            assert_eq!(daemon_base(), "http://127.0.0.1:4780");
+        });
+    }
+
+    #[test]
+    fn daemon_base_follows_signal_updates() {
+        on_fresh_thread(|| {
+            let url = RwSignal::new("http://127.0.0.1:4780".to_string());
+            install_daemon_url(url);
+            assert_eq!(daemon_base(), "http://127.0.0.1:4780");
+            url.set("http://127.0.0.1:5999".into());
+            assert_eq!(daemon_base(), "http://127.0.0.1:5999");
+        });
+    }
 }
