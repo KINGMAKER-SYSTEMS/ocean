@@ -99,7 +99,7 @@ async fn child_turn() {
     };
     let model = Model::openai_compat(
         "openai-compatible",
-        &std::env::var(CHILD_MODEL).unwrap_or_else(|_| "neutral-fixture:1b".into()),
+        std::env::var(CHILD_MODEL).unwrap_or_else(|_| "neutral-fixture:1b".into()),
         base_url,
         8_192,
         512,

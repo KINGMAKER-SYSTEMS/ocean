@@ -169,11 +169,15 @@ async fn run_probe(cfg: &ProbeConfig) -> Report {
         .iter()
         .filter(|r| r.error.is_none() && r.first_token_ms.is_some())
         .collect();
-    let serialized = (ok.len() >= 2).then(|| {
-        let slowest_first = ok.iter().filter_map(|r| r.first_token_ms).max().unwrap();
-        let fastest_total = ok.iter().map(|r| r.total_ms).min().unwrap();
-        slowest_first * 10 >= fastest_total * 9
+    let width = (ok.len() >= 2).then(|| {
+        parallel_width(
+            &ok.iter()
+                .filter_map(|r| Some((r.first_token_ms?, r.total_ms)))
+                .collect::<Vec<_>>(),
+        )
     });
+    let serialized = width.map(|w| w == 1);
+    let ran = ok.len();
     rows.extend(concurrent);
 
     let fmt = |v: Option<u128>| v.map_or("-".into(), |v| v.to_string());
@@ -196,19 +200,19 @@ async fn run_probe(cfg: &ProbeConfig) -> Report {
             r.error.as_deref().unwrap_or("-").replace(['\t', '\n'], " ")
         ));
     }
-    text.push_str(&format!(
-        "# serialized\t{}\n",
-        match serialized {
-            Some(true) => "yes (requests ran one after another: keep OCEAN_LOCAL_PARALLEL at 1)",
-            Some(false) =>
-                "no (first tokens overlapped: OCEAN_LOCAL_PARALLEL can match the server's slots)",
-            None => "unknown (fewer than 2 concurrent requests succeeded)",
-        }
-    ));
+    text.push_str(&match width {
+        Some(w) => format!(
+            "# ran together\t{w} of {ran} (the server's slots for this model: set OCEAN_LOCAL_PARALLEL to {w} for this URL)\n"
+        ),
+        None => "# ran together\tunknown (fewer than 2 concurrent requests succeeded)\n".into(),
+    });
     text.push_str(&if cfg.provider == "ollama" {
-        format!("# unload now\tollama stop {}\n", cfg.model)
+        format!(
+            "# after a one-off run\tollama stop {} (not for a model a standing seat keeps loaded)\n",
+            cfg.model
+        )
     } else {
-        "# unload now\tstop the model server you started, by its own PID\n".into()
+        "# after a one-off run\tstop the model server you started, by its own PID\n".into()
     });
     Report {
         rows,
@@ -320,6 +324,30 @@ async fn stub(listener: tokio::net::TcpListener, serial: bool) {
             let _ = socket.write_all(end.as_bytes()).await;
         });
     }
+}
+
+/// How many concurrent requests the server ran at once: those whose first
+/// token came before the first one finished. The rest waited for a slot.
+fn parallel_width(runs: &[(u128, u128)]) -> usize {
+    let Some(first_done) = runs.iter().map(|&(_, total)| total).min() else {
+        return 0;
+    };
+    runs.iter()
+        .filter(|&&(first, _)| first < first_done)
+        .count()
+        .max(1)
+}
+
+/// Measured on the Studio's Ollama (`OLLAMA_NUM_PARALLEL=2`), 4 at once:
+/// two ran together and two waited, which the old yes/no verdict called
+/// "serialized".
+#[test]
+fn the_width_of_a_two_slot_server_is_two() {
+    let studio = [(196, 6545), (1335, 4314), (4483, 9694), (6703, 10114)];
+    assert_eq!(parallel_width(&studio), 2);
+    assert_eq!(parallel_width(&[(10, 100), (110, 200), (210, 300)]), 1);
+    assert_eq!(parallel_width(&[(10, 300), (12, 310), (15, 305)]), 3);
+    assert_eq!(parallel_width(&[]), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
