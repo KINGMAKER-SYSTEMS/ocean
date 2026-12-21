@@ -94,6 +94,17 @@ pub struct BrowserBox {
     pub operator_control_expires_at: Option<String>,
 }
 
+/// What the operator gets for taking a browser over: the control link, and
+/// when the takeover ends unless it is refreshed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Takeover {
+    /// The link that lets its holder control the browser. Only ever handed
+    /// to an authorized operator, never put in a listing.
+    pub vnc_url: String,
+    /// RFC 3339 UTC time the takeover ends.
+    pub expires_at: String,
+}
+
 struct LeaseState {
     lease: BrowserLease,
     /// End of the operator's takeover. A takeover is a short lease of its own:
@@ -293,13 +304,17 @@ impl RemoteBrowserPool {
 
     /// The operator takes `session_id`'s browser over, or refreshes a takeover
     /// already running: it now lasts `takeover_ttl` from this call. Returns
-    /// when it ends (RFC 3339 UTC), or `None` when the session holds no lease.
-    pub fn take_over(&self, session_id: &str) -> Option<String> {
+    /// the control link and when the takeover ends, or `None` when the session
+    /// holds no lease.
+    pub fn take_over(&self, session_id: &str) -> Option<Takeover> {
         let until = (self.clock)() + self.cfg.takeover_ttl;
         let mut leases = self.leases();
         let state = leases.get_mut(session_id)?;
         state.takeover_until = Some(until);
-        Some(rfc3339(until))
+        Some(Takeover {
+            vnc_url: state.lease.vnc_url.clone(),
+            expires_at: rfc3339(until),
+        })
     }
 
     /// The operator hands `session_id`'s browser back to the agent. False when
@@ -785,15 +800,14 @@ mod tests {
         let advance = |secs| *now.lock().unwrap() += chrono::Duration::seconds(secs);
         remote.lease("s1").await.unwrap();
 
-        assert_eq!(
-            remote.take_over("s1").as_deref(),
-            Some("2026-01-01T00:02:00Z")
-        );
+        let first = remote.take_over("s1").unwrap();
+        assert_eq!(first.expires_at, "2026-01-01T00:02:00Z");
+        assert_eq!(first.vnc_url, "http://pool.test/vnc/1");
         advance(100);
         // Refreshing is the same call: the takeover now ends 120s from here.
         assert_eq!(
-            remote.take_over("s1").as_deref(),
-            Some("2026-01-01T00:03:40Z")
+            remote.take_over("s1").unwrap().expires_at,
+            "2026-01-01T00:03:40Z"
         );
         advance(119);
         assert!(remote.operator_control("s1"), "219s in: still refreshed");

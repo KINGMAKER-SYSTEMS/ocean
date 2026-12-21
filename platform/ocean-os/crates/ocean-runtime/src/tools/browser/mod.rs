@@ -32,7 +32,7 @@ pub mod tabs;
 
 pub use remote::{
     BrowserBox, BrowserLease, PoolClock, PoolTokenSource, RemoteBrowserConfig, RemoteBrowserPool,
-    DEFAULT_TAKEOVER_TTL,
+    Takeover, DEFAULT_TAKEOVER_TTL,
 };
 
 /// What every browser tool answers while the operator has taken the session's
@@ -418,12 +418,12 @@ impl<H: PoolHandle> BrowserPool<H> {
     /// The operator takes over (or refreshes the takeover of) this session's
     /// leased browser. Counts as use, so the browser is not idle when the
     /// takeover ends. Returns when the takeover ends, `None` without a lease.
-    fn take_over(&self, session_id: &str) -> Option<String> {
-        let expires_at = self.remote.as_ref()?.take_over(session_id)?;
+    fn take_over(&self, session_id: &str) -> Option<Takeover> {
+        let takeover = self.remote.as_ref()?.take_over(session_id)?;
         if let Some(slot) = self.slots().get(session_id) {
             slot.touch();
         }
-        Some(expires_at)
+        Some(takeover)
     }
 
     /// One pass of background upkeep: close idle browsers, give back leases
@@ -806,11 +806,11 @@ impl BrowserProvider {
     }
 
     /// The operator takes over (or refreshes the takeover of) `session_id`'s
-    /// leased browser. Until the returned time (RFC 3339 UTC) every browser
+    /// leased browser. Until the returned takeover's end time every browser
     /// tool call in that session answers [`BROWSER_OPERATOR_CONTROL`] and does
     /// nothing; the lease keeps being renewed. `None` when the session has no
     /// leased browser.
-    pub fn take_over(&self, session_id: &str) -> Option<String> {
+    pub fn take_over(&self, session_id: &str) -> Option<Takeover> {
         self.inner.pool.take_over(session_id)
     }
 
@@ -860,7 +860,7 @@ impl BrowserProvider {
 
     /// Record an operator takeover of `session_id`'s lease (see the
     /// `legacy-chromium` build; this build's tools drive no browser).
-    pub fn take_over(&self, session_id: &str) -> Option<String> {
+    pub fn take_over(&self, session_id: &str) -> Option<Takeover> {
         self.remote.as_ref()?.take_over(session_id)
     }
 

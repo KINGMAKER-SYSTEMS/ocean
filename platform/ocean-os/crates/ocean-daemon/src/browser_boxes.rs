@@ -6,8 +6,8 @@
 //!
 //! | Route | Answers |
 //! |---|---|
-//! | `GET /v1/browser/boxes` | `{"boxes":[{"session_id","vnc_url","vnc_view_url","expires_at","operator_control","operator_control_expires_at"}]}` — one entry per live lease, empty for the local backend |
-//! | `POST /v1/browser/boxes/{session_id}/takeover` | `{"session_id","operator_control":true,"expires_at"}` |
+//! | `GET /v1/browser/boxes` | `{"boxes":[{"session_id","vnc_view_url","expires_at","operator_control","operator_control_expires_at"}]}` — one entry per live lease, empty for the local backend |
+//! | `POST /v1/browser/boxes/{session_id}/takeover` | `{"session_id","operator_control":true,"expires_at","vnc_url"}` |
 //! | `DELETE /v1/browser/boxes/{session_id}/takeover` | `{"session_id","operator_control":false}` |
 //!
 //! A takeover is a short lease of its own. `POST` starts it or, called again,
@@ -22,7 +22,8 @@
 //! timer exists for it.
 //!
 //! Auth: the listing is readable like the session listing (`GET
-//! /v1/sessions`). Both takeover calls are operator mutations and use the same
+//! /v1/sessions`), so it carries only the watch link (`vnc_view_url`). The
+//! control link (`vnc_url`) is returned by the operator-gated `POST` alone. Both takeover calls are operator mutations and use the same
 //! fail-closed principal as room authority mutations
 //! ([`crate::room_operator`]): the `X-Ocean-Operator` header, no Cookie, and
 //! an allowlisted Origin when one is sent. An unknown session is `404
@@ -54,7 +55,22 @@ fn not_found() -> (StatusCode, Json<Value>) {
 }
 
 pub(crate) fn list_inner(browser: Option<&BrowserProvider>) -> Json<Value> {
-    let boxes = browser.map(BrowserProvider::boxes).unwrap_or_default();
+    // Built field by field: the control link (`vnc_url`) must never appear in
+    // this unauthenticated listing, whatever a box gains later.
+    let boxes: Vec<Value> = browser
+        .map(BrowserProvider::boxes)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|leased| {
+            json!({
+                "session_id": leased.session_id,
+                "vnc_view_url": leased.vnc_view_url,
+                "expires_at": leased.expires_at,
+                "operator_control": leased.operator_control,
+                "operator_control_expires_at": leased.operator_control_expires_at,
+            })
+        })
+        .collect();
     Json(json!({ "boxes": boxes }))
 }
 
@@ -65,7 +81,7 @@ pub(crate) fn takeover_inner(
     session_id: &str,
 ) -> RouteResult {
     authorize(operator, headers).map_err(ApiError::response)?;
-    let expires_at = browser
+    let takeover = browser
         .and_then(|browser| browser.take_over(session_id))
         .ok_or_else(not_found)?;
     Ok((
@@ -73,7 +89,8 @@ pub(crate) fn takeover_inner(
         Json(json!({
             "session_id": session_id,
             "operator_control": true,
-            "expires_at": expires_at,
+            "expires_at": takeover.expires_at,
+            "vnc_url": takeover.vnc_url,
         })),
     ))
 }
@@ -226,7 +243,6 @@ mod tests {
             list_inner(browser).0,
             json!({ "boxes": [{
                 "session_id": "session-1",
-                "vnc_url": "http://pool.test/vnc/1",
                 "vnc_view_url": "http://pool.test/view/1",
                 "expires_at": "2099-01-01T00:00:00Z",
                 "operator_control": false,
@@ -238,6 +254,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(first["session_id"], "session-1");
         assert_eq!(first["operator_control"], true);
+        assert_eq!(first["vnc_url"], "http://pool.test/vnc/1");
         let expires_at = first["expires_at"]
             .as_str()
             .expect("expires_at")
@@ -249,8 +266,13 @@ mod tests {
         let (status, again) = body(takeover_inner(&operator(), browser, &authed(), "session-1"));
         assert_eq!(status, StatusCode::OK);
         assert!(again["expires_at"].as_str().unwrap() >= expires_at.as_str());
+        assert_eq!(again["vnc_url"], "http://pool.test/vnc/1", "heartbeat too");
 
         let listed = list_inner(browser).0;
+        assert!(
+            !listed.to_string().contains("vnc_url") && !listed.to_string().contains("/vnc/"),
+            "the control link never appears in the listing: {listed}"
+        );
         assert_eq!(listed["boxes"][0]["operator_control"], true);
         assert_eq!(
             listed["boxes"][0]["operator_control_expires_at"],
@@ -331,6 +353,9 @@ mod tests {
             "session-1",
         ));
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+        // A refused call never hands out the control link.
+        assert!(!value.to_string().contains("pool.test"), "{value}");
 
         // None of the refused calls took the browser.
         assert_eq!(list_inner(browser).0["boxes"][0]["operator_control"], false);
