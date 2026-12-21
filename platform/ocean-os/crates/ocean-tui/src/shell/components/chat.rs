@@ -519,6 +519,11 @@ pub struct ChatComponent {
     /// corresponding `SteerFinished` HTTP response, scoped to the current
     /// session binding and active turn.
     early_delivered_steer_ids: VecDeque<String>,
+    /// Bounded set of `steer_id`s already added to the transcript from a
+    /// `SteeringDelivered` event, so a replay (for example after a reconnect)
+    /// never shows the same steer twice. Cleared only when the session
+    /// binding resets.
+    shown_delivered_steer_ids: VecDeque<String>,
     /// Byte-index cursor position in the composer. `None` means trailing
     /// (at `input.len()`), which is also the Default so `chat_with` and
     /// direct `input = …` writes all self-seat at the end.
@@ -2299,14 +2304,17 @@ impl ChatComponent {
     /// steers cannot stay pending.
     pub(crate) fn reset_session_steer_state(&mut self) {
         self.early_delivered_steer_ids.clear();
+        self.shown_delivered_steer_ids.clear();
         self.steer_turn_generation = self.steer_turn_generation.wrapping_add(1);
     }
 
     /// Mark the pending steer line with `steer_id` delivered. If delivery
-    /// arrives before `SteerFinished` creates its row, retain the id (bounded
-    /// and scoped to the current session binding/turn) so acceptance creates it
-    /// already delivered. Unknown ids never affect existing rows.
-    fn mark_steer_delivered(&mut self, steer_id: &str) {
+    /// arrives for an id with no row (a steer sent by another client, or one
+    /// that beat our own `SteerFinished`), add a delivered row with the
+    /// event's `text` and retain the id (bounded and scoped to the current
+    /// session binding/turn) so our own acceptance does not add a second row.
+    /// An id already shown is never added again, including on replay.
+    fn mark_steer_delivered(&mut self, steer_id: &str, text: &str) {
         const MAX_EARLY_DELIVERED_STEERS: usize = 64;
         let mut matched = false;
         for turn in &mut self.turns {
@@ -2322,18 +2330,30 @@ impl ChatComponent {
                 }
             }
         }
-        if !matched
-            && !self
-                .early_delivered_steer_ids
+        if matched
+            || self
+                .shown_delivered_steer_ids
                 .iter()
                 .any(|id| id == steer_id)
         {
-            if self.early_delivered_steer_ids.len() >= MAX_EARLY_DELIVERED_STEERS {
-                self.early_delivered_steer_ids.pop_front();
-            }
-            self.early_delivered_steer_ids
-                .push_back(steer_id.to_owned());
+            return;
         }
+        if self.shown_delivered_steer_ids.len() >= MAX_EARLY_DELIVERED_STEERS {
+            self.shown_delivered_steer_ids.pop_front();
+        }
+        self.shown_delivered_steer_ids
+            .push_back(steer_id.to_owned());
+        if self.early_delivered_steer_ids.len() >= MAX_EARLY_DELIVERED_STEERS {
+            self.early_delivered_steer_ids.pop_front();
+        }
+        self.early_delivered_steer_ids
+            .push_back(steer_id.to_owned());
+        self.turns.push(Turn::Steer {
+            steer_id: steer_id.to_owned(),
+            text: text.to_owned(),
+            pending: false,
+        });
+        self.scroll_back = 0;
     }
 
     fn take_early_delivered_steer(&mut self, steer_id: &str) -> bool {
@@ -2376,6 +2396,24 @@ impl ChatComponent {
         match steer_outcome(result) {
             SteerOutcome::Pending { steer_id } => {
                 let already_delivered = self.take_early_delivered_steer(&steer_id);
+                // The delivery event may already have added this row.
+                let mut existing = false;
+                for turn in &mut self.turns {
+                    if let Turn::Steer {
+                        steer_id: id,
+                        pending,
+                        ..
+                    } = turn
+                    {
+                        if *id == steer_id {
+                            *pending = false;
+                            existing = true;
+                        }
+                    }
+                }
+                if existing {
+                    return ("steering sent".into(), None);
+                }
                 let pending = !already_delivered
                     && self.busy
                     && turn_generation == self.steer_turn_generation;
@@ -4750,8 +4788,8 @@ impl Component for ChatComponent {
         }
         if let Action::AgentEvent(evt) = action {
             match evt.as_ref() {
-                AgentTurnEvent::SteeringDelivered { steer_id, .. } => {
-                    self.mark_steer_delivered(steer_id);
+                AgentTurnEvent::SteeringDelivered { steer_id, text, .. } => {
+                    self.mark_steer_delivered(steer_id, text);
                 }
                 AgentTurnEvent::TurnStarted { turn_id, model, .. } => {
                     // A fresh turn invalidates the previous throughput reading.
@@ -9255,16 +9293,25 @@ mod tests {
         chat.apply_steer_result("one".into(), &Ok("st-1".into()), gen);
         chat.apply_steer_result("two".into(), &Ok("st-2".into()), gen);
 
+        // An unknown id adds one delivered line and leaves existing rows alone.
         chat.update(&steering_delivered("st-unknown"));
         assert_eq!(
             chat.steer_pending_flags_for_test(),
-            vec![("st-1".into(), true), ("st-2".into(), true)]
+            vec![
+                ("st-1".into(), true),
+                ("st-2".into(), true),
+                ("st-unknown".into(), false)
+            ]
         );
 
         chat.update(&steering_delivered("st-2"));
         assert_eq!(
             chat.steer_pending_flags_for_test(),
-            vec![("st-1".into(), true), ("st-2".into(), false)]
+            vec![
+                ("st-1".into(), true),
+                ("st-2".into(), false),
+                ("st-unknown".into(), false)
+            ]
         );
         let rendered = render_chat_to_string(&mut chat, 80, 12);
         assert!(
@@ -9318,6 +9365,7 @@ mod tests {
         // binding cannot inherit them.
         chat.update(&steering_delivered("st-reused"));
         chat.reset_session_steer_state();
+        chat.turns.clear();
         let next_gen = chat.steer_turn_generation();
         chat.apply_steer_result(
             "new binding steer".into(),
@@ -9326,7 +9374,79 @@ mod tests {
         );
         assert_eq!(
             chat.steer_pending_flags_for_test(),
-            vec![("st-early".into(), false), ("st-reused".into(), true)]
+            vec![("st-reused".into(), true)]
+        );
+    }
+
+    #[test]
+    fn steering_delivered_unknown_id_adds_exactly_one_line_with_event_text() {
+        let mut chat = ChatComponent {
+            busy: true,
+            ..Default::default()
+        };
+        chat.update(&steering_delivered("st-other"));
+        assert_eq!(
+            chat.steer_pending_flags_for_test(),
+            vec![("st-other".into(), false)]
+        );
+        let rendered = render_chat_to_string(&mut chat, 80, 12);
+        assert!(
+            rendered.contains("steering: focus on tests"),
+            "got: {rendered:?}"
+        );
+    }
+
+    #[test]
+    fn steering_delivered_replay_adds_nothing_even_after_turn_end() {
+        let mut chat = ChatComponent {
+            busy: true,
+            ..Default::default()
+        };
+        chat.update(&steering_delivered("st-other"));
+        chat.update(&steering_delivered("st-other"));
+        assert_eq!(chat.steer_pending_flags_for_test().len(), 1);
+        chat.update(&turn_finished(AgentTurnStatus::Completed, None));
+        chat.update(&steering_delivered("st-other"));
+        assert_eq!(chat.steer_pending_flags_for_test().len(), 1);
+        // Even with the row gone, the shown set keeps the replay out.
+        chat.turns.clear();
+        chat.update(&steering_delivered("st-other"));
+        assert!(chat.steer_pending_flags_for_test().is_empty());
+    }
+
+    #[test]
+    fn steering_delivered_before_own_response_leaves_one_line() {
+        let mut chat = ChatComponent {
+            busy: true,
+            ..Default::default()
+        };
+        let gen = chat.steer_turn_generation();
+        chat.update(&steering_delivered("st-7"));
+        let (status, submit) =
+            chat.apply_steer_result("focus on tests".into(), &Ok("st-7".into()), gen);
+        assert_eq!(status, "steering sent");
+        assert!(submit.is_none());
+        assert_eq!(
+            chat.steer_pending_flags_for_test(),
+            vec![("st-7".into(), false)]
+        );
+    }
+
+    #[test]
+    fn reset_session_steer_state_lets_a_steer_id_show_again() {
+        let mut chat = ChatComponent {
+            busy: true,
+            ..Default::default()
+        };
+        chat.update(&steering_delivered("st-9"));
+        chat.update(&steering_delivered("st-9"));
+        assert_eq!(chat.steer_pending_flags_for_test().len(), 1);
+        chat.reset_session_steer_state();
+        chat.turns.clear();
+        chat.update(&steering_delivered("st-9"));
+        assert_eq!(
+            chat.steer_pending_flags_for_test(),
+            vec![("st-9".into(), false)]
         );
     }
 
