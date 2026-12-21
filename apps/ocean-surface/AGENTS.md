@@ -765,6 +765,8 @@ ships today and are updated slice by slice.
   exactly `PUT /v1/me`, `POST .../runs/{run_id}/permission` and
   `PUT .../agents/{agent_id}/settings`; every other operator-gated route is
   unchanged, and a client-supplied operator header is never forwarded.
+  Browser-pool takeover (`POST`/`DELETE /v1/browser/boxes/{session_id}/takeover`,
+  ocean-vm) was added later on the same terms, with no request body.
   - Web: the proxy attaches the daemon's mode-0600 `operator.key`
     (`OCEAN_OPERATOR_KEY_FILE` overrides the path), read just before
     forwarding, to exactly those routes, and only when its operator login is
@@ -773,7 +775,7 @@ ships today and are updated slice by slice.
     nothing, so the daemon keeps refusing.
   - Tauri desktop: the page calls the `room_owner_mutation` command (main
     window only) with a fixed `kind` (`rename_owner`, `run_permission`,
-    `agent_settings`) and the ids (`rooms.rs` `OwnerRoute` →
+    `agent_settings`, `browser_takeover`, `browser_hand_back`) and the ids (`rooms.rs` `OwnerRoute` →
     `host::room_owner_mutation`). The shell
     (`crates/ocean-tauri/src/owner_mutation.rs`) builds the fixed method and
     path itself and sends it through the shared native transport
@@ -1566,6 +1568,37 @@ commit an organization-owned browser key or restore a compiled-in default.
   arrives before the upstream stream closes, input method/body/status
   passthrough, and refusal of both routes before upstream access without a
   valid existing proxy session. Do not use live daemon/browser state.
+
+### Computers view (browser-pool boxes)
+
+- `computers.rs` renders `GET /v1/browser/boxes` as a grid of `vnc_view_url`
+  frames, polled every 4s while mounted. Titles come from the existing session
+  list; no other daemon calls. Opened from the header overflow and the
+  `open-computers` palette command; it is a reveal-rail peer of Ocean Floor.
+- Take over / Hand back are `POST` / `DELETE /v1/browser/boxes/{id}/takeover`,
+  sent as owner mutations (operator key attached by the proxy for its
+  logged-in session, or by the native shell). Only the daemon's answer changes
+  control state. The list carries only `vnc_view_url`; the interactive
+  `vnc_url` arrives only in the takeover (and heartbeat) answer, is shown only
+  while this view holds that box, and is dropped on hand back, leave, close or
+  failure. Control granted without a usable link is handed back at once. A
+  failed call keeps the view and shows the error. Grid tiles always use the
+  view-only URL.
+- While holding a box the view re-POSTs takeover every 45s (the daemon
+  releases 120s after the last POST). Leaving the box, closing the view or
+  unmounting sends DELETE at once, best effort. A failed heartbeat shows the
+  error and falls back to the view-only frame. A page unload sends nothing;
+  the daemon's expiry covers it.
+- Frame URLs from the wire are accepted only with an http(s) scheme. Both URLs
+  carry their secret in the fragment; never log them.
+- The proxy carries the three routes exactly (takeover id via
+  `daemon_path_with_segment`, checked before the key is read; an unreadable
+  key is a 503 before forwarding; the box list never carries the key). The enforced CSP has no
+  `frame-src`, so pool frames load; the report-only policy logs each one.
+- Verify with `cargo test -p ocean-surface-ui computers`,
+  `cargo test -p ocean-surface-ui escape_closes_one_topmost_reveal` and
+  `cargo test -p ocean-surface-proxy path_csrf`, and from
+  `crates/ocean-tauri` `cargo test --lib owner_mutation`.
 
 ### Upstream paths and the auth-off cross-site gate (ocean-surface#230 port)
 

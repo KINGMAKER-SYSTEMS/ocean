@@ -21,6 +21,11 @@
 //!   replies bounded to 256 KiB JSON objects.
 //!
 //! Every other operator-gated route stays unreachable from the page.
+//!
+//! The operator later added browser-pool takeover (ocean-vm): taking over an
+//! agent's computer (`POST /v1/browser/boxes/{session_id}/takeover`, also the
+//! heartbeat) and handing it back (`DELETE` on the same path). Same custody;
+//! neither sends a body.
 
 use serde::Serialize;
 use serde_json::Value;
@@ -29,12 +34,14 @@ use crate::daemon_transport::{
     encode_segment, require_main_window, DaemonRequest, DaemonTransport, Method,
 };
 
-/// One of the three owner mutations. Nothing else can be built.
+/// One of the owner mutations. Nothing else can be built.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum OwnerMutation {
     RenameOwner,
     RunPermission { room: String, run_id: String },
     AgentSettings { room: String, agent_id: String },
+    BrowserTakeover { session_id: String },
+    BrowserHandBack { session_id: String },
 }
 
 impl OwnerMutation {
@@ -61,6 +68,12 @@ impl OwnerMutation {
                 room: id(room, "room")?,
                 agent_id: id(target, "agent id")?,
             }),
+            "browser_takeover" if room.is_none() => Ok(Self::BrowserTakeover {
+                session_id: id(target, "session id")?,
+            }),
+            "browser_hand_back" if room.is_none() => Ok(Self::BrowserHandBack {
+                session_id: id(target, "session id")?,
+            }),
             _ => Err("not an owner mutation".to_string()),
         }
     }
@@ -68,7 +81,8 @@ impl OwnerMutation {
     pub(crate) fn method(&self) -> Method {
         match self {
             Self::RenameOwner | Self::AgentSettings { .. } => Method::Put,
-            Self::RunPermission { .. } => Method::Post,
+            Self::RunPermission { .. } | Self::BrowserTakeover { .. } => Method::Post,
+            Self::BrowserHandBack { .. } => Method::Delete,
         }
     }
 
@@ -85,13 +99,20 @@ impl OwnerMutation {
                 encode_segment(room),
                 encode_segment(agent_id)
             ),
+            Self::BrowserTakeover { session_id } | Self::BrowserHandBack { session_id } => {
+                format!("/v1/browser/boxes/{}/takeover", encode_segment(session_id))
+            }
         }
     }
 
     /// The privileged request for this mutation. The body is the page's JSON
     /// payload; method, path and headers are fixed here and in the transport.
     fn request(&self, body: &str) -> DaemonRequest {
-        DaemonRequest::operator(self.method(), self.path(), Some(body.to_string()))
+        let body = match self {
+            Self::BrowserTakeover { .. } | Self::BrowserHandBack { .. } => None,
+            _ => Some(body.to_string()),
+        };
+        DaemonRequest::operator(self.method(), self.path(), body)
     }
 }
 
@@ -209,6 +230,40 @@ mod tests {
             parent.path(),
             "/v1/rooms/persistent/r/agents/%2E%2E/settings"
         );
+    }
+
+    #[test]
+    fn browser_takeover_builds_one_encoded_segment_and_no_body() {
+        let take = OwnerMutation::parse("browser_takeover", None, Some("s/1")).unwrap();
+        assert_eq!(take.method(), Method::Post);
+        assert_eq!(take.path(), "/v1/browser/boxes/s%2F1/takeover");
+        let back = OwnerMutation::parse("browser_hand_back", None, Some("s1")).unwrap();
+        assert_eq!(back.method(), Method::Delete);
+        assert_eq!(back.path(), "/v1/browser/boxes/s1/takeover");
+        assert!(back.request("{\"x\":1}").is_operator());
+        for kind in ["browser_takeover", "browser_hand_back"] {
+            assert!(OwnerMutation::parse(kind, None, None).is_err());
+            assert!(OwnerMutation::parse(kind, None, Some("")).is_err());
+            assert!(OwnerMutation::parse(kind, Some("room"), Some("s1")).is_err());
+        }
+    }
+
+    #[test]
+    fn browser_hand_back_carries_the_operator_key_and_no_page_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = key_file(dir.path(), 0o600);
+        let (port, daemon) = fake_daemon(vec![Some(http(
+            "200 OK",
+            r#"{"session_id":"s1","operator_control":false}"#,
+        ))]);
+        let mutation = OwnerMutation::parse("browser_hand_back", None, Some("s1")).unwrap();
+        let reply = send(&transport(port, &key), &mutation, "{\"ignored\":true}").unwrap();
+        let seen = daemon.join().unwrap();
+        assert_eq!(reply.status, 200);
+        let request = &seen[0];
+        assert!(request.starts_with("DELETE /v1/browser/boxes/s1/takeover HTTP/1.1\r\n"));
+        assert!(request.contains(&format!("\r\nX-Ocean-Operator: {KEY}\r\n")));
+        assert!(!request.contains("ignored"));
     }
 
     #[test]
