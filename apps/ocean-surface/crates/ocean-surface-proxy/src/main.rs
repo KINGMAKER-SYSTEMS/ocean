@@ -1869,22 +1869,38 @@ async fn proxy_browser_boxes(State(state): State<Arc<AppState>>) -> Response {
     proxy_get_json(&state, "/v1/browser/boxes", None).await
 }
 
-/// Reverse-proxy POST (take over) / DELETE (hand back)
-/// /v1/browser/boxes/{session_id}/takeover. Pausing an agent and driving its
-/// computer is operator authority: like the owner mutations, the proxy
-/// attaches the daemon's operator key for its logged-in session (nothing with
-/// login off, so the daemon keeps refusing). The path is checked before the
-/// key is read.
+/// The only body a takeover may carry: the refresh-only heartbeat, which the
+/// daemon refuses with 409 instead of starting a new takeover.
+const TAKEOVER_REFRESH_BODY: &[u8] = br#"{"refresh":true}"#;
+
+/// Reverse-proxy POST (take over, or refresh with `{"refresh":true}`) /
+/// DELETE (hand back) /v1/browser/boxes/{session_id}/takeover. Pausing an
+/// agent and driving its computer is operator authority: like the owner
+/// mutations, the proxy attaches the daemon's operator key for its logged-in
+/// session (nothing with login off, so the daemon keeps refusing). The path
+/// and body are checked before the key is read. The body is not relayed: an
+/// empty body or `{}` forwards empty, the refresh object (POST only) forwards
+/// as the fixed bytes, anything else is refused.
 async fn proxy_browser_takeover(
     State(state): State<Arc<AppState>>,
     method: axum::http::Method,
     Path(session_id): Path<String>,
+    body: Bytes,
 ) -> Response {
     let Some(path) = daemon_path_with_segment("/v1/browser/boxes/", &session_id, "/takeover")
     else {
         return invalid_path();
     };
-    let method = if method == axum::http::Method::DELETE {
+    let is_delete = method == axum::http::Method::DELETE;
+    let parsed = serde_json::from_slice::<Value>(&body).ok();
+    let forwarded = if body.iter().all(u8::is_ascii_whitespace) || parsed == Some(json!({})) {
+        Bytes::new()
+    } else if !is_delete && parsed == Some(json!({ "refresh": true })) {
+        Bytes::from_static(TAKEOVER_REFRESH_BODY)
+    } else {
+        return (StatusCode::BAD_REQUEST, "invalid takeover body").into_response();
+    };
+    let method = if is_delete {
         reqwest::Method::DELETE
     } else {
         reqwest::Method::POST
@@ -1893,7 +1909,7 @@ async fn proxy_browser_takeover(
         Ok(key) => key,
         Err(unavailable) => return unavailable.into_response(),
     };
-    proxy_send_json_as(&state, method, &path, Bytes::new(), operator_key).await
+    proxy_send_json_as(&state, method, &path, forwarded, operator_key).await
 }
 
 /// Reverse-proxy POST /v1/requests/{id}/cancel (halt a running turn).

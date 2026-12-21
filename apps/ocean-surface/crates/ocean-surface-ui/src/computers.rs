@@ -11,11 +11,15 @@
 //! Both calls need the daemon's operator authority and go the way every other
 //! owner mutation goes: the native shell attaches the key on Tauri, the web
 //! proxy attaches it for its logged-in session. While this view holds a box it
-//! re-POSTs takeover every 45s; the daemon releases a box 120s after the last
-//! POST, so a sleeping laptop or a dead tab never leaves an agent paused.
-//! Leaving the focused box, closing the view or unmounting it sends DELETE at
-//! once, best effort. A failed heartbeat shows the error and drops back to the
-//! view-only frame.
+//! refreshes the takeover every 45s with the refresh-only POST
+//! (`{"refresh":true}`), which the daemon refuses with 409 once the takeover
+//! lapsed or was handed back elsewhere; the daemon releases a box 120s after
+//! the last POST, and past 105s without a confirmed refresh this view drops
+//! the hold itself, so a sleeping laptop or a dead tab never leaves an agent
+//! paused or re-pauses one. Leaving the focused box, closing the view or
+//! unmounting it sends DELETE at once, best effort; a grant that answers after
+//! the operator left (or after unmount) is handed straight back. A failed
+//! heartbeat shows the error and drops back to the view-only frame.
 //!
 //! The list is polled while the view is mounted; the daemon pushes no box
 //! events. Both noVNC URLs carry their secret in the fragment, so they are
@@ -33,9 +37,24 @@ use wasm_bindgen_futures::spawn_local;
 use crate::daemon::{encode_path_segment, Daemon};
 
 const BOXES_PATH: &str = "/v1/browser/boxes";
+/// noVNC needs scripts, its own origin (websocket, settings), pointer lock
+/// and its forms. No top navigation and no popups: a compromised pool page
+/// cannot move or replace the Surface window.
+const FRAME_SANDBOX: &str = "allow-scripts allow-same-origin allow-pointer-lock allow-forms";
 const POLL_MS: u32 = 4_000;
 /// Re-POST takeover this often while holding a box (daemon expiry is 120s).
 const HEARTBEAT_MS: f64 = 45_000.0;
+/// The daemon releases a takeover 120s after the last POST it accepted. Past
+/// this much since the last confirmed one (15s margin) the hold is treated as
+/// lapsed locally: a late refresh must never re-take a box that already let
+/// its agent resume.
+const LAPSE_MS: f64 = 105_000.0;
+/// The refresh-only heartbeat body: the daemon answers 409 `takeover_lapsed`
+/// instead of granting a new takeover.
+const REFRESH_BODY: &str = r#"{"refresh":true}"#;
+/// Our name for a refresh the daemon refused because the takeover lapsed or
+/// was handed back elsewhere.
+pub(crate) const LAPSED: &str = "takeover_lapsed";
 /// How often the heartbeat loop checks whether one is due.
 const HEARTBEAT_TICK_MS: u32 = 5_000;
 
@@ -132,6 +151,9 @@ pub(crate) struct ComputersState {
     control_seq: u64,
     /// Start time (ms) of the last takeover POST for `held`.
     heartbeat_at: f64,
+    /// When the daemon last confirmed the hold (ms): take over answered, or
+    /// the start of the last successful refresh.
+    confirmed_at: f64,
     heartbeat_inflight: bool,
 }
 
@@ -214,13 +236,24 @@ impl ComputersState {
         self.held.is_some() && self.held == self.focused
     }
 
-    /// The held box when its takeover is due to be re-POSTed at `now` (ms).
+    /// The held box when its takeover is due to be refreshed at `now` (ms).
+    /// Never once the hold may have lapsed at the daemon.
     pub fn heartbeat_due(&self, now: f64) -> Option<String> {
         if self.pending.is_some() || self.heartbeat_inflight {
             return None;
         }
         let held = self.held.as_ref()?;
-        (now - self.heartbeat_at >= HEARTBEAT_MS).then(|| held.clone())
+        (now - self.confirmed_at < LAPSE_MS && now - self.heartbeat_at >= HEARTBEAT_MS)
+            .then(|| held.clone())
+    }
+
+    /// Drop a hold the daemon may already have released (a sleeping laptop,
+    /// a hidden window) instead of refreshing it. Nothing is sent: the daemon
+    /// has released it, or will within the margin.
+    pub fn expire_if_lapsed(&mut self, now: f64) {
+        if self.held.is_some() && now - self.confirmed_at >= LAPSE_MS {
+            self.release_on_close();
+        }
     }
 
     pub fn heartbeat_started(&mut self, now: f64) -> u64 {
@@ -250,13 +283,17 @@ impl ComputersState {
                 if let Some(url) = reply.vnc_url.as_deref().and_then(frame_src) {
                     self.control_url = Some(url);
                 }
+                self.confirmed_at = self.heartbeat_at;
                 return;
             }
-            Ok(_) => "Control ended".to_string(),
-            Err(error) => error,
+            // Lapsed, or handed back from another view: the header's status
+            // and button already say so.
+            Err(error) if error == LAPSED => None,
+            Ok(_) => Some("Control ended".to_string()),
+            Err(error) => Some(error),
         };
         self.drop_hold();
-        self.control_error = Some(error);
+        self.control_error = error;
     }
 
     pub fn focused_box(&self) -> Option<&BrowserBox> {
@@ -277,7 +314,8 @@ impl ComputersState {
 
     /// Apply a take over / hand back answer. Returns a box to hand back at
     /// once: control granted without a usable link would pause the agent with
-    /// no way to drive it.
+    /// no way to drive it, and control granted after the operator already
+    /// left that box would pause it unseen.
     pub fn control_finished(
         &mut self,
         session_id: &str,
@@ -297,6 +335,9 @@ impl ComputersState {
                     }
                     return Some(session_id.to_string());
                 }
+                if reply.operator_control && self.focused.as_deref() != Some(session_id) {
+                    return Some(session_id.to_string());
+                }
                 if let Some(b) = self.boxes.iter_mut().find(|b| b.session_id == session_id) {
                     b.operator_control = reply.operator_control;
                 }
@@ -304,6 +345,7 @@ impl ComputersState {
                     self.held = Some(session_id.to_string());
                     self.control_url = link;
                     self.heartbeat_at = now;
+                    self.confirmed_at = now;
                 } else if self.held.as_deref() == Some(session_id) {
                     self.drop_hold();
                 }
@@ -333,30 +375,70 @@ async fn fetch_boxes(base: &str) -> Result<Vec<BrowserBox>, String> {
     parse_boxes(&read_reply(Request::get(&boxes_url(base))).await?)
 }
 
-/// Take over (POST) or hand back (DELETE) with operator authority: through
-/// the native shell on Tauri, else to `base`, where the web proxy attaches
-/// the key for its logged-in session (a direct daemon refuses).
-async fn set_control(base: &str, session_id: &str, take: bool) -> Result<ControlReply, String> {
-    let kind = if take {
-        "browser_takeover"
-    } else {
-        "browser_hand_back"
-    };
-    let body = match crate::host::room_owner_mutation(kind, None, Some(session_id), "").await {
-        Some(Ok(reply)) if (200..300).contains(&reply.status) => reply.body,
-        Some(Ok(reply)) => return Err(reply_error(reply.status, &reply.body)),
-        Some(Err(code)) => return Err(code),
-        None => {
-            let url = takeover_url(base, session_id);
-            read_reply(if take {
-                Request::post(&url)
-            } else {
-                Request::delete(&url)
-            })
-            .await?
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Control {
+    /// First Take over: a plain POST.
+    Take,
+    /// Heartbeat: POST `{"refresh":true}`, which never starts a new takeover.
+    Refresh,
+    /// DELETE.
+    HandBack,
+}
+
+impl Control {
+    /// The native shell's fixed owner-mutation kind; the shell builds the
+    /// method, path and (for a refresh) the fixed body itself.
+    fn kind(self) -> &'static str {
+        match self {
+            Self::Take => "browser_takeover",
+            Self::Refresh => "browser_takeover_refresh",
+            Self::HandBack => "browser_hand_back",
         }
-    };
-    serde_json::from_str(&body).map_err(|_| "Unreadable takeover reply".to_string())
+    }
+}
+
+/// Read a control answer. A refresh refused with 409 means the takeover
+/// lapsed or was handed back elsewhere.
+pub(crate) fn control_reply(
+    mode: Control,
+    status: u16,
+    body: &str,
+) -> Result<ControlReply, String> {
+    if !(200..300).contains(&status) {
+        if mode == Control::Refresh && status == 409 {
+            return Err(LAPSED.to_string());
+        }
+        return Err(reply_error(status, body));
+    }
+    serde_json::from_str(body).map_err(|_| "Unreadable takeover reply".to_string())
+}
+
+/// Take over, refresh or hand back with operator authority: through the
+/// native shell on Tauri, else to `base`, where the web proxy attaches the
+/// key for its logged-in session (a direct daemon refuses).
+async fn set_control(base: &str, session_id: &str, mode: Control) -> Result<ControlReply, String> {
+    let (status, body) =
+        match crate::host::room_owner_mutation(mode.kind(), None, Some(session_id), "").await {
+            Some(Ok(reply)) => (reply.status, reply.body),
+            Some(Err(code)) => return Err(code),
+            None => {
+                let url = takeover_url(base, session_id);
+                let sent = match mode {
+                    Control::Take => Request::post(&url).send().await,
+                    Control::HandBack => Request::delete(&url).send().await,
+                    Control::Refresh => match Request::post(&url)
+                        .header("content-type", "application/json")
+                        .body(REFRESH_BODY)
+                    {
+                        Ok(request) => request.send().await,
+                        Err(_) => return Err("Daemon unreachable".into()),
+                    },
+                };
+                let resp = sent.map_err(|_| "Daemon unreachable".to_string())?;
+                (resp.status(), resp.text().await.unwrap_or_default())
+            }
+        };
+    control_reply(mode, status, &body)
 }
 
 /// Best-effort hand back when leaving, closing or unmounting.
@@ -365,8 +447,14 @@ fn release(base: RwSignal<String>, session_id: String) {
         return;
     };
     spawn_local(async move {
-        let _ = set_control(&url, &session_id, false).await;
+        let _ = set_control(&url, &session_id, Control::HandBack).await;
     });
+}
+
+/// A take over that answers after the view is gone must be handed back: no
+/// one is left to drive it or to refresh it.
+pub(crate) fn orphaned_grant(mode: Control, result: &Result<ControlReply, String>) -> bool {
+    mode == Control::Take && matches!(result, Ok(reply) if reply.operator_control)
 }
 
 #[component]
@@ -395,7 +483,10 @@ pub fn Computers(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
         loop {
             TimeoutFuture::new(HEARTBEAT_TICK_MS).await;
             let now = js_sys::Date::now();
-            let Some(due) = state.try_with_untracked(|s| s.heartbeat_due(now)) else {
+            let Some(due) = state.try_update(|s| {
+                s.expire_if_lapsed(now);
+                s.heartbeat_due(now)
+            }) else {
                 break;
             };
             let Some(id) = due else { continue };
@@ -404,7 +495,7 @@ pub fn Computers(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
             };
             let url = base.get_untracked();
             spawn_local(async move {
-                let result = set_control(&url, &id, true).await;
+                let result = set_control(&url, &id, Control::Refresh).await;
                 let _ = state.try_update(|s| s.heartbeat_finished(ticket, &id, result));
             });
         }
@@ -451,15 +542,22 @@ pub fn Computers(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
         if !state.try_update(|s| s.begin_control(&id)).unwrap_or(false) {
             return;
         }
+        let mode = if take {
+            Control::Take
+        } else {
+            Control::HandBack
+        };
         let url = base.get_untracked();
         spawn_local(async move {
-            let result = set_control(&url, &id, take).await;
+            let result = set_control(&url, &id, mode).await;
             let now = js_sys::Date::now();
-            if let Some(id) = state
-                .try_update(|s| s.control_finished(&id, result, now))
-                .flatten()
-            {
-                release(base, id);
+            let orphaned = orphaned_grant(mode, &result);
+            match state.try_update(|s| s.control_finished(&id, result, now)) {
+                Some(Some(release_id)) => release(base, release_id),
+                Some(None) => {}
+                // Unmounted while pending.
+                None if orphaned => release(base, id),
+                None => {}
             }
         });
     };
@@ -566,7 +664,14 @@ pub fn Computers(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                                     <div class="ocean-computers__tile">
                                         {match src {
                                             Some(src) => view! {
-                                                <iframe class="ocean-computers__frame" src=src title=label.clone() tabindex="-1"></iframe>
+                                                <iframe
+                                                    class="ocean-computers__frame"
+                                                    src=src
+                                                    title=label.clone()
+                                                    tabindex="-1"
+                                                    sandbox=FRAME_SANDBOX
+                                                    referrerpolicy="no-referrer"
+                                                ></iframe>
                                             }.into_any(),
                                             None => view! { <div class="ocean-computers__frame is-missing"></div> }.into_any(),
                                         }}
@@ -593,6 +698,8 @@ pub fn Computers(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                             <iframe
                                 class="ocean-computers__frame"
                                 src=src
+                                sandbox=FRAME_SANDBOX
+                                referrerpolicy="no-referrer"
                                 title=move || focused_id.get().map(|id| title_of(&id)).unwrap_or_default()
                             ></iframe>
                         }.into_any(),
@@ -948,6 +1055,123 @@ mod tests {
                 frame_src(&state.boxes[0].vnc_view_url)
             );
         }
+    }
+
+    #[test]
+    fn a_grant_that_answers_after_the_operator_left_is_handed_straight_back() {
+        for next in [None, Some("s2".to_string())] {
+            let mut state = focused_on_s1();
+            assert!(state.begin_control("s1"));
+            // Escape / back / another tile while the POST is in flight.
+            assert_eq!(state.focus(next.clone()), None, "nothing held yet");
+            assert_eq!(
+                state
+                    .control_finished("s1", answer("s1", true), 0.0)
+                    .as_deref(),
+                Some("s1")
+            );
+            assert_eq!(state.held, None);
+            assert_eq!(state.control_url, None);
+            assert_eq!(state.heartbeat_due(1e12), None);
+            assert!(!state.boxes[0].operator_control);
+            assert_eq!(state.control_error, None);
+        }
+        // Coming back to the same box before the answer keeps the grant.
+        let mut state = focused_on_s1();
+        assert!(state.begin_control("s1"));
+        state.focus(None);
+        state.focus(Some("s1".into()));
+        assert_eq!(state.control_finished("s1", answer("s1", true), 0.0), None);
+        assert!(state.holds_focused());
+    }
+
+    #[test]
+    fn a_take_over_that_answers_after_unmount_is_handed_back() {
+        assert!(orphaned_grant(Control::Take, &answer("s1", true)));
+        assert!(!orphaned_grant(Control::Take, &answer("s1", false)));
+        assert!(!orphaned_grant(Control::Take, &Err("x".into())));
+        assert!(!orphaned_grant(Control::HandBack, &answer("s1", false)));
+        assert!(!orphaned_grant(Control::Refresh, &answer("s1", true)));
+    }
+
+    #[test]
+    fn heartbeats_are_refresh_only_and_a_409_means_lapsed() {
+        assert_eq!(REFRESH_BODY, r#"{"refresh":true}"#);
+        assert_eq!(Control::Take.kind(), "browser_takeover");
+        assert_eq!(Control::Refresh.kind(), "browser_takeover_refresh");
+        assert_eq!(Control::HandBack.kind(), "browser_hand_back");
+        let lapsed = r#"{"ok":false,"error":"takeover_lapsed"}"#;
+        assert_eq!(
+            control_reply(Control::Refresh, 409, lapsed),
+            Err(LAPSED.to_string())
+        );
+        assert_eq!(
+            control_reply(Control::Take, 409, r#"{"error":"busy"}"#),
+            Err("busy".to_string())
+        );
+        assert_eq!(
+            control_reply(Control::Refresh, 503, "operator credential unavailable"),
+            Err("operator credential unavailable".to_string())
+        );
+        assert_eq!(
+            control_reply(
+                Control::Refresh,
+                200,
+                r#"{"session_id":"s1","operator_control":true,"vnc_url":"http://h/v#k","expires_at":"x"}"#
+            )
+            .unwrap()
+            .vnc_url
+            .as_deref(),
+            Some("http://h/v#k")
+        );
+    }
+
+    #[test]
+    fn a_hand_back_from_another_view_drops_ours_quietly_on_the_next_refresh() {
+        let mut state = holding_s1(0.0);
+        let ticket = state.heartbeat_started(45_000.0);
+        state.heartbeat_finished(ticket, "s1", Err(LAPSED.into()));
+        assert_eq!(state.held, None);
+        assert_eq!(state.control_url, None);
+        assert_eq!(state.control_error, None, "no error noise");
+        assert_eq!(
+            state.focused_frame(),
+            frame_src(&state.boxes[0].vnc_view_url)
+        );
+        assert_eq!(state.heartbeat_due(1e12), None);
+    }
+
+    #[test]
+    fn a_hold_not_confirmed_for_105s_lapses_locally_instead_of_refreshing() {
+        // Asleep through every heartbeat: wake at 104.999s still refreshes,
+        // at 105s it drops without sending anything.
+        let mut state = holding_s1(0.0);
+        state.expire_if_lapsed(104_999.0);
+        assert_eq!(state.heartbeat_due(104_999.0).as_deref(), Some("s1"));
+        assert_eq!(state.heartbeat_due(105_000.0), None);
+        state.expire_if_lapsed(105_000.0);
+        assert_eq!(state.held, None);
+        assert_eq!(state.control_url, None);
+        assert_eq!(
+            state.focused_frame(),
+            frame_src(&state.boxes[0].vnc_view_url)
+        );
+
+        // A confirmed refresh moves the window to its start time.
+        let mut state = holding_s1(0.0);
+        let ticket = state.heartbeat_started(45_000.0);
+        state.heartbeat_finished(ticket, "s1", answer("s1", true));
+        state.expire_if_lapsed(149_999.0);
+        assert!(state.holds_focused());
+        state.expire_if_lapsed(150_000.0);
+        assert_eq!(state.held, None);
+
+        // An unanswered refresh does not; its late answer is ignored.
+        let mut state = holding_s1(0.0);
+        let ticket = state.heartbeat_started(45_000.0);
+        state.expire_if_lapsed(105_000.0);
+        state.heartbeat_finished(ticket, "s1", answer("s1", true));
+        assert_eq!(state.held, None);
     }
 
     #[test]
