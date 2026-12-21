@@ -885,6 +885,40 @@ mod tests {
     }
 
     #[test]
+    fn register_replaces_an_earlier_resolver_of_the_same_kind() {
+        let mut registry = ResourceRegistry::new();
+        assert!(!registry.has(ResourceKind::Artifact));
+        assert!(registry.get(ResourceKind::Artifact).is_none());
+        // Unregistered kinds stay absent even once another kind is registered.
+        assert!(!registry.has(ResourceKind::Skill));
+        assert!(registry.get(ResourceKind::Skill).is_none());
+
+        registry.register(Arc::new(Fixed("first")));
+        assert!(registry.has(ResourceKind::Artifact));
+        assert_eq!(registry.kinds(), vec![ResourceKind::Artifact]);
+        let uri = parse("artifact://a1", ResourceKind::Artifact).unwrap();
+        assert_eq!(
+            registry.resolve(&uri, ResourceOp::Read).unwrap().content,
+            "first"
+        );
+
+        // Registering the same kind again replaces the first resolver.
+        registry.register(Arc::new(Fixed("second")));
+        assert_eq!(registry.kinds(), vec![ResourceKind::Artifact]);
+        assert!(!registry.has(ResourceKind::Skill));
+        assert_eq!(
+            registry.resolve(&uri, ResourceOp::Read).unwrap().content,
+            "second"
+        );
+        let registered = registry.get(ResourceKind::Artifact).expect("registered");
+        assert_eq!(
+            registered.resolve(&uri).unwrap().content,
+            "second",
+            "get must hand back the replacement resolver"
+        );
+    }
+
+    #[test]
     fn registry_surfaces_resolver_not_found() {
         struct Missing;
         impl ResourceResolver for Missing {

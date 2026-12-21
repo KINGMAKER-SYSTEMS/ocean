@@ -113,6 +113,81 @@ def validate_suite(suite):
                 raise EvalError(f"{name}: write path must be relative to the fixture")
 
 
+TASK_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+MIN_TASKS = 20
+MAX_STEP_BUDGET = 50
+CHECK_FIELDS = {
+    "file_text": ({"path"}, {"equals", "contains"}),
+    "file_exists": ({"path"}, set()),
+    "page_text": (set(), {"contains"}),
+    "page_url": (set(), {"equals", "contains"}),
+}
+
+
+def relative_task_path(value, label):
+    if not isinstance(value, str) or not value or "\x00" in value or "\\" in value:
+        raise EvalError(f"{label}: path must be a nonempty relative string")
+    if any(part.lower() in {"", ".", "..", ".git"} for part in value.split("/")):
+        raise EvalError(f"{label}: path must be relative and must not traverse")
+
+
+def validate_task_check(name, check):
+    if not isinstance(check, dict) or check.get("type") not in CHECK_FIELDS:
+        raise EvalError(f"{name}: check requires a known type")
+    required, one_of = CHECK_FIELDS[check["type"]]
+    extra = set(check) - {"type"} - required - one_of
+    if extra or not required <= set(check):
+        raise EvalError(f"{name}: check has missing or unexpected fields")
+    if one_of and len(one_of & set(check)) != 1:
+        raise EvalError(f"{name}: check requires exactly one of {sorted(one_of)}")
+    for key in (one_of | required) & set(check):
+        if not isinstance(check[key], str):
+            raise EvalError(f"{name}: check {key} must be a string")
+    if "path" in check:
+        relative_task_path(check["path"], f"{name} check")
+    if check["type"] != "file_text" and "contains" in check and not check["contains"]:
+        raise EvalError(f"{name}: check contains must not be empty")
+
+
+def validate_task_start(name, start, root):
+    if not isinstance(start, dict) or not start or set(start) - {"page", "files"}:
+        raise EvalError(f"{name}: start requires page and/or files")
+    if "page" in start:
+        relative_task_path(start["page"], f"{name} start page")
+        if not (Path(root) / start["page"]).is_file():
+            raise EvalError(f"{name}: fixture page not found: {start['page']}")
+    if "files" in start:
+        files = start["files"]
+        if not isinstance(files, dict) or not all(isinstance(text, str) for text in files.values()):
+            raise EvalError(f"{name}: start files must map paths to text")
+        for path in files:
+            relative_task_path(path, f"{name} start file")
+
+
+def validate_computer_use_tasks(doc, root=None):
+    root = Path(root) if root is not None else FIXTURES / "computer-use"
+    tasks = doc.get("tasks") if isinstance(doc, dict) else None
+    if not isinstance(tasks, list) or len(tasks) < MIN_TASKS:
+        raise EvalError(f"task set requires at least {MIN_TASKS} tasks")
+    seen = set()
+    for task in tasks:
+        if not isinstance(task, dict):
+            raise EvalError("each task must be an object")
+        name = task.get("id")
+        if not isinstance(name, str) or not TASK_ID.fullmatch(name) or name in seen:
+            raise EvalError(f"invalid or duplicate task ID: {name!r}")
+        seen.add(name)
+        if set(task) != {"id", "start", "goal", "step_budget", "check"}:
+            raise EvalError(f"{name}: task requires exactly id, start, goal, step_budget, check")
+        if not isinstance(task["goal"], str) or not task["goal"].strip():
+            raise EvalError(f"{name}: a goal is required")
+        budget = task["step_budget"]
+        if type(budget) is not int or not 1 <= budget <= MAX_STEP_BUDGET:
+            raise EvalError(f"{name}: step_budget must be an integer from 1 to {MAX_STEP_BUDGET}")
+        validate_task_start(name, task["start"], root)
+        validate_task_check(name, task["check"])
+
+
 def validate_candidate(suite, endpoint, model, profile, timeout, cost):
     if model not in MODELS.get(endpoint, ()):
         raise EvalError(f"{model!r} is unavailable on the selected offline endpoint")

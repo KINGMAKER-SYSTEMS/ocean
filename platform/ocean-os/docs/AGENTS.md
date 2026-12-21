@@ -24,6 +24,14 @@ This child contract governs current architecture, operations, cross-repository r
   immediate post-preload discovery refresh on success or failure, and the
   shared-peer unloading caveat.
 
+- Local whisper.cpp STT setup lives beside voice guidance in
+  `OCEAN_RUNTIME_OPERATOR_GUIDE.md`, with installation, logs, and removal delegated
+  to `../ops/README.md`. Keep the installer's `voice.stt.local_url` hint distinct
+  from implemented daemon provider selection; explicitly state that the current
+  `/v1/voice/stt` handler ignores this setting, sends audio to xAI, and returns
+  HTTP 503 without an xAI credential. Local server setup does not make daemon
+  transcription local-only or enable a local STT fallback chain.
+
 - Start from source, manifests, tests, workflows, and deployment scripts. Do not promote an old plan or handoff into current truth.
 - `README.md` classifies current contracts, references, plans, and history.
 - [`ocean.toml.example`](ocean.toml.example) documents opt-in `web_search`

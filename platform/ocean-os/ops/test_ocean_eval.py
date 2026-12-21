@@ -218,5 +218,66 @@ class EvaluationTest(unittest.TestCase):
             self.assertIn(f"+{expected}\n", paths["patch.diff"].read_text())
 
 
+class ComputerUseTasksTest(unittest.TestCase):
+    def setUp(self):
+        self.doc = runner.read_json(runner.FIXTURES / "computer-use" / "tasks.json")
+
+    def reject(self, mutate, message):
+        doc = copy.deepcopy(self.doc)
+        mutate(doc)
+        with self.assertRaisesRegex(runner.EvalError, message):
+            runner.validate_computer_use_tasks(doc)
+
+    def test_committed_tasks_validate(self):
+        runner.validate_computer_use_tasks(self.doc)
+        ids = [task["id"] for task in self.doc["tasks"]]
+        self.assertGreaterEqual(len(ids), 20)
+        self.assertTrue(any(task["start"].get("page") for task in self.doc["tasks"]))
+        self.assertTrue(any(task["start"].get("files") for task in self.doc["tasks"]))
+
+    def test_duplicate_id_rejected(self):
+        self.reject(lambda d: d["tasks"][1].update(id=d["tasks"][0]["id"]), "duplicate task ID")
+
+    def test_invalid_id_rejected(self):
+        self.reject(lambda d: d["tasks"][0].update(id="Bad_ID"), "invalid or duplicate")
+
+    def test_missing_check_rejected(self):
+        self.reject(lambda d: d["tasks"][0].pop("check"), "exactly id, start")
+
+    def test_unknown_check_type_rejected(self):
+        self.reject(lambda d: d["tasks"][0]["check"].update(type="shell"), "known type")
+
+    def test_check_needs_exactly_one_matcher(self):
+        def both(doc):
+            task = next(t for t in doc["tasks"] if t["check"]["type"] == "file_text")
+            task["check"].update(equals="a", contains="a")
+
+        self.reject(both, "exactly one")
+
+    def test_budget_bounds_rejected(self):
+        for value in (0, 51, True, "5"):
+            with self.subTest(value=value):
+                self.reject(lambda d: d["tasks"][0].update(step_budget=value), "step_budget")
+
+    def test_traversing_paths_rejected(self):
+        def check_path(doc):
+            task = next(t for t in doc["tasks"] if t["check"]["type"] == "file_exists")
+            task["check"]["path"] = "../escape.txt"
+
+        def start_file(doc):
+            task = next(t for t in doc["tasks"] if t["start"].get("files"))
+            task["start"]["files"]["a/../../x"] = ""
+
+        self.reject(check_path, "must not traverse")
+        self.reject(start_file, "must not traverse")
+        self.reject(lambda d: d["tasks"][0]["start"].update(page="/etc/passwd"), "must not traverse|nonempty")
+
+    def test_missing_fixture_page_rejected(self):
+        self.reject(lambda d: d["tasks"][0]["start"].update(page="pages/missing.html"), "not found")
+
+    def test_too_few_tasks_rejected(self):
+        self.reject(lambda d: d["tasks"].pop(), "at least 20")
+
+
 if __name__ == "__main__":
     unittest.main()
