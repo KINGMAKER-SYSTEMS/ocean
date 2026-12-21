@@ -1256,6 +1256,48 @@ mod tests {
     }
 
     #[test]
+    fn decay_trajectory_exposes_latest_verbatim_stances() {
+        let mut eng = QuorumEngine::with_defaults();
+        let (proposal_a, proposal_b) = (uid(1), uid(2));
+        let (author_a, author_b, switching_author) = (uid(10), uid(20), uid(30));
+
+        eng.propose(proposal_a, author_a, 100);
+        eng.propose(proposal_b, author_b, 110);
+        eng.endorse(proposal_a, switching_author, Some(0.75), 120);
+        eng.inhibit(proposal_b, switching_author, Some(0.25), 130);
+
+        let trajectory = eng
+            .assessment(140)
+            .expect("sequential engine has an assessment")
+            .trajectory()
+            .clone();
+
+        assert_eq!(trajectory.captured_at_ms(), 140);
+        assert_eq!(trajectory.stances().len(), 3);
+
+        let expected = [
+            (proposal_a, author_a, 1.0, 100),
+            (proposal_b, author_b, 1.0, 110),
+            (proposal_b, switching_author, -0.25, 130),
+        ];
+        for (proposal, author, signed_weight, at_ms) in expected {
+            let stance = trajectory
+                .stances()
+                .iter()
+                .find(|stance| stance.author() == author)
+                .expect("expected latest stance");
+            assert_eq!(stance.proposal(), proposal);
+            assert_eq!(stance.author(), author);
+            assert_eq!(stance.signed_weight(), signed_weight);
+            assert_eq!(stance.at_ms(), at_ms);
+        }
+
+        assert!(!trajectory.stances().iter().any(|stance| {
+            stance.author() == switching_author && stance.proposal() == proposal_a
+        }));
+    }
+
+    #[test]
     fn correlated_replicas_cannot_manufacture_independent_evidence() {
         let config = SequentialEvidenceConfig::default();
         let mut eng = QuorumEngine::with_defaults();

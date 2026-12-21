@@ -129,7 +129,7 @@ async fn builtin_write_and_edit_are_session_cwd_bound() {
 
     // 1. write: same relative filename, session-scoped content.
     for (ctx, marker) in [(&ctx_a, "session A"), (&ctx_b, "session B")] {
-        let write = tool_named(&provider, &ctx, "write").await;
+        let write = tool_named(&provider, ctx, "write").await;
         write
             .execute(
                 "write-1",
@@ -193,7 +193,7 @@ async fn builtin_write_and_edit_are_session_cwd_bound() {
     // 4. A later write with different relative content must still be isolated
     //    per session (final exact independent on-disk contents).
     for (ctx, marker) in [(&ctx_a, "session A"), (&ctx_b, "session B")] {
-        let write = tool_named(&provider, &ctx, "write").await;
+        let write = tool_named(&provider, ctx, "write").await;
         write
             .execute("write-2", json!({ "path": "notes.md", "content": marker }))
             .await

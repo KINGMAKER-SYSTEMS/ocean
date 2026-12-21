@@ -646,4 +646,65 @@ mod tests {
             Some(SpeechActivity::Onset)
         );
     }
+
+    // ---- reset (reconnect / call end) ----
+
+    #[test]
+    fn speech_activity_interim_raises_onset_and_sets_speaking() {
+        let mut t = SpeechActivityTracker::new();
+        assert_eq!(
+            t.observe(&TranscriptSegment::interim("caller", "hey", 0)),
+            Some(SpeechActivity::Onset)
+        );
+        assert!(t.is_speaking());
+    }
+
+    #[test]
+    fn speech_activity_reset_clears_open_spurt() {
+        let mut t = SpeechActivityTracker::new();
+        t.observe(&TranscriptSegment::interim("caller", "hey", 0));
+        assert!(t.is_speaking());
+        t.reset();
+        assert!(!t.is_speaking());
+    }
+
+    #[test]
+    fn speech_activity_final_right_after_reset_yields_no_edge() {
+        // The final belonging to the pre-reset spurt can still arrive after a
+        // reconnect; no spurt is open, so it must not claim a falling edge.
+        let mut t = SpeechActivityTracker::new();
+        t.observe(&TranscriptSegment::interim("caller", "hey", 0));
+        t.reset();
+        assert_eq!(
+            t.observe(&TranscriptSegment::final_("caller", "hey", 0)),
+            None
+        );
+        assert!(!t.is_speaking());
+    }
+
+    #[test]
+    fn speech_activity_interim_after_reset_raises_onset_again() {
+        // A post-reconnect spurt starts fresh: Onset must fire again so barge-in
+        // still cuts TTS on the new leading edge.
+        let mut t = SpeechActivityTracker::new();
+        t.observe(&TranscriptSegment::interim("caller", "hey", 0));
+        t.reset();
+        assert_eq!(
+            t.observe(&TranscriptSegment::interim("caller", "hello again", 500)),
+            Some(SpeechActivity::Onset)
+        );
+        assert!(t.is_speaking());
+    }
+
+    #[test]
+    fn speech_activity_reset_on_fresh_tracker_is_noop() {
+        let mut t = SpeechActivityTracker::new();
+        t.reset();
+        assert!(!t.is_speaking());
+        // State is untouched: the first interim still raises Onset exactly once.
+        assert_eq!(
+            t.observe(&TranscriptSegment::interim("caller", "hey", 0)),
+            Some(SpeechActivity::Onset)
+        );
+    }
 }
