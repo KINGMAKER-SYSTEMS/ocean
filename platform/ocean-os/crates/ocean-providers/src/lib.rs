@@ -1898,7 +1898,7 @@ pub fn fallback_candidates_for_matching(
             continue;
         };
         let selection = &config.selection;
-        if !is_local_provider(&selection.provider)
+        if !is_local_selection(selection)
             || !permits(selection)
             || (selection.provider == failed.provider && selection.model == failed.model)
             || !config.readiness().ok
@@ -1918,7 +1918,8 @@ pub fn turn_fallback_candidates(
     failed: &ProviderConfig,
     permits: impl Fn(&ModelSelection) -> bool,
 ) -> Vec<ProviderConfig> {
-    if failed.hub.is_some() && !failed.readiness().ok {
+    // A local route never reaches the hosted list, login hub or not.
+    if failed.hub.is_some() && !failed.readiness().ok && !is_local_selection(&failed.selection) {
         fallback_candidates_matching(env, &failed.selection.provider, true, permits)
     } else {
         fallback_candidates_for_matching(env, &failed.selection, permits)
@@ -6020,6 +6021,79 @@ mod tests {
         assert!(
             !fallback_candidates_for(&hosted, &failed("https://api.example.com/v1")).is_empty()
         );
+    }
+
+    /// A seat's backup can be another server on the same machine reached as
+    /// `openai-compatible` (oMLX, llama.cpp): it is a local route, so it is a
+    /// valid `OCEAN_LOCAL_FALLBACK` target. The same entry on a remote URL is
+    /// hosted, and is still refused.
+    #[test]
+    fn a_loopback_openai_compatible_server_can_be_a_local_fallback_target() {
+        let failed = ModelSelection {
+            provider: ProviderId::Ollama,
+            model: "qwen4:8b".into(),
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            context_window: 16_384,
+            max_output_tokens: 2_048,
+        };
+        let routes = |base: &str| -> Vec<(ProviderId, String, String)> {
+            let env = env(&[
+                ("OCEAN_OPENAI_BASE_URL", base),
+                ("OCEAN_OPENAI_API_KEY", "local"),
+                (ENV_LOCAL_FALLBACK, "openai-compatible/qwen4:35b"),
+            ]);
+            fallback_candidates_for(&env, &failed)
+                .into_iter()
+                .map(|c| {
+                    (
+                        c.selection.provider,
+                        c.selection.model,
+                        c.selection.base_url,
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(
+            routes("http://127.0.0.1:11440/v1"),
+            vec![(
+                ProviderId::OpenAiCompatible,
+                "qwen4:35b".to_string(),
+                "http://127.0.0.1:11440/v1".to_string()
+            )]
+        );
+        assert!(
+            routes("https://api.example.com/v1").is_empty(),
+            "a hosted backup is refused"
+        );
+    }
+
+    /// The login-hub branch of failover must not let a local route reach the
+    /// hosted list either.
+    #[test]
+    fn a_local_route_with_a_login_hub_still_never_falls_back_to_a_hosted_model() {
+        let failed = ProviderConfig {
+            selection: ModelSelection {
+                provider: ProviderId::OpenAiCompatible,
+                model: "qwen4:35b".into(),
+                base_url: "http://127.0.0.1:11440/v1".into(),
+                context_window: 16_384,
+                max_output_tokens: 2_048,
+            },
+            credential: None,
+            hub: Some(HubRoute {
+                base_url: "http://127.0.0.1:9/".into(),
+            }),
+            account_id: None,
+        };
+        let hosted = env(&[
+            ("DEEPSEEK_API_KEY", "sk-test"),
+            (ENV_PROVIDER_FALLBACK, "deepseek-v4-pro"),
+        ]);
+        assert!(
+            !failed.readiness().ok,
+            "the hub branch is only taken when not ready"
+        );
+        assert!(turn_fallback_candidates(&hosted, &failed, |_| true).is_empty());
     }
 
     #[test]
