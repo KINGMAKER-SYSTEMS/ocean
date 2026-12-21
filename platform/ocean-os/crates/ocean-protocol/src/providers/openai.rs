@@ -1445,14 +1445,22 @@ impl Provider for OpenAiProvider {
                     let r = match req.json(&body).send().await {
                         Ok(r) => r,
                         Err(e) => {
-                            return if e.is_timeout() || e.is_connect() {
+                            // A local server that let the first-token window
+                            // pass without answering is busy or hung, not a
+                            // network blip: re-sending would queue a second copy
+                            // behind the first and wait the whole window again.
+                            // Fail now (an availability error, so the turn can
+                            // still fail over to OCEAN_LOCAL_FALLBACK).
+                            return if e.is_timeout() && local_route {
+                                Attempt::Fatal(Error::from(e))
+                            } else if e.is_timeout() || e.is_connect() {
                                 Attempt::Retry {
                                     error: Error::from(e),
                                     retry_after: None,
                                 }
                             } else {
                                 Attempt::Fatal(Error::from(e))
-                            }
+                            };
                         }
                     };
                     let status = r.status();
@@ -1523,6 +1531,9 @@ impl Provider for OpenAiProvider {
                 let next = if local_route && token_started {
                     match tokio::time::timeout(stall, sse.next()).await {
                         Ok(next) => next,
+                        // The reply already finished (finish_reason seen);
+                        // only the closing [DONE] is late. Keep the reply.
+                        Err(_) if saw_terminal => break,
                         Err(_) => {
                             yield Err(Error::StreamDropped(format!(
                                 "local model sent nothing for {}s after tokens began",

@@ -26,6 +26,14 @@ enum Shape {
     RoleThenPrefill,
     /// Two tokens, then silence well past the stall window.
     StallsMidStream,
+    /// Two tokens and a `finish_reason` chunk, then silence past the stall
+    /// window before `[DONE]`: the reply is already complete.
+    FinishThenSlowDone,
+    /// The first chunk is a tool call (id and name only), then its argument
+    /// fragments, then `finish_reason: tool_calls`.
+    ToolCallFirst,
+    /// Reads the request and never answers (a hung server).
+    NeverAnswers,
 }
 
 const HEAD: &str =
@@ -93,6 +101,32 @@ async fn server(listener: tokio::net::TcpListener, shape: Shape, received: Arc<A
                     let _ = socket.write_all(TOKEN.as_bytes()).await;
                     let _ = socket.write_all(TOKEN.as_bytes()).await;
                     tokio::time::sleep(Duration::from_secs(8)).await;
+                }
+                Shape::FinishThenSlowDone => {
+                    let finish = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+                    for part in [HEAD, TOKEN, TOKEN, finish] {
+                        let _ = socket.write_all(part.as_bytes()).await;
+                    }
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    let _ = socket.write_all(b"data: [DONE]\n\n").await;
+                    return;
+                }
+                Shape::ToolCallFirst => {
+                    let _ = socket.write_all(HEAD.as_bytes()).await;
+                    let open = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"\"}}]}}]}\n\n";
+                    let _ = socket.write_all(open.as_bytes()).await;
+                    for fragment in ["{\\\"q\\\":", "\\\"x\\\"}"] {
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        let chunk = format!("data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"function\":{{\"arguments\":\"{fragment}\"}}}}]}}}}]}}\n\n");
+                        let _ = socket.write_all(chunk.as_bytes()).await;
+                    }
+                    let done = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
+                    let _ = socket.write_all(done.as_bytes()).await;
+                    return;
+                }
+                Shape::NeverAnswers => {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    return;
                 }
             }
             for _ in 0..4 {
@@ -215,6 +249,37 @@ async fn a_slow_local_first_token_is_waited_for_but_a_mid_stream_stall_is_not() 
         // server's 8s silence would.
         if o.replied || o.error.is_none() || o.elapsed > Duration::from_secs(6) {
             failures.push(format!("{provider} mid-stream stall not caught"));
+        }
+        // finish_reason already arrived: a slow [DONE] must not turn a complete
+        // reply into an error.
+        // A tool call as the first chunk is progress like text.
+        for shape in [Shape::FinishThenSlowDone, Shape::ToolCallFirst] {
+            let o = run(provider, shape).await;
+            report.push(format!(
+                "{provider} {shape:?}: replied={} requests={} ms={} error={:?}",
+                o.replied,
+                o.requests,
+                o.elapsed.as_millis(),
+                o.error
+            ));
+            if !(o.replied && o.error.is_none() && o.requests == 1) {
+                failures.push(format!("{provider} {shape:?} complete reply not delivered"));
+            }
+        }
+        // A hung local server is given up on after one first-token window, not
+        // re-sent and waited for again (the window is per turn, not per attempt).
+        let o = run(provider, Shape::NeverAnswers).await;
+        report.push(format!(
+            "{provider} NeverAnswers: replied={} requests={} ms={} error={:?}",
+            o.replied,
+            o.requests,
+            o.elapsed.as_millis(),
+            o.error
+        ));
+        if o.replied || o.error.is_none() || o.requests != 1 || o.elapsed > Duration::from_secs(8) {
+            failures.push(format!(
+                "{provider} hung server re-sent or waited for again"
+            ));
         }
     }
     // A cloud route keeps the plain stall window: a 2s silent prefill fails.

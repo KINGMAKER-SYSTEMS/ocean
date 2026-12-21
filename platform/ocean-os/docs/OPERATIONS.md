@@ -141,7 +141,11 @@ A local route also waits longer for its first token than for later ones: a long
 prompt's prefill or a model loading its weights can outlast the 120s stall
 window (`OCEAN_PROVIDER_STALL_SECS`). Gated local routes allow
 `OCEAN_LOCAL_FIRST_TOKEN_SECS` (default 600) of silence before the first token,
-then the normal stall window between tokens. Cloud routes are unchanged.
+then the normal stall window between tokens. Cloud routes are unchanged. A
+local server that stays silent for the whole first-token window is not sent the
+request again (that would queue a second copy behind the first); the turn fails
+once, and can fail over to `OCEAN_LOCAL_FALLBACK`. A reply that has already
+sent its `finish_reason` is kept even if the closing `[DONE]` comes late.
 
 Add a backup login in either of these ways:
 
