@@ -88,6 +88,7 @@ class Config:
     medium_review_ms: int = 4000
     high_review_ms: int = 30000
     capture_max_width: int = 1280
+    earlier_steps: int = 36             # lines of this task's own earlier steps shown with every look (0: only the last six)
     look_max_width: int = 800           # a look at a picture: the local model's time grows with the pixels it is sent
     speak: bool = False                 # speak step status aloud (captions are always shown)
     speak_done: bool = True             # speak the summary / questions for voice-started tasks

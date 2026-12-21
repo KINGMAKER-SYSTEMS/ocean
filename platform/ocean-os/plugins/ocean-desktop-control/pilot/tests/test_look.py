@@ -235,5 +235,41 @@ class APlaceInAPicture(unittest.TestCase):
         self.assertEqual([x for x in h.input_log() if x["method"] == "click"], [])
 
 
+class EarlierSteps(unittest.TestCase):
+    """The planner sees what the whole task has done, not only its last six steps."""
+
+    def test_older_steps_come_back_short_oldest_first_and_repeats_fold(self):
+        from pilot.observe import earlier_steps
+        recent = ['search "Larkspur" -> 3 files', "key cmd+shift+n -> ok", 'type "Larkspur" -> ok'] + \
+                 ["scroll down -> ok"] * 4 + ["press 3 -> ok"] + ["step %d -> ok" % i for i in range(6)]
+        hidden, lines = earlier_steps(recent, 6, 36)
+        self.assertEqual(hidden, 0)
+        self.assertEqual(lines, ['search "Larkspur" -> 3 files', "key cmd+shift+n -> ok", 'type "Larkspur" -> ok',
+                                 "scroll down -> ok (4 times in a row)", "press 3 -> ok"])
+        self.assertEqual(earlier_steps(recent[-6:], 6, 36), (0, []))           # nothing older than the last six
+        self.assertEqual(earlier_steps(recent, 6, 0), (0, []))                 # turned off
+
+    def test_a_very_long_task_keeps_its_first_steps_and_its_newest(self):
+        from pilot.observe import earlier_steps
+        recent = ["step %d -> ok" % i for i in range(70)]
+        hidden, lines = earlier_steps(recent, 6, 36)
+        self.assertEqual(hidden, 64 - 36)
+        self.assertEqual(len(lines), 37)
+        self.assertEqual(lines[0], "step 0 -> ok")
+        self.assertEqual(lines[8], "(28 steps not shown)")
+        self.assertEqual(lines[-1], "step 63 -> ok")
+        self.assertTrue(all(len(x) <= 140 for x in lines))
+
+    def test_the_look_shows_them_above_the_last_actions(self):
+        from pilot.tests.test_units import el, obs
+        ob = obs([el(1, "AXButton", "OK")])
+        recent = ['search "Larkspur" -> 3 files'] + ["step %d -> ok" % i for i in range(8)]
+        text = ob.to_text(recent, show_apps=False, earlier=36)
+        self.assertIn("Earlier in this task, oldest first", text)
+        self.assertLess(text.index('search "Larkspur" -> 3 files'), text.index("Last actions:"))
+        self.assertNotIn("Earlier in this task", ob.to_text(recent, show_apps=False))        # off unless asked for
+        self.assertNotIn("Earlier in this task", ob.to_text(recent[-6:], show_apps=False, earlier=36))
+
+
 if __name__ == "__main__":
     unittest.main()

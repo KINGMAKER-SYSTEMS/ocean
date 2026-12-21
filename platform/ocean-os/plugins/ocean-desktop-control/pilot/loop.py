@@ -1451,7 +1451,8 @@ class Pilot(object):
                               places=places, menus=self._menu_tops(ob), said=task.said,
                               changes=changes_between(task.prev_items, items_now),
                               kept=_keep_text(task.seen_text, ob),
-                              working=None if task.unread_reply else task.working)
+                              working=None if task.unread_reply else task.working,
+                              earlier=self.cfg.earlier_steps)
         task.prev_items = items_now
         task.last_look = obs_text
         use_vision = ob.image_b64 is not None and self.vision is not None

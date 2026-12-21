@@ -497,6 +497,29 @@ class Frame(object):
         return (int(round(px / (self.w or 1.0) * 1000)), int(round(py / (self.h or 1.0) * 1000)))
 
 
+def earlier_steps(recent: List[str], last: int = 6, max_lines: int = 36, width: int = 110) -> Tuple[int, List[str]]:
+    """What a task did before its last few actions, one short line each, oldest first.
+    The planner was shown only its last six steps: in a long task it made a folder, forgot
+    which files it had found for it, and searched for them seven more times. The same step
+    several times in a row is one line with a count. Over max_lines, the first eight (what
+    the task set up) and the newest are kept, with a line saying how many are not shown.
+    Returns (steps not shown, lines)."""
+    old = recent[:-last] if max_lines > 0 and len(recent) > last else []
+    folded = []  # type: List[List[Any]]
+    for r in old:
+        s = one_line(r, width)
+        if folded and folded[-1][0] == s:
+            folded[-1][1] += 1
+        else:
+            folded.append([s, 1])
+    lines = ["%s%s" % (s, " (%d times in a row)" % n if n > 1 else "") for s, n in folded]
+    if len(lines) <= max_lines:
+        return 0, lines
+    head = min(8, max_lines // 3)
+    hidden = len(lines) - max_lines
+    return hidden, lines[:head] + ["(%d steps not shown)" % hidden] + lines[len(lines) - (max_lines - head):]
+
+
 class Observation(object):
     def __init__(self):
         self.ts = time.time()
@@ -560,7 +583,8 @@ class Observation(object):
     def to_text(self, recent: List[str], show_apps: bool, note: Optional[str] = None,
                 places: Optional[List[str]] = None, menus: Optional[List[str]] = None,
                 said: Optional[List[str]] = None, changes: Optional[List[str]] = None,
-                kept: Optional[List[Tuple[str, str]]] = None, working: Optional[str] = None) -> str:
+                kept: Optional[List[Tuple[str, str]]] = None, working: Optional[str] = None,
+                earlier: int = 0) -> str:
         lines = []
         lines.append("Frontmost app: %s" % (one_line(self.app.get("name"), 100) or "?"))
         if self.behind:
@@ -596,6 +620,11 @@ class Observation(object):
                 lines.append("  [%s]" % one_line(where, 120))
                 lines.extend("    " + one_line(x, 400) for x in re.split("[\n\u21b5]", text) if x.strip())
         if recent:
+            hidden, older = earlier_steps(recent, 6, earlier)
+            if older:
+                lines.append("Earlier in this task, oldest first (you already did these; do not do one again unless "
+                             "the screen shows it did not hold):")
+                lines.extend("  " + x for x in older)
             lines.append("Last actions:")
             lines.extend("  " + one_line(r, 400) for r in recent[-6:])
         if note:
