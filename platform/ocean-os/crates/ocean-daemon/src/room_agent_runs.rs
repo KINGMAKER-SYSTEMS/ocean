@@ -458,6 +458,8 @@ fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::{fake_convene_state, TestEnvRestore, AUTO_CONVENE_ENV_LOCK};
+    use ocean_store::RoomStore as _;
     use serde_json::json;
 
     #[test]
@@ -508,5 +510,112 @@ mod tests {
         );
         assert_eq!(summarize("   "), None);
         assert!(summarize(&"y".repeat(400)).unwrap().chars().count() <= 280);
+    }
+
+    fn start_tracker(tmp: &tempfile::TempDir) -> (AppState, RunTracker) {
+        let state = fake_convene_state(tmp);
+        let key = RoomKey::new("set-state-room");
+        with_rooms(&state, |store| {
+            store
+                .create(key.clone(), "Set State", None, Utc::now())
+                .expect("room fixture");
+        });
+        let tracker = RunTracker::start(
+            state.clone(),
+            key,
+            "agent",
+            AgentSessionId::new_v4(),
+            Uuid::new_v4(),
+            Some(1),
+            Some(1),
+            String::new(),
+        )
+        .expect("durable run");
+        (state, tracker)
+    }
+
+    fn stored_state(state: &AppState, tracker: &RunTracker) -> RoomAgentRunState {
+        with_rooms(state, |store| store.room_agent_run(tracker.run_id()))
+            .unwrap()
+            .expect("stored run")
+            .state
+    }
+
+    #[tokio::test]
+    async fn set_state_moves_a_running_run_and_persists_it() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _restore = TestEnvRestore::capture(&["OCEAN_CONFIG_DIR", "OCEAN_MODEL", "OCEAN_YOLO"]);
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, mut tracker) = start_tracker(&tmp);
+        assert_eq!(stored_state(&state, &tracker), RoomAgentRunState::Queued);
+
+        tracker.set_state(RoomAgentRunState::Thinking);
+        assert_eq!(tracker.run.state, RoomAgentRunState::Thinking);
+        assert_eq!(stored_state(&state, &tracker), RoomAgentRunState::Thinking);
+
+        // Moving to the state it is already in changes nothing.
+        let updated_at = tracker.run.updated_at;
+        tracker.set_state(RoomAgentRunState::Thinking);
+        assert_eq!(tracker.run.updated_at, updated_at);
+        assert_eq!(stored_state(&state, &tracker), RoomAgentRunState::Thinking);
+    }
+
+    #[tokio::test]
+    async fn set_state_keeps_awaiting_permission_while_a_permission_is_pending() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _restore = TestEnvRestore::capture(&["OCEAN_CONFIG_DIR", "OCEAN_MODEL", "OCEAN_YOLO"]);
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, mut tracker) = start_tracker(&tmp);
+        tracker.awaiting_permission("perm-1".into(), "bash", &json!({"command": "ls"}));
+
+        // A delta queued before the wait lands late and must not hide the card.
+        tracker.set_state(RoomAgentRunState::Thinking);
+        tracker.set_state(RoomAgentRunState::RunningTool {
+            label: "late".into(),
+        });
+        assert_eq!(tracker.run.state, RoomAgentRunState::AwaitingPermission);
+        assert!(tracker.run.pending_permission.is_some());
+        assert_eq!(
+            stored_state(&state, &tracker),
+            RoomAgentRunState::AwaitingPermission
+        );
+    }
+
+    #[tokio::test]
+    async fn set_state_is_ignored_once_the_run_is_terminal() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _restore = TestEnvRestore::capture(&["OCEAN_CONFIG_DIR", "OCEAN_MODEL", "OCEAN_YOLO"]);
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, mut done) = start_tracker(&tmp);
+        done.finish_done("all set", None);
+        done.set_state(RoomAgentRunState::Thinking);
+        assert_eq!(done.run.state, RoomAgentRunState::Done);
+        assert_eq!(stored_state(&state, &done), RoomAgentRunState::Done);
+
+        let (state, mut cancelled) = start_tracker(&tmp);
+        cancelled.finish_cancelled();
+        cancelled.set_state(RoomAgentRunState::Thinking);
+        assert_eq!(cancelled.run.state, RoomAgentRunState::Cancelled);
+        assert_eq!(
+            stored_state(&state, &cancelled),
+            RoomAgentRunState::Cancelled
+        );
+    }
+
+    #[tokio::test]
+    async fn set_state_is_ignored_while_the_run_is_parked() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _restore = TestEnvRestore::capture(&["OCEAN_CONFIG_DIR", "OCEAN_MODEL", "OCEAN_YOLO"]);
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, mut tracker) = start_tracker(&tmp);
+        tracker.awaiting_reply("Which colour?", None).unwrap();
+        assert!(tracker.is_parked());
+
+        tracker.set_state(RoomAgentRunState::Thinking);
+        assert_eq!(tracker.run.state, RoomAgentRunState::AwaitingReply);
+        assert_eq!(
+            stored_state(&state, &tracker),
+            RoomAgentRunState::AwaitingReply
+        );
     }
 }
