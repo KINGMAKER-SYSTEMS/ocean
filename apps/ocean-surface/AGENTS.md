@@ -27,10 +27,19 @@ its approval controls on that card. Verify with
 
 ## Room device action projections
 
-`rooms.rs` decodes additive `device_action_grants` lists, defaulting missing
-fields to empty. The native consent bridge forwards eligible package declarations
-without changing authorization intents; `rooms_workspace/agents.rs` labels these
-as eligible (not grants) and displays held grants on binding rows on every host.
+`rooms.rs` decodes additive `grantable_capabilities` and `device_action_grants`
+lists (defaulting missing fields to empty). The native consent bridge forwards
+eligible declarations without changing authorization intents; `agents.rs` labels
+eligible device actions, renders default-off capability grant checkboxes next to
+Activation (deduplicated, disabled with the editability lock, bounded by
+`MAX_CONSENT_GRANTS_DIALOG_CHARS` matching `ocean-tauri`'s `MAX_DIALOG_CAPS_CHARS`),
+and displays held grants on binding rows. `.rooms-workspace__consent` bounds its
+height and column width above `.rooms-workspace__right-list`. Confirming forwards
+checked grants as `roomCapabilityGrants` via `host::room_consent_authorize`; an
+authorize-time `invalid_request` keeps the draft editable, while definitive grant
+refusals (including `github_read_profile_pin_required` and `room_owner_required`
+with `github_read`) stay on the draft with fresh-review retry (unbound Local
+agents expose `Review`, bootstrapping unowned ones first).
 The daemon's committed preview and binding fixtures cover empty and populated
 lists, and the decoder tests also cover responses that omit the field. Run
 `cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui wire_fixtures`;
@@ -501,9 +510,12 @@ Web surface session UI:
   the `/thinking` hints list `THINKING_LEVELS`. A bare `/thinking ` shows the
   choices and never changes the level. Selection resets when the name
   changes, not while arguments are typed.
-- The sessions panel is project-first: prefer daemon-provided `owning_project`,
+- The sessions panel groups chats by project: prefer daemon-provided `owning_project`,
   fall back to exact `workspace_root`/`cwd` matches against the project catalog,
-  and put everything else in an explicit `Other` bucket.
+  and put remaining chats in an explicit `Other` bucket. Append non-chat
+  sections by daemon `session_kind` and `session_group`, collapsed unless
+  active, and count hidden non-chat sessions. Without a kind, only move
+  sessions whose cwd contains the path components `factory/worktrees`.
 - Opening the sessions panel refreshes both the session list and project
   catalog. Project-section render identity includes the visible label so a
   daemon-side project rename cannot leave stale client chrome behind.
@@ -626,7 +638,9 @@ Web surface session UI:
 
 Room clocks, grouping and day separators use the viewer’s local calendar at
 each message instant. Keep the complete wire timestamp in the time element’s
-attributes. Verify with the UI `rooms_workspace::format` and `room_messages` tests.
+attributes. Native `viewer_time` normalizes valid wire offsets to UTC and rejects
+non-wire timestamps. Verify with the UI `rooms_workspace::format` and
+`room_messages` tests.
 
 Design direction for the Rooms workspace (identity rule, transcript vs
 activity, the room details drawer, agent authoring, the S0-S8 slice plan):

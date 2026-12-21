@@ -117,6 +117,57 @@ impl PluginManifest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn tool_decl_conversion_defaults_schema_and_preserves_fields() {
+        let tool = ToolDecl {
+            name: "ping".into(),
+            description: None,
+            input_schema: None,
+        }
+        .into_plugin_tool();
+
+        assert_eq!(tool.name, "ping");
+        assert_eq!(tool.description, None);
+        assert_eq!(tool.input_schema, json!({}));
+
+        let schema = json!({"type": "object", "required": ["message"]});
+        let tool = ToolDecl {
+            name: "echo".into(),
+            description: Some("Echo a message".into()),
+            input_schema: Some(schema.clone()),
+        }
+        .into_plugin_tool();
+
+        assert_eq!(tool.name, "echo");
+        assert_eq!(tool.description.as_deref(), Some("Echo a message"));
+        assert_eq!(tool.input_schema, schema);
+    }
+
+    #[test]
+    fn input_schema_spellings_produce_the_same_plugin_tool() {
+        fn parse_tool(field: &str) -> PluginTool {
+            let src = format!(
+                r#"
+                    name = "p"
+                    version = "0"
+                    entry = "p"
+                    [[tool]]
+                    name = "echo"
+                    description = "Echo a message"
+                    {field} = {{ type = "object" }}
+                "#
+            );
+            PluginManifest::parse(&src)
+                .unwrap()
+                .tools
+                .remove(0)
+                .into_plugin_tool()
+        }
+
+        assert_eq!(parse_tool("inputSchema"), parse_tool("input_schema"));
+    }
 
     #[test]
     fn parses_full_manifest() {
