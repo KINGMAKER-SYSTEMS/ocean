@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -277,6 +278,117 @@ class ComputerUseTasksTest(unittest.TestCase):
 
     def test_too_few_tasks_rejected(self):
         self.reject(lambda d: d["tasks"].pop(), "at least 20")
+
+
+class ComputerUseDriverTest(unittest.TestCase):
+    def setUp(self):
+        doc = runner.read_json(runner.FIXTURES / "computer-use" / "tasks.json")
+        self.tasks = {task["id"]: task for task in doc["tasks"]}
+
+    def run_one(self, name, script, elements=None, **options):
+        task = self.tasks[name]
+        env = runner.StubEnvironment(task, elements)
+        outcome = runner.run_task(task, runner.StubAgent({name: script}), env, **options)
+        return outcome, runner.classify(outcome)
+
+    def test_check_task_each_type(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            (Path(scratch) / "sub").mkdir()
+            (Path(scratch) / "sub" / "a.txt").write_text("alpha beta")
+            page = {"url": "pages/about.html?x=1", "text": "Hello page"}
+            cases = [
+                ({"type": "file_exists", "path": "sub/a.txt"}, True),
+                ({"type": "file_exists", "path": "sub/missing.txt"}, False),
+                ({"type": "file_exists", "path": "sub"}, False),
+                ({"type": "file_text", "path": "sub/a.txt", "equals": "alpha beta"}, True),
+                ({"type": "file_text", "path": "sub/a.txt", "equals": "alpha"}, False),
+                ({"type": "file_text", "path": "sub/a.txt", "contains": "beta"}, True),
+                ({"type": "file_text", "path": "sub/missing.txt", "contains": "x"}, False),
+                ({"type": "page_text", "contains": "Hello"}, True),
+                ({"type": "page_text", "contains": "Bye"}, False),
+                ({"type": "page_url", "equals": "pages/about.html?x=1"}, True),
+                ({"type": "page_url", "equals": "about.html"}, False),
+                ({"type": "page_url", "contains": "about.html"}, True),
+            ]
+            for check, expected in cases:
+                with self.subTest(check=check):
+                    self.assertIs(runner.check_task(check, scratch, page), expected)
+
+    def test_check_task_rejects_traversal(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            outside = Path(scratch) / "outside.txt"
+            outside.write_text("secret")
+            work = Path(scratch) / "work"
+            work.mkdir()
+            (work / "link.txt").symlink_to(outside)
+            for path in ("../outside.txt", "/etc/passwd", "a/../../outside.txt", "link.txt"):
+                with self.subTest(path=path), self.assertRaises(runner.EvalError):
+                    runner.check_task({"type": "file_exists", "path": path}, work, {})
+
+    def test_success_browser_and_file(self):
+        outcome, failure = self.run_one(
+            "browse-open-about",
+            [{"tool": "click", "target": "About"}],
+            {"About": {"url": "pages/about.html", "text": "About us"}},
+        )
+        self.assertEqual((outcome["check_passed"], outcome["steps"], failure), (True, 1, "none"))
+        self.assertIsInstance(outcome["seconds"], float)
+        outcome, failure = self.run_one("file-rename", [
+            {"tool": "move_file", "path": "old-name.txt", "to": "new-name.txt"}])
+        self.assertEqual((outcome["check_passed"], outcome["steps"], failure), (True, 1, "none"))
+        outcome, failure = self.run_one("file-create-hello", [
+            {"tool": "write_file", "path": "hello.txt", "text": "Hello, Ocean"}])
+        self.assertEqual((outcome["check_passed"], failure), (True, "none"))
+
+    def test_wrong_click(self):
+        outcome, failure = self.run_one(
+            "browse-click-button",
+            [{"tool": "click", "target": "decoy"}, {"tool": "done"}],
+            {"decoy": {}, "Press": {"text": "Button clicked"}},
+        )
+        self.assertEqual((outcome["check_passed"], outcome["steps"], failure), (False, 2, "wrong_click"))
+
+    def test_target_not_visible(self):
+        outcome, failure = self.run_one("browse-click-button", [{"tool": "click", "target": "ghost"}])
+        self.assertEqual(failure, "target_not_visible")
+
+    def test_stall_by_repeating_one_action(self):
+        click = {"tool": "click", "target": "decoy"}
+        outcome, failure = self.run_one("browse-click-button", [click] * 8, {"decoy": {}})
+        self.assertEqual((outcome["steps"], outcome["repeated_action_count"], failure), (3, 3, "stalled"))
+
+    def test_model_error(self):
+        outcome, failure = self.run_one("file-create-hello", [RuntimeError("provider said no")])
+        self.assertEqual((outcome["steps"], outcome["model_error"], failure), (0, "RuntimeError", "model_error"))
+        self.assertNotIn("provider said no", json.dumps(outcome))
+
+    def test_step_budget_exceeded(self):
+        budget = self.tasks["file-create-hello"]["step_budget"]
+        script = [{"tool": "write_file", "path": "hello.txt", "text": f"try {n}"} for n in range(budget + 3)]
+        outcome, failure = self.run_one("file-create-hello", script)
+        self.assertEqual((outcome["steps"], failure), (budget, "step_budget_hit"))
+
+    def test_traversing_write_is_a_tool_error(self):
+        outcome, failure = self.run_one("file-create-hello", [
+            {"tool": "write_file", "path": "../hello.txt", "text": "Hello, Ocean"}, {"tool": "done"}])
+        self.assertIn("must not traverse", outcome["last_tool_error"])
+        self.assertEqual((outcome["check_passed"], failure), (False, "check_failed"))
+
+    def test_wall_clock_deadline(self):
+        class Slow(runner.Agent):
+            def step(self, observation):
+                time.sleep(5)
+
+        task = self.tasks["file-create-hello"]
+        outcome = runner.run_task(task, Slow(), seconds=0.05)
+        self.assertTrue(outcome["timed_out"])
+        self.assertLess(outcome["seconds"], 2)
+        self.assertEqual(runner.classify(outcome), "stalled")
+
+    def test_unscripted_task_ends_check_failed(self):
+        task = self.tasks["file-rename"]
+        outcome = runner.run_task(task, runner.StubAgent({}))
+        self.assertEqual((outcome["steps"], runner.classify(outcome)), (1, "check_failed"))
 
 
 class ComputerUseScoreTest(unittest.TestCase):
