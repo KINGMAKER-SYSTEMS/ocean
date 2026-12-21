@@ -2708,6 +2708,83 @@ mod title_tests {
         let reencoded = serde_json::to_string(&parsed_untitled).expect("re-serialize untitled");
         assert!(!reencoded.contains("title_source"));
     }
+
+    fn child_session() -> Session {
+        Session::new_with_route(
+            SessionId::new_v4(),
+            "child-model".into(),
+            "child-provider".into(),
+        )
+    }
+
+    #[test]
+    fn inherit_title_continuation_copies_parent_fields_and_given_route() {
+        let mut parent = session_with(Some("parent title"), "hello");
+        parent.workspace_root = Some("/ws".into());
+        parent.cwd = Some("/ws/sub".into());
+        parent.git_branch = Some("feature".into());
+        parent.git_commit = Some("abc123".into());
+        parent.client_type = Some("tui".into());
+        let id = SessionId::new_v4();
+        let child = Session::new_continuation_with_route(
+            id.clone(),
+            "route-model".into(),
+            "route-provider".into(),
+            &parent,
+        );
+        assert_eq!(child.id, id);
+        assert_eq!(child.model, "route-model");
+        assert_eq!(child.provider, "route-provider");
+        assert_eq!(child.workspace_root.as_deref(), Some("/ws"));
+        assert_eq!(child.cwd.as_deref(), Some("/ws/sub"));
+        assert_eq!(child.git_branch.as_deref(), Some("feature"));
+        assert_eq!(child.git_commit.as_deref(), Some("abc123"));
+        assert_eq!(child.client_type.as_deref(), Some("tui"));
+        assert_eq!(child.title.as_deref(), Some("parent title"));
+    }
+
+    #[test]
+    fn inherit_title_keeps_existing_user_title() {
+        let mut parent = session_with(Some("parent title"), "hello");
+        parent.title_source = Some(TitleSource::Auto);
+        let mut child = child_session();
+        child.set_user_title("mine");
+        child.inherit_title_from(&parent);
+        assert_eq!(child.title.as_deref(), Some("mine"));
+        assert_eq!(child.title_source, Some(TitleSource::User));
+    }
+
+    #[test]
+    fn inherit_title_trims_parent_title_and_keeps_its_source() {
+        let mut parent = session_with(Some("  padded title \n"), "hello");
+        parent.title_source = Some(TitleSource::Auto);
+        let mut child = child_session();
+        child.inherit_title_from(&parent);
+        assert_eq!(child.title.as_deref(), Some("padded title"));
+        assert_eq!(child.title_source, Some(TitleSource::Auto));
+    }
+
+    #[test]
+    fn inherit_title_defaults_missing_parent_source_to_user() {
+        let mut parent = session_with(Some("legacy title"), "hello");
+        parent.title_source = None;
+        let mut child = child_session();
+        child.inherit_title_from(&parent);
+        assert_eq!(child.title.as_deref(), Some("legacy title"));
+        assert_eq!(child.title_source, Some(TitleSource::User));
+    }
+
+    #[test]
+    fn inherit_title_blank_parent_title_derives_from_parent() {
+        let mut parent = session_with(Some("   \t "), "derive from first message");
+        parent.title_source = Some(TitleSource::User);
+        let mut child = child_session();
+        child.inherit_title_from(&parent);
+        let derived = session_display_title(&parent);
+        assert_eq!(derived, "derive from first message");
+        assert_eq!(child.title.as_deref(), Some(derived.as_str()));
+        assert_eq!(child.title_source, Some(TitleSource::Auto));
+    }
 }
 
 /// TASK-50: the persisted user message body carries the fully composed prompt the
