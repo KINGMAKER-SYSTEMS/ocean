@@ -31,6 +31,10 @@
          already holds the image; 5 GiB leaves room for many sessions. -->
     <string>--min-free-gb</string>
     <string>5</string>
+    <!-- Run by the pool when its isolation probe finds a leak; one argv string,
+         shlex-split by pool_service.py. -->
+    <string>--egress-fix-command</string>
+    <string>colima ssh --profile ocean-browsers -- sudo /usr/local/sbin/ocean-pool-egress apply</string>
   </array>
   <key>WorkingDirectory</key>
   <string>__OCEAN_HOME__/.local/share/ocean/browser-pool</string>
@@ -55,6 +59,9 @@
     <key>PATH</key>
     <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
     <!-- Passed by environment, not argv, so the token never shows in ps. -->
+    <!-- colima ssh in the egress fix command must find the installer's profile. -->
+    <key>COLIMA_HOME</key>
+    <string>__COLIMA_HOME__</string>
     <key>OCEAN_BROWSER_POOL_TOKEN</key>
     <string>__POOL_TOKEN__</string>
   </dict>

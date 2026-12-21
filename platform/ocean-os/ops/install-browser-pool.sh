@@ -247,7 +247,7 @@ fi
 LAUNCH_PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 PATH="$LAUNCH_PATH" command -v docker >/dev/null || \
   fail "The docker CLI is required on the LaunchAgent PATH; run brew install docker."
-for file in "${POOL_FILES[@]}"; do
+for file in "${POOL_FILES[@]}" ocean-pool-egress; do
   [[ -f "$REPO/ops/browser-pool/$file" ]] || fail "Missing $REPO/ops/browser-pool/$file."
 done
 
@@ -366,6 +366,64 @@ case "$mount_status" in
   0) fail "The $PROFILE VM still mounts host directories despite --mount none; run --uninstall and check colima." ;;
   *) fail "Cannot read $COLIMA_HOME/_lima/$CONTEXT/lima.yaml to prove the VM has no host mounts." ;;
 esac
+
+# Boxes must not reach Lima's host gateway (192.168.5.2 is the Mac's loopback,
+# where every box's CDP port is forwarded), the tailnet or private ranges.
+# ocean-pool-egress installs that firewall in DOCKER-USER inside the VM. A
+# Colima provision entry (mode `ready`, run on every VM start after dockerd is
+# up) installs and applies it, because iptables state does not survive a VM
+# restart; dockerd itself never touches DOCKER-USER rules. It is applied right
+# now as well, so this run does not wait for a VM restart.
+EGRESS_SRC="$REPO/ops/browser-pool/ocean-pool-egress"
+EGRESS_BIN="/usr/local/sbin/ocean-pool-egress"
+if grep -qx 'OCEAN_POOL_EGRESS' "$EGRESS_SRC"; then
+  fail "$EGRESS_SRC must not contain the heredoc terminator line OCEAN_POOL_EGRESS."
+fi
+PROVISION="sudo mkdir -p /usr/local/sbin
+sudo tee $EGRESS_BIN >/dev/null <<'OCEAN_POOL_EGRESS'
+$(cat "$EGRESS_SRC")
+OCEAN_POOL_EGRESS
+sudo chmod 0755 $EGRESS_BIN
+sudo $EGRESS_BIN apply"
+COLIMA_CONFIG="$COLIMA_HOME/$PROFILE/colima.yaml"
+[[ -f "$COLIMA_CONFIG" ]] || fail "Colima did not write $COLIMA_CONFIG."
+# Replace only our own marked block; refuse provision entries someone else wrote.
+OCEAN_PROVISION="$PROVISION" python3 - "$COLIMA_CONFIG" <<'PY' || fail "Cannot add the egress firewall to $COLIMA_CONFIG."
+import os, sys
+path = sys.argv[1]
+begin = "# ocean-browser-pool: managed provision (begin)"
+end = "# ocean-browser-pool: managed provision (end)"
+block = [begin, "provision:", "  - mode: ready", "    script: |"]
+block += [("      " + line) if line else "" for line in os.environ["OCEAN_PROVISION"].splitlines()]
+block.append(end)
+lines = open(path).read().splitlines()
+if begin in lines and end in lines and lines.index(begin) < lines.index(end):
+    new = lines[:lines.index(begin)] + block + lines[lines.index(end) + 1:]
+else:
+    tops = [i for i, line in enumerate(lines) if line.startswith("provision:")]
+    if not tops:
+        new = lines + block
+    else:
+        i = tops[0]
+        value = lines[i].split("#")[0].strip()
+        following = next((line for line in lines[i + 1:] if line.strip()), "")
+        empty = value in ("provision: null", "provision: []") or (
+            value == "provision:" and not following[:1].isspace() and not following.startswith("-"))
+        if len(tops) != 1 or not empty:
+            print(f"{path} already has provision entries this installer did not write.", file=sys.stderr)
+            sys.exit(3)
+        new = lines[:i] + block + lines[i + 1:]
+if new != lines:
+    tmp = path + ".ocean-tmp"
+    with open(tmp, "w") as handle:
+        handle.write("\n".join(new) + "\n")
+    os.chmod(tmp, os.stat(path).st_mode & 0o777)
+    os.replace(tmp, path)
+PY
+printf '%s\n' "$PROVISION" | colima ssh --profile "$PROFILE" -- sh -s || \
+  fail "Cannot apply the box egress firewall in the $PROFILE VM."
+colima ssh --profile "$PROFILE" -- sudo "$EGRESS_BIN" check || \
+  fail "The box egress firewall in the $PROFILE VM is not in place; boxes could reach the Mac's loopback."
 docker --context "$CONTEXT" build --tag "$IMAGE" "$REPO/ops/browser-pool" || \
   fail "Cannot build $IMAGE in the $CONTEXT docker context."
 
@@ -378,6 +436,7 @@ render_value() {
 RENDER_HOME="$(render_value "$HOME")"
 RENDER_PYTHON="$(render_value "$PYTHON_BIN")"
 RENDER_TOKEN="$(render_value "$TOKEN")"
+RENDER_COLIMA_HOME="$(render_value "$COLIMA_HOME")"
 PLIST_TMP="$(mktemp "$(dirname "$PLIST_DST")/.ocean-browser-pool.XXXXXX")"
 sed -e "s|__OCEAN_HOME__|$RENDER_HOME|g" \
   -e "s|__PYTHON3_BIN__|$RENDER_PYTHON|g" \
@@ -386,6 +445,7 @@ sed -e "s|__OCEAN_HOME__|$RENDER_HOME|g" \
   -e "s|__POOL_GATEWAY_PORT__|$GATEWAY_PORT|g" \
   -e "s|__POOL_ADVERTISE_HOST__|$ADVERTISE|g" \
   -e "s|__POOL_TOKEN__|$RENDER_TOKEN|g" \
+  -e "s|__COLIMA_HOME__|$RENDER_COLIMA_HOME|g" \
   "$REPO/deploy/$LABEL.plist" > "$PLIST_TMP"
 plutil -lint "$PLIST_TMP" >/dev/null || fail "Rendered LaunchAgent is not a valid plist."
 if grep -Eq '__[[:alnum:]_]+__' "$PLIST_TMP"; then

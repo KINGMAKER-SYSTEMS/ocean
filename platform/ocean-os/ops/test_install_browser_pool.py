@@ -18,6 +18,22 @@ import tempfile
 import unittest
 
 SOURCE = Path(__file__).with_name("install-browser-pool.sh")
+EGRESS = Path(__file__).parent / "browser-pool" / "ocean-pool-egress"
+EGRESS_BIN = "/usr/local/sbin/ocean-pool-egress"
+BEGIN = "# ocean-browser-pool: managed provision (begin)"
+END = "# ocean-browser-pool: managed provision (end)"
+# What colima 0.10.3 writes for a new profile around the provision key.
+COLIMA_YAML = """# Number of CPUs to be allocated to the virtual machine.
+cpu: 12
+
+# Custom provision scripts for the virtual machine.
+# Provisioning scripts are executed on startup and therefore needs to be idempotent.
+# Default: []
+provision: null
+
+# Modify ~/.ssh/config automatically to include a SSH config for the virtual machine.
+sshConfig: true
+"""
 LABEL = "dev.risingtides.ocean-browser-pool"
 TOKEN = "f" * 16 + "0123456789abcdef" * 3
 TAILNET = "100.64.0.7"
@@ -88,9 +104,24 @@ if name == "colima":
         (lima / "_disks/colima-ocean-browsers/datadisk").touch()
         mounts = (state.get("start_mounts") or
                   ('mounts: []' if flag("--mount") == "none" else 'mounts:\n    - location: "~"\n      writable: true'))
+        config = pathlib.Path(os.environ["COLIMA_HOME"]) / "ocean-browsers/colima.yaml"
+        if not config.exists() and not state.get("no_colima_yaml"):
+            config.parent.mkdir(parents=True, exist_ok=True)
+            config.write_text(state.get("colima_yaml", os.environ["POOL_COLIMA_YAML"]))
         (lima / "colima-ocean-browsers/lima.yaml").write_text(
             f"vmType: vz\n{mounts}\nmountType: virtiofs\nprovision:\n    - mode: system\n")
         end()
+    if args[:4] == ["ssh", "--profile", "ocean-browsers", "--"]:
+        command = args[4:]
+        if command == ["sh", "-s"]:
+            state.setdefault("provision_runs", []).append(sys.stdin.read())
+            if state.get("egress_apply_failure"):
+                end(1)
+            state["egress_applied"] = True
+            end()
+        if command == ["sudo", "/usr/local/sbin/ocean-pool-egress", "check"]:
+            end(0 if state.get("egress_applied") and not state.get("egress_check_failure") else 1)
+        end(98)
     if args[0] == "stop":
         if vm:
             vm["status"] = "Stopped"
@@ -181,6 +212,7 @@ class BrowserPoolInstaller(unittest.TestCase):
         (self.repo / "deploy").mkdir()
         (self.repo / "ops/browser-pool/pool_service.py").write_text("# fixture service v1\n")
         (self.repo / "ops/browser-pool/gateway.py").write_text("# fixture gateway v1\n")
+        shutil.copyfile(EGRESS, self.repo / "ops/browser-pool/ocean-pool-egress")
         self.script = self.repo / "ops" / SOURCE.name
         self.script.write_text(SOURCE.read_text().replace(
             "$HOME", "$OCEAN_POOL_FIXTURE_HOME").replace(
@@ -207,6 +239,7 @@ class BrowserPoolInstaller(unittest.TestCase):
                         POOL_FIXTURE_ROOT=str(self.root),
                         OCEAN_POOL_FIXTURE_HOME=str(self.home),
                         POOL_COLIMA_HELP=COLIMA_HELP,
+                        POOL_COLIMA_YAML=COLIMA_YAML,
                         OCEAN_BROWSER_POOL_HEALTH_ATTEMPTS="3")
         real_plutil = shutil.which("plutil")
         if real_plutil:
@@ -288,7 +321,9 @@ class BrowserPoolInstaller(unittest.TestCase):
             "--host", TAILNET, "--port", "8765", "--advertise-host", TAILNET,
             "--docker", "docker --context colima-ocean-browsers",
             "--image", "ocean-browser:latest", "--seed-root", str(self.pool / "seeds"),
-            "--gateway-host", TAILNET, "--gateway-port", "8766", "--min-free-gb", "5"])
+            "--gateway-host", TAILNET, "--gateway-port", "8766", "--min-free-gb", "5",
+            "--egress-fix-command",
+            "colima ssh --profile ocean-browsers -- sudo /usr/local/sbin/ocean-pool-egress apply"])
         # pool_service.py shlex-splits --docker; it must stay one argv string.
         docker = plist["ProgramArguments"][plist["ProgramArguments"].index("--docker") + 1]
         self.assertEqual(shlex.split(docker), ["docker", "--context", "colima-ocean-browsers"])
@@ -315,6 +350,7 @@ class BrowserPoolInstaller(unittest.TestCase):
         self.assertEqual(self.token_file.read_text(), f"OCEAN_BROWSER_POOL_TOKEN={token}\n")
         self.assertEqual(self.rendered()["EnvironmentVariables"], {
             "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            "COLIMA_HOME": str(self.home / ".colima"),
             "OCEAN_BROWSER_POOL_TOKEN": token})
         self.assertNotIn(token, " ".join(self.rendered()["ProgramArguments"]))
         self.assertNotIn(token, result.stdout + result.stderr)
@@ -531,6 +567,62 @@ class BrowserPoolInstaller(unittest.TestCase):
                 self.assert_no_staging()
         self.assertEqual(self.state()["bootstraps"], 3)  # first install + one recovery per case
 
+    def provision_block(self):
+        lines = (self.home / ".colima/ocean-browsers/colima.yaml").read_text().splitlines()
+        self.assertEqual((lines.count(BEGIN), lines.count(END)), (1, 1))
+        block = lines[lines.index(BEGIN) + 1:lines.index(END)]
+        self.assertEqual(block[:3], ["provision:", "  - mode: ready", "    script: |"])
+        return "\n".join(line[6:] for line in block[3:])
+
+    def test_egress_firewall_is_provisioned_for_every_vm_start_and_applied_now(self):
+        self.run_script()
+        script = self.provision_block()
+        # The same script runs now (over colima ssh) and on every later VM start.
+        self.assertEqual(self.state()["provision_runs"], [script + "\n"])
+        body = script.split("<<'OCEAN_POOL_EGRESS'\n", 1)[1].split("\nOCEAN_POOL_EGRESS\n", 1)
+        self.assertEqual(body[0] + "\n", EGRESS.read_text())
+        self.assertEqual(body[1], f"sudo chmod 0755 {EGRESS_BIN}\nsudo {EGRESS_BIN} apply")
+        self.assertIn(["ssh", "--profile", "ocean-browsers", "--", "sudo", EGRESS_BIN, "check"],
+                      self.calls("colima", "ssh"))
+        yaml = (self.home / ".colima/ocean-browsers/colima.yaml").read_text()
+        self.assertNotIn("provision: null", yaml)
+        self.assertTrue(yaml.startswith("# Number of CPUs"))
+        self.assertIn("sshConfig: true", yaml)
+        # The firewall is in place before the image build or any box.
+        names = [c[0] + ":" + c[1] for c in self.state()["calls"] if c[0] in ("colima", "docker")]
+        self.assertLess(names.index("colima:ssh"), names.index("docker:--context"))
+
+    def test_egress_provision_reruns_converge_without_duplicates(self):
+        self.run_script()
+        first = (self.home / ".colima/ocean-browsers/colima.yaml").read_bytes()
+        self.run_script()
+        self.assertEqual((self.home / ".colima/ocean-browsers/colima.yaml").read_bytes(), first)
+        self.assertEqual(len(self.state()["provision_runs"]), 2)
+
+    def test_foreign_provision_entries_are_not_overwritten(self):
+        custom = COLIMA_YAML.replace("provision: null", "provision:\n  - mode: system\n    script: echo mine")
+        self.configure(colima_yaml=custom)
+        result = self.run_script(ok=False)
+        self.assertIn("provision entries this installer did not write", result.stderr)
+        self.assertEqual((self.home / ".colima/ocean-browsers/colima.yaml").read_text(), custom)
+        self.assertEqual(self.calls("docker"), [])
+        self.assertFalse(self.plist.exists())
+
+    def test_egress_apply_or_check_failure_stops_before_any_box(self):
+        for state, message in (({"egress_apply_failure": True}, "Cannot apply the box egress firewall"),
+                               ({"egress_check_failure": True}, "egress firewall in the ocean-browsers VM is not in place")):
+            with self.subTest(state=state):
+                self.configure(**state)
+                self.assertIn(message, self.run_script(ok=False).stderr)
+                self.configure(egress_apply_failure=False, egress_check_failure=False)
+        self.assertEqual(self.calls("docker"), [])
+        self.assertEqual(self.calls("launchctl", "bootstrap"), [])
+
+    def test_missing_colima_config_is_refused(self):
+        self.configure(no_colima_yaml=True)
+        self.assertIn("did not write", self.run_script(ok=False).stderr)
+        self.assertEqual(self.calls("docker"), [])
+
     def test_plist_lets_a_full_pool_drain_and_installer_waits_for_it(self):
         self.run_script()
         self.assertEqual(self.rendered()["ExitTimeOut"], 180)
@@ -569,7 +661,7 @@ class BrowserPoolInstaller(unittest.TestCase):
 
     def test_uninstall_purge_deletes_vm_pool_files_and_token(self):
         self.run_script()
-        (self.home / ".colima/ocean-browsers").mkdir(parents=True)
+        self.assertTrue((self.home / ".colima/ocean-browsers/colima.yaml").exists())
         kept = self.plist.parent / ".ocean-browser-pool.backup.KEPT01"
         kept.write_text("token-bearing backup")
         self.run_script("--uninstall", "--purge")
@@ -593,6 +685,137 @@ class BrowserPoolInstaller(unittest.TestCase):
         self.configure(platform="Linux")
         self.assertIn("requires macOS", self.run_script(ok=False).stderr)
         self.assertEqual(self.calls("colima"), [])
+
+
+FAKE_IPTABLES = r'''
+import json, os, pathlib, sys
+path = pathlib.Path(os.environ["EGRESS_FIXTURE_STATE"])
+state = json.loads(path.read_text())
+args = sys.argv[1:]
+assert args[0] == "-w", args
+args = args[1:]
+chains = state["chains"]
+def end(code=0, text=None):
+    path.write_text(json.dumps(state))
+    if text is not None:
+        print(text)
+    sys.exit(code)
+if args[:2] == ["-n", "-L"]:
+    end(0 if args[2] in chains else 1)
+op, chain, rest = args[0], args[1], args[2:]
+if op != "-C" and op != "-S":
+    state["writes"].append(args)
+if chain not in chains and op != "-N":
+    end(1)
+if op == "-N":
+    if chain in chains:
+        end(1)
+    chains[chain] = []
+    end()
+if op == "-F":
+    chains[chain] = []
+    end()
+if op == "-A":
+    chains[chain].append(" ".join(rest))
+    end()
+if op == "-I":
+    assert rest[0] == "1", rest
+    chains[chain].insert(0, " ".join(rest[1:]))
+    end()
+if op == "-C":
+    end(0 if " ".join(rest) in chains[chain] else 1)
+if op == "-S":
+    end(0, "\n".join([f"-N {chain}"] + [f"-A {chain} {rule}" for rule in chains[chain]]))
+end(2)
+'''
+
+FWD_RULES = [
+    "-m conntrack --ctstate ESTABLISHED,RELATED -j RETURN",
+    "-d 192.168.5.3/32 -p udp --dport 53 -j RETURN",
+    "-d 192.168.5.3/32 -p tcp --dport 53 -j RETURN",
+] + [f"-d {net} -j DROP" for net in (
+    "192.168.5.0/24", "100.64.0.0/10", "10.0.0.0/8", "172.16.0.0/12",
+    "192.168.0.0/16", "169.254.0.0/16", "127.0.0.0/8")]
+IN_RULES = ["-m conntrack --ctstate ESTABLISHED,RELATED -j RETURN", "-j DROP"]
+
+
+class EgressFirewall(unittest.TestCase):
+    """ocean-pool-egress against a fake iptables that models chains and rule order."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="pool-egress-")
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        fake = root / "bin/iptables"
+        fake.parent.mkdir()
+        fake.write_text(f"#!{sys.executable}\n" + FAKE_IPTABLES)
+        fake.chmod(0o755)
+        self.state_file = root / "iptables.json"
+        # What dockerd leaves: DOCKER-USER, jumped to first from FORWARD.
+        self.write_state({"INPUT": ["-i lo -j ACCEPT"], "FORWARD": ["-j DOCKER-USER", "-j DOCKER-FORWARD"],
+                          "DOCKER-USER": [], "DOCKER-FORWARD": []})
+        self.env = dict(os.environ, PATH=f"{fake.parent}:/usr/bin:/bin",
+                        EGRESS_FIXTURE_STATE=str(self.state_file))
+
+    def write_state(self, chains):
+        self.state_file.write_text(json.dumps({"chains": chains, "writes": []}))
+
+    def state(self):
+        return json.loads(self.state_file.read_text())
+
+    def run_egress(self, action):
+        return subprocess.run(["sh", str(EGRESS), action], env=self.env,
+                              capture_output=True, text=True)
+
+    def test_apply_installs_ordered_rules_for_pool_bridges_only(self):
+        self.assertEqual(self.run_egress("apply").returncode, 0)
+        chains = self.state()["chains"]
+        self.assertEqual(chains["OCEAN-POOL-FWD"], FWD_RULES)
+        self.assertEqual(chains["OCEAN-POOL-IN"], IN_RULES)
+        self.assertEqual(chains["DOCKER-USER"], ["-i obp+ -j OCEAN-POOL-FWD"])
+        self.assertEqual(chains["INPUT"], ["-i obp+ -j OCEAN-POOL-IN", "-i lo -j ACCEPT"])
+        self.assertEqual(self.run_egress("check").returncode, 0)
+
+    def test_reapply_changes_nothing_and_never_duplicates(self):
+        self.run_egress("apply")
+        before = self.state()["chains"]
+        self.write_state(before)
+        result = self.run_egress("apply")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("already in place", result.stdout)
+        self.assertEqual(self.state()["writes"], [])
+        self.assertEqual(self.state()["chains"], before)
+
+    def test_check_fails_on_drift_and_apply_restores_exact_rules(self):
+        self.run_egress("apply")
+        chains = self.state()["chains"]
+        drifts = {
+            "missing drop": dict(chains, **{"OCEAN-POOL-FWD": FWD_RULES[:3] + FWD_RULES[4:]}),
+            "extra accept": dict(chains, **{"OCEAN-POOL-FWD": ["-j ACCEPT"] + FWD_RULES}),
+            "input open": dict(chains, **{"OCEAN-POOL-IN": IN_RULES[:1]}),
+            "jump lost": dict(chains, **{"DOCKER-USER": []}),
+            "input jump lost": dict(chains, **{"INPUT": ["-i lo -j ACCEPT"]}),
+        }
+        for name, drifted in drifts.items():
+            with self.subTest(name):
+                self.write_state(drifted)
+                self.assertEqual(self.run_egress("check").returncode, 1)
+                self.assertEqual(self.run_egress("apply").returncode, 0)
+                self.assertEqual(self.state()["chains"], chains)
+
+    def test_without_docker_user_both_fail_loudly(self):
+        for chains in ({"INPUT": [], "FORWARD": []},
+                       {"INPUT": [], "FORWARD": [], "DOCKER-USER": []}):
+            with self.subTest(chains=chains):
+                self.write_state(chains)
+                self.assertEqual(self.run_egress("check").returncode, 1)
+                result = self.run_egress("apply")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("iptables backend", result.stderr)
+
+    def test_unknown_action_is_a_usage_error(self):
+        self.assertEqual(self.run_egress("flush").returncode, 64)
+        self.assertEqual(self.state()["writes"], [])
 
 
 if __name__ == "__main__":

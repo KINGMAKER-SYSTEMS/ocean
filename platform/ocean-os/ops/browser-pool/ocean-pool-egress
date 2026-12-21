@@ -1,0 +1,97 @@
+#!/bin/sh
+# Egress firewall for browser pool boxes, run as root inside the ocean-browsers
+# Colima VM. ops/install-browser-pool.sh installs it at
+# /usr/local/sbin/ocean-pool-egress and runs `apply` from a Colima provision
+# entry on every VM start; the pool service runs `apply` again when its
+# isolation probe finds a leak.
+#
+#   apply  install the rules; a no-op when `check` already passes
+#   check  exit 0 only when every rule below is in place
+#
+# Pool bridges are named obp-<11 hex> on 10.213.0.0/16 (pool_service.py).
+# Boxes keep internet egress and DNS through Lima's resolver at 192.168.5.3,
+# but cannot reach Lima's host gateway (192.168.5.2 is the Mac's loopback, where
+# every box's CDP port is forwarded), the tailnet, private ranges, link-local,
+# or any service of the VM itself. Docker never deletes or modifies rules in
+# DOCKER-USER, so they survive dockerd restarts; iptables state is lost on a VM
+# restart, which is why the provision entry re-applies them.
+set -eu
+
+BRIDGES='obp+'
+FWD=OCEAN-POOL-FWD
+IN=OCEAN-POOL-IN
+DNS=192.168.5.3/32
+BLOCKED='192.168.5.0/24 100.64.0.0/10 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 127.0.0.0/8'
+
+ipt() { iptables -w "$@"; }
+
+# Rules of the chain DOCKER-USER sends pool bridge traffic to, one per line, in order.
+fwd_rules() {
+  echo "-m conntrack --ctstate ESTABLISHED,RELATED -j RETURN"
+  echo "-d $DNS -p udp --dport 53 -j RETURN"
+  echo "-d $DNS -p tcp --dport 53 -j RETURN"
+  for net in $BLOCKED; do echo "-d $net -j DROP"; done
+}
+
+# Rules of the chain INPUT sends pool bridge traffic to: replies only, nothing new.
+in_rules() {
+  echo "-m conntrack --ctstate ESTABLISHED,RELATED -j RETURN"
+  echo "-j DROP"
+}
+
+has_chain() { ipt -n -L "$1" >/dev/null 2>&1; }
+
+# Every expected rule is present and nothing else is in the chain.
+chain_matches() {
+  chain="$1" rules="$2"
+  has_chain "$chain" || return 1
+  [ "$(ipt -S "$chain" | grep -c '^-A ')" -eq "$("$rules" | wc -l)" ] || return 1
+  "$rules" | while read -r rule; do
+    # shellcheck disable=SC2086 # each rule is a list of iptables arguments
+    ipt -C "$chain" $rule 2>/dev/null || exit 1
+  done
+}
+
+check() {
+  if ! has_chain DOCKER-USER || ! ipt -C FORWARD -j DOCKER-USER 2>/dev/null; then
+    echo "ocean-pool-egress: FORWARD does not pass through DOCKER-USER; is dockerd up with the iptables backend?" >&2
+    return 1
+  fi
+  if ! ipt -C DOCKER-USER -i "$BRIDGES" -j "$FWD" 2>/dev/null || ! chain_matches "$FWD" fwd_rules; then
+    echo "ocean-pool-egress: forward rules for pool bridges are missing or changed." >&2
+    return 1
+  fi
+  if ! ipt -C INPUT -i "$BRIDGES" -j "$IN" 2>/dev/null || ! chain_matches "$IN" in_rules; then
+    echo "ocean-pool-egress: input rules for pool bridges are missing or changed." >&2
+    return 1
+  fi
+}
+
+apply() {
+  if check 2>/dev/null; then
+    echo "ocean-pool-egress: rules already in place."
+    return 0
+  fi
+  if ! has_chain DOCKER-USER; then
+    echo "ocean-pool-egress: no DOCKER-USER chain; is dockerd up with the iptables backend?" >&2
+    return 1
+  fi
+  for chain in "$FWD" "$IN"; do
+    has_chain "$chain" || ipt -N "$chain"
+    ipt -F "$chain"
+  done
+  # shellcheck disable=SC2086 # each rule is a list of iptables arguments
+  fwd_rules | while read -r rule; do ipt -A "$FWD" $rule; done
+  # shellcheck disable=SC2086
+  in_rules | while read -r rule; do ipt -A "$IN" $rule; done
+  ipt -C DOCKER-USER -i "$BRIDGES" -j "$FWD" 2>/dev/null || ipt -I DOCKER-USER 1 -i "$BRIDGES" -j "$FWD"
+  ipt -C INPUT -i "$BRIDGES" -j "$IN" 2>/dev/null || ipt -I INPUT 1 -i "$BRIDGES" -j "$IN"
+  check
+  echo "ocean-pool-egress: rules applied."
+}
+
+case "${1:-}" in
+  apply) apply ;;
+  check) check ;;
+  *) echo "usage: ocean-pool-egress apply|check" >&2; exit 64 ;;
+esac
