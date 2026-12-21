@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -807,6 +808,7 @@ class PoolHTTPTests(PoolServiceTests):
             ("POST", "/sessions", {"session_id": "beta"}),
             ("DELETE", "/sessions/alpha", None),
             ("POST", "/sessions/alpha/renew", None),
+            ("GET", "/sessions", None),
             ("GET", "/nowhere", None),
         ]
         for method, path, body in endpoints:
@@ -823,15 +825,22 @@ class PoolHTTPTests(PoolServiceTests):
     def test_lease_lifecycle(self):
         response, reply = self.call("POST", "/sessions", {"session_id": "alpha", "headful": True})
         self.assertEqual(response.status, 201)
+        lease = self.pool.lease("alpha")
         self.assertEqual(reply, {
-            "cdp_ws_url": "ws://127.0.0.1:40001",
-            "vnc_url": "http://127.0.0.1:50001/vnc.html",
+            "cdp_ws_url": "ws://127.0.0.1:40001/devtools/browser/fake-alpha",
+            "vnc_url": f"http://127.0.0.1:50001/vnc.html#autoconnect=1&view_only=0&password={lease.vnc_password}",
+            "vnc_view_url": f"http://127.0.0.1:50001/vnc.html#autoconnect=1&view_only=1&password={lease.view_password}",
             "expires_at": pool.format_utc(NOW + pool.DEFAULT_TTL_SECONDS),
         })
         self.assertEqual(self.runtime.created, [("alpha", True, None)])
         self.now += 100
         response, reply = self.call("POST", "/sessions/alpha/renew")
-        self.assertEqual((response.status, reply["expires_at"]), (200, pool.format_utc(NOW + 100 + pool.DEFAULT_TTL_SECONDS)))
+        self.assertEqual(response.status, 200)
+        self.assertEqual(reply, self.pool.session_document(lease, "127.0.0.1"))
+        self.assertEqual(reply["expires_at"], pool.format_utc(NOW + 100 + pool.DEFAULT_TTL_SECONDS))
+        response, reply = self.call("GET", "/sessions")
+        self.assertEqual((response.status, reply), (200, self.pool.list_sessions("127.0.0.1")))
+        self.assertEqual([(s["session_id"], s["headful"]) for s in reply["sessions"]], [("alpha", True)])
         response, reply = self.call("GET", "/health")
         self.assertEqual((response.status, reply), (200, self.pool.health()))
         self.assertEqual(reply["sessions"], 1)
@@ -848,7 +857,7 @@ class PoolHTTPTests(PoolServiceTests):
         seed = str(self.seed_root / "default")
         response, reply = self.call("POST", "/sessions", {"session_id": "alpha", "seed_profile": seed})
         self.assertEqual(response.status, 201)
-        self.assertEqual(reply["cdp_ws_url"], "ws://[::1]:40001")
+        self.assertEqual(reply["cdp_ws_url"], "ws://[::1]:40001/devtools/browser/fake-alpha")
         self.assertEqual(self.runtime.created, [("alpha", False, seed)])
 
     def test_bad_requests_never_reach_the_runtime(self):
@@ -899,9 +908,9 @@ class PoolHTTPTests(PoolServiceTests):
             with self.subTest(method=method, path=path):
                 response, reply = self.call(method, path)
                 self.assertEqual((response.status, reply["error"]), (404, "not_found"))
-        for method, path, allowed in (("POST", "/health", "GET"), ("GET", "/sessions", "POST"),
+        for method, path, allowed in (("POST", "/health", "GET"), ("PUT", "/sessions", "GET, POST"),
                                       ("PUT", "/sessions/alpha", "DELETE"), ("GET", "/sessions/alpha/renew", "POST"),
-                                      ("PATCH", "/health", "GET"), ("OPTIONS", "/sessions", "POST")):
+                                      ("PATCH", "/health", "GET"), ("OPTIONS", "/sessions", "GET, POST")):
             with self.subTest(method=method, path=path):
                 response, reply = self.call(method, path)
                 self.assertEqual((response.status, reply["error"]), (405, "method_not_allowed"))
@@ -912,6 +921,19 @@ class PoolHTTPTests(PoolServiceTests):
 
     def test_query_string_is_ignored(self):
         self.assertEqual(self.call("GET", "/health?verbose=1")[0].status, 200)
+
+    def test_list_sessions_over_http_and_gateway_links(self):
+        response, reply = self.call("GET", "/sessions")
+        self.assertEqual((response.status, reply), (200, {"sessions": []}))
+        self.call("POST", "/sessions", {"session_id": "alpha"})
+        self.pool.gateway_port = 8766
+        response, reply = self.call("GET", "/sessions")
+        lease = self.pool.lease("alpha")
+        self.assertEqual(reply["sessions"][0]["vnc_view_url"].split("#")[0],
+                         f"http://127.0.0.1:8766/b/alpha/{lease.vnc_cap}/vnc/vnc.html")
+        response, reply = self.call("POST", "/sessions/alpha/renew")
+        self.assertEqual(reply["cdp_ws_url"],
+                         f"ws://127.0.0.1:8766/b/alpha/{lease.cdp_cap}/cdp/devtools/browser/fake-alpha")
 
     def test_keep_alive_stays_in_sync_across_requests(self):
         self.call("GET", "/health")
@@ -974,13 +996,21 @@ class EntryPointTests(PoolServiceTests):
         server = pool.PoolHTTPServer(("0.0.0.0", 0), self.pool, log_requests=False)
         self.addCleanup(server.server_close)
         self.assertEqual(server.advertise_host, "127.0.0.1")
-        server = pool.PoolHTTPServer(("127.0.0.1", 0), self.pool, "pool.internal", log_requests=False)
+        server = pool.PoolHTTPServer(("127.0.0.1", 0), self.pool, "100.64.0.7", log_requests=False)
         self.addCleanup(server.server_close)
-        self.assertEqual(server.advertise_host, "pool.internal")
+        self.assertEqual(server.advertise_host, "100.64.0.7")
+
+    def test_a_hostname_advertise_host_is_refused_before_binding(self):
+        with patch.object(pool.ThreadingHTTPServer, "__init__") as bind, self.assertRaises(pool.PoolError) as caught:
+            pool.PoolHTTPServer(("127.0.0.1", 0), self.pool, "pool.internal", log_requests=False)
+        self.assertEqual(caught.exception.code, "invalid_advertise_host")
+        bind.assert_not_called()
 
     def test_sweep_expires_idle_leases_and_survives_failures(self):
         calls = []
         stop = threading.Event()
+
+        reconciles = []
 
         class Service:
             def expire_idle(self):
@@ -991,9 +1021,35 @@ class EntryPointTests(PoolServiceTests):
                     stop.set()
                 return 0
 
+            def reconcile(self):
+                reconciles.append(1)
+                if len(reconciles) == 1:
+                    raise RuntimeError("boom")
+                return 0
+
         with patch.object(pool, "_log"):
             pool._sweep(Service(), stop, 0.001)
         self.assertEqual(len(calls), 3)
+        self.assertEqual(len(reconciles), 3)
+
+    def test_sweep_reaps_a_dead_box_and_frees_its_slot(self):
+        self.pool.acquire("alpha")
+        self.pool.acquire("beta")
+        self.runtime.dead.add("alpha")
+        stop = threading.Event()
+        original = self.pool.reconcile
+
+        def reconcile_once():
+            try:
+                return original()
+            finally:
+                stop.set()
+
+        with patch.object(self.pool, "reconcile", side_effect=reconcile_once), patch.object(pool, "_log"):
+            pool._sweep(self.pool, stop, 0.001)
+        self.assertIsNone(self.pool.lease("alpha"))
+        self.assertEqual(self.runtime.removed, ["alpha"])
+        self.pool.acquire("gamma")  # max_sessions is 2
 
     def test_serve_drains_the_pool_on_sigint(self):
         self.pool.acquire("alpha")
@@ -1008,8 +1064,13 @@ class EntryPointTests(PoolServiceTests):
             os.kill(os.getpid(), signal.SIGINT)
 
         threading.Thread(target=interrupt, daemon=True).start()
+        import gateway as gateway_module
+        gateway = gateway_module.start_gateway(self.pool, "127.0.0.1", 0)
         with patch.object(pool, "_log"):
-            self.assertEqual(pool.serve(server, sweep_seconds=3600), 0)
+            self.assertEqual(pool.serve(server, sweep_seconds=3600, gateway=gateway), 0)
+        self.assertTrue(gateway.closing)
+        with self.assertRaises(OSError):
+            socket.create_connection(("127.0.0.1", gateway.server_address[1]), timeout=1).close()
         self.assertEqual(self.runtime.removed, ["alpha"])
         self.assertEqual(self.pool.health()["status"], "draining")
         self.assertIs(signal.getsignal(signal.SIGINT), before)
@@ -1017,17 +1078,23 @@ class EntryPointTests(PoolServiceTests):
     def run_main(self, argv, env=None):
         captured = {}
 
-        def fake_serve(server, sweep_seconds=60):
+        def fake_serve(server, sweep_seconds=60, gateway=None):
             captured["server"] = server
+            captured["gateway"] = gateway
+            if gateway is not None:
+                gateway.shutdown()
+                gateway.server_close()
             server.server_close()
             return 0
 
-        environ = {"OCEAN_BROWSER_POOL_TOKEN": TOKEN, "OCEAN_BROWSER_POOL_SEED_ROOT": str(self.seed_root)}
+        environ = {"OCEAN_BROWSER_POOL_TOKEN": TOKEN, "OCEAN_BROWSER_POOL_SEED_ROOT": str(self.seed_root),
+                   "OCEAN_BROWSER_POOL_GATEWAY_PORT": "0"}
         environ.update(env or {})
         with patch.dict(os.environ, environ, clear=True), \
                 patch.object(pool, "DockerRuntime", return_value=self.runtime) as runtime_cls, \
                 patch.object(pool, "serve", side_effect=fake_serve), patch.object(pool, "_log"):
             status = pool.main(argv)
+        self.captured_gateway = captured.get("gateway")
         return status, captured.get("server"), runtime_cls
 
     def test_main_binds_reconciles_and_serves(self):
@@ -1047,14 +1114,44 @@ class EntryPointTests(PoolServiceTests):
                 patch.object(pool.PoolHTTPServer, "__init__", track):
             status, server, runtime_cls = self.run_main(
                 ["--port", "0", "--docker", "docker --context colima", "--max-sessions", "3", "--image", "img:1"],
-                {"AGENTSWORLD_JOB": "job-7", "OCEAN_BROWSER_POOL_ADVERTISE_HOST": "pool.lan"},
+                {"AGENTSWORLD_JOB": "job-7", "OCEAN_BROWSER_POOL_ADVERTISE_HOST": "127.0.0.1"},
             )
         self.assertEqual(status, 0)
         self.assertEqual(bound, [[True]], "the socket must be bound before Docker is touched")
         self.assertEqual(self.runtime.removed, ["orphan"])
         runtime_cls.assert_called_once_with(["docker", "--context", "colima"], image="img:1", job="job-7")
-        self.assertEqual((server.service.max_sessions, server.advertise_host), (3, "pool.lan"))
+        self.assertEqual((server.service.max_sessions, server.advertise_host), (3, "127.0.0.1"))
         self.assertEqual(server.server_address[0], "127.0.0.1")
+        gateway = self.captured_gateway
+        self.assertEqual(gateway.server_address[0], "127.0.0.1")
+        self.assertEqual(server.service.gateway_port, gateway.server_address[1])
+
+    def test_main_without_a_gateway_keeps_direct_links(self):
+        status, server, _ = self.run_main(["--port", "0", "--no-gateway"])
+        self.assertEqual(status, 0)
+        self.assertIsNone(self.captured_gateway)
+        self.assertIsNone(server.service.gateway_port)
+
+    def test_main_refuses_a_hostname_advertise_or_gateway_host(self):
+        for argv in (["--port", "0", "--advertise-host", "pool.lan"], ["--port", "0", "--gateway-host", "pool.lan"]):
+            with self.subTest(argv=argv), patch("sys.stderr"), self.assertRaises(SystemExit) as caught:
+                self.run_main(argv)
+            self.assertEqual(caught.exception.code, 2)
+        self.assertEqual(self.runtime.created, [])
+
+    def test_main_exits_1_and_closes_the_gateway_when_the_runtime_is_unreachable(self):
+        closed = []
+        import gateway as gateway_module
+        real_close = gateway_module.GatewayServer.server_close
+
+        def track(server):
+            closed.append(server.server_address[1])
+            real_close(server)
+
+        with patch.object(self.runtime, "list_containers", side_effect=pool.RuntimeUnavailable()), \
+                patch.object(gateway_module.GatewayServer, "server_close", track):
+            status, server, _ = self.run_main(["--port", "0"])
+        self.assertEqual((status, server, len(closed)), (1, None, 1))
 
     def test_main_exits_1_when_the_runtime_is_unreachable(self):
         with patch.object(self.runtime, "list_containers", side_effect=pool.RuntimeUnavailable()):

@@ -74,6 +74,7 @@ DEFAULT_READY_SECONDS = 90.0
 # HTTP layer defaults.
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
+DEFAULT_GATEWAY_PORT = 8766  # gateway.py's default; kept here so main() needs no import to parse flags
 MAX_BODY_BYTES = 64 * 1024
 REQUEST_TIMEOUT_SECONDS = 30
 
@@ -922,8 +923,12 @@ class PoolHandler(BaseHTTPRequestHandler):
                 self.allow(method, "GET")
                 self.send_json(200, service.health())
             elif parts == ["sessions"]:
-                self.allow(method, "POST")
-                self.create_session(service, body)
+                if method == "GET":
+                    self.send_json(200, service.list_sessions(self.server.advertise_host))
+                elif method == "POST":
+                    self.create_session(service, body)
+                else:
+                    raise MethodNotAllowed("GET, POST")
             elif len(parts) == 2 and parts[0] == "sessions":
                 self.allow(method, "DELETE")
                 service.release(require_session_id(parts[1]))
@@ -931,7 +936,7 @@ class PoolHandler(BaseHTTPRequestHandler):
             elif len(parts) == 3 and parts[0] == "sessions" and parts[2] == "renew":
                 self.allow(method, "POST")
                 lease = service.renew(require_session_id(parts[1]))
-                self.send_json(200, {"session_id": lease.session_id, "expires_at": format_utc(lease.expires_at)})
+                self.send_json(200, service.session_document(lease, self.server.advertise_host))
             else:
                 raise PoolError(404, "not_found", "no such endpoint")
         except PoolError as exc:
@@ -962,16 +967,15 @@ class PoolHandler(BaseHTTPRequestHandler):
         if not isinstance(headful, bool):
             raise PoolError(400, "invalid_headful", "headful must be a boolean")
         lease = service.acquire(session_id, request.get("seed_profile"), headful)
-        host = _url_host(self.server.advertise_host)
-        self.send_json(201, {
-            "cdp_ws_url": f"ws://{host}:{lease.container.cdp_port}",
-            "vnc_url": f"http://{host}:{lease.container.vnc_port}/vnc.html",
-            "expires_at": format_utc(lease.expires_at),
-        })
+        self.send_json(201, service.session_document(lease, self.server.advertise_host))
 
 
 class PoolHTTPServer(ThreadingHTTPServer):
-    """Binds ``address`` to ``service``; URLs in lease replies name ``advertise_host``."""
+    """Binds ``address`` to ``service``; URLs in lease replies name ``advertise_host``.
+
+    ``advertise_host`` must be an IP address or ``localhost`` (Chromium
+    DevTools refuses DNS names); anything else raises PoolError before binding.
+    """
 
     daemon_threads = True
 
@@ -981,7 +985,8 @@ class PoolHTTPServer(ThreadingHTTPServer):
         host = address[0]
         if ":" in host:
             self.address_family = socket.AF_INET6
-        self.advertise_host = advertise_host or (host if host not in ("", "0.0.0.0", "::") else DEFAULT_HOST)
+        self.advertise_host = require_advertise_host(
+            advertise_host or (host if host not in ("", "0.0.0.0", "::") else DEFAULT_HOST))
         super().__init__(address, PoolHandler)
 
 
@@ -990,18 +995,23 @@ def _log(message):
 
 
 def _sweep(service, stop, interval):
-    """Expire idle leases every ``interval`` seconds until ``stop`` is set; never dies on a failure."""
+    """Every ``interval`` seconds until ``stop`` is set: expire idle leases, then reconcile; never dies on a failure.
+
+    ``reconcile`` removes orphans and ends leases whose box exited or
+    vanished, and retries anything an earlier removal left behind.
+    """
     while not stop.wait(interval):
-        try:
-            service.expire_idle()
-        except PoolError as exc:
-            _log(f"idle sweep failed: {exc.message}")
-        except Exception:  # noqa: BLE001 - keep sweeping
-            _log("idle sweep failed")
+        for step in (service.expire_idle, service.reconcile):
+            try:
+                step()
+            except PoolError as exc:
+                _log(f"{step.__name__} failed, retrying next sweep: {exc.message}")
+            except Exception:  # noqa: BLE001 - keep sweeping
+                _log(f"{step.__name__} failed, retrying next sweep")
 
 
-def serve(server, sweep_seconds=60):
-    """Serve until SIGINT or SIGTERM, then stop the sweeper and drain the pool; returns an exit code."""
+def serve(server, sweep_seconds=60, gateway=None):
+    """Serve until SIGINT or SIGTERM, then stop the sweeper and gateway and drain the pool; returns an exit code."""
     stop = threading.Event()
     sweeper = threading.Thread(target=_sweep, args=(server.service, stop, sweep_seconds), daemon=True)
 
@@ -1017,6 +1027,9 @@ def serve(server, sweep_seconds=60):
     finally:
         stop.set()
         sweeper.join()
+        if gateway is not None:
+            gateway.shutdown()
+            gateway.server_close()
         try:
             server.service.drain()
         except PoolError as exc:
@@ -1043,6 +1056,13 @@ def main(argv=None):
     parser.add_argument("--seed-root", default=env.get("OCEAN_BROWSER_POOL_SEED_ROOT",
                                                        str(Path.home() / ".ocean" / "browser-pool" / "seeds")))
     parser.add_argument("--job-label", default=env.get("AGENTSWORLD_JOB") or DEFAULT_JOB)
+    parser.add_argument("--gateway-host", default=env.get("OCEAN_BROWSER_POOL_GATEWAY_HOST"),
+                        help="session gateway bind address (default: the advertise host)")
+    parser.add_argument("--gateway-port", type=int,
+                        default=env.get("OCEAN_BROWSER_POOL_GATEWAY_PORT", str(DEFAULT_GATEWAY_PORT)),
+                        help=f"session gateway port (default {DEFAULT_GATEWAY_PORT}; 0 picks a free port)")
+    parser.add_argument("--no-gateway", action="store_true",
+                        help="no session gateway: lease links point at the pool host's loopback ports")
     args = parser.parse_args(argv)
     try:
         token = require_token(args.token)
@@ -1057,18 +1077,39 @@ def main(argv=None):
                           ttl_seconds=args.ttl_seconds, min_free_gb=args.min_free_gb)
     try:
         server = PoolHTTPServer((args.host, args.port), service, args.advertise_host)
+    except PoolError as exc:
+        parser.error(f"--advertise-host / OCEAN_BROWSER_POOL_ADVERTISE_HOST: {exc.message}")
     except OSError as exc:
         _log(f"cannot bind {args.host}:{args.port}: {exc.strerror or exc}")
         return 1
+    gateway = None
+    if not args.no_gateway:
+        gateway_host = args.gateway_host or server.advertise_host
+        # gateway.py imports this module by name; when run as a script make that the same module.
+        sys.modules.setdefault("pool_service", sys.modules[__name__])
+        from gateway import start_gateway
+        try:
+            gateway = start_gateway(service, require_advertise_host(gateway_host), args.gateway_port)
+        except PoolError as exc:
+            server.server_close()
+            parser.error(f"--gateway-host / OCEAN_BROWSER_POOL_GATEWAY_HOST: {exc.message}")
+        except OSError as exc:
+            _log(f"cannot bind the gateway on {gateway_host}:{args.gateway_port}: {exc.strerror or exc}")
+            server.server_close()
+            return 1
     try:
         removed = service.reconcile()
     except PoolError as exc:
         _log(f"runtime unreachable: {exc.message}")
+        if gateway is not None:
+            gateway.shutdown()
+            gateway.server_close()
         server.server_close()
         return 1
     host, port = server.server_address[:2]
-    _log(f"listening on {_url_host(host)}:{port} (removed {removed} orphaned containers)")
-    return serve(server)
+    via = f"; gateway on {_url_host(gateway.server_address[0])}:{gateway.server_address[1]}" if gateway else ""
+    _log(f"listening on {_url_host(host)}:{port}{via} (removed {removed} orphaned containers)")
+    return serve(server, gateway=gateway)
 
 
 if __name__ == "__main__":
