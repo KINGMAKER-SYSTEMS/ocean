@@ -89,6 +89,14 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   credential and stores a valid optional label as a backup account. ChatGPT
   plan OAuth does not accept backup labels; reject invalid requests before
   starting the browser flow.
+- While a turn runs, Enter steers it through `POST /v1/agent/sessions/{id}/steer`
+  and Alt+Enter or Tab queues a follow-up. An accepted steer adds a pending
+  `↳ steering: <text>` line keyed by the daemon's `steer_id`. When steering is
+  unavailable (older daemon, no open turn, full inbox, transport failure) the
+  text joins the follow-up queue, or runs at once if the turn already ended. A
+  refused or oversized steer goes back to the composer. Results for a session
+  or binding generation the view no longer holds are dropped. Verify with
+  `cargo test --locked -p ocean-tui steer`.
 - Text Ocean writes into the transcript itself (`/help`, `/beam`, an
   unknown-command hint, a send-failure notice) is `Turn::Notice`. It renders
   like assistant text but is not a model reply: `/copy` skips it and streamed
@@ -242,11 +250,11 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   `⟠` graph, `⊟` terminal,
   `◨` files; toggle semantics via `App::press`, hit rects filled by
   `draw_status` using DISPLAY width, never `chars().count()`), then the status
-  segments from `shell/status.rs`: model · branch · health · error · activity
-  · processed tokens/rate. Layout order and survival are SEPARATE: on overflow,
-  segments drop by rank (processed tokens/rate, then activity, then branch;
-  health/error outlive extras; the
-  model never drops). Do not resurrect key legends, counters, or branding.
+  segments from `shell/status.rs`: model · branch · health · error · recording ·
+  activity · processed tokens/rate. Layout order and survival are SEPARATE: on
+  overflow, segments drop by rank (processed tokens/rate, then activity, then
+  branch; health/error/recording outlive extras; the model never drops). Do not
+  resurrect key legends, counters, or branding.
 - Mouse text selection is pane-scoped (2026-07-11, owner-directed): Down arms
   only inside a content pane (sessions/tree/center/terminal — never title,
   status, breadcrumb, or splitters); the drag head clamps into that pane; the
@@ -416,7 +424,15 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   across first-session binding and replay-reset id invalidation, and fires once
   the id becomes authoritative. Keep `busy` set until
   `TurnFinished`; cancelled turns render a quiet interrupted marker, never a
-  failed-turn notice. Overlays and dictation retain first claim on `Esc`.
+  failed-turn notice. `Ctrl+Enter` or `Esc` with composer text arms an
+  interrupt-and-send: App retains the replacement prompt until the active turn
+  settles via a terminal event, finish-before-ACK acceptance, definite send
+  rejection, or an authoritative idle sync. It then submits through
+  `begin_interrupt_send_submission`, recording the interrupted/sent marker
+  without draining the visible FIFO. First-session binding re-fences pre-ACK
+  intent; plain interrupt, `/new`, session switches, and nonterminal cancel
+  failures discard the replacement. Overlays and dictation retain first claim
+  on `Esc`. Verify: `cargo test --locked -p ocean-tui shell::app`.
   Detached scrollback keeps
   its viewport anchored when live content grows. `/compact` is an idle, bound-session action over the daemon-owned
   atomic compaction route. Replace chat only from the response's bounded public
@@ -456,8 +472,10 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   audio when the cap is hit and rejecting too-short/empty/near-silent captures
   with `"didn't catch that"`); other
   platforms fail visibly without audio build dependencies. The live RMS history
-  replaces the prompt box with a btop-style meter, while the draft/cursor remain
-  untouched. `/v1/voice/stt` returns one final transcript, so word-by-word paint
+  replaces the prompt box with a btop-style meter while the footer shows a
+  compact `REC M:SS` timer and level bar (switching to amber with a countdown
+  within 10s of the capture cap in both the composer meter and footer), while
+  the draft/cursor remain untouched. `/v1/voice/stt` returns one final transcript, so word-by-word paint
   is a generation-tagged insertion animation, not invented interim STT; Esc,
   quit, late results, and dropped handles cancel safely, and dictation never
   auto-submits.
@@ -586,6 +604,14 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   history load, and new-session reset must not leak pinned state. Treat every
   component prop as agent-controlled terminal text: sanitize controls, measure
   Unicode display cells, and clamp to the card viewport before creating spans.
+- Confirm cards answer through the daemon. Unmodified `Y`/`N` (Shift allowed;
+  Ctrl stays on the permission/yank path, Alt is not an answer) marks the
+  newest unresolved confirm, inline or pinned, in flight and emits
+  `Action::ComponentConfirm`; App posts `/v1/component/event`. The card settles
+  as Confirmed or Declined only on `ComponentConfirmResult` `Ok` for the same
+  mount (a re-rendered confirm gets a new mount sequence). A duplicate `Y`/`N`
+  during the POST is ignored. A failed post or no bound session surfaces
+  `confirm: …` and leaves the card answerable.
 
 - Normal launch (2026-07-13, owner-directed) opens a centered OCEAN chooser
   over a clean chat-only workspace: `+ new in <cwd>`, `resume session`, blank
@@ -642,6 +668,7 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 - Room URL path-segment guards and encoding: `cargo test --locked -p ocean-tui --bin ocean-tui shell::client::tests::room_url_`.
 - Component event POST client helper and confirm payload contract: `cargo test -p ocean-tui component_event`.
 - Confirm choice dispatch posts `/v1/component/event` and reports the daemon result: `cargo test --locked -p ocean-tui confirm_dispatch`.
+- Confirm Y/N answers, in-flight dedupe and settle-on-accept: `cargo test --locked -p ocean-tui confirm_answer`.
 - SSE readers in `shell/client.rs` frame on raw bytes and decode only complete
   frames, preserving UTF-8 characters split across network chunks.
 - Daemon health/autostart policy: `cargo test --locked -p ocean-tui --bin ocean-tui shell::daemon_boot::tests`.

@@ -1268,6 +1268,38 @@ mod tests {
     use ocean_context::Anchor;
     use serde_json::json;
 
+    #[test]
+    fn project_scope_uses_versioned_uuid_partition() {
+        let id = uuid::Uuid::parse_str("12345678-9ABC-4DEF-8123-456789ABCDEF").unwrap();
+        let project = SessionMemoryScope::for_project(id);
+
+        assert_eq!(
+            project.partition_principal(),
+            Some("project:v1:12345678-9abc-4def-8123-456789abcdef")
+        );
+        assert_eq!(project, SessionMemoryScope::for_project(id));
+        assert_ne!(
+            project.partition_principal(),
+            SessionMemoryScope::Operator.partition_principal()
+        );
+    }
+
+    #[test]
+    fn different_project_ids_use_different_partitions() {
+        let first_id = uuid::Uuid::parse_str("12345678-9abc-4def-8123-456789abcdef").unwrap();
+        let second_id = uuid::Uuid::parse_str("12345678-9abc-4def-8123-456789abcdee").unwrap();
+
+        assert_ne!(
+            SessionMemoryScope::for_project(first_id).partition_principal(),
+            SessionMemoryScope::for_project(second_id).partition_principal()
+        );
+    }
+
+    #[test]
+    fn disabled_scope_has_no_partition_principal() {
+        assert_eq!(SessionMemoryScope::Disabled.partition_principal(), None);
+    }
+
     /// Test-only stand-in for the daemon's private, non-deserializable admitted
     /// binding type. Production must implement the trait only in its authority
     /// layer after admission succeeds.
