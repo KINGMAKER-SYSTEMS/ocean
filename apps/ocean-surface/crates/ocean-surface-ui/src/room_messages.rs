@@ -369,6 +369,25 @@ mod tests {
     }
 
     #[test]
+    fn viewer_time_uses_utc_on_native() {
+        assert_eq!(
+            viewer_time("2026-01-01T23:30:00Z"),
+            Some("2026-01-01T23:30:00".parse().unwrap())
+        );
+        assert_eq!(
+            viewer_time("2026-01-01T23:30:00-05:00"),
+            Some("2026-01-02T04:30:00".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn viewer_time_rejects_invalid_wire_timestamps() {
+        for timestamp in ["2026-01-01 23:30:00Z", "2026-01-01", "garbage"] {
+            assert_eq!(viewer_time(timestamp), None, "{timestamp}");
+        }
+    }
+
+    #[test]
     fn local_time_at_offset_shifts_utc_and_crosses_midnight() {
         for (input, minutes, expected) in [
             ("2026-12-16T10:00:00Z", 0, "2026-12-16T10:00:00"),
