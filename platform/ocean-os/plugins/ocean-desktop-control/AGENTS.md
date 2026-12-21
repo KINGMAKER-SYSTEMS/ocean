@@ -382,3 +382,19 @@ Prompt reuse: of the 3,900 to 4,600 prompt tokens of a step, only the first 2,30
 An earlier offline trial of the two small local models as the planner, on 53 recorded screens: 2.2 s and 4.0 s a reply at the median on the test Mac, and the first command matched the big planner's on 1 of 53. Those models are not a planner.
 
 Hard tier after batch 32: 39 passes in 132 cold runs across all builds. No Skydive baseline has been run.
+
+### Batch 33 (2026-12-21): the five passing tasks with no plan before the first step
+
+The five tasks that passed in batches 29 and 30, one run each, with `--no-plan`: 5 of 5.
+
+| task | first step, plan (29) | first step, no plan (33) | replies, plan | replies, no plan | whole task, plan | whole task, no plan |
+|---|---|---|---|---|---|---|
+| process ID | 14.7 s | 4.6 s | 11 | 14 | 71 s | 86 s |
+| hex colours | 18.5 s | 7.4 s | 17 | 30 | 152 s | 337 s |
+| combine memos | 23.5 s | 4.9 s | 14 | 16 | 84 s | 136 s |
+| tidy downloads | 24.3 s | 4.4 s | 26 | 32 | 420 s | 212 s |
+| fill form | 27.6 s | 42.7 s | 13 | 22 | 87 s | 120 s |
+
+Without the plan the first step came at 4 to 7 s on four of five tasks instead of 15 to 28 s, the planner needed 114 replies where it had needed 81, and the five tasks took 891 s against 814 s. Both batches ran on the busy shared planner, so the whole-task times carry that noise. The plan is not what makes these five pass; it trades a wait up front for fewer steps. The default is unchanged (plan on).
+
+Hard tier after batch 33: 44 passes in 137 cold runs across all builds. No Skydive baseline has been run.
