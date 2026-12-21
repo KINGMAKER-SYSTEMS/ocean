@@ -2030,7 +2030,7 @@ class Pilot(object):
         task.restated += 1
         t0 = time.monotonic()
         try:
-            line = self._side_ask(prompts.restate_system(),
+            line = self._side_ask(prompts.restate_system(self._can_look()),
                                   task.last_look[at:at + 6000] + "\n\nThe passage:\n" + passage[:700], 120)
             _, acts = parse_reply(line.strip())
             if any(a.get("do") in ("done", "ask") for a in acts):

@@ -233,3 +233,26 @@ Hard-tier tally: 17 passes in 77 runs, cold, one run each. Batch 20 ran with pla
 - Duplicate photos, 0 of 1: it went to Terminal again; the card was denied; nothing was moved.
 
 The pattern across batches 19 and 20 is the planner's judgement over many steps, not the hands: it reads the right things and then forgets, misreads where it is, or picks a route the goal forbids. Batch 21 measures whether letting it think before every step, not only before the first, changes that.
+
+### Looking at pictures with a local model, and two live runs of the crop task (2026-12-20)
+
+Batch 21 (thinking before every step) was interrupted twice and has no result. The work since is the planner's blindness to pictures: in batch 19 it said "I need to see the image" eleven times on the crop task and never cropped.
+
+`look` is a planner command. The pilot captures the front window, asks a local screen model on this Mac what is drawn and where, and gives the places back as 0-1000 screen pairs that `click X Y` and `drag X1 Y1 to X2 Y2` act on exactly. Measured offline with a Qwen 3.5 9B vision model, thinking off: a large described region comes back within about 1% of its true box; about 1.5 s on a cached image and 5 to 6 s on a new 860 px one.
+
+Crop and annotate, live, three runs (the checker's score, then what happened):
+- Batch 19, no sight: 1 of 4. Never cropped.
+- First run with `look`: 0 of 4. It found the panel, dragged across it and cropped at 33 s, wrote the red label, resized to 600 wide and exported a JPEG that is correct to the eye. The export went to an earlier run's folder of the same name (a killed batch had left a Preview window on it), the original was overwritten when the planner closed its window (Preview saves in place), and a Save the planner itself marked high was denied and then done with Return. Each look took about 10 s and four of eleven were the same unchanged picture.
+- Second run, after the fixes below: 0 of 4. Looks took 5.0 and 5.2 s. It cropped at 23 s, then wrote "let me look at the image" five times with no command, and the second pass had no `look` to turn those words into, so the pilot asked what to do and the run ended at 54 s.
+
+Merge chapters in the same batch: 2 of 3 (batch 20: 1 of 3). It duplicated chapter-1 before working, so the chapter files stayed as they were; the page order in Book.pdf was still wrong.
+
+What changed, all general:
+- A no is to the control. After a declined step, the same control under a new number, a click on it, or Return, Enter or Space while it is on screen is refused without asking again; Return in a text area is still a new line. This tightens the gate; nothing in it was loosened.
+- A look sends an 800 px picture, and an unchanged picture asked about again is answered from the first look.
+- A Save by Return in a file panel is checked on the disk like one by its button.
+- The planner is told that document apps write changes into the open file on their own, and to start with File > Duplicate when the original must stay.
+- With sight on, the second pass on a reply with no command can answer `look`.
+- The bench closes windows an earlier, killed run left open on scratch files before a task starts.
+
+Hard tier after these runs: 17 passes in 80 cold runs. No Skydive baseline has been run.

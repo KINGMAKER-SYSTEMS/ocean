@@ -611,6 +611,20 @@ class UnattendedCleanupTests(unittest.TestCase):
         s.home = self.tmp / "home"
         return s
 
+    def test_windows_an_earlier_run_left_open_are_closed_before_the_task(self):
+        root = self.run_dir.parent.parent
+        old = root / "20260101-000000" / "20260101-000000-some-task-r1" / "Bench" / "Book.pdf"
+        mine = self.run_dir / "Bench" / "Incoming" / "Documents" / "cv.docx"
+        self.desk.add_app("Preview", "com.apple.Preview", 600, [
+            {"title": "Book.pdf", "document": "file://" + str(old)},
+            {"title": "Holiday.pdf", "document": "file:///Users/sam/Documents/Holiday.pdf"},
+            {"title": "cv.docx", "document": "file://" + str(mine)}])
+        s = self.session(before=["com.apple.Preview"])
+        s._sweep_earlier_runs()
+        self.assertEqual(sorted(w["title"] for w in self.desk.wins["com.apple.Preview"]), ["Holiday.pdf", "cv.docx"])
+        self.assertTrue(any("earlier run" in n and "Book.pdf" in n for n in s.notes), s.notes)
+        self.assertNotIn("com.apple.finder", [c[1] for c in self.desk.calls if c[0] == "ax-close"])
+
     def test_scratch_documents_close_in_an_app_the_task_did_not_use(self):
         docs = self.run_dir / "Bench" / "Incoming" / "Documents"
         sibling = Path(str(self.run_dir) + "0") / "Bench" / "notes.rtf"     # "...-r10": a different run

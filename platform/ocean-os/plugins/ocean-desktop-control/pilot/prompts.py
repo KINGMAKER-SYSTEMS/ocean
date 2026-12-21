@@ -79,10 +79,16 @@ DONE_CHECK = ("Before this is finished: go through the goal part by part. For ea
               "commands for that part, or to look at it, instead.")
 
 
-def restate_system() -> str:
+def restate_system(sight: bool = False) -> str:
     """For the second look at a reply that said what to do but gave no
-    command: the same command list the planner has, and nothing else."""
+    command: the same command list the planner has, and nothing else.
+    With a way to look at pictures, looking is one of those commands: live,
+    "let me look at the image" had no command to become, five times over."""
     cmds = SYSTEM.split("Commands (", 1)[1].split("\n\nRules:", 1)[0]
+    if sight:
+        cmds += ('\nlook                 see what a picture, page or canvas in the front window shows and where each '
+                 'thing in it is; look "the red box" finds one thing; look "is it cropped?" answers a question. '
+                 'This is the command when the passage says to look at, see or check a picture or what is drawn.')
     return ("You write one command line for an assistant that controls a Mac. You are given the elements on the screen and "
             "a passage saying what should be done next. Reply with exactly one line: the command, or commands joined by "
             "\" ; \", for the first thing the passage says to do, using numbers or names from the element list. No other "

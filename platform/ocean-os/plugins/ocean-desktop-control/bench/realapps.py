@@ -360,6 +360,32 @@ class RealAppSession:
         self.do_audit = audit
         self.notes = []
 
+    def _sweep_earlier_runs(self):
+        """Close windows still open on another run's scratch files. A run that was killed
+        never reached its teardown, and its window then steers this task: live, a Preview
+        window on an earlier run's PDF made the export panel open in that run's folder,
+        which has the same name as this one's. Only documents under the scratch root, and
+        never this run's own."""
+        from urllib.parse import unquote, urlparse
+        root = self.run_dir.parent.parent
+        if len(root.parts) < 3:
+            return
+        for b in sorted(self.before - NO_DOC_CLOSE):
+            stale = set()
+            for w in kit("ax-windows", b, benchkit=self.benchkit).get("windows", []):
+                d = w.get("document") or ""
+                p = Path(unquote(urlparse(d).path) if d.startswith("file://") else d) if d else None
+                try:
+                    rel = p.relative_to(root) if p else None
+                except ValueError:
+                    rel = None
+                if rel is not None and len(rel.parts) > 2 and root / rel.parts[0] / rel.parts[1] != self.run_dir:
+                    stale.add(str(root / rel.parts[0] / rel.parts[1]))
+            for prefix in sorted(stale):
+                r = kit("ax-close", b, "--document-prefix", prefix, "--discard", benchkit=self.benchkit)
+                if r.get("closed"):
+                    self.notes.append("closed windows an earlier run left open: %s" % ", ".join(r["closed"]))
+
     def setup(self):
         self.t_start = time.time()
         self.names_before = self._top_names()
@@ -370,6 +396,7 @@ class RealAppSession:
         if not self.open_apps:
             return manifest
         self.before = running_bundles(self.benchkit)
+        self._sweep_earlier_runs()
         # Finder's own windows before anything is opened, so teardown can tell the
         # person's windows (even one called "Downloads") from the ones the task made.
         fw = kit("ax-windows", FINDER, benchkit=self.benchkit)

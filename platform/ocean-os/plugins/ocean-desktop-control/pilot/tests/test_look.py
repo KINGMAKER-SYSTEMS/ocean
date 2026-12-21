@@ -136,6 +136,35 @@ class Look(unittest.TestCase):
         self.assertEqual(rows[0]["things"], rows[1]["things"])
         self.assertIn("You looked at this same picture before", self._planner_texts(h)[2])
 
+    def test_words_about_looking_with_no_command_become_a_look(self):
+        from pilot import prompts
+        self.assertNotIn("\nlook ", prompts.restate_system())
+        self.assertIn("\nlook ", prompts.restate_system(True))
+
+        from pilot.model import ModelClient
+        self.sight_bodies = bodies = []
+
+        def rule(body, idx, srv):
+            if has_image(body):
+                bodies.append(body)
+                return chunks('[{"label": "blue panel", "bbox_2d": [0, 0, 1000, 1000]}]')
+            system = body["messages"][0]["content"]
+            if isinstance(system, str) and system.startswith("You write one command line"):
+                srv.state["second"] = system
+                return chunks("look")
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            return chunks(["Let me look at the current state of the image to understand what is happening.",
+                           'done "ok"'][min(n, 2) - 1])
+        self.h = h = Harness(rule, restate=True)
+        h.fake("_fake.front", {"app": "Files"})
+        h.pilot.cfg.sight_family = "qwen"
+        h.pilot.sight = ModelClient(h.pilot.planner.url, "screen-model", None, 10.0, 15.0, 96)
+        r = h.pilot.say(GOAL)
+        done = h.wait_done(r["task_id"], timeout=20)
+        self.assertTrue(done["ok"], done)
+        self.assertIn("\nlook ", h.model.state["second"])
+        self.assertEqual(len(bodies), 1)                                 # the words became a look, and it ran
+
     def test_not_seen_and_a_broken_answer_are_said_plainly(self):
         h, done = self._run(['look "the company logo"', 'done "ok"'], "[]")
         self.assertIn('"the company logo" was not seen in it', self._planner_texts(h)[1])
