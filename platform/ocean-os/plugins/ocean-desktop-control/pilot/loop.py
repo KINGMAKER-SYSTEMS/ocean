@@ -2008,13 +2008,19 @@ class Pilot(object):
         # a close-up made on this call is new to the planner, even when the look itself was a repeat
         again = again and closer_ms is None
         task.looked, task.looked_ttl = note, (LOOK_TURNS if places else 0)
-        task.notes.append(note + (" You looked at this same picture before and it has not changed: act on what it showed, or if that did not "
-                                 "tell you what you need, ask it as a question, like look \"which of these is empty?\"."
-                                 if again else ""))
+        task.notes.append(note + (" You looked at this same picture before and it has not changed, so looking again "
+                                 "cannot tell you more than this. Your next command must change something (press, "
+                                 "drag, menu, type, key) or finish: act on what the look showed. Only if it did not "
+                                 "tell you what you need, ask a different thing as a question, like look \"which of "
+                                 "these is empty?\"." if again else ""))
         task.recent.append("%s -> %s" % (what, ("answered" if kind == "ask" else
                                                 "%d things%s" % (len(places), ", %d inside it" % len(inside) if inside else ""))))
         if again:
             task.invalid += 1
+            # Told this in a note, the planner sent the same look three more times and the task ended
+            # with a question to the user. The same words at temperature 0 get the same reply: let it
+            # reason once about what to do with what it already has.
+            task.think_next = True
         return None
 
     def _recall(self, task: Task, ob: Observation) -> Optional[str]:

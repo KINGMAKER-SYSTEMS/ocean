@@ -135,6 +135,10 @@ class Look(unittest.TestCase):
         self.assertEqual([r["cached"] for r in rows], [False, True])
         self.assertEqual(rows[0]["answer"], rows[1]["answer"])
         self.assertIn("You looked at this same picture before", self._planner_texts(h)[2])
+        self.assertIn("Your next command must change something", self._planner_texts(h)[2])
+        # and the planner is given a moment to reason about what to do with what it has
+        plans = [q["body"] for q in h.model.requests if not has_image(q["body"])]
+        self.assertEqual([b.get("reasoning_effort") for b in plans[:3]], ["none", "none", h.pilot.cfg.stuck_reasoning])
 
     def test_looked_for_twice_it_is_looked_at_close_up_and_what_is_inside_is_listed(self):
         h0 = Harness(lambda body, idx, srv: chunks('done "x"'))
