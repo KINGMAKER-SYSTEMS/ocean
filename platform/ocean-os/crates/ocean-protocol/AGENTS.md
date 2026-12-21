@@ -26,7 +26,12 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   `OCEAN_LOCAL_GATE_DIR` so daemons in separate processes share the limit,
   admitted first come first served through locked ticket files (a dead
   waiter's ticket is detected by its free lock and removed).
-  Waiting at the gate spends no stall window and no server time. `tests/local_contention.rs` drives
+  Waiting at the gate spends no stall window and no server time.
+  Gated routes use a second client whose idle window is
+  `OCEAN_LOCAL_FIRST_TOKEN_SECS` (default 600) until the first non-empty
+  delta; after that the SSE loop enforces the stall window between events
+  (`StreamDropped`). `tests/local_first_token.rs` covers silent prefill,
+  headers-then-prefill, a role-only first chunk and a mid-stream stall. `tests/local_contention.rs` drives
   concurrent turns at a one-slot stub server and fails if any turn goes
   without a reply or a queued request is sent twice. Verify with
   `cargo test -p ocean-protocol --test local_contention`,

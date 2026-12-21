@@ -395,14 +395,43 @@ struct CompletionTokensDetails {
 
 pub struct OpenAiProvider {
     client: reqwest::Client,
+    /// For gated local routes: the transport idle window is the local
+    /// first-token window, so a long prefill or a model loading its weights is
+    /// waited for. Once tokens flow, the stream loop enforces the normal stall
+    /// window between them.
+    local_client: reqwest::Client,
+}
+
+/// Longest a gated local route may stay silent before its first token:
+/// `OCEAN_LOCAL_FIRST_TOKEN_SECS`. Unset, empty or zero means
+/// [`DEFAULT_LOCAL_FIRST_TOKEN_SECS`]. Never shorter than the stall window.
+pub const LOCAL_FIRST_TOKEN_ENV: &str = "OCEAN_LOCAL_FIRST_TOKEN_SECS";
+
+/// Ten minutes: a long prompt's prefill or a cold weight load on a large local
+/// model can outlast the 120s stall window, while the round timeout (1800s by
+/// default) still bounds the whole round.
+pub const DEFAULT_LOCAL_FIRST_TOKEN_SECS: u64 = 600;
+
+fn local_first_token_window(stall: std::time::Duration) -> std::time::Duration {
+    let configured = std::env::var(LOCAL_FIRST_TOKEN_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .unwrap_or(DEFAULT_LOCAL_FIRST_TOKEN_SECS);
+    std::time::Duration::from_secs(configured).max(stall)
 }
 
 impl OpenAiProvider {
     pub fn new() -> Self {
         // OCEAN-221: streaming SSE client with connect + idle (read) timeouts
         // and NO total request timeout, so long completions are never cut off.
+        let stall = crate::http::StreamingTimeouts::from_env().stall;
         Self {
             client: crate::http::streaming_client(),
+            local_client: crate::http::streaming_client_builder()
+                .read_timeout(local_first_token_window(stall))
+                .build()
+                .expect("build local streaming reqwest client"),
         }
     }
 }
@@ -1374,7 +1403,9 @@ impl Provider for OpenAiProvider {
         let cancel = options.cancel.clone();
         let extra_headers: BTreeMap<String, String> = options.headers.clone();
         // Held until the response stream ends or is dropped.
-        let mesh_permit = if gated_provider(&model.provider, &base_url) {
+        let local_route = gated_provider(&model.provider, &base_url);
+        let stall = crate::http::StreamingTimeouts::from_env().stall;
+        let mesh_permit = if local_route {
             Some(acquire_gate(&model.provider, &base_url, &model.id, cancel.as_ref()).await?)
         } else {
             None
@@ -1385,7 +1416,11 @@ impl Provider for OpenAiProvider {
             cancel.as_ref(),
             options.retry_observer.as_ref(),
             |_| {
-                let client = self.client.clone();
+                let client = if local_route {
+                    self.local_client.clone()
+                } else {
+                    self.client.clone()
+                };
                 let url = url.clone();
                 let api_key = api_key.clone();
                 let body = body.clone();
@@ -1473,8 +1508,27 @@ impl Provider for OpenAiProvider {
             let mut saw_terminal = false;
             let mut usage = Usage::default();
             let mut response_model: Option<String> = None;
+            // Local routes: silence before the first token is bounded by the
+            // first-token window (the transport's idle timeout); after it, by
+            // the stall window, enforced here.
+            let mut token_started = false;
 
-            while let Some(ev) = sse.next().await {
+            loop {
+                let next = if local_route && token_started {
+                    match tokio::time::timeout(stall, sse.next()).await {
+                        Ok(next) => next,
+                        Err(_) => {
+                            yield Err(Error::StreamDropped(format!(
+                                "local model sent nothing for {}s after tokens began",
+                                stall.as_secs()
+                            )));
+                            return;
+                        }
+                    }
+                } else {
+                    sse.next().await
+                };
+                let Some(ev) = next else { break };
                 if let Some(c) = &cancel_for_stream {
                     if c.is_cancelled() {
                         yield Err(Error::Cancelled);
@@ -1547,6 +1601,10 @@ impl Provider for OpenAiProvider {
                         saw_terminal = true;
                     }
                     if let Some(delta) = choice.delta {
+                        token_started |= delta.reasoning_content.as_deref().is_some_and(|t| !t.is_empty())
+                            || delta.refusal.as_deref().is_some_and(|t| !t.is_empty())
+                            || delta.content.as_deref().is_some_and(|t| !t.is_empty())
+                            || !delta.tool_calls.is_empty();
                         // Reasoning / chain-of-thought (DeepSeek reasoner & v4-pro,
                         // OpenAI o-series). Streams as its own block ahead of text.
                         if let Some(r) = delta.reasoning_content {

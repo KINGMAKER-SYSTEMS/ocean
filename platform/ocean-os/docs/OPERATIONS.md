@@ -134,6 +134,12 @@ daemon logs it and gates only itself. A waiting turn is bounded by the round
 timeout; set `OCEAN_LOCAL_GATE_WAIT_SECS` (for a spoken or interactive seat) to
 end the wait sooner with a "local model ... is busy" error.
 
+A local route also waits longer for its first token than for later ones: a long
+prompt's prefill or a model loading its weights can outlast the 120s stall
+window (`OCEAN_PROVIDER_STALL_SECS`). Gated local routes allow
+`OCEAN_LOCAL_FIRST_TOKEN_SECS` (default 600) of silence before the first token,
+then the normal stall window between tokens. Cloud routes are unchanged.
+
 Add a backup login in either of these ways:
 
 - Sign in through the daemon with an account label:
