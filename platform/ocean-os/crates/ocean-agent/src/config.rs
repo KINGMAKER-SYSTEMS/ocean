@@ -305,6 +305,7 @@ pub enum BrowserBackend {
 /// # seed_profile   = "/path"   (profile copied into each session's browser)
 /// # max_sessions   = 4         (sessions that may hold a browser at once)
 /// # idle_secs      = 900       (close a browser unused this long)
+/// # takeover_ttl_secs = 120    (remote only: an operator takeover ends this long after its last refresh)
 /// ```
 ///
 /// The pool bearer token is not configured here: it comes from the
@@ -326,6 +327,14 @@ pub struct BrowserSection {
     pub max_sessions: usize,
     #[serde(default = "default_browser_idle_secs")]
     pub idle_secs: u64,
+    /// Seconds one operator takeover of a leased browser lasts unless the
+    /// operator's client refreshes it.
+    #[serde(default = "default_browser_takeover_ttl_secs")]
+    pub takeover_ttl_secs: u64,
+}
+
+fn default_browser_takeover_ttl_secs() -> u64 {
+    120
 }
 
 fn default_browser_max_sessions() -> usize {
@@ -346,6 +355,7 @@ impl Default for BrowserSection {
             seed_profile: None,
             max_sessions: default_browser_max_sessions(),
             idle_secs: default_browser_idle_secs(),
+            takeover_ttl_secs: default_browser_takeover_ttl_secs(),
         }
     }
 }
@@ -361,6 +371,9 @@ impl BrowserSection {
         }
         if self.idle_secs == 0 {
             anyhow::bail!("[browser] idle_secs must be at least 1");
+        }
+        if self.takeover_ttl_secs == 0 {
+            anyhow::bail!("[browser] takeover_ttl_secs must be at least 1");
         }
         if self.backend == BrowserBackend::Remote {
             let url = self.pool_url.as_deref().unwrap_or_default();
@@ -846,6 +859,7 @@ mod tests {
             assert_eq!(browser.backend, BrowserBackend::Local);
             assert!(!browser.headful && !browser.fallback_local);
             assert_eq!((browser.max_sessions, browser.idle_secs), (4, 900));
+            assert_eq!(browser.takeover_ttl_secs, 120);
         }
         // An untouched section is not written back into the file.
         let text = toml::to_string(&DaemonConfig::default()).unwrap();
@@ -885,6 +899,7 @@ mod tests {
             ),
             ("[browser]\nmax_sessions = 0", "max_sessions"),
             ("[browser]\nidle_secs = 0", "idle_secs"),
+            ("[browser]\ntakeover_ttl_secs = 0", "takeover_ttl_secs"),
             ("[browser]\nbackend = \"cloud\"", "unknown variant"),
             ("[browser]\ntoken = \"secret\"", "unknown field"),
         ] {

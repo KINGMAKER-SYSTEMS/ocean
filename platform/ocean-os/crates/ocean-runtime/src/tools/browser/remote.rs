@@ -48,7 +48,15 @@ pub struct RemoteBrowserConfig {
     pub fallback_local: bool,
     /// Profile on the pool host to copy into each leased browser.
     pub seed_profile: Option<String>,
+    /// How long one operator takeover lasts unless it is refreshed.
+    pub takeover_ttl: Duration,
 }
+
+/// Default lifetime of an operator takeover that is not refreshed.
+pub const DEFAULT_TAKEOVER_TTL: Duration = Duration::from_secs(120);
+
+/// Reads the current time; replaceable so tests can move the clock.
+pub type PoolClock = Arc<dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync>;
 
 impl std::fmt::Debug for RemoteBrowserConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -57,6 +65,7 @@ impl std::fmt::Debug for RemoteBrowserConfig {
             .field("pool_url", &self.pool_url)
             .field("fallback_local", &self.fallback_local)
             .field("seed_profile", &self.seed_profile)
+            .field("takeover_ttl", &self.takeover_ttl)
             .finish_non_exhaustive()
     }
 }
@@ -80,11 +89,31 @@ pub struct BrowserBox {
     pub vnc_view_url: String,
     pub expires_at: String,
     pub operator_control: bool,
+    /// When the takeover ends unless the operator refreshes it (`null` when
+    /// the operator is not in control).
+    pub operator_control_expires_at: Option<String>,
 }
 
 struct LeaseState {
     lease: BrowserLease,
-    operator_control: bool,
+    /// End of the operator's takeover. A takeover is a short lease of its own:
+    /// once this time has passed the agent gets its browser back, so a closed
+    /// laptop or crashed tab can never leave a session paused forever.
+    takeover_until: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl LeaseState {
+    /// Drop a takeover that has run out, then say whether one is still on.
+    fn operator_control(&mut self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        if self.takeover_until.is_some_and(|until| until <= now) {
+            self.takeover_until = None;
+        }
+        self.takeover_until.is_some()
+    }
+}
+
+fn rfc3339(time: chrono::DateTime<chrono::Utc>) -> String {
+    time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
 /// Why a pool call failed. `status` is set when the pool itself answered.
@@ -98,6 +127,7 @@ pub struct RemoteBrowserPool {
     http: reqwest::Client,
     cfg: RemoteBrowserConfig,
     leases: Mutex<HashMap<String, LeaseState>>,
+    clock: PoolClock,
 }
 
 fn unavailable(reason: impl std::fmt::Display) -> String {
@@ -114,7 +144,14 @@ impl RemoteBrowserPool {
             http,
             cfg,
             leases: Mutex::new(HashMap::new()),
+            clock: Arc::new(chrono::Utc::now),
         }
+    }
+
+    /// Use `clock` for takeover timing (tests).
+    pub fn with_clock(mut self, clock: PoolClock) -> Self {
+        self.clock = clock;
+        self
     }
 
     pub fn fallback_local(&self) -> bool {
@@ -234,39 +271,56 @@ impl RemoteBrowserPool {
         }
     }
 
-    /// Every leased browser, ordered by session id.
+    /// Every leased browser, ordered by session id. A takeover that has run
+    /// out is dropped here before the list is built.
     pub fn boxes(&self) -> Vec<BrowserBox> {
+        let now = (self.clock)();
         let mut boxes: Vec<BrowserBox> = self
             .leases()
-            .iter()
+            .iter_mut()
             .map(|(session_id, state)| BrowserBox {
                 session_id: session_id.clone(),
                 vnc_url: state.lease.vnc_url.clone(),
                 vnc_view_url: state.lease.vnc_view_url.clone(),
                 expires_at: state.lease.expires_at.clone(),
-                operator_control: state.operator_control,
+                operator_control: state.operator_control(now),
+                operator_control_expires_at: state.takeover_until.map(rfc3339),
             })
             .collect();
         boxes.sort_by(|a, b| a.session_id.cmp(&b.session_id));
         boxes
     }
 
-    /// Mark `session_id`'s browser as taken over by the operator (or handed
-    /// back). False when the session holds no lease.
-    pub fn set_operator_control(&self, session_id: &str, on: bool) -> bool {
+    /// The operator takes `session_id`'s browser over, or refreshes a takeover
+    /// already running: it now lasts `takeover_ttl` from this call. Returns
+    /// when it ends (RFC 3339 UTC), or `None` when the session holds no lease.
+    pub fn take_over(&self, session_id: &str) -> Option<String> {
+        let until = (self.clock)() + self.cfg.takeover_ttl;
+        let mut leases = self.leases();
+        let state = leases.get_mut(session_id)?;
+        state.takeover_until = Some(until);
+        Some(rfc3339(until))
+    }
+
+    /// The operator hands `session_id`'s browser back to the agent. False when
+    /// the session holds no lease.
+    pub fn release_takeover(&self, session_id: &str) -> bool {
         match self.leases().get_mut(session_id) {
             Some(state) => {
-                state.operator_control = on;
+                state.takeover_until = None;
                 true
             }
             None => false,
         }
     }
 
+    /// Whether the operator is in control of `session_id`'s browser right now.
+    /// A takeover that has run out is dropped by this check.
     pub fn operator_control(&self, session_id: &str) -> bool {
+        let now = (self.clock)();
         self.leases()
-            .get(session_id)
-            .is_some_and(|state| state.operator_control)
+            .get_mut(session_id)
+            .is_some_and(|state| state.operator_control(now))
     }
 
     fn leases(&self) -> MutexGuard<'_, HashMap<String, LeaseState>> {
@@ -283,7 +337,7 @@ impl RemoteBrowserPool {
                     session_id.to_string(),
                     LeaseState {
                         lease: lease.clone(),
-                        operator_control: false,
+                        takeover_until: None,
                     },
                 );
             }
@@ -482,6 +536,7 @@ pub(crate) mod mock {
             token: Arc::new(|| Some("test-pool-token".to_string())),
             fallback_local: false,
             seed_profile: None,
+            takeover_ttl: DEFAULT_TAKEOVER_TTL,
         }
     }
 
@@ -671,7 +726,7 @@ mod tests {
         .await;
         let remote = RemoteBrowserPool::new(pool.config());
         remote.lease("s1").await.unwrap();
-        remote.set_operator_control("s1", true);
+        remote.take_over("s1");
 
         assert!(remote
             .renew("s1")
@@ -695,18 +750,67 @@ mod tests {
         );
     }
 
+    /// A clock the test moves by hand.
+    fn test_clock() -> (PoolClock, Arc<Mutex<chrono::DateTime<chrono::Utc>>>) {
+        let now = Arc::new(Mutex::new(
+            chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+                .unwrap()
+                .to_utc(),
+        ));
+        let read = now.clone();
+        (Arc::new(move || *read.lock().unwrap()), now)
+    }
+
     #[tokio::test]
-    async fn operator_control_survives_renewal_and_needs_a_lease() {
+    async fn takeover_survives_renewal_and_needs_a_lease() {
         let pool = MockPool::healthy().await;
         let remote = RemoteBrowserPool::new(pool.config());
-        assert!(!remote.set_operator_control("s1", true), "no lease yet");
+        assert_eq!(remote.take_over("s1"), None, "no lease yet");
+        assert!(!remote.release_takeover("s1"));
         remote.lease("s1").await.unwrap();
-        assert!(remote.set_operator_control("s1", true));
+        assert!(remote.take_over("s1").is_some());
         remote.renew("s1").await.unwrap();
         assert!(remote.operator_control("s1"));
         assert!(remote.boxes()[0].operator_control);
-        assert!(remote.set_operator_control("s1", false));
+        assert!(remote.release_takeover("s1"));
         assert!(!remote.operator_control("s1"));
+        assert_eq!(remote.boxes()[0].operator_control_expires_at, None);
+    }
+
+    #[tokio::test]
+    async fn takeover_refresh_extends_it_and_a_lapsed_one_is_released() {
+        let pool = MockPool::healthy().await;
+        let (clock, now) = test_clock();
+        let remote = RemoteBrowserPool::new(pool.config()).with_clock(clock);
+        let advance = |secs| *now.lock().unwrap() += chrono::Duration::seconds(secs);
+        remote.lease("s1").await.unwrap();
+
+        assert_eq!(
+            remote.take_over("s1").as_deref(),
+            Some("2026-01-01T00:02:00Z")
+        );
+        advance(100);
+        // Refreshing is the same call: the takeover now ends 120s from here.
+        assert_eq!(
+            remote.take_over("s1").as_deref(),
+            Some("2026-01-01T00:03:40Z")
+        );
+        advance(119);
+        assert!(remote.operator_control("s1"), "219s in: still refreshed");
+        let listed = &remote.boxes()[0];
+        assert!(listed.operator_control);
+        assert_eq!(
+            listed.operator_control_expires_at.as_deref(),
+            Some("2026-01-01T00:03:40Z")
+        );
+
+        advance(1);
+        // Nobody refreshed: the listing itself hands the browser back.
+        let listed = &remote.boxes()[0];
+        assert!(!listed.operator_control);
+        assert_eq!(listed.operator_control_expires_at, None);
+        assert!(!remote.operator_control("s1"));
+        assert!(remote.has_lease("s1"), "only the takeover ended");
     }
 
     #[tokio::test]

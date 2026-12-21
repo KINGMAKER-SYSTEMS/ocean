@@ -31,8 +31,16 @@ pub mod remote;
 pub mod tabs;
 
 pub use remote::{
-    BrowserBox, BrowserLease, PoolTokenSource, RemoteBrowserConfig, RemoteBrowserPool,
+    BrowserBox, BrowserLease, PoolClock, PoolTokenSource, RemoteBrowserConfig, RemoteBrowserPool,
+    DEFAULT_TAKEOVER_TTL,
 };
+
+/// What every browser tool answers while the operator has taken the session's
+/// browser computer over. The stable `browser_operator_control` prefix lets
+/// agents and surfaces parse it.
+pub const BROWSER_OPERATOR_CONTROL: &str = "browser_operator_control: the operator has taken \
+     over this session's browser computer. Nothing was done. Do not retry in a loop: wait, or \
+     ask the operator to hand the browser back.";
 
 #[cfg(feature = "legacy-chromium")]
 use std::collections::HashMap;
@@ -374,6 +382,12 @@ impl<H: PoolHandle> BrowserPool<H> {
         LaunchFuture: Future<Output = Result<H, String>> + Send,
     {
         let remote = self.remote.clone();
+        if remote
+            .as_ref()
+            .is_some_and(|remote| remote.operator_control(session_id))
+        {
+            return Err(BROWSER_OPERATOR_CONTROL.to_string());
+        }
         let session = session_id.to_string();
         self.acquire(session_id, move || async move {
             let Some(remote) = remote else {
@@ -399,6 +413,17 @@ impl<H: PoolHandle> BrowserPool<H> {
             leased
         })
         .await
+    }
+
+    /// The operator takes over (or refreshes the takeover of) this session's
+    /// leased browser. Counts as use, so the browser is not idle when the
+    /// takeover ends. Returns when the takeover ends, `None` without a lease.
+    fn take_over(&self, session_id: &str) -> Option<String> {
+        let expires_at = self.remote.as_ref()?.take_over(session_id)?;
+        if let Some(slot) = self.slots().get(session_id) {
+            slot.touch();
+        }
+        Some(expires_at)
     }
 
     /// One pass of background upkeep: close idle browsers, give back leases
@@ -490,16 +515,21 @@ impl<H: PoolHandle> BrowserPool<H> {
     }
 
     /// Close every browser no tool has used for `idle`. A slot another caller
-    /// is acquiring right now is never reaped.
+    /// is acquiring right now is never reaped, and neither is a browser the
+    /// operator has taken over.
     async fn reap_idle(&self) -> usize {
         let now = Instant::now();
         let idle: Vec<(String, Arc<SessionSlot<H>>)> = {
             let mut slots = self.slots();
             let expired: Vec<String> = slots
                 .iter()
-                .filter(|(_, slot)| {
+                .filter(|(id, slot)| {
                     Arc::strong_count(slot) == 1
                         && now.saturating_duration_since(slot.last_used()) >= self.idle
+                        && !self
+                            .remote
+                            .as_ref()
+                            .is_some_and(|remote| remote.operator_control(id))
                 })
                 .map(|(id, _)| id.clone())
                 .collect();
@@ -727,6 +757,13 @@ impl BrowserProvider {
             .unwrap_or_default()
     }
 
+    /// The operator hands `session_id`'s browser back to the agent. False when
+    /// the session has no leased browser.
+    pub fn release_takeover(&self, session_id: &str) -> bool {
+        self.remote_pool()
+            .is_some_and(|remote| remote.release_takeover(session_id))
+    }
+
     /// Legacy constructor kept so capability assembly compiles in both build
     /// modes. The shared profile arguments are ignored: every session now gets
     /// a private profile and browsers are headless unless
@@ -766,6 +803,15 @@ impl BrowserProvider {
     /// The browser-pool client, when the remote backend is configured.
     pub fn remote_pool(&self) -> Option<Arc<RemoteBrowserPool>> {
         self.inner.pool.remote.clone()
+    }
+
+    /// The operator takes over (or refreshes the takeover of) `session_id`'s
+    /// leased browser. Until the returned time (RFC 3339 UTC) every browser
+    /// tool call in that session answers [`BROWSER_OPERATOR_CONTROL`] and does
+    /// nothing; the lease keeps being renewed. `None` when the session has no
+    /// leased browser.
+    pub fn take_over(&self, session_id: &str) -> Option<String> {
+        self.inner.pool.take_over(session_id)
     }
 
     /// Close one session's browser (killing Chrome and deleting its private
@@ -810,6 +856,12 @@ impl BrowserProvider {
     /// The browser-pool client, when the remote backend is configured.
     pub fn remote_pool(&self) -> Option<Arc<RemoteBrowserPool>> {
         self.remote.clone()
+    }
+
+    /// Record an operator takeover of `session_id`'s lease (see the
+    /// `legacy-chromium` build; this build's tools drive no browser).
+    pub fn take_over(&self, session_id: &str) -> Option<String> {
+        self.remote.as_ref()?.take_over(session_id)
     }
 
     pub async fn close_session(&self, session_id: &str) -> bool {
@@ -1825,6 +1877,68 @@ mod remote_pool_tests {
 
         pool_browser.close().await;
         assert!(!profile.exists(), "closing removes the private profile");
+    }
+
+    #[tokio::test]
+    async fn operator_takeover_blocks_tools_keeps_the_lease_and_lapses() {
+        let pool = MockPool::start(|_| {
+            let mut lease = lease_json(1);
+            // Always about to end, so every upkeep pass renews.
+            lease["expires_at"] = json!(chrono::Utc::now().to_rfc3339());
+            (200, lease)
+        })
+        .await;
+        let now = Arc::new(std::sync::Mutex::new(chrono::Utc::now()));
+        let read = now.clone();
+        let mut h = Harness::new(pool.config());
+        h.pool.remote = Some(Arc::new(
+            RemoteBrowserPool::new(pool.config())
+                .with_clock(Arc::new(move || *read.lock().unwrap())),
+        ));
+        h.pool.idle = Duration::from_millis(20);
+
+        assert_eq!(h.pool.take_over("a"), None, "nothing leased yet");
+        let browser = h.get("a").await.unwrap();
+        assert!(h.pool.take_over("a").is_some());
+
+        let blocked = h.get("a").await.err().unwrap();
+        assert!(
+            blocked.starts_with("browser_operator_control:"),
+            "{blocked}"
+        );
+        assert_eq!(blocked, BROWSER_OPERATOR_CONTROL);
+        assert!(h.get("b").await.is_ok(), "other sessions are not affected");
+
+        // Idle for longer than the idle limit, but under the operator: the
+        // browser stays and its lease is renewed, never released.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        h.pool.close_session("b").await;
+        let before = pool.calls().len();
+        h.pool.maintain().await;
+        assert_eq!(pool.calls()[before..], ["POST /sessions/a/renew"]);
+        assert_eq!(h.closes.load(Ordering::SeqCst), 1, "only b was closed");
+
+        // The operator refreshes, then goes away. 120s later the takeover is
+        // over without anyone releasing it, and the tool call just works.
+        assert!(h.pool.take_over("a").is_some());
+        *now.lock().unwrap() += chrono::Duration::seconds(119);
+        assert!(h.get("a").await.is_err(), "still inside the takeover");
+        *now.lock().unwrap() += chrono::Duration::seconds(1);
+        let after = h.get("a").await.expect("lapsed takeover frees the agent");
+        assert!(Arc::ptr_eq(&browser, &after), "same browser, same lease");
+        assert!(!h.remote().boxes()[0].operator_control);
+    }
+
+    #[tokio::test]
+    async fn operator_handing_back_lets_tools_run_again() {
+        let pool = MockPool::healthy().await;
+        let h = Harness::new(pool.config());
+        h.get("a").await.unwrap();
+        h.pool.take_over("a").unwrap();
+        assert!(h.get("a").await.is_err());
+        assert!(h.remote().release_takeover("a"));
+        h.get("a").await.expect("tools run again");
+        assert_eq!(pool.calls(), ["POST /sessions"], "no extra pool calls");
     }
 
     #[tokio::test]

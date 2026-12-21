@@ -5397,6 +5397,7 @@ fn browser_provider_config(
                 .seed_profile
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned()),
+            takeover_ttl: std::time::Duration::from_secs(section.takeover_ttl_secs),
         }),
         _ => None,
     };

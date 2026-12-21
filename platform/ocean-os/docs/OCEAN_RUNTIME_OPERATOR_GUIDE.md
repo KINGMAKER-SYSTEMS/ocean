@@ -290,6 +290,26 @@ glm = 1800
 
 Separate streaming transport deadlines live in `crates/ocean-protocol/src/http.rs`: `OCEAN_PROVIDER_CONNECT_SECS` (default `10`s) bounds TCP/TLS connection establishment, and `OCEAN_PROVIDER_STALL_SECS` (default `120`s) sets the idle-stall limit (`provider_round_idle_timeout`), independent of the per-attempt round ceiling (`provider_round_timeout`). For HTTP providers, `OCEAN_PROVIDER_STALL_SECS` is enforced as the transport's byte-level read timeout (including SSE keepalives and incomplete frames). For non-HTTP / delegated `native-cli` providers (`crates/ocean-runtime/src/agent_loop.rs`), it drives an event-idle timer that is disabled while a real native command (any open `NativeToolStart` ID other than the synthetic `"native-cli"` delegation marker) is running — silent open native commands can exceed `OCEAN_PROVIDER_STALL_SECS` without triggering an idle timeout and remain bounded only by the per-attempt wall-clock ceiling (`provider_round_timeout`).
 
+### Browser backend
+
+Every session drives its own browser (builds with the `legacy-chromium` feature; other builds answer `browser_host_unavailable`). `[browser]` in `<config_dir>/ocean.toml` picks where it runs:
+
+```toml
+[browser]
+backend = "remote"                    # "local" (default) or "remote"
+pool_url = "http://pool-host:7790"    # required for "remote"
+# fallback_local = false              # remote: use a local browser if the pool fails
+# headful = false                     # local: open a visible window
+# max_sessions = 4                    # sessions that may hold a browser at once (then `browser_busy:`)
+# idle_secs = 900                     # close a browser unused this long
+# takeover_ttl_secs = 120             # an operator takeover ends this long after its last refresh
+```
+
+- `local`: a private headless Chrome per session on a temp profile, removed when the browser closes.
+- `remote`: the session's first browser tool call leases a browser computer from the browser pool, the lease is renewed while the session uses it and given back when the browser idles out or the daemon stops. The pool bearer token is read on every call from `OCEAN_BROWSER_POOL_TOKEN`, else the auth file block `{"browser-pool": {"key": "<token>"}}`; it is never set in `ocean.toml`.
+- A pool failure reaches the agent as `browser_host_unavailable: <reason>`. Nothing falls back to a local browser unless `fallback_local = true`.
+- `GET /v1/browser/boxes` lists the leased computers with their watch links. `POST /v1/browser/boxes/{session_id}/takeover` (header `X-Ocean-Operator`) pauses that session's browser tools with `browser_operator_control:`; repeat it to keep the takeover, or `DELETE` the same path to hand the browser back. A takeover nobody refreshes ends by itself.
+
 ### Session/config directory
 
 `ocean-agent` chooses its config directory from:
@@ -841,6 +861,9 @@ GET    /v1/fs/dirs                        list home-sandboxed directories
 GET    /v1/fs/file                        read a home-sandboxed file
 GET    /v1/browser/screencast             SSE stream of the agent browser's screencast
 POST   /v1/browser/input                  forward pointer/keyboard input to the agent browser
+GET    /v1/browser/boxes                  list leased browser computers and where to watch them
+POST   /v1/browser/boxes/{session_id}/takeover    operator takes a leased browser over (repeat to keep it; X-Ocean-Operator)
+DELETE /v1/browser/boxes/{session_id}/takeover    operator hands the browser back (X-Ocean-Operator)
 
 # Model selection and downloads
 GET    /v1/model                          current provider/model
