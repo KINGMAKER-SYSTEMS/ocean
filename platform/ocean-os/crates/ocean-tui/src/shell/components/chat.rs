@@ -7,9 +7,9 @@
 //! multi-line input (⌃J newline), and wheel/PageUp scrollback.
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -27,6 +27,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::shell::{
     action::{Action, LoginTarget, Nav, SurfaceTarget},
+    client::SteerError,
     component::Component,
     diff::{self, DiffKind, DiffRow},
     errfmt,
@@ -66,6 +67,34 @@ fn busy_enter_route(code: KeyCode, modifiers: KeyModifiers) -> BusyEnterRoute {
     }
 }
 
+/// What the chat does with a steer once the daemon has answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SteerOutcome {
+    /// The daemon accepted the steer: show a pending line keyed by `steer_id`.
+    Pending { steer_id: String },
+    /// Steering is unavailable for this turn: run the text as a follow-up.
+    Queue,
+    /// The daemon refused the text itself: give it back to the operator.
+    KeepInComposer,
+}
+
+/// Map a steer result to the chat's next step. Pure so the success and
+/// fallback contract is testable without a daemon.
+pub fn steer_outcome(result: &Result<String, SteerError>) -> SteerOutcome {
+    match result {
+        Ok(steer_id) => SteerOutcome::Pending {
+            steer_id: steer_id.clone(),
+        },
+        Err(
+            SteerError::Unsupported
+            | SteerError::NoActiveTurn
+            | SteerError::Full
+            | SteerError::Transport,
+        ) => SteerOutcome::Queue,
+        Err(SteerError::Rejected | SteerError::TooLong) => SteerOutcome::KeepInComposer,
+    }
+}
+
 /// One rendered unit of transcript.
 enum Turn {
     /// Operator's prompt.
@@ -73,6 +102,18 @@ enum Turn {
     /// A prompt accepted locally while another turn is active. It is promoted
     /// to `User` and submitted in FIFO order after the active turn finishes.
     Queued(String),
+    /// Operator guidance the daemon accepted into the running turn, keyed by
+    /// the daemon's `steer_id`. `pending` stays true until the turn reports
+    /// the steer delivered.
+    Steer {
+        #[allow(
+            dead_code,
+            reason = "read when the turn reports the steer delivered (#1722)"
+        )]
+        steer_id: String,
+        text: String,
+        pending: bool,
+    },
     /// Assistant visible text (accumulates deltas).
     Assistant(String),
     /// Text Ocean itself wrote into the transcript: `/help`, `/beam`, an
@@ -129,8 +170,9 @@ enum Turn {
         id: String,
         kind: String,
         props: serde_json::Value,
-        /// For `confirm` components: None while waiting, Some(true/false) after
-        /// the operator answers. Non-confirm components leave this None.
+        /// For `confirm` components: None while waiting, including while the
+        /// answer's POST is in flight; Some(true/false) once the daemon accepts
+        /// the answer. Non-confirm components leave this None.
         resolved: Option<bool>,
     },
 }
@@ -524,6 +566,16 @@ pub struct ChatComponent {
     /// Operator-controlled visibility. `/pinned hide` preserves the artifact so
     /// `/pinned show` can restore it without asking the agent to re-render.
     pinned_visible: bool,
+    /// Confirm mount identity across inline turns and the pinned slot:
+    /// component id -> sequence stamped by its latest `confirm` render. A
+    /// replaced card gets a new sequence, so an answer submitted for the
+    /// previous mount cannot settle it.
+    confirm_mounts: HashMap<String, u64>,
+    /// Monotonic source for `confirm_mounts` sequences.
+    confirm_seq: u64,
+    /// Confirm answers whose `/v1/component/event` POST is in flight:
+    /// component id -> the mount sequence that submitted it.
+    confirm_in_flight: HashMap<String, u64>,
     /// Transient microphone UI. The draft and byte cursor remain untouched
     /// behind the meter until generation-tagged text chunks arrive.
     dictation: DictationUi,
@@ -1283,12 +1335,36 @@ impl ChatComponent {
         self.dictation.phase != DictationPhase::Idle
     }
 
+    /// Elapsed duration and latest normalized input level (`0.0..=1.0`) while
+    /// actively recording voice dictation. Returns `None` outside `Recording`.
+    pub fn dictation_recording_state(&self) -> Option<(Duration, f32)> {
+        if self.dictation.phase != DictationPhase::Recording {
+            return None;
+        }
+        let elapsed = self
+            .dictation
+            .started_at
+            .map_or(Duration::ZERO, |started| started.elapsed());
+        let level = self
+            .dictation
+            .levels
+            .back()
+            .copied()
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0);
+        Some((elapsed, level))
+    }
+
     #[cfg(test)]
     pub fn composer_text(&self) -> &str {
         &self.input
     }
 
     fn draw_dictation(&self, frame: &mut Frame, area: Rect) {
+        self.draw_dictation_with_max_secs(frame, area, crate::shell::dictation::max_capture_secs());
+    }
+
+    fn draw_dictation_with_max_secs(&self, frame: &mut Frame, area: Rect, max_secs: u64) {
         frame.render_widget(
             Block::default().style(Style::default().bg(theme::BG_DARK)),
             area,
@@ -1306,10 +1382,11 @@ impl ChatComponent {
             );
         }
 
-        let elapsed = self
+        let elapsed_dur = self
             .dictation
             .started_at
-            .map_or(0.0, |started| started.elapsed().as_secs_f32());
+            .map_or(Duration::ZERO, |started| started.elapsed());
+        let elapsed = elapsed_dur.as_secs_f32();
         let (mark, label, hint, color) = match self.dictation.phase {
             DictationPhase::Starting => (
                 g("◌", "o"),
@@ -1317,20 +1394,29 @@ impl ChatComponent {
                 "Esc cancels".to_string(),
                 theme::BLUE,
             ),
-            DictationPhase::Recording => (
-                g("●", "*"),
-                format!(
+            DictationPhase::Recording => {
+                let remaining_secs = max_secs.saturating_sub(elapsed_dur.as_secs());
+                let near_cap =
+                    max_secs > 0 && remaining_secs <= crate::shell::status::RECORDING_CAP_WARN_SECS;
+                let base_label = format!(
                     "VOICE  {:02}:{:04.1}",
                     (elapsed / 60.0) as u32,
                     elapsed % 60.0
-                ),
-                if self.dictation.toggle {
+                );
+                let label = if near_cap {
+                    let sep = g("·", "-");
+                    format!("{base_label}  {sep} {remaining_secs}s left")
+                } else {
+                    base_label
+                };
+                let hint = if self.dictation.toggle {
                     "Option+Space to transcribe".to_string()
                 } else {
                     "release SPACE to transcribe".to_string()
-                },
-                theme::CYAN,
-            ),
+                };
+                let color = if near_cap { theme::YELLOW } else { theme::CYAN };
+                (g("●", "*"), label, hint, color)
+            }
             DictationPhase::Transcribing => {
                 let spinner = [g("◐", "-"), g("◓", "\\"), g("◑", "|"), g("◒", "/")]
                     [((elapsed * 8.0) as usize) % 4];
@@ -1929,6 +2015,7 @@ impl ChatComponent {
         self.clear_tool_ui_state();
         self.pinned = None;
         self.pinned_visible = true;
+        self.clear_confirm_tracking();
         self.pending_submission_id = None;
         self.accepted_submission_id = None;
         self.accepted_turn_id = None;
@@ -2131,7 +2218,6 @@ impl ChatComponent {
 
     /// Record the interrupted-then-sent turn and start the replacement
     /// submission. Existing queued prompts stay queued and visible.
-    #[allow(dead_code)] // Follow-up App wiring task removes this once App::dispatch calls it.
     pub fn begin_interrupt_send_submission(&mut self, prompt: String) -> Action {
         match self.turns.last_mut() {
             Some(last @ Turn::Interrupted) => *last = Turn::InterruptedSent(prompt.clone()),
@@ -2159,6 +2245,55 @@ impl ChatComponent {
         self.clear_non_model_queue_pause();
         self.turns.retain(|turn| !matches!(turn, Turn::Queued(_)));
         count
+    }
+
+    /// Apply the daemon's answer to a steer of `text`. Returns the status
+    /// line text and, when a fallback lands on an idle chat, the submission
+    /// that runs the text now instead of leaving it stranded in the queue.
+    pub fn apply_steer_result(
+        &mut self,
+        text: String,
+        result: &Result<String, SteerError>,
+    ) -> (String, Option<Action>) {
+        match steer_outcome(result) {
+            SteerOutcome::Pending { steer_id } => {
+                self.turns.push(Turn::Steer {
+                    steer_id,
+                    text,
+                    pending: true,
+                });
+                self.scroll_back = 0;
+                ("steering sent".into(), None)
+            }
+            SteerOutcome::Queue => {
+                self.turns.push(Turn::Queued(text.clone()));
+                self.queued_prompts.push_back(text);
+                self.scroll_back = 0;
+                let submitted = self.submit_next_queued_prompt();
+                let status = if submitted.is_some() {
+                    "steer unavailable · sent as the next turn"
+                } else {
+                    "steer unavailable · queued for after the turn"
+                };
+                (status.into(), submitted)
+            }
+            SteerOutcome::KeepInComposer => {
+                self.input = if self.input.is_empty() {
+                    text
+                } else {
+                    format!("{text}\n{}", self.input)
+                };
+                self.cursor = None;
+                self.reset_history_nav();
+                let status = match result {
+                    Err(SteerError::TooLong) => {
+                        "steer too long for the daemon · kept in the composer"
+                    }
+                    _ => "daemon rejected the steer · kept in the composer",
+                };
+                (status.into(), None)
+            }
+        }
     }
 
     fn submit_next_queued_prompt(&mut self) -> Option<Action> {
@@ -2883,6 +3018,7 @@ impl ChatComponent {
                     self.queued_prompts.clear();
                     self.clear_queue_pause();
                 }
+                self.prune_confirm_tracking();
                 self.md.clear();
                 self.clear_tool_ui_state();
                 self.last_wrapped_rows = None;
@@ -2930,6 +3066,13 @@ impl ChatComponent {
                     self.clear_for_new_session();
                 }
                 Some(Action::RequestNewSession { cwd: None })
+            }
+            "/rename" => {
+                if args.is_empty() {
+                    Some(Action::Status("usage: /rename <title>".into()))
+                } else {
+                    Some(Action::SetSessionTitle(args.to_string()))
+                }
             }
             "/model" => {
                 if args.is_empty() {
@@ -3027,6 +3170,77 @@ impl ChatComponent {
         self.clear_queue_pause();
     }
 
+    /// Stamp the next mount sequence on a confirm id.
+    fn stamp_confirm(&mut self, component_id: &str) -> u64 {
+        self.confirm_seq += 1;
+        self.confirm_mounts
+            .insert(component_id.to_string(), self.confirm_seq);
+        self.confirm_seq
+    }
+
+    fn forget_confirm(&mut self, component_id: &str) {
+        self.confirm_mounts.remove(component_id);
+        self.confirm_in_flight.remove(component_id);
+    }
+
+    fn clear_confirm_tracking(&mut self) {
+        self.confirm_mounts.clear();
+        self.confirm_in_flight.clear();
+    }
+
+    /// Drop confirm tracking for ids no longer shown inline or pinned.
+    fn prune_confirm_tracking(&mut self) {
+        let live: HashSet<String> = self
+            .turns
+            .iter()
+            .chain(self.pinned.iter())
+            .filter_map(|turn| match turn {
+                Turn::Component { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        self.confirm_mounts.retain(|id, _| live.contains(id));
+        self.confirm_in_flight.retain(|id, _| live.contains(id));
+    }
+
+    /// The newest unresolved confirm across the transcript and the pinned
+    /// slot: highest mount sequence first; an unstamped card falls back to its
+    /// transcript index, with the pinned slot after every turn.
+    fn newest_pending_confirm(&self) -> Option<String> {
+        let pinned_pos = self.turns.len();
+        self.turns
+            .iter()
+            .enumerate()
+            .chain(self.pinned.iter().map(|turn| (pinned_pos, turn)))
+            .filter_map(|(pos, turn)| match turn {
+                Turn::Component {
+                    id,
+                    kind,
+                    resolved: None,
+                    ..
+                } if kind == "confirm" => Some(((self.confirm_mounts.get(id).copied(), pos), id)),
+                _ => None,
+            })
+            .max_by_key(|(key, _)| *key)
+            .map(|(_, id)| id.clone())
+    }
+
+    /// Settle the newest unresolved confirm with this id, pinned first.
+    fn settle_confirm(&mut self, component_id: &str, confirmed: bool) -> bool {
+        for turn in self.pinned.iter_mut().chain(self.turns.iter_mut().rev()) {
+            if let Turn::Component {
+                id, kind, resolved, ..
+            } = turn
+            {
+                if id == component_id && kind == "confirm" && resolved.is_none() {
+                    *resolved = Some(confirmed);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn clear_for_new_session(&mut self) {
         self.reset_session_usage();
         self.turns.clear();
@@ -3034,6 +3248,7 @@ impl ChatComponent {
         self.clear_tool_ui_state();
         self.pinned = None;
         self.pinned_visible = true;
+        self.clear_confirm_tracking();
         self.queued_prompts.clear();
         self.clear_queue_pause();
         self.last_wrapped_rows = None;
@@ -3495,25 +3710,31 @@ impl Component for ChatComponent {
         if self.search.is_some() {
             return self.handle_search_key(key);
         }
-        // Confirm component resolution: a pending confirm in the transcript
-        // intercepts Y/N before they reach the composer. Find the most-recent
-        // unresolved confirm and resolve it.
-        if let Some(code) = match key.code {
+        // Confirm answers: unmodified (or Shift) Y/N on the newest unresolved
+        // confirm, inline or pinned, ask App to post the choice. The card
+        // settles only when `ComponentConfirmResult` reports the daemon
+        // accepted it; a repeat answer while the POST is in flight is dropped.
+        if let Some(confirmed) = match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') => Some(true),
             KeyCode::Char('n') | KeyCode::Char('N') => Some(false),
             _ => None,
         } {
-            // Without modifiers: don't hijack Ctrl-Y (permission) or Ctrl-N.
+            // Ctrl-Y/Ctrl-N stay on the permission and yank path; Alt is not
+            // a confirm answer.
             if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT {
-                for turn in self.turns.iter_mut().rev() {
-                    if let Turn::Component { kind, resolved, .. } = turn {
-                        if kind == "confirm" && resolved.is_none() {
-                            *resolved = Some(code);
-                            self.scroll_back = 0;
-                            // In a future phase, POST to /v1/component/event here.
-                            return None;
-                        }
+                if let Some(component_id) = self.newest_pending_confirm() {
+                    if self.confirm_in_flight.contains_key(&component_id) {
+                        return None;
                     }
+                    let seq = match self.confirm_mounts.get(&component_id) {
+                        Some(seq) => *seq,
+                        None => self.stamp_confirm(&component_id),
+                    };
+                    self.confirm_in_flight.insert(component_id.clone(), seq);
+                    return Some(Action::ComponentConfirm {
+                        component_id,
+                        confirmed,
+                    });
                 }
             }
         }
@@ -4003,6 +4224,24 @@ impl Component for ChatComponent {
                 self.push_beam(url);
                 return None;
             }
+            Action::ComponentConfirmResult {
+                component_id,
+                confirmed,
+                result,
+            } => {
+                let submitted = self.confirm_in_flight.remove(component_id);
+                // Only the mount that submitted the answer may settle; a
+                // replacement card stays answerable. Errors leave the card
+                // unresolved so the operator can answer again.
+                if result.is_ok()
+                    && submitted.is_some()
+                    && submitted == self.confirm_mounts.get(component_id).copied()
+                    && self.settle_confirm(component_id, *confirmed)
+                {
+                    self.scroll_back = 0;
+                }
+                return None;
+            }
             Action::ComposerInsert(text) => {
                 self.insert_at_cursor(text);
                 self.reset_history_nav();
@@ -4470,6 +4709,14 @@ impl Component for ChatComponent {
                             resolved: None,
                         });
                     }
+                    if kind == "confirm" {
+                        // A new mount must not be settled by the previous
+                        // mount's answer.
+                        self.confirm_in_flight.remove(component_id);
+                        self.stamp_confirm(component_id);
+                    } else {
+                        self.forget_confirm(component_id);
+                    }
                 }
                 AgentTurnEvent::ComponentUnmount { component_id, .. } => {
                     if self.pinned.as_ref().is_some_and(
@@ -4480,6 +4727,7 @@ impl Component for ChatComponent {
                     self.turns.retain(
                         |turn| !matches!(turn, Turn::Component { id, .. } if id == component_id),
                     );
+                    self.forget_confirm(component_id);
                 }
                 AgentTurnEvent::TurnFinished {
                     turn_id,
@@ -4807,6 +5055,17 @@ impl Component for ChatComponent {
                         ),
                     ]));
                 }
+                Turn::Steer { text, pending, .. } => {
+                    let mut label = format!("{}steering: {}", g("↳ ", "-> "), sanitize_line(text));
+                    if *pending {
+                        label.push_str("  · pending");
+                    }
+                    let mut style = Style::default().fg(theme::COMMENT);
+                    if *pending {
+                        style = style.add_modifier(Modifier::DIM);
+                    }
+                    lines.push(Line::from(vec![Span::styled(label, style)]));
+                }
                 Turn::Assistant(s) | Turn::Notice(s) => {
                     let rendered = md.render_at(markdown_slot, s);
                     markdown_slot += 1;
@@ -4867,7 +5126,7 @@ impl Component for ChatComponent {
                             Span::styled(
                                 format!(
                                     "{mark} {} — {}",
-                                    if confirmed { "confirmed" } else { "cancelled" },
+                                    if confirmed { "Confirmed" } else { "Declined" },
                                     sanitize_line(text)
                                 ),
                                 Style::default().fg(color),
@@ -5600,6 +5859,94 @@ mod tests {
     }
 
     #[test]
+    fn dictation_recording_state_reports_elapsed_and_level_only_while_recording() {
+        let mut chat = ChatComponent::default();
+        assert!(chat.dictation_recording_state().is_none());
+
+        chat.update(&Action::DictationStart {
+            id: 11,
+            toggle: true,
+        });
+        assert!(
+            chat.dictation_recording_state().is_none(),
+            "Starting phase is not yet recording"
+        );
+
+        chat.update(&Action::DictationCaptureStarted { id: 11 });
+        let (_, initial_level) = chat
+            .dictation_recording_state()
+            .expect("Recording phase should report state");
+        assert_eq!(initial_level, 0.0);
+
+        chat.update(&Action::DictationLevel {
+            id: 11,
+            level: 0.72,
+        });
+        let (_, level) = chat
+            .dictation_recording_state()
+            .expect("Recording phase should report latest level");
+        assert!((level - 0.72).abs() < 1e-6, "level={level}");
+
+        chat.update(&Action::DictationLevel { id: 11, level: 1.5 });
+        let (_, clamped) = chat
+            .dictation_recording_state()
+            .expect("Recording phase should clamp level");
+        assert_eq!(clamped, 1.0);
+
+        chat.update(&Action::DictationStop { id: 11 });
+        assert!(
+            chat.dictation_recording_state().is_none(),
+            "Transcribing phase clears recording state"
+        );
+
+        chat.update(&Action::DictationCancel { id: 11 });
+        assert!(chat.dictation_recording_state().is_none());
+    }
+
+    #[test]
+    fn draw_dictation_shows_yellow_cap_warning_within_ten_seconds() {
+        let mut chat = ChatComponent::default();
+        chat.update(&Action::DictationStart {
+            id: 12,
+            toggle: false,
+        });
+        chat.update(&Action::DictationCaptureStarted { id: 12 });
+        chat.update(&Action::DictationLevel { id: 12, level: 0.4 });
+        chat.dictation.started_at = Some(Instant::now());
+
+        let render = |chat: &ChatComponent, max_secs: u64| -> (String, Color) {
+            let backend = ratatui::backend::TestBackend::new(72, 4);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal
+                .draw(|frame| {
+                    chat.draw_dictation_with_max_secs(frame, Rect::new(0, 0, 72, 4), max_secs);
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let mut header = String::new();
+            let mut voice_fg = Color::Reset;
+            for x in 0..72 {
+                let cell = &buf[(x, 0)];
+                header.push_str(cell.symbol());
+                if cell.symbol() == "V" && voice_fg == Color::Reset {
+                    voice_fg = cell.fg;
+                }
+            }
+            (header, voice_fg)
+        };
+
+        let (normal_header, normal_fg) = render(&chat, 300);
+        assert!(normal_header.contains("VOICE"), "{normal_header:?}");
+        assert!(!normal_header.contains("left"), "{normal_header:?}");
+        assert_eq!(normal_fg, theme::CYAN);
+
+        let (warn_header, warn_fg) = render(&chat, 8);
+        assert!(warn_header.contains("VOICE"), "{warn_header:?}");
+        assert!(warn_header.contains("s left"), "{warn_header:?}");
+        assert_eq!(warn_fg, theme::YELLOW);
+    }
+
+    #[test]
     fn component_render_replaces_and_unmounts_by_id() {
         let mut chat = ChatComponent::default();
         let sid = AgentSessionId(Uuid::new_v4());
@@ -6234,6 +6581,18 @@ mod tests {
         assert!(
             chat.queued_prompts.is_empty(),
             "old follow-ups cannot run after /new"
+        );
+    }
+
+    #[test]
+    fn slash_rename_requires_title_and_preserves_spaces() {
+        let mut chat = ChatComponent::default();
+        assert!(matches!(
+            chat.run_slash("/rename", ""),
+            Some(Action::Status(_))
+        ));
+        assert!(
+            matches!(chat.run_slash("/rename", "  New project title  "), Some(Action::SetSessionTitle(title)) if title == "New project title")
         );
     }
 
@@ -8619,6 +8978,143 @@ mod tests {
     }
 
     #[test]
+    fn steer_outcome_maps_classified_daemon_responses() {
+        use crate::shell::client::classify_steer_response;
+        use reqwest::StatusCode;
+
+        let outcome = |status, body: &str| steer_outcome(&classify_steer_response(status, body));
+        assert_eq!(
+            outcome(StatusCode::ACCEPTED, r#"{"steer_id":"st-1"}"#),
+            SteerOutcome::Pending {
+                steer_id: "st-1".into()
+            }
+        );
+        // Steering unavailable for this turn: fall back to the follow-up queue.
+        assert_eq!(outcome(StatusCode::NOT_FOUND, ""), SteerOutcome::Queue);
+        assert_eq!(
+            outcome(StatusCode::CONFLICT, r#"{"error":"no_active_turn"}"#),
+            SteerOutcome::Queue
+        );
+        assert_eq!(
+            outcome(
+                StatusCode::TOO_MANY_REQUESTS,
+                r#"{"error":"steering_full"}"#
+            ),
+            SteerOutcome::Queue
+        );
+        assert_eq!(outcome(StatusCode::ACCEPTED, "{}"), SteerOutcome::Queue);
+        assert_eq!(
+            steer_outcome(&Err(SteerError::Transport)),
+            SteerOutcome::Queue
+        );
+        // The daemon refused the text itself: the operator gets it back.
+        assert_eq!(
+            outcome(StatusCode::PAYLOAD_TOO_LARGE, ""),
+            SteerOutcome::KeepInComposer
+        );
+        assert_eq!(
+            outcome(StatusCode::BAD_REQUEST, r#"{"error":"empty"}"#),
+            SteerOutcome::KeepInComposer
+        );
+    }
+
+    #[test]
+    fn steer_accepted_adds_pending_steering_line_keyed_by_steer_id() {
+        let mut chat = ChatComponent {
+            busy: true,
+            ..Default::default()
+        };
+        chat.turns.push(Turn::User("root".into()));
+        let (status, submit) = chat.apply_steer_result("focus on tests".into(), &Ok("st-7".into()));
+        assert_eq!(status, "steering sent");
+        assert!(submit.is_none());
+        assert!(chat.queued_prompts.is_empty());
+        assert!(matches!(
+            chat.turns.last(),
+            Some(Turn::Steer { steer_id, text, pending: true })
+                if steer_id == "st-7" && text == "focus on tests"
+        ));
+        let rendered = render_chat_to_string(&mut chat, 80, 12);
+        assert!(
+            rendered.contains("steering: focus on tests"),
+            "steer line must render, got: {rendered:?}"
+        );
+    }
+
+    #[test]
+    fn steer_fallback_queues_behind_a_busy_turn_and_runs_now_when_idle() {
+        for err in [
+            SteerError::Unsupported,
+            SteerError::NoActiveTurn,
+            SteerError::Full,
+            SteerError::Transport,
+        ] {
+            let mut busy = ChatComponent {
+                busy: true,
+                ..Default::default()
+            };
+            let (status, submit) = busy.apply_steer_result("focus".into(), &Err(err));
+            assert_eq!(status, "steer unavailable · queued for after the turn");
+            assert!(submit.is_none());
+            assert_eq!(
+                busy.queued_prompts
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                vec!["focus"]
+            );
+            assert!(matches!(busy.turns.last(), Some(Turn::Queued(text)) if text == "focus"));
+            assert!(!busy
+                .turns
+                .iter()
+                .any(|turn| matches!(turn, Turn::Steer { .. })));
+        }
+
+        // The turn finished before the daemon answered: run the text now
+        // instead of stranding it in a queue nothing will drain.
+        let mut idle = ChatComponent::default();
+        let (status, submit) =
+            idle.apply_steer_result("focus".into(), &Err(SteerError::NoActiveTurn));
+        assert_eq!(status, "steer unavailable · sent as the next turn");
+        assert!(matches!(
+            submit,
+            Some(Action::SubmitPrompt { prompt, .. }) if prompt == "focus"
+        ));
+        assert!(idle.queued_prompts.is_empty());
+        assert!(matches!(idle.turns.last(), Some(Turn::User(text)) if text == "focus"));
+    }
+
+    #[test]
+    fn steer_refusal_keeps_text_in_composer_ahead_of_a_new_draft() {
+        let mut chat = ChatComponent {
+            busy: true,
+            ..Default::default()
+        };
+        let (status, submit) =
+            chat.apply_steer_result("too much".into(), &Err(SteerError::TooLong));
+        assert_eq!(
+            status,
+            "steer too long for the daemon · kept in the composer"
+        );
+        assert!(submit.is_none());
+        assert_eq!(chat.input, "too much");
+
+        let mut drafted = ChatComponent {
+            busy: true,
+            input: "new draft".into(),
+            ..Default::default()
+        };
+        let (status, _) = drafted.apply_steer_result("refused".into(), &Err(SteerError::Rejected));
+        assert_eq!(status, "daemon rejected the steer · kept in the composer");
+        assert_eq!(drafted.input, "refused\nnew draft");
+        assert!(drafted.queued_prompts.is_empty());
+        assert!(!drafted
+            .turns
+            .iter()
+            .any(|turn| matches!(turn, Turn::Steer { .. })));
+    }
+
+    #[test]
     fn busy_enter_footer_shows_steer_queue_interrupt_hint_only_while_busy() {
         let mut chat = ChatComponent::default();
         chat.turns.push(Turn::User("hi".into()));
@@ -9867,5 +10363,164 @@ mod tests {
             .expect("marker row");
         assert!(marker.contains(g("…", "...")), "{marker:?}");
         assert!(rendered.lines().all(|l| l.chars().count() <= 40));
+    }
+
+    // ── confirm answers (#1745) ─────────────────────────────────────────────
+
+    fn confirm_render(id: &str, body: &str, pinned: bool) -> Action {
+        Action::AgentEvent(Box::new(AgentTurnEvent::ComponentRender {
+            session_id: AgentSessionId(Uuid::from_u128(0x1745)),
+            component_id: id.into(),
+            kind: "confirm".into(),
+            props: json!({ "body": body, "pinned": pinned }),
+            replace: true,
+        }))
+    }
+
+    fn confirm_result(id: &str, confirmed: bool, result: Result<(), String>) -> Action {
+        Action::ComponentConfirmResult {
+            component_id: id.into(),
+            confirmed,
+            result,
+        }
+    }
+
+    fn confirm_state(chat: &ChatComponent, id: &str) -> Option<bool> {
+        chat.turns
+            .iter()
+            .chain(chat.pinned.iter())
+            .find_map(|turn| match turn {
+                Turn::Component {
+                    id: cid, resolved, ..
+                } if cid == id => Some(*resolved),
+                _ => None,
+            })
+            .expect("confirm mounted")
+    }
+
+    fn is_confirm(action: &Option<Action>, id: &str, want: bool) -> bool {
+        matches!(
+            action,
+            Some(Action::ComponentConfirm { component_id, confirmed })
+                if component_id == id && *confirmed == want
+        )
+    }
+
+    #[test]
+    fn confirm_answer_y_emits_once_and_ignores_repeats_while_in_flight() {
+        let mut chat = ChatComponent::default();
+        chat.update(&confirm_render("c1", "ship it", false));
+
+        let first = chat.handle_key(key(KeyCode::Char('y')));
+        assert!(is_confirm(&first, "c1", true), "{first:?}");
+        assert_eq!(confirm_state(&chat, "c1"), None);
+
+        assert!(chat.handle_key(key(KeyCode::Char('y'))).is_none());
+        assert!(chat.handle_key(key(KeyCode::Char('n'))).is_none());
+        assert_eq!(confirm_state(&chat, "c1"), None);
+        assert!(chat.input.is_empty(), "{:?}", chat.input);
+    }
+
+    #[test]
+    fn confirm_answer_shift_y_confirms_and_n_declines() {
+        let mut chat = ChatComponent::default();
+        chat.update(&confirm_render("c1", "ship it", false));
+        let shift_y = chat.handle_key(KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT));
+        assert!(is_confirm(&shift_y, "c1", true), "{shift_y:?}");
+
+        let mut chat = ChatComponent::default();
+        chat.update(&confirm_render("c2", "drop it", false));
+        let n = chat.handle_key(key(KeyCode::Char('n')));
+        assert!(is_confirm(&n, "c2", false), "{n:?}");
+        assert_eq!(confirm_state(&chat, "c2"), None);
+    }
+
+    #[test]
+    fn confirm_answer_ignores_ctrl_y_and_alt_y() {
+        let mut chat = ChatComponent::default();
+        chat.update(&confirm_render("c1", "ship it", false));
+        let ctrl_y = chat.handle_key(ctrl('y'));
+        assert!(
+            !matches!(ctrl_y, Some(Action::ComponentConfirm { .. })),
+            "{ctrl_y:?}"
+        );
+        let alt_y = chat.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT));
+        assert!(
+            !matches!(alt_y, Some(Action::ComponentConfirm { .. })),
+            "{alt_y:?}"
+        );
+        assert_eq!(confirm_state(&chat, "c1"), None);
+        // Neither key put the card in flight: a plain Y still answers it.
+        let y = chat.handle_key(key(KeyCode::Char('y')));
+        assert!(is_confirm(&y, "c1", true), "{y:?}");
+    }
+
+    #[test]
+    fn confirm_answer_ok_settles_card_and_releases_y_to_composer() {
+        for (confirmed, answer, label) in [
+            (true, 'y', format!("{} Confirmed", g("✓", "+"))),
+            (false, 'n', format!("{} Declined", g("✗", "x"))),
+        ] {
+            let mut chat = ChatComponent::default();
+            chat.update(&confirm_render("c1", "ship it", false));
+            let action = chat.handle_key(key(KeyCode::Char(answer)));
+            assert!(is_confirm(&action, "c1", confirmed), "{action:?}");
+            chat.scroll_back = 5;
+
+            chat.update(&confirm_result("c1", confirmed, Ok(())));
+            assert_eq!(confirm_state(&chat, "c1"), Some(confirmed));
+            assert_eq!(chat.scroll_back, 0);
+            let screen = render_chat_to_string(&mut chat, 80, 20);
+            assert!(screen.contains(&label), "{screen}");
+
+            assert!(chat.handle_key(key(KeyCode::Char('y'))).is_none());
+            assert_eq!(chat.input, "y");
+        }
+    }
+
+    #[test]
+    fn confirm_answer_err_leaves_card_answerable() {
+        let mut chat = ChatComponent::default();
+        chat.update(&confirm_render("c1", "ship it", false));
+        let first = chat.handle_key(key(KeyCode::Char('y')));
+        assert!(is_confirm(&first, "c1", true), "{first:?}");
+        chat.scroll_back = 3;
+
+        chat.update(&confirm_result("c1", true, Err("HTTP 500".into())));
+        assert_eq!(confirm_state(&chat, "c1"), None);
+        assert_eq!(chat.scroll_back, 3);
+
+        let retry = chat.handle_key(key(KeyCode::Char('n')));
+        assert!(is_confirm(&retry, "c1", false), "{retry:?}");
+    }
+
+    #[test]
+    fn confirm_answer_targets_newer_pinned_then_older_inline() {
+        let mut chat = ChatComponent::default();
+        chat.update(&confirm_render("inline", "older", false));
+        chat.update(&confirm_render("pin", "newer", true));
+
+        let first = chat.handle_key(key(KeyCode::Char('y')));
+        assert!(is_confirm(&first, "pin", true), "{first:?}");
+        chat.update(&confirm_result("pin", true, Ok(())));
+        assert_eq!(confirm_state(&chat, "pin"), Some(true));
+
+        let second = chat.handle_key(key(KeyCode::Char('n')));
+        assert!(is_confirm(&second, "inline", false), "{second:?}");
+    }
+
+    #[test]
+    fn confirm_answer_for_replaced_mount_does_not_settle_replacement() {
+        let mut chat = ChatComponent::default();
+        chat.update(&confirm_render("c1", "first", false));
+        let first = chat.handle_key(key(KeyCode::Char('y')));
+        assert!(is_confirm(&first, "c1", true), "{first:?}");
+
+        chat.update(&confirm_render("c1", "second", false));
+        chat.update(&confirm_result("c1", true, Ok(())));
+        assert_eq!(confirm_state(&chat, "c1"), None);
+
+        let retry = chat.handle_key(key(KeyCode::Char('n')));
+        assert!(is_confirm(&retry, "c1", false), "{retry:?}");
     }
 }
