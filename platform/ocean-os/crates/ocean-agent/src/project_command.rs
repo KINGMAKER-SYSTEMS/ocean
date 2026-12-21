@@ -251,6 +251,66 @@ mod tests {
     use crate::config::{ProjectCompatibility, ProjectSource};
 
     #[test]
+    fn expand_loads_project_compatibility_from_config_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        let config_dir = temp.path().join("config");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join(".claude/commands")).unwrap();
+        fs::create_dir(&config_dir).unwrap();
+        fs::write(root.join(".claude/commands/deploy.md"), "deploy $ARGUMENTS").unwrap();
+        let root = root.canonicalize().unwrap();
+        let grants = vec![ProjectCompatibility {
+            root: root.clone(),
+            sources: vec![ProjectSource::Claude],
+        }];
+        let config = DaemonConfig {
+            project_compatibility: grants.clone(),
+            ..Default::default()
+        };
+        fs::write(
+            config_dir.join("ocean.toml"),
+            toml::to_string(&config).unwrap(),
+        )
+        .unwrap();
+        let intent = ProjectCommandIntent {
+            root: root.to_string_lossy().into_owned(),
+            name: "/deploy".into(),
+            arguments: "production".into(),
+        };
+
+        assert_eq!(
+            expand(&root, &config_dir, &intent).unwrap(),
+            expand_with_grants(&root, &grants, &intent).unwrap()
+        );
+    }
+
+    #[test]
+    fn expand_returns_config_parse_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("ocean.toml"), "not = [valid").unwrap();
+        let intent = ProjectCommandIntent {
+            root: String::new(),
+            name: String::new(),
+            arguments: String::new(),
+        };
+
+        assert!(expand(temp.path(), temp.path(), &intent).is_err());
+    }
+
+    #[test]
+    fn expand_rejects_oversized_arguments() {
+        let temp = tempfile::tempdir().unwrap();
+        let intent = ProjectCommandIntent {
+            root: String::new(),
+            name: String::new(),
+            arguments: "x".repeat(MAX_ARGUMENTS + 1),
+        };
+
+        assert!(expand(temp.path(), temp.path(), &intent).is_err());
+    }
+
+    #[test]
     fn incomplete_granted_source_refuses_command_from_other_source() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();

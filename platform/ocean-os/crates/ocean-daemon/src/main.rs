@@ -218,6 +218,8 @@ mod turn_continuation;
 /// Ephemeral OpenAI Realtime client-secret mint (voice phases 2/3) — the
 /// pure pieces behind `POST /v1/voice/realtime/client-secret`.
 mod voice_realtime;
+/// Experimental Codex app-server realtime client.
+mod voice_realtime_codex;
 /// xAI STT + TTS endpoints (voice phase 4) — the daemon holds the xAI key
 /// so the surface proxy never needs it.
 mod voice_speech;
@@ -8445,6 +8447,14 @@ async fn agent_sessions(
             let (active_turn, active_state) = active_request_for_session(&requests, s.id)
                 .map(|(id, state)| (Some(id), Some(state)))
                 .unwrap_or((None, None));
+            let grouping = ocean_core::classify_session(
+                s.client_type.as_deref(),
+                s.user_messages.unwrap_or(0),
+                s.cwd
+                    .as_deref()
+                    .or(s.workspace_root.as_deref())
+                    .unwrap_or_default(),
+            );
             AgentSessionSummary {
                 id: sdk_sid(s.id),
                 title: s.title,
@@ -8465,6 +8475,9 @@ async fn agent_sessions(
                         id: p.id.to_string(),
                         name: p.name.clone(),
                     }),
+                client_type: s.client_type.clone(),
+                session_kind: Some(grouping.kind.as_str().to_string()),
+                session_group: grouping.sub_group,
             }
         })
         .collect();
@@ -8835,15 +8848,95 @@ async fn agent_session_config_get(
     }
 }
 
-/// Body for `PATCH /v1/agent/sessions/{id}/config`. v1 accepts `model` and
-/// an optional `title`; permission_mode / skills / mcp are daemon-global
-/// state today and their per-session versions are v2 scope.
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Body for `PATCH /v1/agent/sessions/{id}/config`. v1 accepts a JSON object
+/// with `model` and/or `title` (at least one must be provided); permission_mode
+/// / skills / mcp are daemon-global state today and their per-session versions
+/// are v2 scope.
+#[derive(Debug)]
 struct AgentSessionConfigPatchRequest {
-    model: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
     title: Option<String>,
+}
+
+impl<'de> serde::Deserialize<'de> for AgentSessionConfigPatchRequest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PatchVisitor;
+        impl<'de> serde::de::Visitor<'de> for PatchVisitor {
+            type Value = AgentSessionConfigPatchRequest;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object with `model` and/or `title`")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let (mut model, mut title) = (None, None);
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "model" if model.is_none() => model = Some(map.next_value()?),
+                        "title" if title.is_none() => title = Some(map.next_value()?),
+                        "model" => return Err(serde::de::Error::duplicate_field("model")),
+                        "title" => return Err(serde::de::Error::duplicate_field("title")),
+                        _ => {
+                            return Err(serde::de::Error::unknown_field(&key, &["model", "title"]));
+                        }
+                    }
+                }
+                Ok(AgentSessionConfigPatchRequest {
+                    model: model.flatten(),
+                    title: title.flatten(),
+                })
+            }
+        }
+        deserializer.deserialize_map(PatchVisitor)
+    }
+}
+
+fn persist_session_title_with_lease(
+    state: &AppState,
+    session_id: AgentSessionId,
+    session_lease: &ocean_agent::SessionOperationLease,
+    title: &str,
+) -> Result<ocean_agent::SessionModelConfig, (StatusCode, Json<serde_json::Value>)> {
+    let err = |code, msg: &str| (code, Json(json!({ "ok": false, "error": msg })));
+    if title.trim().is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "title must not be empty"));
+    }
+    let persisted = state
+        .runtime
+        .set_session_title_with_lease(session_lease, title)
+        .map_err(|error| {
+            tracing::warn!(%session_id, %error, "agent_session_config_patch: title persist failed");
+            err(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+        })?;
+    if !persisted {
+        return Err(err(StatusCode::NOT_FOUND, "session not found"));
+    }
+    let reloaded = state
+        .runtime
+        .session_model_config_optional(core_sid(session_id))
+        .map_err(|error| {
+            tracing::warn!(%session_id, %error, "agent_session_config_patch: title reload failed");
+            err(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+        })?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "session not found"))?;
+    // Publish a session-scoped title notification while the lease is held,
+    // without advancing `config_revision` or triggering transcript `/sync`.
+    emit_agent(
+        &state.events,
+        &state.agent_events,
+        session_id,
+        AgentTurnEvent::Extension {
+            extension: "ocean.session_title_changed".into(),
+            payload: json!({
+                "session_id": session_id,
+                "title": &reloaded.title,
+                "title_source": reloaded.title_source,
+            }),
+            scope: Some(session_id),
+        },
+    );
+    Ok(reloaded)
 }
 
 /// `PATCH /v1/agent/sessions/{id}/config` — session-config RPC v1 (write).
@@ -8865,7 +8958,30 @@ async fn agent_session_config_patch(
             Json(json!({ "ok": false, "error": "invalid_request" })),
         );
     };
-    let requested = req.model.trim();
+    let Some(raw_model) = req.model.as_deref() else {
+        let Some(title) = req.title.as_deref() else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "invalid_request" })),
+            );
+        };
+        let Ok(session_lease) = state.runtime.try_session_operation(core_sid(session_id)) else {
+            return (
+                StatusCode::CONFLICT,
+                Json(
+                    json!({ "ok": false, "error": "session has an active operation; try again shortly" }),
+                ),
+            );
+        };
+        return match persist_session_title_with_lease(&state, session_id, &session_lease, title) {
+            Ok(config) => (
+                StatusCode::OK,
+                Json(session_config_json(&state, session_id, &config)),
+            ),
+            Err(resp) => resp,
+        };
+    };
+    let requested = raw_model.trim();
     let known = match resolve_session_model(requested).await {
         Ok(known) => known,
         Err(rejection) => {
@@ -8926,30 +9042,10 @@ async fn agent_session_config_patch(
     // lost if the model write fails mid-way. `title_source: "user"` keeps
     // automatic titling from ever replacing it, and `set_user_title` trims.
     if let Some(title) = req.title.as_deref() {
-        if title.trim().is_empty() {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "ok": false, "error": "title must not be empty" })),
-            );
-        }
-        match state
-            .runtime
-            .set_session_title_with_lease(&session_lease, title)
+        if let Err(resp) =
+            persist_session_title_with_lease(&state, session_id, &session_lease, title)
         {
-            Ok(true) => {}
-            Ok(false) => {
-                return (
-                    StatusCode::NOT_FOUND,
-                    Json(json!({ "ok": false, "error": "session not found" })),
-                );
-            }
-            Err(error) => {
-                tracing::warn!(%session_id, %error, "agent_session_config_patch: title persist failed");
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "ok": false, "error": "internal server error" })),
-                );
-            }
+            return resp;
         }
     }
     // Model changes have their own scoped `SessionConfigChanged` event below.
@@ -9585,11 +9681,20 @@ async fn voice_stt(
             .get(header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok()),
     );
-    match voice_speech::transcribe(&key, &body, audio_format).await {
+    match voice_speech::transcribe(
+        &key,
+        &body,
+        audio_format,
+        voice_speech::XAI_STT_URL,
+        voice_speech::stt_timeout_for_clip_len(body.len()),
+    )
+    .await
+    {
         Ok(text) => (StatusCode::OK, Json(json!({ "text": text }))),
         Err(err) => {
-            tracing::warn!(error = %err, "stt upstream failed");
-            (StatusCode::BAD_GATEWAY, Json(json!({ "error": err })))
+            let message = err.describe(voice_speech::SttProviderId::Xai);
+            tracing::warn!(error = %message, "stt upstream failed");
+            (StatusCode::BAD_GATEWAY, Json(json!({ "error": message })))
         }
     }
 }
@@ -21421,18 +21526,55 @@ esac
         assert_eq!(refused.title.as_deref(), Some("handpicked label"));
         assert_eq!(refused.title_source, Some(ocean_agent::TitleSource::User));
 
-        // A title-only PATCH (same model) still records the user title.
+        // A title-only PATCH (without `model`) persists the user title,
+        // publishes a session-scoped title-change event, and leaves the
+        // session's model, config_revision, and transcript sync untouched.
+        let revision_before = model_only["config_revision"].as_u64();
+        let events_before = state.agent_events.history.lock().unwrap().len();
         let (status, raw) = session_config_http_request(
             app.clone(),
             Method::PATCH,
             uri.clone(),
-            Some(json!({ "model": known.id, "title": "renamed once more" })),
+            Some(json!({ "title": "  renamed   once   more  " })),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
         let renamed = session_config_response_json(&raw);
         assert_eq!(renamed["title"], "renamed once more");
         assert_eq!(renamed["title_source"], "user");
+        assert_eq!(renamed["model"], other.id);
+        assert_eq!(renamed["config_revision"].as_u64(), revision_before);
+        let history = state.agent_events.history.lock().unwrap();
+        let new_events: Vec<_> = history.iter().skip(events_before).collect();
+        assert_eq!(new_events.len(), 1);
+        assert!(matches!(
+            &new_events[0].event,
+            AgentTurnEvent::Extension { extension, payload, scope }
+                if extension == "ocean.session_title_changed"
+                    && *scope == Some(AgentSessionId(core_id))
+                    && payload["title"] == "renamed once more"
+                    && payload["title_source"] == "user"
+        ));
+        drop(history);
+
+        // Positional arrays (e.g. `[null, "Renamed"]`) and empty `{}` bodies
+        // must be rejected as invalid_request without mutating the session.
+        for bad in [json!([null, "Positional rename"]), json!({})] {
+            let (status, raw) =
+                session_config_http_request(app.clone(), Method::PATCH, uri.clone(), Some(bad))
+                    .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                session_config_response_json(&raw),
+                json!({ "ok": false, "error": "invalid_request" })
+            );
+        }
+        let unchanged = state
+            .runtime
+            .session_model_config_optional(core_id)
+            .unwrap()
+            .expect("persisted session config");
+        assert_eq!(unchanged.title.as_deref(), Some("renamed once more"));
 
         // The extra-key rule still holds for keys other than model/title.
         let (status, raw) = session_config_http_request(
