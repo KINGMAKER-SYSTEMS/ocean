@@ -1,14 +1,15 @@
-//! xAI speech endpoints (voice phase 4) with an OpenAI STT fallback.
+//! xAI speech endpoints (voice phase 4) with OpenAI STT fallback (`whisper-1`).
 //!
 //! `POST /v1/voice/stt` and `POST /v1/voice/tts` let a surface transcribe or
-//! synthesize speech through xAI without ever holding a provider key: the daemon
-//! resolves the xAI credential (env `XAI_API_KEY` / auth.json `xai` block)
-//! per-request via `ocean-providers`, then relays the result back. The surface
-//! proxy forwards its `/api/stt` and `/api/tts` routes here.
+//! synthesize speech without ever holding a provider key: the daemon resolves
+//! the xAI credential (env `XAI_API_KEY` / auth.json `xai` block) per-request
+//! via `ocean-providers`, then relays the result back. The surface proxy
+//! forwards its `/api/stt` and `/api/tts` routes here.
 //!
 //! `POST /v1/voice/stt` tries xAI first and falls back to OpenAI `whisper-1`
-//! (dedicated realtime voice credential) only when xAI is unconfigured or fails
-//! with a transport error or 5xx; see `transcribe_with_fallback`.
+//! (`resolve_openai_realtime_api_key`, dedicated realtime voice credential)
+//! only when xAI is unconfigured or fails with a transport/timeout error or
+//! 5xx; see `transcribe_with_fallback`.
 //!
 //! The handler glue lives in `main.rs`; this module owns the pure pieces
 //! (multipart builder, JSON body builder, upstream calls, fallback policy) so
@@ -16,6 +17,7 @@
 
 use std::{fmt, str::FromStr, sync::LazyLock, time::Duration};
 
+use regex::Regex;
 use reqwest::StatusCode;
 
 use serde::Deserialize;
@@ -33,6 +35,15 @@ pub(crate) const OPENAI_STT_FIELDS: [(&str, &str); 3] = [
     ("response_format", "json"),
 ];
 const MAX_UPSTREAM_ERROR_DETAIL: usize = 1024;
+
+/// Shared deadline across xAI + OpenAI STT attempts in `POST /v1/voice/stt`.
+/// Leaves headroom inside the Surface proxy's 120s `JSON_FORWARD_TIMEOUT` for
+/// upload/relay overhead while keeping fallback room after an xAI timeout.
+pub(crate) const STT_TOTAL_TIMEOUT: Duration = Duration::from_secs(95);
+
+/// Per-provider STT attempt ceiling (leaves ~40s for OpenAI fallback inside
+/// `STT_TOTAL_TIMEOUT` even if xAI hangs for its full attempt).
+pub(crate) const STT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(55);
 
 static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
@@ -80,11 +91,11 @@ pub(crate) enum SttUpstreamError {
     RequestFailed,
     InvalidResponse,
 }
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used when local STT provider wiring lands")
-)]
 impl SttUpstreamError {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used when local STT provider wiring lands")
+    )]
     pub(crate) fn is_retryable(self) -> bool {
         matches!(
             self,
@@ -440,8 +451,74 @@ fn bounded_detail(body: &str) -> String {
     detail
 }
 
+/// Strip credentials, signed links, auth headers, secret key-value fields, and
+/// long opaque tokens from upstream error text before bounding for logs or
+/// client error responses.
+fn sanitize_upstream_error(raw: &str, api_key: &str) -> String {
+    static URL_USERINFO_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\b(https?://)[^/\s@]+@").expect("valid regex"));
+    static URL_QUERY_FRAG_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)\b(https?://[^\s?#"'<>]+)[?#][^\s"'<>]*"#).expect("valid regex")
+    });
+    static AUTH_SCHEME_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)\b(Bearer|Basic)([ \t]+)([^\s"';,<>]+)"#).expect("valid regex")
+    });
+    static SECRET_KV_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?i)(["']?)([a-z0-9_-]*(?:_key|token|secret|password|signature|cookie)|key)(["']?)(\s*[=:]\s*)(?:"([^"]*)"|'([^']*)'|(\[REDACTED\]|[^\s;,&<>}\]]+))"#,
+        )
+        .expect("valid regex")
+    });
+    static LONG_TOKEN_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b[A-Za-z0-9_\-]{32,}\b").expect("valid regex"));
+
+    let mut sanitized = if api_key.is_empty() {
+        raw.to_owned()
+    } else {
+        raw.replace(api_key, "[REDACTED]")
+    };
+    sanitized = URL_USERINFO_RE
+        .replace_all(&sanitized, "${1}[REDACTED]@")
+        .into_owned();
+    sanitized = URL_QUERY_FRAG_RE
+        .replace_all(&sanitized, "${1}")
+        .into_owned();
+    sanitized = AUTH_SCHEME_RE
+        .replace_all(&sanitized, |caps: &regex::Captures<'_>| {
+            if &caps[3] == "[REDACTED]" {
+                caps[0].to_owned()
+            } else {
+                format!("{}{}[REDACTED]", &caps[1], &caps[2])
+            }
+        })
+        .into_owned();
+    sanitized = SECRET_KV_RE
+        .replace_all(&sanitized, |caps: &regex::Captures<'_>| {
+            if caps.get(7).map(|m| m.as_str()) == Some("[REDACTED]") {
+                return caps[0].to_owned();
+            }
+            let quote = if caps.get(5).is_some() {
+                "\""
+            } else if caps.get(6).is_some() {
+                "'"
+            } else {
+                ""
+            };
+            format!(
+                "{}{}{}{}{quote}[REDACTED]{quote}",
+                &caps[1], &caps[2], &caps[3], &caps[4]
+            )
+        })
+        .into_owned();
+    sanitized = LONG_TOKEN_RE
+        .replace_all(&sanitized, "[REDACTED]")
+        .into_owned();
+    bounded_detail(&sanitized)
+}
+
 async fn post_stt_form(
     client: &reqwest::Client,
+    provider: &'static str,
     url: &str,
     api_key: &str,
     form: reqwest::multipart::Form,
@@ -453,41 +530,33 @@ async fn post_stt_form(
         .send()
         .await
         .map_err(|e| {
-            if e.is_builder() {
-                SttError::Request(e.without_url().to_string())
+            let is_builder = e.is_builder();
+            let detail = sanitize_upstream_error(&e.without_url().to_string(), api_key);
+            if is_builder {
+                SttError::Request(detail)
             } else {
-                SttError::Transport(e.without_url().to_string())
+                SttError::Transport(detail)
             }
         })?;
     let status = resp.status();
-    let body = match resp.bytes().await {
-        Ok(body) => body,
-        // The upstream already answered with a definite failure status; a broken
-        // diagnostic body must not turn a 4xx into a retryable transport error.
-        Err(_) if !status.is_success() => {
-            return Err(SttError::Status {
-                status,
-                detail: "error body could not be read".to_string(),
-            });
-        }
-        Err(e) => return Err(SttError::Transport(e.without_url().to_string())),
-    };
-    // Classify failures before JSON decoding: provider outages may serve HTML.
+    // Classify HTTP errors directly from the status line without reading or
+    // forwarding provider-controlled bodies: a truncated/stalled 4xx body must
+    // preserve its definite 4xx status (never downgrade to Transport and trigger
+    // fallback), and raw upstream error text must never reach logs or clients.
     if !status.is_success() {
-        let body = String::from_utf8_lossy(&body);
-        // Redact before bounding, including keys that cross the truncation boundary.
-        let redacted = if api_key.is_empty() {
-            body.into_owned()
-        } else {
-            body.replace(api_key, "[REDACTED]")
-        };
         return Err(SttError::Status {
             status,
-            detail: bounded_detail(&redacted),
+            detail: format!("{provider} transcription endpoint returned an error"),
         });
     }
-    let payload: Value =
-        serde_json::from_slice(&body).map_err(|e| SttError::Malformed(e.to_string()))?;
+    let body = resp.bytes().await.map_err(|e| {
+        SttError::Transport(sanitize_upstream_error(
+            &e.without_url().to_string(),
+            api_key,
+        ))
+    })?;
+    let payload: Value = serde_json::from_slice(&body)
+        .map_err(|e| SttError::Malformed(sanitize_upstream_error(&e.to_string(), api_key)))?;
     Ok(stt_text(&payload))
 }
 
@@ -545,7 +614,7 @@ pub(crate) async fn transcribe(
     Ok(stt_text(&stt_post(stt_url, api_key, form, timeout).await?))
 }
 
-/// POST raw audio bytes to OpenAI `whisper-1` (fallback provider).
+/// POST raw audio bytes to OpenAI's audio transcription endpoint (`whisper-1`, fallback provider).
 pub(crate) async fn transcribe_openai(
     api_key: &str,
     audio_bytes: &[u8],
@@ -554,7 +623,7 @@ pub(crate) async fn transcribe_openai(
     transcribe_openai_at(&HTTP, OPENAI_STT_URL, api_key, audio_bytes, format).await
 }
 
-async fn transcribe_openai_at(
+pub(crate) async fn transcribe_openai_at(
     client: &reqwest::Client,
     url: &str,
     api_key: &str,
@@ -562,7 +631,7 @@ async fn transcribe_openai_at(
     format: SttAudioFormat,
 ) -> Result<String, SttError> {
     let form = build_openai_stt_form(audio_bytes, format).map_err(SttError::Request)?;
-    post_stt_form(client, url, api_key, form).await
+    post_stt_form(client, "openai", url, api_key, form).await
 }
 
 /// POST the TTS body to xAI and return the audio bytes with the upstream

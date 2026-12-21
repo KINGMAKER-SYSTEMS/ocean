@@ -52,6 +52,10 @@ single-threaded measurement only.
 
 ## Verification
 
+- For owned collection heartbeat callbacks and interruption, run
+  `cargo test -p ocean-walker --test collect_heartbeat`.
+- For directory, file size, and `node_modules` filters, run
+  `cargo test -p ocean-walker --test walk_filter`.
 - For filtered request limits, run `cargo test -p ocean-walker --test request_limit`.
 
 - For closure-based traversal decisions, run
