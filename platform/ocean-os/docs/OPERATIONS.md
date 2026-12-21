@@ -128,6 +128,10 @@ example `OCEAN_LOCAL_PARALLEL=http://127.0.0.1:8080/v1=4`.
 under the system temporary directory); every process that shares a server must
 use the same one. The gate is Unix only. If the directory cannot be used for
 several seconds, a turn falls back to the per-process gate.
+`ocean-daemon --gate-status` prints one line per queue on this host, as
+`model-gate <key> live L/S, queued N, oldest pending <age>`, removes tickets
+left by exited processes on the way, and exits 1 with `STUCK` when turns have
+waited 15 minutes while a slot is free.
 
 Add a backup login in either of these ways:
 
