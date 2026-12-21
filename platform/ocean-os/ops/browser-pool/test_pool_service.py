@@ -528,13 +528,14 @@ class DockerRuntimeContractTests(unittest.TestCase):
                 "--publish", "127.0.0.1::9222",
                 "--publish", "127.0.0.1::6080",
                 "--env", "OCEAN_BROWSER_PROFILE=/profile",
-                "--env", "OCEAN_BROWSER_HEADLESS=1",
+                "--env", "OCEAN_BROWSER_HEADLESS=0",
                 "--env", "OCEAN_BROWSER_VNC_SECRETS=/tmp/ocean-vnc-secrets",
-                "--mount", "type=volume,source=ocean-browser-profile-s1,target=/profile",
+                "--mount", "type=volume,source=ocean-browser-profile-s1,target=/profile,readonly",
                 "ocean-browser:latest",
             ],
         )
-        self.assertIn("OCEAN_BROWSER_HEADLESS=0", runtime.run_args("s1", True))
+        # Every box is headful so the operator can watch it; headful=False is only recorded on the lease.
+        self.assertEqual(runtime.run_args("s1", True), runtime.run_args("s1", False))
         args = runtime.run_args("s1", False)
         self.assertNotIn("--volume", args)
         self.assertFalse(any(":" in a and a.startswith("/") for a in args))
@@ -575,15 +576,34 @@ class DockerRuntimeContractTests(unittest.TestCase):
             "--label", "ocean.browser-pool.session=s1",
             "ocean-browser-net-s1",
         ])
-        seed_create = self.calls[2]
-        self.assertEqual(seed_create[:2], ["docker", "create"])
-        self.assertIn("agentsworld.job=ocean-browser-pool", seed_create)
-        self.assertNotIn("--network", seed_create)
+        self.assertEqual(self.calls[2], [
+            "docker", "create",
+            "--name", "ocean-browser-seed-s1",
+            "--label", "agentsworld.job=ocean-browser-pool",
+            "--label", "ocean.browser-pool.session=s1",
+            "--network", "none",
+            "--user", "0",
+            "--entrypoint", "chown",
+            "--mount", "type=volume,source=ocean-browser-profile-s1,target=/profile",
+            "ocean-browser:latest",
+            "-R", "1000:1000", "/profile",
+        ])
         self.assertEqual(self.calls[3], ["docker", "cp", "/seeds/default/.", "helper123:/profile"])
-        self.assertEqual(self.calls[4], ["docker", "rm", "--force", "helper123"])
-        self.assertEqual(self.calls[5], ["docker", *runtime.run_args("s1", True)])
-        self.assertIn("OCEAN_BROWSER_HEADLESS=0", self.calls[5])
-        self.assertEqual(self.calls[6][:4], ["docker", "exec", "--interactive", "abc123"])
+        self.assertEqual(self.calls[4], ["docker", "start", "--attach", "helper123"])
+        self.assertEqual(self.calls[5], ["docker", "rm", "--force", "helper123"])
+        self.assertEqual(self.calls[6], ["docker", *runtime.run_args("s1", True)])
+        self.assertEqual(self.calls[7][:4], ["docker", "exec", "--interactive", "abc123"])
+
+    def test_failed_seed_ownership_handoff_fails_the_launch_and_cleans_up(self):
+        runtime = self._ready_runtime()
+        self.answers[("start", "--attach")] = ("", "chown: failed", 1)
+        with self.assertRaises(pool.RuntimeUnavailable):
+            runtime.create("s1", False, "/seeds/default", vnc_passwords=self.PASSWORDS)
+        self.assertIn(["docker", "rm", "--force", "helper123"], self.calls)
+        self.assertFalse(any(c[1:3] == ["run", "--detach"] for c in self.calls))
+        self.assertEqual([c[1:4] for c in self.calls[-3:]],
+                         [["rm", "--force", "ocean-browser-s1"], ["volume", "rm", "ocean-browser-profile-s1"],
+                          ["network", "rm", "ocean-browser-net-s1"]])
 
     VERSION = {"webSocketDebuggerUrl": "ws://127.0.0.1:49153/devtools/browser/guid-1"}
     PASSWORDS = ("Ctl12345", "View6789")
@@ -704,29 +724,47 @@ class DockerRuntimeContractTests(unittest.TestCase):
         self.assertIn("label=ocean.browser-pool.session", ps)
         self.assertIn("label=agentsworld.job=ocean-browser-pool", ps)
 
-    def test_disk_free_gb_measures_the_data_root(self):
-        scratch = tempfile.TemporaryDirectory()
-        self.addCleanup(scratch.cleanup)
-        data_root = Path(scratch.name).resolve()
-        self.answers[("info", "--format")] = (f"{data_root}\n", "", 0)
-        usage = type("Usage", (), {"free": 30 * pool.BYTES_PER_GB})()
-        with patch.object(pool.shutil, "disk_usage", return_value=usage) as measure:
-            self.assertEqual(pool.DockerRuntime().disk_free_gb(), 30.0)
-        measure.assert_called_once_with(data_root)
+    DF = "Filesystem     1024-blocks     Used Available Capacity Mounted on\noverlay          61255492 20000000  31457280      39% /\n"
 
-    def test_disk_free_gb_walks_up_from_a_vm_data_root(self):
-        runtime = pool.DockerRuntime()
-        self.answers[("info", "--format")] = (str(Path.home() / "does-not-exist" / "docker") + "\n", "", 0)
-        with patch.object(pool.shutil, "disk_usage", return_value=type("Usage", (), {"free": pool.BYTES_PER_GB})()) as usage:
-            self.assertEqual(runtime.disk_free_gb(), 1.0)
-        self.assertTrue(usage.call_args.args[0].exists())
+    def test_disk_free_gb_measures_the_engine_disk_from_inside_a_container(self):
+        runtime = pool.DockerRuntime(("docker", "--context", "colima"), job="job-1")
+        self.answers[("--context", "colima")] = (self.DF, "", 0)  # _key reads argv[1:3]
+        self.assertEqual(runtime.disk_free_gb(), 30.0)
+        self.assertEqual(self.calls, [[
+            "docker", "--context", "colima",
+            "run", "--rm", "--pull", "never", "--network", "none",
+            "--label", "agentsworld.job=job-1",
+            "--entrypoint", "df",
+            "ocean-browser:latest",
+            "-Pk", "/",
+        ]])
+        self.assertFalse(any("--mount" in c or "--volume" in c or "-v" in c for c in self.calls))
 
-    def test_disk_free_gb_refuses_when_docker_cannot_answer(self):
+    def test_disk_free_gb_is_cached_briefly_and_failures_are_not(self):
         runtime = pool.DockerRuntime()
-        self.answers[("info", "--format")] = ("", "Cannot connect to the Docker daemon", 1)
+        self.answers[("run", "--rm")] = ("", "Cannot connect to the Docker daemon", 1)
         with self.assertRaises(pool.RuntimeUnavailable):
             runtime.disk_free_gb()
+        self.answers[("run", "--rm")] = (self.DF, "", 0)
+        clock = [1000.0]
+        with patch.object(pool.time, "monotonic", side_effect=lambda: clock[0]):
+            self.assertEqual(runtime.disk_free_gb(), 30.0)
+            self.answers[("run", "--rm")] = (self.DF.replace("31457280", "1048576"), "", 0)
+            clock[0] += pool.DISK_CACHE_SECONDS - 1
+            self.assertEqual(runtime.disk_free_gb(), 30.0)
+            clock[0] += 2
+            self.assertEqual(runtime.disk_free_gb(), 1.0)
+        self.assertEqual(len(self.calls), 3)
 
+    def test_disk_free_gb_refuses_when_docker_cannot_answer_or_df_is_unreadable(self):
+        for reply in (("", "Cannot connect to the Docker daemon", 1),
+                      ("", "Unable to find image 'ocean-browser:latest' locally", 125),
+                      ("Filesystem 1024-blocks Used Available Capacity Mounted on\n", "", 0),
+                      ("garbage\n", "", 0)):
+            runtime = pool.DockerRuntime()
+            self.answers[("run", "--rm")] = reply
+            with self.assertRaises(pool.RuntimeUnavailable):
+                runtime.disk_free_gb()
 
 if __name__ == "__main__":
     unittest.main()

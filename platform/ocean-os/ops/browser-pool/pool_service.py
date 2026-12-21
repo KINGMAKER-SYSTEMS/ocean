@@ -18,7 +18,6 @@ import json
 import os
 import re
 import secrets
-import shutil
 import string
 import subprocess
 import threading
@@ -60,6 +59,8 @@ DEFAULT_MAX_SESSIONS = 20
 DEFAULT_TTL_SECONDS = 30 * 60
 DEFAULT_MIN_FREE_GB = 30
 MIN_TOKEN_LENGTH = 16
+BROWSER_UID = "1000:1000"  # the image's `browser` user (Dockerfile useradd --uid 1000)
+DISK_CACHE_SECONDS = 30.0
 DEFAULT_READY_SECONDS = 90.0
 
 BYTES_PER_GB = 1 << 30
@@ -221,14 +222,6 @@ def require_session_id(session_id):
     return session_id
 
 
-def _nearest_existing(path):
-    """Walk up to the closest existing ancestor so a VM data root still measures its backing disk."""
-    path = Path(path)
-    while not path.exists():
-        path = path.parent
-    return path
-
-
 def _same_container(a, b):
     """``docker ps`` prints short ids and ``docker run`` full ones: equal when one prefixes the other."""
     return bool(a) and bool(b) and (a.startswith(b) or b.startswith(a))
@@ -256,6 +249,7 @@ class DockerRuntime:
         self.job = job
         self.timeout = timeout
         self.ready_seconds = ready_seconds
+        self._disk_cache = None  # (monotonic time, free GiB) of the last successful measurement
 
     def run(self, *args, check=True, input=None):
         """Run ``docker <args>`` (``input`` goes to stdin) and return the CompletedProcess with text output."""
@@ -289,6 +283,13 @@ class DockerRuntime:
         tmpfs, which the image's entrypoint requires for its profile and VNC
         secrets. The environment names where the VNC secrets will appear; the
         secrets themselves arrive over ``docker exec`` stdin after start.
+
+        The profile volume is mounted read-only: the entrypoint copies it into
+        its tmpfs profile and Chromium never uses it in place. Every box is
+        headful on its own Xvfb display, whatever ``headful`` says, so the
+        operator can always watch and take over; ``headful`` is only recorded
+        on the lease. Headless saves little inside a box (Xvfb is virtual and
+        steals no focus) and would leave the operator a blank screen.
         """
         return [
             "run", "--detach",
@@ -302,21 +303,30 @@ class DockerRuntime:
             "--publish", f"127.0.0.1::{CDP_PORT}",
             "--publish", f"127.0.0.1::{VNC_PORT}",
             "--env", f"{PROFILE_ENV}={PROFILE_TARGET}",
-            "--env", f"{HEADLESS_ENV}={'0' if headful else '1'}",
+            "--env", f"{HEADLESS_ENV}=0",
             "--env", f"{VNC_SECRETS_ENV}={VNC_SECRETS_PATH}",
-            "--mount", f"type=volume,source={volume_for(session_id)},target={PROFILE_TARGET}",
+            "--mount", f"type=volume,source={volume_for(session_id)},target={PROFILE_TARGET},readonly",
             self.image,
         ]
 
     def _seed_args(self, session_id):
-        """A throwaway, labelled container that only holds the volume for ``docker cp``."""
+        """A throwaway, labelled, offline container that holds the volume for ``docker cp``.
+
+        When started it only hands the copied files to the browser user:
+        ``docker cp`` creates them owned by root, and Chromium profiles hold
+        owner-only files the browser could not otherwise read.
+        """
         return [
             "create",
             "--name", f"{NAME_PREFIX}seed-{session_id}",
             "--label", f"{JOB_LABEL}={self.job}",
             "--label", f"{SESSION_LABEL}={session_id}",
+            "--network", "none",
+            "--user", "0",
+            "--entrypoint", "chown",
             "--mount", f"type=volume,source={volume_for(session_id)},target={PROFILE_TARGET}",
             self.image,
+            "-R", BROWSER_UID, PROFILE_TARGET,
         ]
 
     def _seed(self, session_id, seed_profile):
@@ -324,6 +334,7 @@ class DockerRuntime:
         helper = self.run(*self._seed_args(session_id)).stdout.strip()
         try:
             self.run("cp", f"{seed_profile}/.", f"{helper}:{PROFILE_TARGET}")
+            self.run("start", "--attach", helper)
         finally:
             self.run("rm", "--force", helper, check=False)
 
@@ -470,21 +481,39 @@ class DockerRuntime:
                                      running=state == "running"))
         return records
 
-    def disk_free_gb(self):
-        """Free space in GiB on the disk backing the daemon's data root.
+    def disk_free_args(self):
+        """A throwaway, offline container of the pool image that runs ``df`` on its own root.
 
-        ``docker info`` names the data root as the daemon sees it. On a
-        VM-backed context (colima, Docker Desktop) that path does not exist on
-        the host, so the nearest existing ancestor is measured: the host disk
-        that holds the VM disk image.
+        A container's root is an overlay whose writable layer lives under the
+        engine's data root, and overlayfs reports the upper layer's filesystem
+        for statfs, so this measures the disk containers actually fill: the
+        VM's disk under Colima, OrbStack or Docker Desktop, not the host's.
+        ``--pull never``: a refusal check never downloads anything.
         """
-        data_root = self.run("info", "--format", "{{.DockerRootDir}}").stdout.strip()
-        if not data_root:
-            raise RuntimeUnavailable("docker reported no data root")
+        return [
+            "run", "--rm", "--pull", "never", "--network", "none",
+            "--label", f"{JOB_LABEL}={self.job}",
+            "--entrypoint", "df",
+            self.image,
+            "-Pk", "/",
+        ]
+
+    def disk_free_gb(self):
+        """Free space in GiB on the disk backing the engine's containers, cached for DISK_CACHE_SECONDS.
+
+        Failures are never cached; an unparseable answer refuses closed.
+        """
+        now = time.monotonic()
+        if self._disk_cache is not None and now - self._disk_cache[0] < DISK_CACHE_SECONDS:
+            return self._disk_cache[1]
+        lines = self.run(*self.disk_free_args()).stdout.strip().splitlines()
         try:
-            return shutil.disk_usage(_nearest_existing(data_root)).free / BYTES_PER_GB
-        except OSError as exc:
-            raise RuntimeUnavailable("free disk space could not be measured") from exc
+            available_kib = int(lines[-1].split()[3])
+        except (IndexError, ValueError):
+            raise RuntimeUnavailable("free disk space could not be measured") from None
+        free_gb = available_kib * 1024 / BYTES_PER_GB
+        self._disk_cache = (now, free_gb)
+        return free_gb
 
 
 class PoolService:

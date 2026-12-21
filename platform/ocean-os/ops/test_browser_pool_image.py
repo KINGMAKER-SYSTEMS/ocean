@@ -64,6 +64,20 @@ class BrowserPoolImageContract(unittest.TestCase):
         self.assertIn('! -L "${path}"', body)
         self.assertIn('-O "${path}"', body)
 
+    def test_seed_profile_is_copied_into_the_tmpfs_profile_before_chromium(self):
+        copy = 'cp -R --no-dereference --preserve=mode,timestamps "${OCEAN_BROWSER_PROFILE}/." "${PROFILE_DIR}/"'
+        self.assertIn(copy, self.entrypoint)
+        self.assertIn('rm -f "${PROFILE_DIR}"/Singleton{Lock,Socket,Cookie}', self.entrypoint)
+        self.assertLess(self.entrypoint.index(copy), self.entrypoint.index("start chromium"))
+        self.assertLess(self.entrypoint.index('PROFILE_DIR="${RUNTIME_DIR}/profile"'), self.entrypoint.index(copy))
+        self.assertNotIn('--user-data-dir="${OCEAN_BROWSER_PROFILE}"', self.entrypoint)
+
+    def test_headless_is_refused_not_ignored(self):
+        self.assertIn('case "${OCEAN_BROWSER_HEADLESS:-0}" in', self.entrypoint)
+        self.assertIn("is not supported; this computer is always headful", self.entrypoint)
+        self.assertLess(self.entrypoint.index('case "${OCEAN_BROWSER_HEADLESS'), self.entrypoint.index("start Xvfb"))
+        self.assertNotIn("--headless", self.entrypoint)
+
     def test_refuses_to_start_without_tmpfs_tmp(self):
         self.assertIn("/proc/mounts", self.entrypoint)
         self.assertIn('$3 == "tmpfs"', self.entrypoint)

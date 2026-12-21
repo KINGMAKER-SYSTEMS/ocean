@@ -125,6 +125,30 @@ require_children_running() {
   done
 }
 
+# Every computer is headful on Xvfb so the operator can always watch it and
+# take over; there is no headless mode. Refuse a request for one rather than
+# silently ignoring it.
+case "${OCEAN_BROWSER_HEADLESS:-0}" in
+  0 | false | "") ;;
+  *)
+    echo "browser-pool: OCEAN_BROWSER_HEADLESS=${OCEAN_BROWSER_HEADLESS} is not supported; this computer is always headful so it can be watched" >&2
+    exit 1
+    ;;
+esac
+
+# Seed profile: OCEAN_BROWSER_PROFILE names a directory (the pool mounts the
+# session's copied seed read-only at /profile). Copy it into the tmpfs profile;
+# Chromium never uses it in place. Drop the singleton locks a seed carries from
+# the browser that made it, or Chromium would treat the profile as in use.
+if [[ -n "${OCEAN_BROWSER_PROFILE:-}" ]]; then
+  if [[ ! -d "${OCEAN_BROWSER_PROFILE}" ]]; then
+    echo "browser-pool: OCEAN_BROWSER_PROFILE is not a directory" >&2
+    exit 1
+  fi
+  cp -R --no-dereference --preserve=mode,timestamps "${OCEAN_BROWSER_PROFILE}/." "${PROFILE_DIR}/"
+  rm -f "${PROFILE_DIR}"/Singleton{Lock,Socket,Cookie}
+fi
+
 start Xvfb "${DISPLAY_VALUE}" -screen 0 "${SCREEN}" -nolisten tcp -ac +extension RANDR
 wait_for_socket "/tmp/.X11-unix/X${DISPLAY_VALUE#:}"
 
