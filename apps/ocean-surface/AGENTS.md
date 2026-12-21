@@ -1578,9 +1578,12 @@ commit an organization-owned browser key or restore a compiled-in default.
 - Take over / Hand back are `POST` / `DELETE /v1/browser/boxes/{id}/takeover`,
   sent as owner mutations (operator key attached by the proxy for its
   logged-in session, or by the native shell). Only the daemon's answer changes
-  control state; the focused frame shows `vnc_url` only while this view holds
-  that box. A failed call keeps the view and shows the error. Grid tiles
-  always use the view-only URL.
+  control state. The list carries only `vnc_view_url`; the interactive
+  `vnc_url` arrives only in the takeover (and heartbeat) answer, is shown only
+  while this view holds that box, and is dropped on hand back, leave, close or
+  failure. Control granted without a usable link is handed back at once. A
+  failed call keeps the view and shows the error. Grid tiles always use the
+  view-only URL.
 - While holding a box the view re-POSTs takeover every 45s (the daemon
   releases 120s after the last POST). Leaving the box, closing the view or
   unmounting sends DELETE at once, best effort. A failed heartbeat shows the

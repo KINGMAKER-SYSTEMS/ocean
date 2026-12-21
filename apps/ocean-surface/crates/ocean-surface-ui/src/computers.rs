@@ -3,8 +3,9 @@
 //! Renders the daemon's browser-pool boxes (`GET /v1/browser/boxes`) as a grid
 //! of view-only noVNC frames. Opening one shows it large; Take over asks the
 //! daemon for operator control (`POST /v1/browser/boxes/{id}/takeover`) and
-//! only then swaps the frame to the interactive URL. Hand back
-//! (`DELETE .../takeover`) swaps it back. The daemon owns control state: a
+//! only then swaps the frame to the interactive `vnc_url` that answer carries
+//! (the list never has it). Hand back (`DELETE .../takeover`) swaps back to
+//! the view-only frame and forgets the link. The daemon owns control state: a
 //! failed call leaves the view exactly as it was and shows the error.
 //!
 //! Both calls need the daemon's operator authority and go the way every other
@@ -42,8 +43,6 @@ const HEARTBEAT_TICK_MS: u32 = 5_000;
 pub(crate) struct BrowserBox {
     pub session_id: String,
     #[serde(default)]
-    pub vnc_url: String,
-    #[serde(default)]
     pub vnc_view_url: String,
     #[serde(default)]
     pub operator_control: bool,
@@ -59,6 +58,9 @@ struct BoxesReply {
 pub(crate) struct ControlReply {
     pub session_id: String,
     pub operator_control: bool,
+    /// The interactive noVNC link, only in a takeover (or heartbeat) answer.
+    #[serde(default)]
+    pub vnc_url: Option<String>,
 }
 
 /// Decode the list reply. Rows without a session id cannot be addressed by
@@ -80,16 +82,6 @@ pub(crate) fn frame_src(url: &str) -> Option<String> {
     let scheme = url.split_once("://")?.0;
     (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
         .then(|| url.to_string())
-}
-
-/// Grid tiles always watch. Only a box this view holds gets the interactive
-/// URL.
-pub(crate) fn frame_for(b: &BrowserBox, interactive: bool) -> Option<String> {
-    if interactive && b.operator_control {
-        frame_src(&b.vnc_url)
-    } else {
-        frame_src(&b.vnc_view_url)
-    }
 }
 
 fn boxes_url(base: &str) -> String {
@@ -132,6 +124,9 @@ pub(crate) struct ComputersState {
     pub control_error: Option<String>,
     /// The box this view took over and must keep alive or hand back.
     pub held: Option<String>,
+    /// Interactive link from the daemon's takeover answer for `held`. Exists
+    /// only while held; never kept after hand back.
+    control_url: Option<String>,
     /// Bumped whenever a control call starts or ends, so a list read or
     /// heartbeat that began before it cannot undo the daemon's newer answer.
     control_seq: u64,
@@ -169,7 +164,7 @@ impl ComputersState {
                         .iter()
                         .any(|b| &b.session_id == id && b.operator_control)
                 }) {
-                    self.held = None;
+                    self.drop_hold();
                 }
             }
             Err(error) => self.list_error = Some(error),
@@ -189,18 +184,30 @@ impl ComputersState {
         release
     }
 
+    /// Forget the held box and its control link together.
+    fn drop_hold(&mut self) -> Option<String> {
+        self.control_url = None;
+        self.held.take()
+    }
+
     /// Give up the held box (close or unmount); the caller sends DELETE.
     pub fn release_on_close(&mut self) -> Option<String> {
-        let held = self.held.take()?;
+        let held = self.drop_hold()?;
         self.control_seq = self.control_seq.wrapping_add(1);
         self.heartbeat_inflight = false;
         Some(held)
     }
 
-    /// The focused box's frame: interactive only while this view holds it.
+    /// The focused box's frame: the takeover answer's link while this view
+    /// holds it, else the view-only link from the list.
     pub fn focused_frame(&self) -> Option<String> {
         let b = self.focused_box()?;
-        frame_for(b, self.held.as_ref() == Some(&b.session_id))
+        if self.held.as_ref() == Some(&b.session_id) {
+            if let Some(url) = &self.control_url {
+                return Some(url.clone());
+            }
+        }
+        frame_src(&b.vnc_view_url)
     }
 
     pub fn holds_focused(&self) -> bool {
@@ -238,11 +245,17 @@ impl ComputersState {
             return;
         }
         let error = match result {
-            Ok(reply) if reply.session_id == session_id && reply.operator_control => return,
+            Ok(reply) if reply.session_id == session_id && reply.operator_control => {
+                // The daemon may rotate the link; keep the current one if not.
+                if let Some(url) = reply.vnc_url.as_deref().and_then(frame_src) {
+                    self.control_url = Some(url);
+                }
+                return;
+            }
             Ok(_) => "Control ended".to_string(),
             Err(error) => error,
         };
-        self.held = None;
+        self.drop_hold();
         self.control_error = Some(error);
     }
 
@@ -262,30 +275,43 @@ impl ComputersState {
         true
     }
 
+    /// Apply a take over / hand back answer. Returns a box to hand back at
+    /// once: control granted without a usable link would pause the agent with
+    /// no way to drive it.
     pub fn control_finished(
         &mut self,
         session_id: &str,
         result: Result<ControlReply, String>,
         now: f64,
-    ) {
+    ) -> Option<String> {
         self.pending = None;
         self.control_seq = self.control_seq.wrapping_add(1);
         self.heartbeat_inflight = false;
         match result {
             Ok(reply) if reply.session_id == session_id => {
+                let link = reply.vnc_url.as_deref().and_then(frame_src);
+                if reply.operator_control && link.is_none() {
+                    self.control_error = Some("Takeover answer had no control link".into());
+                    if self.held.as_deref() == Some(session_id) {
+                        self.drop_hold();
+                    }
+                    return Some(session_id.to_string());
+                }
                 if let Some(b) = self.boxes.iter_mut().find(|b| b.session_id == session_id) {
                     b.operator_control = reply.operator_control;
                 }
                 if reply.operator_control {
                     self.held = Some(session_id.to_string());
+                    self.control_url = link;
                     self.heartbeat_at = now;
                 } else if self.held.as_deref() == Some(session_id) {
-                    self.held = None;
+                    self.drop_hold();
                 }
             }
             Ok(_) => self.control_error = Some("Daemon answered for another computer".into()),
             Err(error) => self.control_error = Some(error),
         }
+        None
     }
 }
 
@@ -429,7 +455,12 @@ pub fn Computers(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
         spawn_local(async move {
             let result = set_control(&url, &id, take).await;
             let now = js_sys::Date::now();
-            let _ = state.try_update(|s| s.control_finished(&id, result, now));
+            if let Some(id) = state
+                .try_update(|s| s.control_finished(&id, result, now))
+                .flatten()
+            {
+                release(base, id);
+            }
         });
     };
 
@@ -526,7 +557,7 @@ pub fn Computers(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                                 let id = b.session_id.clone();
                                 let id_for_status = id.clone();
                                 let id_for_click = id.clone();
-                                let src = frame_for(&b, false);
+                                let src = frame_src(&b.vnc_view_url);
                                 let operator = Memo::new(move |_| state.with(|s| {
                                     s.boxes.iter().any(|b| b.session_id == id_for_status && b.operator_control)
                                 }));
@@ -580,7 +611,6 @@ mod tests {
     fn boxed(id: &str, control: bool) -> BrowserBox {
         BrowserBox {
             session_id: id.into(),
-            vnc_url: format!("http://pool.test:6081/vnc.html#password={id}"),
             vnc_view_url: format!("http://pool.test:6081/view.html#password={id}"),
             operator_control: control,
         }
@@ -589,9 +619,9 @@ mod tests {
     #[test]
     fn list_parses_the_contract_and_drops_unaddressable_rows() {
         let body = r#"{"boxes":[
-            {"session_id":"s1","vnc_url":"http://h:1/a#k","vnc_view_url":"http://h:1/v#k","expires_at":"2026-12-21T10:00:00Z","operator_control":true},
-            {"session_id":"  ","vnc_url":"http://h:2/a","vnc_view_url":"http://h:2/v","operator_control":false},
-            {"session_id":"s2","vnc_url":"http://h:3/a","vnc_view_url":"http://h:3/v","expires_at":1766311200,"operator_control":false}
+            {"session_id":"s1","vnc_view_url":"http://h:1/v#k","expires_at":"2026-12-21T10:00:00Z","operator_control":true,"operator_control_expires_at":"2026-12-21T10:02:00Z"},
+            {"session_id":"  ","vnc_view_url":"http://h:2/v","operator_control":false,"operator_control_expires_at":null},
+            {"session_id":"s2","vnc_view_url":"http://h:3/v","expires_at":1766311200,"operator_control":false,"operator_control_expires_at":null}
         ]}"#;
         let boxes = parse_boxes(body).unwrap();
         assert_eq!(
@@ -602,14 +632,14 @@ mod tests {
             ["s1", "s2"]
         );
         assert!(boxes[0].operator_control);
-        assert_eq!(boxes[0].vnc_url, "http://h:1/a#k");
+        assert_eq!(boxes[0].vnc_view_url, "http://h:1/v#k");
         assert!(parse_boxes(r#"{"boxes":[]}"#).unwrap().is_empty());
         assert!(parse_boxes("{}").unwrap().is_empty());
         assert!(parse_boxes("not json").is_err());
     }
 
     #[test]
-    fn only_http_frames_render_and_only_a_held_controlled_box_is_interactive() {
+    fn only_http_frames_render() {
         assert_eq!(frame_src(" https://h/x#k "), Some("https://h/x#k".into()));
         assert_eq!(frame_src("HTTP://h/x"), Some("HTTP://h/x".into()));
         for bad in [
@@ -621,11 +651,6 @@ mod tests {
         ] {
             assert_eq!(frame_src(bad), None, "{bad}");
         }
-        let watched = boxed("s1", false);
-        let held = boxed("s1", true);
-        assert_eq!(frame_for(&watched, true), frame_src(&watched.vnc_view_url));
-        assert_eq!(frame_for(&held, false), frame_src(&held.vnc_view_url));
-        assert_eq!(frame_for(&held, true), frame_src(&held.vnc_url));
     }
 
     #[test]
@@ -637,10 +662,17 @@ mod tests {
         assert_eq!(boxes_url(""), "/v1/browser/boxes");
     }
 
+    /// The interactive link a takeover answer carries for `id`.
+    fn link(id: &str) -> String {
+        format!("http://pool.test:6081/vnc.html#password=ctl-{id}")
+    }
+
+    /// The daemon's answer: a granted takeover carries the control link.
     fn answer(id: &str, control: bool) -> Result<ControlReply, String> {
         Ok(ControlReply {
             session_id: id.into(),
             operator_control: control,
+            vnc_url: control.then(|| link(id)),
         })
     }
 
@@ -673,7 +705,7 @@ mod tests {
         state.control_finished("s1", answer("s1", true), 1_000.0);
         assert!(state.focused_box().unwrap().operator_control);
         assert!(state.holds_focused());
-        assert_eq!(state.focused_frame(), frame_src(&state.boxes[0].vnc_url));
+        assert_eq!(state.focused_frame(), Some(link("s1")));
         assert!(!state.boxes[1].operator_control);
 
         assert!(state.begin_control("s1"));
@@ -732,7 +764,7 @@ mod tests {
         assert!(state.begin_control("s1"));
         state.control_finished("s1", Err("daemon unreachable".into()), 1.0);
         assert!(state.holds_focused());
-        assert_eq!(state.focused_frame(), frame_src(&state.boxes[0].vnc_url));
+        assert_eq!(state.focused_frame(), Some(link("s1")));
         assert_eq!(state.control_error.as_deref(), Some("daemon unreachable"));
 
         // Moving focus clears a stale error.
@@ -824,6 +856,98 @@ mod tests {
         assert_eq!(state.release_on_close().as_deref(), Some("s1"));
         assert_eq!(state.release_on_close(), None);
         assert_eq!(focused_on_s1().release_on_close(), None);
+    }
+
+    #[test]
+    fn the_control_link_comes_only_from_the_takeover_answer_and_is_never_kept() {
+        let reply: ControlReply = serde_json::from_str(
+            r#"{"session_id":"s1","operator_control":true,"vnc_url":"http://h:9/vnc#k","expires_at":"2026-12-21T10:02:00Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(reply.vnc_url.as_deref(), Some("http://h:9/vnc#k"));
+
+        let mut state = holding_s1(0.0);
+        assert_eq!(state.focused_frame(), Some(link("s1")));
+
+        // A heartbeat may rotate the link; one without a link keeps it.
+        let ticket = state.heartbeat_started(45_000.0);
+        state.heartbeat_finished(
+            ticket,
+            "s1",
+            Ok(ControlReply {
+                vnc_url: Some("http://pool.test:6081/vnc.html#password=rotated".into()),
+                ..answer("s1", true).unwrap()
+            }),
+        );
+        assert_eq!(
+            state.focused_frame().as_deref(),
+            Some("http://pool.test:6081/vnc.html#password=rotated")
+        );
+        let ticket = state.heartbeat_started(90_000.0);
+        state.heartbeat_finished(
+            ticket,
+            "s1",
+            Ok(ControlReply {
+                vnc_url: None,
+                ..answer("s1", true).unwrap()
+            }),
+        );
+        assert!(state.focused_frame().unwrap().ends_with("rotated"));
+
+        // Hand back drops it: the view link returns and nothing is cached.
+        assert!(state.begin_control("s1"));
+        assert_eq!(
+            state.control_finished("s1", answer("s1", false), 100_000.0),
+            None
+        );
+        assert_eq!(state.control_url, None);
+        assert_eq!(
+            state.focused_frame(),
+            frame_src(&state.boxes[0].vnc_view_url)
+        );
+
+        // Leaving and closing drop it too.
+        let mut state = holding_s1(0.0);
+        state.focus(None);
+        assert_eq!(state.control_url, None);
+        let mut state = holding_s1(0.0);
+        state.release_on_close();
+        assert_eq!(state.control_url, None);
+        assert_eq!(
+            state.focused_frame(),
+            frame_src(&state.boxes[0].vnc_view_url)
+        );
+
+        // A failed heartbeat drops it.
+        let mut state = holding_s1(0.0);
+        let ticket = state.heartbeat_started(45_000.0);
+        state.heartbeat_finished(ticket, "s1", Err("gone".into()));
+        assert_eq!(state.control_url, None);
+    }
+
+    #[test]
+    fn control_granted_without_a_usable_link_is_handed_back_at_once() {
+        for vnc_url in [None, Some("javascript:alert(1)".to_string())] {
+            let mut state = focused_on_s1();
+            assert!(state.begin_control("s1"));
+            let release = state.control_finished(
+                "s1",
+                Ok(ControlReply {
+                    session_id: "s1".into(),
+                    operator_control: true,
+                    vnc_url,
+                }),
+                0.0,
+            );
+            assert_eq!(release.as_deref(), Some("s1"));
+            assert_eq!(state.held, None);
+            assert_eq!(state.heartbeat_due(1e12), None);
+            assert!(state.control_error.is_some());
+            assert_eq!(
+                state.focused_frame(),
+                frame_src(&state.boxes[0].vnc_view_url)
+            );
+        }
     }
 
     #[test]
