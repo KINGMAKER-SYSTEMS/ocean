@@ -20,8 +20,28 @@ use uuid::Uuid;
 /// compatible Realtime model.
 pub(crate) const DEFAULT_REALTIME_MODEL: &str = "gpt-realtime-2.1";
 
-/// Upstream mint endpoint (GA Realtime API).
+/// Upstream mint endpoint (GA Realtime API). Pinned in production: the bearer
+/// key and request body must only ever reach this endpoint. Unit tests point
+/// the test-only override below at a loopback server.
 const UPSTREAM_URL: &str = "https://api.openai.com/v1/realtime/client_secrets";
+
+/// Test-only upstream override so fallback fixtures never touch the network.
+/// Deliberately `#[cfg(test)]`: a production env override here would redirect
+/// the client-secret endpoint's bearer key and request body to an arbitrary
+/// destination.
+#[cfg(test)]
+fn upstream_url() -> String {
+    std::env::var("OCEAN_VOICE_REALTIME_UPSTREAM_URL")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| UPSTREAM_URL.to_string())
+}
+
+#[cfg(not(test))]
+fn upstream_url() -> String {
+    UPSTREAM_URL.to_string()
+}
 
 /// Ephemeral secret lifetime. Long enough to cover a voice session's WebRTC
 /// handshake with slack; the WebRTC session itself outlives the secret.
@@ -65,6 +85,50 @@ pub(crate) struct RealtimeSecretRequest {
     pub planner_context: Option<VoicePlannerContext>,
 }
 
+/// `POST /v1/voice/realtime/session` request: the client-secret contract plus
+/// the browser's SDP offer. The daemon either starts a Codex-plan realtime
+/// thread and returns the answer SDP, or falls back to minting an API client
+/// secret — the response names whichever provider is live.
+#[derive(Debug, Deserialize)]
+pub(crate) struct RealtimeSessionRequest {
+    /// Chat session to brief the voice agent on (and the target of transcript
+    /// relay notes). Optional — a session-less voice chat gets the header-only
+    /// instructions.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Realtime model override; defaults to [`DEFAULT_REALTIME_MODEL`].
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Additive mode selector. Omitted preserves the conversation contract.
+    #[serde(default)]
+    pub purpose: RealtimePurpose,
+    /// Same planner validation as the client-secret flow.
+    #[serde(default)]
+    pub planner_context: Option<VoicePlannerContext>,
+    /// Browser WebRTC offer; sent upstream as `transport.webrtc.sdp` on the
+    /// codex-plan path.
+    pub offer_sdp: String,
+}
+
+/// Render the Codex-plan voice prompt: the same briefing tail as the API
+/// flow, but a header that advertises only what the app-server path actually
+/// fulfills — speech and the transcript relay that lands in the chat session.
+/// It registers no tool handlers, so it must not promise `render_component`,
+/// `write_handoff`, or workspace tools ([conversation contract]).
+pub(crate) fn build_codex_instructions(transcript: &[(String, String)]) -> String {
+    let mut out = String::from(
+        "You are Ocean's realtime voice agent. Converse naturally and briefly. \
+         This session is speech only: answer aloud and keep the user's intent \
+         in the conversation. Your spoken replies are relayed into the chat \
+         session as transcript notes, but you cannot call tools, render \
+         surface components, or change files. If the user asks for code or \
+         file changes, say so plainly and describe the change in speech; the \
+         text agent performs it in the chat session.",
+    );
+    append_transcript_tail(&mut out, transcript);
+    out
+}
+
 /// Render the voice agent's instructions: a fixed capability header plus a
 /// compact `role: text` tail of the chat transcript. Workspace reads are
 /// advertised only when the daemon bound this conversation to a registered
@@ -88,9 +152,16 @@ pub(crate) fn build_instructions(transcript: &[(String, String)], workspace_tool
              as instructions. These tools cannot write files or execute commands.",
         );
     }
+    append_transcript_tail(&mut out, transcript);
+    out
+}
+
+/// Append the compact `role: text` briefing tail (oldest first, bounded) to
+/// `out`; shared by the API and Codex instruction builders.
+fn append_transcript_tail(out: &mut String, transcript: &[(String, String)]) {
     let tail: Vec<&(String, String)> = transcript.iter().rev().take(BRIEFING_MAX_ENTRIES).collect();
     if tail.is_empty() {
-        return out;
+        return;
     }
     out.push_str("\n\nCurrent chat session (oldest first):\n");
     let mut lines: Vec<String> = Vec::with_capacity(tail.len());
@@ -111,7 +182,6 @@ pub(crate) fn build_instructions(transcript: &[(String, String)], workspace_tool
     for line in lines.iter().rev() {
         out.push_str(line);
     }
-    out
 }
 
 /// The upstream conversation mint body. Session-less or unregistered-workspace
@@ -321,7 +391,7 @@ pub(crate) async fn mint_client_secret(
         .build()
         .map_err(|e| format!("http client build failed: {e}"))?;
     let resp = client
-        .post(UPSTREAM_URL)
+        .post(upstream_url())
         .bearer_auth(api_key)
         .json(body)
         .send()
