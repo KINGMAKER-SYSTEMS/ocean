@@ -136,6 +136,9 @@ if name == "colima":
                 end(1)
             state["egress_applied"] = True
             end()
+        if command == ["hostname"]:
+            # A guest on a shared Colima network can answer for another VM.
+            end(0, state.get("guest_hostname", "colima-ocean-browsers"))
         if command == ["sudo", "/usr/local/sbin/ocean-pool-egress", "check"]:
             end(0 if state.get("egress_applied") and not state.get("egress_check_failure") else 1)
         end(98)
@@ -150,6 +153,8 @@ if name == "colima":
 if name == "docker":
     if args[:3] == ["--context", "colima-ocean-browsers", "build"]:
         end(1 if state.get("build_failure") else 0)
+    if args == ["--context", "colima-ocean-browsers", "info", "--format", "{{.Name}}"]:
+        end(0, state.get("engine_name", "colima-ocean-browsers"))
     end(98)
 if name == "launchctl":
     action = args[0]
@@ -328,7 +333,8 @@ class BrowserPoolInstaller(unittest.TestCase):
                 self.assertEqual(call[call.index("--mount") + 1], "none")
         self.assertIn("up to 60 GiB of host disk (40 GiB data + 20 GiB root)", result.stdout)
         self.assertEqual(self.state()["df_path"], str(self.home))
-        self.assertEqual(self.calls("docker"), [["--context", "colima-ocean-browsers", "build",
+        self.assertEqual(self.calls("docker"), [["--context", "colima-ocean-browsers", "info", "--format", "{{.Name}}"],
+                                                ["--context", "colima-ocean-browsers", "build",
                                                  "--tag", "ocean-browser:latest",
                                                  str(self.repo / "ops/browser-pool")]])
         plist = self.rendered()
@@ -499,7 +505,7 @@ class BrowserPoolInstaller(unittest.TestCase):
         self.assertEqual(self.calls("openssl"), [["rand", "-hex", "32"]])
         self.assertEqual(self.token_file.read_text(), first_token)
         self.assertEqual(self.plist.read_bytes(), first_plist)
-        self.assertEqual(len(self.calls("docker")), 2)
+        self.assertEqual(len([c for c in self.calls("docker") if c[2] == "build"]), 2)
         self.assertEqual(len(self.calls("launchctl", "bootout")), 1)
         self.assertEqual(self.state()["bootstraps"], 2)
         self.assertTrue(self.state()["loaded"])
@@ -613,10 +619,13 @@ class BrowserPoolInstaller(unittest.TestCase):
         self.assertTrue(yaml.startswith("# Number of CPUs"))
         self.assertIn("sshConfig: true", yaml)
         # The check needs the image (its box probes DNS + TCP 443), and runs before any box.
-        names = [c[0] + ":" + c[1] for c in self.state()["calls"]
-                 if c[0] in ("colima", "docker", "launchctl")]
-        self.assertLess(names.index("docker:--context"), names.index("colima:ssh"))
-        self.assertLess(len(names) - names[::-1].index("colima:ssh"), names.index("launchctl:bootstrap"))
+        calls = [c for c in self.state()["calls"] if c[0] in ("colima", "docker", "launchctl")]
+        build = next(i for i, c in enumerate(calls) if c[:4] == ["docker", "--context", "colima-ocean-browsers", "build"])
+        apply_now = next(i for i, c in enumerate(calls) if c[:2] == ["colima", "ssh"] and c[-2:] == ["sh", "-s"])
+        last_ssh = max(i for i, c in enumerate(calls) if c[:2] == ["colima", "ssh"])
+        bootstrap = next(i for i, c in enumerate(calls) if c[:2] == ["launchctl", "bootstrap"])
+        self.assertLess(build, apply_now)
+        self.assertLess(last_ssh, bootstrap)
 
     def test_egress_provision_reruns_converge_without_duplicates(self):
         self.run_script()
@@ -663,7 +672,9 @@ class BrowserPoolInstaller(unittest.TestCase):
                 self.assertIn("provision entries this installer did not write", result.stderr)
                 self.assertIn("echo mine", config.read_text())
                 self.assertNotIn("OCEAN_POOL_EGRESS", config.read_text())
-        self.assertEqual(self.calls("colima", "ssh"), [])
+        # Only the read-only identity probe ran in the guest; nothing was applied.
+        self.assertEqual({tuple(c) for c in self.calls("colima", "ssh")},
+                         {("ssh", "--profile", "ocean-browsers", "--", "hostname")})
         self.assertFalse(self.plist.exists())
 
     def test_egress_apply_or_check_failure_stops_before_any_box(self):
@@ -679,7 +690,8 @@ class BrowserPoolInstaller(unittest.TestCase):
     def test_missing_colima_config_is_refused(self):
         self.configure(no_colima_yaml=True)
         self.assertIn("did not write", self.run_script(ok=False).stderr)
-        self.assertEqual(self.calls("colima", "ssh"), [])
+        # Only the read-only identity probe ran in the guest; nothing was applied.
+        self.assertEqual(self.calls("colima", "ssh"), [["ssh", "--profile", "ocean-browsers", "--", "hostname"]])
         self.assertFalse(self.plist.exists())
 
     def test_plist_lets_a_full_pool_drain_and_installer_waits_for_it(self):
@@ -706,6 +718,26 @@ class BrowserPoolInstaller(unittest.TestCase):
         self.assertEqual(self.calls("docker"), [])
         self.assertFalse(self.plist.exists())
 
+    def test_vm_answering_as_another_vm_is_refused_before_root_commands_or_build(self):
+        # Live on a shared Colima network: the profile's SSH reached another VM.
+        for key, value in (("guest_hostname", "colima-ci2"), ("engine_name", "colima-ci2")):
+            with self.subTest(key=key):
+                self.configure(**{key: value}, vm=None, calls=[])
+                result = self.run_script(ok=False)
+                self.assertIn("does not reach the ocean-browsers VM", result.stderr)
+                self.assertFalse([c for c in self.calls("docker") if c[2] == "build"])
+                self.assertFalse([c for c in self.calls("colima", "ssh") if c[-2:] == ["sh", "-s"]])
+                self.assertEqual(self.calls("launchctl", "bootstrap"), [])
+                self.assertFalse(self.plist.exists())
+                self.configure(**{key: "colima-ocean-browsers"})
+
+    def test_uninstall_stops_without_guest_commands_when_the_vm_is_not_provably_ours(self):
+        self.run_script()
+        self.configure(guest_hostname="colima-ci2")
+        result = self.run_script("--uninstall")
+        self.assertIn("without guest commands", result.stderr)
+        self.assertEqual(self.calls("colima", "stop"), [["stop", "--force", "--profile", "ocean-browsers"]])
+
     def test_uninstall_unloads_agent_and_stops_vm_but_keeps_token(self):
         self.run_script()
         result = self.run_script("--uninstall")
@@ -729,6 +761,16 @@ class BrowserPoolInstaller(unittest.TestCase):
                          [["delete", "--force", "--data", "--profile", "ocean-browsers"]])
         for path in (self.plist, self.pool, self.token_file):
             self.assertFalse(path.exists(), path)
+        self.assertFalse((self.home / ".colima/_lima/_disks/colima-ocean-browsers").exists())
+
+    def test_uninstall_purge_removes_a_data_disk_colima_delete_left_behind(self):
+        # Seen live: after a first start that never finished, `colima delete --data`
+        # removed the VM but left its 40 GiB data disk.
+        disk = self.home / ".colima/_lima/_disks/colima-ocean-browsers"
+        disk.mkdir(parents=True)
+        (disk / "datadisk").touch()
+        self.run_script("--uninstall", "--purge")
+        self.assertFalse(disk.exists())
 
     def test_uninstall_without_vm_or_agent_is_a_no_op(self):
         self.run_script("--uninstall")

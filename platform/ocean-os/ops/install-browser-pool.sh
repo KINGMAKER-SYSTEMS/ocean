@@ -175,13 +175,33 @@ LOCK_HELD=1
 
 export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:/usr/sbin"
 
+# Every VM under one COLIMA_HOME shares one Lima user-v2 network. A stale
+# address another VM still holds there can route this profile's SSH, and so
+# its forwarded docker socket, into that other VM (seen live: Lima refused to
+# finish starting, but `colima ssh` would have run as root in the other VM).
+# Colima names the guest colima-<profile>, so both paths must report that name
+# before the installer runs a root command, a build, or a graceful stop in it.
+vm_is_ours() {
+  local guest engine
+  guest="$(colima ssh --profile "$PROFILE" -- hostname 2>/dev/null)" || return 1
+  engine="$(docker --context "$CONTEXT" info --format '{{.Name}}' 2>/dev/null)" || return 1
+  [[ "$guest" == "$CONTEXT" && "$engine" == "$CONTEXT" ]]
+}
+
 if [[ "$UNINSTALL" == 1 ]]; then
   unload_if_loaded
   rm -f "$PLIST_DST"
   echo "Removed $LABEL supervision."
   if command -v colima >/dev/null; then
     if colima status --profile "$PROFILE" >/dev/null 2>&1; then
-      colima stop --profile "$PROFILE" || fail "Cannot stop the $PROFILE VM."
+      # A graceful stop runs commands in the guest; if the guest is not provably
+      # this VM, stop it without them.
+      if vm_is_ours; then
+        colima stop --profile "$PROFILE" || fail "Cannot stop the $PROFILE VM."
+      else
+        echo "WARNING: cannot prove colima ssh reaches the $PROFILE VM; stopping it without guest commands." >&2
+        colima stop --force --profile "$PROFILE" || fail "Cannot stop the $PROFILE VM."
+      fi
       echo "Stopped the $PROFILE VM."
     fi
     if [[ "$PURGE" == 1 && ( -e "$COLIMA_HOME/$PROFILE" || -e "$COLIMA_HOME/_lima/$CONTEXT" ) ]]; then
@@ -190,6 +210,9 @@ if [[ "$UNINSTALL" == 1 ]]; then
     fi
   fi
   if [[ "$PURGE" == 1 ]]; then
+    # colima delete --data can leave the data disk behind (seen live after a
+    # first start that never finished); it is this profile's by name.
+    [[ "$COLIMA_HOME" != /* ]] || rm -rf "$COLIMA_HOME/_lima/_disks/$CONTEXT"
     rm -rf "$POOL_DIR" "$LOG_DIR"
     rm -f "$TOKEN_FILE"
     # A backup kept after unproven recovery holds the token too.
@@ -366,6 +389,7 @@ case "$mount_status" in
   0) fail "The $PROFILE VM still mounts host directories despite --mount none; run --uninstall and check colima." ;;
   *) fail "Cannot read $COLIMA_HOME/_lima/$CONTEXT/lima.yaml to prove the VM has no host mounts." ;;
 esac
+vm_is_ours || fail "colima ssh or the $CONTEXT docker context does not reach the $PROFILE VM; another VM on the shared Colima network may hold its address. Run --uninstall --purge, then install again with COLIMA_HOME set to a directory of its own."
 
 docker --context "$CONTEXT" build --tag "$IMAGE" "$REPO/ops/browser-pool" || \
   fail "Cannot build $IMAGE in the $CONTEXT docker context."
