@@ -259,6 +259,40 @@ class MenuLoop(unittest.TestCase):
         self.assertNotIn("You asked this before", note)
         self.assertIn("You asked this before", last_user_text(h.model.requests[2]["body"]))
 
+    def test_a_menus_name_is_the_menu_for_press_and_find_too(self):
+        """Live: `press "Window"` was answered three times with controls that have the word in their name."""
+        for line in ('press "File"', 'click "Edit menu"', 'find "File"'):
+            with self.subTest(line):
+                h, r, done = self._run([line, 'done "Looked."'], "what can that menu do")
+                note = last_user_text(h.model.requests[1]["body"])
+                self.assertIn("menu of Files has: ", note)
+                self.assertNotIn("Use a name or a number", note)
+                self.assertEqual((h.world()["menu_pressed"], h.input_log()), ([], []))
+                h.close()
+
+    def test_a_control_with_a_menus_name_is_still_pressed(self):
+        h = self.h = Harness(lambda b, i, s: chunks(['press "Edit"', 'done "ok"'][min(i, 1)]))
+        h.fake("_fake.config", {"documents": {}})
+        from pilot.tests.test_units import el, obs
+        ob = obs([el(1, "AXButton", "Edit"), el(2, "AXButton", "Done")], app="Files")
+        from pilot.loop import Task
+        task = Task("tidy", "text", "t", 0.0)
+        out = h.pilot._resolve_name(task, ob, {"do": "press", "name": "Edit"}, 0, [h.pilot.epoch], [ob])
+        self.assertEqual(out[0]["target"], 1)
+
+    def test_when_thinking_runs_out_of_time_the_second_try_just_answers(self):
+        """Live, on a busy machine: a minute of thinking gave nothing, and the same again took another."""
+        def rule(body, idx, srv):
+            slow = body.get("reasoning_effort") not in (None, "none")
+            return chunks('done "Answered."', delay=3.0 if slow else 0.0)
+        self.h = h = Harness(rule, think_always=True, model_timeout_s=5.0, model_total_timeout_s=1.0)
+        t0 = time.monotonic()
+        done = h.wait_done(h.pilot.say("answer me")["task_id"], timeout=15)
+        self.assertTrue(done["ok"], done)
+        efforts = [r["body"].get("reasoning_effort") for r in h.model.requests]
+        self.assertEqual((efforts[0], efforts[1]), (h.pilot.cfg.stuck_reasoning, "none"))
+        self.assertLess(time.monotonic() - t0, 12)
+
     def test_a_loose_name_is_rated_by_the_item_it_really_is(self):
         """`Restart` names `Restart…`, and `Empty Trash` the real item: the
         card is raised on the real title, and nothing is pressed without a yes."""

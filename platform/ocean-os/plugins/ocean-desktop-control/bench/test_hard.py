@@ -179,6 +179,20 @@ class TaskFileTests(unittest.TestCase):
             self.assertNotRegex(text, r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b", f)
 
 
+class Tally(unittest.TestCase):
+    def test_counts_come_from_the_raw_rows(self):
+        import tally
+        with tempfile.TemporaryDirectory() as d:
+            for run, task, ok, void in (("1", "a", True, None), ("2", "a", False, None), ("3", "a", False, None),
+                                        ("4", "b", False, None), ("5", "b", True, "the person stepped in"), ("6", "x", True, None)):
+                (Path(d) / run).mkdir()
+                row = json.dumps({"run_id": run, "task": task, "rep": 1, "success": ok, "void": void})
+                (Path(d) / run / "results.jsonl").write_text(row + "\nnot json\n" + row + "\n")
+            t = tally.tally(tally.rows(d), ["a", "b", "c"], last=2)
+        self.assertEqual(t["tasks"], {"a": (1, 3, 0, 2), "b": (0, 1, 0, 1), "c": (0, 0, 0, 0)})
+        self.assertEqual((t["passes"], t["runs"], t["passed"], t["run"], t["of"], t["void"]), (1, 4, 1, 2, 3, 1))
+
+
 # ---------------------------------------------------------------- every task: good passes, bad fails
 
 @unittest.skipUnless(TOOLS, "needs sips, afconvert, osacompile and osadecompile (they ship with macOS)")

@@ -562,3 +562,14 @@ Hard tier after batch 51: 63 passes in 192 cold runs, across 20 of the 33 tasks.
 Do not read the times as the pilot's. The planner's median reply was 6 to 10 s, against 1.2 to 2.2 s earlier the same night, because another model on the same machine was busy; the pilot's own time per step was 6 ms in the passing runs looked at. Combine-memos took 197 s, against 70 s before.
 
 Hard tier after batch 52: 67 passes in 198 cold runs, across 20 of the 33 tasks. No Skydive baseline has been run.
+
+### Batch 53 (2026-12-21): merge three times with readable files, and a corrected tally
+
+1 of 3: the first pass of merge-chapters. It selected the three files in Finder, used Quick Actions > Create PDF, named the result Book, found the blank page with Preview's own search and deleted it from the new file. No original changed in any of the three.
+
+- The chapter, invoice and contract PDFs named a font without holding it, so on screen their pages were gibberish. A test now checks every PDF a task shows. This was a handicap, not a reason to throw out the earlier merge failures: Preview still gave the pages' words as text, and they were in the element list in all 27 merge runs. One pass in three is too few to say the fix did it.
+- Run 1 asked for the Window menu by `press "Window"` three times and was told each time that three controls have that word in their name. A menu's name now lists that menu, for `press`, `click` and `find` alike, in any app; a control with exactly that name still wins.
+- Run 1 also lost two minutes: a minute of thinking gave nothing and the same again took another. After a timeout while thinking, the second try answers straight away.
+- Run 3 ran out of its 480 s at a median of 16 s per reply. The machine that serves the model was busy; the pilot's own time was not the cause.
+
+**The running tally in the sections above was wrong.** It was added up by hand. The raw results from the first hard run on give 68 passes in 210 runs, with 16 of the 33 tasks passed at least once and 17 run. It also said the spreadsheet tasks had never been run; three of them ran nine times each on the first morning (1 of 9 each). Use `python3 bench/tally.py <results folder>` from here on. No Skydive baseline has been run.

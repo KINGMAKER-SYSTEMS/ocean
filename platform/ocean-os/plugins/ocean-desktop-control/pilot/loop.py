@@ -1428,6 +1428,10 @@ class Pilot(object):
                     retried = True
                     self.journal.write(task.id, "model_call", {**call.stats(), "error": "timeout: %s" % e,
                                                                "retry": True})
+                    if think:
+                        # Thinking is what ran out of time: live, on a busy machine, the same again took
+                        # another minute and gave nothing. The second try answers straight away.
+                        think, think_extra, call_tokens = False, None, None
                     call = ModelCall()
                     with self._cv:
                         self._call = call
@@ -1766,6 +1770,11 @@ class Pilot(object):
                                                      "items": len(cur["on"]), "cut": cur["cut"]})
         return [c for c in changes if c != NOTHING_CHANGED] + lines
 
+    def _menu_called(self, ob: Observation, name: str) -> Optional[str]:
+        """The menu of the app in front that has exactly this name ("Window", "the window menu"), or None."""
+        t = re.sub(r"^the\s+|\s+menu$", "", (name or "").strip().lower())
+        return None if ob.behind else next((m for m in self._menu_tops(ob) or [] if m.strip().lower() == t), None)
+
     def _menu_tops(self, ob: Observation) -> Optional[List[str]]:
         """The frontmost app's menu names for the planner's view, read once
         per app (a closed-menu walk through accessibility; nothing opens)."""
@@ -1829,6 +1838,16 @@ class Pilot(object):
                 task.notes.append('"%s" is not in the element list; it was found by looking at the screen and clicked '
                                   "there. Check what changed before relying on it." % name)
                 return out, cur
+        menu = self._menu_called(cur, name) if c is None and not role and raw.get("do") in ("press", "click") else None
+        if menu:
+            # Live: `press "Window"` three times for the Window menu, answered each time with the three
+            # controls that have the word in their name, until the task was given up.
+            self._resolve_menu(task, cur, {"do": "menu", "path": [menu]})
+            if same:
+                task.notes.append('On the screen itself, these are named "%s": %s. For one of them, use its number.'
+                                  % (name, ", ".join('%d %s "%s"' % (x.idx, short_role(x.role), one_line(x.label, 60))
+                                                     for x in same[:6])))
+            return "stop"
         if c is None:
             task.invalid += 1
             what = '%s "%s"' % (raw.get("do"), name)
@@ -2567,6 +2586,10 @@ class Pilot(object):
         screen is touched. `menu` still resolves against a fresh listing, so
         what this index says never decides what gets pressed."""
         q = one_line(raw.get("query"), 120)
+        menu = self._menu_called(cur, q)
+        if menu:
+            self._resolve_menu(task, cur, {"do": "menu", "path": [menu]})     # a menu's name: what is in it
+            return
         app = cur.behind or cur.app or {}
         name = one_line(app.get("name"), 60) or "this app"
         t0 = time.monotonic()
