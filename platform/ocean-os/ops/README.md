@@ -140,9 +140,9 @@ OCEAN_EVAL_TEST_DAEMON="$PWD/target/debug/ocean-daemon" \
 
 ## Browser pool
 
-`ops/browser-pool/pool_service.py` holds the runtime abstraction and the
-in-memory lease model the daemon's remote-browser backend will lease from.
-Python std-lib only; there is no HTTP layer yet, so nothing serves the pool.
+`ops/browser-pool/pool_service.py` holds the runtime abstraction, the
+in-memory lease model and the bearer-authenticated HTTP lease API the daemon's
+remote-browser backend leases from. Python std-lib only.
 
 `DockerRuntime` is the only code that talks to Docker. It runs the `docker`
 command line through a configurable argv prefix, so `DockerRuntime(("docker",
@@ -186,6 +186,49 @@ is what keeps the model testable without a daemon.
   `reconcile()` removes pool containers no lease owns. `drain()` refuses new
   leases and tears everything down. `health()` reports status, session count,
   the disk floor and free space without raising.
+
+### Lease API
+
+`PoolHandler` serves HTTP/1.1 with keep-alive. Every endpoint, `/health`
+included, requires `Authorization: Bearer <token>` (compared in constant time)
+and answers 401 otherwise, so the endpoint never leaks the host's Docker state.
+Bodies are capped at 64 KiB (`MAX_BODY_BYTES`): a larger `Content-Length` is
+413, a malformed one or a chunked body is 400, and both close the connection.
+Errors are `{"error": <code>, "message": <text>}`; a `PoolError` keeps its own
+status (409 duplicate session, 429 pool full, 503 draining or runtime
+unavailable, 507 low disk, 403 seed outside the root).
+
+| Method and path | Body | Success |
+| --- | --- | --- |
+| `POST /sessions` | `{session_id, seed_profile?, headful?}` | 201 `{cdp_ws_url, vnc_url, expires_at}` |
+| `DELETE /sessions/{id}` | none | 200 `{session_id, status: "released"}` |
+| `POST /sessions/{id}/renew` | none | 200 `{session_id, expires_at}` |
+| `GET /health` | none | 200, the `PoolService.health()` document |
+
+An invalid session id, bad JSON or a non-boolean `headful` is 400 and never
+reaches the runtime. Unknown paths are 404; a known path with the wrong method
+is 405 with an `Allow` header. `cdp_ws_url` is `ws://<advertise host>:<port>`
+(read `/json/version` there for the browser's debugger URL), `vnc_url` is the
+noVNC page, and `expires_at` is RFC 3339 UTC.
+
+Start the pool with `python3 platform/ocean-os/ops/browser-pool/pool_service.py`.
+It binds the socket before touching Docker, removes containers no lease owns,
+and exits 1 when the runtime is unreachable. A background sweep expires idle
+leases every 60 seconds; SIGINT or SIGTERM stops serving and drains the pool.
+
+| Flag | Default |
+| --- | --- |
+| `--host` | `$OCEAN_BROWSER_POOL_HOST`, else `127.0.0.1` |
+| `--port` | `$OCEAN_BROWSER_POOL_PORT`, else `8765` |
+| `--token` | `$OCEAN_BROWSER_POOL_TOKEN`; required, at least 16 bearer characters |
+| `--max-sessions` | `20` |
+| `--ttl-seconds` | `1800` |
+| `--min-free-gb` | `30` |
+| `--image` | `ocean-browser:latest` |
+| `--docker` | `docker`; a command prefix such as `docker --context colima` |
+| `--advertise-host` | `$OCEAN_BROWSER_POOL_ADVERTISE_HOST`, else the bind host (`127.0.0.1` for a wildcard bind) |
+| `--seed-root` | `$OCEAN_BROWSER_POOL_SEED_ROOT`, else `~/.ocean/browser-pool/seeds` |
+| `--job-label` | `$AGENTSWORLD_JOB`, else `ocean-browser-pool` |
 
 Run the checks from `platform/ocean-os`; no Docker is required:
 
