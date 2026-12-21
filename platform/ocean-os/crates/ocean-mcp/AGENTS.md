@@ -82,6 +82,7 @@ Connect Ocean to external MCP servers, and expose the local daemon to MCP hosts.
 
 ## Verification
 
+- `cargo test -p ocean-mcp --test web_search_connect` checks that disabled web search servers are skipped and cross-origin redirects are not followed.
 - `cargo test -p ocean-mcp --test jsonrpc_wire` checks outgoing JSON, error formatting and response ID mismatches.
 - `cargo test -p ocean-mcp provider::` includes direct project connection coverage for pre-cancelled and missing-command launches.
 
