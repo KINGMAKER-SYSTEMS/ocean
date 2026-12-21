@@ -768,7 +768,7 @@ async fn hashline_commit_failure_still_reports_the_files_it_wrote() {
     );
     assert_eq!(
         sink.seen.lock().unwrap().as_slice(),
-        [dir.join("first.txt")],
+        [dir.canonicalize().unwrap().join("first.txt")],
         "the file committed before the failure reaches the mutation sink; the \
          failing file and the never-attempted one do not"
     );
