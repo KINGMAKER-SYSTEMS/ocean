@@ -1,10 +1,18 @@
-//! xAI speech endpoints (voice phase 4) and an unselected OpenAI STT client.
+//! xAI speech endpoints (voice phase 4) with an OpenAI STT fallback.
 //!
 //! `POST /v1/voice/stt` and `POST /v1/voice/tts` let a surface transcribe or
 //! synthesize speech through xAI without ever holding a provider key: the daemon
 //! resolves the xAI credential (env `XAI_API_KEY` / auth.json `xai` block)
 //! per-request via `ocean-providers`, then relays the result back. The surface
 //! proxy forwards its `/api/stt` and `/api/tts` routes here.
+//!
+//! `POST /v1/voice/stt` tries xAI first and falls back to OpenAI `whisper-1`
+//! (dedicated realtime voice credential) only when xAI is unconfigured or fails
+//! with a transport error or 5xx; see `transcribe_with_fallback`.
+//!
+//! The handler glue lives in `main.rs`; this module owns the pure pieces
+//! (multipart builder, JSON body builder, upstream calls, fallback policy) so
+//! they stay unit-testable without HTTP.
 
 use std::{fmt, str::FromStr, sync::LazyLock, time::Duration};
 
@@ -17,17 +25,13 @@ pub(crate) const DEFAULT_VOICE: &str = "leo";
 pub(crate) const MAX_STT_AUDIO_BYTES: usize = 12 * 1024 * 1024;
 pub(crate) const XAI_STT_URL: &str = "https://api.x.ai/v1/stt";
 const XAI_TTS_URL: &str = "https://api.x.ai/v1/tts";
-#[cfg_attr(not(test), allow(dead_code))]
 const OPENAI_STT_URL: &str = "https://api.openai.com/v1/audio/transcriptions";
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const OPENAI_STT_MODEL: &str = "whisper-1";
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const OPENAI_STT_FIELDS: [(&str, &str); 3] = [
     ("model", OPENAI_STT_MODEL),
     ("language", "en"),
     ("response_format", "json"),
 ];
-#[cfg_attr(not(test), allow(dead_code))]
 const MAX_UPSTREAM_ERROR_DETAIL: usize = 1024;
 
 static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
@@ -173,7 +177,6 @@ impl SttAudioFormat {
             Self::Wav => "clip.wav",
         }
     }
-    #[cfg_attr(not(test), allow(dead_code))]
     fn openai_mime(self) -> &'static str {
         match self {
             Self::WebM => "audio/webm",
@@ -242,7 +245,6 @@ pub(crate) fn build_stt_form(
         .text("response_format", "json"))
 }
 /// Build OpenAI's transcription multipart request without changing xAI metadata.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn build_openai_stt_form(
     audio_bytes: &[u8],
     format: SttAudioFormat,
@@ -276,7 +278,6 @@ pub(crate) fn stt_text(payload: &Value) -> String {
 }
 
 /// STT failures retain enough structure for a separate route-level fallback policy.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug)]
 pub(crate) enum SttError {
     Request(String),
@@ -286,12 +287,31 @@ pub(crate) enum SttError {
 }
 
 impl SttError {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn warrants_fallback(&self) -> bool {
         match self {
             Self::Transport(_) => true,
             Self::Status { status, .. } => status.is_server_error(),
             Self::Request(_) | Self::Malformed(_) => false,
+        }
+    }
+}
+
+impl SttError {
+    /// Adapt an xAI upstream failure to the fallback policy: timeouts, transport
+    /// failures and 5xx may fall back; 4xx (including 429) and bad requests or
+    /// responses may not. The message is the sanitized xAI description.
+    pub(crate) fn from_xai(err: SttUpstreamError) -> Self {
+        let detail = err.describe(SttProviderId::Xai);
+        match err {
+            SttUpstreamError::Unavailable { status } | SttUpstreamError::Rejected { status } => {
+                match StatusCode::from_u16(status) {
+                    Ok(status) => Self::Status { status, detail },
+                    Err(_) => Self::Transport(detail),
+                }
+            }
+            SttUpstreamError::Timeout | SttUpstreamError::RequestFailed => Self::Transport(detail),
+            SttUpstreamError::Misconfigured => Self::Request(detail),
+            SttUpstreamError::InvalidResponse => Self::Malformed(detail),
         }
     }
 }
@@ -309,8 +329,108 @@ impl fmt::Display for SttError {
     }
 }
 
+/// Error returned when neither STT provider has a credential configured.
+pub(crate) const NO_STT_CREDENTIAL_ERROR: &str = "no STT credential configured: xAI (XAI_API_KEY / auth.json xai block) or OpenAI voice (OCEAN_OPENAI_REALTIME_API_KEY / OPENAI_REALTIME_API_KEY / auth.json openai-realtime block)";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SttProvider {
+    Xai,
+    OpenAi,
+}
+
+impl SttProvider {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Xai => "xai",
+            Self::OpenAi => "openai",
+        }
+    }
+}
+
+/// Result of the xAI-first, OpenAI-fallback STT chain.
+#[derive(Debug)]
+pub(crate) enum SttOutcome {
+    Transcribed { provider: SttProvider, text: String },
+    NoCredential,
+    Failed { error: String },
+}
+
+/// Try xAI first; fall back to OpenAI when xAI has no key or fails with a
+/// transport error / 5xx and an OpenAI key exists. Other xAI errors (4xx,
+/// request, malformed) are returned as-is without calling OpenAI. Upstream
+/// calls are injected so the order is testable without network traffic.
+pub(crate) async fn transcribe_with_fallback<X, XFut, O, OFut>(
+    xai_key: Option<String>,
+    openai_key: Option<String>,
+    xai: X,
+    openai: O,
+) -> SttOutcome
+where
+    X: FnOnce(String) -> XFut,
+    XFut: std::future::Future<Output = Result<String, SttError>>,
+    O: FnOnce(String) -> OFut,
+    OFut: std::future::Future<Output = Result<String, SttError>>,
+{
+    let mut xai_failure: Option<String> = None;
+    if let Some(key) = xai_key {
+        match xai(key).await {
+            Ok(text) => {
+                tracing::info!(provider = "xai", "voice stt answered");
+                return SttOutcome::Transcribed {
+                    provider: SttProvider::Xai,
+                    text,
+                };
+            }
+            Err(err) if err.warrants_fallback() && openai_key.is_some() => {
+                tracing::warn!(error = %err, "xai stt failed; falling back to openai");
+                xai_failure = Some(err.to_string());
+            }
+            Err(err) => {
+                return SttOutcome::Failed {
+                    error: format!("xAI: {err}"),
+                };
+            }
+        }
+    }
+    let Some(key) = openai_key else {
+        return SttOutcome::NoCredential;
+    };
+    match openai(key).await {
+        Ok(text) => {
+            tracing::info!(provider = "openai", "voice stt answered");
+            SttOutcome::Transcribed {
+                provider: SttProvider::OpenAi,
+                text,
+            }
+        }
+        Err(err) => SttOutcome::Failed {
+            error: match xai_failure {
+                Some(xai_err) => format!("xAI: {xai_err}; OpenAI: {err}"),
+                None => format!("OpenAI: {err}"),
+            },
+        },
+    }
+}
+
+/// Map an STT outcome to the HTTP status and JSON body of `POST /v1/voice/stt`.
+pub(crate) fn stt_response(outcome: SttOutcome) -> (StatusCode, Value) {
+    match outcome {
+        SttOutcome::Transcribed { provider, text } => {
+            tracing::debug!(provider = provider.as_str(), "voice stt response");
+            (StatusCode::OK, json!({ "text": text }))
+        }
+        SttOutcome::NoCredential => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "error": NO_STT_CREDENTIAL_ERROR }),
+        ),
+        SttOutcome::Failed { error } => {
+            tracing::warn!(error = %error, "stt upstream failed");
+            (StatusCode::BAD_GATEWAY, json!({ "error": error }))
+        }
+    }
+}
+
 /// Bound echoed error details by Unicode characters, never splitting UTF-8.
-#[cfg_attr(not(test), allow(dead_code))]
 fn bounded_detail(body: &str) -> String {
     let mut chars = body.trim().chars();
     let mut detail: String = chars.by_ref().take(MAX_UPSTREAM_ERROR_DETAIL).collect();
@@ -320,7 +440,6 @@ fn bounded_detail(body: &str) -> String {
     detail
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 async fn post_stt_form(
     client: &reqwest::Client,
     url: &str,
@@ -341,10 +460,18 @@ async fn post_stt_form(
             }
         })?;
     let status = resp.status();
-    let body = resp
-        .bytes()
-        .await
-        .map_err(|e| SttError::Transport(e.without_url().to_string()))?;
+    let body = match resp.bytes().await {
+        Ok(body) => body,
+        // The upstream already answered with a definite failure status; a broken
+        // diagnostic body must not turn a 4xx into a retryable transport error.
+        Err(_) if !status.is_success() => {
+            return Err(SttError::Status {
+                status,
+                detail: "error body could not be read".to_string(),
+            });
+        }
+        Err(e) => return Err(SttError::Transport(e.without_url().to_string())),
+    };
     // Classify failures before JSON decoding: provider outages may serve HTML.
     if !status.is_success() {
         let body = String::from_utf8_lossy(&body);
@@ -418,8 +545,7 @@ pub(crate) async fn transcribe(
     Ok(stt_text(&stt_post(stt_url, api_key, form, timeout).await?))
 }
 
-/// OpenAI client only; the voice route does not select this provider yet.
-#[cfg_attr(not(test), allow(dead_code))]
+/// POST raw audio bytes to OpenAI `whisper-1` (fallback provider).
 pub(crate) async fn transcribe_openai(
     api_key: &str,
     audio_bytes: &[u8],
@@ -428,7 +554,6 @@ pub(crate) async fn transcribe_openai(
     transcribe_openai_at(&HTTP, OPENAI_STT_URL, api_key, audio_bytes, format).await
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 async fn transcribe_openai_at(
     client: &reqwest::Client,
     url: &str,
@@ -652,3 +777,7 @@ mod tests {
 #[cfg(test)]
 #[path = "../tests/voice_speech/openai_client.rs"]
 mod openai_client_tests;
+
+#[cfg(test)]
+#[path = "../tests/voice_speech/fallback.rs"]
+mod fallback_tests;

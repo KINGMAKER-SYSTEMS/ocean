@@ -558,8 +558,23 @@ target.
   must be valid UTF-8. Redact the supplied credential from HTTP error details
   before Unicode-safe truncation, so echoed keys never reach logs or clients.
   Its OpenAI multipart client uses `whisper-1`, English and JSON with format-specific
-  MIME metadata; `/v1/voice/stt` remains xAI-only until fallback policy is wired.
-  Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon voice`.
+  MIME metadata.
+- `POST /v1/voice/stt` is xAI-first with an OpenAI (`whisper-1`) fallback via
+  `voice_speech::transcribe_with_fallback`. xAI is tried when `XAI_API_KEY` /
+  auth.json `xai` resolves; OpenAI is used when xAI has no key or fails with a
+  transport error or 5xx. Other xAI errors (4xx, request, malformed) return 502
+  prefixed `xAI: ` without calling OpenAI. The OpenAI key comes only from
+  `ocean_providers::resolve_openai_realtime_api_key` (dedicated voice credential);
+  the route must never read the agent `openai` provider block. Responses: `200
+  {"text"}`, `503` naming both credential sources when neither key exists (checked
+  before the empty-body `400`), `502 {"error"}` on failure (`xAI: ...`,
+  `OpenAI: ...`, or `xAI: ...; OpenAI: ...` when both ran). The answering provider
+  is logged as `tracing::info!(provider = "xai"|"openai", "voice stt answered")`;
+  fallback and failures log at `warn`. Verify with
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon voice`.
+  `/health` `stt.ready` and the boot summary use the same keys: an xAI key or the
+  dedicated OpenAI voice key is dictation-ready (lane `openai-batch`, wire
+  provider `openai`, when only the OpenAI key resolves).
 - `POST /v1/voice/realtime/client-secret` resolves only the dedicated Realtime
   voice credential (`OCEAN_OPENAI_REALTIME_API_KEY`,
   `OPENAI_REALTIME_API_KEY`, or auth-file `openai-realtime.api_key`). It must
