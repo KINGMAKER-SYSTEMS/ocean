@@ -609,6 +609,9 @@ does not inherit the agent `openai` API key or Codex OAuth. Embedding choices
 are not advertised here until Ocean has a live typed embedding consumer; shared
 semantic search remains owned by ocean-bedrock.
 
+For supervised local whisper.cpp STT setup, see
+[Local whisper.cpp STT server](#local-whispercpp-stt-server-macos).
+
 Launch targeting:
 
 ```bash
@@ -622,6 +625,24 @@ stream directly in the workbench. Without it, startup opens the centered chooser
 for a new session, explicit resume, blank editor, or graph; it never auto-resumes.
 `/new` explicitly starts clean after entering the workbench.
 
+
+### Local whisper.cpp STT server (macOS)
+
+From `platform/ocean-os`, run `ops/install-whisper-server.sh` to supervise the
+local `whisper-server` with a per-user LaunchAgent. Its default inference endpoint
+is `http://127.0.0.1:8178/inference`; the installer prints this full URL (including
+`/inference`) as a `voice.stt.local_url` configuration hint. If you pass `--port`,
+use that port in the URL instead.
+
+The installer does not write daemon settings or enable a local STT provider.
+**The current daemon's `/v1/voice/stt` handler ignores `voice.stt.local_url`: it
+requires an xAI credential and sends audio to xAI for transcription, even when
+this local URL is configured.** Without an xAI credential, it returns HTTP 503.
+Installing this server or configuring the URL does not make daemon transcription
+local-only or enable a local-provider fallback chain.
+See [Ops: Local Whisper transcription server](../ops/README.md#local-whisper-transcription-server-macos)
+for prerequisites, model selection, idempotent re-runs, logs, offline verification,
+and uninstall/purge commands.
 
 ## HTTP API quick reference
 
@@ -662,7 +683,7 @@ POST   /v1/agent/sessions/{id}/steer      steer { text } into the running turn a
 
 # Voice surface support
 POST   /v1/voice/realtime/client-secret   mint an ephemeral OpenAI Realtime client secret
-POST   /v1/voice/stt                      transcribe audio through xAI speech-to-text
+POST   /v1/voice/stt                      transcribe audio through xAI speech-to-text (OpenAI fallback)
 POST   /v1/voice/tts                      synthesize speech through xAI text-to-speech
 
 # Ocean Buddy (typed attachment ingress; native iPhone/watchOS voice reuses the Realtime secret route above)
