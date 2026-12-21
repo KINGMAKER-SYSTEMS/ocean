@@ -1258,6 +1258,13 @@ impl Drop for Ticket {
     }
 }
 
+/// The sortable part of a ticket name: arrival time, then process and counter
+/// to break ties.
+#[cfg(unix)]
+fn ticket_unique(nanos: u128, pid: u32, counter: u64) -> String {
+    format!("{nanos:024}-{pid:010}-{counter:020}")
+}
+
 /// Take a ticket. It is locked under a private name first and only then
 /// renamed into line, so no other process can see it unlocked and mistake it
 /// for a dead waiter's.
@@ -1268,10 +1275,10 @@ fn take_ticket(dir: &std::path::Path, key: u64) -> std::io::Result<Ticket> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let unique = format!(
-        "{nanos:024}-{}-{}",
+    let unique = ticket_unique(
+        nanos,
         std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
+        NEXT.fetch_add(1, Ordering::Relaxed),
     );
     let pending = dir.join(format!("{key:016x}-p-{unique}"));
     let lock = try_lock_file(&pending, true)?
@@ -1284,6 +1291,24 @@ fn take_ticket(dir: &std::path::Path, key: u64) -> std::io::Result<Ticket> {
     Ok(Ticket { path, _lock: lock })
 }
 
+/// A pending ticket lives only between being created and being moved into
+/// line, a few microseconds. One that is old and unlocked belongs to a process
+/// that died in between: remove it. A young one is left alone, since its owner
+/// may not have locked it yet.
+#[cfg(unix)]
+fn sweep_orphaned_pending(entry: &std::fs::DirEntry) {
+    const ORPHAN_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+    let old = entry
+        .metadata()
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age > ORPHAN_AGE);
+    if old && matches!(try_lock_file(&entry.path(), false), Ok(Some(_))) {
+        let _ = std::fs::remove_file(entry.path());
+    }
+}
+
 /// How many live tickets for `key` are ahead of `mine`. A ticket whose lock
 /// is free belongs to a waiter that died, and is removed.
 #[cfg(unix)]
@@ -1293,11 +1318,17 @@ fn tickets_ahead(
     mine: &std::path::Path,
 ) -> std::io::Result<usize> {
     let prefix = format!("{key:016x}-t-");
+    let pending = format!("{key:016x}-p-");
     let mine = mine.file_name().unwrap_or_default();
     let mut ahead = 0;
     for entry in std::fs::read_dir(dir)? {
-        let name = entry?.file_name();
+        let entry = entry?;
+        let name = entry.file_name();
         let Some(text) = name.to_str() else { continue };
+        if text.starts_with(&pending) {
+            sweep_orphaned_pending(&entry);
+            continue;
+        }
         if !text.starts_with(&prefix) || name.as_os_str() >= mine {
             continue;
         }
@@ -1313,6 +1344,31 @@ fn tickets_ahead(
         }
     }
     Ok(ahead)
+}
+
+/// How long a gate directory may keep failing during a wait before the turn
+/// falls back to the per-process gate.
+#[cfg(unix)]
+const GATE_RECOVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// One look at the line: the slot file this turn now holds, or `None` to wait.
+#[cfg(unix)]
+fn poll_host_slot(
+    dir: &std::path::Path,
+    key: u64,
+    slots: usize,
+    ticket: &std::path::Path,
+) -> std::io::Result<Option<std::fs::File>> {
+    if tickets_ahead(dir, key, ticket)? >= slots {
+        return Ok(None);
+    }
+    for slot in 0..slots {
+        let path = dir.join(format!("{key:016x}-{slot}.lock"));
+        if let Some(file) = try_lock_file(&path, true)? {
+            return Ok(Some(file));
+        }
+    }
+    Ok(None)
 }
 
 /// Wait for one of `slots` host-wide lock files for this model, first come
@@ -1342,18 +1398,26 @@ async fn acquire_host_slot(
         Ok(ticket) => ticket,
         Err(error) => return degrade(error),
     };
+    let mut ticket = ticket;
+    // When the directory errors while a turn waits, keep waiting and retry:
+    // letting the turn in would run it beside the slot's holder. Only an error
+    // that lasts GATE_RECOVERY falls back to the per-process gate.
+    let mut failing_since: Option<std::time::Instant> = None;
     loop {
-        let ahead = match tickets_ahead(dir, key, &ticket.path) {
-            Ok(ahead) => ahead,
-            Err(error) => return degrade(error),
-        };
-        if ahead < slots {
-            for slot in 0..slots {
-                let path = dir.join(format!("{key:016x}-{slot}.lock"));
-                match try_lock_file(&path, true) {
-                    Ok(Some(file)) => return Ok(Some(file)),
-                    Ok(None) => {}
-                    Err(error) => return degrade(error),
+        match poll_host_slot(dir, key, slots, &ticket.path) {
+            Ok(Some(file)) => return Ok(Some(file)),
+            Ok(None) => failing_since = None,
+            Err(error) => {
+                let since = *failing_since.get_or_insert_with(std::time::Instant::now);
+                if since.elapsed() >= GATE_RECOVERY {
+                    return degrade(error);
+                }
+                // Repair what can be repaired: the directory, then our place.
+                let _ = std::fs::create_dir_all(dir);
+                if !ticket.path.exists() {
+                    if let Ok(fresh) = take_ticket(dir, key) {
+                        ticket = fresh;
+                    }
                 }
             }
         }
@@ -4025,6 +4089,72 @@ mod tests {
             .collect();
         assert!(left.is_empty(), "{left:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Line order is arrival order; ties at the same instant break by
+    /// process id and counter as numbers, not as text ("9" before "10").
+    #[cfg(unix)]
+    #[test]
+    fn ticket_names_sort_in_arrival_order() {
+        assert!(ticket_unique(5, 9, 0) < ticket_unique(5, 10, 0));
+        assert!(ticket_unique(5, 7, 9) < ticket_unique(5, 7, 10));
+        assert!(ticket_unique(5, u32::MAX, u64::MAX) < ticket_unique(6, 0, 0));
+    }
+
+    /// A process that died between creating its private ticket and moving it
+    /// into line leaves a `-p-` file nobody owns; it is swept once it is old,
+    /// while a fresh one (its owner may be about to lock it) is left alone.
+    #[cfg(unix)]
+    #[test]
+    fn an_orphaned_pending_ticket_is_swept_once_old() {
+        let dir = std::env::temp_dir().join(format!("ocean-gate-orphan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = gate_key("http://127.0.0.1:9/v1", "m");
+        let stale = dir.join(format!("{key:016x}-p-{}", ticket_unique(1, 1, 0)));
+        let fresh = dir.join(format!("{key:016x}-p-{}", ticket_unique(2, 1, 1)));
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        std::fs::File::create(&stale)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        std::fs::File::create(&fresh).unwrap();
+        let mine = dir.join(format!("{key:016x}-t-{}", ticket_unique(3, 1, 2)));
+        assert_eq!(tickets_ahead(&dir, key, &mine).unwrap(), 0);
+        assert!(!stale.exists(), "an old orphan is swept");
+        assert!(fresh.exists(), "a fresh pending ticket is left alone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A brief error on the gate directory while a turn waits must not let
+    /// that turn in while another holds the slot; the wait carries on once the
+    /// directory is usable again.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_brief_gate_dir_error_does_not_let_a_waiter_jump_the_holder() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ocean-gate-outage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let url = "http://127.0.0.1:9/v1";
+        let held = acquire_host_slot(&dir, 1, url, "m", None).await.unwrap();
+        assert!(held.is_some());
+        let waiter = tokio::spawn({
+            let dir = dir.clone();
+            async move { acquire_host_slot(&dir, 1, url, "m", None).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let jumped = waiter.is_finished();
+        drop(held);
+        let admitted = tokio::time::timeout(std::time::Duration::from_secs(2), waiter).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!jumped, "the waiter was let in while the slot was held");
+        assert!(
+            matches!(admitted, Ok(Ok(Ok(Some(_))))),
+            "the waiter gets the host slot once it is free"
+        );
     }
 
     /// A busy local model is an availability failure, so the turn can fail
