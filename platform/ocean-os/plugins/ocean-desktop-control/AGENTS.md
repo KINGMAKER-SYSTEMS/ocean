@@ -554,3 +554,11 @@ Hard tier after batch 50: 63 passes in 189 cold runs, across 20 of the 33 tasks.
 - The planner also loses its place in this task: it opens and closes the same windows and asks for the same look several times. That is not fixed. Merge-chapters has not passed in any run.
 
 Hard tier after batch 51: 63 passes in 192 cold runs, across 20 of the 33 tasks. No Skydive baseline has been run.
+
+### Batch 52 (2026-12-21): the new protections break nothing
+
+4 of 6, once each: hex colours, combine-memos, PDF form and reset code passed, so copying a file before an edit did not get in the way of tasks that edit one. Merge-chapters ran out of its 240 s and crop-annotate ended on high cards (Save in a keep-or-delete panel, and a drag the planner marked itself). No original was changed in either.
+
+Do not read the times as the pilot's. The planner's median reply was 6 to 10 s, against 1.2 to 2.2 s earlier the same night, because another model on the same machine was busy; the pilot's own time per step was 6 ms in the passing runs looked at. Combine-memos took 197 s, against 70 s before.
+
+Hard tier after batch 52: 67 passes in 198 cold runs, across 20 of the 33 tasks. No Skydive baseline has been run.
