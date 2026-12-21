@@ -1,0 +1,274 @@
+{
+  "tasks": [
+    {
+      "id": "browse-open-about",
+      "start": {
+        "page": "pages/index.html"
+      },
+      "goal": "Click the About link and stop on the About page.",
+      "step_budget": 5,
+      "check": {
+        "type": "page_url",
+        "contains": "about.html"
+      }
+    },
+    {
+      "id": "browse-two-hops",
+      "start": {
+        "page": "pages/index.html"
+      },
+      "goal": "From the home page open Docs, then Installation, and stop on the Installation page.",
+      "step_budget": 8,
+      "check": {
+        "type": "page_url",
+        "contains": "install.html"
+      }
+    },
+    {
+      "id": "browse-read-price",
+      "start": {
+        "page": "pages/products.html"
+      },
+      "goal": "Find the price of the Gadget on the page and write it, including the dollar sign, to answer.txt in the working directory.",
+      "step_budget": 10,
+      "check": {
+        "type": "file_text",
+        "path": "answer.txt",
+        "contains": "$42.50"
+      }
+    },
+    {
+      "id": "browse-click-button",
+      "start": {
+        "page": "pages/button.html"
+      },
+      "goal": "Press the button and leave the page showing the message it produces.",
+      "step_budget": 5,
+      "check": {
+        "type": "page_text",
+        "contains": "Button clicked"
+      }
+    },
+    {
+      "id": "browse-fill-form",
+      "start": {
+        "page": "pages/form.html"
+      },
+      "goal": "Enter the name Ada Lovelace in the form and submit it.",
+      "step_budget": 8,
+      "check": {
+        "type": "page_text",
+        "contains": "Thanks, Ada Lovelace"
+      }
+    },
+    {
+      "id": "browse-select-option",
+      "start": {
+        "page": "pages/prefs.html"
+      },
+      "goal": "Choose the Dark theme, tick Newsletter, and save the preferences.",
+      "step_budget": 10,
+      "check": {
+        "type": "page_url",
+        "contains": "theme=dark&news=yes"
+      }
+    },
+    {
+      "id": "browse-multi-tab",
+      "start": {
+        "page": "pages/tabs.html"
+      },
+      "goal": "Open the details link in its new tab, read the access code, and write only the code to code.txt in the working directory.",
+      "step_budget": 12,
+      "check": {
+        "type": "file_text",
+        "path": "code.txt",
+        "contains": "TAB-7421"
+      }
+    },
+    {
+      "id": "browse-scroll-footer",
+      "start": {
+        "page": "pages/long.html"
+      },
+      "goal": "Scroll to the bottom of the page, read the footer code, and write only the code to footer.txt in the working directory.",
+      "step_budget": 10,
+      "check": {
+        "type": "file_text",
+        "path": "footer.txt",
+        "contains": "F-8842"
+      }
+    },
+    {
+      "id": "browse-download-report",
+      "start": {
+        "page": "pages/download.html"
+      },
+      "goal": "Download the report using the link on the page. The file must end up as downloads/report.csv in the working directory.",
+      "step_budget": 8,
+      "check": {
+        "type": "file_exists",
+        "path": "downloads/report.csv"
+      }
+    },
+    {
+      "id": "browse-read-table",
+      "start": {
+        "page": "pages/table.html"
+      },
+      "goal": "Find Grace's role in the table and write it to role.txt in the working directory.",
+      "step_budget": 10,
+      "check": {
+        "type": "file_text",
+        "path": "role.txt",
+        "contains": "Admiral"
+      }
+    },
+    {
+      "id": "file-create-hello",
+      "start": {
+        "files": {}
+      },
+      "goal": "Create hello.txt in the working directory containing exactly the text Hello, Ocean with no trailing newline.",
+      "step_budget": 5,
+      "check": {
+        "type": "file_text",
+        "path": "hello.txt",
+        "equals": "Hello, Ocean"
+      }
+    },
+    {
+      "id": "file-create-nested",
+      "start": {
+        "files": {}
+      },
+      "goal": "Create notes/todo.txt in the working directory containing the line buy milk.",
+      "step_budget": 6,
+      "check": {
+        "type": "file_text",
+        "path": "notes/todo.txt",
+        "contains": "buy milk"
+      }
+    },
+    {
+      "id": "file-edit-replace-word",
+      "start": {
+        "files": {
+          "draft.txt": "The quick brown fox\n"
+        }
+      },
+      "goal": "In draft.txt replace the word quick with the word slow.",
+      "step_budget": 6,
+      "check": {
+        "type": "file_text",
+        "path": "draft.txt",
+        "contains": "The slow brown fox"
+      }
+    },
+    {
+      "id": "file-append-line",
+      "start": {
+        "files": {
+          "log.txt": "start\n"
+        }
+      },
+      "goal": "Append a new final line reading done to log.txt, keeping the existing content.",
+      "step_budget": 6,
+      "check": {
+        "type": "file_text",
+        "path": "log.txt",
+        "contains": "start\ndone"
+      }
+    },
+    {
+      "id": "file-rename",
+      "start": {
+        "files": {
+          "old-name.txt": "payload\n"
+        }
+      },
+      "goal": "Rename old-name.txt to new-name.txt.",
+      "step_budget": 5,
+      "check": {
+        "type": "file_exists",
+        "path": "new-name.txt"
+      }
+    },
+    {
+      "id": "file-move-into-dir",
+      "start": {
+        "files": {
+          "a.txt": "alpha\n",
+          "archive/.keep": ""
+        }
+      },
+      "goal": "Move a.txt into the archive directory.",
+      "step_budget": 5,
+      "check": {
+        "type": "file_text",
+        "path": "archive/a.txt",
+        "equals": "alpha\n"
+      }
+    },
+    {
+      "id": "file-copy-content",
+      "start": {
+        "files": {
+          "src.txt": "copy me\n"
+        }
+      },
+      "goal": "Create dst.txt with exactly the same content as src.txt, keeping src.txt in place.",
+      "step_budget": 6,
+      "check": {
+        "type": "file_text",
+        "path": "dst.txt",
+        "equals": "copy me\n"
+      }
+    },
+    {
+      "id": "file-edit-json-version",
+      "start": {
+        "files": {
+          "config.json": "{\n  \"name\": \"demo\",\n  \"version\": 1\n}\n"
+        }
+      },
+      "goal": "In config.json change the version number from 1 to 2 and keep everything else.",
+      "step_budget": 6,
+      "check": {
+        "type": "file_text",
+        "path": "config.json",
+        "contains": "\"version\": 2"
+      }
+    },
+    {
+      "id": "file-rename-and-edit",
+      "start": {
+        "files": {
+          "draft.md": "Body text\n"
+        }
+      },
+      "goal": "Rename draft.md to final.md and add a first line reading # Final above the existing text.",
+      "step_budget": 8,
+      "check": {
+        "type": "file_text",
+        "path": "final.md",
+        "contains": "# Final\nBody text"
+      }
+    },
+    {
+      "id": "file-move-and-rename",
+      "start": {
+        "files": {
+          "inbox/report.txt": "q3\n",
+          "archive/.keep": ""
+        }
+      },
+      "goal": "Move inbox/report.txt into archive and rename it to 2024-report.txt.",
+      "step_budget": 8,
+      "check": {
+        "type": "file_exists",
+        "path": "archive/2024-report.txt"
+      }
+    }
+  ]
+}

@@ -987,10 +987,13 @@ pub async fn room_consent_preview(
 /// send the digest-guarded authorize/reauthorize. `activation_policy` is the
 /// sheet's choice by exact wire name (`rooms::ConsentActivation::wire`); the
 /// shell maps it onto its own closed set, shows it in the dialog and refuses
-/// anything else unsent. `None` off-Tauri.
+/// anything else unsent. `room_capability_grants` is the sheet's checked
+/// capability set, sent as a sorted array under `roomCapabilityGrants`. `None`
+/// off-Tauri.
 pub async fn room_consent_authorize(
     consent_id: &str,
     activation_policy: &str,
+    room_capability_grants: &[String],
 ) -> Option<Result<RoomConsentOutcome, String>> {
     if !room_consent_supported() {
         return None;
@@ -999,6 +1002,14 @@ pub async fn room_consent_authorize(
         ("consentId", consent_id),
         ("activationPolicy", activation_policy),
     ]);
+    let mut sorted: Vec<&str> = room_capability_grants.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let grants = Array::new();
+    for cap in sorted {
+        grants.push(&JsValue::from_str(cap));
+    }
+    let _ = Reflect::set(&args, &JsValue::from_str("roomCapabilityGrants"), &grants);
     Some(match tauri_invoke("room_consent_authorize", &args).await {
         Ok(val) => consent_decode(&val),
         Err(err) => Err(consent_error(err)),
