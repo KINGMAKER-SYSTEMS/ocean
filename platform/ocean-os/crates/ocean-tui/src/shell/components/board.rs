@@ -835,6 +835,43 @@ mod tests {
         );
     }
 
+    /// `has_open_input` is the Esc contract: a begun-and-hydrated board starts
+    /// with no open input, 'n' on an open column opens the one-line input, and
+    /// Esc cancels that input without emitting an action — so the shell keeps
+    /// the board surface instead of leaving it.
+    #[test]
+    fn has_open_input_opens_on_n_and_closes_on_esc() {
+        let mut component = BoardComponent::default();
+        component.begin("room:warroom".to_string(), 1);
+        // Hydration is what stops `loading` from swallowing keys.
+        component.update(&Action::BoardHydrated {
+            generation: 1,
+            room_key: "room:warroom".to_string(),
+            rows: Vec::new(),
+            last_seq: 0,
+        });
+        assert!(!component.has_open_input());
+
+        // 'n' targets the selected open column ("backlog" of the defaults).
+        assert!(component
+            .handle_key(KeyEvent::new(
+                KeyCode::Char('n'),
+                crossterm::event::KeyModifiers::NONE
+            ))
+            .is_none());
+        assert!(component.has_open_input());
+
+        // Esc cancels the input, not the board: no action leaves the component.
+        assert!(component
+            .handle_key(KeyEvent::new(
+                KeyCode::Esc,
+                crossterm::event::KeyModifiers::NONE
+            ))
+            .is_none());
+        assert!(!component.has_open_input());
+        assert_eq!(component.room_key(), Some("room:warroom"));
+    }
+
     /// The phase-2 contract: folding a hydrate prefix and then the live tail
     /// through `project` — the component's exact update path — must equal a
     /// full replay, including when arrival order is scrambled.

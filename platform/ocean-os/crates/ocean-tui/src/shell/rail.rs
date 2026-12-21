@@ -212,4 +212,49 @@ mod tests {
         assert_eq!(buf.cell((0, 1)).unwrap().fg, theme::BG_HL);
         assert_eq!(buf.cell((1, 1)).unwrap().bg, theme::HOVER);
     }
+
+    fn render_empty(width: u16, height: u16, body: Rect, msg: &str) -> ratatui::buffer::Buffer {
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw_empty(frame, body, msg)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn row_text(buf: &ratatui::buffer::Buffer, y: u16) -> String {
+        (0..buf.area.width)
+            .map(|x| buf.cell((x, y)).unwrap().symbol().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn draw_empty_zero_area_body_draws_nothing() {
+        let blank = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 12, 5));
+        for body in [Rect::new(2, 1, 0, 3), Rect::new(2, 1, 8, 0)] {
+            assert_eq!(render_empty(12, 5, body, "nothing here"), blank);
+        }
+    }
+
+    #[test]
+    fn draw_empty_centers_short_message_on_middle_row() {
+        let body = Rect::new(2, 1, 11, 5);
+        let buf = render_empty(16, 8, body, "hi");
+        // middle row = 1 + 5 / 2 = 3; column = 2 + (11 - 2) / 2 = 6
+        assert_eq!(row_text(&buf, 3), "      hi        ");
+        for y in (0..8).filter(|y| *y != 3) {
+            assert_eq!(row_text(&buf, y).trim(), "", "row {y} should be blank");
+        }
+        let cell = buf.cell((6, 3)).unwrap();
+        assert_eq!(cell.fg, theme::COMMENT);
+        assert_eq!(cell.bg, theme::SLATE);
+    }
+
+    #[test]
+    fn draw_empty_truncates_message_to_body_width() {
+        let body = Rect::new(3, 0, 6, 3);
+        let buf = render_empty(14, 3, body, "abcdefghijkl");
+        // fills exactly the body columns, starting at the body's left edge
+        assert_eq!(row_text(&buf, 1), "   abcdef     ");
+        assert_eq!(row_text(&buf, 0).trim(), "");
+        assert_eq!(row_text(&buf, 2).trim(), "");
+    }
 }

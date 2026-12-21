@@ -1157,4 +1157,105 @@ mod tests {
         };
         assert_eq!(res.text(), "a\nb");
     }
+
+    /// A fake `Transport` whose `recv()` yields scripted inbound lines in order,
+    /// then parks forever. `consumed` counts lines the I/O task routed so tests
+    /// can await actual delivery before asserting on the signal's state.
+    struct ScriptedInbound {
+        lines: mpsc::UnboundedReceiver<String>,
+        consumed: Arc<AtomicU64>,
+    }
+
+    #[async_trait::async_trait]
+    impl Transport for ScriptedInbound {
+        async fn send(&mut self, _line: &str) -> Result<()> {
+            Ok(())
+        }
+
+        async fn recv(&mut self) -> Result<Option<String>> {
+            match self.lines.recv().await {
+                Some(line) => {
+                    self.consumed.fetch_add(1, Ordering::Relaxed);
+                    Ok(Some(line))
+                }
+                None => std::future::pending().await,
+            }
+        }
+
+        async fn close(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Build an `McpClient` over a [`ScriptedInbound`]: inbound lines are fed
+    /// through the returned sender; `consumed` tracks how many the I/O task
+    /// has routed.
+    fn client_with_scripted_inbound() -> (McpClient, mpsc::UnboundedSender<String>, Arc<AtomicU64>)
+    {
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
+        let consumed = Arc::new(AtomicU64::new(0));
+        let client = McpClient::new(Box::new(ScriptedInbound {
+            lines: rx,
+            consumed: consumed.clone(),
+        }));
+        (client, tx, consumed)
+    }
+
+    /// Wait until the I/O task has routed `want` scripted lines.
+    async fn await_delivered(consumed: &AtomicU64, want: u64) {
+        timeout(Duration::from_secs(3), async {
+            while consumed.load(Ordering::Relaxed) < want {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("scripted inbound lines must reach the I/O task");
+    }
+
+    #[tokio::test]
+    async fn tools_changed_signal_fires_on_tools_list_changed_notification() {
+        let (client, lines, consumed) = client_with_scripted_inbound();
+        let signal = client.tools_changed_signal();
+        lines
+            .send(r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#.to_string())
+            .unwrap();
+        await_delivered(&consumed, 1).await;
+        // `notify_one` leaves a permit for waiters that subscribe late, so this
+        // completes whether or not the watcher was already waiting.
+        timeout(Duration::from_secs(1), signal.notified())
+            .await
+            .expect("tools/list_changed notification must fire tools_changed_signal");
+    }
+
+    #[tokio::test]
+    async fn tools_changed_signal_ignores_other_notifications_responses_and_junk() {
+        let (client, lines, consumed) = client_with_scripted_inbound();
+        let signal = client.tools_changed_signal();
+        lines
+            .send(
+                r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":1,"progress":50}}"#
+                    .to_string(),
+            )
+            .unwrap();
+        lines
+            .send(r#"{"jsonrpc":"2.0","id":42,"result":{}}"#.to_string())
+            .unwrap();
+        lines.send("not-json".to_string()).unwrap();
+        await_delivered(&consumed, 3).await;
+        assert!(
+            timeout(Duration::from_millis(100), signal.notified())
+                .await
+                .is_err(),
+            "only notifications/tools/list_changed may fire tools_changed_signal"
+        );
+        // The connection is still live: a genuine list_changed still fires it,
+        // so the silence above is the routing rule, not a dead fake.
+        lines
+            .send(r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#.to_string())
+            .unwrap();
+        await_delivered(&consumed, 4).await;
+        timeout(Duration::from_secs(1), signal.notified())
+            .await
+            .expect("signal must still fire for a genuine list_changed");
+    }
 }

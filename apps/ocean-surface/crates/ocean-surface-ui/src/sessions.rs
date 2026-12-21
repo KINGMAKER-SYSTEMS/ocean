@@ -1,6 +1,7 @@
 //! Sessions panel — grouped by project, worktrees, with collapsible sections.
 //!
-//! Sessions are grouped under their owning project: authoritatively via the
+//! Non-chat sessions follow chats in sections by kind and optional subgroup.
+//! Chats are grouped under their owning project: authoritatively via the
 //! daemon's `owning_project` when it serves that field (exact-root matches
 //! today), else by matching the session's workspace root against the project
 //! catalogue (`daemon.projects`) — exact root first, then component-boundary
@@ -128,6 +129,7 @@ pub(crate) struct ProjectSection {
     pub key: String,
     pub label: String,
     pub is_project: bool,
+    pub is_non_chat: bool,
     /// True when the matched project has git state (branch or dirty flag).
     pub is_git: bool,
     /// Sessions not bucketed under any worktree or the main group
@@ -178,10 +180,26 @@ fn project_section_session_cwd(
         })
 }
 
-/// Group sessions for the panel display: project-first, newest sessions
-/// first, "Other" last. Every daemon-catalogued session is retained so the
-/// desktop panel stays in parity with the TUI's persisted-session discovery.
-/// Pure — no WASM, testable with `cargo test`.
+/// Old daemons have no classification. Only a factory worktree cwd is
+/// strong enough evidence to move a session out of the chat projects.
+fn drawer_kind(session: &SessionSummary) -> &str {
+    session.session_kind.as_deref().unwrap_or_else(|| {
+        let mut previous = "";
+        for part in session
+            .cwd
+            .split(['/', '\\'])
+            .filter(|part| !part.is_empty())
+        {
+            if previous == "factory" && part == "worktrees" {
+                return "factory";
+            }
+            previous = part;
+        }
+        "chat"
+    })
+}
+
+/// Keep every session. Chat projects and Other precede non-chat sections.
 pub(crate) fn group_for_panel(
     sessions: &[SessionSummary],
     projects: &[ProjectInfo],
@@ -192,7 +210,17 @@ pub(crate) fn group_for_panel(
 
     // Collect into sections by project membership.
     let mut sections: Vec<ProjectSection> = Vec::new();
+    let mut non_chat = std::collections::BTreeMap::new();
     for s in sessions {
+        let kind = drawer_kind(s);
+        if kind != "chat" {
+            let group = s.session_group.as_deref().filter(|g| !g.is_empty());
+            non_chat
+                .entry((kind, group))
+                .or_insert_with(Vec::new)
+                .push(s.clone());
+            continue;
+        }
         let (key, label, is_proj) = if let Some(op) = &s.owning_project {
             let label = if op.name.trim().is_empty() {
                 op.id.clone()
@@ -229,6 +257,7 @@ pub(crate) fn group_for_panel(
                     key,
                     label,
                     is_project: is_proj,
+                    is_non_chat: false,
                     is_git,
                     sessions: vec![s.clone()],
                     worktrees: None,
@@ -260,6 +289,7 @@ pub(crate) fn group_for_panel(
             key: p.id.clone(),
             label,
             is_project: true,
+            is_non_chat: false,
             is_git: p.git_branch.is_some() || p.git_dirty.is_some(),
             sessions: Vec::new(),
             worktrees: None,
@@ -389,7 +419,37 @@ pub(crate) fn group_for_panel(
         }
     });
 
+    for ((kind, group), mut sessions) in non_chat {
+        sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        let mut label = kind.to_string();
+        if let Some(first) = label.get_mut(..1) {
+            first.make_ascii_uppercase();
+        }
+        if let Some(group) = group {
+            label.push_str(" · ");
+            label.push_str(group);
+        }
+        sections.push(ProjectSection {
+            key: format!("__non_chat__/{kind}/{}", group.unwrap_or_default()),
+            label,
+            is_project: false,
+            is_non_chat: true,
+            is_git: false,
+            sessions,
+            worktrees: None,
+            main_group: None,
+            new_session_cwd: None,
+        });
+    }
     sections
+}
+
+fn hidden_count(sections: &[ProjectSection], expanded: &HashSet<String>) -> usize {
+    sections
+        .iter()
+        .filter(|sec| sec.is_non_chat && !expanded.contains(&sec.key))
+        .map(section_total_sessions)
+        .sum()
 }
 
 // --- section helpers (used by sort, For key, and collapse priming) ---
@@ -555,9 +615,9 @@ impl CollapsePlan {
 ///   no-active fallback for the same active id yields an idle plan.
 /// - With an active session located in the layout, its section(s) expand and
 ///   priming stays `Pending` so a later catalogue regroup can move the default.
-/// - With no active session at all, the newest section expands and priming
+/// - With no active session at all, the newest chat section expands and priming
 ///   settles so subsequent polls cannot make the default jump.
-/// - With an active id present but not yet in the layout, the newest section
+/// - With an active id present but not yet in the layout, the newest chat section
 ///   expands provisionally and priming stays `Pending` until the active session
 ///   materializes.
 fn plan_collapse_priming(
@@ -592,14 +652,20 @@ fn plan_collapse_priming(
         .unwrap_or_default();
 
     // Expand the active session's section(s); otherwise fall back to the first
-    // (newest) section. Only the no-active fallback locks — an active session
+    // (newest) chat section. Only the no-active fallback locks — an active session
     // keeps priming eligible so the default follows catalogue regrouping.
     let expanded: Vec<&str> = if !active_keys.is_empty() {
         active_keys
     } else {
-        vec![sections[0].key.as_str()]
+        sections
+            .iter()
+            .find(|sec| !sec.is_non_chat)
+            .map(|sec| sec.key.as_str())
+            .into_iter()
+            .collect()
     };
-    let settle = active_id.is_none();
+    // If only non-chat sessions arrived, wait for the first chat section.
+    let settle = active_id.is_none() && !expanded.is_empty();
 
     let collapsed: HashSet<String> = sections
         .iter()
@@ -897,14 +963,8 @@ pub fn SessionsPanel(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
     // on_cleanup: stop everything when the component unmounts.
     on_cleanup(stop_polling);
 
-    // Derived: grouped sections (recomputes on session_list or projects change).
-    let sections = move || {
-        group_for_panel(
-            &session_list.get(),
-            &projects.get(),
-            current_id.get().as_deref(),
-        )
-    };
+    // Share the grouped snapshot between priming, the list and its count.
+    let sections = RwSignal::new(Vec::<ProjectSection>::new());
 
     // Collapse state: default to one open section (active project, else newest
     // section) as soon as panel data materializes. Priming is generation-aware
@@ -912,7 +972,8 @@ pub fn SessionsPanel(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
     // active session is located (or the no-active fallback settles), and a
     // panel close→reopen resets the generation. The first user toggle wins for
     // the rest of that generation. See `plan_collapse_priming` for the decider.
-    let collapsed: RwSignal<HashSet<String>> = RwSignal::new(HashSet::new());
+    // Track open keys so sections arriving on a later poll start collapsed.
+    let expanded: RwSignal<HashSet<String>> = RwSignal::new(HashSet::new());
     let priming_state: RwSignal<CollapsePrimingState> =
         RwSignal::new(CollapsePrimingState::default());
     let priming_prev_open: RwSignal<bool> = RwSignal::new(false);
@@ -929,22 +990,30 @@ pub fn SessionsPanel(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
         }
 
         let active_id = current_id.get();
-        let secs = group_for_panel(&session_list.get(), &projects.get(), active_id.as_deref());
+        let secs = session_list.with(|sessions| {
+            projects.with(|catalogue| group_for_panel(sessions, catalogue, active_id.as_deref()))
+        });
         let plan =
             plan_collapse_priming(&priming_state.get_untracked(), &secs, active_id.as_deref());
         if let Some(next_collapsed) = plan.collapsed {
-            collapsed.set(next_collapsed);
+            expanded.set(
+                secs.iter()
+                    .filter(|sec| !next_collapsed.contains(&sec.key))
+                    .map(|sec| sec.key.clone())
+                    .collect(),
+            );
         }
+        sections.set(secs);
         priming_state.set(plan.next);
     });
 
     let is_open = move || open.get();
-    let is_collapsed = move |key: &str| collapsed.get().contains(key);
+    let is_collapsed = move |key: &str| !expanded.with(|keys| keys.contains(key));
     let toggle = move |key: String| {
         // First user toggle hands collapse ownership to the user for the rest of
         // this panel-open generation, so later regroupings never re-prime.
         priming_state.update(|st| st.user_toggled = true);
-        collapsed.update(|set| {
+        expanded.update(|set| {
             if set.contains(&key) {
                 set.remove(&key);
             } else {
@@ -953,7 +1022,7 @@ pub fn SessionsPanel(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
         });
     };
 
-    let is_empty = move || sections().is_empty();
+    let is_empty = move || sections.with(Vec::is_empty);
 
     // Project-action mode: exactly one form is visible at a time.
     #[derive(Clone, Copy, PartialEq)]
@@ -1127,8 +1196,16 @@ pub fn SessionsPanel(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
 
 
                 <div class="sessions-panel__list">
+                    {move || {
+                        let count = sections.with(|secs| expanded.with(|keys| hidden_count(secs, keys)));
+                        (count > 0).then(|| view! {
+                            <div class="sessions-panel__hidden">
+                                {format!("{count} non-chat {} hidden", if count == 1 { "session" } else { "sessions" })}
+                            </div>
+                        })
+                    }}
                     <For
-                        each=sections
+                        each=move || sections.get()
                         key=|sec| {
                             // Content-sensitive key. `<For>` never re-runs `children` for a
                             // key it has already seen, so keying on `sec.key` alone froze
@@ -1691,6 +1768,9 @@ mod tests {
         SessionSummary {
             id: id.to_string(),
             title: id.to_string(),
+            client_type: None,
+            session_kind: None,
+            session_group: None,
             cwd: cwd.to_string(),
             workspace_root: workspace_root.map(str::to_string),
             owning_project,
@@ -1699,6 +1779,84 @@ mod tests {
             active_turn: None,
             active_state: None,
             updated_at: updated_at.to_string(),
+        }
+    }
+
+    #[test]
+    fn mixed_drawer_retains_every_session_and_counts_only_collapsed_non_chats() {
+        let sessions: Vec<_> = (0..125)
+            .map(|i| {
+                let (kind, group) = match i % 5 {
+                    0 => ("chat", None),
+                    1 => ("factory", Some("org/a")),
+                    2 => ("factory", Some("org/b")),
+                    3 => ("foreman", None),
+                    _ => ("headless", None),
+                };
+                serde_json::from_value::<SessionSummary>(serde_json::json!({
+                    "id": i.to_string(), "title": "task", "cwd": "/factory/worktrees/org/a",
+                    "workspace_root": "/repo", "session_kind": kind, "session_group": group,
+                    "client_type": "factory", "updated_at": format!("{i:03}")
+                }))
+                .unwrap()
+            })
+            .collect();
+        let sections = group_for_panel(&sessions, &[project("repo", "Repo", "/repo")], None);
+        assert_eq!(
+            sections
+                .iter()
+                .map(|s| s.label.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "Repo",
+                "Factory · org/a",
+                "Factory · org/b",
+                "Foreman",
+                "Headless"
+            ]
+        );
+        assert_eq!(sections[1].sessions[0].id, "121");
+        assert_eq!(
+            sections.iter().map(section_total_sessions).sum::<usize>(),
+            125
+        );
+        for session in &sessions {
+            assert!(sections
+                .iter()
+                .any(|s| section_contains_session(s, &session.id)));
+        }
+        for (active, expected, hidden) in [
+            (None, 0, 100),
+            (Some("1"), 1, 75),
+            (Some("missing"), 0, 100),
+        ] {
+            let plan = plan_collapse_priming(&CollapsePrimingState::default(), &sections, active);
+            let collapsed = plan.collapsed.unwrap();
+            assert_eq!(collapsed.len(), 4);
+            assert!(!collapsed.contains(&sections[expected].key));
+            assert_eq!(
+                hidden_count(&sections, &HashSet::from([sections[expected].key.clone()])),
+                hidden
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_drawer_only_moves_factory_worktree_cwds_and_never_opens_them_by_default() {
+        let mut old: SessionSummary = serde_json::from_str(
+            r#"{"id":"old","title":"old","cwd":"/x/factory/worktrees/org/repo"}"#,
+        )
+        .unwrap();
+        assert_eq!(drawer_kind(&old), "factory");
+        let sections = group_for_panel(std::slice::from_ref(&old), &[], None);
+        let plan = plan_collapse_priming(&CollapsePrimingState::default(), &sections, None);
+        assert!(plan.collapsed.unwrap().contains(&sections[0].key));
+        assert_eq!(plan.next.primed, PrimedFor::Pending);
+        old.client_type = Some("factory".into());
+        old.workspace_root = Some(old.cwd.clone());
+        for cwd in ["/x/factory/worktrees-old", "/notfactory/worktrees", "/repo"] {
+            old.cwd = cwd.into();
+            assert_eq!(drawer_kind(&old), "chat");
         }
     }
 
