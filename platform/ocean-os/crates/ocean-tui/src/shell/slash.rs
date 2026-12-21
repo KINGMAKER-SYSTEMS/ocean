@@ -94,6 +94,12 @@ pub const COMMANDS: &[SlashCommand] = &[
         soon: false,
     },
     SlashCommand {
+        name: "/rename",
+        desc: "rename this session",
+        group: "session",
+        soon: false,
+    },
+    SlashCommand {
         name: "/model",
         desc: "set the model directly (/model <id>; bare opens the picker)",
         group: "session",

@@ -183,6 +183,7 @@ The workspace currently contains 32 Rust packages.
 - Hashline patcher tests cover phantom lines, boundary insertions, edit ordering, and `apply_ops` EOF bound rejection before lowering (plus its happy path). Validate with `cargo test -p ocean-hashline patcher::tests`.
 - Run the narrowest relevant package check first, then the targeted root checks for the actual change.
 - Longhouse turn preparation and inspection require a strict majority of non-stopword name words (at least two characters, parenthesized aliases excluded) plus a scored name hit. Description hits only order eligible candidates; explicit role/objective assembly uses `SkillIndex::rank_for_role`, which retains description ranking and returns no workflows or SOPs. Verify with `cargo test --locked -p ocean-longhouse`; `relevance_v2.json` pins exact skill/workflow scores and terms.
+- Longhouse quorum trajectory accessor coverage, including latest-wins captured stances, runs with `cargo test -p ocean-longhouse quorum::`.
 - Session/history changes usually cross `ocean-agent`, `ocean-core`, and `ocean-daemon`; coordinate explicitly.
 - ACP conversion tests in `ocean-acp/src/convert.rs` pin Markdown table escaping, cell formatting, and fenced JSON output. Run `cargo test -p ocean-acp convert`.
 - ACP daemon HTTP client fixtures live in `ocean-acp/src/daemon.rs`: loopback-only tests cover base URL normalization, optional session query filters, session creation, model selection, and cancellation/rejections. Validate with `cargo test -p ocean-acp`.
@@ -247,4 +248,5 @@ The workspace currently contains 32 Rust packages.
   camel-case `inputSchema` key of the JSON-RPC `tools/list` payload and deserializes an
   absent `inputSchema` to `Value::Null` (serde's `Default` for `Value`); the documented
   `{}` empty-object schema is applied at the manifest seam by `ToolDecl::into_plugin_tool`.
-  Verify: `cargo test --locked -p ocean-plugin --lib plugin::tests`.
+  Verify: `cargo test --locked -p ocean-plugin --lib manifest::` and
+  `cargo test --locked -p ocean-plugin --lib plugin::tests`.
