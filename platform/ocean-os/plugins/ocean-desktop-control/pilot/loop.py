@@ -185,6 +185,10 @@ class Task(object):
         self.declined_again = 0    # times a step the person declined was sent again
         self.looked = None         # type: Optional[str]   # what the last `look` saw, shown again for a few turns
         self.looked_ttl = 0
+        self.look_shot = None      # type: Optional[Tuple[str, str, Any]]  # the picture as last seen: (jpeg, digest, app pid)
+        self.look_steps = 0        # steps taken when it was seen
+        self.pic_watch = 0         # planner turns left in which a step's effect on that picture is checked
+        self.pic_diffs = 0         # before-and-after questions put to the screen model in this task
         self.outline = None        # type: Optional[List[str]]   # the plan thought through before the first step
         self.planned = False       # that was tried (once per task, whatever came of it)
         self.keys = []             # type: List[str]  recent action keys, for the loop guard
@@ -1423,6 +1427,9 @@ class Pilot(object):
     def _messages(self, task: Task, ob: Observation):
         self._guide(task, ob)
         self._finder_search_seen(task, ob)
+        self._picture_since(task, ob)
+        if task.pic_watch > 0:
+            task.pic_watch -= 1
         self._looked_again(task)
         goal_text = prompts.goal_message(task.goal, task.corrections, task.context,
                                          guides=list(task.guides.values()), manual=self.help is not None,
@@ -1749,6 +1756,80 @@ class Pilot(object):
         elif task.looked:
             task.looked = None
 
+    def _window_shot(self, cur: Observation) -> Tuple[str, Frame, str]:
+        """The front window as a small jpeg for the screen model, where it is on the screen,
+        and a digest of it. The window alone: less for the model to read, and nothing of the
+        person's other windows; the whole screen only when the window is partly off it."""
+        params = {"max_width": min(self.cfg.capture_max_width, self.cfg.look_max_width), "format": "jpeg",
+                  "quality": 0.7, "out": "b64"}
+        wf = cur.window.get("frame") if isinstance(cur.window, dict) else None
+        cap = None
+        if isinstance(wf, (list, tuple)) and len(wf) == 4 and wf[2] >= 80 and wf[3] >= 80:
+            try:
+                cap = self.deskd.call("capture", dict(params, region=[round(float(v)) for v in wf]))
+            except (BadRequest, NotFound):
+                cap = None
+        if not cap:
+            cap = self.deskd.call("capture", params) or {}
+        b64 = cap.get("b64")
+        if not b64:
+            raise ValueError("no screenshot")
+        return b64, Frame.from_capture(cap), hashlib.sha256(b64.encode()).hexdigest()[:12]
+
+    def _picture_since(self, task: Task, ob: Observation) -> None:
+        """After steps taken on a picture the planner has just looked at: what they did to
+        it, from the screen model shown the window before and after. The element list
+        does not change when a picture is cropped, drawn on or selected in, so live the
+        planner cropped a picture, could not tell, and cropped it again four times. An
+        unchanged picture costs one capture and no model call."""
+        shot = task.look_shot
+        if (shot is None or not self._can_look() or task.steps <= task.look_steps or task.pic_watch <= 0
+                or task.pic_diffs >= PIC_DIFFS_MAX or (ob.app or {}).get("pid") != shot[2] or self.stopped):
+            return
+        task.look_steps = task.steps
+        t0 = time.monotonic()
+        try:
+            b64, _, digest = self._window_shot(ob)
+        except (DeskdError, ValueError, OSError):
+            return
+        said, err = "", None
+        if digest != shot[1]:
+            task.pic_diffs += 1
+            call = ModelCall()
+            prev = None
+            try:
+                with self._cv:
+                    if self.stopped:
+                        return
+                    prev, self._call = self._call, call
+                self._caption("Checking what that did to the picture.", "status", 6000)
+                for _ in self.sight.stream(grounders.diff_messages(shot[0], b64), call, 80, {"reasoning_effort": "none"}):
+                    pass
+                said = one_line(grounders.strip_thinking(call.text or ""), 300)
+            except ModelCancelled:
+                return
+            except (ModelError, ModelTimeout, ModelUnavailable, ValueError, OSError) as e:
+                err = one_line(e, 160) or type(e).__name__
+            finally:
+                with self._cv:
+                    if self._call is call:
+                        self._call = prev
+        same = digest == shot[1] or said.strip(" .").lower() == "nothing changed"
+        self.journal.write(task.id, "picture_diff", {"ms": round((time.monotonic() - t0) * 1000), "same": same,
+                                                     "said": said or None, "error": err})
+        task.look_shot = (b64, digest, shot[2])
+        if err or (not same and not said):
+            return
+        if same:
+            task.notes.append("Seen in the front window: the picture is as it was at your last look. The steps "
+                              "since then did not change it.")
+            return
+        task.pic_watch = LOOK_TURNS       # the picture is being worked on: keep watching what each step does
+        task.looked, task.looked_ttl = None, 0
+        task.notes.append("Seen in the front window, compared with your last look: %s Places from that look may "
+                          "have moved; look again before you click or drag by place." % (said if said[-1:] in ".!?" else said + "."))
+        task.recent.append("(the picture changed: %s)" % one_line(said, 90))
+
     def _look(self, task: Task, cur: Observation, raw: Dict[str, Any], epoch_box: List[int]) -> Optional[str]:
         """`look`, `look "a thing"`, `look "a question?"`: what the front window's picture,
         page or canvas shows, from the local screen model, as a note for the planner's next
@@ -1770,22 +1851,9 @@ class Pilot(object):
         prev = None
         boxes, answer, err, frame, digest, cached = [], "", None, None, "", None
         try:
-            params = {"max_width": min(self.cfg.capture_max_width, self.cfg.look_max_width), "format": "jpeg",
-                      "quality": 0.7, "out": "b64"}
-            wf = cur.window.get("frame") if isinstance(cur.window, dict) else None
-            cap = None
-            if isinstance(wf, (list, tuple)) and len(wf) == 4 and wf[2] >= 80 and wf[3] >= 80:
-                try:        # the window alone: less for the model to read, and nothing of the person's other windows
-                    cap = self.deskd.call("capture", dict(params, region=[round(float(v)) for v in wf]))
-                except (BadRequest, NotFound):
-                    cap = None      # partly off the screen: the whole screen then
-            if not cap:
-                cap = self.deskd.call("capture", params) or {}
-            b64 = cap.get("b64")
-            if not b64:
-                raise ValueError("no screenshot")
-            frame = Frame.from_capture(cap)
-            digest = hashlib.sha256(b64.encode()).hexdigest()[:12]
+            b64, frame, digest = self._window_shot(cur)
+            task.look_shot = (b64, digest, (cur.app or {}).get("pid"))
+            task.look_steps, task.pic_watch = task.steps, LOOK_TURNS
             cached = task.look_cache.get((digest, kind, q.lower()))
             if cached is not None:
                 boxes, answer = list(cached[0]), cached[1]     # the same picture, the same question
@@ -3274,6 +3342,7 @@ def _reaches_declined(declined: set, a: Action, g, cur: Observation) -> bool:
 
 
 LOOK_TURNS = 4     # planner turns that what a look saw stays in front of it
+PIC_DIFFS_MAX = 10  # before-and-after questions to the screen model per task
 _SIGHT_VERBS = {"press": "click", "click": "click", "double_click": "double_click", "right_click": "right_click"}
 _NAV_KEYS = frozenset(["up", "down", "left", "right", "pageup", "pagedown", "tab", "space", "home", "end"])
 

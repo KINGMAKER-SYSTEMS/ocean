@@ -165,6 +165,61 @@ class Look(unittest.TestCase):
         self.assertIn("\nlook ", h.model.state["second"])
         self.assertEqual(len(bodies), 1)                                 # the words became a look, and it ran
 
+    def _acting_on_a_picture(self, replies, changes):
+        """A look, then steps; the fake window's picture changes after the looks when asked to."""
+        from pilot.model import ModelClient
+        self.looks, self.diffs = [], []
+
+        def rule(body, idx, srv):
+            pics = sum(1 for m in body["messages"] if isinstance(m.get("content"), list)
+                       for part in m["content"] if part.get("type") == "image_url")
+            if pics == 2:
+                self.diffs.append(body)
+                return chunks("The picture was cropped to the blue panel.")
+            if pics == 1:
+                self.looks.append(body)
+                return chunks('[{"label": "blue panel", "bbox_2d": [100, 100, 400, 800]}]')
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            return chunks(replies[min(n, len(replies)) - 1])
+        self.h = h = Harness(rule)
+        h.fake("_fake.front", {"app": "Files"})
+        h.pilot.cfg.sight_family = "qwen"
+        h.pilot.sight = ModelClient(h.pilot.planner.url, "screen-model", None, 10.0, 15.0, 96)
+        orig, shots = h.pilot._window_shot, []
+
+        def shot(cur):
+            b64, frame, digest = orig(cur)
+            shots.append(1)
+            return b64, frame, (digest + "-%d" % len(shots)) if changes and len(shots) > 1 else digest
+        h.pilot._window_shot = shot
+        r = h.pilot.say(GOAL)
+        return h, h.wait_done(r["task_id"], timeout=20)
+
+    def test_after_a_step_on_a_picture_the_planner_is_told_what_it_did(self):
+        h, done = self._acting_on_a_picture(['look "the blue panel"', "key down", 'done "ok"'], changes=True)
+        self.assertTrue(done["ok"], done)
+        self.assertEqual((len(self.looks), len(self.diffs)), (1, 1))
+        texts = self._planner_texts(h)
+        self.assertIn("compared with your last look: The picture was cropped to the blue panel.", texts[2])
+        self.assertNotIn("drag from its first corner", texts[2])          # the old places are not offered again
+        rows = [x for x in h.pilot.journal.history(done["task_id"]) if x.get("kind") == "picture_diff"]
+        self.assertEqual([(r["same"], r["said"]) for r in rows], [(False, "The picture was cropped to the blue panel.")])
+
+    def test_an_unchanged_picture_is_said_so_without_asking_the_model(self):
+        h, done = self._acting_on_a_picture(['look "the blue panel"', "key down", 'done "ok"'], changes=False)
+        self.assertTrue(done["ok"], done)
+        self.assertEqual((len(self.looks), len(self.diffs)), (1, 0))
+        self.assertIn("the picture is as it was at your last look", self._planner_texts(h)[2])
+
+    def test_no_look_no_check_and_the_watch_ends_after_a_few_turns(self):
+        h, done = self._acting_on_a_picture(["key down", "key up", 'done "ok"'], changes=True)
+        self.assertEqual((len(self.looks), len(self.diffs)), (0, 0))
+        self.h.close()
+        steps = ['look "the blue panel"', "wait 10", "wait 10", "wait 10", "wait 10", "wait 10", "key down", 'done "ok"']
+        h, done = self._acting_on_a_picture(steps, changes=True)
+        self.assertEqual(len(self.looks), 1)
+        self.assertLessEqual(len(self.diffs), 1)                         # long after the look, steps are not checked
+
     def test_not_seen_and_a_broken_answer_are_said_plainly(self):
         h, done = self._run(['look "the company logo"', 'done "ok"'], "[]")
         self.assertIn('"the company logo" was not seen in it', self._planner_texts(h)[1])

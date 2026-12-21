@@ -329,6 +329,22 @@ LOOK_FIND = ('Find {target} in this screenshot. Reply with only JSON: [{{"label"
              '"bbox_2d": [x1, y1, x2, y2]}}], one item for each match, at most 6. Reply [] if it is not there.')
 LOOK_ASK = ("Answer from what this screenshot shows, in one or two short sentences. Say so if it cannot be told "
             "from the screenshot. The question: {target}")
+DIFF_ASK = ("In one short sentence, say what changed in the picture or document shown in the window. If nothing in it "
+            "changed, reply exactly: nothing changed.")
+
+
+def diff_messages(before_b64: str, after_b64: str, mime: str = "image/jpeg") -> List[Dict[str, Any]]:
+    """Two captures of one window, before and after a step, and the question of what the
+    step did to what the window shows. Measured on frames from a live run with a Qwen 3.5
+    9B vision model: a crop, a new selection and no change were each named correctly."""
+    def img(b64):
+        return {"type": "image_url", "image_url": {"url": "data:%s;base64,%s" % (mime, b64)}}
+    return [{"role": "user", "content": [
+        {"type": "text", "text": "First screenshot: a window before an action."}, img(before_b64),
+        {"type": "text", "text": "Second screenshot: the same window after the action."}, img(after_b64),
+        {"type": "text", "text": DIFF_ASK}]}]
+
+
 LOOK_KINDS = ("list", "find", "ask")
 
 

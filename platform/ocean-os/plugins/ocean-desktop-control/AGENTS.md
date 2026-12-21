@@ -256,3 +256,24 @@ What changed, all general:
 - The bench closes windows an earlier, killed run left open on scratch files before a task starts.
 
 Hard tier after these runs: 17 passes in 80 cold runs. No Skydive baseline has been run.
+
+### Batch 25 (2026-12-20): the planner had been shown only its last six steps
+
+Replayed against 30 recorded single screens, the planner gives a command in about half a second (median 530 ms, worst 1.1 s) and its moves are mostly sensible; the replay grader is out of date (it does not know `goto`, which accounts for 10 of its 14 misses) and has not been fixed, so there is no clean accuracy figure. Single steps are not where long tasks fail.
+
+Each look carried only the last six actions. In a task of 30 to 45 steps everything earlier was gone, which matches what was seen: a folder made and then the files found for it forgotten, a picture cropped and then cropped again. Every look now carries the task's earlier steps, one short line each, oldest first, repeats folded, at most 36 lines (the first eight and the newest); `--earlier-steps 0` turns it off.
+
+Live, one run each, same flags as batch 23 plus this change:
+- Collect by content: 4 of 4, pass (batch 20: 0 of 4; batch 23: 2 of 4). 160 s, 54 steps.
+- Hex colours: pass (batch 20: fail). 86 s.
+- Process ID into a file: pass (passed before). 24 s.
+- Merge chapters: 2 of 3, fail. The page order in Book.pdf is still wrong.
+- Crop and annotate: 0 of 4, fail. It cropped at 45 s, could not tell that it had, cropped again, undid twice and stopped.
+
+Three of five, against one of five for the same tasks before. One run each, so the difference is an observation, not yet a rate.
+
+After that batch: a before-and-after check. When steps are taken on a picture the planner has just looked at, the pilot captures the window again; an unchanged picture is said so with no model call, and a changed one goes to the local screen model with the earlier capture and the question of what changed. On frames kept from the crop run, a Qwen 3.5 9B vision model named a crop, a new selection and no change correctly, at 11 to 12 s for two full-screen frames (the pilot sends smaller window captures; not yet timed live).
+
+The Studio planner's endpoint returns option probabilities and takes a forced choice (150 to 310 ms for a short question), so a decide-fast, think-when-unsure step can be built on the model already served. JEV, an open decision-model family, is a candidate for that seat; trying it needs a download that has been asked for and not yet approved.
+
+Hard tier after batch 25: 20 passes in 86 cold runs. No Skydive baseline has been run.
