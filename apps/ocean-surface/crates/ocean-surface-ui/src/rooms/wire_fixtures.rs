@@ -581,14 +581,45 @@ fn merged_tail_frames_decode_through_the_production_tail_decoder() {
 #[test]
 fn device_action_package_previews_decode() {
     let empty: RoomAgentPackagePreview = decode("room_agent_preview_empty");
+    assert!(empty.grantable_capabilities.is_empty());
     assert!(empty.device_action_grants.is_empty());
     let populated: RoomAgentPackagePreview = decode("room_agent_preview_devices");
+    assert_eq!(
+        populated.grantable_capabilities,
+        ["device:studio:restart", "device:studio:status"]
+    );
     assert_eq!(
         populated.device_action_grants,
         ["device:studio:restart", "device:studio:status"]
     );
     let legacy: RoomAgentPackagePreview = serde_json::from_value(serde_json::json!({})).unwrap();
+    assert!(legacy.grantable_capabilities.is_empty());
     assert!(legacy.device_action_grants.is_empty());
+
+    let mut base = serde_json::json!({
+        "consent_id": "c-1", "room": ROOM, "package_id": "builder",
+        "agent_member_id": "agent-builder-1", "owner_member_id": "member-owner",
+        "display_name": "Builder", "definition_digest": "sha256:00",
+        "requested_capabilities": ["room_post", "device:studio:status"],
+        "device_action_grants": ["device:studio:status"],
+        "mode": "authorize", "activation_policy": "explicit_only", "expires_in_ms": 120000
+    });
+    let omitted: crate::host::RoomConsentPreview = serde_json::from_value(base.clone()).unwrap();
+    assert!(omitted.package_preview.grantable_capabilities.is_empty());
+    assert_eq!(
+        omitted.package_preview.device_action_grants,
+        ["device:studio:status"]
+    );
+    base["grantable_capabilities"] = serde_json::json!(["room_post", "device:studio:status"]);
+    let dec: crate::host::RoomConsentPreview = serde_json::from_value(base).unwrap();
+    assert_eq!(
+        dec.package_preview.grantable_capabilities,
+        ["room_post", "device:studio:status"]
+    );
+    assert_eq!(
+        dec.package_preview.device_action_grants,
+        ["device:studio:status"]
+    );
 }
 
 #[test]
