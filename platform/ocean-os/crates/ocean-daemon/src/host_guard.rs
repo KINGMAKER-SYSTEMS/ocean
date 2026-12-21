@@ -359,6 +359,21 @@ mod tests {
     }
 
     #[test]
+    fn any_ip_is_true_only_for_unspecified_binds() {
+        for (bind, expected) in [
+            ("0.0.0.0:7777", true),
+            ("[::]:7777", true),
+            ("127.0.0.1:7777", false),
+            ("[::1]:7777", false),
+            ("192.168.1.5:7777", false),
+        ] {
+            let hosts = AllowedHosts::new(bind.parse().unwrap(), &[], Vec::new());
+            assert_eq!(hosts.any_ip(), expected, "{bind}");
+            assert_eq!(hosts.summary()["any_ip"], json!(expected), "{bind} summary");
+        }
+    }
+
+    #[test]
     fn allowed_origin_hosts_and_explicit_hosts_pass() {
         let hosts = AllowedHosts::new(
             "127.0.0.1:4780".parse().unwrap(),
