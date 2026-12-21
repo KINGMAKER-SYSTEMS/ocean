@@ -35,6 +35,7 @@ the workspace's own language servers, registered through the same
 ## Verification
 
 - `cargo test -p ocean-lsp`
+- `cargo test -p ocean-lsp --test wait_quiescent` — silent-server grace, short deadline, and repeat waits against `fake_lsp`.
 - `cargo test -p ocean-lsp --lib client::tests` — focused client regressions, including lifecycle cleanup and diagnostic version freshness. The diagnostics fixture shares pending requests with `Lifecycle`, matching production ownership.
 - `cargo test -p ocean-lsp -- --ignored` (needs rust-analyzer on PATH)
 - `cargo check --workspace`
