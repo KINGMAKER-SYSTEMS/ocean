@@ -346,6 +346,7 @@ struct Inner {
     remote: Arc<RemoteBrowserPool>,
     phones: bool,
     idle: Duration,
+    after_turn: Duration,
     maintenance: std::sync::Once,
 }
 
@@ -363,7 +364,7 @@ impl Inner {
                     };
                     inner
                         .remote
-                        .maintain_devices(inner.idle, |session_id| {
+                        .maintain_devices(inner.idle, inner.after_turn, |session_id| {
                             inner.browser.session_has_browser(session_id)
                         })
                         .await;
@@ -382,8 +383,14 @@ pub struct DeviceProvider {
 impl DeviceProvider {
     /// `None` for the local browser backend: there is no box to control.
     /// `idle` is how long an unused device box is kept before it is given
-    /// back. `phones` offers the `phone_*` tools.
-    pub fn new(browser: Arc<BrowserProvider>, phones: bool, idle: Duration) -> Option<Self> {
+    /// back; `after_turn` how long after its session's last turn ended.
+    /// `phones` offers the `phone_*` tools.
+    pub fn new(
+        browser: Arc<BrowserProvider>,
+        phones: bool,
+        idle: Duration,
+        after_turn: Duration,
+    ) -> Option<Self> {
         let remote = browser.remote_pool()?;
         Some(Self {
             inner: Arc::new(Inner {
@@ -391,6 +398,7 @@ impl DeviceProvider {
                 remote,
                 phones,
                 idle,
+                after_turn,
                 maintenance: std::sync::Once::new(),
             }),
         })
@@ -508,8 +516,13 @@ mod tests {
             remote: Some(pool.config()),
             ..BrowserProviderConfig::default()
         }));
-        let provider = DeviceProvider::new(browser.clone(), phones, Duration::from_secs(900))
-            .expect("remote backend");
+        let provider = DeviceProvider::new(
+            browser.clone(),
+            phones,
+            Duration::from_secs(900),
+            Duration::from_secs(300),
+        )
+        .expect("remote backend");
         (provider, browser)
     }
 
@@ -557,7 +570,13 @@ mod tests {
         let local = Arc::new(BrowserProvider::with_config(
             BrowserProviderConfig::default(),
         ));
-        assert!(DeviceProvider::new(local, true, Duration::from_secs(1)).is_none());
+        assert!(DeviceProvider::new(
+            local,
+            true,
+            Duration::from_secs(1),
+            Duration::from_secs(300)
+        )
+        .is_none());
 
         let pool = pool_answering(Value::Null).await;
         let (provider, _) = device_provider(&pool, true);
@@ -788,7 +807,9 @@ mod tests {
 
         let remote = browser.remote_pool().unwrap();
         // The browser's own takeover is the desktop box's lock.
-        browser.take_over("s1").expect("desktop box is leased");
+        browser
+            .take_over("s1", false)
+            .expect("desktop box is leased");
         let blocked = click.execute("call", point.clone()).await.unwrap_err();
         assert!(
             blocked.starts_with("desktop_operator_control:"),
@@ -798,7 +819,7 @@ mod tests {
             .await
             .expect("the phone is not taken over");
 
-        remote.take_over_box(BoxKind::Phone, "s1").unwrap();
+        remote.take_over_box(BoxKind::Phone, "s1", false).unwrap();
         let blocked = tap.execute("call", point.clone()).await.unwrap_err();
         assert!(blocked.starts_with("phone_operator_control:"), "{blocked}");
         tool(&provider, "s1", "phone_ui_dump")
@@ -844,7 +865,13 @@ mod tests {
             remote: Some(crate::tools::browser::remote::mock::config(&url)),
             ..BrowserProviderConfig::default()
         }));
-        let down = DeviceProvider::new(browser, true, Duration::from_secs(900)).unwrap();
+        let down = DeviceProvider::new(
+            browser,
+            true,
+            Duration::from_secs(900),
+            Duration::from_secs(300),
+        )
+        .unwrap();
         for (name, word) in [
             ("desktop_screenshot", "desktop_host_unavailable:"),
             ("phone_screenshot", "phone_host_unavailable:"),

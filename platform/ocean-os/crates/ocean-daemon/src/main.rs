@@ -169,7 +169,7 @@ mod observatory_adapter;
 /// First Ocean Buddy attachment-event ingress and watch result-card response.
 mod ocean_buddy;
 
-/// Operator-authenticated coding-plan logins over HTTP (web identity program M3).
+/// Operator watch and take-over of leased browser computers.
 mod browser_boxes;
 /// Scoped observer authentication extractor and startup state.
 mod observatory_auth;
@@ -177,6 +177,7 @@ mod observatory_auth;
 mod persistent_rooms;
 /// Project registry CRUD, pagination, git enrichment, and session association adapters.
 mod project_registry;
+/// Operator-authenticated coding-plan logins over HTTP (web identity program M3).
 mod provider_auth;
 /// In-memory quorum-of-recall tally storage and bounded synchronous mutations.
 mod recall_registry;
@@ -1606,10 +1607,13 @@ async fn main() -> anyhow::Result<()> {
     // being ignored. `supervised_drain` enforces both; on the happy path it just
     // awaits `drain_request_tasks` and returns.
     supervised_drain(&drain_requests, shutdown_grace(), shutdown_hard_ceiling()).await;
-    // Close every session browser and give leased browser computers back to
-    // the pool, so nothing outlives the daemon.
+    // Plugin children are reaped first so that step always fits the service
+    // manager's exit window. Then close every per-session browser and give
+    // leased browser computers back to the pool (bounded; see
+    // `shutdown_browsers`), so nothing outlives the daemon.
+    let plugins = plugin_shutdown.shutdown_plugins().await;
     plugin_shutdown.shutdown_browsers().await;
-    plugin_shutdown.shutdown_plugins().await?;
+    plugins?;
     Ok(())
 }
 

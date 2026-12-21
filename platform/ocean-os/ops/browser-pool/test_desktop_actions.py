@@ -303,13 +303,41 @@ class ServiceTests(unittest.TestCase):
     def test_an_action_stops_when_its_lease_ends_under_it(self):
         self.pool.acquire("alpha")
         lease = self.pool.lease("alpha")
+        outcome = []
+
+        def act():
+            try:
+                outcome.append(self.pool.desktop_action("alpha", "key", {"key": "a"}))
+            except pool.PoolError as exc:
+                outcome.append((exc.status, exc.code))
+
         with lease.actions:
-            waiter = threading.Thread(target=lambda: self.assertPoolError(
-                404, "not_found", lambda: self.pool.desktop_action("alpha", "key", {"key": "a"})))
+            waiter = threading.Thread(target=act)
             waiter.start()
             waiter.join(0.2)
             self.pool.release("alpha")
         waiter.join(5)
+        self.assertEqual(outcome, [(404, "not_found")])
+        self.assertEqual(self.runtime.execs, [])
+
+    def test_an_action_that_waited_is_refused_when_isolation_failed_meanwhile(self):
+        self.pool.acquire("alpha")
+        lease = self.pool.lease("alpha")
+        outcome = []
+
+        def act():
+            try:
+                outcome.append(self.pool.desktop_action("alpha", "key", {"key": "a"}))
+            except pool.PoolError as exc:
+                outcome.append((exc.status, exc.code))
+
+        with lease.actions:
+            waiter = threading.Thread(target=act)
+            waiter.start()
+            waiter.join(0.2)
+            self.pool.configure_isolation(["192.168.5.2:1"])  # not proven yet: failing
+        waiter.join(5)
+        self.assertEqual(outcome, [(503, "isolation_failed")])
         self.assertEqual(self.runtime.execs, [])
 
 

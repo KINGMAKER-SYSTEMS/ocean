@@ -15,33 +15,46 @@
 //! what the takeover routes take: the session id for the desktop (as before
 //! phones existed) and `phone:<session_id>` for the phone. A pool session id
 //! never contains `:`, so the two cannot collide. Each box has its own
-//! takeover: taking the phone leaves the agent free to use the desktop.
+//! takeover, with the same rules (refresh form, `409 takeover_lapsed`, expiry):
+//! taking the phone leaves the agent free to use the desktop. Under a
+//! takeover the `desktop_*` or `phone_*` tools that change that box refuse
+//! (`desktop_operator_control:` / `phone_operator_control:`); tools that only
+//! look still answer.
 //!
-//! A takeover is a short lease of its own. `POST` starts it or, called again,
-//! refreshes it: it ends `takeover_ttl_secs` (default 120) after the last
-//! `POST`, so a surface keeps it alive by calling `POST` again and an operator
-//! whose laptop slept or whose tab crashed never leaves the agent paused
-//! forever. While it runs, every `browser_*` tool call in that session fails
-//! with `browser_operator_control:` and does nothing; the pool lease keeps
-//! being renewed so the computer does not expire under the operator. A lapsed
-//! takeover is dropped the next time the session calls a browser tool or the
-//! boxes are listed (and by the browser provider's own upkeep pass); no extra
-//! timer exists for it.
+//! A takeover is a short lease of its own. A plain `POST` starts it (or
+//! restarts the clock of one already running): it ends `takeover_ttl_secs`
+//! (default 120) after the last `POST`. A client keeps it alive with the
+//! refresh form, `POST` with body `{"refresh": true}`, which only extends a
+//! takeover that is still running and answers `409 takeover_lapsed` when it
+//! has run out or was handed back. So a heartbeat that arrives late (a laptop
+//! waking from sleep) can never pause an agent that has already resumed, and
+//! an operator whose tab crashed never leaves the agent paused forever.
+//!
+//! What a takeover guarantees: a `browser_*` tool call that starts while it
+//! runs, and one that was still waiting to get the browser, fails with
+//! `browser_operator_control:` without acting. An action already running
+//! inside the browser when the takeover begins (a page load in flight)
+//! finishes; nothing interrupts it. The pool lease keeps being renewed and
+//! the browser is not closed for idleness, so the computer does not expire
+//! under the operator.
+//!
+//! A lapsed takeover is dropped lazily, the next time the session calls a
+//! browser tool or the boxes are listed. No timer exists for it.
 //!
 //! Auth: the listing is readable like the session listing (`GET
 //! /v1/sessions`), so it carries only the watch link (`vnc_view_url`). The
-//! control link (`vnc_url`) is returned by the operator-gated `POST` alone. Both takeover calls are operator mutations and use the same
-//! fail-closed principal as room authority mutations
-//! ([`crate::room_operator`]): the `X-Ocean-Operator` header, no Cookie, and
-//! an allowlisted Origin when one is sent. An unknown session is `404
-//! browser_box_not_found`.
+//! control link (`vnc_url`) is returned by the operator-gated `POST` alone.
+//! Both takeover calls are operator mutations and use the same fail-closed
+//! principal as room authority mutations ([`crate::room_operator`]): the
+//! `X-Ocean-Operator` header, no Cookie, and an allowlisted Origin when one is
+//! sent. An unknown session is `404 browser_box_not_found`.
 
 use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
     Json,
 };
-use ocean_runtime::tools::browser::{BoxKind, BrowserProvider};
+use ocean_runtime::tools::browser::{BoxKind, BrowserProvider, TakeoverRefused};
 use serde_json::{json, Value};
 
 use crate::room_agent_authority::ApiError;
@@ -106,16 +119,25 @@ pub(crate) fn takeover_inner(
     browser: Option<&BrowserProvider>,
     headers: &HeaderMap,
     id: &str,
+    body: &[u8],
 ) -> RouteResult {
     authorize(operator, headers).map_err(ApiError::response)?;
+    let refresh_only = refresh_only(body).map_err(ApiError::response)?;
     let (kind, session_id) = parse_box_id(id);
     let takeover = browser
+        .ok_or(TakeoverRefused::NoLease)
         .and_then(|browser| match kind {
             // The desktop box shares the browser tools' takeover.
-            BoxKind::Desktop => browser.take_over(session_id),
-            BoxKind::Phone => browser.remote_pool()?.take_over_box(kind, session_id),
+            BoxKind::Desktop => browser.take_over(session_id, refresh_only),
+            BoxKind::Phone => browser
+                .remote_pool()
+                .ok_or(TakeoverRefused::NoLease)?
+                .take_over_box(kind, session_id, refresh_only),
         })
-        .ok_or_else(not_found)?;
+        .map_err(|refused| match refused {
+            TakeoverRefused::NoLease => not_found(),
+            TakeoverRefused::Lapsed => ApiError::conflict("takeover_lapsed").response(),
+        })?;
     Ok((
         StatusCode::OK,
         Json(json!({
@@ -127,6 +149,27 @@ pub(crate) fn takeover_inner(
             "vnc_url": takeover.vnc_url,
         })),
     ))
+}
+
+/// Reads the optional takeover body. Empty means a plain takeover; otherwise
+/// it must be a JSON object whose only key is a boolean `refresh`.
+fn refresh_only(body: &[u8]) -> Result<bool, ApiError> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct TakeoverBody {
+        #[serde(default)]
+        refresh: bool,
+    }
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(false);
+    }
+    // serde would also accept a JSON array for a struct; only an object is valid here.
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .filter(Value::is_object)
+        .and_then(|value| serde_json::from_value::<TakeoverBody>(value).ok())
+        .map(|body| body.refresh)
+        .ok_or_else(|| ApiError::bad_request("invalid_takeover_body"))
 }
 
 pub(crate) fn release_inner(
@@ -171,12 +214,14 @@ pub(crate) async fn takeover(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     headers: HeaderMap,
+    body: axum::body::Bytes,
 ) -> (StatusCode, Json<Value>) {
     flatten(takeover_inner(
         &state.room_operator,
         state.runtime.browser().as_deref(),
         &headers,
         &session_id,
+        &body,
     ))
 }
 
@@ -292,7 +337,7 @@ mod tests {
         let local = BrowserProvider::with_config(BrowserProviderConfig::default());
         for browser in [None, Some(&local)] {
             assert_eq!(list_inner(browser).0, json!({ "boxes": [] }));
-            let (status, value) = body(takeover_inner(&operator(), browser, &authed(), "s"));
+            let (status, value) = body(takeover_inner(&operator(), browser, &authed(), "s", b""));
             assert_eq!(status, StatusCode::NOT_FOUND);
             assert_eq!(value["error"], "browser_box_not_found");
             let (status, _) = body(release_inner(&operator(), browser, &authed(), "s"));
@@ -317,7 +362,13 @@ mod tests {
             }] })
         );
 
-        let (status, first) = body(takeover_inner(&operator(), browser, &authed(), "session-1"));
+        let (status, first) = body(takeover_inner(
+            &operator(),
+            browser,
+            &authed(),
+            "session-1",
+            b"",
+        ));
         assert_eq!(status, StatusCode::OK);
         assert_eq!(first["session_id"], "session-1");
         assert_eq!(first["operator_control"], true);
@@ -330,7 +381,13 @@ mod tests {
         assert!(expires_at.ends_with('Z'), "{expires_at}");
 
         // Calling again is the heartbeat: still 200, never an error.
-        let (status, again) = body(takeover_inner(&operator(), browser, &authed(), "session-1"));
+        let (status, again) = body(takeover_inner(
+            &operator(),
+            browser,
+            &authed(),
+            "session-1",
+            b"",
+        ));
         assert_eq!(status, StatusCode::OK);
         assert!(again["expires_at"].as_str().unwrap() >= expires_at.as_str());
         assert_eq!(again["vnc_url"], "http://pool.test/vnc/1", "heartbeat too");
@@ -364,34 +421,102 @@ mod tests {
             Value::Null
         );
 
-        let (status, value) = body(takeover_inner(&operator(), browser, &authed(), "other"));
+        // The refresh form extends a running takeover...
+        let refresh = br#"{"refresh": true}"#;
+        body(takeover_inner(
+            &operator(),
+            browser,
+            &authed(),
+            "session-1",
+            b"",
+        ));
+        let (status, refreshed) = body(takeover_inner(
+            &operator(),
+            browser,
+            &authed(),
+            "session-1",
+            refresh,
+        ));
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(refreshed["operator_control"], true);
+        assert_eq!(refreshed["vnc_url"], "http://pool.test/vnc/1");
+        // ...and never starts one after a hand back.
+        body(release_inner(&operator(), browser, &authed(), "session-1"));
+        let (status, lapsed) = body(takeover_inner(
+            &operator(),
+            browser,
+            &authed(),
+            "session-1",
+            refresh,
+        ));
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(lapsed, json!({ "ok": false, "error": "takeover_lapsed" }));
+        assert_eq!(list_inner(browser).0["boxes"][0]["operator_control"], false);
+        let (status, _) = body(takeover_inner(
+            &operator(),
+            browser,
+            &authed(),
+            "other",
+            refresh,
+        ));
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "unknown session wins over lapsed"
+        );
+
+        for bad in [
+            &b"[]"[..],
+            br#"{"refresh":"yes"}"#,
+            br#"{"force":true}"#,
+            b"nope",
+        ] {
+            let (status, value) = body(takeover_inner(
+                &operator(),
+                browser,
+                &authed(),
+                "session-1",
+                bad,
+            ));
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(value["error"], "invalid_takeover_body");
+        }
+        let (status, _) = body(takeover_inner(
+            &operator(),
+            browser,
+            &authed(),
+            "session-1",
+            br#"{"refresh": false}"#,
+        ));
+        assert_eq!(status, StatusCode::OK, "refresh:false is a plain takeover");
+        body(release_inner(&operator(), browser, &authed(), "session-1"));
+
+        let (status, value) = body(takeover_inner(
+            &operator(),
+            browser,
+            &authed(),
+            "other",
+            b"",
+        ));
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(value["error"], "browser_box_not_found");
     }
 
     #[tokio::test]
     async fn a_sessions_phone_is_listed_and_taken_over_on_its_own() {
-        let provider = provider_with_box(Duration::from_secs(120)).await;
+        let provider = provider_with_box(Duration::from_millis(150)).await;
         let browser = Some(&provider);
         let remote = provider.remote_pool().unwrap();
+        let phone = "phone:session-1";
+        let take = |body: &[u8]| takeover_inner(&operator(), browser, &authed(), phone, body);
+        let refresh: &[u8] = br#"{"refresh":true}"#;
         // No phone yet: its id is unknown, and the desktop id is unaffected.
-        let (status, _) = body(takeover_inner(
-            &operator(),
-            browser,
-            &authed(),
-            "phone:session-1",
-        ));
-        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body(take(b"")).0, StatusCode::NOT_FOUND);
 
         // The agent's first phone tool leases the phone.
+        let home = json!({"key": "home"});
         remote
-            .device_action(
-                BoxKind::Phone,
-                "session-1",
-                "key",
-                &json!({"key": "home"}),
-                true,
-            )
+            .device_action(BoxKind::Phone, "session-1", "key", &home, true)
             .await
             .expect("mock pool leases a phone");
         let listed = list_inner(browser).0;
@@ -415,33 +540,32 @@ mod tests {
         );
         assert!(!listed.to_string().contains("phone-vnc"), "{listed}");
 
-        let (status, taken) = body(takeover_inner(
-            &operator(),
-            browser,
-            &authed(),
-            "phone:session-1",
-        ));
+        // A heartbeat never starts a takeover.
+        let (status, value) = body(take(refresh));
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(value["error"], "takeover_lapsed");
+        assert!(!value.to_string().contains("pool.test"), "{value}");
+
+        let (status, taken) = body(take(b""));
         assert_eq!(status, StatusCode::OK);
         assert_eq!(taken["id"], "phone:session-1");
         assert_eq!(taken["kind"], "phone");
         assert_eq!(taken["session_id"], "session-1");
         assert_eq!(taken["vnc_url"], "http://pool.test/phone-vnc/1");
+        let (status, kept) = body(take(refresh));
+        assert_eq!(status, StatusCode::OK, "a heartbeat keeps a running one");
+        assert_eq!(kept["vnc_url"], "http://pool.test/phone-vnc/1");
         let listed = list_inner(browser).0;
         assert_eq!(listed["boxes"][0]["operator_control"], false, "desktop");
         assert_eq!(listed["boxes"][1]["operator_control"], true, "phone");
         assert_eq!(
             listed["boxes"][1]["operator_control_expires_at"],
-            taken["expires_at"]
+            kept["expires_at"]
         );
+        assert!(!listed.to_string().contains("phone-vnc"), "{listed}");
         // The agent's phone tools refuse; nothing reaches the phone.
         let refused = remote
-            .device_action(
-                BoxKind::Phone,
-                "session-1",
-                "key",
-                &json!({"key": "home"}),
-                true,
-            )
+            .device_action(BoxKind::Phone, "session-1", "key", &home, true)
             .await
             .unwrap_err();
         assert!(refused.starts_with("phone_operator_control:"), "{refused}");
@@ -451,17 +575,26 @@ mod tests {
             &operator(),
             browser,
             &HeaderMap::new(),
-            "phone:session-1",
+            phone,
+            b"",
         ));
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(!value.to_string().contains("pool.test"), "{value}");
 
-        let (status, released) = body(release_inner(
-            &operator(),
-            browser,
-            &authed(),
-            "phone:session-1",
-        ));
+        // Not refreshed, the takeover ends by itself; a late heartbeat is
+        // refused and the agent keeps its phone.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (status, value) = body(take(refresh));
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(value["error"], "takeover_lapsed");
+        assert_eq!(list_inner(browser).0["boxes"][1]["operator_control"], false);
+        remote
+            .device_action(BoxKind::Phone, "session-1", "key", &home, true)
+            .await
+            .expect("the agent has its phone back");
+
+        assert_eq!(body(take(b"")).0, StatusCode::OK);
+        let (status, released) = body(release_inner(&operator(), browser, &authed(), phone));
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             released,
@@ -486,7 +619,13 @@ mod tests {
     async fn takeover_that_is_not_refreshed_ends_by_itself() {
         let provider = provider_with_box(Duration::from_millis(40)).await;
         let browser = Some(&provider);
-        let (status, _) = body(takeover_inner(&operator(), browser, &authed(), "session-1"));
+        let (status, _) = body(takeover_inner(
+            &operator(),
+            browser,
+            &authed(),
+            "session-1",
+            b"",
+        ));
         assert_eq!(status, StatusCode::OK);
         assert_eq!(list_inner(browser).0["boxes"][0]["operator_control"], true);
 
@@ -498,6 +637,18 @@ mod tests {
             Value::Null
         );
         assert_eq!(listed["boxes"][0]["session_id"], "session-1", "lease kept");
+
+        // The late heartbeat: refused, and the agent stays unpaused.
+        let (status, value) = body(takeover_inner(
+            &operator(),
+            browser,
+            &authed(),
+            "session-1",
+            br#"{"refresh":true}"#,
+        ));
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(value["error"], "takeover_lapsed");
+        assert_eq!(list_inner(browser).0["boxes"][0]["operator_control"], false);
     }
 
     #[tokio::test]
@@ -511,6 +662,7 @@ mod tests {
             browser,
             &HeaderMap::new(),
             "session-1",
+            b"",
         ));
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(value["error"], "operator_credential_missing");
@@ -526,7 +678,13 @@ mod tests {
         // A browser's ambient cookie is refused on shape, even with the key.
         let mut cookie = authed();
         cookie.insert(axum::http::header::COOKIE, HeaderValue::from_static("a=b"));
-        let (status, value) = body(takeover_inner(&operator, browser, &cookie, "session-1"));
+        let (status, value) = body(takeover_inner(
+            &operator,
+            browser,
+            &cookie,
+            "session-1",
+            b"",
+        ));
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(value["error"], "ambient_credential_rejected");
 
@@ -536,6 +694,7 @@ mod tests {
             browser,
             &authed(),
             "session-1",
+            b"",
         ));
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 

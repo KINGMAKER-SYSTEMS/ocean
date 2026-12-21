@@ -1017,14 +1017,29 @@ class PoolService:
         """
         require_session_id(session_id)
         with self._lock:
-            if self._draining:
-                raise PoolError(503, "draining", "pool is draining")
-            if self._isolation is not None and not self._isolation["ok"]:
-                raise PoolError(503, "isolation_failed", self._isolation["detail"])
+            self._require_serving_locked()
             lease = self._leases.get(session_id)
             if lease is None or lease.container is None or lease.expires_at <= self._clock():
                 raise PoolError(404, "not_found", "no live lease for session")
             return lease
+
+    def _require_serving_locked(self):
+        if self._draining:
+            raise PoolError(503, "draining", "pool is draining")
+        if self._isolation is not None and not self._isolation["ok"]:
+            raise PoolError(503, self._isolation["code"], self._isolation["detail"])
+
+    def require_action_allowed(self, lease):
+        """Called holding ``lease.actions``, right before an action touches the box.
+
+        The wait for the box can be long (one action at a time), so the checks
+        ``action_lease`` made are made again: the lease may have ended, the
+        pool may be draining, or the isolation check may have failed meanwhile.
+        """
+        with self._lock:
+            self._require_serving_locked()
+        if lease.ended:
+            raise PoolError(404, "not_found", "the lease ended while the action waited")
 
     def desktop_action(self, session_id, action, params=None):
         """Run one allow-listed desktop action in the session's box (see ``desktop_actions``).
@@ -1050,6 +1065,7 @@ class PoolService:
 
         desktop_actions.build_plan(action, params)  # refuse a bad request before waiting for the box
         with lease.actions:
+            self.require_action_allowed(lease)
             return desktop_actions.perform(execute, action, params)
 
     # Isolation (B1) -----------------------------------------------------------

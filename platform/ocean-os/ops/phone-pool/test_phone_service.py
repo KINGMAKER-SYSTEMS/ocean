@@ -257,6 +257,80 @@ class ServiceTests(Refusals):
         self.assertIsNotNone(self.phones.lease("s2"))
         self.assertEqual((self.runtime.networks, self.runtime.volumes), ({"s2"}, {"s2"}))
 
+    def waiting_action(self, session_id="s1"):
+        """Start a tap that has to wait for the phone; returns ``(thread, outcome)``."""
+        outcome = []
+
+        def act():
+            try:
+                outcome.append(self.phones.phone_action(session_id, "tap", {"x": 1, "y": 1}))
+            except pool.PoolError as exc:
+                outcome.append((exc.status, exc.code))
+
+        waiter = threading.Thread(target=act)
+        waiter.start()
+        waiter.join(0.2)
+        return waiter, outcome
+
+    def test_one_action_at_a_time_per_phone(self):
+        self.phones.acquire("s1")
+        self.phones.acquire("s2")
+        inside, release, order = threading.Event(), threading.Event(), []
+        real_run = self.runner.run
+
+        def slow(target, plan):
+            order.append(("start", target, plan.action))
+            if plan.action == "screenshot":
+                inside.set()
+                release.wait(5)
+            order.append(("end", target, plan.action))
+            return real_run(target, plan)
+
+        self.runner.run = slow
+        first = threading.Thread(target=self.phones.phone_action, args=("s1", "screenshot"))
+        first.start()
+        self.assertTrue(inside.wait(5))
+        second, outcome = self.waiting_action()
+        self.assertTrue(second.is_alive(), "the second action waits for the first")
+        self.assertEqual(outcome, [])
+        # Another phone is not held up.
+        self.assertIsNone(self.phones.phone_action("s2", "tap", {"x": 1, "y": 1}))
+        release.set()
+        first.join(5)
+        second.join(5)
+        self.assertEqual(outcome, [None])
+        self.assertEqual([step for step in order if step[1] == "view-s1"],
+                         [("start", "view-s1", "screenshot"), ("end", "view-s1", "screenshot"),
+                          ("start", "view-s1", "tap"), ("end", "view-s1", "tap")])
+
+    def test_an_action_stops_when_its_phone_lease_ends_while_it_waits(self):
+        self.phones.acquire("s1")
+        lease = self.phones.lease("s1")
+        with lease.actions:
+            waiter, outcome = self.waiting_action()
+            self.phones.release("s1")
+        waiter.join(5)
+        self.assertEqual(outcome, [(404, "not_found")])
+        self.assertEqual(self.runner.calls, [], "nothing ran on the released phone")
+
+    def test_an_action_that_waited_is_refused_when_the_pool_started_draining(self):
+        self.phones.acquire("s1")
+        lease = self.phones.lease("s1")
+        with lease.actions:
+            waiter, outcome = self.waiting_action()
+            with self.phones._lock:
+                self.phones._draining = True
+        waiter.join(5)
+        self.assertEqual(outcome, [(503, "draining")])
+        self.assertEqual(self.runner.calls, [])
+
+    def test_health_summary_never_calls_the_phone_runtime(self):
+        self.phones.acquire("s1")
+        with patch.object(self.runtime, "disk_free_gb", side_effect=AssertionError("runtime called")):
+            self.assertEqual(self.phones.summary(), {"status": "ok", "sessions": 1, "max_sessions": 4})
+        self.phones.configure_isolation(["192.168.5.2:1"])
+        self.assertEqual(self.phones.summary()["status"], "isolation_failed")
+
     def test_actions_run_in_the_viewer_against_the_reported_screen(self):
         self.phones.acquire("s1")
         self.assertIsNone(self.phones.phone_action("s1", "tap", {"x": 719, "y": 1279}))
@@ -437,6 +511,51 @@ class GatewayTests(unittest.TestCase):
         for target, prefix in [("/p/s1/cap/vnc/x", "b"), ("/b/s1/cap/vnc/x", "p"), ("/x/s1/cap/vnc/x", "p")]:
             with self.assertRaises(gateway.Reject):
                 gateway.split_target(target, prefix)
+
+
+class ServeTests(unittest.TestCase):
+    """The real ``serve`` loop with a phone service next to the desktop one."""
+
+    def test_phones_are_swept_while_serving_and_drained_at_shutdown(self):
+        import os
+        import signal
+        import time
+        from test_pool_service import FakeRuntime
+
+        now = [NOW]
+        desktops = pool.PoolService(FakeRuntime(), TOKEN, HERE, clock=lambda: now[0])
+        runtime = FakePhoneRuntime()
+        phones = phone_service.PhonePoolService(runtime, TOKEN, clock=lambda: now[0])
+        phones.acquire("idle")
+        now[0] += phones.ttl_seconds - 1
+        phones.acquire("live")
+        phones.configure_isolation(["192.168.5.2:1"])
+        now[0] += 2  # "idle" is past its lease, "live" is not
+        server = pool.PoolHTTPServer(("127.0.0.1", 0), desktops, log_requests=False, phone_service=phones)
+        seen = {}
+
+        def stop_once_swept():
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if runtime.removed == ["idle"] and runtime.probes:
+                    break
+                time.sleep(0.02)
+            # What the sweep did, read before the drain removes the rest.
+            seen.update(removed=list(runtime.removed), probes=len(runtime.probes),
+                        isolation=phones.summary()["status"], live=phones.lease("live") is not None)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        threading.Thread(target=stop_once_swept, daemon=True).start()
+        with patch.object(pool, "_log"):
+            self.assertEqual(pool.serve(server, sweep_seconds=0.05), 0)
+        self.assertEqual(seen["removed"], ["idle"], "the sweep expired the idle phone and only that one")
+        self.assertTrue(seen["live"])
+        self.assertGreaterEqual(seen["probes"], 1, "the sweep re-checked phone isolation")
+        self.assertEqual(seen["isolation"], "ok")
+        self.assertEqual(runtime.removed, ["idle", "live"], "shutdown drained the remaining phone")
+        self.assertEqual((runtime.networks, runtime.volumes), (set(), set()))
+        self.assertEqual(phones.summary()["status"], "draining")
+        self.assertEqual(desktops.health()["status"], "draining")
 
 
 class EntryPointTests(unittest.TestCase):

@@ -285,8 +285,7 @@ class PhonePoolService(pool.PoolService):
         device = actions.Device(phone.ADB_SERIAL, screen["width"], screen["height"], self._apk_root, False)
         actions.build_plan(device, action, params)  # refuse a bad request before waiting for the phone
         with lease.actions:
-            if lease.ended:
-                raise pool.PoolError(404, "not_found", "the lease ended while the action waited")
+            self.require_action_allowed(lease)
             try:
                 return phone_runner.perform(self._runner, lease.container.viewer_id, device, action, params)
             except pool.PoolError:
@@ -295,9 +294,21 @@ class PhonePoolService(pool.PoolService):
                 raise pool.RuntimeUnavailable("the phone action could not run") from exc
 
     def summary(self):
-        """The ``phone`` block of ``GET /health``."""
-        health = self.health()
-        return {key: health[key] for key in ("status", "sessions", "max_sessions")}
+        """The ``phone`` block of ``GET /health``.
+
+        Built from what the service already knows: it never calls the phone
+        runtime, so a slow or hung phone VM cannot slow the pool's health
+        check. Disk is checked when a phone is leased (507 ``low_disk``).
+        """
+        with self._lock:
+            draining, sessions, isolation = self._draining, len(self._leases), self._isolation
+        if draining:
+            status = "draining"
+        elif isolation is not None and not isolation["ok"]:
+            status = isolation["code"]
+        else:
+            status = "ok"
+        return {"status": status, "sessions": sessions, "max_sessions": self.max_sessions}
 
 
 def build(docker, token, apk_root=None, egress_fix_command=None, **kwargs):

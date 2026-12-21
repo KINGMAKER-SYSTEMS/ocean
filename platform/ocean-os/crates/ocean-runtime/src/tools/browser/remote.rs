@@ -35,6 +35,10 @@ pub use devices::{BoxKind, DeviceReply};
 const LEASE_TIMEOUT: Duration = Duration::from_secs(20);
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound for giving every lease back at shutdown.
+const RELEASE_ALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// The pool's own error text is shown to the agent, so it is kept short.
+const MAX_POOL_MESSAGE_CHARS: usize = 200;
 
 /// Looks up the pool bearer token each time it is needed, so rotating the
 /// token needs no daemon restart.
@@ -74,7 +78,10 @@ impl std::fmt::Debug for RemoteBrowserConfig {
 }
 
 /// One session's leased browser, as the pool describes it.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+///
+/// Its URLs are capabilities (whoever holds one can drive or watch the
+/// browser), so `Debug` never prints them.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 pub struct BrowserLease {
     pub cdp_ws_url: String,
     pub vnc_url: String,
@@ -85,12 +92,15 @@ pub struct BrowserLease {
 
 /// A leased browser as the operator sees it: where to watch it and whether
 /// the operator has taken it over.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+///
+/// It carries the watch link only. The control link is handed out by
+/// [`RemoteBrowserPool::take_over`] alone, so serializing a box can never leak
+/// it; `Debug` prints no link at all.
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct BrowserBox {
-    /// A desktop box (the session's browser computer) or its phone.
+    /// A session's desktop computer or its phone.
     pub kind: BoxKind,
     pub session_id: String,
-    pub vnc_url: String,
     pub vnc_view_url: String,
     pub expires_at: String,
     pub operator_control: bool,
@@ -101,13 +111,55 @@ pub struct BrowserBox {
 
 /// What the operator gets for taking a browser over: the control link, and
 /// when the takeover ends unless it is refreshed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Takeover {
     /// The link that lets its holder control the browser. Only ever handed
     /// to an authorized operator, never put in a listing.
     pub vnc_url: String,
     /// RFC 3339 UTC time the takeover ends.
     pub expires_at: String,
+}
+
+impl std::fmt::Debug for BrowserLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrowserLease")
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for BrowserBox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrowserBox")
+            .field("kind", &self.kind)
+            .field("session_id", &self.session_id)
+            .field("expires_at", &self.expires_at)
+            .field("operator_control", &self.operator_control)
+            .field(
+                "operator_control_expires_at",
+                &self.operator_control_expires_at,
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for Takeover {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Takeover")
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why a takeover was not granted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TakeoverRefused {
+    /// The session holds no leased browser.
+    NoLease,
+    /// A refresh was asked for, but no takeover is running any more: it ran
+    /// out or the browser was handed back. The agent may be working again, so
+    /// a refresh must never quietly start a new takeover.
+    Lapsed,
 }
 
 struct LeaseState {
@@ -143,9 +195,9 @@ pub struct RemoteBrowserPool {
     http: reqwest::Client,
     cfg: RemoteBrowserConfig,
     leases: Mutex<HashMap<String, LeaseState>>,
-    /// Phone leases and desktop-tool use (see `devices`).
-    devices: devices::DeviceState,
     clock: PoolClock,
+    /// Phones and desktop-tool use (see the `devices` module).
+    devices: devices::DeviceState,
 }
 
 fn unavailable(reason: impl std::fmt::Display) -> String {
@@ -162,8 +214,8 @@ impl RemoteBrowserPool {
             http,
             cfg,
             leases: Mutex::new(HashMap::new()),
-            devices: devices::DeviceState::default(),
             clock: Arc::new(chrono::Utc::now),
+            devices: devices::DeviceState::default(),
         }
     }
 
@@ -181,13 +233,21 @@ impl RemoteBrowserPool {
     /// holds is renewed and reused; one the pool still holds from before a
     /// daemon restart (`409`) is adopted; otherwise a new one is created.
     pub async fn lease(&self, session_id: &str) -> Result<BrowserLease, String> {
+        self.lease_checked(session_id)
+            .await
+            .map_err(|error| unavailable(error.reason))
+    }
+
+    /// [`Self::lease`], keeping the pool's status so a caller can tell "full"
+    /// from "down".
+    async fn lease_checked(&self, session_id: &str) -> Result<BrowserLease, PoolError> {
         if self.has_lease(session_id) {
             match self.renew_call(session_id).await {
                 Ok(lease) => return Ok(self.store(session_id, lease)),
                 Err(error) if error.status == Some(404) => {
                     self.leases().remove(session_id);
                 }
-                Err(error) => return Err(unavailable(error.reason)),
+                Err(error) => return Err(error),
             }
         }
         let mut body = json!({ "session_id": session_id, "headful": true });
@@ -206,8 +266,7 @@ impl RemoteBrowserPool {
             Ok(value) => parse_lease(value),
             Err(error) if error.status == Some(409) => self.renew_call(session_id).await,
             Err(error) => Err(error),
-        }
-        .map_err(|error| unavailable(error.reason))?;
+        }?;
         Ok(self.store(session_id, lease))
     }
 
@@ -215,7 +274,14 @@ impl RemoteBrowserPool {
     /// (`404`) it is forgotten here too, so [`Self::has_lease`] turns false.
     pub async fn renew(&self, session_id: &str) -> Result<BrowserLease, String> {
         match self.renew_call(session_id).await {
-            Ok(lease) => Ok(self.store(session_id, lease)),
+            Ok(lease) => {
+                // Update only: a lease released while this renewal was in
+                // flight must stay released, not come back as a phantom box.
+                if let Some(state) = self.leases().get_mut(session_id) {
+                    state.lease = lease.clone();
+                }
+                Ok(lease)
+            }
             Err(error) => {
                 if error.status == Some(404) {
                     self.leases().remove(session_id);
@@ -249,12 +315,31 @@ impl RemoteBrowserPool {
         true
     }
 
-    /// Give every leased browser and phone back.
+    /// Give every leased browser and phone back, all at once and within
+    /// [`RELEASE_ALL_TIMEOUT`] in total, so an unreachable pool cannot hold up
+    /// daemon shutdown. Every lease is forgotten here either way; the pool
+    /// expires any it did not hear about.
     pub async fn release_all(&self) {
-        for session_id in self.session_ids() {
-            self.release(&session_id).await;
+        let session_ids = self.session_ids();
+        let phone_ids = self.phone_session_ids();
+        let desktops = futures::future::join_all(
+            session_ids
+                .iter()
+                .map(|session_id| self.release(session_id)),
+        );
+        let phones = futures::future::join_all(
+            phone_ids
+                .iter()
+                .map(|session_id| self.release_phone(session_id)),
+        );
+        if tokio::time::timeout(RELEASE_ALL_TIMEOUT, futures::future::join(desktops, phones))
+            .await
+            .is_err()
+        {
+            tracing::warn!("browser pool release timed out; the pool will expire the leases");
+            self.leases().clear();
         }
-        self.release_all_phones().await;
+        self.forget_devices();
     }
 
     /// `GET /health`: the pool's own status document.
@@ -291,9 +376,8 @@ impl RemoteBrowserPool {
         }
     }
 
-    /// Every leased box, ordered by session id, a session's desktop before
-    /// its phone. A takeover that has run out is dropped here before the list
-    /// is built.
+    /// Every leased browser, ordered by session id. A takeover that has run
+    /// out is dropped here before the list is built.
     pub fn boxes(&self) -> Vec<BrowserBox> {
         let now = (self.clock)();
         let mut boxes: Vec<BrowserBox> = self
@@ -302,7 +386,6 @@ impl RemoteBrowserPool {
             .map(|(session_id, state)| BrowserBox {
                 kind: BoxKind::Desktop,
                 session_id: session_id.clone(),
-                vnc_url: state.lease.vnc_url.clone(),
                 vnc_view_url: state.lease.vnc_view_url.clone(),
                 expires_at: state.lease.expires_at.clone(),
                 operator_control: state.operator_control(now),
@@ -316,14 +399,26 @@ impl RemoteBrowserPool {
 
     /// The operator takes `session_id`'s browser over, or refreshes a takeover
     /// already running: it now lasts `takeover_ttl` from this call. Returns
-    /// the control link and when the takeover ends, or `None` when the session
-    /// holds no lease.
-    pub fn take_over(&self, session_id: &str) -> Option<Takeover> {
-        let until = (self.clock)() + self.cfg.takeover_ttl;
+    /// the control link and when the takeover ends.
+    ///
+    /// With `refresh_only` the call only extends a takeover that is still
+    /// running and is refused as [`TakeoverRefused::Lapsed`] otherwise. That is
+    /// the form a client's heartbeat uses, so a heartbeat arriving late (after
+    /// a sleeping laptop wakes) cannot pause an agent that already resumed.
+    pub fn take_over(
+        &self,
+        session_id: &str,
+        refresh_only: bool,
+    ) -> Result<Takeover, TakeoverRefused> {
+        let now = (self.clock)();
+        let until = now + self.cfg.takeover_ttl;
         let mut leases = self.leases();
-        let state = leases.get_mut(session_id)?;
+        let state = leases.get_mut(session_id).ok_or(TakeoverRefused::NoLease)?;
+        if refresh_only && !state.operator_control(now) {
+            return Err(TakeoverRefused::Lapsed);
+        }
         state.takeover_until = Some(until);
-        Some(Takeover {
+        Ok(Takeover {
             vnc_url: state.lease.vnc_url.clone(),
             expires_at: rfc3339(until),
         })
@@ -429,14 +524,8 @@ impl RemoteBrowserPool {
         if status.is_success() {
             return Ok(value);
         }
-        let code = value
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("error");
-        let message = value
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("no detail given");
+        let code = pool_code(value.get("error").and_then(Value::as_str));
+        let message = pool_message(value.get("message").and_then(Value::as_str));
         Err(PoolError {
             status: Some(status.as_u16()),
             reason: format!(
@@ -444,6 +533,67 @@ impl RemoteBrowserPool {
                 status.as_u16()
             ),
         })
+    }
+}
+
+/// The pool's error code, reduced to a short identifier.
+fn pool_code(code: Option<&str>) -> String {
+    let code: String = code
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .take(64)
+        .collect();
+    if code.is_empty() {
+        "error".to_string()
+    } else {
+        code
+    }
+}
+
+/// True for `host:port` and bare IPv4 text: the pool's isolation report names
+/// the pool host's private addresses, which do not belong in a transcript.
+fn is_address(word: &str) -> bool {
+    let (host, port) = word.rsplit_once(':').unwrap_or((word, ""));
+    let ipv4 = host.split('.').count() == 4
+        && host
+            .split('.')
+            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()));
+    let numbered_port = !port.is_empty() && port.chars().all(|c| c.is_ascii_digit());
+    let named_host = !host.is_empty()
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '[' | ']' | ':'));
+    ipv4 || (numbered_port && named_host)
+}
+
+/// The pool's free-text error message, made safe to show an agent: anything
+/// that looks like a URL or a network address is replaced (it could be a
+/// capability link or a private address), whitespace is flattened and the
+/// text is cut short.
+fn pool_message(message: Option<&str>) -> String {
+    let words: Vec<String> = message
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(|word| {
+            let bare = word.trim_end_matches([',', '.', ';', ')']);
+            let tail = &word[bare.len()..];
+            if word.contains("://") {
+                "[url]".to_string()
+            } else if is_address(bare.trim_start_matches('(')) {
+                format!("[address]{tail}")
+            } else {
+                word.to_string()
+            }
+        })
+        .collect();
+    let text = words.join(" ");
+    if text.is_empty() {
+        return "no detail given".to_string();
+    }
+    match text.char_indices().nth(MAX_POOL_MESSAGE_CHARS) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text,
     }
 }
 
@@ -641,7 +791,6 @@ mod tests {
         let boxes = remote.boxes();
         assert_eq!(boxes.len(), 1);
         assert_eq!(boxes[0].session_id, "session-a");
-        assert_eq!(boxes[0].vnc_url, "http://pool.test/vnc/1");
         assert_eq!(boxes[0].vnc_view_url, "http://pool.test/view/1");
         assert_eq!(boxes[0].expires_at, lease.expires_at);
         assert!(!boxes[0].operator_control);
@@ -753,7 +902,7 @@ mod tests {
         .await;
         let remote = RemoteBrowserPool::new(pool.config());
         remote.lease("s1").await.unwrap();
-        remote.take_over("s1");
+        remote.take_over("s1", false).unwrap();
 
         assert!(remote
             .renew("s1")
@@ -792,10 +941,13 @@ mod tests {
     async fn takeover_survives_renewal_and_needs_a_lease() {
         let pool = MockPool::healthy().await;
         let remote = RemoteBrowserPool::new(pool.config());
-        assert_eq!(remote.take_over("s1"), None, "no lease yet");
+        assert_eq!(
+            remote.take_over("s1", false).unwrap_err(),
+            TakeoverRefused::NoLease
+        );
         assert!(!remote.release_takeover("s1"));
         remote.lease("s1").await.unwrap();
-        assert!(remote.take_over("s1").is_some());
+        assert!(remote.take_over("s1", false).is_ok());
         remote.renew("s1").await.unwrap();
         assert!(remote.operator_control("s1"));
         assert!(remote.boxes()[0].operator_control);
@@ -812,13 +964,18 @@ mod tests {
         let advance = |secs| *now.lock().unwrap() += chrono::Duration::seconds(secs);
         remote.lease("s1").await.unwrap();
 
-        let first = remote.take_over("s1").unwrap();
+        assert_eq!(
+            remote.take_over("s1", true).unwrap_err(),
+            TakeoverRefused::Lapsed,
+            "a refresh never starts a takeover"
+        );
+        let first = remote.take_over("s1", false).unwrap();
         assert_eq!(first.expires_at, "2026-01-01T00:02:00Z");
         assert_eq!(first.vnc_url, "http://pool.test/vnc/1");
         advance(100);
         // Refreshing is the same call: the takeover now ends 120s from here.
         assert_eq!(
-            remote.take_over("s1").unwrap().expires_at,
+            remote.take_over("s1", true).unwrap().expires_at,
             "2026-01-01T00:03:40Z"
         );
         advance(119);
@@ -837,6 +994,116 @@ mod tests {
         assert_eq!(listed.operator_control_expires_at, None);
         assert!(!remote.operator_control("s1"));
         assert!(remote.has_lease("s1"), "only the takeover ended");
+
+        // A heartbeat that arrives late must not pause the agent again...
+        assert_eq!(
+            remote.take_over("s1", true).unwrap_err(),
+            TakeoverRefused::Lapsed
+        );
+        assert!(!remote.operator_control("s1"));
+        // ...and neither may one sent after the browser was handed back.
+        remote.take_over("s1", false).unwrap();
+        remote.release_takeover("s1");
+        assert_eq!(
+            remote.take_over("s1", true).unwrap_err(),
+            TakeoverRefused::Lapsed
+        );
+        // Only a plain takeover starts one.
+        assert!(remote.take_over("s1", false).is_ok());
+    }
+
+    #[tokio::test]
+    async fn renewal_never_brings_a_released_lease_back() {
+        let pool = MockPool::healthy().await;
+        let remote = RemoteBrowserPool::new(pool.config());
+        // The pool still answers 200 to a renew for a session this daemon no
+        // longer holds (its DELETE has not been processed yet).
+        remote.renew("released").await.unwrap();
+        assert!(!remote.has_lease("released"));
+        assert!(remote.boxes().is_empty(), "no phantom box");
+    }
+
+    #[tokio::test]
+    async fn release_all_gives_every_lease_back() {
+        let pool = MockPool::healthy().await;
+        let remote = RemoteBrowserPool::new(pool.config());
+        for session in ["a", "b", "c"] {
+            remote.lease(session).await.unwrap();
+        }
+        remote.release_all().await;
+        assert!(remote.boxes().is_empty());
+        let mut deletes: Vec<String> = pool.calls().into_iter().skip(3).collect();
+        deletes.sort();
+        assert_eq!(
+            deletes,
+            [
+                "DELETE /sessions/a",
+                "DELETE /sessions/b",
+                "DELETE /sessions/c"
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn release_all_is_bounded_when_the_pool_never_answers() {
+        // A listener that accepts and then says nothing.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let remote = RemoteBrowserPool::new(mock::config(&url));
+        for session in ["a", "b"] {
+            remote.leases().insert(
+                session.to_string(),
+                LeaseState {
+                    lease: serde_json::from_value(lease_json(1)).unwrap(),
+                    takeover_until: None,
+                },
+            );
+        }
+        let started = tokio::time::Instant::now();
+        remote.release_all().await;
+        assert!(started.elapsed() <= RELEASE_ALL_TIMEOUT + Duration::from_secs(1));
+        assert!(remote.boxes().is_empty(), "leases are forgotten either way");
+        drop(listener);
+    }
+
+    #[test]
+    fn pool_error_text_is_short_and_carries_no_links() {
+        assert_eq!(pool_code(Some("pool_full")), "pool_full");
+        assert_eq!(pool_code(Some("bad code\n<x>")), "badcodex");
+        assert_eq!(pool_code(None), "error");
+        assert_eq!(
+            pool_message(Some(
+                "see  http://pool.internal:7790/b/s1/cap/vnc\nfor  details"
+            )),
+            "see [url] for details"
+        );
+        assert_eq!(pool_message(Some("  ")), "no detail given");
+        let long = pool_message(Some(&"é".repeat(500)));
+        assert_eq!(long.chars().count(), MAX_POOL_MESSAGE_CHARS + 1);
+        assert!(long.ends_with('…'));
+    }
+
+    #[test]
+    fn debug_output_never_shows_capability_links() {
+        let lease: BrowserLease = serde_json::from_value(lease_json(9)).unwrap();
+        let takeover = Takeover {
+            vnc_url: lease.vnc_url.clone(),
+            expires_at: "2026-01-01T00:02:00Z".to_string(),
+        };
+        let listed = BrowserBox {
+            kind: BoxKind::Desktop,
+            session_id: "s1".to_string(),
+            vnc_view_url: lease.vnc_view_url.clone(),
+            expires_at: lease.expires_at.clone(),
+            operator_control: false,
+            operator_control_expires_at: None,
+        };
+        let printed = format!("{lease:?} {takeover:?} {listed:?}");
+        assert!(!printed.contains("://"), "{printed}");
+        assert!(
+            !serde_json::to_string(&listed).unwrap().contains("/vnc/"),
+            "a serialized box carries the watch link only"
+        );
     }
 
     #[tokio::test]

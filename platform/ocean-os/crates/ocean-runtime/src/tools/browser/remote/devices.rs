@@ -17,7 +17,8 @@
 //! Errors a tool can see start with one stable word, `<kind>` being `desktop`
 //! or `phone`:
 //! - `<kind>_operator_control:` the operator has taken this box over
-//! - `<kind>_host_unavailable:` the pool is down, refuses, or could not lease
+//! - `<kind>_host_unavailable:` the pool is down, refuses, could not lease,
+//!   or is an older pool without these routes
 //! - `<kind>_busy:` the pool is at capacity (`429`)
 //! - `<kind>_invalid_request:` the pool answered `400`, `404`, `409` or `413`
 //! - `<kind>_action_failed:` the pool answered `422`, `502` or `504`
@@ -29,7 +30,10 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{rfc3339, BrowserBox, RemoteBrowserPool, Takeover, CALL_TIMEOUT};
+use super::{
+    pool_code, pool_message, rfc3339, BrowserBox, RemoteBrowserPool, Takeover, TakeoverRefused,
+    CALL_TIMEOUT,
+};
 
 /// A phone boots Android before its lease is handed out.
 const PHONE_LEASE_TIMEOUT: Duration = Duration::from_secs(200);
@@ -39,6 +43,8 @@ const ACTION_TIMEOUT: Duration = Duration::from_secs(100);
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(330);
 /// A device lease that ends within this window is renewed by upkeep.
 const RENEW_WITHIN: Duration = Duration::from_secs(90);
+/// What the pool answers (with `404 not_found`) on a route it does not have.
+const NO_ROUTE_MESSAGE: &str = "no such endpoint";
 /// Largest action answer read into memory (a screenshot is a few MB at most).
 const MAX_REPLY_BYTES: usize = 32 * 1024 * 1024;
 
@@ -92,10 +98,17 @@ pub(super) struct DeviceState {
     /// Sessions whose desktop box a `desktop_*` tool used, and when. While a
     /// session is listed here its lease is kept even with no browser attached.
     desktop_used: Mutex<HashMap<String, Instant>>,
+    /// Sessions holding a device box whose last turn has ended, and when.
+    /// Ocean has no "session ended" event, so this is the release signal.
+    turn_ended: Mutex<HashMap<String, Instant>>,
 }
 
 #[derive(Deserialize)]
 struct PhoneLease {
+    /// Must be `"phone"`: an older pool ignores the requested kind and hands
+    /// out the session's desktop box instead.
+    #[serde(default)]
+    kind: String,
     vnc_url: String,
     vnc_view_url: String,
     expires_at: String,
@@ -116,6 +129,28 @@ impl Failure {
             code: String::new(),
             message: message.to_string(),
         }
+    }
+
+    /// The pool says it holds no lease for the session. An unknown route is
+    /// also a `404 not_found` (an older pool has no action routes); that one
+    /// must not be read as "lease gone".
+    fn lease_gone(&self) -> bool {
+        self.status == Some(404) && self.code == "not_found" && !self.no_route()
+    }
+
+    fn no_route(&self) -> bool {
+        self.status == Some(404) && self.message == NO_ROUTE_MESSAGE
+    }
+
+    /// [`Self::text`] for an action call.
+    fn action_text(&self, kind: BoxKind) -> String {
+        if self.no_route() {
+            return format!(
+                "{0}_host_unavailable: the pool has no {0} actions; update the pool",
+                kind.as_str()
+            );
+        }
+        self.text(kind)
     }
 
     /// The tool-facing error for `kind`, with its stable first word.
@@ -162,23 +197,31 @@ impl RemoteBrowserPool {
         args: &Value,
         mutates: bool,
     ) -> Result<DeviceReply, String> {
-        if mutates && self.box_operator_control(kind, session_id) {
+        let refused = || mutates && self.box_operator_control(kind, session_id);
+        if refused() {
             return Err(operator_control_text(kind));
         }
         self.ensure_device_lease(kind, session_id).await?;
+        // Leasing can take minutes (a phone boots). If the operator took the
+        // box over meanwhile, this call must not act on it.
+        if refused() {
+            return Err(operator_control_text(kind));
+        }
         self.touch_device(kind, session_id);
         match self.action_call(kind, session_id, action, args).await {
-            // The pool no longer has the lease (expired or reaped): forget
-            // it, lease a fresh box and try once more.
-            Err(failure) if failure.status == Some(404) && failure.code == "not_found" => {
-                self.forget_device_lease(kind, session_id);
-                self.ensure_device_lease(kind, session_id).await?;
+            // The pool no longer has the lease (expired or reaped): lease a
+            // fresh box and try once more.
+            Err(failure) if failure.lease_gone() => {
+                self.replace_device_lease(kind, session_id).await?;
+                if refused() {
+                    return Err(operator_control_text(kind));
+                }
                 self.touch_device(kind, session_id);
                 self.action_call(kind, session_id, action, args).await
             }
             other => other,
         }
-        .map_err(|failure| failure.text(kind))
+        .map_err(|failure| failure.action_text(kind))
     }
 
     /// Whether the operator is in control of that box right now. A takeover
@@ -196,18 +239,30 @@ impl RemoteBrowserPool {
     }
 
     /// The operator takes that box over, or refreshes a takeover already
-    /// running. `None` when the session holds no such box.
-    pub fn take_over_box(&self, kind: BoxKind, session_id: &str) -> Option<Takeover> {
+    /// running. With `refresh_only` it only extends a takeover that is still
+    /// running ([`TakeoverRefused::Lapsed`] otherwise), exactly as
+    /// [`Self::take_over`] does for the desktop box: a late heartbeat must
+    /// never pause an agent that already got its phone back.
+    pub fn take_over_box(
+        &self,
+        kind: BoxKind,
+        session_id: &str,
+        refresh_only: bool,
+    ) -> Result<Takeover, TakeoverRefused> {
         if kind == BoxKind::Desktop {
-            return self.take_over(session_id);
+            return self.take_over(session_id, refresh_only);
         }
-        let until = (self.clock)() + self.cfg.takeover_ttl;
+        let now = (self.clock)();
+        let until = now + self.cfg.takeover_ttl;
         let mut phones = lock(&self.devices.phones);
-        let phone = phones.get_mut(session_id)?;
+        let phone = phones.get_mut(session_id).ok_or(TakeoverRefused::NoLease)?;
+        if refresh_only && !phone.operator_control(now) {
+            return Err(TakeoverRefused::Lapsed);
+        }
         phone.takeover_until = Some(until);
         // Being watched and driven by the operator counts as use.
         phone.last_used = Instant::now();
-        Some(Takeover {
+        Ok(Takeover {
             vnc_url: phone.vnc_url.clone(),
             expires_at: rfc3339(until),
         })
@@ -262,12 +317,28 @@ impl RemoteBrowserPool {
         true
     }
 
-    pub(super) async fn release_all_phones(&self) {
-        let sessions: Vec<String> = lock(&self.devices.phones).keys().cloned().collect();
-        for session_id in sessions {
-            self.release_phone(&session_id).await;
-        }
+    pub(super) fn phone_session_ids(&self) -> Vec<String> {
+        lock(&self.devices.phones).keys().cloned().collect()
+    }
+
+    /// Forget every device box (shutdown: the pool expires what it still holds).
+    pub(super) fn forget_devices(&self) {
+        lock(&self.devices.phones).clear();
         lock(&self.devices.desktop_used).clear();
+        lock(&self.devices.turn_ended).clear();
+    }
+
+    /// A turn of `session_id` started: its device boxes are in use again.
+    pub fn device_turn_started(&self, session_id: &str) {
+        lock(&self.devices.turn_ended).remove(session_id);
+    }
+
+    /// A turn of `session_id` ended. Unless another starts, upkeep gives the
+    /// session's phone and desktop-tool box back `after_turn` from now.
+    pub fn device_turn_finished(&self, session_id: &str) {
+        if self.has_phone(session_id) || self.desktop_in_use(session_id) {
+            lock(&self.devices.turn_ended).insert(session_id.to_string(), Instant::now());
+        }
     }
 
     /// One entry per leased phone, for the operator's grid.
@@ -277,7 +348,6 @@ impl RemoteBrowserPool {
             .map(|(session_id, phone)| BrowserBox {
                 kind: BoxKind::Phone,
                 session_id: session_id.clone(),
-                vnc_url: phone.vnc_url.clone(),
                 vnc_view_url: phone.vnc_view_url.clone(),
                 expires_at: phone.expires_at.clone(),
                 operator_control: phone.operator_control(now),
@@ -287,12 +357,25 @@ impl RemoteBrowserPool {
     }
 
     /// One pass of device upkeep. Gives back a phone, or a desktop box only
-    /// `desktop_*` tools were using, once it has been unused for `idle`
-    /// (never while the operator has it), and renews device leases that are
-    /// about to end. `has_browser` says whether a browser is attached to a
-    /// session's desktop box; such a box is the browser backend's to release.
-    pub async fn maintain_devices(&self, idle: Duration, has_browser: impl Fn(&str) -> bool) {
+    /// `desktop_*` tools were using, once it has been unused for `idle` or
+    /// its session's last turn ended `after_turn` ago (never while the
+    /// operator has it), and renews device leases that are about to end.
+    /// `has_browser` says whether a browser is attached to a session's
+    /// desktop box; such a box is the browser backend's to release.
+    pub async fn maintain_devices(
+        &self,
+        idle: Duration,
+        after_turn: Duration,
+        has_browser: impl Fn(&str) -> bool,
+    ) {
         let now = Instant::now();
+        let turn_ended = lock(&self.devices.turn_ended).clone();
+        let done = |session_id: &str, last_used: Instant| {
+            now.saturating_duration_since(last_used) >= idle
+                || turn_ended
+                    .get(session_id)
+                    .is_some_and(|ended| now.saturating_duration_since(*ended) >= after_turn)
+        };
         let phones: Vec<(String, Instant, String)> = lock(&self.devices.phones)
             .iter()
             .map(|(id, phone)| (id.clone(), phone.last_used, phone.expires_at.clone()))
@@ -302,7 +385,7 @@ impl RemoteBrowserPool {
                 if let Some(phone) = lock(&self.devices.phones).get_mut(&session_id) {
                     phone.last_used = now;
                 }
-            } else if now.saturating_duration_since(last_used) >= idle {
+            } else if done(&session_id, last_used) {
                 self.release_phone(&session_id).await;
                 continue;
             }
@@ -324,7 +407,7 @@ impl RemoteBrowserPool {
             }
             if self.operator_control(&session_id) {
                 lock(&self.devices.desktop_used).insert(session_id.clone(), now);
-            } else if now.saturating_duration_since(last_used) >= idle {
+            } else if done(&session_id, last_used) {
                 lock(&self.devices.desktop_used).remove(&session_id);
                 if !has_browser(&session_id) {
                     self.release(&session_id).await;
@@ -337,6 +420,10 @@ impl RemoteBrowserPool {
                 }
             }
         }
+        // A turn-end mark is only kept while the session still holds a box.
+        let mut turn_ended = lock(&self.devices.turn_ended);
+        turn_ended
+            .retain(|session_id, _| self.has_phone(session_id) || self.desktop_in_use(session_id));
     }
 
     async fn ensure_device_lease(&self, kind: BoxKind, session_id: &str) -> Result<(), String> {
@@ -345,13 +432,13 @@ impl RemoteBrowserPool {
                 if self.has_lease(session_id) {
                     return Ok(());
                 }
-                // The browser client words its failures for browser tools.
-                self.lease(session_id).await.map(|_| ()).map_err(|error| {
-                    match error.strip_prefix("browser_host_unavailable: ") {
-                        Some(reason) => format!("desktop_host_unavailable: {reason}"),
-                        None => format!("desktop_host_unavailable: {error}"),
-                    }
-                })
+                self.lease_checked(session_id)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| match error.status {
+                        Some(429) => format!("desktop_busy: {}", error.reason),
+                        _ => format!("desktop_host_unavailable: {}", error.reason),
+                    })
             }
             BoxKind::Phone => {
                 if self.has_phone(session_id) {
@@ -386,15 +473,32 @@ impl RemoteBrowserPool {
         }
     }
 
-    fn forget_device_lease(&self, kind: BoxKind, session_id: &str) {
+    /// The pool dropped this box's lease: get a fresh one. A takeover the
+    /// operator is running on the session's box stays on, so the agent's
+    /// tools do not resume behind the operator's back.
+    async fn replace_device_lease(&self, kind: BoxKind, session_id: &str) -> Result<(), String> {
         match kind {
             BoxKind::Desktop => {
-                self.leases().remove(session_id);
+                let takeover_until = self
+                    .leases()
+                    .remove(session_id)
+                    .and_then(|state| state.takeover_until);
+                self.ensure_device_lease(kind, session_id).await?;
+                if let Some(state) = self.leases().get_mut(session_id) {
+                    state.takeover_until = takeover_until;
+                }
             }
             BoxKind::Phone => {
-                lock(&self.devices.phones).remove(session_id);
+                let takeover_until = lock(&self.devices.phones)
+                    .remove(session_id)
+                    .and_then(|phone| phone.takeover_until);
+                self.ensure_device_lease(kind, session_id).await?;
+                if let Some(phone) = lock(&self.devices.phones).get_mut(session_id) {
+                    phone.takeover_until = takeover_until;
+                }
             }
         }
+        Ok(())
     }
 
     /// Lease a phone; one the pool still holds from before a daemon restart
@@ -580,17 +684,12 @@ impl RemoteBrowserPool {
             return Ok(response);
         }
         let value: Value = response.json().await.unwrap_or(Value::Null);
-        let field = |name: &str, fallback: &str| {
-            value
-                .get(name)
-                .and_then(Value::as_str)
-                .unwrap_or(fallback)
-                .to_string()
-        };
+        // The pool's text is shown to the agent: shortened, with links and
+        // addresses removed, like the browser client's errors.
         Err(Failure {
             status: Some(status.as_u16()),
-            code: field("error", "error"),
-            message: field("message", "no detail given"),
+            code: pool_code(value.get("error").and_then(Value::as_str)),
+            message: pool_message(value.get("message").and_then(Value::as_str)),
         })
     }
 }
@@ -612,8 +711,17 @@ async fn read_capped(mut response: reqwest::Response) -> Result<Vec<u8>, Failure
 }
 
 fn parse_phone(value: Value) -> Result<PhoneLease, Failure> {
-    serde_json::from_value(value)
-        .map_err(|_| Failure::local("the pool sent a phone lease this daemon cannot read"))
+    let lease: PhoneLease = serde_json::from_value(value)
+        .map_err(|_| Failure::local("the pool sent a phone lease this daemon cannot read"))?;
+    if lease.kind != "phone" {
+        // An older pool ignores `kind` and answers with the session's desktop
+        // box. Treating that as a phone would hand the operator the wrong
+        // box and later release the agent's computer.
+        return Err(Failure::local(
+            "the pool does not lease phones (it answered with a desktop box); update the pool",
+        ));
+    }
+    Ok(lease)
 }
 
 /// True when the RFC 3339 time is within `within` from now, or unreadable.
@@ -777,13 +885,17 @@ mod tests {
         let remote = RemoteBrowserPool::new(pool.config());
         let tap = json!({"x": 1, "y": 2});
         for kind in [BoxKind::Desktop, BoxKind::Phone] {
-            assert_eq!(remote.take_over_box(kind, "s1"), None, "no box yet");
+            assert_eq!(
+                remote.take_over_box(kind, "s1", false),
+                Err(TakeoverRefused::NoLease),
+                "no box yet"
+            );
             remote
                 .device_action(kind, "s1", "screenshot", &json!({}), false)
                 .await
                 .unwrap();
         }
-        let takeover = remote.take_over_box(BoxKind::Phone, "s1").unwrap();
+        let takeover = remote.take_over_box(BoxKind::Phone, "s1", false).unwrap();
         assert_eq!(takeover.vnc_url, "http://pool.test/phone/1");
         assert!(remote.box_operator_control(BoxKind::Phone, "s1"));
         assert!(!remote.box_operator_control(BoxKind::Desktop, "s1"));
@@ -815,7 +927,7 @@ mod tests {
             .unwrap();
 
         // The desktop takeover is the browser's own lock.
-        remote.take_over_box(BoxKind::Desktop, "s1").unwrap();
+        remote.take_over_box(BoxKind::Desktop, "s1", false).unwrap();
         assert!(remote.operator_control("s1"));
         let blocked = remote
             .device_action(BoxKind::Desktop, "s1", "type", &json!({"text": "x"}), true)
@@ -839,10 +951,33 @@ mod tests {
             .device_action(BoxKind::Phone, "s1", "screenshot", &json!({}), false)
             .await
             .unwrap();
-        remote.take_over_box(BoxKind::Phone, "s1").unwrap();
-        *now.lock().unwrap() += chrono::Duration::seconds(121);
+        remote.take_over_box(BoxKind::Phone, "s1", false).unwrap();
+        // A heartbeat extends a takeover that is still running.
+        *now.lock().unwrap() += chrono::Duration::seconds(60);
+        remote.take_over_box(BoxKind::Phone, "s1", true).unwrap();
+        *now.lock().unwrap() += chrono::Duration::seconds(100);
+        assert!(remote.box_operator_control(BoxKind::Phone, "s1"));
+
+        *now.lock().unwrap() += chrono::Duration::seconds(21);
         assert!(!remote.box_operator_control(BoxKind::Phone, "s1"));
         assert_eq!(remote.boxes()[0].operator_control_expires_at, None);
+        // A late heartbeat must not take the phone again: the agent has it.
+        assert_eq!(
+            remote.take_over_box(BoxKind::Phone, "s1", true),
+            Err(TakeoverRefused::Lapsed)
+        );
+        assert!(!remote.box_operator_control(BoxKind::Phone, "s1"));
+        // Nor one after a hand back; a plain takeover still works.
+        remote.take_over_box(BoxKind::Phone, "s1", false).unwrap();
+        assert!(remote.release_takeover_box(BoxKind::Phone, "s1"));
+        assert_eq!(
+            remote.take_over_box(BoxKind::Phone, "s1", true),
+            Err(TakeoverRefused::Lapsed)
+        );
+        assert_eq!(
+            remote.take_over_box(BoxKind::Phone, "nobody", true),
+            Err(TakeoverRefused::NoLease)
+        );
     }
 
     #[tokio::test]
@@ -1028,17 +1163,23 @@ mod tests {
                     .unwrap();
             }
         }
-        remote.take_over_box(BoxKind::Phone, "watched").unwrap();
-        remote.take_over_box(BoxKind::Desktop, "watched").unwrap();
+        remote
+            .take_over_box(BoxKind::Phone, "watched", false)
+            .unwrap();
+        remote
+            .take_over_box(BoxKind::Desktop, "watched", false)
+            .unwrap();
 
         // Nothing is idle yet.
         remote
-            .maintain_devices(Duration::from_secs(900), |_| false)
+            .maintain_devices(Duration::from_secs(900), Duration::MAX, |_| false)
             .await;
         assert_eq!(remote.boxes().len(), 6);
 
         remote
-            .maintain_devices(Duration::ZERO, |session| session == "browsing")
+            .maintain_devices(Duration::ZERO, Duration::MAX, |session| {
+                session == "browsing"
+            })
             .await;
         let left: Vec<(String, BoxKind)> = remote
             .boxes()
@@ -1090,8 +1231,12 @@ mod tests {
                 .unwrap();
         }
         let idle = Duration::from_secs(900);
-        remote.maintain_devices(idle, |_| false).await;
-        remote.maintain_devices(idle, |_| false).await;
+        remote
+            .maintain_devices(idle, Duration::MAX, |_| false)
+            .await;
+        remote
+            .maintain_devices(idle, Duration::MAX, |_| false)
+            .await;
         let renewals: Vec<String> = pool
             .calls()
             .into_iter()
@@ -1123,5 +1268,234 @@ mod tests {
         let calls = pool.calls();
         assert!(calls.contains(&"DELETE /sessions/s1".to_string()));
         assert!(calls.contains(&"DELETE /sessions/s1?kind=phone".to_string()));
+    }
+
+    /// The handlers below reach the client under test from inside the pool.
+    type Shared = Arc<Mutex<Option<Arc<RemoteBrowserPool>>>>;
+
+    #[tokio::test]
+    async fn a_takeover_that_lands_while_the_box_is_being_leased_refuses_the_action() {
+        // While this call's lease request is at the pool, a browser tool of
+        // the same session gets the lease and the operator takes the box over.
+        let shared: Shared = Arc::default();
+        let inside = shared.clone();
+        let pool = MockPool::start(move |request| {
+            if request.path == "/sessions" {
+                let remote = inside.lock().unwrap().clone().unwrap();
+                remote.store("s1", serde_json::from_value(lease_json(1)).unwrap());
+                remote.take_over("s1", false).unwrap();
+                return (201, lease_json(1));
+            }
+            (200, json!({ "result": null }))
+        })
+        .await;
+        let remote = Arc::new(RemoteBrowserPool::new(pool.config()));
+        *shared.lock().unwrap() = Some(remote.clone());
+        let blocked = remote
+            .device_action(BoxKind::Desktop, "s1", "type", &json!({"text": "x"}), true)
+            .await
+            .unwrap_err();
+        assert!(
+            blocked.starts_with("desktop_operator_control:"),
+            "{blocked}"
+        );
+        assert_eq!(pool.calls(), ["POST /sessions"], "nothing was typed");
+        assert!(remote.operator_control("s1"), "the takeover is still on");
+    }
+
+    #[tokio::test]
+    async fn a_takeover_survives_a_dropped_lease_and_the_action_is_not_retried() {
+        for kind in [BoxKind::Desktop, BoxKind::Phone] {
+            // The operator takes the box over while the action waits at the
+            // pool, and the pool then says the lease is gone.
+            let shared: Shared = Arc::default();
+            let inside = shared.clone();
+            let pool = MockPool::start(move |request| {
+                let phone = request.body["kind"] == "phone" || request.path.contains("kind=phone");
+                if request.path == "/sessions" {
+                    return (201, if phone { phone_json(1) } else { lease_json(1) });
+                }
+                if request.body["action"] == "tap" {
+                    let remote = inside.lock().unwrap().clone().unwrap();
+                    remote.take_over_box(kind, "s1", false).unwrap();
+                    return (404, error_json("not_found", "no live lease for session"));
+                }
+                (200, json!({ "result": null }))
+            })
+            .await;
+            let remote = Arc::new(RemoteBrowserPool::new(pool.config()));
+            *shared.lock().unwrap() = Some(remote.clone());
+            let blocked = remote
+                .device_action(kind, "s1", "tap", &json!({}), true)
+                .await
+                .unwrap_err();
+            let word = format!("{}_operator_control:", kind.as_str());
+            assert!(blocked.starts_with(&word), "{blocked}");
+            let taps = pool
+                .seen()
+                .iter()
+                .filter(|request| request.body["action"] == "tap")
+                .count();
+            assert_eq!(taps, 1, "the action was not sent again");
+            assert!(
+                remote.box_operator_control(kind, "s1"),
+                "the fresh lease is still the operator's"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_older_pool_is_refused_clearly_and_never_ends_a_takeover() {
+        // An older pool: `kind` is ignored (a desktop box comes back) and
+        // there are no action routes.
+        let pool = MockPool::start(|request| {
+            if request.path == "/sessions" {
+                (201, lease_json(1))
+            } else if request.path.ends_with("/renew") {
+                (200, lease_json(2))
+            } else {
+                (404, error_json("not_found", "no such endpoint"))
+            }
+        })
+        .await;
+        let remote = RemoteBrowserPool::new(pool.config());
+        let error = remote
+            .device_action(BoxKind::Phone, "s1", "screenshot", &json!({}), false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "phone_host_unavailable: the pool does not lease phones (it answered with a desktop \
+             box); update the pool"
+        );
+        assert!(
+            !remote.has_phone("s1"),
+            "a desktop box is never kept as a phone"
+        );
+        assert!(remote.boxes().is_empty());
+
+        // The session's real desktop box, taken over by the operator.
+        remote.lease("s1").await.unwrap();
+        remote.take_over("s1", false).unwrap();
+        let before = pool.calls().len();
+        let error = remote
+            .device_action(BoxKind::Desktop, "s1", "screenshot", &json!({}), false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "desktop_host_unavailable: the pool has no desktop actions; update the pool"
+        );
+        assert_eq!(
+            pool.calls()[before..],
+            ["POST /sessions/s1/desktop"],
+            "no re-lease, no retry"
+        );
+        assert!(remote.operator_control("s1"), "the takeover is untouched");
+    }
+
+    #[tokio::test]
+    async fn device_boxes_go_back_after_the_sessions_last_turn() {
+        let pool = MockPool::start(respond).await;
+        let remote = RemoteBrowserPool::new(pool.config());
+        let idle = Duration::from_secs(900);
+        for session in ["done", "working", "again"] {
+            for kind in [BoxKind::Desktop, BoxKind::Phone] {
+                remote
+                    .device_action(kind, session, "screenshot", &json!({}), false)
+                    .await
+                    .unwrap();
+            }
+        }
+        remote.device_turn_finished("done");
+        remote.device_turn_finished("again");
+        remote.device_turn_started("again");
+        remote.device_turn_finished("no-boxes");
+        // Inside the window nothing is given back.
+        remote
+            .maintain_devices(idle, Duration::from_secs(300), |_| false)
+            .await;
+        assert_eq!(remote.boxes().len(), 6);
+        // Past it, only the session whose turn ended and did not restart.
+        remote
+            .maintain_devices(idle, Duration::ZERO, |_| false)
+            .await;
+        let left: Vec<String> = remote.boxes().into_iter().map(|b| b.session_id).collect();
+        assert_eq!(left, ["again", "again", "working", "working"]);
+        let deletes: Vec<String> = pool
+            .calls()
+            .into_iter()
+            .filter(|call| call.starts_with("DELETE"))
+            .collect();
+        assert_eq!(
+            deletes,
+            ["DELETE /sessions/done?kind=phone", "DELETE /sessions/done"]
+        );
+        assert!(
+            lock(&remote.devices.turn_ended).is_empty(),
+            "no mark is kept"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_full_pool_is_busy_for_the_desktop_too_and_addresses_are_not_shown() {
+        let pool = MockPool::start(|request| {
+            if request.path == "/sessions" && request.body["session_id"] == "full" {
+                (429, error_json("capacity_reached", "all 4 boxes are leased"))
+            } else if request.path == "/sessions" {
+                (201, lease_json(1))
+            } else {
+                (
+                    503,
+                    error_json(
+                        "isolation_failed",
+                        "boxes can reach 100.64.1.2:8765, 192.168.5.2:7790 and pool-host:22 see http://10.0.0.1/x",
+                    ),
+                )
+            }
+        })
+        .await;
+        let remote = RemoteBrowserPool::new(pool.config());
+        let busy = remote
+            .device_action(BoxKind::Desktop, "full", "screenshot", &json!({}), false)
+            .await
+            .unwrap_err();
+        assert!(busy.starts_with("desktop_busy: "), "{busy}");
+        let failing = remote
+            .device_action(BoxKind::Desktop, "s1", "screenshot", &json!({}), false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            failing,
+            "desktop_host_unavailable: the pool refused (503 isolation_failed): boxes can reach \
+             [address], [address] and [address] see [url]"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_gives_phones_back_at_once_and_within_the_bound() {
+        // A pool that accepts connections and never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let stuck = RemoteBrowserPool::new(super::super::mock::config(&url));
+        for session in ["a", "b", "c", "d"] {
+            stuck.store_phone(session, parse_phone(phone_json(1)).ok().unwrap());
+        }
+        let held = tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                open.push(stream);
+            }
+        });
+        let started = Instant::now();
+        stuck.release_all().await;
+        // One at a time this would be four call timeouts (40 s).
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "four silent releases took {:?}",
+            started.elapsed()
+        );
+        assert!(stuck.boxes().is_empty());
+        held.abort();
     }
 }
