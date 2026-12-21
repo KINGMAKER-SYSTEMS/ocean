@@ -190,14 +190,17 @@ fn the_sheet_renders_one_radio_per_policy_and_the_choice_reaches_the_frozen_body
         "one radio template, mapped over ALL — never hand-listed options"
     );
 
-    // 2. The page sends the draft's choice by wire name, nothing else.
+    // 2. The page sends the draft's choice by wire name and selected grants.
     let rooms = squash(production(&page("src/rooms.rs")));
     assert!(rooms.contains(
-        "crate::host::room_consent_authorize(&draft.preview.consent_id,draft.activation.wire(),)"
+        "crate::host::room_consent_authorize(&call.consent_id,call.activation_policy,&call.room_capability_grants,)"
     ));
     let host = squash(production(&page("src/host.rs")));
     assert!(host.contains(
-        r#"letargs=consent_args(&[("consentId",consent_id),("activationPolicy",activation_policy),]);Some(matchtauri_invoke("room_consent_authorize",&args)"#
+        r#"letargs=consent_args(&[("consentId",consent_id),("activationPolicy",activation_policy),]);"#
+    ));
+    assert!(host.contains(
+        r#"let_=Reflect::set(&args,&JsValue::from_str("roomCapabilityGrants"),&grants);Some(matchtauri_invoke("room_consent_authorize",&args)"#
     ));
 
     // 3. The shell parses it natively before the dialog, the dialog names it,
@@ -253,4 +256,85 @@ invoked" / "when @mentioned" / "mentions, tasks and thread replies")"#
         !product.contains("binding minted with the consent default"),
         "{PRODUCT_DOC} still describes consent as minting a fixed default"
     );
+}
+
+#[test]
+fn the_sheet_renders_capability_grant_checkboxes_and_sends_selected_grants() {
+    let agents = squash(production(&page("src/rooms_workspace/agents.rs")));
+    assert!(
+        agents.contains(r#"<fieldsetclass="rooms-workspace__consent-grants"disabled=!editable>"#),
+        "consent sheet must render a capability grants fieldset disabled with !editable"
+    );
+    assert!(
+        agents.contains(r#"<inputtype="checkbox""#)
+            && agents.contains("rooms.toggle_consent_capability_grant("),
+        "consent sheet must render capability grant checkboxes wired to Rooms::toggle_consent_capability_grant"
+    );
+
+    let rooms = squash(production(&page("src/rooms.rs")));
+    assert!(
+        rooms.contains(
+            "crate::host::room_consent_authorize(&call.consent_id,call.activation_policy,&call.room_capability_grants,)"
+        ),
+        "authorize_consent must forward the draft's selected capability grants"
+    );
+
+    let host = squash(production(&page("src/host.rs")));
+    assert!(
+        host.contains(r#""roomCapabilityGrants""#),
+        "host::room_consent_authorize must pass roomCapabilityGrants to the Tauri shell"
+    );
+
+    // Page grant dialog budget matches the native broker's MAX_DIALOG_CAPS_CHARS.
+    let shell = squash(production(&read(SHELL)));
+    assert!(
+        rooms.contains("pub(crate)constMAX_CONSENT_GRANTS_DIALOG_CHARS:usize=1024;")
+            && shell.contains("constMAX_DIALOG_CAPS_CHARS:usize=1024;"),
+        "page and shell consent grant dialog character limits must stay aligned"
+    );
+
+    // Consent sheet stays placed above `.rooms-workspace__right-list` and
+    // bounds its height with vertical scrolling so growing grant lists keep
+    // the authorization action reachable.
+    let workspace = squash(production(&page("src/rooms_workspace/mod.rs")));
+    let sheet_pos = workspace
+        .find("<ConsentSheetrooms=rooms/>")
+        .expect("ConsentSheet mounted in right drawer");
+    let list_pos = workspace
+        .find(r#"<divclass="rooms-workspace__right-list">"#)
+        .expect("right-list mounted in right drawer");
+    assert!(
+        sheet_pos < list_pos,
+        "ConsentSheet must stay placed above .rooms-workspace__right-list"
+    );
+
+    let css = squash(&read("styles/rooms-workspace.css"));
+    let consent_start = css
+        .find(".rooms-workspace__consent{")
+        .expect(".rooms-workspace__consent rule present");
+    let consent_end = consent_start
+        + css[consent_start..]
+            .find('}')
+            .expect(".rooms-workspace__consent block closes");
+    let consent_rule = &css[consent_start..consent_end];
+    assert!(
+        consent_rule.contains("min-height:0;")
+            && consent_rule.contains("max-height:")
+            && consent_rule.contains("overflow-y:auto;")
+            && consent_rule.contains("grid-template-columns:minmax(0,1fr);")
+            && consent_rule.contains("grid-auto-rows:max-content;"),
+        "consent sheet must bound its height, preserve row heights, and constrain column width: {consent_rule}"
+    );
+    for sel in [
+        ".rooms-workspace__consent-caps{",
+        ".rooms-workspace__consent-cap{",
+    ] {
+        let start = css.find(sel).unwrap_or_else(|| panic!("missing {sel}"));
+        let end = start + css[start..].find('}').unwrap();
+        let block = &css[start..end];
+        assert!(
+            block.contains("min-width:0;") && block.contains("overflow-wrap:anywhere;"),
+            "{sel} must wrap long capability names within the consent sheet: {block}"
+        );
+    }
 }

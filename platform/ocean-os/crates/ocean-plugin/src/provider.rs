@@ -303,6 +303,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tool_names_preserve_plugin_namespace_and_listing_order() {
+        let tools = ["echo", "count"]
+            .into_iter()
+            .map(|name| PluginTool {
+                name: name.into(),
+                description: None,
+                input_schema: json!({}),
+            })
+            .collect();
+        let provider = PluginProvider::connect(Arc::new(FakePlugin {
+            tools,
+            fail_list: false,
+        }))
+        .await;
+
+        assert_eq!(
+            provider.tool_names().collect::<Vec<_>>(),
+            ["plugin__echo-pack__echo", "plugin__echo-pack__count"]
+        );
+    }
+
+    #[tokio::test]
     async fn provider_namespaces_and_lists_plugin_tools() {
         let provider = PluginProvider::connect(echo_plugin()).await;
         assert_eq!(provider.id(), "plugin:echo-pack");
@@ -359,6 +381,7 @@ mod tests {
         }))
         .await;
         assert_eq!(provider.health().await, ProviderHealth::Unavailable);
+        assert_eq!(provider.tool_names().next(), None);
         assert!(provider.tools(&ctx()).await.is_empty());
     }
 
