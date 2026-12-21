@@ -977,18 +977,24 @@ const REROUTE_STATUS_MARKER: &str = " unavailable — running on ";
 /// Status-line infix for an `account_switched` notice (`{provider}: {from} → {to}`).
 const ACCOUNT_STATUS_MARKER: &str = " → ";
 
-/// Clears a reroute or account notice from the status line. Called on the next
-/// progress, turn start or turn finish so a stale notice never outlives its turn.
-fn clear_notice_status(status: RwSignal<String>) {
-    let stale = status
-        .with_untracked(|s| s.contains(REROUTE_STATUS_MARKER) || s.contains(ACCOUNT_STATUS_MARKER));
+/// Clears a transient status notice (a retry line, or a reroute/account
+/// notice) from the status line. Called on the next progress, turn start or
+/// turn finish, so a stale notice never outlives its turn. An admitted finish
+/// then writes its own result status; a stale one never owns the status line,
+/// so without this the notice would stay stuck.
+fn clear_transient_status(status: RwSignal<String>) {
+    let stale = status.with_untracked(|s| {
+        s.starts_with(RETRY_STATUS_PREFIX)
+            || s.contains(REROUTE_STATUS_MARKER)
+            || s.contains(ACCOUNT_STATUS_MARKER)
+    });
     if stale {
         status.set("connected".into());
     }
 }
 
-/// Prefix of the transient retry line in the status chip. Kept distinct so a
-/// later progress event can clear exactly this line and nothing else.
+/// Prefix of the transient retry line in the status chip, matched by
+/// [`clear_transient_status`].
 const RETRY_STATUS_PREFIX: &str = "Retrying…";
 
 /// The short status line shown while a provider call is retried, e.g.
@@ -7425,20 +7431,20 @@ fn apply_event(
         return;
     }
 
-    // A retry line is transient: progress, a new turn, or any finish clears it.
-    // An admitted finish then writes its own status below; a stale one (which
-    // never owns the status line) would otherwise leave the retry stuck.
+    // Transient notices (retry, reroute, account switch) clear on the next
+    // progress, turn start or finish. This runs before the legacy sync_pending
+    // gate below, so a suppressed content event still clears a stale notice.
     if matches!(
         event,
-        AgentEvent::AssistantTextDelta { .. }
+        AgentEvent::TurnStarted { .. }
+            | AgentEvent::TurnFinished { .. }
+            | AgentEvent::AssistantTextDelta { .. }
             | AgentEvent::ThinkingDelta { .. }
             | AgentEvent::ToolCallStarted { .. }
             | AgentEvent::ToolCallChunk { .. }
-            | AgentEvent::TurnStarted { .. }
-            | AgentEvent::TurnFinished { .. }
-    ) && status.with_untracked(|s| s.starts_with(RETRY_STATUS_PREFIX))
-    {
-        status.set("connected".into());
+            | AgentEvent::ToolCallFinished { .. }
+    ) {
+        clear_transient_status(status);
     }
 
     // Retired TASK-46 compatibility guard. New session projections never enable
@@ -7477,20 +7483,6 @@ fn apply_event(
             | AgentEvent::ComponentUnmount { .. }
     ) {
         activity_revision.update(|revision| *revision = revision.wrapping_add(1));
-    }
-
-    // A stale reroute/account notice clears on the next progress, turn start or finish.
-    if matches!(
-        event,
-        AgentEvent::TurnStarted { .. }
-            | AgentEvent::TurnFinished { .. }
-            | AgentEvent::AssistantTextDelta { .. }
-            | AgentEvent::ThinkingDelta { .. }
-            | AgentEvent::ToolCallStarted { .. }
-            | AgentEvent::ToolCallChunk { .. }
-            | AgentEvent::ToolCallFinished { .. }
-    ) {
-        clear_notice_status(status);
     }
 
     match event {
@@ -10205,6 +10197,32 @@ mod tests {
         apply_test_event(&daemon, provider_retrying_frame("s1", "t1"));
         daemon.active_turn_id.set(None);
         apply_test_event(&daemon, turn_finished("s1", "t1", "cancelled", None));
+
+        assert_eq!(daemon.status.get_untracked(), "connected");
+    }
+
+    #[test]
+    fn retry_status_clears_when_a_tool_call_finishes() {
+        // One transient-status reset covers the retry line and main's
+        // reroute/account notices, on the same events.
+        let daemon = daemon_with_session("s1");
+        daemon.active_turn_id.set(Some("t1".into()));
+        daemon.turns.set(vec![Turn::assistant("t1".into())]);
+        daemon.status.set("connected".into());
+
+        apply_test_event(&daemon, provider_retrying_frame("s1", "t1"));
+        apply_test_event(
+            &daemon,
+            AgentEvent::ToolCallFinished {
+                session_id: "s1".into(),
+                turn_id: "t1".into(),
+                call_id: "c1".into(),
+                result: ToolResult {
+                    ok: true,
+                    output: "done".into(),
+                },
+            },
+        );
 
         assert_eq!(daemon.status.get_untracked(), "connected");
     }
