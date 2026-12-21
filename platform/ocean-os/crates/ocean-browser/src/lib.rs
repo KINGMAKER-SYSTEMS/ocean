@@ -24,7 +24,7 @@ pub use downloads::{DownloadInfo, DownloadState};
 #[cfg(feature = "legacy-chromium")]
 pub use error::BrowserError;
 #[cfg(feature = "legacy-chromium")]
-pub use launch::{launch, LaunchConfig, LaunchedChrome};
+pub use launch::{launch, prepare_isolated_profile, LaunchConfig, LaunchedChrome, TempProfileDir};
 #[cfg(feature = "legacy-chromium")]
 pub use netcap::{CapturedResponse, NetCapture};
 #[cfg(feature = "legacy-chromium")]
@@ -51,6 +51,7 @@ use tokio::sync::Mutex;
 #[derive(Clone)]
 pub struct BrowserHandle {
     inner: Arc<Mutex<LaunchedChrome>>,
+    profile_dir: Option<std::path::PathBuf>,
     page: Arc<Mutex<Option<Page>>>,
     /// Active network capture (opt-in via `start_netcap`). None until started.
     netcap: Arc<Mutex<Option<netcap::NetCapture>>>,
@@ -61,13 +62,53 @@ pub struct BrowserHandle {
 #[cfg(feature = "legacy-chromium")]
 impl BrowserHandle {
     pub async fn launch(cfg: LaunchConfig) -> Result<Self> {
-        let chrome = launch(&cfg).await?;
-        Ok(Self {
+        Ok(Self::from_chrome(launch(&cfg).await?))
+    }
+
+    /// Launch a fresh Chrome on its own private profile (one per session).
+    /// See [`launch::launch_isolated`].
+    pub async fn launch_isolated(
+        cfg: LaunchConfig,
+        temp_root: Option<std::path::PathBuf>,
+        seed_profile: Option<std::path::PathBuf>,
+    ) -> Result<Self> {
+        let chrome =
+            launch::launch_isolated(&cfg, temp_root.as_deref(), seed_profile.as_deref()).await?;
+        Ok(Self::from_chrome(chrome))
+    }
+
+    /// Drive a Chrome that runs elsewhere through its DevTools websocket URL.
+    /// See [`launch::connect`].
+    pub async fn connect(cdp_ws_url: &str) -> Result<Self> {
+        Ok(Self::from_chrome(launch::connect(cdp_ws_url).await?))
+    }
+
+    fn from_chrome(chrome: LaunchedChrome) -> Self {
+        Self {
+            profile_dir: chrome.profile_dir().map(std::path::Path::to_path_buf),
             inner: Arc::new(Mutex::new(chrome)),
             page: Arc::new(Mutex::new(None)),
             netcap: Arc::new(Mutex::new(None)),
             downloads: Arc::new(Mutex::new(None)),
-        })
+        }
+    }
+
+    /// The private profile directory of an isolated launch (`None` for the
+    /// shared-profile and connected modes).
+    pub fn profile_dir(&self) -> Option<std::path::PathBuf> {
+        self.profile_dir.clone()
+    }
+
+    /// The DevTools websocket URL this handle is connected to.
+    pub async fn websocket_address(&self) -> String {
+        self.inner.lock().await.browser.websocket_address().clone()
+    }
+
+    /// End this browser: kill the Chrome this handle launched and delete its
+    /// private profile. Later calls on the handle fail and `is_alive` is false.
+    pub async fn close(&self) {
+        self.page.lock().await.take();
+        self.inner.lock().await.close().await;
     }
 
     /// Quick health check: can we reach the browser over CDP?
