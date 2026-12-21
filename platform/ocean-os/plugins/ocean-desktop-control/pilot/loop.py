@@ -144,6 +144,15 @@ def _window_moved(wc, ob: Observation) -> Optional[str]:
             "look again before using one." % (round(dx), round(dy)))
 
 
+def _front_file(ob: Observation) -> Optional[str]:
+    """The path of the file the front window has open, or None (no file, a folder, a web page)."""
+    d = one_line((ob.window or {}).get("document"), 1000) if isinstance(ob.window, dict) else ""
+    if d.startswith("file://"):
+        d = urllib.parse.unquote(d[7:])
+    d = os.path.expanduser(d)
+    return d if d.startswith("/") and os.path.isfile(d) else None
+
+
 def _drag_outcome(dc: Dict[str, Any], ob: Observation) -> Optional[str]:
     """One plain line on whether the rows that were dragged left the list."""
     if (ob.window.get("title") if isinstance(ob.window, dict) else None) != dc.get("window"):
@@ -227,6 +236,7 @@ class Task(object):
         self.said = []             # type: List[str]   # the planner's own remarks, carried as its working memory
         self.working = None        # type: Optional[str]   # what it last worked out on paper before a command
         self.panel_commit = None   # type: Optional[Dict[str, Any]]   # a Save / Export just pressed in a file panel
+        self.keep = {}             # path of a file open here from before the task -> what happens to it (_ask_keep)
         self.panel_places = set()  # folders a panel was in that the planner was told this task had not used
         self.panel_told = 0        # times the planner was told the panel is in another folder of the same name
         self.acted = []            # type: List[Tuple[str, str]]   # each action that ran: its key, and the screen it was chosen on
@@ -1346,6 +1356,9 @@ class Pilot(object):
                             meant = self._open_what_is_meant(task, cur_box[0], raw)
                             if meant is not None:
                                 raw = meant
+                        copying = self._copy_first(task, cur_box[0], raw)
+                        if copying is not None:
+                            raw = copying
                         plan_ms = (time.monotonic() - t_last) * 1000
                         r = self._act(task, ob, raw, batch, guard, epoch_box, plan_ms,
                                       ob.ms if batch == 0 else 0.0, cur_box)
@@ -1353,6 +1366,12 @@ class Pilot(object):
                         batch += 1
                         if r in ("ran", "ran_last"):
                             executed += 1
+                        if copying is not None and r != "end":
+                            # the window in front is the copy now: what was asked for was meant for the
+                            # other one, so the planner looks again before anything is changed
+                            stop_batch = True
+                            if r in ("ran", "ran_last"):
+                                task.notes.append(copying["_note"])
                         if r == "end":
                             end = True
                         elif r in ("stop", "ran_last", "abandon") or batch >= self.cfg.max_batch + allowance:
@@ -1491,6 +1510,7 @@ class Pilot(object):
         if told:
             notes.append(told)
         notes.extend(self._panel_notes(task, ob))
+        self._ask_keep(task, ob)
         here = ob.window.get("document") if isinstance(ob.window, dict) else None
         places = [("%s (seen earlier in this task; it may be closed now): its file is %s" if ' window "' in n
                    else "%s is at %s") % (n, p) for n, p in task.places.items() if p != here]
@@ -1548,6 +1568,61 @@ class Pilot(object):
                                                       "image": ob.image_hash or (pic[1] if pic else None),
                                                       "model": client.model if client else None})
         return msgs, client
+
+    def _ask_keep(self, task: Task, ob: Observation) -> None:
+        """A document app writes changes into the file it has open, by itself. When a file from
+        before the task is open in front, ask once, off the loop's thread, whether the request
+        changes that file, makes a new one out of it, or only reads it. The planner knew the rule
+        and was reminded of it at the right moment, and still cropped the original (0 of 3 made
+        a copy); asked this one question it answers right."""
+        path = _front_file(ob)
+        if not self.cfg.keep_originals or not path or path in task.keep or len(task.keep) >= 6:
+            return
+        try:
+            born = getattr(os.stat(path), "st_birthtime", None)
+        except OSError:
+            return
+        if born is None or born > time.time() - (time.monotonic() - task.t0) - 1.0:
+            return                      # made during this task: it is ours to change
+        k = task.keep[path] = {"ready": threading.Event(), "word": None, "done": False}
+
+        def work():
+            t0 = time.monotonic()
+            word = ""
+            try:
+                word = self._side_ask(prompts.KEEP_SYSTEM, prompts.keep_ask(task.goal, os.path.basename(path)), 4)
+            except Exception as e:      # an aid: without an answer the task goes on as before
+                word = "(%s)" % type(e).__name__
+            m = re.search(r"\b(change|copy|read)\b", word.lower())     # it may dress the word up: **copy**.
+            k["word"] = m.group(1) if m else word.strip().lower()
+            k["ready"].set()
+            self.journal.write(task.id, "keep", {"file": os.path.basename(path), "word": one_line(k["word"], 40),
+                                                 "ms": round((time.monotonic() - t0) * 1000, 1)})
+        threading.Thread(target=work, daemon=True, name="pilot-keep").start()
+
+    def _copy_first(self, task: Task, ob: Observation, raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """The menu command that makes a copy, when `raw` is about to change a file that has to
+        end up as it was; None when it is not, or when that has been seen to."""
+        path = _front_file(ob)
+        k = task.keep.get(path) if path else None
+        if k is None or k["done"]:
+            return None
+        do = raw.get("do")
+        names = [str(p).strip().lower() for p in raw.get("path") or []] if do == "menu" else []
+        if "duplicate" in names or (do == "key" and str(raw.get("combo")).lower() in ("cmd+shift+s", "shift+cmd+s")):
+            k["done"] = True            # the planner is making one itself
+            return None
+        if do not in CHANGES_A_FILE or names[:1] == ["file"]:
+            return None
+        k["ready"].wait(self.cfg.keep_wait_s)
+        if k["word"] != "copy":
+            return None
+        k["done"] = True
+        name = one_line(os.path.basename(path), 80)
+        self.journal.write(task.id, "copy_first", {"file": name, "before": do})
+        return {"do": "menu", "path": ["File", "Duplicate"], "_of": "copy_first",
+                "_note": 'Made a copy of "%s" with File > Duplicate, because that file has to stay as it is. The window in '
+                         'front is the copy: do the work there, and do not go back to the original.' % name}
 
     def _panel_notes(self, task: Task, ob: Observation) -> List[str]:
         """Ground truth about a Save or Open panel, from the screen and the disk: that it is
@@ -3486,6 +3561,8 @@ def _ms(observe, plan, ground, act, settle, total=None):
 
 
 # Kinds of action after which a field may be about to take the keyboard.
+# commands that can change the document in front; keys are left out, most only move or select
+CHANGES_A_FILE = frozenset(["type", "drag", "press", "click", "double_click", "select", "menu"])
 OPENS_A_FIELD = frozenset(["menu", "key", "press", "click", "double_click"])
 
 

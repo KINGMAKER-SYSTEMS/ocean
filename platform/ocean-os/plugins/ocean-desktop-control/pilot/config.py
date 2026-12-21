@@ -40,6 +40,8 @@ class Config:
     plan_min_words: int = 12            # shorter goals are one or two steps: act at once
     plan_reasoning: str = "low"
     plan_max_tokens: int = 1500
+    keep_originals: bool = True         # copy a file first when the request makes a new one out of it
+    keep_wait_s: float = 2.0            # for that answer, before the first change; it is asked when the file is seen
     plan_timeout_s: float = 20.0        # no plan by then: go on without one
     plan_grace_s: float = 25.0          # unless the model has begun answering: then this much longer, at most
     think_always: bool = False          # let the planner reason before every reply, not only when stuck (slower; for measuring)

@@ -528,7 +528,8 @@ class Desktop(object):
                     {"title": "Help", "items": []}]
         return [apple,
                 {"title": name, "items": [{"title": "Quit %s" % name, "enabled": True, "shortcut": "cmd+q"}]},
-                {"title": "File", "items": [{"title": "Save\u2026", "enabled": True, "shortcut": "cmd+s"}]},
+                {"title": "File", "items": [{"title": "Save\u2026", "enabled": True, "shortcut": "cmd+s"},
+                                             {"title": "Duplicate", "enabled": True, "shortcut": "cmd+shift+s"}]},
                 {"title": "Edit", "items": [{"title": "Find", "enabled": True, "submenu": [
                     {"title": "Find and Replace\u2026", "enabled": True, "shortcut": "cmd+alt+f"}]}]},
                 {"title": "Format", "items": [{"title": "Font", "enabled": True, "submenu": [

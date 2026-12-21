@@ -125,12 +125,24 @@ PLAN = ("Your plan for this goal. You wrote it at the start, with time to think:
 
 # A numbered step that is only "done": the planner copied such a line as a command after three steps,
 # with the plan's own words as its report. The "Done when:" line already says what the end is.
+# one word about one file that was there before the task (loop._keep_ask)
+KEEP_SYSTEM = ("You read a request about files on a Mac and one file it involves. Decide what happens to that one file. "
+               "Answer with one word. change: the request is carried out in this file itself, so its content ends up "
+               "different. copy: the request makes a different file out of this one by altering it, so the altering must "
+               "be done in a copy and this file must end up exactly as it was. read: this file is only looked at. "
+               "When this file itself is to be corrected and also exported, the word is change.")
+
+
+def keep_ask(goal: str, name: str) -> str:
+    return 'Request: %s\nFile: "%s"\nOne word, change, copy or read:' % (goal, name)
+
+
 # goes with the picture in the planner's own request (loop._planner_picture)
 PICTURE = ("The picture is the screen as it is now, with everything but the front window painted grey. A place in it, as "
            "x y from 0 to 1000, is the same place in click and drag. Judge from the picture what is already done and what "
            "is not, and send the command for the next part that is not. Send look only with words, for something too small "
            "to make out. Typing, choosing a colour or style, drawing, looking and exporting to a new file are ordinary "
-           "steps and take no mark.")
+           "steps and take no mark. Text you put on a picture should be big enough to read at a glance: set its size.")
 
 _PLAN_DONE = re.compile(r"^\d+[.)]\s*(?:[^:]{1,40}:\s*)?done\b", re.I)
 

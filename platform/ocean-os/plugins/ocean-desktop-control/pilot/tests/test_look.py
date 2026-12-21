@@ -2,6 +2,8 @@
 thing in it is, so a planner that reads only the element list can click or
 drag across a part of a picture."""
 import json
+import os
+import tempfile
 import time
 import unittest
 
@@ -458,6 +460,64 @@ class EarlierSteps(unittest.TestCase):
         self.assertLess(text.index('search "Larkspur" -> 3 files'), text.index("Last actions:"))
         self.assertNotIn("Earlier in this task", ob.to_text(recent, show_apps=False))        # off unless asked for
         self.assertNotIn("Earlier in this task", ob.to_text(recent[-6:], show_apps=False, earlier=36))
+
+
+class KeepTheOriginal(unittest.TestCase):
+    """A request that makes a new file out of one that is open is carried out in a copy of it."""
+    def tearDown(self):
+        h = getattr(self, "h", None)
+        if h is not None:
+            h.close()
+        os.unlink(self.path)
+
+    def _run(self, word, replies, old=True):
+        fd, self.path = tempfile.mkstemp(suffix=".rtf")
+        os.close(fd)
+        if old:
+            os.utime(self.path, (time.time() - 900, time.time() - 900))   # takes its birth time back with it
+        self.asked, self.plans = [], []
+
+        def rule(body, idx, srv):
+            if body["messages"][0]["content"] == prompts.KEEP_SYSTEM:
+                self.asked.append(body["messages"][1]["content"])
+                return chunks(word)
+            self.plans.append(body)
+            return chunks(replies[min(len(self.plans), len(replies)) - 1])
+        self.h = h = Harness(rule)
+        h.fake("_fake.config", {"documents": {"Editor": self.path}})
+        h.fake("_fake.front", {"app": "Editor"})
+        r = h.pilot.say(GOAL)
+        return h, h.wait_done(r["task_id"], timeout=20)
+
+    def test_the_copy_is_made_before_the_first_change_and_only_once(self):
+        h, done = self._run("**Copy**.", ['click "document body" ; type "one"', 'click "document body" ; type "two"', 'done "ok"'])
+        self.assertTrue(done["ok"], done)
+        self.assertEqual(len(self.asked), 1)
+        self.assertIn(os.path.basename(self.path), self.asked[0])
+        self.assertEqual(h.world()["menu_pressed"], ["File > Duplicate"])
+        self.assertIn("Made a copy of", last_user_text(self.plans[1]))
+        log = [x["method"] for x in h.input_log()]
+        self.assertEqual(log[0], "menu_press")                    # nothing was typed before it
+        self.assertIn("two", h.world()["editor_text"])
+        self.assertNotIn("one", h.world()["editor_text"])         # meant for the other window: asked for again
+
+    def test_a_file_the_request_changes_or_reads_is_not_copied(self):
+        for word in ("change", "read", "I think it depends"):
+            h, done = self._run(word, ['click "document body" ; type "one"', 'done "ok"'])
+            self.assertEqual(h.world()["menu_pressed"], [], word)
+            self.assertIn("one", h.world()["editor_text"])
+            if word != "I think it depends":
+                h.close()
+                os.unlink(self.path)
+
+    def test_a_file_made_during_the_task_is_not_asked_about(self):
+        h, done = self._run("copy", ['click "document body" ; type "one"', 'done "ok"'], old=False)
+        self.assertEqual((self.asked, h.world()["menu_pressed"]), ([], []))
+
+    def test_its_own_copy_is_enough(self):
+        h, done = self._run("copy", ['menu "File > Duplicate"', 'click "document body" ; type "one"', 'done "ok"'])
+        self.assertEqual(h.world()["menu_pressed"], ["File > Duplicate"])
+        self.assertIn("one", h.world()["editor_text"])
 
 
 class PlannerSees(unittest.TestCase):
