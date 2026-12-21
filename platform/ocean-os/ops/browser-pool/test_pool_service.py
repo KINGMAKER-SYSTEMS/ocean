@@ -805,7 +805,12 @@ class DockerRuntimeContractTests(unittest.TestCase):
                 "--network", "ocean-browser-net-s1",
                 "--memory", "2g",
                 "--cpus", "1.5",
+                "--pids-limit", "512",
+                "--cap-drop", "ALL",
+                "--security-opt", "no-new-privileges",
+                "--read-only",
                 "--tmpfs", "/tmp",
+                "--tmpfs", "/home/browser:rw,nosuid,nodev,size=256m,uid=1000,gid=1000,mode=0700",
                 "--publish", "127.0.0.1::9222",
                 "--publish", "127.0.0.1::6080",
                 "--env", "OCEAN_BROWSER_PROFILE=/profile",
@@ -819,7 +824,7 @@ class DockerRuntimeContractTests(unittest.TestCase):
         self.assertEqual(runtime.run_args("s1", True), runtime.run_args("s1", False))
         args = runtime.run_args("s1", False)
         self.assertNotIn("--volume", args)
-        self.assertFalse(any(":" in a and a.startswith("/") for a in args))
+        self.assertFalse(any(":" in a and a.startswith("/") for prev, a in zip(args, args[1:]) if prev != "--tmpfs"))
         self.assertFalse(any("PASSWORD" in a for a in args))
 
     def test_module_constants(self):
@@ -869,6 +874,8 @@ class DockerRuntimeContractTests(unittest.TestCase):
             "--label", "ocean.browser-pool.session=s1",
             "--network", "none",
             "--user", "0",
+            "--cap-drop", "ALL", "--cap-add", "CHOWN", "--cap-add", "DAC_READ_SEARCH",
+            "--security-opt", "no-new-privileges", "--read-only", "--pids-limit", "16",
             "--entrypoint", "chown",
             "--mount", "type=volume,source=ocean-browser-profile-s1,target=/profile",
             "ocean-browser:latest",
@@ -1088,6 +1095,7 @@ class DockerRuntimeContractTests(unittest.TestCase):
             "docker", "--context", "colima",
             "run", "--rm", "--pull", "never", "--network", "none",
             "--label", "agentsworld.job=job-1",
+            "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "16",
             "--entrypoint", "df",
             "ocean-browser:latest",
             "-Pk", "/",

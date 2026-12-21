@@ -42,6 +42,11 @@ from urllib.parse import urlsplit
 DEFAULT_IMAGE = "ocean-browser:latest"
 MEMORY_LIMIT = "2g"
 CPU_LIMIT = "1.5"
+PIDS_LIMIT = "512"  # tasks (threads count): headful Chromium with a few tabs runs ~150-300; caps fork bombs
+HOME_TMPFS = "/home/browser:rw,nosuid,nodev,size=256m,uid=1000,gid=1000,mode=0700"
+# Every container the pool runs: no capabilities, no setuid escalation. The box runs as uid 1000 and binds
+# only ports above 1024, so it needs no capability back.
+HARDENING = ("--cap-drop", "ALL", "--security-opt", "no-new-privileges")
 CDP_PORT = 9222
 VNC_PORT = 6080
 JOB_LABEL = "agentsworld.job"
@@ -341,6 +346,15 @@ class DockerRuntime:
         operator can always watch and take over; ``headful`` is only recorded
         on the lease. Headless saves little inside a box (Xvfb is virtual and
         steals no focus) and would leave the operator a blank screen.
+
+        Hardening: no capabilities (the box runs as uid 1000 and binds only
+        ports above 1024), no-new-privileges, a task limit, and a read-only
+        root. Everything the box writes goes to tmpfs: ``/tmp`` (runtime dir,
+        profile copy, X socket, VNC secrets, and Chromium's shared memory via
+        --disable-dev-shm-usage) and ``/home/browser`` (fontconfig, openbox
+        and NSS caches). The read-only root is unverified at runtime until the
+        live smoke runs; if the image writes elsewhere the box fails to start
+        and the launch fails cleanly.
         """
         return [
             "run", "--detach",
@@ -350,7 +364,11 @@ class DockerRuntime:
             "--network", network_for(session_id),
             "--memory", MEMORY_LIMIT,
             "--cpus", CPU_LIMIT,
+            "--pids-limit", PIDS_LIMIT,
+            *HARDENING,
+            "--read-only",
             "--tmpfs", "/tmp",
+            "--tmpfs", HOME_TMPFS,
             "--publish", f"127.0.0.1::{CDP_PORT}",
             "--publish", f"127.0.0.1::{VNC_PORT}",
             "--env", f"{PROFILE_ENV}={PROFILE_TARGET}",
@@ -374,6 +392,10 @@ class DockerRuntime:
             "--label", f"{SESSION_LABEL}={session_id}",
             "--network", "none",
             "--user", "0",
+            # chown -R as root over files `docker cp` created as root: CHOWN to hand them over,
+            # DAC_READ_SEARCH to walk directories whatever modes the seed copied in. Nothing else.
+            "--cap-drop", "ALL", "--cap-add", "CHOWN", "--cap-add", "DAC_READ_SEARCH",
+            "--security-opt", "no-new-privileges", "--read-only", "--pids-limit", "16",
             "--entrypoint", "chown",
             "--mount", f"type=volume,source={volume_for(session_id)},target={PROFILE_TARGET}",
             self.image,
@@ -428,7 +450,7 @@ class DockerRuntime:
                 "run", "--rm", "--pull", "never",
                 "--network", network_for(probe_id),
                 "--label", f"{JOB_LABEL}={self.job}",
-                "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                *HARDENING, "--read-only", "--pids-limit", "16", "--memory", "128m",
                 "--entrypoint", "python3",
                 self.image, "-c", PROBE_SCRIPT, *targets,
             ).stdout
@@ -613,6 +635,7 @@ class DockerRuntime:
         return [
             "run", "--rm", "--pull", "never", "--network", "none",
             "--label", f"{JOB_LABEL}={self.job}",
+            *HARDENING, "--pids-limit", "16",
             "--entrypoint", "df",
             self.image,
             "-Pk", "/",
