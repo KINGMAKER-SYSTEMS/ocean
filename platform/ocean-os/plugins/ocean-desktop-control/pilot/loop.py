@@ -2416,7 +2416,7 @@ class Pilot(object):
         # last line as its report, naming an export that was never made.
         why, missing = _done_doubt(a.summary, task.places, task.plan, task.steps, task.cycles, n)
         unwritten = [w for w, there in (task.to_write or {}).items() if not there] if why != "missing" else []
-        if unwritten and not task.done_unwritten:
+        if unwritten and not task.done_unwritten and (a.summary or "").strip():
             why, missing, task.done_unwritten = "unwritten", unwritten[:4], True
         elif why == "missing":
             if task.done_missing >= 2:
@@ -2567,9 +2567,15 @@ class Pilot(object):
         for d in panels.known_dirs(task.places):
             if not any(d == r or d.startswith(r.rstrip("/") + "/") for r in roots):
                 roots.append(d)
-        roots = [r for r in roots if not any(r != o and r.startswith(o.rstrip("/") + "/") for o in roots)]
         home = os.path.expanduser("~")
-        wide = not roots or all(os.path.realpath(r) == os.path.realpath(home) for r in roots)
+        # The home folder holds every other folder: once it was one of the places, it took their
+        # place here, and a file saved a moment ago was not reached in the time a search has.
+        roots = [r for r in roots if os.path.realpath(r) != os.path.realpath(home)]
+        q, inside = _search_place(q, roots)
+        if inside:
+            roots = [inside]
+        roots = [r for r in roots if not any(r != o and r.startswith(o.rstrip("/") + "/") for o in roots)]
+        wide = not roots
         if wide:
             roots = list(self.cfg.place_roots or [home]) if self.cfg.place_search else []
         res = file_search.search(q, roots[:6], budget_ms=self.cfg.file_search_ms)
@@ -3492,18 +3498,38 @@ _WRITE_WORDS = re.compile(
 _FILE_WORD = re.compile(r"(?<![\w/.\-])([\w][\w\-]*(?:\.[\w\-]+)*\.([A-Za-z][A-Za-z0-9]{1,5}))(?![\w])")
 
 
-def _in_places(places: Dict[str, str], name: str) -> bool:
-    """Whether a file called `name` is in a folder this task has seen, or in a folder directly inside one."""
+def _in_places(places: Dict[str, str], name: str, text: str = "") -> bool:
+    """Whether a file called `name` is in a folder this task has seen, or in a folder directly inside one.
+    `name` is a word cut out of `text`, so a file whose name has spaces and ends in that word counts when
+    `text` has the whole name."""
+    low, end = (text or "").lower(), " " + name.lower()
+
+    def held(names):
+        return name in names or any(n.lower().endswith(end) and n.lower() in low for n in names)
     for d in panels.known_dirs(places)[:12]:
-        if os.path.exists(os.path.join(d, name)):
-            return True
         try:
-            subs = [n for n in os.listdir(d) if not n.startswith(".")][:60]
+            names = os.listdir(d)
         except OSError:
             continue
-        if any(os.path.exists(os.path.join(d, s, name)) for s in subs if os.path.isdir(os.path.join(d, s))):
+        if held(names):
             return True
+        for s in [n for n in names if not n.startswith(".")][:60]:
+            try:
+                if os.path.isdir(os.path.join(d, s)) and held(os.listdir(os.path.join(d, s))):
+                    return True
+            except OSError:
+                continue
     return False
+
+
+def _search_place(q: str, dirs: List[str]) -> Tuple[str, Optional[str]]:
+    """`report in Bench` as (`report`, the folder Bench) when Bench is one of `dirs`."""
+    m = re.match(r"^(.*\S)\s+in\s+(?:the\s+)?[\"\u201c']?([^\"\u201d']+?)[\"\u201d']?(?:\s+folder)?$", q, re.I)
+    if m:
+        for d in dirs:
+            if os.path.basename(d.rstrip("/")).lower() == m.group(2).strip().lower():
+                return m.group(1).strip(" \"'\u201c\u201d"), d
+    return q, None
 
 
 def _to_write(goal: str) -> List[str]:
@@ -3535,7 +3561,7 @@ def _done_doubt(summary, places, plan, steps, cycles, after):
     missing = []  # type: List[str]
     if panels.known_dirs(places):
         for name, ext in _FILE_WORD.findall(summary or ""):
-            if ext.lower() in _MADE_EXT and name not in missing and not _in_places(places, name):
+            if ext.lower() in _MADE_EXT and name not in missing and not _in_places(places, name, summary):
                 missing.append(name)
     if missing:
         return "missing", missing[:4]

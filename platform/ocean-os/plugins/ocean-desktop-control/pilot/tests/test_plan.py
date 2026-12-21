@@ -180,6 +180,42 @@ class DoubtedDone(unittest.TestCase):
         self.assertEqual(_done_doubt("Opened example.com on version 26.5.2 at 3.5s.", self.places, None, 3, 5, 8), (None, []))
         self.assertEqual(_done_doubt("Exported clip.m4a.", {}, None, 3, 5, 8), (None, []))
 
+    def test_a_file_whose_name_has_spaces_is_not_missing(self):
+        from pilot.loop import _done_doubt
+        said = "Trimmed it and exported Interview copy.m4a to the Bench folder."
+        self.assertEqual(_done_doubt(said, self.places, None, 3, 5, 8), ("missing", ["copy.m4a"]))
+        open(os.path.join(self.dir, "Bench", "interview copy.m4a"), "w").close()
+        self.assertEqual(_done_doubt(said, self.places, None, 3, 5, 8), (None, []))
+        # another file that only ends the same way does not stand in for it
+        self.assertEqual(_done_doubt("Exported talk copy.m4a.", self.places, None, 3, 5, 8), ("missing", ["copy.m4a"]))
+
+    def test_a_search_can_name_its_folder(self):
+        from pilot.loop import _search_place
+        dirs = ["/tmp/x/Bench", "/tmp/x/Notes"]
+        self.assertEqual(_search_place("interview copy.m4a in Bench", dirs), ("interview copy.m4a", "/tmp/x/Bench"))
+        self.assertEqual(_search_place('"quarter plan" in the "Notes" folder', dirs), ("quarter plan", "/tmp/x/Notes"))
+        self.assertEqual(_search_place("made in Italy", dirs), ("made in Italy", None))
+
+    def test_the_home_folder_does_not_take_the_place_of_the_folders_in_it(self):
+        from pilot.loop import Task
+        h = Harness(lambda body, idx, srv: chunks('done "ok"'))
+        self.addCleanup(h.close)
+        task = Task("find it", "text", "t1", 0.0)
+        task.places = {'folder "me"': os.path.expanduser("~"), 'folder "Bench"': os.path.join(self.dir, "Bench")}
+        seen = []
+        import pilot.loop as loop
+        real = loop.file_search.search
+        loop.file_search.search = lambda q, roots, **kw: (seen.append((q, list(roots))), real(q, roots, **kw))[1]
+        try:
+            cur = h.pilot._observe() if hasattr(h.pilot, "_observe") else None
+            cur = cur or type("O", (), {"window": None, "app": {}})()
+            cur.window = None
+            h.pilot._search_files(task, cur, {"query": "interview"})
+        finally:
+            loop.file_search.search = real
+        self.assertEqual(seen, [("interview", [os.path.join(self.dir, "Bench")])])
+        self.assertIn("interview.wav", task.notes[-1])
+
     def test_a_done_before_half_the_plan_was_run_is_doubted_and_a_plan_has_no_done_step(self):
         from pilot.loop import _done_doubt
         plan = ["%d. step" % i for i in range(1, 9)]

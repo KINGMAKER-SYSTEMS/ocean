@@ -490,3 +490,16 @@ No other work on the server, planner sees, one run each.
 - The side question's last sentence caused that answer and is gone; "change" is defined more exactly instead. Offline: both requests right, 31 of 32 over the table and twelve requests written afterwards. The copy step itself has still not been seen live.
 
 Hard tier after batch 46: 49 passes in 157 cold runs, across 19 of the 33 tasks. No Skydive baseline has been run.
+
+### Batch 47 (2026-12-21): the crop passes, and two wrong checks
+
+Two runs each, planner sees, nothing else rendering on the server: 3 of 4 passed.
+
+- `_copy_first` seen live: the side question answered "copy" in all four runs, File > Duplicate ran before the first change, and the original was untouched every time.
+- Crop: 3 of 4 (the red text was left at its default size, too small to count) and 4 of 4, its first pass. The right file was there after 51 s; the run went on exporting and checking until 116 s.
+- QuickTime trim: passed twice, 180 s and 100 s. Copying first costs it 10 to 20 s that this app does not need.
+- `_done_doubt` cut "interview copy.m4a" to "copy.m4a", called it missing and sent a finished task round again for 80 s. A file whose whole name is in the report now counts.
+- `search` looked through the whole home folder once home was one of the task's places, ran out of time and answered "0 files" about a file saved seconds before. Home no longer takes the place of the folders in it, and `search "x in Bench"` looks in Bench.
+- `_wrote`: when a goal gives words to write, a done that comes before they were typed or shown is sent back once with that fact.
+
+Hard tier after batch 47: 52 passes in 161 cold runs, across 20 of the 33 tasks. No Skydive baseline has been run.
