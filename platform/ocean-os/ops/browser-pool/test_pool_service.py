@@ -4,11 +4,15 @@
 (the directory name has a hyphen, so it is not an importable package).
 """
 
+import http.client
+import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -432,6 +436,305 @@ class DockerRuntimeContractTests(unittest.TestCase):
         self.answers[("info", "--format")] = ("", "Cannot connect to the Docker daemon", 1)
         with self.assertRaises(pool.RuntimeUnavailable):
             runtime.disk_free_gb()
+
+
+class PoolHTTPTests(PoolServiceTests):
+    """The lease API over a real loopback socket against the fake runtime."""
+
+    def setUp(self):
+        super().setUp()
+        self.server = pool.PoolHTTPServer(("127.0.0.1", 0), self.pool, log_requests=False)
+        thread = threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.conn = self.connect()
+
+    def connect(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=5)
+        self.addCleanup(conn.close)
+        return conn
+
+    def call(self, method, path, body=None, token=TOKEN, conn=None, headers=None):
+        conn = conn or self.conn
+        headers = dict(headers or {})
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+        if body is not None and not isinstance(body, bytes):
+            body = json.dumps(body).encode("utf-8")
+        conn.request(method, path, body=body, headers=headers)
+        response = conn.getresponse()
+        raw = response.read()
+        return response, json.loads(raw) if raw else None
+
+    def test_every_endpoint_rejects_missing_or_wrong_token(self):
+        self.pool.acquire("alpha")
+        endpoints = [
+            ("GET", "/health", None),
+            ("POST", "/sessions", {"session_id": "beta"}),
+            ("DELETE", "/sessions/alpha", None),
+            ("POST", "/sessions/alpha/renew", None),
+            ("GET", "/nowhere", None),
+        ]
+        for method, path, body in endpoints:
+            for headers in ({}, {"Authorization": "Bearer wrong-token-0123456789"}, {"Authorization": f"Basic {TOKEN}"}):
+                with self.subTest(method=method, path=path, headers=headers):
+                    response, reply = self.call(method, path, body, token=None, headers=headers)
+                    self.assertEqual(response.status, 401)
+                    self.assertEqual(reply["error"], "unauthorized")
+                    self.assertEqual(response.getheader("WWW-Authenticate"), "Bearer")
+        self.assertEqual([s for s, _, _ in self.runtime.created], ["alpha"])
+        self.assertEqual(self.runtime.removed, [])
+        self.assertIsNotNone(self.pool.lease("alpha"))
+
+    def test_lease_lifecycle(self):
+        response, reply = self.call("POST", "/sessions", {"session_id": "alpha", "headful": True})
+        self.assertEqual(response.status, 201)
+        self.assertEqual(reply, {
+            "cdp_ws_url": "ws://127.0.0.1:40001",
+            "vnc_url": "http://127.0.0.1:50001/vnc.html",
+            "expires_at": pool.format_utc(NOW + pool.DEFAULT_TTL_SECONDS),
+        })
+        self.assertEqual(self.runtime.created, [("alpha", True, None)])
+        self.now += 100
+        response, reply = self.call("POST", "/sessions/alpha/renew")
+        self.assertEqual((response.status, reply["expires_at"]), (200, pool.format_utc(NOW + 100 + pool.DEFAULT_TTL_SECONDS)))
+        response, reply = self.call("GET", "/health")
+        self.assertEqual((response.status, reply), (200, self.pool.health()))
+        self.assertEqual(reply["sessions"], 1)
+        response, reply = self.call("DELETE", "/sessions/alpha")
+        self.assertEqual((response.status, reply["status"]), (200, "released"))
+        self.assertEqual(self.runtime.removed, ["alpha"])
+        response, reply = self.call("DELETE", "/sessions/alpha")
+        self.assertEqual((response.status, reply["error"]), (404, "not_found"))
+        response, _ = self.call("POST", "/sessions/alpha/renew")
+        self.assertEqual(response.status, 404)
+
+    def test_seed_profile_and_advertise_host(self):
+        self.server.advertise_host = "::1"
+        seed = str(self.seed_root / "default")
+        response, reply = self.call("POST", "/sessions", {"session_id": "alpha", "seed_profile": seed})
+        self.assertEqual(response.status, 201)
+        self.assertEqual(reply["cdp_ws_url"], "ws://[::1]:40001")
+        self.assertEqual(self.runtime.created, [("alpha", False, seed)])
+
+    def test_bad_requests_never_reach_the_runtime(self):
+        bad = [
+            ("POST", "/sessions", b"{not json"),
+            ("POST", "/sessions", b"\xff\xfe"),
+            ("POST", "/sessions", b""),
+            ("POST", "/sessions", b"[]"),
+            ("POST", "/sessions", {}),
+            ("POST", "/sessions", {"session_id": "a/b"}),
+            ("POST", "/sessions", {"session_id": "x" * 65}),
+            ("POST", "/sessions", {"session_id": 7}),
+            ("POST", "/sessions", {"session_id": "alpha", "headful": "yes"}),
+            ("POST", "/sessions", {"session_id": "alpha", "seed_profile": 7}),
+            ("DELETE", "/sessions/-lead", None),
+            ("DELETE", "/sessions/bad%20id", None),
+            ("POST", "/sessions/a.b%2F..%2Fx/renew", None),
+        ]
+        for method, path, body in bad:
+            with self.subTest(method=method, path=path, body=body):
+                response, reply = self.call(method, path, body)
+                self.assertEqual(response.status, 400)
+                self.assertIn(reply["error"], {"invalid_json", "invalid_session", "invalid_headful", "invalid_seed"})
+        self.assertEqual(self.runtime.created, [])
+        self.assertEqual(self.pool.leases(), [])
+
+    def test_pool_error_status_passes_through(self):
+        self.runtime.free_gb = 1.0
+        response, reply = self.call("POST", "/sessions", {"session_id": "alpha"})
+        self.assertEqual((response.status, reply["error"]), (507, "low_disk"))
+        self.runtime.free_gb = 100.0
+        self.assertEqual(self.call("POST", "/sessions", {"session_id": "alpha"})[0].status, 201)
+        response, reply = self.call("POST", "/sessions", {"session_id": "alpha"})
+        self.assertEqual((response.status, reply["error"]), (409, "session_exists"))
+        self.assertEqual(self.call("POST", "/sessions", {"session_id": "beta"})[0].status, 201)
+        response, reply = self.call("POST", "/sessions", {"session_id": "gamma"})
+        self.assertEqual((response.status, reply["error"]), (429, "capacity_reached"))
+        self.pool.release("beta")
+        response, reply = self.call("POST", "/sessions", {"session_id": "gamma", "seed_profile": str(self.root / "outside")})
+        self.assertEqual((response.status, reply["error"]), (403, "seed_outside_root"))
+        self.runtime.fail_create = True
+        response, reply = self.call("POST", "/sessions", {"session_id": "gamma"})
+        self.assertEqual((response.status, reply["error"]), (503, "runtime_unavailable"))
+
+    def test_unknown_paths_are_404_and_wrong_methods_405(self):
+        for method, path in (("GET", "/"), ("GET", "/healthz"), ("GET", "/health/x"), ("POST", "/sessions/a/b"),
+                             ("GET", "/sessions/a/renew/x")):
+            with self.subTest(method=method, path=path):
+                response, reply = self.call(method, path)
+                self.assertEqual((response.status, reply["error"]), (404, "not_found"))
+        for method, path, allowed in (("POST", "/health", "GET"), ("GET", "/sessions", "POST"),
+                                      ("PUT", "/sessions/alpha", "DELETE"), ("GET", "/sessions/alpha/renew", "POST"),
+                                      ("PATCH", "/health", "GET"), ("OPTIONS", "/sessions", "POST")):
+            with self.subTest(method=method, path=path):
+                response, reply = self.call(method, path)
+                self.assertEqual((response.status, reply["error"]), (405, "method_not_allowed"))
+                self.assertEqual(response.getheader("Allow"), allowed)
+        response, reply = self.call("HEAD", "/health")
+        self.assertEqual((response.status, reply), (405, None))
+        self.assertEqual(self.runtime.created, [])
+
+    def test_query_string_is_ignored(self):
+        self.assertEqual(self.call("GET", "/health?verbose=1")[0].status, 200)
+
+    def test_keep_alive_stays_in_sync_across_requests(self):
+        self.call("GET", "/health")
+        sock = self.conn.sock
+        self.assertIsNotNone(sock)
+        sequence = [
+            ("POST", "/sessions", {"session_id": "alpha", "padding": "x" * 4096}, TOKEN, 201),
+            ("POST", "/sessions", {"session_id": "beta"}, "wrong-token-0123456789", 401),
+            ("POST", "/sessions", b"{broken", TOKEN, 400),
+            ("PUT", "/sessions/alpha", b"ignored body", TOKEN, 405),
+            ("POST", "/elsewhere", {"x": 1}, TOKEN, 404),
+            ("HEAD", "/health", None, TOKEN, 405),
+            ("POST", "/sessions/alpha/renew", None, TOKEN, 200),
+            ("DELETE", "/sessions/alpha", None, TOKEN, 200),
+            ("GET", "/health", None, TOKEN, 200),
+        ]
+        for method, path, body, token, status in sequence:
+            with self.subTest(method=method, path=path):
+                response, _ = self.call(method, path, body, token=token)
+                self.assertEqual(response.status, status)
+                self.assertIs(self.conn.sock, sock, "the server closed a keep-alive connection")
+
+    def test_oversize_body_is_413_and_closes(self):
+        self.conn.putrequest("POST", "/sessions")
+        self.conn.putheader("Authorization", f"Bearer {TOKEN}")
+        self.conn.putheader("Content-Length", str(pool.MAX_BODY_BYTES + 1))
+        self.conn.endheaders()
+        response = self.conn.getresponse()
+        reply = json.loads(response.read())
+        self.assertEqual((response.status, reply["error"]), (413, "body_too_large"))
+        self.assertEqual(response.getheader("Connection"), "close")
+        self.assertEqual(self.runtime.created, [])
+        self.assertEqual(self.call("GET", "/health", conn=self.connect())[0].status, 200)
+
+    def test_body_at_the_limit_is_read(self):
+        body = json.dumps({"session_id": "alpha", "pad": ""}).encode("utf-8")
+        body = body[:-2] + b"x" * (pool.MAX_BODY_BYTES - len(body)) + b'"}'
+        self.assertEqual(len(body), pool.MAX_BODY_BYTES)
+        self.assertEqual(self.call("POST", "/sessions", body)[0].status, 201)
+
+    def test_unframed_bodies_are_400_and_close(self):
+        for headers in ([("Content-Length", "abc")], [("Content-Length", "-1")], [("Content-Length", "\u00b2")],
+                        [("Content-Length", "2"), ("Content-Length", "3")], [("Transfer-Encoding", "chunked")]):
+            with self.subTest(headers=headers):
+                conn = self.connect()
+                conn.putrequest("POST", "/sessions", skip_accept_encoding=True)
+                conn.putheader("Authorization", f"Bearer {TOKEN}")
+                for name, value in headers:
+                    conn.putheader(name, value.encode("latin-1"))
+                conn.endheaders()
+                response = conn.getresponse()
+                response.read()
+                self.assertEqual(response.status, 400)
+                self.assertEqual(response.getheader("Connection"), "close")
+        self.assertEqual(self.runtime.created, [])
+
+
+class EntryPointTests(PoolServiceTests):
+    def test_advertise_host_defaults_to_loopback_for_wildcard_binds(self):
+        server = pool.PoolHTTPServer(("0.0.0.0", 0), self.pool, log_requests=False)
+        self.addCleanup(server.server_close)
+        self.assertEqual(server.advertise_host, "127.0.0.1")
+        server = pool.PoolHTTPServer(("127.0.0.1", 0), self.pool, "pool.internal", log_requests=False)
+        self.addCleanup(server.server_close)
+        self.assertEqual(server.advertise_host, "pool.internal")
+
+    def test_sweep_expires_idle_leases_and_survives_failures(self):
+        calls = []
+        stop = threading.Event()
+
+        class Service:
+            def expire_idle(self):
+                calls.append(1)
+                if len(calls) == 1:
+                    raise pool.RuntimeUnavailable()
+                if len(calls) == 3:
+                    stop.set()
+                return 0
+
+        with patch.object(pool, "_log"):
+            pool._sweep(Service(), stop, 0.001)
+        self.assertEqual(len(calls), 3)
+
+    def test_serve_drains_the_pool_on_sigint(self):
+        self.pool.acquire("alpha")
+        server = pool.PoolHTTPServer(("127.0.0.1", 0), self.pool, log_requests=False)
+        before = signal.getsignal(signal.SIGINT)
+
+        def interrupt():
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
+            conn.request("GET", "/health", headers={"Authorization": f"Bearer {TOKEN}"})
+            conn.getresponse().read()
+            conn.close()
+            os.kill(os.getpid(), signal.SIGINT)
+
+        threading.Thread(target=interrupt, daemon=True).start()
+        with patch.object(pool, "_log"):
+            self.assertEqual(pool.serve(server, sweep_seconds=3600), 0)
+        self.assertEqual(self.runtime.removed, ["alpha"])
+        self.assertEqual(self.pool.health()["status"], "draining")
+        self.assertIs(signal.getsignal(signal.SIGINT), before)
+
+    def run_main(self, argv, env=None):
+        captured = {}
+
+        def fake_serve(server, sweep_seconds=60):
+            captured["server"] = server
+            server.server_close()
+            return 0
+
+        environ = {"OCEAN_BROWSER_POOL_TOKEN": TOKEN, "OCEAN_BROWSER_POOL_SEED_ROOT": str(self.seed_root)}
+        environ.update(env or {})
+        with patch.dict(os.environ, environ, clear=True), \
+                patch.object(pool, "DockerRuntime", return_value=self.runtime) as runtime_cls, \
+                patch.object(pool, "serve", side_effect=fake_serve), patch.object(pool, "_log"):
+            status = pool.main(argv)
+        return status, captured.get("server"), runtime_cls
+
+    def test_main_binds_reconciles_and_serves(self):
+        orphan = pool.Container("orphan", "cid-orphan", 40000, 50000)
+        servers, bound = [], []
+        real_init = pool.PoolHTTPServer.__init__
+
+        def track(server, *args, **kwargs):
+            real_init(server, *args, **kwargs)
+            servers.append(server)
+
+        def list_containers():
+            bound.append([s.socket.fileno() >= 0 for s in servers])
+            return [orphan]
+
+        with patch.object(self.runtime, "list_containers", side_effect=list_containers), \
+                patch.object(pool.PoolHTTPServer, "__init__", track):
+            status, server, runtime_cls = self.run_main(
+                ["--port", "0", "--docker", "docker --context colima", "--max-sessions", "3", "--image", "img:1"],
+                {"AGENTSWORLD_JOB": "job-7", "OCEAN_BROWSER_POOL_ADVERTISE_HOST": "pool.lan"},
+            )
+        self.assertEqual(status, 0)
+        self.assertEqual(bound, [[True]], "the socket must be bound before Docker is touched")
+        self.assertEqual(self.runtime.removed, ["orphan"])
+        runtime_cls.assert_called_once_with(["docker", "--context", "colima"], image="img:1", job="job-7")
+        self.assertEqual((server.service.max_sessions, server.advertise_host), (3, "pool.lan"))
+        self.assertEqual(server.server_address[0], "127.0.0.1")
+
+    def test_main_exits_1_when_the_runtime_is_unreachable(self):
+        with patch.object(self.runtime, "list_containers", side_effect=pool.RuntimeUnavailable()):
+            status, server, _ = self.run_main(["--port", "0"])
+        self.assertEqual((status, server), (1, None))
+
+    def test_main_requires_a_valid_token(self):
+        for env in ({"OCEAN_BROWSER_POOL_TOKEN": ""}, {"OCEAN_BROWSER_POOL_TOKEN": "short"}):
+            with self.subTest(env=env), patch("sys.stderr"), self.assertRaises(SystemExit) as caught:
+                self.run_main(["--port", "0"], env)
+            self.assertEqual(caught.exception.code, 2)
+        self.assertEqual(self.runtime.created, [])
 
 
 if __name__ == "__main__":
