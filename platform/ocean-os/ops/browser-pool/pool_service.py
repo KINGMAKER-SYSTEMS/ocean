@@ -98,6 +98,7 @@ for target in sys.argv[1:]:
     print(target, flush=True)
 """ % PROBE_CONNECT_SECONDS
 DEFAULT_READY_SECONDS = 90.0
+EXEC_HOST_GRACE_SECONDS = 5.0  # host-side kill of a `docker exec` this long after its in-box timeout
 
 # HTTP layer defaults.
 DEFAULT_HOST = "127.0.0.1"
@@ -165,6 +166,8 @@ class Lease:
     # a view-only link never carries the key to the unauthenticated CDP.
     cdp_cap: str = field(default="", repr=False)
     vnc_cap: str = field(default="", repr=False)
+    # Held while one desktop or phone action runs, so two actions never interleave on one box.
+    actions: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
 
 def volume_for(session_id):
@@ -479,6 +482,53 @@ class DockerRuntime:
             "sh", "-c", 'umask 077 && cat > "$1.part" && mv "$1.part" "$1"', "sh", VNC_SECRETS_PATH,
             input=vnc_passfile(*vnc_passwords),
         )
+
+    def exec_args(self, container_id, argv, timeout_seconds):
+        """Exact ``docker`` arguments that run ``argv`` inside a box, bounded by coreutils ``timeout``."""
+        return ["exec", container_id, "timeout", "--kill-after=2", str(max(1, int(timeout_seconds))), *argv]
+
+    def exec_box(self, container_id, argv, timeout_seconds, max_output_bytes):
+        """Run ``argv`` inside a running box and return its stdout as bytes.
+
+        ``argv`` is passed to ``docker exec`` as a list: no shell parses it.
+        Bounded twice: ``timeout`` inside the box kills the command, and a
+        host-side timer kills ``docker exec`` a little later in case the
+        engine itself hangs. stdout is read up to the cap plus one byte;
+        anything larger is killed and refused, never buffered whole. stderr
+        is discarded, so no box text reaches an error message.
+        """
+        command = [*self.command, *self.exec_args(container_id, argv, timeout_seconds)]
+        try:
+            proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL)
+        except (OSError, ValueError) as exc:
+            raise RuntimeUnavailable("docker exec could not run") from exc
+        timed_out = threading.Event()
+
+        def expire():
+            timed_out.set()
+            proc.kill()
+
+        timer = threading.Timer(timeout_seconds + EXEC_HOST_GRACE_SECONDS, expire)
+        timer.start()
+        try:
+            data = proc.stdout.read(max_output_bytes + 1)
+            if len(data) > max_output_bytes:
+                proc.kill()
+                raise PoolError(502, "output_too_large", f"action output exceeded {max_output_bytes} bytes")
+            returncode = proc.wait()
+        finally:
+            timer.cancel()
+            proc.stdout.close()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        # coreutils timeout exits 124 (TERM) or 137 (KILL) when the in-box limit fires.
+        if timed_out.is_set() or returncode in (124, 137):
+            raise PoolError(504, "action_timeout", "the action timed out")
+        if returncode != 0:
+            raise PoolError(502, "action_failed", f"the action exited {returncode}")
+        return data
 
     def _get_json(self, url):
         """GET ``url`` without any environment proxy and decode the JSON body."""
@@ -903,6 +953,52 @@ class PoolService:
             pass  # what failed is an orphan now: reconcile below retries it and raises if it stays
         return len(leases) + self.reconcile()
 
+    # Actions ----------------------------------------------------------------
+
+    def action_lease(self, session_id):
+        """The session's launched, unexpired lease, for running an action in its box.
+
+        Refuses exactly like ``acquire`` while the pool is draining or the
+        isolation check is failing: a box that may reach the pool host is not
+        driven any further.
+        """
+        require_session_id(session_id)
+        with self._lock:
+            if self._draining:
+                raise PoolError(503, "draining", "pool is draining")
+            if self._isolation is not None and not self._isolation["ok"]:
+                raise PoolError(503, "isolation_failed", self._isolation["detail"])
+            lease = self._leases.get(session_id)
+            if lease is None or lease.container is None or lease.expires_at <= self._clock():
+                raise PoolError(404, "not_found", "no live lease for session")
+            return lease
+
+    def desktop_action(self, session_id, action, params=None):
+        """Run one allow-listed desktop action in the session's box (see ``desktop_actions``).
+
+        Returns None, a small JSON-ready value, or PNG bytes for a
+        screenshot. One action runs at a time per box.
+        """
+        _alias_module()
+        import desktop_actions
+
+        lease = self.action_lease(session_id)
+        container_id = lease.container.container_id
+
+        def execute(argv, timeout_seconds, max_output_bytes):
+            if lease.ended:
+                raise PoolError(404, "not_found", "the lease ended while the action ran")
+            try:
+                return self._runtime.exec_box(container_id, argv, timeout_seconds, max_output_bytes)
+            except PoolError:
+                raise
+            except Exception as exc:
+                raise RuntimeUnavailable("the action could not run") from exc
+
+        desktop_actions.build_plan(action, params)  # refuse a bad request before waiting for the box
+        with lease.actions:
+            return desktop_actions.perform(execute, action, params)
+
     # Isolation (B1) -----------------------------------------------------------
 
     def configure_isolation(self, targets):
@@ -1205,6 +1301,22 @@ class PoolHandler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(payload)
 
+    def send_png(self, payload):
+        """Write one PNG response."""
+        self.send_response(200)
+        self.send_header("Content-Type", "image/png")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def send_action_result(self, result):
+        """An action's answer: PNG bytes as ``image/png``, anything else as ``{"result": ...}``."""
+        if isinstance(result, (bytes, bytearray)):
+            self.send_png(bytes(result))
+        else:
+            self.send_json(200, {"result": result})
+
     def send_error_json(self, status, code, message, close=False, headers=()):
         self.send_json(status, {"error": code, "message": message}, close=close, headers=headers)
 
@@ -1273,6 +1385,10 @@ class PoolHandler(BaseHTTPRequestHandler):
                 self.allow(method, "POST")
                 lease = service.renew(require_session_id(parts[1]))
                 self.send_json(200, service.session_document(lease, self.server.advertise_host))
+            elif len(parts) == 3 and parts[0] == "sessions" and parts[2] == "desktop":
+                self.allow(method, "POST")
+                action, params = self.action_request(body)
+                self.send_action_result(service.desktop_action(require_session_id(parts[1]), action, params))
             else:
                 raise PoolError(404, "not_found", "no such endpoint")
         except PoolError as exc:
@@ -1291,13 +1407,23 @@ class PoolHandler(BaseHTTPRequestHandler):
         if method != allowed:
             raise MethodNotAllowed(allowed)
 
-    def create_session(self, service, body):
+    @staticmethod
+    def json_object(body):
         try:
             request = json.loads(body.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError) as exc:
+        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
             raise PoolError(400, "invalid_json", "body must be a JSON object") from exc
         if not isinstance(request, dict):
             raise PoolError(400, "invalid_json", "body must be a JSON object")
+        return request
+
+    def action_request(self, body):
+        """Split an action body ``{"action": name, ...parameters}`` into (name, parameters)."""
+        request = self.json_object(body)
+        return request.pop("action", None), request
+
+    def create_session(self, service, body):
+        request = self.json_object(body)
         session_id = require_session_id(request.get("session_id"))
         headful = request.get("headful", False)
         if not isinstance(headful, bool):
@@ -1337,6 +1463,16 @@ class PoolHTTPServer(CappedConnections, ThreadingHTTPServer):
 
 def _log(message):
     print(f"ocean-browser-pool: {message}", file=sys.stderr, flush=True)
+
+
+def _alias_module():
+    """Make ``import pool_service`` name this module even when it runs as a script.
+
+    The sibling modules (gateway, desktop_actions, the phone pool) import it by
+    name; without this a script run would load a second copy with its own
+    ``PoolError`` class, and refusals raised there would not be caught here.
+    """
+    sys.modules.setdefault("pool_service", sys.modules[__name__])
 
 
 def _sweep(service, stop, interval):
@@ -1499,8 +1635,7 @@ def main(argv=None):
     gateway = None
     if not args.no_gateway:
         gateway_host = args.gateway_host or server.advertise_host
-        # gateway.py imports this module by name; when run as a script make that the same module.
-        sys.modules.setdefault("pool_service", sys.modules[__name__])
+        _alias_module()  # gateway.py imports this module by name
         from gateway import start_gateway
         try:
             gateway = start_gateway(service, require_advertise_host(gateway_host), args.gateway_port)
