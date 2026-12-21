@@ -292,6 +292,28 @@ final class Capturer {
         return url
     }
 
+    /// The same picture with everything outside `keep` (global points) painted flat grey,
+    /// so a place in it is still the same place on the screen.
+    static func masked(_ img: CGImage, keep: CGRect, region: CGRect) -> CGImage? {
+        let w = img.width, h = img.height
+        guard region.width > 0, region.height > 0,
+              let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+        let full = CGRect(x: 0, y: 0, width: w, height: h)
+        ctx.setFillColor(red: 0.5, green: 0.5, blue: 0.5, alpha: 1)
+        ctx.fill(full)
+        let k = keep.intersection(region)
+        if !k.isNull, k.width > 0, k.height > 0 {
+            let sx = CGFloat(w) / region.width, sy = CGFloat(h) / region.height
+            // Core Graphics counts up from the bottom; screen points count down from the top.
+            ctx.clip(to: CGRect(x: (k.minX - region.minX) * sx, y: CGFloat(h) - (k.maxY - region.minY) * sy,
+                                width: k.width * sx, height: k.height * sy))
+            ctx.draw(img, in: full)
+        }
+        return ctx.makeImage()
+    }
+
     // MARK: methods
 
     func capture(_ p: Params) throws -> JSON {
@@ -308,12 +330,25 @@ final class Capturer {
         guard (0...1).contains(quality) else { throw badRequest("quality must be within 0..1") }
         let out = try p.oneOf("out", ["path", "b64"], default: "path") ?? "path"
         let cursor = try p.bool("cursor") ?? false
+        var keep: CGRect? = nil
+        if let r = try p.numbers("keep", count: 4) {
+            guard r[2] > 0, r[3] > 0 else { throw badRequest("keep width and height must be positive") }
+            keep = CGRect(x: r[0], y: r[1], width: r[2], height: r[3])
+        }
         let d = try pickDisplay(try p.int("display"), region: region)
         let shot = try shoot(display: d, region: region, maxWidth: maxWidth, cursor: cursor)
         let tShot = monoMs()
         let key = "\(d.id)|" + (region.map { "\($0.origin.x),\($0.origin.y),\($0.width),\($0.height)" } ?? "full")
         let ch = change(key: key, grid: LumaGrid(shot.image))
-        guard let data = Capturer.encode(shot.image, format: format, quality: quality) else {
+        var image = shot.image
+        if let k = keep {
+            // Never fall back to the whole picture: the caller asked for the rest to be left out.
+            guard let m = Capturer.masked(shot.image, keep: k, region: shot.regionPt) else {
+                throw WireError("internal", "could not paint out the rest of the picture")
+            }
+            image = m
+        }
+        guard let data = Capturer.encode(image, format: format, quality: quality) else {
             throw WireError("internal", "image encoding failed")
         }
         let w = shot.image.width, h = shot.image.height
@@ -333,6 +368,7 @@ final class Capturer {
             res["path"] = try Capturer.writePrivate(data, ext: format == "png" ? "png" : "jpg").path
         }
         if shot.fallback { res["fallback"] = "cgwindowlist" }
+        if keep != nil { res["kept"] = true }
         res["ms"] = ["capture": round1(tShot - t0), "total": round1(monoMs() - t0)]
         return res
     }

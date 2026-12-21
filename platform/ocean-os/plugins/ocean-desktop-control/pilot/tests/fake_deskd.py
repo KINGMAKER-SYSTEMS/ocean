@@ -658,8 +658,11 @@ def handle(method, p):
         if reg:     # a part of the screen: the picture is that part, and says where it came from
             return {"b64": "ZmFrZQ==", "w": reg[2], "h": reg[3], "origin": [reg[0], reg[1]], "scale_x": 1.0,
                     "scale_y": 1.0, "ts": time.time(), "change": change}
-        return {"b64": "ZmFrZQ==", "w": 1000, "h": 800, "origin": [0, 0], "scale_x": 1.0,
-                "scale_y": 1.0, "ts": time.time(), "change": change}
+        res = {"b64": "ZmFrZQ==", "w": 1000, "h": 800, "origin": [0, 0], "scale_x": 1.0,
+               "scale_y": 1.0, "ts": time.time(), "change": change}
+        if p.get("keep") and getattr(D, "knows_keep", True):
+            res["kept"] = True
+        return res
     if method == "wait_settled":
         return {"settled": True, "waited_ms": 0}
     if method in ("watch", "unwatch", "listen.start", "listen.stop", "listen.inject",
@@ -740,6 +743,8 @@ def handle(method, p):
             D.window_at_pid = p["window_at_pid"]
         if "window_at_box" in p:
             D.window_at_box = p["window_at_box"]
+        if "knows_keep" in p:       # False: an older helper, which answers `capture {keep}` with the whole screen
+            D.knows_keep = bool(p["knows_keep"])
         if "size" in p:
             D.size.update(p["size"])
         if "slow_panel_ms" in p:

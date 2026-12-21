@@ -125,6 +125,12 @@ PLAN = ("Your plan for this goal. You wrote it at the start, with time to think:
 
 # A numbered step that is only "done": the planner copied such a line as a command after three steps,
 # with the plan's own words as its report. The "Done when:" line already says what the end is.
+# goes with the picture in the planner's own request (loop._planner_picture)
+PICTURE = ("The picture is the screen as it is now, with everything but the front window painted grey. A place in it, as "
+           "x y from 0 to 1000, is the same place in click and drag. Judge from the picture what is already done and what "
+           "is not, and send the command for the next part that is not. Send look only with words, for something too small "
+           "to make out.")
+
 _PLAN_DONE = re.compile(r"^\d+[.)]\s*(?:[^:]{1,40}:\s*)?done\b", re.I)
 
 

@@ -81,6 +81,10 @@ def cmd_serve(a) -> int:
     if sight_url and sight_model:
         cfg.sight_family = a.sight_family or os.environ.get("DESKTOP_PILOT_SIGHT_FAMILY") or "qwen"
         pilot.sight = ModelClient(sight_url, sight_model, api_key, 30.0, 45.0, 160)
+        # one model for both jobs: it can look at the picture while it decides
+        one = (planner.host, planner.port, planner.base_path, planner.model) == \
+            (pilot.sight.host, pilot.sight.port, pilot.sight.base_path, pilot.sight.model)
+        cfg.planner_sees = one and not a.no_planner_sees
     pilot.start()
     stt_cmd = a.stt_cmd or default_stt_cmd()
     glue = VoiceGlue(pilot, SttEngine(stt_cmd, serve=True) if stt_cmd else None)
@@ -220,6 +224,9 @@ def main(argv=None) -> int:
     s.add_argument("--sight-url", help="OpenAI-compatible endpoint of a local screen-pointing model, used "
                                        "only to find something the element list does not show")
     s.add_argument("--sight-model")
+    s.add_argument("--no-planner-sees", action="store_true",
+                   help="when the planner and the screen-pointing model are the same model, do not put the front "
+                        "window's picture in the planner's own request")
     s.add_argument("--sight-family", choices=("qwen", "holo2", "guiowl", "tars"))
     s.add_argument("--vision-model-url")
     s.add_argument("--vision-model")

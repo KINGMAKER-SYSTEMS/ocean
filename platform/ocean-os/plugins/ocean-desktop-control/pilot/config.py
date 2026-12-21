@@ -51,6 +51,7 @@ class Config:
     tars_min_image_tokens: int = 1024   # the serving build's image size clamp, in 28x28 patches
     tars_max_image_tokens: int = 2048
     tars_reply_tokens: int = 160
+    planner_sees: bool = False          # the planner reads pictures itself: while a picture is worked on, it goes into its own request
     # loop
     mode: str = "auto"                  # ax | vision | auto
     max_candidates: int = 120

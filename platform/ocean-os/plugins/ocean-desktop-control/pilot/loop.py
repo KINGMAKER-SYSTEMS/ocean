@@ -204,6 +204,9 @@ class Task(object):
         self.look_shot = None      # type: Optional[Tuple[str, str, Any]]  # the picture as last seen: (jpeg, digest, app pid)
         self.look_steps = 0        # steps taken when it was seen
         self.pic_watch = 0         # planner turns left in which a step's effect on that picture is checked
+        self.pic_moved = None      # type: Optional[bool]  # that picture is not as it was a turn ago (None: not compared)
+        self.pic_sent = False      # the planner's last request had the front window's picture in it
+        self.last_chance = False   # one reasoned turn was given instead of asking the person (reset by a step that runs)
         self.pic_diffs = 0         # before-and-after questions put to the screen model in this task
         self.menu_state = None     # type: Optional[Dict[str, Any]]  # the front app's menus as last read (menus.state)
         self.outline = None        # type: Optional[List[str]]   # the plan thought through before the first step
@@ -1377,7 +1380,7 @@ class Pilot(object):
                 time.sleep(0.5)
                 break
             except ModelError as e:
-                if ob.image_b64 and client is self.planner and not self._planner_no_images and \
+                if (ob.image_b64 or task.pic_sent) and client is self.planner and not self._planner_no_images and \
                         "HTTP 4" in str(e):
                     self._planner_no_images = True
                     task.notes.append("(screenshot unavailable to this model)")
@@ -1402,8 +1405,13 @@ class Pilot(object):
                 task.said.append(s1)
                 del task.said[:-SAID_KEPT]
         if task.invalid >= 3 and not end:
-            self._ask(task, "I could not work out the next step. What should I do?")
-            end = True
+            if task.think_next and not task.last_chance:
+                # it was just given a turn to reason in: let it have that before the person is asked
+                task.last_chance = True
+                task.invalid = 2
+            else:
+                self._ask(task, "I could not work out the next step. What should I do?")
+                end = True
         task.cycles += 1
         task.prev_signature = ob.signature
         wall = (time.monotonic() - t_cycle) * 1000
@@ -1452,7 +1460,10 @@ class Pilot(object):
         listed = bool(prev_items) and (prev_items.get("app") != items_now.get("app") or
                                        prev_items.get("window") != items_now.get("window") or
                                        set(prev_items.get("names") or {}) != set(items_now.get("names") or {}))
+        task.pic_moved = None
         self._picture_since(task, ob, listed)
+        pic = self._planner_picture(task, ob)
+        task.pic_sent = pic is not None
         if task.pic_watch > 0:
             task.pic_watch -= 1
         self._looked_again(task)
@@ -1519,6 +1530,9 @@ class Pilot(object):
         if ob.image_b64 and (use_vision or not self._planner_no_images):
             content = [{"type": "text", "text": obs_text},
                        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + ob.image_b64}}]
+        elif pic is not None:
+            content = [{"type": "text", "text": obs_text + "\n" + prompts.PICTURE},
+                       {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + pic[0]}}]
         else:
             content = obs_text
         msgs = [{"role": "system", "content": prompts.SYSTEM},
@@ -1530,7 +1544,7 @@ class Pilot(object):
         msgs.append({"role": "user", "content": content})
         self.journal.write(task.id, "model_request", {"prefix": task.prefix_hash,
                                                       "observation": obs_text[:6000],
-                                                      "image": ob.image_hash,
+                                                      "image": ob.image_hash or (pic[1] if pic else None),
                                                       "model": client.model if client else None})
         return msgs, client
 
@@ -1812,6 +1826,34 @@ class Pilot(object):
         elif task.looked:
             task.looked = None
 
+    def _sees(self) -> bool:
+        """The planner reads pictures itself (one model does both jobs)."""
+        return self.cfg.planner_sees and self._can_look() and not self._planner_no_images
+
+    def _planner_picture(self, task: Task, ob: Observation) -> Optional[Tuple[str, str]]:
+        """The screen with only the front window on it, for the planner's own request, and a
+        digest of it; None when there is nothing to show. Only while a picture is being
+        worked on (a look opens it, a step that changes it keeps it open): most steps are
+        decided from the element list, and a picture makes a reply slower. The helper paints
+        the rest of the screen out, so the person's other windows are not sent and a place in
+        the picture is the place `click` and `drag` take."""
+        if not self._sees() or task.pic_watch <= 0 or ob.image_b64 or self.stopped:
+            return None
+        if task.look_shot is None or (ob.app or {}).get("pid") != task.look_shot[2]:
+            return None
+        wf = ob.window.get("frame") if isinstance(ob.window, dict) else None
+        if not (isinstance(wf, (list, tuple)) and len(wf) == 4 and wf[2] >= 80 and wf[3] >= 80):
+            return None
+        try:
+            cap = self.deskd.call("capture", {"max_width": self.cfg.capture_max_width, "format": "jpeg", "quality": 0.7,
+                                              "out": "b64", "keep": [round(float(v)) for v in wf]}) or {}
+        except (DeskdError, ValueError, OSError):
+            return None
+        # a helper that does not know `keep` answers with the whole screen: that is not sent
+        if not cap.get("b64") or cap.get("kept") is not True:
+            return None
+        return cap["b64"], hashlib.sha256(cap["b64"].encode()).hexdigest()[:12]
+
     def _window_shot(self, cur: Observation, max_width: Optional[int] = None) -> Tuple[str, Frame, str]:
         """The front window as a small jpeg for the screen model, where it is on the screen,
         and a digest of it. The window alone: less for the model to read, and nothing of the
@@ -1852,6 +1894,20 @@ class Pilot(object):
         except (DeskdError, ValueError, OSError):
             return
         said, err = "", None
+        if self._sees():
+            # it is about to see the picture itself: only whether it changed is worked out here
+            same = digest == shot[1]
+            task.pic_moved = not same
+            task.look_shot = (b64, digest, shot[2])
+            self.journal.write(task.id, "picture_diff", {"ms": round((time.monotonic() - t0) * 1000), "same": same,
+                                                         "said": None, "error": None, "skipped": "seen"})
+            if same and not listed:
+                task.notes.append("Seen in the front window: the picture is as it was at your last look. The steps "
+                                  "since then did not change it.")
+            elif not same:
+                task.pic_watch = LOOK_TURNS
+                task.looked, task.looked_ttl = None, 0
+            return
         if listed:
             task.look_shot = (b64, digest, shot[2])     # the new starting point, nothing asked
             self.journal.write(task.id, "picture_diff", {"ms": round((time.monotonic() - t0) * 1000), "same": None,
@@ -1879,6 +1935,7 @@ class Pilot(object):
                     if self._call is call:
                         self._call = prev
         same = digest == shot[1] or said.strip(" .").lower() == "nothing changed"
+        task.pic_moved = None if err else not same
         self.journal.write(task.id, "picture_diff", {"ms": round((time.monotonic() - t0) * 1000), "same": same,
                                                      "said": said or None, "error": err})
         task.look_shot = (b64, digest, shot[2])
@@ -1914,6 +1971,7 @@ class Pilot(object):
         call = ModelCall()
         prev = None
         boxes, answer, err, frame, digest, cached = [], "", None, None, "", None
+        shown = False
         inner, closer_ms = None, None   # what a close-up of the one thing found shows inside it, as screen points
         try:
             b64, frame, digest = self._window_shot(cur)
@@ -1922,7 +1980,9 @@ class Pilot(object):
             task.look_shot = (small[0], small[2], (cur.app or {}).get("pid"))
             task.look_steps, task.pic_watch = task.steps, LOOK_TURNS
             cached = task.look_cache.get((digest, kind, q.lower()))
-            if cached is not None:
+            if kind == "list" and self._sees():
+                shown = True        # the picture itself goes into the planner's next request: nothing to ask
+            elif cached is not None:
                 boxes, answer, inner = list(cached[0]), cached[1], cached[2]     # the same picture, the same question
             else:
                 with self._cv:
@@ -1971,7 +2031,8 @@ class Pilot(object):
                             closer_ms = round((time.monotonic() - t1) * 1000)
                     except (DeskdError, ModelError, ModelTimeout, ModelUnavailable, ValueError, OSError):
                         inner = None       # the look itself stands; the close-up can be tried again
-            task.look_cache[(digest, kind, q.lower())] = (list(boxes), answer, inner)
+            if not shown:
+                task.look_cache[(digest, kind, q.lower())] = (list(boxes), answer, inner)
         except ModelCancelled:
             return "abandon"
         except (DeskdError, ModelError, ModelTimeout, ModelUnavailable, ValueError, OSError) as e:
@@ -2009,7 +2070,9 @@ class Pilot(object):
             task.notes.append("%s could not be answered (%s). Work from the element list and the app's menus."
                               % (what, err))
             return None
-        if kind == "ask":
+        if shown:
+            note = "Looked at the front window: its picture is with this message."
+        elif kind == "ask":
             note = "Looked at the front window. %s -> %s" % (q, answer or "(no answer)")
         elif not places:
             note = ("Looked at the front window: %s." % ('"%s" was not seen in it' % q if q else
@@ -2621,6 +2684,7 @@ class Pilot(object):
                       ms=_ms(observe_ms, plan_ms, 0, 0, 0), via="key")
             return "stop"
         task.invalid = 0
+        task.last_chance = False
         if a.do == "open":
             there = _file_named(task.places, a.app or "")
             if there:
@@ -2801,11 +2865,12 @@ class Pilot(object):
                                   "still right." % desc)
                 return "stop"
         # no-progress detection
+        # Counted from one look to the next: a reply that asks for undo three times means three,
+        # and `ob` is the look from before all of them. A picture that did change (drawn on,
+        # cropped, undone) is progress the element list cannot show.
         key = a.key()
-        if key == task.last_key and ob.changed is False:
-            task.same += 1
-        elif batch == 0:
-            task.same = 0
+        if batch == 0:
+            task.same = task.same + 1 if key == task.last_key and ob.changed is False and not task.pic_moved else 0
         if task.same >= 2:
             self._ask(task, "I'm stuck: %s does not change anything. What should I do?" % desc)
             return "end"

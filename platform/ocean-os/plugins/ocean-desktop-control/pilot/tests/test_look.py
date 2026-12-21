@@ -2,6 +2,7 @@
 thing in it is, so a planner that reads only the element list can click or
 drag across a part of a picture."""
 import json
+import time
 import unittest
 
 from pilot import grounders, prompts
@@ -457,6 +458,99 @@ class EarlierSteps(unittest.TestCase):
         self.assertLess(text.index('search "Larkspur" -> 3 files'), text.index("Last actions:"))
         self.assertNotIn("Earlier in this task", ob.to_text(recent, show_apps=False))        # off unless asked for
         self.assertNotIn("Earlier in this task", ob.to_text(recent[-6:], show_apps=False, earlier=36))
+
+
+class PlannerSees(unittest.TestCase):
+    """One model plans and reads pictures: the front window's picture goes into its own request."""
+    def tearDown(self):
+        h = getattr(self, "h", None)
+        if h is not None:
+            h.close()
+
+    def _run(self, replies, sees=True, config=None, **kw):
+        from pilot.model import ModelClient
+        self.asked = asked = []          # requests of the screen model
+        self.plans = plans = []          # requests of the planner
+
+        def rule(body, idx, srv):
+            if body.get("model") == "screen-model":
+                asked.append(body)
+                return chunks('[{"bbox_2d": [250, 250, 750, 750], "label": "blue rectangle"}]')
+            plans.append(body)
+            return chunks(replies[min(len(plans), len(replies)) - 1])
+        self.h = h = Harness(rule, planner_sees=sees, **kw)
+        h.fake("_fake.front", {"app": "Files"})
+        if config:
+            h.fake("_fake.config", config)
+        h.pilot.cfg.sight_family = "qwen"
+        h.pilot.sight = ModelClient(h.pilot.planner.url, "screen-model", None, 10.0, 15.0, 96)
+        r = h.pilot.say(GOAL)
+        return h, h.wait_done(r["task_id"], timeout=20)
+
+    def test_a_look_puts_the_picture_in_the_next_request_and_asks_nobody(self):
+        h, done = self._run(["look", 'done "ok"'])
+        self.assertTrue(done["ok"], done)
+        self.assertEqual(self.asked, [])
+        self.assertFalse(has_image(self.plans[0]))          # nothing was looked at yet: the element list is enough
+        self.assertTrue(has_image(self.plans[1]))
+        self.assertIn(prompts.PICTURE, last_user_text(self.plans[1]))
+        self.assertIn("its picture is with this message", last_user_text(self.plans[1]))
+
+    def test_a_look_for_a_named_thing_still_gives_its_place(self):
+        h, done = self._run(['look "the blue panel"', 'done "ok"'])
+        self.assertEqual(len(self.asked), 1)
+        self.assertIn("blue rectangle:", last_user_text(self.plans[1]))
+        self.assertTrue(has_image(self.plans[1]))
+
+    def test_a_helper_that_cannot_leave_the_rest_out_sends_no_picture(self):
+        h, done = self._run(["look", 'done "ok"'], config={"knows_keep": False})
+        self.assertFalse(any(has_image(b) for b in self.plans))
+
+    def test_two_models_keep_the_look_as_it_was(self):
+        h, done = self._run(["look", 'done "ok"'], sees=False)
+        self.assertEqual(len(self.asked), 1)
+        self.assertFalse(any(has_image(b) for b in self.plans))
+
+
+class GivesUpLater(unittest.TestCase):
+    def tearDown(self):
+        h = getattr(self, "h", None)
+        if h is not None:
+            h.close()
+
+    def test_the_same_key_three_times_in_one_reply_is_three_presses(self):
+        n = []
+
+        def rule(body, idx, srv):
+            n.append(1)
+            return chunks("key cmd+z ; key cmd+z ; key cmd+z" if len(n) == 1 else 'done "ok"')
+        self.h = h = Harness(rule)
+        h.fake("_fake.front", {"app": "Files"})
+        r = h.pilot.say(GOAL)
+        done = h.wait_done(r["task_id"], timeout=15)
+        self.assertTrue(done["ok"], done)
+        self.assertEqual(len([e for e in h.input_log() if e["method"] == "key"]), 3, h.input_log())
+
+    def test_the_reasoned_turn_comes_before_the_question_to_the_person(self):
+        # the same look at the same picture, over and over: it is asked about once it had its turn to reason
+        n = []
+
+        def rule(body, idx, srv):
+            if has_image(body):
+                return chunks('[{"bbox_2d": [250, 250, 750, 750], "label": "blue rectangle"}]')
+            n.append(body.get("reasoning_effort"))
+            return chunks("look")
+        from pilot.model import ModelClient
+        self.h = h = Harness(rule)
+        h.fake("_fake.front", {"app": "Files"})
+        h.pilot.cfg.sight_family = "qwen"
+        h.pilot.sight = ModelClient(h.pilot.planner.url, "screen-model", None, 10.0, 15.0, 96)
+        h.pilot.say(GOAL)
+        end = time.monotonic() + 15
+        while time.monotonic() < end and not [e for e in h.events if e.get("event") == "caption"
+                                              and "could not work out" in (e.get("text") or "")]:
+            time.sleep(0.05)
+        self.assertEqual(len(n), 5, n)      # one look, three repeats, and the turn it was promised
 
 
 if __name__ == "__main__":

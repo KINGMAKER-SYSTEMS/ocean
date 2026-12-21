@@ -119,9 +119,12 @@ These hold no matter what a client asks. A client cannot switch them off.
 
 ### Seeing
 
-- `capture {display?, region?: [x,y,w,h], max_width?: int, format?: "jpeg"|"png",
-  quality?: 0..1, out?: "path"|"b64", cursor?: bool}` →
+- `capture {display?, region?: [x,y,w,h], keep?: [x,y,w,h], max_width?: int,
+  format?: "jpeg"|"png", quality?: 0..1, out?: "path"|"b64", cursor?: bool}` →
   `{path | b64, w, h, origin: [x,y], scale_x, scale_y, ts, change}`.
+  With `keep`, everything outside that rectangle (global points) is painted grey
+  and the answer has `kept: true`; the picture keeps its size, so places in it
+  are still places on the screen.
   The helper's own overlay windows are excluded from every capture. `change`
   is the fraction of an 32x18 luma grid that differs from the previous capture
   of the same display (0..1; 1 on the first capture). Files go under the
