@@ -72,6 +72,8 @@ class Config:
                                      # a list the planner was sorting on paper, and it wrote the same list again
     goto_panel_wait_ms: int = 1500     # how long goto waits for a Save or Open panel to appear
     menu_commands: bool = True         # `menu "File > Save"`, and the app's menu names in the planner's view
+    menu_changes: bool = True          # "What changed" also says what the app's menus show a step did (undo name, commands now available)
+    menu_changes_ms: int = 200         # the most that read may take; measured 10 to 180 ms on Finder, TextEdit and Preview
     name_wait_ms: int = 900            # how long a later command of a reply waits for the element it names to appear
     help_lookup: bool = False          # read this Mac's own help books for how an app does a task (helpbook.py)
     help_fetch: bool = False           # also fetch a topic's page from Apple's help site (only the book and topic id go out); off: the text already on this Mac

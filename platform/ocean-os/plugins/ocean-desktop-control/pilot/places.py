@@ -176,6 +176,13 @@ def resolve_place(name: str, places: Dict[str, str], here: Optional[str] = None,
     """(path, where it came from, other folders of that name). The source is
     "path", "place", "screen", "disk" or "" when nothing was found."""
     raw = (name or "").strip().strip("\"'")
+    if " = " in raw or " is at " in raw:
+        # a whole line copied from the places shown to the planner ("Mail = /path", "Mail is at /path")
+        label, _, tail = raw.partition(" = " if " = " in raw else " is at ")
+        tail = tail.strip().strip("\"'")
+        if tail.startswith(("/", "~")) and os.path.isdir(os.path.normpath(os.path.expanduser(tail))):
+            return os.path.normpath(os.path.expanduser(tail)), "path", []
+        raw = label.strip().strip("\"'") or raw
     if raw.startswith(("/", "~")):
         p = os.path.normpath(os.path.expanduser(raw))
         return (p, "path", []) if os.path.isdir(p) else (None, "", [])

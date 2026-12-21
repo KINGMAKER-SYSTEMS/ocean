@@ -131,3 +131,57 @@ def resolve(menus: List[Dict[str, Any]], path: List[str]) -> Dict[str, Any]:
 def top_titles(menus: List[Dict[str, Any]]) -> List[str]:
     """Menu names for the planner's view: not the Apple menu, not Help."""
     return [t for t in (m.get("title") or "" for m in menus) if t and t not in ("Apple", "Help")][:14]
+
+
+MANY_FLIPS = 10    # more commands than this changing at once is a panel or another window coming in front
+
+
+def state(listing: Dict[str, Any]) -> Dict[str, Any]:
+    """What an app's closed menus say right now, kept so the next read can
+    say what a step did: which commands can be chosen, and the undo and redo
+    commands, found by their shortcuts so in any language. An app names its
+    undo command after the last change made ("Undo Crop", "Undo Typing").
+    The Apple menu and the app's own menu (About, Hide, Quit) are left out."""
+    menus = [m for m in (listing.get("menus") or []) if isinstance(m, dict)]
+    on = {}  # type: Dict[str, bool]
+    undo = redo = None
+    for path, it in _leaves(menus[2:]):
+        if it.get("alternate") or not path[-1]:
+            continue
+        pair = (path[-1], bool(it.get("enabled")))
+        if it.get("shortcut") == "cmd+z" and undo is None:
+            undo = pair
+        elif it.get("shortcut") == "cmd+shift+z" and redo is None:
+            redo = pair
+        else:
+            on[" > ".join(path)] = pair[1]
+    return {"on": on, "undo": undo, "redo": redo, "cut": bool(listing.get("truncated"))}
+
+
+def state_changes(prev: Optional[Dict[str, Any]], cur: Optional[Dict[str, Any]], limit: int = 6) -> List[str]:
+    """Plain lines on what differs between two reads of one app's menus: a
+    new name on the undo command, and commands that became available or
+    stopped being so. Only commands present in both reads are compared, so a
+    read that was cut short, or a menu that lists documents, adds nothing."""
+    if not prev or not cur:
+        return []
+    po, co = prev.get("on") or {}, cur.get("on") or {}
+    gained = sorted(p for p, v in co.items() if v and po.get(p) is False)
+    lost = sorted(p for p, v in co.items() if not v and po.get(p) is True)
+    quiet = len(gained) + len(lost) <= MANY_FLIPS
+    out = []
+    pu, cu = prev.get("undo"), cur.get("undo")
+    if pu and cu and tuple(pu) != tuple(cu):
+        if cu[1] and cu[0] != pu[0]:
+            out.append('The undo command now reads "%s" (it read "%s").' % (cu[0], pu[0]))
+        elif cu[1] and not pu[1]:
+            out.append('The undo command "%s" can be chosen now (it could not before).' % cu[0])
+        elif pu[1] and not cu[1] and quiet:
+            out.append("The undo command can no longer be chosen: nothing is left to undo here.")
+    if quiet:
+        for lead, xs in (("Menu commands you can choose now that you could not before", gained),
+                         ("Menu commands that can no longer be chosen", lost)):
+            if xs:
+                more = len(xs) - limit
+                out.append("%s: %s%s." % (lead, ", ".join(xs[:limit]), " and %d more" % more if more > 0 else ""))
+    return out

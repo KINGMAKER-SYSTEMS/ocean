@@ -32,7 +32,7 @@ from .deskd_client import (BadRequest, DeskdError, DeskdGone, DeskdTimeout, NotF
 from .instant import installed_apps, instant_command
 from .journal import Journal
 from .model import ModelCall, ModelCancelled, ModelClient, ModelError, ModelTimeout, ModelUnavailable
-from .observe import (DIALOG_SUBROLES, READABLE_ROLES, ROW_ROLES, Candidate, Frame, Observation, changes_between, find_named, items_of,
+from .observe import (DIALOG_SUBROLES, READABLE_ROLES, ROW_ROLES, Candidate, Frame, Observation, NOTHING_CHANGED, changes_between, find_named, items_of,
                       match_candidate, observe, short_role,
                       one_line, same_element)
 from .places import FILE_PANEL_BUTTONS, PlaceIndex, file_panel, resolve_place
@@ -189,6 +189,7 @@ class Task(object):
         self.look_steps = 0        # steps taken when it was seen
         self.pic_watch = 0         # planner turns left in which a step's effect on that picture is checked
         self.pic_diffs = 0         # before-and-after questions put to the screen model in this task
+        self.menu_state = None     # type: Optional[Dict[str, Any]]  # the front app's menus as last read (menus.state)
         self.outline = None        # type: Optional[List[str]]   # the plan thought through before the first step
         self.planned = False       # that was tried (once per task, whatever came of it)
         self.keys = []             # type: List[str]  recent action keys, for the loop guard
@@ -1462,7 +1463,7 @@ class Pilot(object):
         # what this look shows that the look the planner last saw did not
         obs_text = ob.to_text(task.recent, show_apps=True, note=" ".join(notes) if notes else None,
                               places=places, menus=self._menu_tops(ob), said=task.said,
-                              changes=changes_between(task.prev_items, items_now),
+                              changes=self._menu_changes(task, ob, changes_between(task.prev_items, items_now)),
                               kept=_keep_text(task.seen_text, ob),
                               working=None if task.unread_reply else task.working,
                               earlier=self.cfg.earlier_steps)
@@ -1563,6 +1564,33 @@ class Pilot(object):
     # ------------------------------------------------------------------
     # goto: a folder by name
     # ------------------------------------------------------------------
+    def _menu_changes(self, task: Task, ob: Observation, changes: List[str]) -> List[str]:
+        """`changes` with what the front app's closed menus show the last
+        steps did: a new name on the undo command, commands that became
+        available. A read through accessibility; nothing opens. It tells the
+        planner its step took effect where the element list cannot (a
+        selection in a picture, a crop, a paste)."""
+        pid = (ob.app or {}).get("pid")
+        prev, task.menu_state = task.menu_state, None
+        if not self.cfg.menu_changes or not self.cfg.menu_commands or pid is None:
+            return changes
+        try:
+            listing = self.deskd.call("menus", {"pid": pid, "max_items": 2000,
+                                                "max_ms": self.cfg.menu_changes_ms}, timeout=2.0) or {}
+        except DeskdError:
+            return changes
+        cur = menu_names.state(listing)
+        cur["pid"] = pid
+        task.menu_state = cur
+        if not prev or prev.get("pid") != pid:
+            return changes
+        lines = menu_names.state_changes(prev, cur)
+        if not lines:
+            return changes
+        self.journal.write(task.id, "menu_changes", {"ms": listing.get("ms"), "lines": lines,
+                                                     "items": len(cur["on"]), "cut": cur["cut"]})
+        return [c for c in changes if c != NOTHING_CHANGED] + lines
+
     def _menu_tops(self, ob: Observation) -> Optional[List[str]]:
         """The frontmost app's menu names for the planner's view, read once
         per app (a closed-menu walk through accessibility; nothing opens)."""

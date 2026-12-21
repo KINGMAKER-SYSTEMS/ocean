@@ -324,3 +324,32 @@ What this showed and what changed:
 Offline, by hand: on the 30 recorded single screens the planner's next move was right on about 28; the replay grader still does not know `goto` and menu paths, so that is a hand count, not a score.
 
 Hard tier after batch 28: 29 passes in 109 cold runs across all builds. No Skydive baseline has been run.
+
+### Batches 29 and 30 (2026-12-20): the same nine tasks twice more; thinking before every step changed no outcome
+
+The nine tasks of batches 27 and 28, one run each, on the build with the plan grace: plain (29), then with the planner thinking before every step (30). Each batch first waited for a tiny planner request to answer in under 600 ms (it measured 536 and 588 ms) and for the Mac to be untouched.
+
+| batch | first token, median | whole reply, median | 90th percentile | passed |
+|---|---|---|---|---|
+| 26 | 0.64 s | 1.1 s | 3.4 s | 2 of 5 |
+| 29 (plain) | 1.7 s | 3.7 s | 14.9 s | 5 of 9 |
+| 30 (thinking) | 6.6 s | 8.6 s | 24.5 s | 5 of 9 |
+
+The tiny request was a poor gate: real prompts still ran about three times slower than in batch 26. The plan before the first step took 12 to 31 s and was dropped once in batch 29 and twice in batch 30.
+
+- Passed in both: process ID, hex colours, combine memos, tidy downloads, fill form.
+- Failed in both: collect by content (1 of 4 twice), merge chapters (2 of 3 twice), crop and annotate (1 of 4, 0 of 4), duplicate photos (0 of 1 twice).
+- Thinking before every step made each reply about 2.3 times slower and passed the same five tasks. It stays off; the plan before the first step stays on. One run each, on a busy shared planner.
+- Review cards: five medium in batch 29, all allowed by the timer (a planner-marked Save, two planner-marked clicks, delete and cmd+delete in Finder); one high in batch 30, declined by the bench.
+
+What the journals showed and what changed:
+- Folder jump. The planner copied a whole line from the places it is shown (`Mail = /path`) as the folder's name. No folder has that name, and on the second miss the pilot asked the user, which ended batch 30's collect run. `places.resolve_place` now reads such a line: the path when it is a folder on disk, otherwise the name in front of it.
+- Crop, plain: one look, a drag that drew the selection, then twelve more looks. Drawing a selection in a picture changes nothing in the element list, and the before/after picture answer was vague. The pilot now reads the front app's closed menus at every planner turn (`menus`, capped at 200 ms; measured read-only at 10 to 180 ms on Finder, TextEdit and Preview) and adds to "What changed" a new name on the undo command (found by its cmd+z shortcut, so in any language) and the commands that became available or stopped being so. More than ten such changes at once is a panel or another window and is not listed. `Config.menu_changes`, journal row `menu_changes`. Not yet seen live: that an app refreshes those states for a closed-menu read after every step is unproven beyond TextEdit showing its undo command greyed with no document open.
+- Crop, thinking: it again went the whole way (crop, text, red, resize to 600, export panel, name, folder) and again the planner marked the export panel's Save as high risk. The bench declined it, and the planner's next try (Return in the same panel) was refused as the same declined step, as designed. The sentence added after batch 28 had been put in front of "The user reviews those", so it read as if saves were reviewed. The instruction now says the user reviews marked commands, and that the Save button of a save or export panel for a new file takes no mark. The gate is unchanged.
+- Merge: the planner takes Preview's "Merge All Windows" for combining documents (it makes tabs) and repeated the same open-and-select six times. It does not know how the app combines PDFs. Not fixed.
+- Duplicate photos: the local vision model named six thumbnails by colour, two of them grey, in 11 s. The planner did not act on it and switched between list and icon view thirteen times until the time limit. Not fixed. In batch 29 this run was paused three times by the person's own input.
+- Collect, plain: files were copied where the goal meant moved, and a misnamed text file was left in the new folder.
+
+Checks after these changes: pilot 568 (3 skipped), bench 76, plugin 45; the two ordinary-step tables (121 and 117 steps) raise no card and miss none of the two steps that must pause.
+
+Hard tier after batch 30: 39 passes in 127 cold runs across all builds. On the build of batches 29 and 30: 10 of 18, five tasks passing both runs and four failing both. No Skydive baseline has been run.
