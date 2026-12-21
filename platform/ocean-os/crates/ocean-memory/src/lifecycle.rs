@@ -291,6 +291,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn memory_edit_operation_names_are_stable_and_distinct() {
+        let update = MemoryEdit::Update("x").operation();
+        let invalidate = MemoryEdit::Invalidate.operation();
+        let forget = MemoryEdit::Forget.operation();
+
+        assert_eq!(update, "update");
+        assert_eq!(invalidate, "invalidate");
+        assert_eq!(forget, "forget");
+        assert_ne!(update, invalidate);
+        assert_ne!(update, forget);
+        assert_ne!(invalidate, forget);
+    }
+
+    #[test]
     fn validate_text_enforces_character_boundaries_and_trims() {
         assert!(matches!(
             validate_text(" \t\n "),

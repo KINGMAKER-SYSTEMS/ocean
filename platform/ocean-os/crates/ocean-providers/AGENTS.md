@@ -15,7 +15,8 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   atomic writes. Refusals expire at the supplied reset or after six hours,
   whichever comes first; each publication prunes expired scopes and accounts.
   Refusal-store tests cover concurrent writes, credential redaction, missing and
-  unreadable files, and expiry pruning across reopening. Verify with
+  unreadable files, expiry pruning across reopening, and injected config-directory
+  selection without process environment mutation. Verify with
   `cargo test -p ocean-providers refusals`.
 - `RefusalProjection` overlays remembered availability on configuration-ready
   catalog rows and hosted fallbacks using the selected credential and wire id.
@@ -43,6 +44,11 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   execution stays local. Codex (`openai-codex`), Grok, Cursor and Antigravity
   native CLIs never use the hub and need their own local login. Operator
   setup is in `../../docs/OPERATIONS.md#login-hub`.
+
+- `resolve_browser_pool_token` returns the bearer token for the browser pool:
+  env `OCEAN_BROWSER_POOL_TOKEN`, then the auth-file `browser-pool` block
+  (`api_key` or `key`). It is resolved on every call, is not a model
+  credential and never takes part in routing.
 
 - `provider_accounts` lists one provider's usable logins in failover order:
   the normal resolver's credential labeled `main`, then auth-file blocks named
@@ -217,8 +223,10 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 
 ## Verification
 
+- Configured picker readiness: `cargo test -p ocean-providers --test configured_catalog_readiness`.
 - Run `cargo test -p ocean-providers operator_key` for Unix operator key reads and file validation.
 - Run `cargo test -p ocean-providers --test login_hub` for bearer key validation and URL rejection without echoing input.
+- Run `cargo test -p ocean-providers --test claude_fallback_matching` for Claude subscription fallback eligibility and policy vetoes using an explicit, credential-free environment.
 - Local model tags and endpoint matching: `cargo test --locked -p ocean-providers --lib local_model_tag_tests`.
 - `cargo test -p ocean-providers auth_file --locked -- --test-threads=1`
 - `cargo test -p ocean-providers --locked`

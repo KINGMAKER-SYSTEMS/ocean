@@ -166,6 +166,11 @@ pub(super) fn ConsentSheet(rooms: Rooms) -> impl IntoView {
             "Authorize"
         };
         let caps = preview.requested_capabilities.clone();
+        let grantables = draft.grantable_capabilities();
+        let consumed_reason = draft.consumed_reason.clone();
+        let consumed = consumed_reason.is_some();
+        let review_package = preview.package_id.clone();
+        let primary_label = if consumed { "Review again" } else { action };
         Some(view! {
             <div class="rooms-workspace__consent" role="group" aria-label=format!("{action} {}", preview.display_name)>
                 <div class="rooms-workspace__consent-head">
@@ -220,13 +225,31 @@ pub(super) fn ConsentSheet(rooms: Rooms) -> impl IntoView {
                         </label>
                     }).collect_view()}
                 </fieldset>
+                {(!grantables.is_empty()).then(|| view! {
+                    <fieldset class="rooms-workspace__consent-grants" disabled=!editable>
+                        <legend class="rooms-workspace__consent-grants-legend">"Grants"</legend>
+                        {grantables.into_iter().map(|cap| {
+                            let (checked, ok, t) = (draft.capability_grants.contains(&cap), draft.can_toggle_capability_grant(&cap), cap.clone());
+                            view! {
+                                <label class="rooms-workspace__consent-grants-option">
+                                    <input type="checkbox" value=cap.clone() prop:checked=checked disabled=!ok
+                                        on:change=move |_| rooms.toggle_consent_capability_grant(t.clone()) />
+                                    <span class="rooms-workspace__consent-grants-label">{cap}</span>
+                                </label>
+                            }
+                        }).collect_view()}
+                    </fieldset>
+                })}
+                {consumed_reason.map(|r| view! { <div class="rooms-workspace__consent-error" role="alert">{r}</div> })}
                 <button
                     class="rooms-workspace__consent-primary"
                     type="button"
                     disabled=busy
-                    on:click=move |_| rooms.authorize_consent()
+                    on:click=move |_| {
+                        if consumed { rooms.review_agent(review_package.clone()); } else { rooms.authorize_consent(); }
+                    }
                 >
-                    {action}
+                    {primary_label}
                 </button>
             </div>
         })
@@ -279,12 +302,70 @@ fn owner_attribution_label(owner: &crate::rooms::RoomAgentOwner, name: Option<&s
     format!("Owner: {} · {presence}", name.unwrap_or(&owner.owner_id))
 }
 
+fn unbound_local_agent_review(
+    access: Option<&crate::rooms::RoomAccessProjection>,
+    open_room: Option<&crate::rooms::Room>,
+    agent_owners: &[crate::rooms::RoomAgentOwner],
+    member_id: &str,
+) -> Option<(String, String, bool)> {
+    if access?.state != crate::rooms::RoomAccessState::Local {
+        return None;
+    }
+    let p = open_room?
+        .participants
+        .iter()
+        .find(|p| p.id == member_id && p.kind == crate::rooms::RoomParticipantKind::Agent)?;
+    let name = if p.display_name.is_empty() {
+        &p.id
+    } else {
+        &p.display_name
+    };
+    Some((
+        p.id.clone(),
+        name.to_string(),
+        !agent_owners.iter().any(|o| o.agent_id == p.id),
+    ))
+}
+
+fn unbound_agent_menu(rooms: Rooms, open: RwSignal<bool>, member_id: &str) -> Option<AnyView> {
+    if !crate::host::room_consent_supported() {
+        return None;
+    }
+    let owners = rooms.agent_owners.get();
+    let (pkg, name, bootstrap) = unbound_local_agent_review(
+        rooms.access.get().as_ref(),
+        rooms.open_room.get().as_ref(),
+        &owners,
+        member_id,
+    )?;
+    Some(view! {
+        <span class="room-overflow">
+            <button class="room-overflow__trigger" type="button" aria-label=format!("{name} options")
+                aria-haspopup="menu" aria-expanded=move || open.get().to_string()
+                on:click=move |_| open.update(|v| *v = !*v)><crate::icons::More /></button>
+            {move || open.get().then(|| {
+                let pkg = pkg.clone();
+                view! {
+                    <div class="room-overflow__menu" role="menu">
+                        <button class="room-overflow__item" type="button" role="menuitem" on:click=move |_| {
+                            open.set(false);
+                            if bootstrap { rooms.add_agent(pkg.clone()); } else { rooms.review_agent(pkg.clone()); }
+                        }>"Review"</button>
+                    </div>
+                }
+            })}
+        </span>
+    }.into_any())
+}
+
 /// Binding status on every host; only native hosts expose Review and Revoke.
 #[component]
 pub(super) fn AgentBindingMenu(rooms: Rooms, member_id: String) -> impl IntoView {
     let open = RwSignal::new(false);
     move || {
-        let binding = binding_for(&rooms.agent_bindings.get(), &member_id)?;
+        let Some(binding) = binding_for(&rooms.agent_bindings.get(), &member_id) else {
+            return unbound_agent_menu(rooms, open, &member_id);
+        };
         let status = binding.status.clone();
         let review_package = binding.agent_package_id.clone();
         let revoke_binding = binding.clone();
@@ -342,7 +423,7 @@ pub(super) fn AgentBindingMenu(rooms: Rooms, member_id: String) -> impl IntoView
                 })}
             </span>
             })}
-        })
+        }.into_any())
     }
 }
 
@@ -574,5 +655,39 @@ mod tests {
         .map(|a| a.name)
         .collect();
         assert_eq!(names, ["flux", "broken"]);
+    }
+
+    #[test]
+    fn unbound_local_agents_expose_fresh_review_target_without_binding() {
+        let access = |s: &str| {
+            serde_json::from_value(serde_json::json!({ "room_key": "r", "state": s })).unwrap()
+        };
+        let room: crate::rooms::Room = serde_json::from_value(serde_json::json!({
+            "id": "r", "name": "R", "participants": [
+                { "id": "alice", "display_name": "Alice", "kind": "human" },
+                { "id": "builder", "display_name": "Builder", "kind": "agent" }
+            ]
+        }))
+        .unwrap();
+        let owner = [crate::rooms::RoomAgentOwner {
+            agent_id: "builder".into(),
+            owner_id: "alice".into(),
+            owner_present: true,
+        }];
+        let (local, live) = (access("local"), access("live"));
+        assert_eq!(
+            unbound_local_agent_review(Some(&local), Some(&room), &[], "builder"),
+            Some(("builder".into(), "Builder".into(), true))
+        );
+        assert_eq!(
+            unbound_local_agent_review(Some(&local), Some(&room), &owner, "builder"),
+            Some(("builder".into(), "Builder".into(), false))
+        );
+        for (a, id) in [(&local, "alice"), (&live, "builder"), (&local, "missing")] {
+            assert_eq!(
+                unbound_local_agent_review(Some(a), Some(&room), &[], id),
+                None
+            );
+        }
     }
 }

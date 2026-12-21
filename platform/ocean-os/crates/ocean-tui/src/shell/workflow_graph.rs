@@ -833,6 +833,21 @@ mod tests {
     }
 
     #[test]
+    fn workflow_node_is_active() {
+        for (phase, expected) in [
+            (ExecutionPhase::Admitted, true),
+            (ExecutionPhase::Running, true),
+            (ExecutionPhase::Finished, false),
+            (ExecutionPhase::Error, false),
+            (ExecutionPhase::Canceled, false),
+            (ExecutionPhase::TimedOut, false),
+        ] {
+            let workflow_node = WorkflowNode::from_snapshot(node("a", phase));
+            assert_eq!(workflow_node.is_active(), expected, "phase: {phase:?}");
+        }
+    }
+
+    #[test]
     fn has_active_is_false_until_a_node_is_active() {
         let mut graph = WorkflowGraph::default();
         graph.replace_snapshot(snapshot(vec![
