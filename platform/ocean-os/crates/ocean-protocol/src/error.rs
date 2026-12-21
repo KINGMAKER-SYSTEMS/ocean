@@ -84,6 +84,10 @@ impl From<reqwest::Error> for Error {
     }
 }
 
+/// Body prefix of the 503 Ocean itself reports for a local model that is
+/// busy or silent (see [`Error::is_local_unavailable`]).
+pub const LOCAL_UNAVAILABLE: &str = "local model unavailable: ";
+
 impl Error {
     /// What failed, in a fixed vocabulary safe to log: never the provider's
     /// own text, which is attacker-influenced. It tells a stalled endpoint
@@ -119,6 +123,18 @@ impl Error {
 }
 
 impl Error {
+    /// A local model that is busy at Ocean's gate or did not answer within the
+    /// first-token window: a 503 whose body starts with
+    /// [`LOCAL_UNAVAILABLE`]. It is an availability failure, so the turn may
+    /// fail over to another local route, but sending it again to the same
+    /// server only queues another copy behind the work that is already there.
+    pub fn is_local_unavailable(&self) -> bool {
+        matches!(
+            self,
+            Error::ProviderError { status: 503, body } if body.starts_with(LOCAL_UNAVAILABLE)
+        )
+    }
+
     /// Whether this error is an **availability / transient** failure — the only
     /// class for which routing to a fallback provider is appropriate (OCEAN-275).
     ///

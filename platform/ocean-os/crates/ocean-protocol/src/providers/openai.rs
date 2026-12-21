@@ -1189,7 +1189,8 @@ async fn within_gate_wait<T>(
         Err(Error::ProviderError {
             status: 503,
             body: format!(
-                "local model {model} is busy: no free slot after {}s ({LOCAL_GATE_WAIT_ENV})",
+                "{}{model} is busy: no free slot after {}s ({LOCAL_GATE_WAIT_ENV})",
+                crate::error::LOCAL_UNAVAILABLE,
                 wait.as_secs()
             ),
         })
@@ -1508,6 +1509,7 @@ impl Provider for OpenAiProvider {
                 let api_key = api_key.clone();
                 let body = body.clone();
                 let extra_headers = extra_headers.clone();
+                let model_id = model.id.clone();
                 async move {
                     let mut req = client
                         .post(&url)
@@ -1529,7 +1531,13 @@ impl Provider for OpenAiProvider {
                             // Fail now (an availability error, so the turn can
                             // still fail over to OCEAN_LOCAL_FALLBACK).
                             return if e.is_timeout() && local_route {
-                                Attempt::Fatal(Error::from(e))
+                                Attempt::Fatal(Error::ProviderError {
+                                    status: 503,
+                                    body: format!(
+                                        "{}{model_id} sent nothing within the first-token window: {e}",
+                                        crate::error::LOCAL_UNAVAILABLE
+                                    ),
+                                })
                             } else if e.is_timeout() || e.is_connect() {
                                 Attempt::Retry {
                                     error: Error::from(e),
@@ -4195,7 +4203,7 @@ mod tests {
         assert!(busy.is_retryable_availability(), "{busy}");
         assert_eq!(busy.http_status(), Some(503));
         assert!(
-            busy.to_string().contains("local model m:8b is busy"),
+            busy.is_local_unavailable() && busy.to_string().contains("m:8b is busy"),
             "{busy}"
         );
 
@@ -4226,7 +4234,10 @@ mod tests {
         let limit = Some(std::time::Duration::from_millis(50));
         let busy = within_gate_wait(limit, "m:8b", std::future::pending::<Result<()>>()).await;
         let message = busy.unwrap_err().to_string();
-        assert!(message.contains("local model m:8b is busy"), "{message}");
+        assert!(
+            message.contains("local model unavailable: m:8b is busy"),
+            "{message}"
+        );
         // Admitted in time, or with no limit, the permit comes through.
         assert!(within_gate_wait(limit, "m", async { Ok(7) }).await.is_ok());
         assert_eq!(
