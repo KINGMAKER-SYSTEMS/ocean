@@ -524,6 +524,85 @@ mod tests {
         EditorTab::open(path, &Highlighter::new()).unwrap()
     }
 
+    #[test]
+    fn commit_peek_enters_editing_once() {
+        let dir = TestDir::new();
+        let mut tab = open_tab(&dir, "notes.md", "# Notes\n");
+        assert!(tab.peek);
+        tab.markdown_preview = true;
+
+        assert!(tab.commit_peek());
+        assert!(!tab.peek);
+        assert!(!tab.markdown_preview);
+        assert!(!tab.commit_peek());
+    }
+
+    #[test]
+    fn commit_peek_preserves_preview_when_not_peeking() {
+        let dir = TestDir::new();
+        let mut tab = open_tab(&dir, "notes.md", "# Notes\n");
+        tab.peek = false;
+        tab.markdown_preview = true;
+
+        assert!(!tab.commit_peek());
+        assert!(!tab.peek);
+        assert!(tab.markdown_preview);
+    }
+
+    #[test]
+    fn load_git_marks_modified_line() {
+        use crate::shell::git::Mark;
+        use std::process::Command;
+
+        if let Err(err) = Command::new("git").arg("--version").output() {
+            assert_eq!(err.kind(), ErrorKind::NotFound, "could not run git");
+            eprintln!("skipping: git is not on PATH");
+            return;
+        }
+
+        let dir = TestDir::new();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(&dir.0)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?} failed");
+        };
+        git(&["init"]);
+        let mut tab = open_tab(&dir, "notes.txt", "alpha\nbeta\ngamma\n");
+        git(&["add", "--", "notes.txt"]);
+        git(&[
+            "-c",
+            "user.name=Ocean Test",
+            "-c",
+            "user.email=ocean@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=.git/disabled-hooks",
+            "commit",
+            "-m",
+            "fixture",
+        ]);
+        fs::write(&tab.path, "alpha\nBETA\ngamma\n").unwrap();
+
+        tab.load_git(&dir.0);
+        assert_eq!(tab.git_lines, [(1, Mark::Modified)].into());
+    }
+
+    #[test]
+    fn load_git_clears_marks_without_a_repo() {
+        use crate::shell::git::Mark;
+
+        let dir = TestDir::new();
+        let mut tab = open_tab(&dir, "notes.txt", "alpha\n");
+        tab.git_lines.insert(0, Mark::Modified);
+
+        tab.load_git(&dir.0);
+        assert!(tab.git_lines.is_empty());
+    }
+
     fn cursor(tab: &EditorTab) -> (usize, usize, usize) {
         (tab.cursor_row, tab.cursor_col, tab.scroll)
     }
