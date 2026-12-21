@@ -2149,13 +2149,13 @@ class Pilot(object):
                     prev, self._call = self._call, call
                 self._caption("Looking at the picture.", "status", 6000)
                 for _ in self.sight.stream(grounders.look_messages(kind, q, b64), call,
-                                           160 if kind == "ask" else 500, {"reasoning_effort": "none"}):
+                                           {"ask": 160, "find": 1100}.get(kind, 500), {"reasoning_effort": "none"}):
                     pass
                 text = grounders.strip_thinking(call.text or "")
                 if kind == "ask":
                     answer = one_line(text, 400)
                 else:
-                    boxes = grounders.parse_boxes(text)
+                    boxes = grounders.parse_boxes(text, grounders.LOOK_MANY if kind == "find" else 12)
             if kind == "find" and boxes and inner is None and self.cfg.look_closer:
                 # The whole window told a screen model a trim bar was all sound; a close-up of the bar showed
                 # where the sound began and ended. So a small thing, or one the planner looks for a second
@@ -2244,6 +2244,8 @@ class Pilot(object):
                     % (' for "%s"' % q if q else "",
                        "; ".join("%s: %d %d to %d %d" % p for p in places),
                        first[1], first[2], first[3], first[4]))
+            if kind == "find" and len(places) >= grounders.LOOK_MANY:
+                note += " The list stops at %d: there may be more. Scroll or ask for a part of them." % len(places)
             if inside:
                 note += (" A closer look at %s shows, inside it: %s. To move one of these (a handle to an edge, a knob "
                          "to a mark), drag from its middle to where it should end up."

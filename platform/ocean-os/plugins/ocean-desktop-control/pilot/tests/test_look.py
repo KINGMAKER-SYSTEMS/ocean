@@ -126,6 +126,23 @@ class Look(unittest.TestCase):
         self.assertIn("is anything selected?", last_user_text(self.sight_bodies[0]))
         self.assertIn("is anything selected? -> No part of the picture is selected.", self._planner_texts(h)[1])
 
+    def test_all_of_many_things_are_listed_and_a_cut_list_says_so(self):
+        """Live: 13 pictures in a folder came back as 6, and the task was finished on those six."""
+        def many(n):
+            return json.dumps([{"label": "red pic-%d.png" % i, "bbox_2d": [i * 30, 100, i * 30 + 20, 200]} for i in range(n)])
+        for n, cut in ((13, False), (30, True)):
+            h, done = self._run(['look "the pictures"', 'done "ok"'], many(n))
+            note = self._planner_texts(h)[1]
+            self.assertIn("red pic-%d.png" % (min(n, 24) - 1), note)
+            self.assertNotIn("red pic-24.png", note)
+            self.assertEqual("there may be more" in note, cut)
+            h.close()
+
+    def test_the_question_has_no_blank_to_copy(self):
+        for words in (grounders.LOOK_FIND, ):
+            self.assertNotIn("<", words)
+        self.assertIn("the logo", last_user_text({"messages": grounders.look_messages("find", "the logo", "eA==")}))
+
     def test_what_was_seen_stays_a_few_turns_and_then_goes(self):
         from pilot.loop import LOOK_TURNS
         h, done = self._run(["look"] + ["wait %d" % (10 + i) for i in range(LOOK_TURNS + 2)] + ['done "ok"'],

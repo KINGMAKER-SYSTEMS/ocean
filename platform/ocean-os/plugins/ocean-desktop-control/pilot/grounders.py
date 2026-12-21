@@ -325,8 +325,14 @@ LOOK_LIST = ("This is one window of a Mac app. List each distinct thing drawn in
              "shows: shapes, panels, photos, charts, blocks of text. Leave out the app's own toolbar, buttons and "
              'title bar. Reply with only JSON: [{"label": "<a few words: colour and what it is>", '
              '"bbox_2d": [x1, y1, x2, y2]}], at most 12 items.')
-LOOK_FIND = ('Find {target} in this screenshot. Reply with only JSON: [{{"label": "<a few words: its colour and what it shows>", '
-             '"bbox_2d": [x1, y1, x2, y2]}}], one item for each match, at most 6. Reply [] if it is not there.')
+# "At most 6" ended every list at six without a word: 13 pictures in a folder were 6, and the last pair of
+# copies was never seen. The label is described in a sentence because a described blank ("<a few words: ...>")
+# came back as the label itself.
+LOOK_FIND = ('Find {target} in this screenshot. Reply with only a JSON list: {{"label": "...", "bbox_2d": [x1, y1, x2,'
+             ' y2]}} for each match. One thing (a list, a page, a panel, a bar) is one item: do not list its parts. '
+             'Several things of a kind are one item each, all of them, at most 24. The label is a few words of your '
+             'own: its main colour, what it shows, and its name if one is written on, under or beside it. Only what '
+             'really is {target} counts: if nothing is, reply [].')
 LOOK_ASK = ("Answer from what this screenshot shows, in one or two short sentences. Say so if it cannot be told "
             "from the screenshot. The question: {target}")
 LOOK_CLOSE = ('This is a close-up of one part of a Mac app window: {target}. List each distinct thing drawn inside it: '
@@ -348,6 +354,7 @@ def diff_messages(before_b64: str, after_b64: str, mime: str = "image/jpeg") -> 
         {"type": "text", "text": DIFF_ASK}]}]
 
 
+LOOK_MANY = 24       # the most things one look lists
 LOOK_KINDS = ("list", "find", "ask", "close")
 
 
