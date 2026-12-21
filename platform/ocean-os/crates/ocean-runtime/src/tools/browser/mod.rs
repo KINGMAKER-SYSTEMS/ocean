@@ -99,7 +99,37 @@ pub struct BrowserProviderConfig {
     /// Lease each session's browser from a browser pool instead of launching
     /// one on this machine (`None` = local).
     pub remote: Option<RemoteBrowserConfig>,
+    /// Local backend only. `Some(dir)` = shared mode: every session drives ONE
+    /// visible Chrome on this persistent profile (attached to if it is already
+    /// running), it is never idle-closed, and the other per-session settings
+    /// above are unused. `None` = one private browser per session. Ignored
+    /// when `remote` is set: leased browsers are always per session.
+    pub shared_profile: Option<PathBuf>,
 }
+
+impl BrowserProviderConfig {
+    /// True when all sessions share one local browser.
+    pub fn is_shared(&self) -> bool {
+        self.remote.is_none() && self.shared_profile.is_some()
+    }
+}
+
+#[cfg(feature = "legacy-chromium")]
+impl BrowserProviderConfig {
+    /// The pool key a turn's tools are bound to: one fixed key in shared mode,
+    /// otherwise the session id (a fresh key for a turn without one).
+    fn session_key(&self, session_id: Option<&str>) -> String {
+        match session_id {
+            _ if self.is_shared() => SHARED_SESSION_KEY.to_string(),
+            Some(session_id) => session_id.to_string(),
+            None => format!("ephemeral-{}", uuid::Uuid::new_v4()),
+        }
+    }
+}
+
+/// The single pool slot every session uses in shared mode.
+#[cfg(feature = "legacy-chromium")]
+const SHARED_SESSION_KEY: &str = "shared";
 
 impl Default for BrowserProviderConfig {
     fn default() -> Self {
@@ -112,6 +142,7 @@ impl Default for BrowserProviderConfig {
             extension_dir: None,
             chrome_executable: None,
             remote: None,
+            shared_profile: None,
         }
     }
 }
@@ -651,21 +682,37 @@ impl LazyBrowser {
     }
 }
 
-/// Launch a fresh Chrome on a private per-session profile.
+/// How a local browser is started. Shared mode: a visible Chrome on the
+/// persistent shared profile with the extension. Per-session mode: headless
+/// unless `headful`, on a private profile that replaces the empty
+/// `profile_dir` here, and the extension only when headful.
+#[cfg(feature = "legacy-chromium")]
+fn local_launch_config(cfg: &BrowserProviderConfig) -> LaunchConfig {
+    let shared = cfg.shared_profile.clone().filter(|_| cfg.is_shared());
+    let headful = shared.is_some() || cfg.headful;
+    LaunchConfig {
+        profile_dir: shared.unwrap_or_default(),
+        profile_directory: None,
+        extension_dir: cfg.extension_dir.clone().filter(|_| headful),
+        chrome_executable: cfg.chrome_executable.clone(),
+        headless: !headful,
+        port: 0,
+    }
+}
+
+/// Start this machine's browser for one pool slot: attach to or launch the
+/// shared Chrome in shared mode, otherwise launch a fresh Chrome on a private
+/// per-session profile.
 #[cfg(feature = "legacy-chromium")]
 async fn launch_local(cfg: &BrowserProviderConfig) -> Result<BrowserHandle, String> {
-    let launch = LaunchConfig {
-        // Replaced by the private per-session directory.
-        profile_dir: PathBuf::new(),
-        profile_directory: None,
-        extension_dir: cfg.extension_dir.clone().filter(|_| cfg.headful),
-        chrome_executable: cfg.chrome_executable.clone(),
-        headless: !cfg.headful,
-        port: 0,
-    };
-    BrowserHandle::launch_isolated(launch, cfg.temp_root.clone(), cfg.seed_profile.clone())
-        .await
-        .map_err(|error| format!("could not start browser: {error}"))
+    let launch = local_launch_config(cfg);
+    if cfg.is_shared() {
+        BrowserHandle::launch(launch).await
+    } else {
+        BrowserHandle::launch_isolated(launch, cfg.temp_root.clone(), cfg.seed_profile.clone())
+            .await
+    }
+    .map_err(|error| format!("could not start browser: {error}"))
 }
 
 /// Dependency injected into every browser tool of one session. Holds a LAZY
@@ -764,12 +811,11 @@ impl BrowserProvider {
             .is_some_and(|remote| remote.release_takeover(session_id))
     }
 
-    /// Legacy constructor kept so capability assembly compiles in both build
-    /// modes. The shared profile arguments are ignored: every session now gets
-    /// a private profile and browsers are headless unless
-    /// [`BrowserProviderConfig::headful`] is set through [`Self::with_config`].
+    /// Shared-mode constructor: one visible Chrome on `profile_dir` for every
+    /// session, as before per-session browsers existed. Use
+    /// [`Self::with_config`] for per-session or leased browsers.
     pub fn new(
-        _profile_dir: PathBuf,
+        profile_dir: PathBuf,
         _profile_directory: Option<String>,
         extension_dir: Option<PathBuf>,
         chrome_executable: Option<PathBuf>,
@@ -777,6 +823,7 @@ impl BrowserProvider {
         Self::with_config(BrowserProviderConfig {
             extension_dir,
             chrome_executable,
+            shared_profile: Some(profile_dir),
             ..BrowserProviderConfig::default()
         })
     }
@@ -787,7 +834,12 @@ impl BrowserProvider {
     pub fn with_config(cfg: BrowserProviderConfig) -> Self {
         let pool = BrowserPool::new(
             cfg.max_sessions,
-            Duration::from_secs(cfg.idle_secs),
+            // The shared browser is the operator's own window: never idle-closed.
+            if cfg.is_shared() {
+                Duration::MAX
+            } else {
+                Duration::from_secs(cfg.idle_secs)
+            },
             BROWSER_DEADLINES,
             cfg.remote.clone().map(RemoteBrowserPool::new).map(Arc::new),
         );
@@ -815,9 +867,10 @@ impl BrowserProvider {
     }
 
     /// Close one session's browser (killing Chrome and deleting its private
-    /// profile) and free its slot. False when the session had none.
+    /// profile) and free its slot. False when the session had none. In shared
+    /// mode no session owns the browser, so nothing is closed.
     pub async fn close_session(&self, session_id: &str) -> bool {
-        self.inner.pool.close_session(session_id).await
+        !self.inner.cfg.is_shared() && self.inner.pool.close_session(session_id).await
     }
 
     /// Close every browser idle longer than `idle_secs`; returns how many.
@@ -826,9 +879,12 @@ impl BrowserProvider {
     }
 
     /// Close every session's browser, delete every private profile and give
-    /// every lease back.
+    /// every lease back. The shared browser is left running, so the operator's
+    /// window and its logins outlive a daemon restart and are attached to again.
     pub async fn shutdown_all(&self) {
-        self.inner.pool.shutdown_all().await
+        if !self.inner.cfg.is_shared() {
+            self.inner.pool.shutdown_all().await
+        }
     }
 
     /// The live private profile directory of `session_id`'s browser.
@@ -898,12 +954,9 @@ impl CapabilityProvider for BrowserProvider {
     }
 
     async fn tools(&self, ctx: &SessionContext) -> Vec<SharedTool> {
-        // No launch here — just bind the tools to this session's lazy browser.
-        // A turn without a session id gets a browser of its own.
-        let session_id = ctx
-            .session_id
-            .clone()
-            .unwrap_or_else(|| format!("ephemeral-{}", uuid::Uuid::new_v4()));
+        // No launch here — just bind the tools to this session's lazy browser
+        // (the one shared browser in shared mode).
+        let session_id = self.inner.cfg.session_key(ctx.session_id.as_deref());
         browser_tools(BrowserToolCtx {
             lazy: LazyBrowser {
                 inner: self.inner.clone(),
@@ -1560,6 +1613,100 @@ mod pool_tests {
             assert_eq!(call.await.unwrap().unwrap(), 1);
         }
         assert_eq!(h.launches.load(Ordering::SeqCst), 1);
+    }
+
+    fn shared_cfg() -> BrowserProviderConfig {
+        BrowserProviderConfig {
+            shared_profile: Some(PathBuf::from("state/chrome-profile")),
+            extension_dir: Some(PathBuf::from("state/chrome-extension")),
+            ..BrowserProviderConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_mode_gives_two_sessions_the_same_browser() {
+        let cfg = shared_cfg();
+        assert!(cfg.is_shared());
+        let (a, b) = (cfg.session_key(Some("a")), cfg.session_key(Some("b")));
+        assert_eq!(a, b, "every session uses the one shared slot");
+        assert_eq!(a, cfg.session_key(None));
+
+        // One key means one browser, however many sessions and whatever the cap.
+        let h = Harness::new(1);
+        let first = h.get(&a).await.unwrap();
+        let second = h.get(&b).await.unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(h.launches.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn shared_mode_launches_a_visible_chrome_on_the_shared_profile() {
+        let launch = local_launch_config(&shared_cfg());
+        assert_eq!(launch.profile_dir, PathBuf::from("state/chrome-profile"));
+        assert!(!launch.headless, "shared mode is a visible window");
+        assert_eq!(
+            launch.extension_dir,
+            Some(PathBuf::from("state/chrome-extension"))
+        );
+        assert_eq!(launch.port, 0);
+    }
+
+    #[test]
+    fn per_session_mode_isolates_sessions_and_is_headless() {
+        let cfg = BrowserProviderConfig {
+            extension_dir: Some(PathBuf::from("state/chrome-extension")),
+            ..BrowserProviderConfig::default()
+        };
+        assert!(!cfg.is_shared());
+        assert_eq!(cfg.session_key(Some("a")), "a");
+        assert_ne!(cfg.session_key(Some("a")), cfg.session_key(Some("b")));
+        assert_ne!(cfg.session_key(None), cfg.session_key(None));
+
+        let launch = local_launch_config(&cfg);
+        assert!(launch.headless);
+        assert_eq!(launch.profile_dir, PathBuf::new(), "private profile");
+        assert_eq!(launch.extension_dir, None, "no extension when headless");
+
+        let headful = local_launch_config(&BrowserProviderConfig {
+            headful: true,
+            ..cfg
+        });
+        assert!(!headful.headless);
+        assert!(headful.extension_dir.is_some());
+    }
+
+    #[test]
+    fn remote_backend_is_per_session_whatever_the_local_mode() {
+        let cfg = BrowserProviderConfig {
+            remote: Some(remote::mock::config("http://pool.test")),
+            ..shared_cfg()
+        };
+        assert!(!cfg.is_shared());
+        assert_eq!(cfg.session_key(Some("a")), "a");
+        assert_ne!(cfg.session_key(Some("a")), cfg.session_key(Some("b")));
+        // The local fallback of a remote session is private too.
+        let launch = local_launch_config(&cfg);
+        assert!(launch.headless);
+        assert_eq!(launch.profile_dir, PathBuf::new());
+    }
+
+    #[tokio::test]
+    async fn shared_mode_lists_lazily_and_never_closes_the_shared_browser() {
+        let provider =
+            BrowserProvider::new(PathBuf::from("state/chrome-profile"), None, None, None);
+        assert!(provider.inner.cfg.is_shared());
+        for session in [Some("a"), Some("b"), None] {
+            let ctx = SessionContext {
+                session_id: session.map(str::to_string),
+                ..SessionContext::default()
+            };
+            assert_eq!(provider.tools(&ctx).await.len(), 19);
+        }
+        assert!(provider.inner.pool.slots().is_empty(), "listing is lazy");
+        assert_eq!(provider.inner.pool.idle, Duration::MAX, "never idle-closed");
+        assert!(!provider.close_session(SHARED_SESSION_KEY).await);
+        provider.shutdown_all().await;
+        assert!(provider.boxes().is_empty());
     }
 
     #[tokio::test]

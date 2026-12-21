@@ -5384,9 +5384,15 @@ fn browser_provider_config(
 ) -> ocean_runtime::tools::browser::BrowserProviderConfig {
     use ocean_runtime::tools::browser::{BrowserProviderConfig, RemoteBrowserConfig};
 
+    // Shared mode is the default local behaviour: one visible Chrome on the
+    // persistent profile for every session. The remote backend is always per
+    // session and ignores it.
+    let shared_profile = (section.backend == config::BrowserBackend::Local
+        && section.local_mode == config::BrowserLocalMode::Shared)
+        .then(|| config_dir.join("chrome-profile"));
     let extension_dir = {
         let p = config_dir.join("chrome-extension");
-        (section.headful && p.exists()).then_some(p)
+        ((shared_profile.is_some() || section.headful) && p.exists()).then_some(p)
     };
     let remote = match (section.backend, &section.pool_url) {
         (config::BrowserBackend::Remote, Some(pool_url)) => Some(RemoteBrowserConfig {
@@ -5410,6 +5416,7 @@ fn browser_provider_config(
         extension_dir,
         chrome_executable: resolve_chrome_for_testing(config_dir),
         remote,
+        shared_profile,
     }
 }
 
@@ -5433,9 +5440,10 @@ async fn build_capability_registry(
     // running Chrome. The user logs into their accounts once inside Ocean's
     // CfT; the profile persists them.
     //
-    // Every session gets its own browser (`[browser]` in ocean.toml): a
-    // private headless Chrome here, or with `backend = "remote"` a browser
-    // computer leased from the browser pool. A malformed ocean.toml falls back
+    // `[browser]` in ocean.toml picks the browser: by default one shared
+    // visible Chrome on `chrome-profile`; with `local_mode = "per_session"` a
+    // private headless Chrome per session; with `backend = "remote"` a browser
+    // computer leased from the browser pool per session. A malformed ocean.toml falls back
     // to the default section; the error is logged below.
     let loaded_config = config::DaemonConfig::load(config_dir);
     let browser_section = loaded_config
@@ -11051,6 +11059,34 @@ done
             std::env::temp_dir().join(format!("ocean-browser-local-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&local).unwrap();
         let built = build_capability_registry(&local, None, &OwnedPlugins::default()).await;
+        let default_cfg = browser_provider_config(&local, &config::BrowserSection::default());
+        assert_eq!(
+            default_cfg.shared_profile,
+            Some(local.join("chrome-profile")),
+            "the default is the shared browser on the persistent profile"
+        );
+        assert!(default_cfg.is_shared());
+        let per_session = browser_provider_config(
+            &local,
+            &config::BrowserSection {
+                local_mode: config::BrowserLocalMode::PerSession,
+                ..Default::default()
+            },
+        );
+        assert!(!per_session.is_shared() && per_session.shared_profile.is_none());
+        let remote_cfg = browser_provider_config(
+            &local,
+            &config::BrowserSection {
+                backend: config::BrowserBackend::Remote,
+                pool_url: Some("http://pool.test:7790".into()),
+                ..Default::default()
+            },
+        );
+        assert!(
+            !remote_cfg.is_shared() && remote_cfg.shared_profile.is_none(),
+            "remote is per session whatever local_mode says"
+        );
+
         let browser = built.browser.expect("browser provider is kept");
         assert!(browser.remote_pool().is_none(), "local is the default");
         assert!(browser.boxes().is_empty());

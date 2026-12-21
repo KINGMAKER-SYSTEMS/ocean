@@ -61,8 +61,8 @@ pub struct DaemonConfig {
     /// the offshore tool family is not registered (zero behavior change).
     #[serde(default)]
     pub offshore: Option<OffshoreSection>,
-    /// The `[browser]` table: where each session's browser comes from and how
-    /// many may run. Absent → local, headless, four sessions, 15 idle minutes.
+    /// The `[browser]` table: where sessions' browsers come from. Absent →
+    /// local, one shared visible Chrome on the persistent profile.
     #[serde(default, skip_serializing_if = "BrowserSection::is_default")]
     pub browser: BrowserSection,
     /// Opt-in ordered recipients for the permission-gated `web_search` tool.
@@ -294,14 +294,28 @@ pub enum BrowserBackend {
     Remote,
 }
 
-/// The `[browser]` table: every session drives its own browser.
+/// How the local backend hands out browsers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserLocalMode {
+    /// One visible Chrome on the persistent `chrome-profile`, shared by every
+    /// session. The default: logins persist and the screencast and side panel
+    /// keep working.
+    #[default]
+    Shared,
+    /// A private headless Chrome per session on a temp profile.
+    PerSession,
+}
+
+/// The `[browser]` table: where sessions' browsers come from.
 ///
 /// ```toml
 /// [browser]
 /// # backend        = "local"   (default) or "remote"
+/// # local_mode     = "shared"  (default) or "per_session" (local only; remote is always per session)
 /// # pool_url       = "http://pool-host:7790"   (required for "remote")
 /// # fallback_local = false     (remote only: use a local browser if the pool fails)
-/// # headful        = false     (local only: open a visible window)
+/// # headful        = false     (per_session only: open a visible window)
 /// # seed_profile   = "/path"   (profile copied into each session's browser)
 /// # max_sessions   = 4         (sessions that may hold a browser at once)
 /// # idle_secs      = 900       (close a browser unused this long)
@@ -315,6 +329,8 @@ pub enum BrowserBackend {
 pub struct BrowserSection {
     #[serde(default)]
     pub backend: BrowserBackend,
+    #[serde(default)]
+    pub local_mode: BrowserLocalMode,
     #[serde(default)]
     pub pool_url: Option<String>,
     #[serde(default)]
@@ -349,6 +365,7 @@ impl Default for BrowserSection {
     fn default() -> Self {
         Self {
             backend: BrowserBackend::Local,
+            local_mode: BrowserLocalMode::Shared,
             pool_url: None,
             fallback_local: false,
             headful: false,
@@ -857,6 +874,7 @@ mod tests {
             let browser = load_toml(body).unwrap().browser;
             assert_eq!(browser, BrowserSection::default());
             assert_eq!(browser.backend, BrowserBackend::Local);
+            assert_eq!(browser.local_mode, BrowserLocalMode::Shared);
             assert!(!browser.headful && !browser.fallback_local);
             assert_eq!((browser.max_sessions, browser.idle_secs), (4, 900));
             assert_eq!(browser.takeover_ttl_secs, 120);
@@ -887,6 +905,16 @@ mod tests {
     }
 
     #[test]
+    fn browser_section_loads_per_session_local_mode() {
+        let browser = load_toml("[browser]\nlocal_mode = \"per_session\"\nheadful = true")
+            .unwrap()
+            .browser;
+        assert_eq!(browser.local_mode, BrowserLocalMode::PerSession);
+        assert_eq!(browser.backend, BrowserBackend::Local);
+        assert!(browser.headful);
+    }
+
+    #[test]
     fn browser_section_rejects_bad_values() {
         for (body, expected) in [
             (
@@ -901,6 +929,7 @@ mod tests {
             ("[browser]\nidle_secs = 0", "idle_secs"),
             ("[browser]\ntakeover_ttl_secs = 0", "takeover_ttl_secs"),
             ("[browser]\nbackend = \"cloud\"", "unknown variant"),
+            ("[browser]\nlocal_mode = \"private\"", "unknown variant"),
             ("[browser]\ntoken = \"secret\"", "unknown field"),
         ] {
             let error = format!("{:#}", load_toml(body).unwrap_err());

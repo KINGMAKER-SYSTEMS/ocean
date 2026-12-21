@@ -292,21 +292,23 @@ Separate streaming transport deadlines live in `crates/ocean-protocol/src/http.r
 
 ### Browser backend
 
-Every session drives its own browser (builds with the `legacy-chromium` feature; other builds answer `browser_host_unavailable`). `[browser]` in `<config_dir>/ocean.toml` picks where it runs:
+Browser tools need a build with the `legacy-chromium` feature (other builds answer `browser_host_unavailable`). With no `[browser]` table nothing changes: all sessions share one visible Chrome on `<config_dir>/chrome-profile`. `[browser]` in `<config_dir>/ocean.toml` picks something else:
 
 ```toml
 [browser]
 backend = "remote"                    # "local" (default) or "remote"
 pool_url = "http://pool-host:7790"    # required for "remote"
+# local_mode = "shared"               # local: "shared" (default) or "per_session"
 # fallback_local = false              # remote: use a local browser if the pool fails
-# headful = false                     # local: open a visible window
+# headful = false                     # per_session: open a visible window
 # max_sessions = 4                    # sessions that may hold a browser at once (then `browser_busy:`)
 # idle_secs = 900                     # close a browser unused this long
 # takeover_ttl_secs = 120             # an operator takeover ends this long after its last refresh
 ```
 
-- `local`: a private headless Chrome per session on a temp profile, removed when the browser closes. It does not reuse logins from the old shared `<config_dir>/chrome-profile`. Set `headful = true` to get a visible window per session again (the cockpit extension loads only then). `seed_profile = "/path/to/profile"` is the knob for starting each session from a logged-in profile; on the remote backend it names a profile on the pool host and works today, while the local copy step is not implemented yet and the value is ignored there.
-- `remote`: the session's first browser tool call leases a browser computer from the browser pool, the lease is renewed while the session uses it and given back when the browser idles out or the daemon stops. The pool bearer token is read on every call from `OCEAN_BROWSER_POOL_TOKEN`, else the auth file block `{"browser-pool": {"key": "<token>"}}`; it is never set in `ocean.toml`.
+- `local`, `local_mode = "shared"` (default): one visible Chrome for every session on the persistent `<config_dir>/chrome-profile`, with the cockpit extension; logins persist and `/v1/browser/screencast` works. `max_sessions`, `idle_secs`, `headful` and `seed_profile` do not apply.
+- `local`, `local_mode = "per_session"` (opt-in): a private headless Chrome per session on a temp profile, removed when the browser closes. It does not reuse logins from `chrome-profile`, and `/v1/browser/screencast` reports `no-browser` for it. Set `headful = true` to get a visible window per session (the cockpit extension loads only then). `seed_profile = "/path/to/profile"` is the knob for starting each session from a logged-in profile; on the remote backend it names a profile on the pool host and works today, while the local copy step is not implemented yet and the value is ignored there.
+- `remote` (always per session; `local_mode` is ignored): the session's first browser tool call leases a browser computer from the browser pool, the lease is renewed while the session uses it and given back when the browser idles out or the daemon stops. The pool bearer token is read on every call from `OCEAN_BROWSER_POOL_TOKEN`, else the auth file block `{"browser-pool": {"key": "<token>"}}`; it is never set in `ocean.toml`.
 - A pool failure reaches the agent as `browser_host_unavailable: <reason>`. Nothing falls back to a local browser unless `fallback_local = true`.
 - `GET /v1/browser/boxes` lists the leased computers with their watch links (`vnc_view_url`); it never returns a control link. `POST /v1/browser/boxes/{session_id}/takeover` (header `X-Ocean-Operator`) returns the control link (`vnc_url`) and pauses that session's browser tools with `browser_operator_control:`; repeat it to keep the takeover, or `DELETE` the same path to hand the browser back. A takeover nobody refreshes ends by itself.
 

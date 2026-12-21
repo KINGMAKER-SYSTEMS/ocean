@@ -125,8 +125,12 @@ transcripts by session id.
   and `cargo test --locked -p ocean-agent --lib stop_hook_continuations_share_max_turns_budget`;
   the daemon `agent_turn_max_turns` integration test covers trimmed history.
 - In `ocean.toml`, `[browser]` picks where each session's browser runs:
-  `backend = "local"` (default; private headless Chrome per session, `headful`
-  opts into a window) or `"remote"` with an http(s) `pool_url` (a browser
+  `backend = "local"` (default) or `"remote"`. Local has `local_mode =
+  "shared"` (default: one visible Chrome on `<config_dir>/chrome-profile` for
+  every session, exactly the behaviour before per-session browsers) or
+  `"per_session"` (private headless Chrome per session, `headful` opts into a
+  window; opt-in until per-session screencast and local seed copy land).
+  `"remote"` is always per session and ignores `local_mode`; with an http(s) `pool_url` (a browser
   computer leased from the browser pool; `fallback_local` defaults false).
   `max_sessions` (4) and `idle_secs` (900) must be at least 1; unknown keys are
   rejected, so the pool token can never be put here (it lives in the auth
