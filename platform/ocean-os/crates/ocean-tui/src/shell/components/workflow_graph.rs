@@ -277,7 +277,68 @@ fn phase_color(phase: ExecutionPhase) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shell::workflow_graph::WorkflowNode;
     use crossterm::event::KeyModifiers;
+    use ocean_observatory::{Producer, ProducerKind, TruthProvenance};
+
+    fn at(secs: i64) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::from_timestamp(1_800_000_000 + secs, 0).expect("timestamp")
+    }
+
+    /// A component whose graph holds one running agent started at `at(0)`,
+    /// so its rail row shows an elapsed label that grows with `now`.
+    fn running_component() -> WorkflowGraphComponent {
+        let mut component = WorkflowGraphComponent::default();
+        component.graph.nodes = vec![WorkflowNode {
+            execution_id: "agent".into(),
+            parent_execution_id: None,
+            phase: ExecutionPhase::Running,
+            producer: Producer {
+                kind: ProducerKind::Extension,
+                id: "crew".into(),
+            },
+            truth: TruthProvenance::ExtensionAttested,
+            labels: vec!["agent".into()],
+            duration_millis: None,
+            model: None,
+            tool: None,
+            outstanding_tools: HashMap::new(),
+            legacy_tool: None,
+            tool_sequence: 0,
+            waiting_permission: false,
+            started_at: Some(at(0)),
+            last_activity_at: Some(at(0)),
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        }];
+        component
+    }
+
+    #[test]
+    fn clock_moved_is_false_right_after_painting() {
+        let mut component = running_component();
+        component.mark_clock_painted(at(125));
+        assert!(!component.clock_moved(at(125)));
+    }
+
+    #[test]
+    fn clock_moved_is_true_once_the_elapsed_text_changes() {
+        let mut component = running_component();
+        component.mark_clock_painted(at(125));
+        // The label counts seconds, so one second changes it (`2m05` -> `2m06`).
+        assert!(component.clock_moved(at(126)));
+        // A longer advance crosses into the hours format (`1h00`).
+        assert!(component.clock_moved(at(125 + 3600)));
+    }
+
+    #[test]
+    fn clock_moved_is_false_while_expanded() {
+        let mut component = running_component();
+        component.mark_clock_painted(at(125));
+        component.expanded = true;
+        assert!(!component.clock_moved(at(125 + 3600)));
+    }
 
     #[test]
     fn navigation_emits_an_action_without_mutating_component_state() {
