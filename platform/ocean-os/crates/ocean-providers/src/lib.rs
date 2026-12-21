@@ -1616,6 +1616,28 @@ fn resolve_openai_realtime_api_key_from_env(env: &ProviderEnv) -> Option<String>
     auth_file_key(&json, "openai-realtime").map(str::to_string)
 }
 
+/// Resolve the bearer token the daemon presents to the browser pool (the
+/// service that leases each session its own browser computer). Resolution
+/// order: env `OCEAN_BROWSER_POOL_TOKEN`, then the Ocean auth file
+/// `browser-pool` block (`api_key` or `key`). Resolved per request so rotating
+/// the token needs no daemon restart. It is not a model credential and never
+/// takes part in provider routing.
+pub fn resolve_browser_pool_token() -> Option<String> {
+    resolve_browser_pool_token_from_env(&ProviderEnv::from_process())
+}
+
+fn resolve_browser_pool_token_from_env(env: &ProviderEnv) -> Option<String> {
+    if let Some(token) = env
+        .get("OCEAN_BROWSER_POOL_TOKEN")
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    {
+        return Some(token.to_string());
+    }
+    let json = read_auth_json(env.auth_file.as_ref()?).ok()?;
+    auth_file_key(&json, "browser-pool").map(str::to_string)
+}
+
 /// Resolve full provider config from a provided environment snapshot.
 pub fn resolve_provider_config(env: &ProviderEnv) -> Result<ProviderConfig, ProviderConfigError> {
     let selection = resolve_model_selection(env)?;
@@ -4606,6 +4628,34 @@ mod tests {
         let env_key = resolve_provider_config(&env).unwrap().credential.unwrap();
         assert!(matches!(env_key.source, CredentialSource::Env { .. }));
         assert!(env_key.secret.expose() == "synthetic-env-key");
+    }
+
+    #[test]
+    fn browser_pool_token_uses_env_then_the_auth_file_block() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("auth.json");
+        let mut env = env(&[("OCEAN_BROWSER_POOL_TOKEN", "  ")]);
+        env.auth_file = Some(path.clone());
+
+        assert_eq!(resolve_browser_pool_token_from_env(&env), None);
+        std::fs::write(
+            &path,
+            r#"{"browser-pool":{"key":" synthetic-file-token "}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_browser_pool_token_from_env(&env).as_deref(),
+            Some("synthetic-file-token")
+        );
+
+        env.vars.insert(
+            "OCEAN_BROWSER_POOL_TOKEN".into(),
+            " synthetic-env-token ".into(),
+        );
+        assert_eq!(
+            resolve_browser_pool_token_from_env(&env).as_deref(),
+            Some("synthetic-env-token")
+        );
     }
 
     #[test]
