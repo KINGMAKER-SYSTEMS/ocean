@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -216,6 +217,32 @@ class GatewayTests(unittest.TestCase):
         sock = self.open_websocket()
         self.service.release("alpha")
         self.assertTrue(self.wait_closed(sock))
+
+    def test_a_slow_docker_call_in_reconcile_does_not_stall_live_tunnels(self):
+        sock = self.open_websocket()
+        listing = threading.Event()
+        original = self.runtime.list_containers
+
+        def slow_list():
+            listing.set()
+            time.sleep(2)
+            return original()
+
+        with patch.object(self.runtime, "list_containers", side_effect=slow_list):
+            sweep = threading.Thread(target=self.service.reconcile, daemon=True)
+            sweep.start()
+            self.assertTrue(listing.wait(5))
+            started = time.monotonic()
+            sock.sendall(b"\x81\x04ping")
+            self.assertEqual(recv_until(sock, b"ping"), b"\x81\x04ping")
+            self.assertLess(time.monotonic() - started, 0.5)
+            sweep.join(5)
+
+    def test_an_expired_lease_closes_its_tunnel_before_any_sweep(self):
+        sock = self.open_websocket()
+        self.lease.expires_at = time.time() - 1  # no sweep runs in this test
+        self.assertTrue(self.wait_closed(sock))
+        self.assertEqual(self.get(self.prefix("cdp") + "/json")[0], 404)
 
     def test_box_closing_closes_the_client_side(self):
         sock = self.open_websocket()

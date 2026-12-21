@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -42,6 +43,7 @@ class FakeRuntime:
         self.vanished = set()
         self.fail_remove = set()
         self.network_removals = []
+        self.volume_removals = []
         self.vnc_passwords = {}
 
     def create(self, session_id, headful, seed_profile=None, vnc_passwords=None):
@@ -69,6 +71,13 @@ class FakeRuntime:
 
     def list_networks(self):
         return sorted(self.networks)
+
+    def list_volumes(self):
+        return sorted(v[len(pool.VOLUME_PREFIX):] for v in self.volumes)
+
+    def remove_volume(self, session_id):
+        self.volume_removals.append(session_id)
+        self.volumes.discard(pool.volume_for(session_id))
 
     def list_containers(self):
         return self._live_containers()
@@ -444,6 +453,154 @@ class IsolationAndReapingTests(PoolServiceTests):
         self.assertEqual(self.runtime.networks, set())
 
 
+class ConcurrencyAndOrphanTests(PoolServiceTests):
+    """No docker call under the pool lock, reservation identity, busy sessions and labelled volumes."""
+
+    def gate_create(self):
+        """Make runtime.create block until the returned event is set; returns (entered, release)."""
+        entered, release = threading.Event(), threading.Event()
+        original = self.runtime.create
+
+        def gated(*args, **kwargs):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return original(*args, **kwargs)
+
+        patcher = patch.object(self.runtime, "create", side_effect=gated)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return entered, release
+
+    def run_in_thread(self, call):
+        result = {}
+
+        def target():
+            try:
+                result["value"] = call()
+            except Exception as exc:  # noqa: BLE001 - reported to the test
+                result["error"] = exc
+
+        thread = threading.Thread(target=target, daemon=True)
+        thread.start()
+        return thread, result
+
+    def test_reacquire_while_a_released_launch_is_in_flight_is_409_and_nothing_leaks(self):
+        entered, release = self.gate_create()
+        first, result = self.run_in_thread(lambda: self.pool.acquire("x"))
+        self.assertTrue(entered.wait(5))
+        self.pool.release("x")  # the client gave up on the slow launch
+        self.assertPoolError(409, "session_busy", lambda: self.pool.acquire("x"))
+        release.set()
+        first.join(5)
+        self.assertEqual((result["error"].status, result["error"].code), (503, "launch_aborted"))
+        self.assertEqual(self.runtime.removed, ["x"])  # the late container was removed, not leaked
+        lease = self.pool.acquire("x")  # and the id is free again
+        self.assertEqual(self.pool.lease("x"), lease)
+        self.assertEqual(self.runtime.created_count, 2)
+
+    def test_a_reservation_is_only_filled_if_it_is_still_the_same_object(self):
+        entered, release = self.gate_create()
+        first, result = self.run_in_thread(lambda: self.pool.acquire("x"))
+        self.assertTrue(entered.wait(5))
+        impostor = pool.Lease("x", 0.0, 0.0)
+        with self.pool._lock:
+            self.pool._leases["x"] = impostor
+        release.set()
+        first.join(5)
+        self.assertEqual(result["error"].code, "launch_aborted")
+        self.assertIsNone(impostor.container)
+        self.assertIs(self.pool.lease("x"), impostor)
+
+    def test_docker_calls_never_hold_the_pool_lock(self):
+        self.pool.acquire("alpha")
+        self.pool.acquire("beta")
+        slow = threading.Event()
+        original_list = self.runtime.list_containers
+
+        def slow_list():
+            slow.set()
+            time.sleep(1.5)
+            return original_list()
+
+        with patch.object(self.runtime, "list_containers", side_effect=slow_list):
+            thread, _ = self.run_in_thread(self.pool.reconcile)
+            self.assertTrue(slow.wait(5))
+            started = time.monotonic()
+            self.assertIsNotNone(self.pool.lease("alpha"))
+            self.pool.renew("alpha")
+            self.pool.list_sessions("127.0.0.1")
+            self.assertLess(time.monotonic() - started, 0.5)
+            thread.join(5)
+        original_remove = self.runtime.remove
+
+        def slow_remove(container):
+            slow.set()
+            time.sleep(1.5)
+            return original_remove(container)
+
+        slow.clear()
+        with patch.object(self.runtime, "remove", side_effect=slow_remove):
+            thread, _ = self.run_in_thread(lambda: self.pool.release("alpha"))
+            self.assertTrue(slow.wait(5))
+            started = time.monotonic()
+            self.pool.renew("beta")
+            self.assertPoolError(409, "session_busy", lambda: self.pool.acquire("alpha"))
+            self.assertLess(time.monotonic() - started, 0.5)
+            thread.join(5)
+        self.pool.acquire("alpha")
+
+    def test_a_lease_launched_after_the_listing_is_not_reaped(self):
+        self.pool.acquire("alpha")
+        original_list = self.runtime.list_containers
+
+        def list_then_launch():
+            listed = original_list()
+            self.pool.acquire("late")  # finishes after docker ps answered
+            return listed
+
+        with patch.object(self.runtime, "list_containers", side_effect=list_then_launch):
+            self.assertEqual(self.pool.reconcile(), 0)
+        self.assertIsNotNone(self.pool.lease("late"))
+        self.assertEqual(self.runtime.removed, [])
+
+    def test_ended_flag_is_set_on_every_exit_path(self):
+        released = self.pool.acquire("a")
+        self.pool.release("a")
+        self.assertTrue(released.ended)
+        expired = self.pool.acquire("b")
+        self.now += pool.DEFAULT_TTL_SECONDS + 1
+        self.pool.expire_idle()
+        self.assertTrue(expired.ended)
+        reaped = self.pool.acquire("c")
+        self.runtime.dead.add("c")
+        self.pool.reconcile()
+        self.assertTrue(reaped.ended)
+        drained = self.pool.acquire("d")
+        self.pool.drain()
+        self.assertTrue(drained.ended)
+
+    def test_orphan_volumes_are_removed_but_launching_and_leased_sessions_keep_theirs(self):
+        self.pool.acquire("alpha")
+        self.runtime.volumes |= {pool.volume_for("orphan"), pool.volume_for("launching")}
+        with self.pool._lock:
+            self.pool._busy.add("launching")
+        self.pool.reconcile()
+        self.assertEqual(self.runtime.volume_removals, ["orphan"])
+        self.assertEqual(self.runtime.list_volumes(), ["alpha", "launching"])
+
+    def test_someone_elses_failed_expiry_does_not_fail_my_renew(self):
+        self.pool.acquire("alpha")
+        self.now += pool.DEFAULT_TTL_SECONDS - 10
+        self.pool.acquire("beta")
+        self.runtime.fail_remove.add("alpha")
+        self.now += 20
+        self.assertEqual(self.pool.renew("beta").session_id, "beta")
+        self.assertIsNone(self.pool.lease("alpha"))  # dropped; reconcile retries the removal
+        self.runtime.fail_remove.clear()
+        self.pool.reconcile()
+        self.assertIn("alpha", self.runtime.removed)
+
+
 class AdvertiseHostTests(PoolServiceTests):
     def test_ip_literals_and_localhost_are_accepted(self):
         for host in ("127.0.0.1", "100.64.0.7", "::1", "[::1]", "localhost"):
@@ -574,7 +731,8 @@ class DockerRuntimeContractTests(unittest.TestCase):
             container = runtime.create("s1", True, "/seeds/default", vnc_passwords=self.PASSWORDS)
         get_json.assert_called_once_with("http://127.0.0.1:49153/json/version")
         self.assertEqual(container, pool.Container("s1", "abc123", 49153, 49154, "/devtools/browser/guid-1"))
-        self.assertEqual(self.calls[0], ["docker", "volume", "create", "ocean-browser-profile-s1"])
+        self.assertEqual(self.calls[0], ["docker", "volume", "create", "--label", "agentsworld.job=ocean-browser-pool",
+                                         "--label", "ocean.browser-pool.session=s1", "ocean-browser-profile-s1"])
         self.assertEqual(self.calls[1], [
             "docker", "network", "create",
             "--label", "agentsworld.job=ocean-browser-pool",
@@ -632,7 +790,7 @@ class DockerRuntimeContractTests(unittest.TestCase):
                 runtime.create("s1", False, vnc_passwords=self.PASSWORDS)
         self.assertEqual(caught.exception.message, "browser never became ready")
         self.assertEqual([c[1:4] for c in self.calls[-3:]],
-                         [["rm", "--force", "ocean-browser-s1"], ["volume", "rm", "ocean-browser-profile-s1"],
+                         [["rm", "--force", "abc123"], ["volume", "rm", "ocean-browser-profile-s1"],
                                  ["network", "rm", "ocean-browser-net-s1"]])
 
     def test_cdp_readiness_retries_until_a_browser_target_appears(self):
@@ -655,7 +813,8 @@ class DockerRuntimeContractTests(unittest.TestCase):
         self.answers[("run", "--detach")] = ("", "docker: daemon error", 125)
         with self.assertRaises(pool.RuntimeUnavailable):
             runtime.create("s1", False, vnc_passwords=self.PASSWORDS)
-        self.assertEqual(self.calls[0], ["docker", "volume", "create", "ocean-browser-profile-s1"])
+        self.assertEqual(self.calls[0], ["docker", "volume", "create", "--label", "agentsworld.job=ocean-browser-pool",
+                                         "--label", "ocean.browser-pool.session=s1", "ocean-browser-profile-s1"])
         self.assertEqual(self.calls[1][:3], ["docker", "network", "create"])
         self.assertEqual(self.calls[2][:2], ["docker", "run"])
         tail = [c[1:4] for c in self.calls[3:]]

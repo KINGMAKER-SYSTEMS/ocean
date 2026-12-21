@@ -130,6 +130,7 @@ class Lease:
     headful: bool = False
     vnc_password: str = field(default="", repr=False)
     view_password: str = field(default="", repr=False)
+    ended: bool = False  # set (lock-free to read) once the lease leaves the pool; the gateway closes its tunnels
     # Session gateway capabilities (gateway.py): one for CDP, one for noVNC, so
     # a view-only link never carries the key to the unauthenticated CDP.
     cdp_cap: str = field(default="", repr=False)
@@ -412,27 +413,41 @@ class DockerRuntime:
         """
         if vnc_passwords is None:
             raise ValueError("create needs the session's VNC passwords")
-        volume = volume_for(session_id)
-        self.run("volume", "create", volume)
+        self.run(*self._volume_args(session_id))
+        container_id = None
         try:
             self.run(*self._network_args(session_id))
             if seed_profile is not None:
                 self._seed(session_id, seed_profile)
-            container_id = self.run(*self.run_args(session_id, headful)).stdout.strip()
-            if not container_id:
+            container_id = self.run(*self.run_args(session_id, headful)).stdout.strip() or None
+            if container_id is None:
                 raise RuntimeUnavailable("docker run returned no container id")
             self._deliver_vnc_secrets(container_id, vnc_passwords)
             cdp_port = self._host_port(container_id, CDP_PORT)
             vnc_port = self._host_port(container_id, VNC_PORT)
             return Container(session_id, container_id, cdp_port, vnc_port, self._cdp_path(cdp_port))
         except Exception:
-            self.discard(session_id)
+            self.discard(session_id, container_id)
             raise
 
-    def discard(self, session_id):
-        """Best-effort teardown by session name after a failed launch; never raises."""
+    def _volume_args(self, session_id):
+        return [
+            "volume", "create",
+            "--label", f"{JOB_LABEL}={self.job}",
+            "--label", f"{SESSION_LABEL}={session_id}",
+            volume_for(session_id),
+        ]
+
+    def discard(self, session_id, container_id=None):
+        """Best-effort teardown after a failed launch; never raises.
+
+        Removes the container this launch created by id. Only when ``docker
+        run`` itself failed (no id) does it fall back to the session's
+        container name; PoolService never runs two launches or a launch and a
+        removal for one session at once, so that name is this launch's.
+        """
         try:
-            self.run("rm", "--force", NAME_PREFIX + session_id, check=False)
+            self.run("rm", "--force", container_id or NAME_PREFIX + session_id, check=False)
             self.run("volume", "rm", volume_for(session_id), check=False)
             self.run("network", "rm", network_for(session_id), check=False)
         except PoolError:
@@ -448,10 +463,17 @@ class DockerRuntime:
 
     def remove(self, container):
         """Remove the container, its volume and network; succeed only once both are confirmed gone."""
-        volume = volume_for(container.session_id)
         self.run("rm", "--force", container.container_id, check=False)
+        volume = volume_for(container.session_id)
         self.run("volume", "rm", volume, check=False)
         self.remove_network(container.session_id)
+        if self._volume_exists(volume):
+            raise RuntimeUnavailable(f"volume {volume} still present after removal")
+
+    def remove_volume(self, session_id):
+        """Remove the session's profile volume; succeed only once it is confirmed gone."""
+        volume = volume_for(session_id)
+        self.run("volume", "rm", volume, check=False)
         if self._volume_exists(volume):
             raise RuntimeUnavailable(f"volume {volume} still present after removal")
 
@@ -462,10 +484,9 @@ class DockerRuntime:
         if self._network_exists(network):
             raise RuntimeUnavailable(f"network {network} still present after removal")
 
-    def list_networks(self):
-        """Session ids of every network carrying this pool's job and session labels."""
+    def _list_labelled(self, kind, name_for):
         text = self.run(
-            "network", "ls",
+            kind, "ls",
             "--filter", f"label={SESSION_LABEL}",
             "--filter", f"label={JOB_LABEL}={self.job}",
             "--format", NETWORK_LIST_FORMAT,
@@ -473,9 +494,17 @@ class DockerRuntime:
         sessions = []
         for line in text.splitlines():
             name, _, session_id = line.partition("\t")
-            if session_id and name == network_for(session_id):
+            if session_id and name == name_for(session_id):
                 sessions.append(session_id)
         return sessions
+
+    def list_networks(self):
+        """Session ids of every network carrying this pool's job and session labels."""
+        return self._list_labelled("network", network_for)
+
+    def list_volumes(self):
+        """Session ids of every profile volume carrying this pool's job and session labels."""
+        return self._list_labelled("volume", volume_for)
 
     def list_containers(self):
         """Every container carrying this pool's job and session labels, with its state and host ports."""
@@ -545,6 +574,7 @@ class PoolService:
         self._clock = clock
         self._lock = threading.RLock()
         self._leases = {}
+        self._busy = set()  # sessions with a launch or removal in flight that no live lease owns
         self._draining = False
         self.gateway_port = None  # set by gateway.start_gateway; documents then route through it
 
@@ -609,53 +639,70 @@ class PoolService:
                 })
             return {"sessions": sessions}
 
+    def now(self):
+        """The pool clock in epoch seconds. Lock-free, for the gateway's per-tick expiry check."""
+        return self._clock()
+
     def acquire(self, session_id, seed_profile=None, headful=False):
         """Lease a browser for ``session_id``: reserved first, then launched.
 
         Reservations count against ``max_sessions`` and the disk floor is
-        checked before anything is created. A failed launch frees its
-        reservation; a session released mid-launch has its late container
-        removed instead of leaked. Each lease gets a fresh control and
-        view-only VNC password.
+        checked before anything is created. Docker is never called with the
+        lock held. The reservation is filled or dropped only if it is still
+        the same object, and the session stays busy (409 ``session_busy`` to a
+        new acquire) until its launch, or the removal of a container launched
+        for a reservation released mid-launch, has finished. Each lease gets a
+        fresh control and view-only VNC password.
         """
         require_session_id(session_id)
         seed = self.resolve_seed(seed_profile) if seed_profile is not None else None
-        self.expire_idle()
+        self._expire_quietly()
+        free_gb = self._disk_free_gb()  # may run a container: outside the lock
         with self._lock:
             if self._draining:
                 raise PoolError(503, "draining", "pool is draining")
             if session_id in self._leases:
                 raise PoolError(409, "session_exists", "session already holds a lease")
+            if session_id in self._busy:
+                raise PoolError(409, "session_busy", "an earlier launch or removal for this session is still running")
             if len(self._leases) >= self.max_sessions:
                 raise PoolError(429, "capacity_reached", f"pool already holds {self.max_sessions} sessions")
-            free_gb = self._disk_free_gb()
             if free_gb < self.min_free_gb:
                 raise PoolError(507, "low_disk", f"{free_gb:.1f} GB free is below the {self.min_free_gb} GB floor")
-            self._leases[session_id] = Lease(session_id, 0.0, 0.0, None, bool(headful))
+            reservation = Lease(session_id, 0.0, 0.0, None, bool(headful))
+            self._leases[session_id] = reservation
+            self._busy.add(session_id)
         vnc_passwords = new_vnc_passwords()
         try:
             container = self._runtime.create(session_id, bool(headful), seed, vnc_passwords=vnc_passwords)
         except Exception as exc:
             with self._lock:
-                self._leases.pop(session_id, None)
+                if self._leases.get(session_id) is reservation:
+                    del self._leases[session_id]
+                reservation.ended = True
+                self._busy.discard(session_id)
             if isinstance(exc, PoolError):
                 raise
             raise RuntimeUnavailable("browser launch failed") from exc
         with self._lock:
-            lease = self._leases.get(session_id)
-            if lease is not None:
-                lease.container = container
-                lease.vnc_password, lease.view_password = vnc_passwords
-                lease.cdp_cap, lease.vnc_cap = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
-                lease.created_at = self._clock()
-                lease.expires_at = lease.created_at + self.ttl_seconds
-                return lease
-        self._remove(container)
+            if self._leases.get(session_id) is reservation and not reservation.ended:
+                reservation.container = container
+                reservation.vnc_password, reservation.view_password = vnc_passwords
+                reservation.cdp_cap, reservation.vnc_cap = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+                reservation.created_at = self._clock()
+                reservation.expires_at = reservation.created_at + self.ttl_seconds
+                self._busy.discard(session_id)
+                return reservation
+        try:
+            self._remove(container)  # released mid-launch: the session stays busy until this is gone
+        finally:
+            with self._lock:
+                self._busy.discard(session_id)
         raise PoolError(503, "launch_aborted", "session was released during launch")
 
     def renew(self, session_id):
         """Extend the session's lease by the TTL from now; 404 once it has lapsed."""
-        self.expire_idle()
+        self._expire_quietly()
         with self._lock:
             lease = self._leases.get(session_id)
             if lease is None or lease.container is None:
@@ -664,13 +711,20 @@ class PoolService:
             return lease
 
     def release(self, session_id):
-        """End the session's lease and remove its container; 404 when it holds none."""
+        """End the session's lease and remove its container; 404 when it holds none.
+
+        Releasing an in-flight reservation leaves the container to the launch,
+        which removes it when it finishes.
+        """
         with self._lock:
             lease = self._leases.pop(session_id, None)
-        if lease is None:
-            raise PoolError(404, "not_found", "no lease for session")
-        if lease.container is not None:
-            self._remove(lease.container)
+            if lease is None:
+                raise PoolError(404, "not_found", "no lease for session")
+            lease.ended = True
+            if lease.container is None:
+                return lease
+            self._busy.add(session_id)
+        self._teardown([lease])
         return lease
 
     def expire_idle(self):
@@ -681,41 +735,53 @@ class PoolService:
         """
         with self._lock:
             expired = self._expire_locked()
-            self._remove_all([lease.container for lease in expired])
-            return len(expired)
+        self._teardown(expired)
+        return len(expired)
 
     def reconcile(self):
         """Converge Docker and the leases; returns how many containers were removed.
 
         Removes pool containers no lease owns, ends leases whose container
         exited or vanished (removing its container, volume and network and
-        freeing the slot), then removes pool networks no lease owns.
-        In-flight reservations are left alone. Every removal is attempted
-        before the first failure is raised, so one stuck container never
-        shields the rest.
+        freeing the slot), then removes pool networks and volumes no lease
+        owns. Docker is listed and called outside the lock; a lease is judged
+        only if it was already launched before the listing and is still the
+        same object, and sessions with a launch or removal in flight are left
+        alone. Every removal is attempted before the first failure is raised,
+        so one stuck container never shields the rest.
         """
         with self._lock:
-            listed = self._runtime.list_containers()
-            doomed = [c for c in listed if c.session_id not in self._leases]
-            for lease in list(self._leases.values()):
-                if lease.container is None:
+            judged = {sid: lease for sid, lease in self._leases.items() if lease.container is not None}
+        listed = self._runtime.list_containers()
+        with self._lock:
+            orphans = [c for c in listed if c.session_id not in self._leases and c.session_id not in self._busy]
+            ended = []
+            for sid, lease in judged.items():
+                if self._leases.get(sid) is not lease:
                     continue
                 match = next((c for c in listed if _same_container(c.container_id, lease.container.container_id)), None)
                 if match is None or not match.running:
-                    del self._leases[lease.session_id]
-                    doomed.append(lease.container)
-            failure = None
-            try:
-                self._remove_all(doomed)
-            except PoolError as exc:
-                failure = exc
-            try:
-                self._remove_orphan_networks()
-            except PoolError as exc:
-                failure = failure or exc
-            if failure is not None:
-                raise failure
-            return len(doomed)
+                    del self._leases[sid]
+                    lease.ended = True
+                    ended.append(lease)
+            doomed = orphans + [lease.container for lease in ended]
+            sessions = {c.session_id for c in doomed}
+            self._busy.update(sessions)
+        failure = None
+        try:
+            self._remove_all(doomed)
+        except PoolError as exc:
+            failure = exc
+        finally:
+            with self._lock:
+                self._busy.difference_update(sessions)
+        try:
+            self._remove_orphan_networks_and_volumes()
+        except PoolError as exc:
+            failure = failure or exc
+        if failure is not None:
+            raise failure
+        return len(doomed)
 
     def drain(self):
         """Refuse new leases, release every lease and remove every pool container."""
@@ -723,8 +789,12 @@ class PoolService:
             self._draining = True
             leases = list(self._leases.values())
             self._leases.clear()
+            launched = [lease for lease in leases if lease.container is not None]
+            for lease in leases:
+                lease.ended = True
+            self._busy.update(lease.session_id for lease in launched)
         try:
-            self._remove_all([lease.container for lease in leases if lease.container is not None])
+            self._teardown(launched)
         except PoolError:
             pass  # what failed is an orphan now: reconcile below retries it and raises if it stays
         return len(leases) + self.reconcile()
@@ -758,25 +828,56 @@ class PoolService:
     # Internals --------------------------------------------------------------
 
     def _expire_locked(self):
-        """Drop leases whose container outlived its TTL and return them for removal. Caller holds the lock."""
+        """Drop leases whose container outlived its TTL, mark them busy and return them. Caller holds the lock."""
         now = self._clock()
         expired = [lease for lease in self._leases.values() if lease.container is not None and lease.expires_at <= now]
         for lease in expired:
             del self._leases[lease.session_id]
+            lease.ended = True
+            self._busy.add(lease.session_id)
         return expired
 
-    def _remove_orphan_networks(self):
-        """Remove pool networks whose session holds no lease (a launch or removal died midway). Lock held."""
+    def _expire_quietly(self):
+        """Expire idle leases on the caller's path without failing it for someone else's stuck box.
+
+        A failed removal leaves an orphan that the sweep's ``reconcile`` retries.
+        """
+        try:
+            self.expire_idle()
+        except PoolError:
+            pass
+
+    def _teardown(self, leases):
+        """Remove the leases' containers outside the lock; their sessions stay busy until done."""
+        try:
+            self._remove_all([lease.container for lease in leases])
+        finally:
+            with self._lock:
+                self._busy.difference_update(lease.session_id for lease in leases)
+
+    def _remove_orphan_networks_and_volumes(self):
+        """Remove pool networks and volumes whose session holds no lease and has nothing in flight.
+
+        Listed outside the lock, checked under it, removed outside it again.
+        """
+        listed = [(sid, self._runtime.remove_network) for sid in self._runtime.list_networks()]
+        listed += [(sid, self._runtime.remove_volume) for sid in self._runtime.list_volumes()]
+        with self._lock:
+            doomed = [(sid, remove) for sid, remove in listed if sid not in self._leases and sid not in self._busy]
+            sessions = {sid for sid, _ in doomed}
+            self._busy.update(sessions)
         failure = None
-        for session_id in self._runtime.list_networks():
-            if session_id in self._leases:
-                continue
-            try:
-                self._runtime.remove_network(session_id)
-            except PoolError as exc:
-                failure = failure or exc
-            except Exception:
-                failure = failure or RuntimeUnavailable("network removal failed")
+        try:
+            for sid, remove in doomed:
+                try:
+                    remove(sid)
+                except PoolError as exc:
+                    failure = failure or exc
+                except Exception:
+                    failure = failure or RuntimeUnavailable("network or volume removal failed")
+        finally:
+            with self._lock:
+                self._busy.difference_update(sessions)
         if failure is not None:
             raise failure
 

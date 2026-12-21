@@ -123,15 +123,24 @@ def send_status(sock, status):
 
 
 def pipe(a, b, alive, idle_seconds, tick=LEASE_CHECK_SECONDS):
-    """Copy bytes both ways until either side closes, ``alive()`` turns False, or nothing moves for ``idle_seconds``."""
+    """Copy bytes both ways until either side closes, ``alive()`` turns False, or nothing moves for ``idle_seconds``.
+
+    ``alive()`` is consulted once per ``tick``, never per chunk, so a busy
+    stream costs nothing extra and never waits on the pool.
+    """
     with selectors.DefaultSelector() as selector:
         selector.register(a, selectors.EVENT_READ, b)
         selector.register(b, selectors.EVENT_READ, a)
-        last = time.monotonic()
-        while alive():
+        last = checked = time.monotonic()
+        while True:
             ready = selector.select(tick)
+            now = time.monotonic()
+            if now - checked >= tick or not ready:
+                if not alive():
+                    return
+                checked = now
             if not ready:
-                if time.monotonic() - last >= idle_seconds:
+                if now - last >= idle_seconds:
                     return
                 continue
             for key, _ in ready:
@@ -161,8 +170,7 @@ class GatewayHandler(socketserver.BaseRequestHandler):
             client.settimeout(server.idle_timeout)
             upstream.settimeout(server.idle_timeout)
             upstream.sendall(upstream_head(method, path, version, headers, port) + early)
-            pipe(client, upstream, lambda: not server.closing and server.service.lease(session_id) is lease,
-                 server.idle_timeout)
+            pipe(client, upstream, lambda: server.lease_alive(lease), server.idle_timeout)
         except Reject as exc:
             send_status(client, exc.status)
         except OSError:
@@ -205,11 +213,16 @@ class GatewayServer(socketserver.ThreadingTCPServer):
     def authorize(self, session_id, cap, kind):
         """The live lease when ``cap`` is its ``kind`` capability; one 404 for every other case."""
         lease = self.service.lease(session_id) if pool.SESSION_ID_PATTERN.fullmatch(session_id) else None
-        expected = getattr(lease, f"{kind}_cap", "") if lease is not None and lease.container is not None else ""
+        live = lease is not None and lease.container is not None and self.lease_alive(lease)
+        expected = getattr(lease, f"{kind}_cap", "") if live else ""
         matched = hmac.compare_digest(cap.encode("latin-1"), (expected or "\0" * 43).encode("latin-1"))
         if not (matched and expected):
             raise Reject(404)
         return lease
+
+    def lease_alive(self, lease):
+        """Lock-free: the gateway is open, the lease has not ended and has not run past its expiry."""
+        return not self.closing and not lease.ended and lease.expires_at > self.service.now()
 
     def track(self, *socks):
         with self._open_lock:
