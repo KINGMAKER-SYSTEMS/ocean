@@ -124,6 +124,14 @@ transcripts by session id.
   `cargo test --locked -p ocean-agent --lib turn_limit_reports_the_outcome_and_persists_the_reply`
   and `cargo test --locked -p ocean-agent --lib stop_hook_continuations_share_max_turns_budget`;
   the daemon `agent_turn_max_turns` integration test covers trimmed history.
+- In `ocean.toml`, `[browser]` picks where each session's browser runs:
+  `backend = "local"` (default; private headless Chrome per session, `headful`
+  opts into a window) or `"remote"` with an http(s) `pool_url` (a browser
+  computer leased from the browser pool; `fallback_local` defaults false).
+  `max_sessions` (4) and `idle_secs` (900) must be at least 1; unknown keys are
+  rejected, so the pool token can never be put here (it lives in the auth
+  file). `AgentRuntime::browser()` hands the daemon the one `BrowserProvider`;
+  `shutdown_browsers` runs at daemon shutdown.
 - In `ocean.toml`, `[provider_round_timeout_secs]` sets positive total ceilings
   for a provider or exact route, for example `glm = 1800` and
   `"glm/glm-5.4" = 2400`. Exact route wins, then provider, then

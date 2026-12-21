@@ -27,7 +27,12 @@ pub mod inspect;
 pub mod nav;
 pub mod network;
 pub mod perceive;
+pub mod remote;
 pub mod tabs;
+
+pub use remote::{
+    BrowserBox, BrowserLease, PoolTokenSource, RemoteBrowserConfig, RemoteBrowserPool,
+};
 
 #[cfg(feature = "legacy-chromium")]
 use std::collections::HashMap;
@@ -83,6 +88,9 @@ pub struct BrowserProviderConfig {
     pub extension_dir: Option<PathBuf>,
     /// Explicit Chrome binary (`None` = auto-detect).
     pub chrome_executable: Option<PathBuf>,
+    /// Lease each session's browser from a browser pool instead of launching
+    /// one on this machine (`None` = local).
+    pub remote: Option<RemoteBrowserConfig>,
 }
 
 impl Default for BrowserProviderConfig {
@@ -95,6 +103,7 @@ impl Default for BrowserProviderConfig {
             temp_root: None,
             extension_dir: None,
             chrome_executable: None,
+            remote: None,
         }
     }
 }
@@ -105,6 +114,13 @@ const BROWSER_SINGLE_FLIGHT_TIMEOUT: Duration = Duration::from_secs(40);
 const BROWSER_LIVENESS_TIMEOUT: Duration = Duration::from_secs(3);
 #[cfg(feature = "legacy-chromium")]
 const BROWSER_LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How often the background task reaps idle browsers and renews leases.
+#[cfg(feature = "legacy-chromium")]
+const MAINTENANCE_TICK: Duration = Duration::from_secs(20);
+/// A lease that ends within this window is renewed now.
+#[cfg(feature = "legacy-chromium")]
+const RENEW_WITHIN: Duration = Duration::from_secs(90);
 
 #[cfg(feature = "legacy-chromium")]
 #[derive(Clone, Copy)]
@@ -281,6 +297,9 @@ struct BrowserPool<H> {
     idle: Duration,
     deadlines: BrowserDeadlines,
     slots: std::sync::Mutex<HashMap<String, Arc<SessionSlot<H>>>>,
+    /// Set when browsers are leased from a browser pool. Closing a session's
+    /// browser then also gives its lease back.
+    remote: Option<Arc<RemoteBrowserPool>>,
 }
 
 /// Frees a session's slot again when its first launch failed, timed out or was
@@ -322,12 +341,91 @@ impl<H> BrowserPool<H> {
 
 #[cfg(feature = "legacy-chromium")]
 impl<H: PoolHandle> BrowserPool<H> {
-    fn new(max_sessions: usize, idle: Duration, deadlines: BrowserDeadlines) -> Self {
+    fn new(
+        max_sessions: usize,
+        idle: Duration,
+        deadlines: BrowserDeadlines,
+        remote: Option<Arc<RemoteBrowserPool>>,
+    ) -> Self {
         Self {
             max_sessions,
             idle,
             deadlines,
             slots: std::sync::Mutex::new(HashMap::new()),
+            remote,
+        }
+    }
+
+    /// Get this session's browser from wherever the provider is configured to
+    /// find one. Local backend: `launch_local`. Remote backend: lease from the
+    /// pool, then `connect` to the leased browser; when that fails the call
+    /// reports `browser_host_unavailable:` and only uses `launch_local` if
+    /// `fallback_local` was switched on.
+    async fn get<Connect, ConnectFuture, Launch, LaunchFuture>(
+        &self,
+        session_id: &str,
+        connect: Connect,
+        launch_local: Launch,
+    ) -> Result<Arc<H>, String>
+    where
+        Connect: FnOnce(String) -> ConnectFuture + Send,
+        ConnectFuture: Future<Output = Result<H, String>> + Send,
+        Launch: FnOnce() -> LaunchFuture + Send,
+        LaunchFuture: Future<Output = Result<H, String>> + Send,
+    {
+        let remote = self.remote.clone();
+        let session = session_id.to_string();
+        self.acquire(session_id, move || async move {
+            let Some(remote) = remote else {
+                return launch_local().await;
+            };
+            let leased = match remote.lease(&session).await {
+                Ok(lease) => match connect(lease.cdp_ws_url).await {
+                    Ok(handle) => return Ok(handle),
+                    Err(error) => {
+                        // Never keep a computer this session cannot drive.
+                        remote.release(&session).await;
+                        Err(format!(
+                            "browser_host_unavailable: could not connect to the leased browser: {error}"
+                        ))
+                    }
+                },
+                Err(reason) => Err(reason),
+            };
+            if remote.fallback_local() {
+                tracing::warn!("browser pool unavailable; using a local browser (fallback_local)");
+                return launch_local().await;
+            }
+            leased
+        })
+        .await
+    }
+
+    /// One pass of background upkeep: close idle browsers, give back leases
+    /// that have no browser behind them, renew leases that are about to end,
+    /// and drop a browser whose lease the pool has taken back so the session's
+    /// next tool call leases a fresh one.
+    async fn maintain(&self) {
+        self.reap_idle().await;
+        let Some(remote) = self.remote.clone() else {
+            return;
+        };
+        for session_id in remote.session_ids() {
+            if !self.slots().contains_key(&session_id) {
+                remote.release(&session_id).await;
+                continue;
+            }
+            if !remote.expires_within(&session_id, RENEW_WITHIN) {
+                continue;
+            }
+            if let Err(reason) = remote.renew(&session_id).await {
+                if remote.has_lease(&session_id) {
+                    tracing::warn!(%reason, "browser lease renewal failed; retrying next pass");
+                } else {
+                    tracing::warn!(%reason, "browser pool took a lease back; closing its browser");
+                    self.close_session(&session_id).await;
+                }
+            }
         }
     }
 
@@ -377,23 +475,25 @@ impl<H: PoolHandle> BrowserPool<H> {
         .await
     }
 
-    /// Close one session's browser and free its slot.
+    /// Close one session's browser, free its slot and give back its lease.
     async fn close_session(&self, session_id: &str) -> bool {
         let slot = self.slots().remove(session_id);
-        match slot {
-            Some(slot) => {
-                slot.close().await;
-                true
-            }
-            None => false,
+        let had_browser = slot.is_some();
+        if let Some(slot) = slot {
+            slot.close().await;
         }
+        let had_lease = match &self.remote {
+            Some(remote) => remote.release(session_id).await,
+            None => false,
+        };
+        had_browser || had_lease
     }
 
     /// Close every browser no tool has used for `idle`. A slot another caller
     /// is acquiring right now is never reaped.
     async fn reap_idle(&self) -> usize {
         let now = Instant::now();
-        let idle: Vec<Arc<SessionSlot<H>>> = {
+        let idle: Vec<(String, Arc<SessionSlot<H>>)> = {
             let mut slots = self.slots();
             let expired: Vec<String> = slots
                 .iter()
@@ -403,10 +503,16 @@ impl<H: PoolHandle> BrowserPool<H> {
                 })
                 .map(|(id, _)| id.clone())
                 .collect();
-            expired.iter().filter_map(|id| slots.remove(id)).collect()
+            expired
+                .into_iter()
+                .filter_map(|id| slots.remove(&id).map(|slot| (id, slot)))
+                .collect()
         };
-        for slot in &idle {
+        for (session_id, slot) in &idle {
             slot.close().await;
+            if let Some(remote) = &self.remote {
+                remote.release(session_id).await;
+            }
         }
         idle.len()
     }
@@ -415,6 +521,9 @@ impl<H: PoolHandle> BrowserPool<H> {
         let all: Vec<Arc<SessionSlot<H>>> = self.slots().drain().map(|(_, slot)| slot).collect();
         for slot in all {
             slot.close().await;
+        }
+        if let Some(remote) = &self.remote {
+            remote.release_all().await;
         }
     }
 
@@ -453,6 +562,27 @@ impl<H: PoolHandle> BrowserPool<H> {
 struct ProviderInner {
     cfg: BrowserProviderConfig,
     pool: BrowserPool<BrowserHandle>,
+    maintenance: std::sync::Once,
+}
+
+#[cfg(feature = "legacy-chromium")]
+impl ProviderInner {
+    /// Start the background upkeep task on first use. It holds no strong
+    /// reference, so it ends when the provider is dropped.
+    fn start_maintenance(self: &Arc<Self>) {
+        self.maintenance.call_once(|| {
+            let weak = Arc::downgrade(self);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(MAINTENANCE_TICK).await;
+                    let Some(inner) = weak.upgrade() else {
+                        return;
+                    };
+                    inner.pool.maintain().await;
+                }
+            });
+        });
+    }
 }
 
 /// One session's lazily-launched browser. Tools hold this and call
@@ -471,12 +601,20 @@ impl LazyBrowser {
     /// Get-or-launch this session's browser. Called from inside a tool's
     /// execute(). A dead cached handle is dropped and re-launched; when every
     /// slot is taken by other sessions the call fails with `browser_busy:`.
+    /// With the remote backend the browser is leased from the pool instead and
+    /// a pool failure is reported as `browser_host_unavailable:`.
     pub async fn get(&self) -> Result<Arc<BrowserHandle>, String> {
+        self.inner.start_maintenance();
         let cfg = self.inner.cfg.clone();
         self.inner
             .pool
-            .acquire(
+            .get(
                 &self.session_id,
+                |cdp_ws_url| async move {
+                    BrowserHandle::connect(&cdp_ws_url)
+                        .await
+                        .map_err(|error| error.to_string())
+                },
                 move || async move { launch_local(&cfg).await },
             )
             .await
@@ -568,7 +706,11 @@ pub struct BrowserProvider {
 /// but never launches anything — each tool returns the structured
 /// `browser_host_unavailable` error on execute.
 #[cfg(not(feature = "legacy-chromium"))]
-pub struct BrowserProvider;
+pub struct BrowserProvider {
+    /// Kept so leases made through [`BrowserProvider::remote_pool`] are listed
+    /// and released; this build's tools never lease.
+    remote: Option<Arc<RemoteBrowserPool>>,
+}
 
 impl std::fmt::Debug for BrowserProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -577,6 +719,14 @@ impl std::fmt::Debug for BrowserProvider {
 }
 
 impl BrowserProvider {
+    /// One entry per browser leased from the pool, with where to watch it.
+    /// Always empty for the local backend.
+    pub fn boxes(&self) -> Vec<BrowserBox> {
+        self.remote_pool()
+            .map(|remote| remote.boxes())
+            .unwrap_or_default()
+    }
+
     /// Legacy constructor kept so capability assembly compiles in both build
     /// modes. The shared profile arguments are ignored: every session now gets
     /// a private profile and browsers are headless unless
@@ -602,10 +752,20 @@ impl BrowserProvider {
             cfg.max_sessions,
             Duration::from_secs(cfg.idle_secs),
             BROWSER_DEADLINES,
+            cfg.remote.clone().map(RemoteBrowserPool::new).map(Arc::new),
         );
         Self {
-            inner: Arc::new(ProviderInner { cfg, pool }),
+            inner: Arc::new(ProviderInner {
+                cfg,
+                pool,
+                maintenance: std::sync::Once::new(),
+            }),
         }
+    }
+
+    /// The browser-pool client, when the remote backend is configured.
+    pub fn remote_pool(&self) -> Option<Arc<RemoteBrowserPool>> {
+        self.inner.pool.remote.clone()
     }
 
     /// Close one session's browser (killing Chrome and deleting its private
@@ -619,7 +779,8 @@ impl BrowserProvider {
         self.inner.pool.reap_idle().await
     }
 
-    /// Close every session's browser and delete every private profile.
+    /// Close every session's browser, delete every private profile and give
+    /// every lease back.
     pub async fn shutdown_all(&self) {
         self.inner.pool.shutdown_all().await
     }
@@ -640,19 +801,33 @@ impl BrowserProvider {
 /// exist so downstream crates need no `#[cfg]`.
 #[cfg(not(feature = "legacy-chromium"))]
 impl BrowserProvider {
-    pub fn with_config(_cfg: BrowserProviderConfig) -> Self {
-        Self
+    pub fn with_config(cfg: BrowserProviderConfig) -> Self {
+        Self {
+            remote: cfg.remote.map(RemoteBrowserPool::new).map(Arc::new),
+        }
     }
 
-    pub async fn close_session(&self, _session_id: &str) -> bool {
-        false
+    /// The browser-pool client, when the remote backend is configured.
+    pub fn remote_pool(&self) -> Option<Arc<RemoteBrowserPool>> {
+        self.remote.clone()
+    }
+
+    pub async fn close_session(&self, session_id: &str) -> bool {
+        match &self.remote {
+            Some(remote) => remote.release(session_id).await,
+            None => false,
+        }
     }
 
     pub async fn reap_idle(&self) -> usize {
         0
     }
 
-    pub async fn shutdown_all(&self) {}
+    pub async fn shutdown_all(&self) {
+        if let Some(remote) = &self.remote {
+            remote.release_all().await;
+        }
+    }
 
     pub async fn session_profile_dir(&self, _session_id: &str) -> Option<PathBuf> {
         None
@@ -1142,6 +1317,7 @@ mod pool_tests {
                         liveness: Duration::from_millis(100),
                         launch: Duration::from_millis(250),
                     },
+                    None,
                 ),
                 launches: Arc::new(AtomicUsize::new(0)),
                 closes: Arc::new(AtomicUsize::new(0)),
@@ -1349,6 +1525,317 @@ mod pool_tests {
         assert!(!provider.close_session("a").await);
         assert_eq!(provider.reap_idle().await, 0);
         provider.shutdown_all().await;
+    }
+}
+
+/// Remote backend behaviour against a scripted pool. Handles are fakes: the
+/// lease, renew, release and error paths run for real over HTTP, but no
+/// browser is launched or connected.
+#[cfg(all(test, feature = "legacy-chromium"))]
+mod remote_pool_tests {
+    use super::remote::mock::{error_json, lease_json, MockPool};
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Fake {
+        source: String,
+        closes: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl PoolHandle for Fake {
+        async fn is_alive(&self) -> bool {
+            true
+        }
+        async fn close(&self) {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+        }
+        fn profile_dir(&self) -> Option<PathBuf> {
+            None
+        }
+    }
+
+    struct Harness {
+        pool: BrowserPool<Fake>,
+        closes: Arc<AtomicUsize>,
+        connect_ok: bool,
+    }
+
+    impl Harness {
+        fn new(cfg: RemoteBrowserConfig) -> Self {
+            Self {
+                pool: BrowserPool::new(
+                    4,
+                    Duration::from_secs(900),
+                    BrowserDeadlines {
+                        single_flight: Duration::from_secs(5),
+                        liveness: Duration::from_secs(1),
+                        launch: Duration::from_secs(5),
+                    },
+                    Some(Arc::new(RemoteBrowserPool::new(cfg))),
+                ),
+                closes: Arc::new(AtomicUsize::new(0)),
+                connect_ok: true,
+            }
+        }
+
+        /// The handle's `source` says where the browser came from: the leased
+        /// CDP URL, or `local`.
+        async fn get(&self, session: &str) -> Result<Arc<Fake>, String> {
+            let connect_ok = self.connect_ok;
+            let (remote_closes, local_closes) = (self.closes.clone(), self.closes.clone());
+            self.pool
+                .get(
+                    session,
+                    move |cdp_ws_url| async move {
+                        if !connect_ok {
+                            return Err("websocket refused".to_string());
+                        }
+                        Ok(Fake {
+                            source: cdp_ws_url,
+                            closes: remote_closes,
+                        })
+                    },
+                    move || async move {
+                        Ok(Fake {
+                            source: "local".to_string(),
+                            closes: local_closes,
+                        })
+                    },
+                )
+                .await
+        }
+
+        fn remote(&self) -> Arc<RemoteBrowserPool> {
+            self.pool.remote.clone().unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn first_tool_call_leases_and_session_end_releases() {
+        let pool = MockPool::healthy().await;
+        let h = Harness::new(pool.config());
+
+        let a = h.get("a").await.unwrap();
+        assert_eq!(a.source, "ws://127.0.0.1:1/devtools/browser/1");
+        let again = h.get("a").await.unwrap();
+        assert!(Arc::ptr_eq(&a, &again), "one lease per session");
+        let b = h.get("b").await.unwrap();
+        assert_eq!(b.source, "ws://127.0.0.1:1/devtools/browser/2");
+        assert_eq!(pool.calls(), ["POST /sessions", "POST /sessions"]);
+        assert_eq!(h.remote().boxes().len(), 2);
+
+        assert!(h.pool.close_session("a").await);
+        assert_eq!(h.closes.load(Ordering::SeqCst), 1);
+        assert_eq!(pool.calls().last().unwrap(), "DELETE /sessions/a");
+        assert_eq!(h.remote().boxes().len(), 1);
+
+        h.pool.shutdown_all().await;
+        assert_eq!(pool.calls().last().unwrap(), "DELETE /sessions/b");
+        assert!(h.remote().boxes().is_empty());
+        assert!(h.pool.slots().is_empty());
+    }
+
+    #[tokio::test]
+    async fn pool_down_is_browser_host_unavailable_with_no_local_fallback() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let h = Harness::new(remote::mock::config(&url));
+
+        let error = h.get("a").await.err().unwrap();
+        assert_eq!(
+            error,
+            "browser_host_unavailable: could not connect to the browser pool"
+        );
+        assert!(h.pool.slots().is_empty(), "a refused session holds no slot");
+    }
+
+    #[tokio::test]
+    async fn pool_refusal_reaches_the_tool_with_the_pool_reason() {
+        let pool = MockPool::start(|_| (507, error_json("disk_low", "host disk is full"))).await;
+        let h = Harness::new(pool.config());
+        let error = h.get("a").await.err().unwrap();
+        assert_eq!(
+            error,
+            "browser_host_unavailable: the browser pool refused (507 disk_low): host disk is full"
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_local_is_used_only_when_switched_on() {
+        let pool = MockPool::start(|_| (503, error_json("pool_full", "none free"))).await;
+        let mut cfg = pool.config();
+        cfg.fallback_local = true;
+        let h = Harness::new(cfg);
+        let handle = h.get("a").await.unwrap();
+        assert_eq!(handle.source, "local");
+        assert!(h.remote().boxes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn lease_that_cannot_be_connected_is_given_back() {
+        let pool = MockPool::healthy().await;
+        let mut h = Harness::new(pool.config());
+        h.connect_ok = false;
+        let error = h.get("a").await.err().unwrap();
+        assert_eq!(
+            error,
+            "browser_host_unavailable: could not connect to the leased browser: websocket refused"
+        );
+        assert_eq!(pool.calls(), ["POST /sessions", "DELETE /sessions/a"]);
+        assert!(h.remote().boxes().is_empty());
+        assert!(h.pool.slots().is_empty());
+    }
+
+    #[tokio::test]
+    async fn idle_session_gives_its_lease_back() {
+        let pool = MockPool::healthy().await;
+        let mut h = Harness::new(pool.config());
+        h.pool.idle = Duration::from_millis(20);
+        h.get("a").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        h.pool.maintain().await;
+        assert_eq!(pool.calls(), ["POST /sessions", "DELETE /sessions/a"]);
+        assert_eq!(h.closes.load(Ordering::SeqCst), 1);
+        assert!(h.pool.slots().is_empty());
+    }
+
+    #[tokio::test]
+    async fn upkeep_renews_only_leases_that_are_about_to_end() {
+        let pool = MockPool::start(|request| {
+            let mut lease = lease_json(1);
+            if request.body["session_id"] == "ending" {
+                lease["expires_at"] =
+                    json!((chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc3339());
+            }
+            (200, lease)
+        })
+        .await;
+        let h = Harness::new(pool.config());
+        h.get("ending").await.unwrap();
+        h.get("fresh").await.unwrap();
+
+        h.pool.maintain().await;
+        h.pool.maintain().await;
+        assert_eq!(
+            pool.calls(),
+            [
+                "POST /sessions",
+                "POST /sessions",
+                // Renewed once; the renewed lease then has ten minutes left.
+                "POST /sessions/ending/renew",
+            ]
+        );
+        assert_eq!(h.closes.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn upkeep_closes_a_browser_whose_lease_the_pool_took_back() {
+        let pool = MockPool::start(|request| {
+            if request.path.ends_with("/renew") {
+                return (404, error_json("unknown_session", "expired"));
+            }
+            let mut lease = lease_json(1);
+            lease["expires_at"] = json!(chrono::Utc::now().to_rfc3339());
+            (201, lease)
+        })
+        .await;
+        let h = Harness::new(pool.config());
+        h.get("a").await.unwrap();
+
+        h.pool.maintain().await;
+        assert_eq!(h.closes.load(Ordering::SeqCst), 1, "dead browser is closed");
+        assert!(h.pool.slots().is_empty());
+        assert!(h.remote().boxes().is_empty());
+
+        h.get("a").await.expect("the next tool call leases again");
+        assert_eq!(
+            pool.calls(),
+            ["POST /sessions", "POST /sessions/a/renew", "POST /sessions"]
+        );
+    }
+
+    /// The issue's end-to-end check with a real browser: a headless Chrome
+    /// stands in for the pool's computer, the mock pool leases its DevTools
+    /// URL, and a real `browser_navigate` tool call drives it.
+    #[tokio::test]
+    #[ignore = "launches a real headless Chrome; set OCEAN_TEST_CHROME to its binary"]
+    async fn browser_tools_drive_the_leased_browser_and_release_it() {
+        let chrome = std::env::var_os("OCEAN_TEST_CHROME").expect("OCEAN_TEST_CHROME is set");
+        let pool_browser = BrowserHandle::launch_isolated(
+            LaunchConfig {
+                profile_dir: PathBuf::new(),
+                profile_directory: None,
+                extension_dir: None,
+                chrome_executable: Some(PathBuf::from(chrome)),
+                headless: true,
+                port: 0,
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("headless Chrome starts");
+        let profile = pool_browser.profile_dir().expect("isolated profile");
+        assert!(profile.is_dir());
+        let cdp_ws_url = pool_browser.websocket_address().await;
+        let pool = MockPool::start(move |_| {
+            let mut lease = lease_json(1);
+            lease["cdp_ws_url"] = json!(cdp_ws_url);
+            (201, lease)
+        })
+        .await;
+
+        let provider = BrowserProvider::with_config(BrowserProviderConfig {
+            remote: Some(pool.config()),
+            ..BrowserProviderConfig::default()
+        });
+        let ctx = SessionContext {
+            session_id: Some("s1".to_string()),
+            ..SessionContext::default()
+        };
+        let tools = provider.tools(&ctx).await;
+        let navigate = tools
+            .iter()
+            .find(|tool| tool.name() == "browser_navigate")
+            .unwrap();
+        let result = navigate
+            .execute(
+                "call-1",
+                json!({"url": "data:text/html,<title>leased computer</title>"}),
+            )
+            .await
+            .expect("navigate runs against the leased browser");
+        assert!(
+            format!("{:?}", result.content).contains("leased computer"),
+            "{:?}",
+            result.content
+        );
+        assert_eq!(provider.boxes().len(), 1);
+
+        assert!(provider.close_session("s1").await);
+        assert_eq!(pool.calls(), ["POST /sessions", "DELETE /sessions/s1"]);
+        assert!(provider.boxes().is_empty());
+        assert!(
+            pool_browser.is_alive().await,
+            "releasing a lease closes our connection, not the pool's browser"
+        );
+
+        pool_browser.close().await;
+        assert!(!profile.exists(), "closing removes the private profile");
+    }
+
+    #[tokio::test]
+    async fn upkeep_gives_back_a_lease_with_no_browser_behind_it() {
+        let pool = MockPool::healthy().await;
+        let h = Harness::new(pool.config());
+        // A lease whose launch never finished: recorded, but no slot.
+        h.remote().lease("orphan").await.unwrap();
+        h.pool.maintain().await;
+        assert_eq!(pool.calls(), ["POST /sessions", "DELETE /sessions/orphan"]);
+        assert!(h.remote().boxes().is_empty());
     }
 }
 

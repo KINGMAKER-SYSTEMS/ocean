@@ -99,6 +99,11 @@ impl BrowserHandle {
         self.profile_dir.clone()
     }
 
+    /// The DevTools websocket URL this handle is connected to.
+    pub async fn websocket_address(&self) -> String {
+        self.inner.lock().await.browser.websocket_address().clone()
+    }
+
     /// End this browser: kill the Chrome this handle launched and delete its
     /// private profile. Later calls on the handle fail and `is_alive` is false.
     pub async fn close(&self) {

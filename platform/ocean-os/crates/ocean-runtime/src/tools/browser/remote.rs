@@ -1,0 +1,733 @@
+//! Client for the browser pool: a small HTTP service that hands each Ocean
+//! session its own disposable computer (a container running Chromium with a
+//! DevTools endpoint and a VNC view).
+//!
+//! This module is plain HTTP and compiles in every build. It leases, renews
+//! and releases; it never starts or probes a browser. Driving the leased
+//! browser over CDP is the `legacy-chromium` backend's job (see `mod.rs`).
+//!
+//! Wire contract (every request carries `Authorization: Bearer <token>`):
+//! - `POST /sessions {"session_id","seed_profile"?,"headful"?}` → `201` lease
+//! - `POST /sessions/{id}/renew` → `200` lease
+//! - `DELETE /sessions/{id}` → `200`
+//! - `GET /health` → `200` JSON
+//! - lease = `{"cdp_ws_url","vnc_url","vnc_view_url","expires_at"}` with
+//!   `expires_at` an RFC 3339 UTC time
+//! - errors = `{"error":"<code>","message":"<text>"}` (flat)
+//!
+//! `cdp_ws_url` is opaque: it may point through a gateway path, so it is
+//! passed to the CDP client exactly as the pool sent it.
+//!
+//! Every failure a tool can see starts with `browser_host_unavailable:` and
+//! says why, so agents and surfaces can parse it.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+/// Starting a lease boots a container, so it gets longer than the other calls.
+const LEASE_TIMEOUT: Duration = Duration::from_secs(20);
+const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Looks up the pool bearer token each time it is needed, so rotating the
+/// token needs no daemon restart.
+pub type PoolTokenSource = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// Where the pool is and how to talk to it.
+#[derive(Clone)]
+pub struct RemoteBrowserConfig {
+    /// Pool base URL, for example `http://pool-host:7790`.
+    pub pool_url: String,
+    pub token: PoolTokenSource,
+    /// Use a local browser when the pool cannot give one. Off by default: a
+    /// pool outage is reported, never silently moved onto this machine.
+    pub fallback_local: bool,
+    /// Profile on the pool host to copy into each leased browser.
+    pub seed_profile: Option<String>,
+}
+
+impl std::fmt::Debug for RemoteBrowserConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The token source is never printed.
+        f.debug_struct("RemoteBrowserConfig")
+            .field("pool_url", &self.pool_url)
+            .field("fallback_local", &self.fallback_local)
+            .field("seed_profile", &self.seed_profile)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One session's leased browser, as the pool describes it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct BrowserLease {
+    pub cdp_ws_url: String,
+    pub vnc_url: String,
+    pub vnc_view_url: String,
+    /// RFC 3339 UTC time after which the pool takes the browser back.
+    pub expires_at: String,
+}
+
+/// A leased browser as the operator sees it: where to watch it and whether
+/// the operator has taken it over.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BrowserBox {
+    pub session_id: String,
+    pub vnc_url: String,
+    pub vnc_view_url: String,
+    pub expires_at: String,
+    pub operator_control: bool,
+}
+
+struct LeaseState {
+    lease: BrowserLease,
+    operator_control: bool,
+}
+
+/// Why a pool call failed. `status` is set when the pool itself answered.
+struct PoolError {
+    status: Option<u16>,
+    reason: String,
+}
+
+/// Leases held by this daemon, one per Ocean session.
+pub struct RemoteBrowserPool {
+    http: reqwest::Client,
+    cfg: RemoteBrowserConfig,
+    leases: Mutex<HashMap<String, LeaseState>>,
+}
+
+fn unavailable(reason: impl std::fmt::Display) -> String {
+    format!("browser_host_unavailable: {reason}")
+}
+
+impl RemoteBrowserPool {
+    pub fn new(cfg: RemoteBrowserConfig) -> Self {
+        let http = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .build()
+            .unwrap_or_default();
+        Self {
+            http,
+            cfg,
+            leases: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn fallback_local(&self) -> bool {
+        self.cfg.fallback_local
+    }
+
+    /// Get `session_id`'s browser from the pool. A lease this daemon already
+    /// holds is renewed and reused; one the pool still holds from before a
+    /// daemon restart (`409`) is adopted; otherwise a new one is created.
+    pub async fn lease(&self, session_id: &str) -> Result<BrowserLease, String> {
+        if self.has_lease(session_id) {
+            match self.renew_call(session_id).await {
+                Ok(lease) => return Ok(self.store(session_id, lease)),
+                Err(error) if error.status == Some(404) => {
+                    self.leases().remove(session_id);
+                }
+                Err(error) => return Err(unavailable(error.reason)),
+            }
+        }
+        let mut body = json!({ "session_id": session_id, "headful": true });
+        if let Some(seed) = &self.cfg.seed_profile {
+            body["seed_profile"] = json!(seed);
+        }
+        let created = self
+            .call(
+                reqwest::Method::POST,
+                &["sessions"],
+                Some(body),
+                LEASE_TIMEOUT,
+            )
+            .await;
+        let lease = match created {
+            Ok(value) => parse_lease(value),
+            Err(error) if error.status == Some(409) => self.renew_call(session_id).await,
+            Err(error) => Err(error),
+        }
+        .map_err(|error| unavailable(error.reason))?;
+        Ok(self.store(session_id, lease))
+    }
+
+    /// Extend `session_id`'s lease. When the pool no longer knows the lease
+    /// (`404`) it is forgotten here too, so [`Self::has_lease`] turns false.
+    pub async fn renew(&self, session_id: &str) -> Result<BrowserLease, String> {
+        match self.renew_call(session_id).await {
+            Ok(lease) => Ok(self.store(session_id, lease)),
+            Err(error) => {
+                if error.status == Some(404) {
+                    self.leases().remove(session_id);
+                }
+                Err(unavailable(error.reason))
+            }
+        }
+    }
+
+    /// Give `session_id`'s browser back. Returns whether a lease was held.
+    /// The lease is forgotten even when the pool cannot be reached: the pool
+    /// expires unrenewed leases on its own.
+    pub async fn release(&self, session_id: &str) -> bool {
+        if self.leases().remove(session_id).is_none() {
+            return false;
+        }
+        if let Err(error) = self
+            .call(
+                reqwest::Method::DELETE,
+                &["sessions", session_id],
+                None,
+                CALL_TIMEOUT,
+            )
+            .await
+        {
+            tracing::warn!(
+                reason = %error.reason,
+                "browser pool release failed; the pool will expire the lease"
+            );
+        }
+        true
+    }
+
+    /// Give every leased browser back.
+    pub async fn release_all(&self) {
+        for session_id in self.session_ids() {
+            self.release(&session_id).await;
+        }
+    }
+
+    /// `GET /health`: the pool's own status document.
+    pub async fn health(&self) -> Result<Value, String> {
+        self.call(reqwest::Method::GET, &["health"], None, CALL_TIMEOUT)
+            .await
+            .map_err(|error| unavailable(error.reason))
+    }
+
+    pub fn has_lease(&self, session_id: &str) -> bool {
+        self.leases().contains_key(session_id)
+    }
+
+    pub fn session_ids(&self) -> Vec<String> {
+        self.leases().keys().cloned().collect()
+    }
+
+    /// True when `session_id`'s lease ends within `within` (or its end time
+    /// cannot be read), so it should be renewed now.
+    pub fn expires_within(&self, session_id: &str, within: Duration) -> bool {
+        let Some(expires_at) = self
+            .leases()
+            .get(session_id)
+            .map(|state| state.lease.expires_at.clone())
+        else {
+            return false;
+        };
+        match chrono::DateTime::parse_from_rfc3339(&expires_at) {
+            Ok(expires) => {
+                let left = expires.signed_duration_since(chrono::Utc::now());
+                left.to_std().map_or(true, |left| left <= within)
+            }
+            Err(_) => true,
+        }
+    }
+
+    /// Every leased browser, ordered by session id.
+    pub fn boxes(&self) -> Vec<BrowserBox> {
+        let mut boxes: Vec<BrowserBox> = self
+            .leases()
+            .iter()
+            .map(|(session_id, state)| BrowserBox {
+                session_id: session_id.clone(),
+                vnc_url: state.lease.vnc_url.clone(),
+                vnc_view_url: state.lease.vnc_view_url.clone(),
+                expires_at: state.lease.expires_at.clone(),
+                operator_control: state.operator_control,
+            })
+            .collect();
+        boxes.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+        boxes
+    }
+
+    /// Mark `session_id`'s browser as taken over by the operator (or handed
+    /// back). False when the session holds no lease.
+    pub fn set_operator_control(&self, session_id: &str, on: bool) -> bool {
+        match self.leases().get_mut(session_id) {
+            Some(state) => {
+                state.operator_control = on;
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn operator_control(&self, session_id: &str) -> bool {
+        self.leases()
+            .get(session_id)
+            .is_some_and(|state| state.operator_control)
+    }
+
+    fn leases(&self) -> MutexGuard<'_, HashMap<String, LeaseState>> {
+        self.leases.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Record a fresh lease document, keeping the operator-control flag.
+    fn store(&self, session_id: &str, lease: BrowserLease) -> BrowserLease {
+        let mut leases = self.leases();
+        match leases.get_mut(session_id) {
+            Some(state) => state.lease = lease.clone(),
+            None => {
+                leases.insert(
+                    session_id.to_string(),
+                    LeaseState {
+                        lease: lease.clone(),
+                        operator_control: false,
+                    },
+                );
+            }
+        }
+        lease
+    }
+
+    async fn renew_call(&self, session_id: &str) -> Result<BrowserLease, PoolError> {
+        let value = self
+            .call(
+                reqwest::Method::POST,
+                &["sessions", session_id, "renew"],
+                None,
+                CALL_TIMEOUT,
+            )
+            .await?;
+        parse_lease(value)
+    }
+
+    async fn call(
+        &self,
+        method: reqwest::Method,
+        segments: &[&str],
+        body: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Value, PoolError> {
+        let local = |reason: &str| PoolError {
+            status: None,
+            reason: reason.to_string(),
+        };
+        let token = (self.cfg.token)()
+            .filter(|token| !token.trim().is_empty())
+            .ok_or_else(|| local("no browser pool token is configured"))?;
+        // Path segments are percent-encoded here, so a session id can never
+        // reach another pool route.
+        let mut url = reqwest::Url::parse(&self.cfg.pool_url)
+            .map_err(|_| local("the configured browser pool URL is not a valid URL"))?;
+        url.path_segments_mut()
+            .map_err(|_| local("the configured browser pool URL is not a valid URL"))?
+            .pop_if_empty()
+            .extend(segments);
+
+        let mut request = self
+            .http
+            .request(method, url)
+            .bearer_auth(token.trim())
+            .timeout(timeout);
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().await.map_err(|error| {
+            local(if error.is_timeout() {
+                "the browser pool did not answer in time"
+            } else if error.is_connect() {
+                "could not connect to the browser pool"
+            } else {
+                "the request to the browser pool failed"
+            })
+        })?;
+        let status = response.status();
+        let value: Value = response.json().await.unwrap_or(Value::Null);
+        if status.is_success() {
+            return Ok(value);
+        }
+        let code = value
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("error");
+        let message = value
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("no detail given");
+        Err(PoolError {
+            status: Some(status.as_u16()),
+            reason: format!(
+                "the browser pool refused ({} {code}): {message}",
+                status.as_u16()
+            ),
+        })
+    }
+}
+
+fn parse_lease(value: Value) -> Result<BrowserLease, PoolError> {
+    serde_json::from_value(value).map_err(|_| PoolError {
+        status: None,
+        reason: "the browser pool sent a lease this daemon cannot read".to_string(),
+    })
+}
+
+/// A scripted pool for tests: a real HTTP listener on loopback that records
+/// each request and answers from a closure. No browser is involved.
+#[cfg(test)]
+pub(crate) mod mock {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[derive(Debug, Clone)]
+    pub(crate) struct Seen {
+        pub method: String,
+        pub path: String,
+        pub authorization: Option<String>,
+        pub body: Value,
+    }
+
+    pub(crate) struct MockPool {
+        pub url: String,
+        seen: Arc<Mutex<Vec<Seen>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for MockPool {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    pub(crate) fn lease_json(n: usize) -> Value {
+        json!({
+            "cdp_ws_url": format!("ws://127.0.0.1:1/devtools/browser/{n}"),
+            "vnc_url": format!("http://pool.test/vnc/{n}"),
+            "vnc_view_url": format!("http://pool.test/view/{n}"),
+            "expires_at": (chrono::Utc::now() + chrono::Duration::seconds(600)).to_rfc3339(),
+        })
+    }
+
+    pub(crate) fn error_json(code: &str, message: &str) -> Value {
+        json!({ "error": code, "message": message })
+    }
+
+    impl MockPool {
+        /// Serve `respond(request) -> (status, json)` until dropped.
+        pub(crate) async fn start(
+            respond: impl Fn(&Seen) -> (u16, Value) + Send + Sync + 'static,
+        ) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let log = seen.clone();
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let Some(request) = read_request(&mut stream).await else {
+                        continue;
+                    };
+                    let (status, body) = respond(&request);
+                    log.lock().unwrap().push(request);
+                    let body = body.to_string();
+                    let response = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                }
+            });
+            Self { url, seen, task }
+        }
+
+        /// A pool that leases to anyone: `POST /sessions` and renew answer
+        /// with a numbered lease, `DELETE` with `200`.
+        pub(crate) async fn healthy() -> Self {
+            let count = std::sync::atomic::AtomicUsize::new(0);
+            Self::start(move |request| match request.method.as_str() {
+                "POST" if request.path == "/sessions" => {
+                    let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    (201, lease_json(n))
+                }
+                "POST" => (200, lease_json(0)),
+                _ => (200, json!({ "ok": true })),
+            })
+            .await
+        }
+
+        pub(crate) fn seen(&self) -> Vec<Seen> {
+            self.seen.lock().unwrap().clone()
+        }
+
+        /// `"METHOD /path"` for each request so far, in order.
+        pub(crate) fn calls(&self) -> Vec<String> {
+            self.seen()
+                .iter()
+                .map(|request| format!("{} {}", request.method, request.path))
+                .collect()
+        }
+
+        pub(crate) fn config(&self) -> RemoteBrowserConfig {
+            config(&self.url)
+        }
+    }
+
+    pub(crate) fn config(pool_url: &str) -> RemoteBrowserConfig {
+        RemoteBrowserConfig {
+            pool_url: pool_url.to_string(),
+            token: Arc::new(|| Some("test-pool-token".to_string())),
+            fallback_local: false,
+            seed_profile: None,
+        }
+    }
+
+    async fn read_request(stream: &mut tokio::net::TcpStream) -> Option<Seen> {
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let read = stream.read(&mut chunk).await.ok()?;
+            if read == 0 {
+                return None;
+            }
+            raw.extend_from_slice(&chunk[..read]);
+            let Some(head_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+            let header = |name: &str| {
+                head.lines().skip(1).find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case(name)
+                        .then(|| value.trim().to_string())
+                })
+            };
+            let length: usize = header("content-length")
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0);
+            let body_start = head_end + 4;
+            while raw.len() < body_start + length {
+                let read = stream.read(&mut chunk).await.ok()?;
+                if read == 0 {
+                    return None;
+                }
+                raw.extend_from_slice(&chunk[..read]);
+            }
+            let mut first = head.lines().next()?.split_whitespace();
+            return Some(Seen {
+                method: first.next()?.to_string(),
+                path: first.next()?.to_string(),
+                authorization: header("authorization"),
+                body: serde_json::from_slice(&raw[body_start..body_start + length])
+                    .unwrap_or(Value::Null),
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mock::{error_json, lease_json, MockPool};
+    use super::*;
+
+    #[tokio::test]
+    async fn lease_sends_bearer_token_and_session_then_lists_the_box() {
+        let pool = MockPool::healthy().await;
+        let mut cfg = pool.config();
+        cfg.seed_profile = Some("seeds/work".to_string());
+        let remote = RemoteBrowserPool::new(cfg);
+
+        let lease = remote.lease("session-a").await.unwrap();
+        assert_eq!(lease.cdp_ws_url, "ws://127.0.0.1:1/devtools/browser/1");
+
+        let seen = pool.seen();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].method, "POST");
+        assert_eq!(seen[0].path, "/sessions");
+        assert_eq!(
+            seen[0].authorization.as_deref(),
+            Some("Bearer test-pool-token")
+        );
+        assert_eq!(
+            seen[0].body,
+            json!({"session_id": "session-a", "headful": true, "seed_profile": "seeds/work"})
+        );
+
+        let boxes = remote.boxes();
+        assert_eq!(boxes.len(), 1);
+        assert_eq!(boxes[0].session_id, "session-a");
+        assert_eq!(boxes[0].vnc_url, "http://pool.test/vnc/1");
+        assert_eq!(boxes[0].vnc_view_url, "http://pool.test/view/1");
+        assert_eq!(boxes[0].expires_at, lease.expires_at);
+        assert!(!boxes[0].operator_control);
+    }
+
+    #[tokio::test]
+    async fn renew_and_release_use_the_session_routes() {
+        let pool = MockPool::healthy().await;
+        let remote = RemoteBrowserPool::new(pool.config());
+        remote.lease("s1").await.unwrap();
+        remote.renew("s1").await.unwrap();
+        // A held lease is renewed and reused, never leased twice.
+        remote.lease("s1").await.unwrap();
+        assert!(remote.release("s1").await);
+        assert!(!remote.release("s1").await, "nothing left to release");
+        assert_eq!(
+            pool.calls(),
+            [
+                "POST /sessions",
+                "POST /sessions/s1/renew",
+                "POST /sessions/s1/renew",
+                "DELETE /sessions/s1",
+            ]
+        );
+        assert!(remote.boxes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_id_cannot_escape_its_path_segment() {
+        let pool = MockPool::healthy().await;
+        let remote = RemoteBrowserPool::new(pool.config());
+        remote.lease("a/../b?x=1").await.unwrap();
+        remote.release("a/../b?x=1").await;
+        assert_eq!(
+            pool.calls(),
+            ["POST /sessions", "DELETE /sessions/a%2F..%2Fb%3Fx=1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn pool_refusal_is_reported_with_its_code_and_message() {
+        let pool = MockPool::start(|_| (503, error_json("pool_full", "no free computers"))).await;
+        let remote = RemoteBrowserPool::new(pool.config());
+        let error = remote.lease("s1").await.unwrap_err();
+        assert_eq!(
+            error,
+            "browser_host_unavailable: the browser pool refused (503 pool_full): no free computers"
+        );
+        assert!(remote.boxes().is_empty(), "a refused lease is not recorded");
+    }
+
+    #[tokio::test]
+    async fn pool_down_is_reported_without_leaking_the_address() {
+        // Bind then drop: the port is closed, so the connection is refused.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let remote = RemoteBrowserPool::new(mock::config(&url));
+
+        let error = remote.lease("s1").await.unwrap_err();
+        assert_eq!(
+            error,
+            "browser_host_unavailable: could not connect to the browser pool"
+        );
+        assert!(remote
+            .health()
+            .await
+            .unwrap_err()
+            .starts_with("browser_host_unavailable:"));
+    }
+
+    #[tokio::test]
+    async fn missing_token_never_calls_the_pool() {
+        let pool = MockPool::healthy().await;
+        let mut cfg = pool.config();
+        cfg.token = Arc::new(|| None);
+        let remote = RemoteBrowserPool::new(cfg);
+        let error = remote.lease("s1").await.unwrap_err();
+        assert_eq!(
+            error,
+            "browser_host_unavailable: no browser pool token is configured"
+        );
+        assert!(pool.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn lease_the_pool_already_holds_is_adopted_after_a_conflict() {
+        let pool = MockPool::start(|request| match request.path.as_str() {
+            "/sessions" => (409, error_json("session_exists", "already leased")),
+            _ => (200, lease_json(7)),
+        })
+        .await;
+        let remote = RemoteBrowserPool::new(pool.config());
+        let lease = remote.lease("s1").await.unwrap();
+        assert_eq!(lease.vnc_url, "http://pool.test/vnc/7");
+        assert_eq!(pool.calls(), ["POST /sessions", "POST /sessions/s1/renew"]);
+        assert!(remote.has_lease("s1"));
+    }
+
+    #[tokio::test]
+    async fn lease_the_pool_forgot_is_dropped_on_renew_and_leased_again() {
+        let pool = MockPool::start(|request| {
+            if request.path.ends_with("/renew") {
+                (404, error_json("unknown_session", "no such lease"))
+            } else {
+                (201, lease_json(1))
+            }
+        })
+        .await;
+        let remote = RemoteBrowserPool::new(pool.config());
+        remote.lease("s1").await.unwrap();
+        remote.set_operator_control("s1", true);
+
+        assert!(remote
+            .renew("s1")
+            .await
+            .unwrap_err()
+            .contains("404 unknown_session"));
+        assert!(!remote.has_lease("s1"), "a lost lease is forgotten");
+        assert!(!remote.operator_control("s1"));
+
+        remote.lease("s1").await.unwrap();
+        remote.lease("s1").await.expect("lost again, leased again");
+        assert_eq!(
+            pool.calls(),
+            [
+                "POST /sessions",
+                "POST /sessions/s1/renew",
+                "POST /sessions",
+                "POST /sessions/s1/renew",
+                "POST /sessions",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn operator_control_survives_renewal_and_needs_a_lease() {
+        let pool = MockPool::healthy().await;
+        let remote = RemoteBrowserPool::new(pool.config());
+        assert!(!remote.set_operator_control("s1", true), "no lease yet");
+        remote.lease("s1").await.unwrap();
+        assert!(remote.set_operator_control("s1", true));
+        remote.renew("s1").await.unwrap();
+        assert!(remote.operator_control("s1"));
+        assert!(remote.boxes()[0].operator_control);
+        assert!(remote.set_operator_control("s1", false));
+        assert!(!remote.operator_control("s1"));
+    }
+
+    #[tokio::test]
+    async fn expiry_check_reads_the_lease_end_time() {
+        let pool = MockPool::start(|request| {
+            let mut lease = lease_json(1);
+            if request.path.ends_with("/renew") {
+                lease["expires_at"] = json!("not a time");
+            }
+            (200, lease)
+        })
+        .await;
+        let remote = RemoteBrowserPool::new(pool.config());
+        remote.lease("s1").await.unwrap();
+        assert!(!remote.expires_within("s1", Duration::from_secs(60)));
+        assert!(remote.expires_within("s1", Duration::from_secs(601)));
+        assert!(!remote.expires_within("unknown", Duration::from_secs(601)));
+        remote.renew("s1").await.unwrap();
+        assert!(
+            remote.expires_within("s1", Duration::from_secs(1)),
+            "an unreadable end time is renewed now"
+        );
+    }
+}
