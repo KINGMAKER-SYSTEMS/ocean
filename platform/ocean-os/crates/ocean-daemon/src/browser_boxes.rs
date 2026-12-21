@@ -6,9 +6,16 @@
 //!
 //! | Route | Answers |
 //! |---|---|
-//! | `GET /v1/browser/boxes` | `{"boxes":[{"session_id","vnc_view_url","expires_at","operator_control","operator_control_expires_at"}]}` — one entry per live lease, empty for the local backend |
-//! | `POST /v1/browser/boxes/{session_id}/takeover` | `{"session_id","operator_control":true,"expires_at","vnc_url"}` |
-//! | `DELETE /v1/browser/boxes/{session_id}/takeover` | `{"session_id","operator_control":false}` |
+//! | `GET /v1/browser/boxes` | `{"boxes":[{"id","kind","session_id","vnc_view_url","expires_at","operator_control","operator_control_expires_at"}]}` — one entry per live lease, empty for the local backend |
+//! | `POST /v1/browser/boxes/{id}/takeover` | `{"id","kind","session_id","operator_control":true,"expires_at","vnc_url"}` |
+//! | `DELETE /v1/browser/boxes/{id}/takeover` | `{"id","kind","session_id","operator_control":false}` |
+//!
+//! A session can hold two boxes: its desktop computer and, once a `phone_*`
+//! tool has run, a phone. `kind` is `"desktop"` or `"phone"`. A box's `id` is
+//! what the takeover routes take: the session id for the desktop (as before
+//! phones existed) and `phone:<session_id>` for the phone. A pool session id
+//! never contains `:`, so the two cannot collide. Each box has its own
+//! takeover: taking the phone leaves the agent free to use the desktop.
 //!
 //! A takeover is a short lease of its own. `POST` starts it or, called again,
 //! refreshes it: it ends `takeover_ttl_secs` (default 120) after the last
@@ -34,7 +41,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     Json,
 };
-use ocean_runtime::tools::browser::BrowserProvider;
+use ocean_runtime::tools::browser::{BoxKind, BrowserProvider};
 use serde_json::{json, Value};
 
 use crate::room_agent_authority::ApiError;
@@ -54,6 +61,24 @@ fn not_found() -> (StatusCode, Json<Value>) {
     ApiError::not_found("browser_box_not_found").response()
 }
 
+const PHONE_ID_PREFIX: &str = "phone:";
+
+/// The id the takeover routes take for a session's box of `kind`.
+fn box_id(kind: BoxKind, session_id: &str) -> String {
+    match kind {
+        BoxKind::Desktop => session_id.to_string(),
+        BoxKind::Phone => format!("{PHONE_ID_PREFIX}{session_id}"),
+    }
+}
+
+/// Which box a takeover path names.
+fn parse_box_id(id: &str) -> (BoxKind, &str) {
+    match id.strip_prefix(PHONE_ID_PREFIX) {
+        Some(session_id) => (BoxKind::Phone, session_id),
+        None => (BoxKind::Desktop, id),
+    }
+}
+
 pub(crate) fn list_inner(browser: Option<&BrowserProvider>) -> Json<Value> {
     // Built field by field: the control link (`vnc_url`) must never appear in
     // this unauthenticated listing, whatever a box gains later.
@@ -63,6 +88,8 @@ pub(crate) fn list_inner(browser: Option<&BrowserProvider>) -> Json<Value> {
         .into_iter()
         .map(|leased| {
             json!({
+                "id": box_id(leased.kind, &leased.session_id),
+                "kind": leased.kind,
                 "session_id": leased.session_id,
                 "vnc_view_url": leased.vnc_view_url,
                 "expires_at": leased.expires_at,
@@ -78,15 +105,22 @@ pub(crate) fn takeover_inner(
     operator: &OperatorIdentity,
     browser: Option<&BrowserProvider>,
     headers: &HeaderMap,
-    session_id: &str,
+    id: &str,
 ) -> RouteResult {
     authorize(operator, headers).map_err(ApiError::response)?;
+    let (kind, session_id) = parse_box_id(id);
     let takeover = browser
-        .and_then(|browser| browser.take_over(session_id))
+        .and_then(|browser| match kind {
+            // The desktop box shares the browser tools' takeover.
+            BoxKind::Desktop => browser.take_over(session_id),
+            BoxKind::Phone => browser.remote_pool()?.take_over_box(kind, session_id),
+        })
         .ok_or_else(not_found)?;
     Ok((
         StatusCode::OK,
         Json(json!({
+            "id": id,
+            "kind": kind,
             "session_id": session_id,
             "operator_control": true,
             "expires_at": takeover.expires_at,
@@ -99,15 +133,27 @@ pub(crate) fn release_inner(
     operator: &OperatorIdentity,
     browser: Option<&BrowserProvider>,
     headers: &HeaderMap,
-    session_id: &str,
+    id: &str,
 ) -> RouteResult {
     authorize(operator, headers).map_err(ApiError::response)?;
-    if !browser.is_some_and(|browser| browser.release_takeover(session_id)) {
+    let (kind, session_id) = parse_box_id(id);
+    let released = browser.is_some_and(|browser| match kind {
+        BoxKind::Desktop => browser.release_takeover(session_id),
+        BoxKind::Phone => browser
+            .remote_pool()
+            .is_some_and(|remote| remote.release_takeover_box(kind, session_id)),
+    });
+    if !released {
         return Err(not_found());
     }
     Ok((
         StatusCode::OK,
-        Json(json!({ "session_id": session_id, "operator_control": false })),
+        Json(json!({
+            "id": id,
+            "kind": kind,
+            "session_id": session_id,
+            "operator_control": false,
+        })),
     ))
 }
 
@@ -189,10 +235,29 @@ mod tests {
                 })),
             )
         };
-        let app = axum::Router::new().route(
-            "/sessions",
-            axum::routing::post(move || async move { lease() }),
-        );
+        let app = axum::Router::new()
+            .route(
+                "/sessions",
+                axum::routing::post(move |Json(body): Json<Value>| async move {
+                    if body["kind"] == "phone" {
+                        (
+                            StatusCode::CREATED,
+                            Json(json!({
+                                "kind": "phone",
+                                "vnc_url": "http://pool.test/phone-vnc/1",
+                                "vnc_view_url": "http://pool.test/phone-view/1",
+                                "expires_at": "2099-01-01T00:00:00Z",
+                            })),
+                        )
+                    } else {
+                        lease()
+                    }
+                }),
+            )
+            .route(
+                "/sessions/{id}/phone",
+                axum::routing::post(|| async { Json(json!({ "result": null })) }),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
@@ -242,6 +307,8 @@ mod tests {
         assert_eq!(
             list_inner(browser).0,
             json!({ "boxes": [{
+                "id": "session-1",
+                "kind": "desktop",
                 "session_id": "session-1",
                 "vnc_view_url": "http://pool.test/view/1",
                 "expires_at": "2099-01-01T00:00:00Z",
@@ -283,7 +350,12 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             released,
-            json!({ "session_id": "session-1", "operator_control": false })
+            json!({
+                "id": "session-1",
+                "kind": "desktop",
+                "session_id": "session-1",
+                "operator_control": false,
+            })
         );
         let listed = list_inner(browser).0;
         assert_eq!(listed["boxes"][0]["operator_control"], false);
@@ -295,6 +367,119 @@ mod tests {
         let (status, value) = body(takeover_inner(&operator(), browser, &authed(), "other"));
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(value["error"], "browser_box_not_found");
+    }
+
+    #[tokio::test]
+    async fn a_sessions_phone_is_listed_and_taken_over_on_its_own() {
+        let provider = provider_with_box(Duration::from_secs(120)).await;
+        let browser = Some(&provider);
+        let remote = provider.remote_pool().unwrap();
+        // No phone yet: its id is unknown, and the desktop id is unaffected.
+        let (status, _) = body(takeover_inner(
+            &operator(),
+            browser,
+            &authed(),
+            "phone:session-1",
+        ));
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // The agent's first phone tool leases the phone.
+        remote
+            .device_action(
+                BoxKind::Phone,
+                "session-1",
+                "key",
+                &json!({"key": "home"}),
+                true,
+            )
+            .await
+            .expect("mock pool leases a phone");
+        let listed = list_inner(browser).0;
+        let boxes = listed["boxes"].as_array().unwrap();
+        assert_eq!(boxes.len(), 2, "{listed}");
+        assert_eq!(
+            (&boxes[0]["id"], &boxes[0]["kind"]),
+            (&json!("session-1"), &json!("desktop"))
+        );
+        assert_eq!(
+            boxes[1],
+            json!({
+                "id": "phone:session-1",
+                "kind": "phone",
+                "session_id": "session-1",
+                "vnc_view_url": "http://pool.test/phone-view/1",
+                "expires_at": "2099-01-01T00:00:00Z",
+                "operator_control": false,
+                "operator_control_expires_at": null,
+            })
+        );
+        assert!(!listed.to_string().contains("phone-vnc"), "{listed}");
+
+        let (status, taken) = body(takeover_inner(
+            &operator(),
+            browser,
+            &authed(),
+            "phone:session-1",
+        ));
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(taken["id"], "phone:session-1");
+        assert_eq!(taken["kind"], "phone");
+        assert_eq!(taken["session_id"], "session-1");
+        assert_eq!(taken["vnc_url"], "http://pool.test/phone-vnc/1");
+        let listed = list_inner(browser).0;
+        assert_eq!(listed["boxes"][0]["operator_control"], false, "desktop");
+        assert_eq!(listed["boxes"][1]["operator_control"], true, "phone");
+        assert_eq!(
+            listed["boxes"][1]["operator_control_expires_at"],
+            taken["expires_at"]
+        );
+        // The agent's phone tools refuse; nothing reaches the phone.
+        let refused = remote
+            .device_action(
+                BoxKind::Phone,
+                "session-1",
+                "key",
+                &json!({"key": "home"}),
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert!(refused.starts_with("phone_operator_control:"), "{refused}");
+
+        // Without authority the phone is not handed out either.
+        let (status, value) = body(takeover_inner(
+            &operator(),
+            browser,
+            &HeaderMap::new(),
+            "phone:session-1",
+        ));
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!value.to_string().contains("pool.test"), "{value}");
+
+        let (status, released) = body(release_inner(
+            &operator(),
+            browser,
+            &authed(),
+            "phone:session-1",
+        ));
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            released,
+            json!({
+                "id": "phone:session-1",
+                "kind": "phone",
+                "session_id": "session-1",
+                "operator_control": false,
+            })
+        );
+        assert_eq!(list_inner(browser).0["boxes"][1]["operator_control"], false);
+        let (status, _) = body(release_inner(
+            &operator(),
+            browser,
+            &authed(),
+            "phone:other",
+        ));
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

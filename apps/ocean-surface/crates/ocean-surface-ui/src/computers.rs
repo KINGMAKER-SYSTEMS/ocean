@@ -1,7 +1,9 @@
 //! Computers — every agent's own computer, watched at once.
 //!
 //! Renders the daemon's browser-pool boxes (`GET /v1/browser/boxes`) as a grid
-//! of view-only noVNC frames. Opening one shows it large; Take over asks the
+//! of view-only noVNC frames. A session's phone is a box of its own (`kind`
+//! `phone`, id `phone:<session>`): it gets a portrait tile and the same watch
+//! and take-over flow. A box is addressed by its `id` everywhere here. Opening one shows it large; Take over asks the
 //! daemon for operator control (`POST /v1/browser/boxes/{id}/takeover`) and
 //! only then swaps the frame to the interactive `vnc_url` that answer carries
 //! (the list never has it). Hand back (`DELETE .../takeover`) swaps back to
@@ -39,8 +41,25 @@ const HEARTBEAT_MS: f64 = 45_000.0;
 /// How often the heartbeat loop checks whether one is due.
 const HEARTBEAT_TICK_MS: u32 = 5_000;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum BoxKind {
+    Phone,
+    /// Also any kind this build does not know: it is shown as a computer.
+    #[default]
+    #[serde(other)]
+    Desktop,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct BrowserBox {
+    /// What the takeover routes take. A daemon from before phones sends none;
+    /// the session id is used then.
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub kind: BoxKind,
+    /// The session that owns the box; its title names the tile.
     pub session_id: String,
     #[serde(default)]
     pub vnc_view_url: String,
@@ -56,11 +75,20 @@ struct BoxesReply {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct ControlReply {
+    /// The box the answer is about; absent from a daemon from before phones.
+    #[serde(default)]
+    pub id: Option<String>,
     pub session_id: String,
     pub operator_control: bool,
     /// The interactive noVNC link, only in a takeover (or heartbeat) answer.
     #[serde(default)]
     pub vnc_url: Option<String>,
+}
+
+impl ControlReply {
+    fn is_for(&self, box_id: &str) -> bool {
+        self.id.as_deref().unwrap_or(&self.session_id) == box_id
+    }
 }
 
 /// Decode the list reply. Rows without a session id cannot be addressed by
@@ -72,6 +100,12 @@ pub(crate) fn parse_boxes(body: &str) -> Result<Vec<BrowserBox>, String> {
         .boxes
         .into_iter()
         .filter(|b| !b.session_id.trim().is_empty())
+        .map(|mut b| {
+            if b.id.trim().is_empty() {
+                b.id = b.session_id.clone();
+            }
+            b
+        })
         .collect())
 }
 
@@ -84,15 +118,23 @@ pub(crate) fn frame_src(url: &str) -> Option<String> {
         .then(|| url.to_string())
 }
 
+/// What a box is called: its session's title, and that it is a phone.
+pub(crate) fn box_label(session_title: &str, kind: BoxKind) -> String {
+    match kind {
+        BoxKind::Desktop => session_title.to_string(),
+        BoxKind::Phone => format!("{session_title} (phone)"),
+    }
+}
+
 fn boxes_url(base: &str) -> String {
     format!("{}{BOXES_PATH}", base.trim_end_matches('/'))
 }
 
-fn takeover_url(base: &str, session_id: &str) -> String {
+fn takeover_url(base: &str, box_id: &str) -> String {
     format!(
         "{}/v1/browser/boxes/{}/takeover",
         base.trim_end_matches('/'),
-        encode_path_segment(session_id)
+        encode_path_segment(box_id)
     )
 }
 
@@ -118,7 +160,7 @@ pub(crate) struct ComputersState {
     pub boxes: Vec<BrowserBox>,
     pub loaded: bool,
     pub focused: Option<String>,
-    /// Session whose takeover/hand-back call is in flight.
+    /// Box whose takeover/hand-back call is in flight.
     pub pending: Option<String>,
     pub list_error: Option<String>,
     pub control_error: Option<String>,
@@ -152,18 +194,17 @@ impl ComputersState {
                 if self
                     .focused
                     .as_ref()
-                    .is_some_and(|id| !self.boxes.iter().any(|b| &b.session_id == id))
+                    .is_some_and(|id| !self.boxes.iter().any(|b| &b.id == id))
                 {
                     self.focused = None;
                     self.control_error = None;
                 }
                 // The daemon released (or dropped) a box this view held.
-                if self.held.as_ref().is_some_and(|id| {
-                    !self
-                        .boxes
-                        .iter()
-                        .any(|b| &b.session_id == id && b.operator_control)
-                }) {
+                if self
+                    .held
+                    .as_ref()
+                    .is_some_and(|id| !self.boxes.iter().any(|b| &b.id == id && b.operator_control))
+                {
                     self.drop_hold();
                 }
             }
@@ -173,13 +214,13 @@ impl ComputersState {
 
     /// Move focus. Returns the box to hand back when focus leaves the one
     /// this view holds.
-    pub fn focus(&mut self, session_id: Option<String>) -> Option<String> {
-        let release = if self.held.is_some() && self.held != session_id {
+    pub fn focus(&mut self, box_id: Option<String>) -> Option<String> {
+        let release = if self.held.is_some() && self.held != box_id {
             self.release_on_close()
         } else {
             None
         };
-        self.focused = session_id;
+        self.focused = box_id;
         self.control_error = None;
         release
     }
@@ -202,7 +243,7 @@ impl ComputersState {
     /// holds it, else the view-only link from the list.
     pub fn focused_frame(&self) -> Option<String> {
         let b = self.focused_box()?;
-        if self.held.as_ref() == Some(&b.session_id) {
+        if self.held.as_ref() == Some(&b.id) {
             if let Some(url) = &self.control_url {
                 return Some(url.clone());
             }
@@ -234,18 +275,18 @@ impl ComputersState {
     pub fn heartbeat_finished(
         &mut self,
         ticket: u64,
-        session_id: &str,
+        box_id: &str,
         result: Result<ControlReply, String>,
     ) {
         if ticket != self.control_seq {
             return;
         }
         self.heartbeat_inflight = false;
-        if self.held.as_deref() != Some(session_id) {
+        if self.held.as_deref() != Some(box_id) {
             return;
         }
         let error = match result {
-            Ok(reply) if reply.session_id == session_id && reply.operator_control => {
+            Ok(reply) if reply.is_for(box_id) && reply.operator_control => {
                 // The daemon may rotate the link; keep the current one if not.
                 if let Some(url) = reply.vnc_url.as_deref().and_then(frame_src) {
                     self.control_url = Some(url);
@@ -261,15 +302,15 @@ impl ComputersState {
 
     pub fn focused_box(&self) -> Option<&BrowserBox> {
         let id = self.focused.as_ref()?;
-        self.boxes.iter().find(|b| &b.session_id == id)
+        self.boxes.iter().find(|b| &b.id == id)
     }
 
-    /// Start a control call for `session_id`; `false` while one is in flight.
-    pub fn begin_control(&mut self, session_id: &str) -> bool {
+    /// Start a control call for `box_id`; `false` while one is in flight.
+    pub fn begin_control(&mut self, box_id: &str) -> bool {
         if self.pending.is_some() {
             return false;
         }
-        self.pending = Some(session_id.to_string());
+        self.pending = Some(box_id.to_string());
         self.control_error = None;
         self.control_seq = self.control_seq.wrapping_add(1);
         true
@@ -280,7 +321,7 @@ impl ComputersState {
     /// no way to drive it.
     pub fn control_finished(
         &mut self,
-        session_id: &str,
+        box_id: &str,
         result: Result<ControlReply, String>,
         now: f64,
     ) -> Option<String> {
@@ -288,23 +329,23 @@ impl ComputersState {
         self.control_seq = self.control_seq.wrapping_add(1);
         self.heartbeat_inflight = false;
         match result {
-            Ok(reply) if reply.session_id == session_id => {
+            Ok(reply) if reply.is_for(box_id) => {
                 let link = reply.vnc_url.as_deref().and_then(frame_src);
                 if reply.operator_control && link.is_none() {
                     self.control_error = Some("Takeover answer had no control link".into());
-                    if self.held.as_deref() == Some(session_id) {
+                    if self.held.as_deref() == Some(box_id) {
                         self.drop_hold();
                     }
-                    return Some(session_id.to_string());
+                    return Some(box_id.to_string());
                 }
-                if let Some(b) = self.boxes.iter_mut().find(|b| b.session_id == session_id) {
+                if let Some(b) = self.boxes.iter_mut().find(|b| b.id == box_id) {
                     b.operator_control = reply.operator_control;
                 }
                 if reply.operator_control {
-                    self.held = Some(session_id.to_string());
+                    self.held = Some(box_id.to_string());
                     self.control_url = link;
                     self.heartbeat_at = now;
-                } else if self.held.as_deref() == Some(session_id) {
+                } else if self.held.as_deref() == Some(box_id) {
                     self.drop_hold();
                 }
             }
@@ -336,18 +377,18 @@ async fn fetch_boxes(base: &str) -> Result<Vec<BrowserBox>, String> {
 /// Take over (POST) or hand back (DELETE) with operator authority: through
 /// the native shell on Tauri, else to `base`, where the web proxy attaches
 /// the key for its logged-in session (a direct daemon refuses).
-async fn set_control(base: &str, session_id: &str, take: bool) -> Result<ControlReply, String> {
+async fn set_control(base: &str, box_id: &str, take: bool) -> Result<ControlReply, String> {
     let kind = if take {
         "browser_takeover"
     } else {
         "browser_hand_back"
     };
-    let body = match crate::host::room_owner_mutation(kind, None, Some(session_id), "").await {
+    let body = match crate::host::room_owner_mutation(kind, None, Some(box_id), "").await {
         Some(Ok(reply)) if (200..300).contains(&reply.status) => reply.body,
         Some(Ok(reply)) => return Err(reply_error(reply.status, &reply.body)),
         Some(Err(code)) => return Err(code),
         None => {
-            let url = takeover_url(base, session_id);
+            let url = takeover_url(base, box_id);
             read_reply(if take {
                 Request::post(&url)
             } else {
@@ -360,12 +401,12 @@ async fn set_control(base: &str, session_id: &str, take: bool) -> Result<Control
 }
 
 /// Best-effort hand back when leaving, closing or unmounting.
-fn release(base: RwSignal<String>, session_id: String) {
+fn release(base: RwSignal<String>, box_id: String) {
     let Some(url) = base.try_get_untracked() else {
         return;
     };
     spawn_local(async move {
-        let _ = set_control(&url, &session_id, false).await;
+        let _ = set_control(&url, &box_id, false).await;
     });
 }
 
@@ -464,8 +505,23 @@ pub fn Computers(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
         });
     };
 
-    let focused_id =
-        Memo::new(move |_| state.with(|s| s.focused_box().map(|b| b.session_id.clone())));
+    let focused_id = Memo::new(move |_| state.with(|s| s.focused_box().map(|b| b.id.clone())));
+    let focused_phone = Memo::new(move |_| {
+        state.with(|s| s.focused_box().is_some_and(|b| b.kind == BoxKind::Phone))
+    });
+    // A box is named after its session; a phone says that it is one.
+    let box_title = move |id: &str| -> String {
+        let found = state.with(|s| {
+            s.boxes
+                .iter()
+                .find(|b| b.id == id)
+                .map(|b| (b.session_id.clone(), b.kind))
+        });
+        match found {
+            Some((session, kind)) => box_label(&title_of(&session), kind),
+            None => id.to_string(),
+        }
+    };
     let focused_src = Memo::new(move |_| state.with(ComputersState::focused_frame));
     let focused_control =
         Memo::new(move |_| state.with(|s| s.focused_box().is_some_and(|b| b.operator_control)));
@@ -512,7 +568,7 @@ pub fn Computers(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                     >"←"</button>
                 </Show>
                 <strong class="ocean-computers__title">
-                    {move || focused_id.get().map(|id| title_of(&id)).unwrap_or_else(|| "Computers".into())}
+                    {move || focused_id.get().map(|id| box_title(&id)).unwrap_or_else(|| "Computers".into())}
                 </strong>
                 <div class="ocean-computers__actions">
                     <Show when=move || focused_id.get().is_some()>
@@ -552,18 +608,19 @@ pub fn Computers(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                     <div class="ocean-computers__grid">
                         <For
                             each=move || state.with(|s| s.boxes.clone())
-                            key=|b| (b.session_id.clone(), b.vnc_view_url.clone())
+                            key=|b| (b.id.clone(), b.vnc_view_url.clone())
                             children=move |b| {
-                                let id = b.session_id.clone();
+                                let id = b.id.clone();
+                                let phone = b.kind == BoxKind::Phone;
                                 let id_for_status = id.clone();
                                 let id_for_click = id.clone();
                                 let src = frame_src(&b.vnc_view_url);
                                 let operator = Memo::new(move |_| state.with(|s| {
-                                    s.boxes.iter().any(|b| b.session_id == id_for_status && b.operator_control)
+                                    s.boxes.iter().any(|b| b.id == id_for_status && b.operator_control)
                                 }));
-                                let label = title_of(&id);
+                                let label = box_title(&id);
                                 view! {
-                                    <div class="ocean-computers__tile">
+                                    <div class="ocean-computers__tile" class:is-phone=phone>
                                         {match src {
                                             Some(src) => view! {
                                                 <iframe class="ocean-computers__frame" src=src title=label.clone() tabindex="-1"></iframe>
@@ -575,7 +632,7 @@ pub fn Computers(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                                             type="button"
                                             on:click=move |_| set_focus(Some(id_for_click.clone()))
                                         >
-                                            <span class="ocean-computers__name">{move || title_of(&id)}</span>
+                                            <span class="ocean-computers__name">{move || box_title(&id)}</span>
                                             <span class="ocean-computers__status" class:is-operator=operator>
                                                 {move || if operator.get() { "Operator" } else { "Agent" }}
                                             </span>
@@ -587,13 +644,13 @@ pub fn Computers(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                     </div>
                 }
             >
-                <div class="ocean-computers__focus">
+                <div class="ocean-computers__focus" class:is-phone=move || focused_phone.get()>
                     {move || match focused_src.get() {
                         Some(src) => view! {
                             <iframe
                                 class="ocean-computers__frame"
                                 src=src
-                                title=move || focused_id.get().map(|id| title_of(&id)).unwrap_or_default()
+                                title=move || focused_id.get().map(|id| box_title(&id)).unwrap_or_default()
                             ></iframe>
                         }.into_any(),
                         None => view! { <div class="ocean-computers__frame is-missing"></div> }.into_any(),
@@ -610,6 +667,8 @@ mod tests {
 
     fn boxed(id: &str, control: bool) -> BrowserBox {
         BrowserBox {
+            id: id.into(),
+            kind: BoxKind::Desktop,
             session_id: id.into(),
             vnc_view_url: format!("http://pool.test:6081/view.html#password={id}"),
             operator_control: control,
@@ -636,6 +695,70 @@ mod tests {
         assert!(parse_boxes(r#"{"boxes":[]}"#).unwrap().is_empty());
         assert!(parse_boxes("{}").unwrap().is_empty());
         assert!(parse_boxes("not json").is_err());
+    }
+
+    #[test]
+    fn a_phone_is_its_own_box_next_to_its_sessions_computer() {
+        let body = r#"{"boxes":[
+            {"id":"s1","kind":"desktop","session_id":"s1","vnc_view_url":"http://h:1/v","operator_control":false},
+            {"id":"phone:s1","kind":"phone","session_id":"s1","vnc_view_url":"http://h:1/p","operator_control":false},
+            {"id":"tv:s1","kind":"television","session_id":"s1","vnc_view_url":"http://h:1/t","operator_control":false}
+        ]}"#;
+        let boxes = parse_boxes(body).unwrap();
+        assert_eq!(
+            boxes
+                .iter()
+                .map(|b| (b.id.as_str(), b.kind))
+                .collect::<Vec<_>>(),
+            [
+                ("s1", BoxKind::Desktop),
+                ("phone:s1", BoxKind::Phone),
+                // A kind this build does not know still shows, as a computer.
+                ("tv:s1", BoxKind::Desktop)
+            ]
+        );
+        // A daemon from before phones sends no id: the session id is used.
+        let old =
+            parse_boxes(r#"{"boxes":[{"session_id":"s9","vnc_view_url":"http://h/v"}]}"#).unwrap();
+        assert_eq!((old[0].id.as_str(), old[0].kind), ("s9", BoxKind::Desktop));
+        assert_eq!(box_label("Research", BoxKind::Phone), "Research (phone)");
+        assert_eq!(box_label("Research", BoxKind::Desktop), "Research");
+        assert_eq!(
+            takeover_url("", "phone:s1"),
+            "/v1/browser/boxes/phone%3As1/takeover"
+        );
+
+        // Taking the phone over holds the phone only; the daemon's answer
+        // names the box by id while its session id is the plain session.
+        let mut state = ComputersState::default();
+        state.listed(0, Ok(boxes));
+        assert_eq!(state.focus(Some("phone:s1".into())), None);
+        assert_eq!(state.focused_frame().as_deref(), Some("http://h:1/p"));
+        assert!(state.begin_control("phone:s1"));
+        let reply: ControlReply = serde_json::from_str(
+            r#"{"id":"phone:s1","kind":"phone","session_id":"s1","operator_control":true,"vnc_url":"http://h:1/pc#k","expires_at":"2026-12-21T10:02:00Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            state.control_finished("phone:s1", Ok(reply.clone()), 0.0),
+            None
+        );
+        assert_eq!(state.held.as_deref(), Some("phone:s1"));
+        assert_eq!(state.focused_frame().as_deref(), Some("http://h:1/pc#k"));
+        assert!(!state.boxes[0].operator_control && state.boxes[1].operator_control);
+        // The same answer is not accepted for the session's computer.
+        let mut other = ComputersState::default();
+        other.listed(0, Ok(vec![boxed("s1", false)]));
+        other.focus(Some("s1".into()));
+        assert!(other.begin_control("s1"));
+        other.control_finished("s1", Ok(reply), 0.0);
+        assert_eq!(other.held, None);
+        assert_eq!(
+            other.control_error.as_deref(),
+            Some("Daemon answered for another computer")
+        );
+        // Leaving the phone hands the phone back by its own id.
+        assert_eq!(state.focus(None), Some("phone:s1".into()));
     }
 
     #[test]
@@ -670,6 +793,7 @@ mod tests {
     /// The daemon's answer: a granted takeover carries the control link.
     fn answer(id: &str, control: bool) -> Result<ControlReply, String> {
         Ok(ControlReply {
+            id: None,
             session_id: id.into(),
             operator_control: control,
             vnc_url: control.then(|| link(id)),
@@ -933,6 +1057,7 @@ mod tests {
             let release = state.control_finished(
                 "s1",
                 Ok(ControlReply {
+                    id: None,
                     session_id: "s1".into(),
                     operator_control: true,
                     vnc_url,

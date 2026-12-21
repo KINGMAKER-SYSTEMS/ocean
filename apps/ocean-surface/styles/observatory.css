@@ -921,6 +921,15 @@
   pointer-events: none;
 }
 
+/* A phone is portrait: a narrow tile two grid rows tall, centred in its cell. */
+.ocean-computers__tile.is-phone {
+  grid-row: span 2;
+  justify-self: center;
+  height: 100%;
+  max-width: 100%;
+  aspect-ratio: 9 / 16;
+}
+
 .ocean-computers__frame {
   display: block;
   width: 100%;
@@ -968,4 +977,11 @@
   flex: 1 1 auto;
   min-height: 0;
   padding: 12px;
+}
+
+.ocean-computers__focus.is-phone .ocean-computers__frame {
+  width: auto;
+  max-width: 100%;
+  margin: 0 auto;
+  aspect-ratio: 9 / 16;
 }

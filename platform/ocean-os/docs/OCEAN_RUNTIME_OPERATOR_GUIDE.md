@@ -304,13 +304,16 @@ pool_url = "http://pool-host:7790"    # required for "remote"
 # max_sessions = 4                    # sessions that may hold a browser at once (then `browser_busy:`)
 # idle_secs = 900                     # close a browser unused this long
 # takeover_ttl_secs = 120             # an operator takeover ends this long after its last refresh
+# phones = false                      # remote: offer the phone_* tools (the pool must run a phone runtime)
 ```
 
 - `local`, `local_mode = "shared"` (default): one visible Chrome for every session on the persistent `<config_dir>/chrome-profile`, with the cockpit extension; logins persist and `/v1/browser/screencast` works. `max_sessions`, `idle_secs`, `headful` and `seed_profile` do not apply.
 - `local`, `local_mode = "per_session"` (opt-in): a private headless Chrome per session on a temp profile, removed when the browser closes. It does not reuse logins from `chrome-profile`, and `/v1/browser/screencast` reports `no-browser` for it. Set `headful = true` to get a visible window per session (the cockpit extension loads only then). `seed_profile = "/path/to/profile"` is the knob for starting each session from a logged-in profile; on the remote backend it names a profile on the pool host and works today, while the local copy step is not implemented yet and the value is ignored there.
 - `remote` (always per session; `local_mode` is ignored): the session's first browser tool call leases a browser computer from the browser pool, the lease is renewed while the session uses it and given back when the browser idles out or the daemon stops. The pool bearer token is read on every call from `OCEAN_BROWSER_POOL_TOKEN`, else the auth file block `{"browser-pool": {"key": "<token>"}}`; it is never set in `ocean.toml`.
+- With `remote`, every session turn also gets the `desktop_*` tools (screenshot, click, move, drag, type, key, scroll) for the whole leased computer, not only its browser page; with `phones = true` it also gets the `phone_*` tools, and the phone is leased the first time one runs. They are plain HTTP to the pool and work in default builds. Their errors start with `desktop_` or `phone_` followed by `host_unavailable:`, `busy:`, `invalid_request:`, `action_failed:` or `operator_control:`.
 - A pool failure reaches the agent as `browser_host_unavailable: <reason>`. Nothing falls back to a local browser unless `fallback_local = true`.
 - `GET /v1/browser/boxes` lists the leased computers with their watch links (`vnc_view_url`); it never returns a control link. `POST /v1/browser/boxes/{session_id}/takeover` (header `X-Ocean-Operator`) returns the control link (`vnc_url`) and pauses that session's browser tools with `browser_operator_control:`; repeat it to keep the takeover, or `DELETE` the same path to hand the browser back. A takeover nobody refreshes ends by itself.
+- Each listed box has a `kind` (`desktop` or `phone`) and an `id`. Use the `id` in the takeover routes: it is the session id for a computer and `phone:<session_id>` for that session's phone. Taking one over pauses only the agent tools for that box (`browser_*` and `desktop_*` for the computer, `phone_*` for the phone); the agent can still take screenshots. Phones appear only with `[browser] phones = true` and a pool started with a phone runtime.
 
 ### Session/config directory
 

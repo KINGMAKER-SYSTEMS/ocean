@@ -1575,6 +1575,13 @@ commit an organization-owned browser key or restore a compiled-in default.
   frames, polled every 4s while mounted. Titles come from the existing session
   list; no other daemon calls. Opened from the header overflow and the
   `open-computers` palette command; it is a reveal-rail peer of Ocean Floor.
+- A box is addressed by its `id` (state keys, focus, takeover path), not its
+  `session_id`: a session's phone is its own box (`kind: "phone"`, id
+  `phone:<session_id>`) beside its computer. The id is sent as the owner
+  mutation target unchanged, so the proxy and native shell need no phone
+  code. Phones get a portrait tile (`.is-phone`), the title `<session title>
+  (phone)` and the same watch / take-over flow. An unknown `kind` renders as
+  a computer; a list row with no `id` uses its `session_id`.
 - Take over / Hand back are `POST` / `DELETE /v1/browser/boxes/{id}/takeover`,
   sent as owner mutations (operator key attached by the proxy for its
   logged-in session, or by the native shell). Only the daemon's answer changes
