@@ -897,4 +897,60 @@ mod tests {
             "memory_storage_unavailable"
         );
     }
+
+    #[test]
+    fn list_memories_missing_store_returns_empty_not_error() {
+        let temp = tempfile::tempdir().unwrap();
+        // SQLite cannot open or create a file inside a nonexistent directory,
+        // so this exercises the unopenable-store contract of the picker.
+        let missing = temp.path().join("no-such-dir").join("memory.sqlite");
+        assert!(!missing.parent().unwrap().exists());
+        let views = list_memories(&missing, 5);
+        assert!(views.is_empty(), "missing store must list no memories");
+    }
+
+    #[test]
+    fn list_memories_caps_pages_and_flattens_views() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("memory.sqlite");
+        let mut store = SqliteMemoryStore::open(&path).unwrap();
+        let owner = PrincipalId::new("operator");
+        let session = Uuid::new_v4();
+        let now = unix_secs();
+        let retained = [
+            ("deploys the daemon from main only", MemoryKind::Fact),
+            ("the health path is /health", MemoryKind::Preference),
+            ("pairs with Jake weekly", MemoryKind::Relationship),
+        ];
+        let mut facts = Vec::new();
+        {
+            let mut scoped = store.scoped(&SessionMemoryScope::Operator, &owner).unwrap();
+            for (text, kind) in retained {
+                facts.push(scoped.retain_fact(text, kind, session, now).unwrap());
+            }
+        }
+
+        let capped = list_memories(&path, 2);
+        assert_eq!(capped.len(), 2, "cap must bound the returned page");
+        let full = list_memories(&path, 10);
+        assert_eq!(
+            full.len(),
+            3,
+            "cap above the row count returns every memory"
+        );
+
+        // Newest first: the last-retained fact leads both lists.
+        assert_eq!(capped[0].id, facts[2].id.0);
+        assert_eq!(full[0].id, facts[2].id.0);
+
+        // Each view flattens the stored row to id, kind string and text.
+        for fact in &facts {
+            let view = full
+                .iter()
+                .find(|v| v.id == fact.id.0)
+                .expect("every retained memory must be listed");
+            assert_eq!(view.kind, fact.kind.as_str());
+            assert_eq!(view.text, fact.text);
+        }
+    }
 }
