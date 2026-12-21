@@ -319,6 +319,34 @@ mod tests {
     }
 
     #[test]
+    fn title_system_prompt_requires_a_plain_three_to_seven_word_title() {
+        assert_eq!(
+            title_system_prompt(),
+            "You write concise session titles. Reply with ONLY a 3-7 word title for the \
+             conversation: plain words, no quotes, no trailing punctuation, no explanation."
+        );
+    }
+
+    #[test]
+    fn title_user_prompt_appends_multiline_excerpt_verbatim() {
+        let excerpt = "User: ship the patch\n\nAssistant: on it";
+        let prompt = title_user_prompt(excerpt);
+
+        assert!(prompt.starts_with(
+            "Write the session title for this conversation. Reply with the title only.\n\n"
+        ));
+        assert!(prompt.ends_with(excerpt));
+    }
+
+    #[test]
+    fn title_user_prompt_preserves_empty_excerpt() {
+        assert_eq!(
+            title_user_prompt(""),
+            "Write the session title for this conversation. Reply with the title only.\n\n"
+        );
+    }
+
+    #[test]
     fn generated_title_writes_and_marks_auto() {
         let mut session = session_with(Some("tui"), Some("old echo"), Some(TitleSource::Auto));
         assert!(apply_generated_title(
@@ -352,6 +380,9 @@ mod tests {
             Some("first turn echo"),
             Some(TitleSource::Auto),
         );
+        session
+            .messages
+            .push(Message::user_text("rename this session"));
         assert!(should_generate_title(
             session.client_type.as_deref(),
             session.title_source,
@@ -364,7 +395,7 @@ mod tests {
             "model generated title"
         ));
         assert_eq!(session.title.as_deref(), Some("My own name"));
-        assert_eq!(session.title_source, Some(TitleSource::Auto));
+        assert_eq!(session.title_source, Some(TitleSource::User));
     }
 
     #[test]

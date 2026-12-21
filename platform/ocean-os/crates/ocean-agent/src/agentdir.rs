@@ -726,6 +726,58 @@ mod tests {
         }
     }
 
+    fn selection(
+        provider: ocean_providers::ProviderId,
+        model: &str,
+    ) -> ocean_providers::ModelSelection {
+        ocean_providers::ModelSelection {
+            provider,
+            model: model.into(),
+            base_url: String::new(),
+            context_window: 0,
+            max_output_tokens: 0,
+        }
+    }
+
+    fn allow(patterns: &[&str]) -> ModelFallback {
+        ModelFallback::Allow(patterns.iter().map(|p| (*p).into()).collect())
+    }
+
+    #[test]
+    fn fallback_allows_bare_model_across_providers() {
+        use ocean_providers::ProviderId::{Anthropic, OpenAi};
+        let fallback = allow(&["gpt-5"]);
+        assert!(fallback.allows(&selection(OpenAi, "gpt-5")));
+        assert!(fallback.allows(&selection(Anthropic, "gpt-5")));
+        assert!(!fallback.allows(&selection(OpenAi, "gpt-4")));
+    }
+
+    #[test]
+    fn fallback_allows_provider_model_pattern() {
+        use ocean_providers::ProviderId::{Anthropic, OpenAi};
+        let fallback = allow(&["openai/gpt-5"]);
+        assert!(fallback.allows(&selection(OpenAi, "gpt-5")));
+        assert!(!fallback.allows(&selection(Anthropic, "gpt-5")));
+        assert!(!fallback.allows(&selection(OpenAi, "gpt-4")));
+    }
+
+    #[test]
+    fn fallback_allows_any_matching_pattern() {
+        use ocean_providers::ProviderId::{Anthropic, OpenAi};
+        let fallback = allow(&["openai/gpt-5", "claude-opus-5-5"]);
+        assert!(fallback.allows(&selection(OpenAi, "gpt-5")));
+        assert!(fallback.allows(&selection(Anthropic, "claude-opus-5-5")));
+        assert!(!fallback.allows(&selection(Anthropic, "gpt-5")));
+    }
+
+    #[test]
+    fn fallback_allows_nothing_when_empty_or_disabled() {
+        use ocean_providers::ProviderId::OpenAi;
+        let chosen = selection(OpenAi, "gpt-5");
+        assert!(!allow(&[]).allows(&chosen));
+        assert!(!ModelFallback::Disabled(NoModelFallback::None).allows(&chosen));
+    }
+
     /// Build a throwaway agents tree under a unique temp dir. Returns the root.
     /// `tag` makes the path unique per test so parallel tests don't wipe each
     /// other's tree (pid alone collides — all tests share one process).

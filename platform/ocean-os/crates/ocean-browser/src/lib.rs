@@ -24,7 +24,7 @@ pub use downloads::{DownloadInfo, DownloadState};
 #[cfg(feature = "legacy-chromium")]
 pub use error::BrowserError;
 #[cfg(feature = "legacy-chromium")]
-pub use launch::{launch, LaunchConfig, LaunchedChrome};
+pub use launch::{launch, prepare_isolated_profile, LaunchConfig, LaunchedChrome, TempProfileDir};
 #[cfg(feature = "legacy-chromium")]
 pub use netcap::{CapturedResponse, NetCapture};
 #[cfg(feature = "legacy-chromium")]
