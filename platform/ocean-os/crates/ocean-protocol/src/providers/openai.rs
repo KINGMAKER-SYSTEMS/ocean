@@ -1205,7 +1205,7 @@ async fn acquire_gate_unbounded(
     let process = acquire_mesh_gate(provider, base_url, model, cancel).await?;
     let dir = std::env::var_os(LOCAL_GATE_DIR_ENV)
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("ocean-model-gate"));
+        .unwrap_or_else(default_gate_dir);
     let host = acquire_host_slot(
         &dir,
         gate_capacity(provider, base_url),
@@ -1218,6 +1218,19 @@ async fn acquire_gate_unbounded(
         _process: process,
         _host: host,
     })
+}
+
+/// The host's shared gate directory when `OCEAN_LOCAL_GATE_DIR` is unset.
+#[cfg(not(test))]
+fn default_gate_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join("ocean-model-gate")
+}
+
+/// Unit tests never lock the host's real gate directory, which live daemons
+/// on the same machine may be using.
+#[cfg(test)]
+fn default_gate_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("ocean-model-gate-unit-{}", std::process::id()))
 }
 
 /// Try to lock `path` exclusively without waiting. `Ok(None)` when another
@@ -4037,30 +4050,39 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_waiting_turn_is_not_starved_by_a_holder_that_asks_again() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
         let dir = std::env::temp_dir().join(format!("ocean-gate-fair-{}", std::process::id()));
         let url = "http://127.0.0.1:9/v1";
+        // Count the busy holder's turns, not the clock: under load a fair wait
+        // can take long, but it never lets the holder in again and again.
+        let holds = std::sync::Arc::new(AtomicUsize::new(0));
         let busy = tokio::spawn({
             let dir = dir.clone();
+            let holds = holds.clone();
             async move {
                 for _ in 0..40 {
                     let slot = acquire_host_slot(&dir, 1, url, "m", None).await.unwrap();
+                    holds.fetch_add(1, Ordering::SeqCst);
                     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
                     drop(slot);
                 }
             }
         });
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let start = std::time::Instant::now();
+        while holds.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let before = holds.load(Ordering::SeqCst);
         let slot = acquire_host_slot(&dir, 1, url, "m", None).await.unwrap();
-        let waited = start.elapsed();
+        let holder_turns_while_waiting = holds.load(Ordering::SeqCst) - before;
         drop(slot);
         busy.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
-        println!("GATE_FAIRNESS waited_ms={}", waited.as_millis());
-        // Fair: one 30ms hold plus a 20ms poll. Unfair waits ran 400ms+.
+        println!("GATE_FAIRNESS holder_turns_while_waiting={holder_turns_while_waiting}");
+        // Fair: the holder finishes the hold it has, takes at most one more
+        // that began before our ticket, and then we are in.
         assert!(
-            waited < std::time::Duration::from_millis(150),
-            "waiting turn starved for {waited:?}"
+            holder_turns_while_waiting <= 1,
+            "waiting turn starved for {holder_turns_while_waiting} holder turns"
         );
     }
 

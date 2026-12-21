@@ -149,6 +149,8 @@ async fn daemons_in_separate_processes_share_one_local_server() {
                 .env("OCEAN_LOCAL_GATE_DIR", &gate_dir)
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
+                // A failed or timed-out parent never leaves children behind.
+                .kill_on_drop(true)
                 .spawn()
                 .unwrap()
         })

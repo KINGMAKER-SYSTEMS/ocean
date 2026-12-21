@@ -212,6 +212,10 @@ async fn run(s: &Scenario) -> Outcome {
 async fn local_turns_sharing_a_one_slot_server() {
     // Set before any client is built; this binary holds only this test.
     std::env::set_var("OCEAN_PROVIDER_STALL_SECS", STALL_SECS.to_string());
+    // A private gate directory: never the host's real one.
+    let gate_dir =
+        std::env::temp_dir().join(format!("ocean-contention-test-{}", std::process::id()));
+    std::env::set_var("OCEAN_LOCAL_GATE_DIR", &gate_dir);
 
     let scenarios = [
         Scenario {
@@ -274,6 +278,7 @@ async fn local_turns_sharing_a_one_slot_server() {
     if let Ok(path) = std::env::var("LOCAL_CONTENTION_REPORT") {
         std::fs::write(path, &report).unwrap();
     }
+    let _ = std::fs::remove_dir_all(&gate_dir);
     assert!(
         failures.is_empty(),
         "contention failures: {failures:?}\n{report}"
