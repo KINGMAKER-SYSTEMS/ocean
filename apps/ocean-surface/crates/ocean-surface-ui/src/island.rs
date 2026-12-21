@@ -550,6 +550,9 @@ mod tests {
         SessionSummary {
             id: id.into(),
             title: title.into(),
+            client_type: None,
+            session_kind: None,
+            session_group: None,
             cwd: root.into(),
             workspace_root: None,
             owning_project: None,
