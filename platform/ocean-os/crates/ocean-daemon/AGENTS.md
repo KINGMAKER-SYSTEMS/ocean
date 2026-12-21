@@ -1448,6 +1448,10 @@ Verify with `cargo test --locked -p ocean-daemon room_tools::tests::outbound_url
 Issue #1238 adds direct, network-free tests for `bounded_text`, `url_ip_host`,
 and `is_loopback_host`. Verify with `cargo test -p ocean-daemon room_tools`.
 
+Issue #1986 directly tests `RoomTurnBinding::require_grant` for granted and
+ungranted capabilities and cancellation overriding a grant. Verify with
+`cargo test -p ocean-daemon room_tools::`.
+
 Issue #692: outbound Room tool fixtures must persist the Human owner, bootstrap
 the package-derived Agent and its attribution, then authorize the explicit
 capability grants against the package declarations. Memory and bootstrap-route
