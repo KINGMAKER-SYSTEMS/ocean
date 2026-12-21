@@ -100,6 +100,8 @@ DEFAULT_PORT = 8765
 DEFAULT_GATEWAY_PORT = 8766  # gateway.py's default; kept here so main() needs no import to parse flags
 MAX_BODY_BYTES = 64 * 1024
 REQUEST_TIMEOUT_SECONDS = 30
+REQUEST_READ_SECONDS = 30  # total time to receive one request (idle wait, head and body) before the socket is shut
+MAX_API_CONNECTIONS = 64  # concurrent API connections; more get 503 at once
 
 BYTES_PER_GB = 1 << 30
 SESSION_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
@@ -1050,6 +1052,46 @@ class PoolService:
 # HTTP layer ---------------------------------------------------------------------
 
 
+class CappedConnections:
+    """Mix-in for a threading socketserver: at most ``max_connections`` handler threads at once.
+
+    A connection past the cap is answered by ``reject_busy`` (a 503) and
+    closed without a thread, so a flood cannot exhaust threads or memory.
+    """
+
+    max_connections = 64
+
+    def process_request(self, request, client_address):
+        if not self._slots().acquire(blocking=False):
+            try:
+                request.settimeout(1.0)
+                self.reject_busy(request)
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots().release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots().release()
+
+    def _slots(self):
+        slots = self.__dict__.get("_connection_slots")
+        if slots is None:
+            slots = self.__dict__["_connection_slots"] = threading.BoundedSemaphore(self.max_connections)
+        return slots
+
+    def reject_busy(self, sock):
+        sock.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+
+
 class MethodNotAllowed(PoolError):
     """405 for a known path; ``allowed`` becomes the Allow header."""
 
@@ -1080,6 +1122,29 @@ class PoolHandler(BaseHTTPRequestHandler):
         super().setup()
         # Headers and body go out as two writes; without this Nagle holds the body for the peer's delayed ACK.
         self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+    def handle_one_request(self):
+        """Serve one request; receiving it (wait, head and body) must finish within ``request_read_seconds``.
+
+        ``timeout`` bounds each recv; this bounds the total, so a client that
+        trickles bytes cannot hold a thread. When the deadline passes the
+        socket is shut and the connection ends without a reply.
+        """
+        self._read_deadline = threading.Timer(getattr(self.server, "request_read_seconds", REQUEST_READ_SECONDS),
+                                              self._abort_read)
+        self._read_deadline.daemon = True
+        self._read_deadline.start()
+        try:
+            super().handle_one_request()
+        finally:
+            self._read_deadline.cancel()
+
+    def _abort_read(self):
+        self.close_connection = True
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
     def do_GET(self):
         self.route("GET")
@@ -1149,13 +1214,28 @@ class PoolHandler(BaseHTTPRequestHandler):
         return body
 
     def route(self, method):
-        """Bound and drain the body, authorize, then dispatch on path and method."""
-        body = self.read_body()
-        if body is None:
-            return
+        """Authorize, bound and drain the body, then dispatch on path and method.
+
+        An unauthorized request is answered 401 before any body is read; when
+        it carries a body the connection is closed, since that body is unread.
+        """
         service = self.server.service
         try:
             service.authorize(self.headers.get("Authorization"))
+        except PoolError as exc:
+            self._read_deadline.cancel()
+            bodyless = not self.headers.get("Transfer-Encoding") and (self.headers.get("Content-Length") or "0").strip() == "0"
+            try:
+                self.send_error_json(exc.status, exc.code, exc.message, close=not bodyless,
+                                     headers=[("WWW-Authenticate", "Bearer")] if exc.status == 401 else [])
+            except OSError:  # the client already hung up (it may not wait for a 401 mid-body)
+                self.close_connection = True
+            return
+        body = self.read_body()
+        self._read_deadline.cancel()  # the request is in; handling it may take longer (a launch waits for CDP)
+        if body is None:
+            return
+        try:
             parts = urlsplit(self.path).path.split("/")[1:]
             if parts == ["health"]:
                 self.allow(method, "GET")
@@ -1208,14 +1288,23 @@ class PoolHandler(BaseHTTPRequestHandler):
         self.send_json(201, service.session_document(lease, self.server.advertise_host))
 
 
-class PoolHTTPServer(ThreadingHTTPServer):
+class PoolHTTPServer(CappedConnections, ThreadingHTTPServer):
     """Binds ``address`` to ``service``; URLs in lease replies name ``advertise_host``.
 
     ``advertise_host`` must be an IP address or ``localhost`` (Chromium
     DevTools refuses DNS names); anything else raises PoolError before binding.
+    At most ``max_connections`` connections are served at once (503 past
+    that) and each request must arrive within ``request_read_seconds``.
     """
 
     daemon_threads = True
+    max_connections = MAX_API_CONNECTIONS
+    request_read_seconds = REQUEST_READ_SECONDS
+
+    def reject_busy(self, sock):
+        body = b'{"error":"busy","message":"too many connections"}'
+        sock.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+                     b"Content-Length: %d\r\nRetry-After: 1\r\nConnection: close\r\n\r\n%s" % (len(body), body))
 
     def __init__(self, address, service, advertise_host=None, log_requests=True):
         self.service = service

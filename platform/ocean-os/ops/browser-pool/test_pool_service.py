@@ -1290,7 +1290,7 @@ class PoolHTTPTests(PoolServiceTests):
         self.assertIsNotNone(sock)
         sequence = [
             ("POST", "/sessions", {"session_id": "alpha", "padding": "x" * 4096}, TOKEN, 201),
-            ("POST", "/sessions", {"session_id": "beta"}, "wrong-token-0123456789", 401),
+            ("POST", "/sessions", None, "wrong-token-0123456789", 401),  # a 401 with a body closes; see below
             ("POST", "/sessions", b"{broken", TOKEN, 400),
             ("PUT", "/sessions/alpha", b"ignored body", TOKEN, 405),
             ("POST", "/elsewhere", {"x": 1}, TOKEN, 404),
@@ -1304,6 +1304,51 @@ class PoolHTTPTests(PoolServiceTests):
                 response, _ = self.call(method, path, body, token=token)
                 self.assertEqual(response.status, status)
                 self.assertIs(self.conn.sock, sock, "the server closed a keep-alive connection")
+
+    def test_unauthorized_body_is_never_read_and_closes(self):
+        self.conn.putrequest("POST", "/sessions")
+        self.conn.putheader("Authorization", "Bearer wrong-token-0123456789")
+        self.conn.putheader("Content-Length", str(pool.MAX_BODY_BYTES))  # promised, never sent
+        self.conn.endheaders()
+        response = self.conn.getresponse()  # answered without waiting for the body
+        self.assertEqual((response.status, response.getheader("Connection")), (401, "close"))
+        self.assertEqual(response.getheader("WWW-Authenticate"), "Bearer")
+        self.assertEqual(self.runtime.created, [])
+
+    def test_a_trickled_request_is_cut_at_the_read_deadline(self):
+        self.server.request_read_seconds = 0.5
+        sock = socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=5)
+        self.addCleanup(sock.close)
+        started = time.monotonic()
+        closed = False
+        for byte in b"GET /health HTTP/1.1\r\nHost: x\r\n":
+            try:
+                sock.sendall(bytes([byte]))
+            except OSError:
+                closed = True
+                break
+            time.sleep(0.1)
+            if time.monotonic() - started > 3:
+                break
+        if not closed:
+            sock.settimeout(2)
+            self.assertEqual(sock.recv(1024), b"")
+        self.assertLess(time.monotonic() - started, 3)
+
+    def test_connections_past_the_cap_get_503_at_once(self):
+        self.server.max_connections = 2
+        held = [socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=5) for _ in range(2)]
+        for sock in held:
+            self.addCleanup(sock.close)
+        time.sleep(0.2)
+        extra = socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=5)
+        self.addCleanup(extra.close)
+        reply = extra.recv(4096)
+        self.assertTrue(reply.startswith(b"HTTP/1.1 503 "), reply)
+        self.assertIn(b'"busy"', reply)
+        held[0].close()
+        time.sleep(0.3)
+        self.assertEqual(self.call("GET", "/health", conn=self.connect())[0].status, 200)
 
     def test_oversize_body_is_413_and_closes(self):
         self.conn.putrequest("POST", "/sessions")

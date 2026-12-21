@@ -66,6 +66,8 @@ class FakeBoxHandler(socketserver.BaseRequestHandler):
         while len(rest) < length:
             rest += sock.recv(4096)
         self.server.bodies.append(rest)
+        if "\r\nX-Delay: 1" in text:
+            time.sleep(0.5)  # answer after the client has half-closed
         body = b'{"ok":true}'
         sock.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n"
                      b"Connection: close\r\n\r\n%s" % (len(body), body))
@@ -243,6 +245,85 @@ class GatewayTests(unittest.TestCase):
         self.lease.expires_at = time.time() - 1  # no sweep runs in this test
         self.assertTrue(self.wait_closed(sock))
         self.assertEqual(self.get(self.prefix("cdp") + "/json")[0], 404)
+
+    # Bounds and framing (S1, nits) ----------------------------------------------
+
+    def small_gateway(self, **kwargs):
+        server = gateway.start_gateway(self.service, "127.0.0.1", 0, **kwargs)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server.server_address[1]
+
+    def test_a_trickled_head_is_408_at_the_total_deadline(self):
+        port = self.small_gateway(head_timeout=0.6)
+        sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self.addCleanup(sock.close)
+        started, reply = time.monotonic(), b""
+        for byte in f"GET {self.prefix()}/json HTTP/1.1\r\nX-Slow: ".encode() + b"y" * 40:
+            try:
+                sock.sendall(bytes([byte]))
+            except OSError:
+                break
+            time.sleep(0.05)  # every recv gets a byte long before a per-recv timeout would fire
+            if time.monotonic() - started > 3:
+                break
+        sock.settimeout(3)
+        try:
+            reply = recv_until(sock, b"\r\n\r\n")
+        except OSError:
+            pass
+        self.assertTrue(reply.startswith(b"HTTP/1.1 408 "), reply)
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertEqual(self.cdp_box.heads, [])
+
+    def test_bare_cr_or_lf_in_the_head_is_400(self):
+        for bad in ("X-A: 1\nHost: evil", "X-A: 1\rHost: evil"):
+            with self.subTest(bad=bad):
+                sock = self.raw(f"GET {self.prefix()}/json HTTP/1.1\r\n{bad}\r\n\r\n".encode())
+                self.assertTrue(recv_until(sock, b"\r\n\r\n").startswith(b"HTTP/1.1 400 "))
+        self.assertEqual(self.cdp_box.heads, [])
+
+    def test_connections_past_the_cap_get_503(self):
+        port = self.small_gateway(max_connections=2)
+        held = [socket.create_connection(("127.0.0.1", port), timeout=5) for _ in range(2)]
+        for sock in held:
+            self.addCleanup(sock.close)
+        time.sleep(0.2)
+        extra = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self.addCleanup(extra.close)
+        self.assertTrue(recv_until(extra, b"\r\n\r\n").startswith(b"HTTP/1.1 503 "))
+        held[0].close()
+        time.sleep(0.3)
+        sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self.addCleanup(sock.close)
+        sock.sendall(f"GET {self.prefix()}/json HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+        self.assertIn(b" 200 ", recv_until(sock, b"\r\n\r\n"))
+
+    def test_a_client_half_close_still_gets_the_reply(self):
+        sock = self.raw(f"POST {self.prefix()}/json HTTP/1.1\r\nHost: x\r\nX-Delay: 1\r\n"
+                        f"Content-Length: 5\r\n\r\nhello".encode())
+        sock.shutdown(socket.SHUT_WR)
+        reply = recv_until(sock, b'{"ok":true}')
+        self.assertTrue(reply.startswith(b"HTTP/1.1 200 "), reply)
+        self.assertTrue(reply.endswith(b'{"ok":true}'))
+        self.assertEqual(self.cdp_box.bodies, [b"hello"])
+
+    def test_a_lease_that_ends_while_connecting_sends_nothing_to_the_port(self):
+        real = socket.create_connection
+
+        def connect_then_release(address, *args, **kwargs):
+            sock = real(address, *args, **kwargs)
+            if address[1] == self.cdp_box.port:  # the gateway's upstream connect, not the test client's
+                self.service.release("alpha")  # the port may now be handed to a newer box
+            return sock
+
+        with patch.object(gateway.socket, "create_connection", side_effect=connect_then_release):
+            status, _ = self.get(self.prefix() + "/json")
+        self.assertEqual(status, 404)
+        self.assertIsNone(self.service.lease("alpha"))
+        time.sleep(0.2)
+        self.assertEqual(self.cdp_box.heads, [])
+        self.assertEqual(self.runtime.removed, ["alpha"])
 
     def test_box_closing_closes_the_client_side(self):
         sock = self.open_websocket()

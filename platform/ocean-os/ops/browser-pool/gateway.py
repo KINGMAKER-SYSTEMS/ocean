@@ -11,8 +11,17 @@ unknown session and a wrong capability get the same 404.
 Each client connection carries one forwarded request. Its head is rewritten
 (path prefix stripped, ``Host`` set to the loopback target, which Chromium's
 DevTools requires, ``Connection: close`` unless it is a WebSocket upgrade),
-then bytes are piped both ways until either side closes, the connection is
-idle too long, or the lease ends. Std-lib only.
+then bytes are piped both ways until both sides have closed (a half-close
+is passed on), the connection is idle too long, or the lease ends or
+expires. Std-lib only.
+
+Bounds: the whole head must arrive within ``head_timeout`` (408), at most
+``max_connections`` tunnels run at once (503 past that), and a peer that
+stops reading for ``send_timeout`` ends its tunnel.
+
+Responses are passed through unchanged, so Chromium's ``/json`` listing
+still names its own ``127.0.0.1:<port>`` websocket URLs; clients use the
+lease document's gateway ``browser_ws`` URL, not those.
 """
 
 from __future__ import annotations
@@ -28,7 +37,9 @@ import pool_service as pool
 
 DEFAULT_GATEWAY_PORT = pool.DEFAULT_GATEWAY_PORT
 MAX_HEAD_BYTES = 16 * 1024
-HEAD_TIMEOUT_SECONDS = 10.0
+HEAD_TIMEOUT_SECONDS = 10.0  # total, not per recv
+SEND_TIMEOUT_SECONDS = 60.0
+MAX_CONNECTIONS = 128
 CONNECT_TIMEOUT_SECONDS = 5.0
 IDLE_TIMEOUT_SECONDS = 30 * 60
 LEASE_CHECK_SECONDS = 1.0
@@ -37,7 +48,7 @@ KINDS = ("cdp", "vnc")
 HOP_BY_HOP = {"connection", "keep-alive", "proxy-connection"}
 
 _REASONS = {400: "Bad Request", 404: "Not Found", 408: "Request Timeout",
-            431: "Request Header Fields Too Large", 502: "Bad Gateway"}
+            431: "Request Header Fields Too Large", 502: "Bad Gateway", 503: "Service Unavailable"}
 
 
 class Reject(Exception):
@@ -48,8 +59,12 @@ class Reject(Exception):
         self.status = status
 
 
-def read_head(sock, limit=MAX_HEAD_BYTES):
-    """Read up to the blank line ending the request head; return (head, bytes already read past it)."""
+def read_head(sock, limit=MAX_HEAD_BYTES, timeout=HEAD_TIMEOUT_SECONDS):
+    """Read up to the blank line ending the request head; return (head, bytes already read past it).
+
+    ``timeout`` bounds the whole head, however slowly its bytes trickle in.
+    """
+    deadline = time.monotonic() + timeout
     buffer = b""
     while True:
         end = buffer.find(b"\r\n\r\n")
@@ -59,7 +74,11 @@ def read_head(sock, limit=MAX_HEAD_BYTES):
             return buffer[:end], buffer[end + 4:]
         if len(buffer) > limit:
             raise Reject(431)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise Reject(408)
         try:
+            sock.settimeout(remaining)
             chunk = sock.recv(CHUNK)
         except socket.timeout:
             raise Reject(408) from None
@@ -71,6 +90,8 @@ def read_head(sock, limit=MAX_HEAD_BYTES):
 def parse_head(head):
     """Split a request head into (method, target, version, [(name, value)]); 400 when malformed."""
     lines = head.decode("latin-1").split("\r\n")
+    if any("\r" in line or "\n" in line for line in lines):
+        raise Reject(400)  # a bare CR or LF: the box's parser might split the head differently
     request = lines[0].split(" ")
     if len(request) != 3 or not request[2].startswith("HTTP/1.") or not request[1].startswith("/"):
         raise Reject(400)
@@ -123,10 +144,12 @@ def send_status(sock, status):
 
 
 def pipe(a, b, alive, idle_seconds, tick=LEASE_CHECK_SECONDS):
-    """Copy bytes both ways until either side closes, ``alive()`` turns False, or nothing moves for ``idle_seconds``.
+    """Copy bytes both ways until both sides close, ``alive()`` turns False, or nothing moves for ``idle_seconds``.
 
-    ``alive()`` is consulted once per ``tick``, never per chunk, so a busy
-    stream costs nothing extra and never waits on the pool.
+    When one side closes its sending half the other side's sending half is
+    shut too and the reverse direction keeps flowing. ``alive()`` is
+    consulted once per ``tick``, never per chunk, so a busy stream costs
+    nothing extra and never waits on the pool.
     """
     with selectors.DefaultSelector() as selector:
         selector.register(a, selectors.EVENT_READ, b)
@@ -146,7 +169,14 @@ def pipe(a, b, alive, idle_seconds, tick=LEASE_CHECK_SECONDS):
             for key, _ in ready:
                 data = key.fileobj.recv(CHUNK)
                 if not data:
-                    return
+                    selector.unregister(key.fileobj)
+                    try:
+                        key.data.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+                    if not selector.get_map():
+                        return
+                    continue
                 key.data.sendall(data)
             last = time.monotonic()
 
@@ -156,8 +186,7 @@ class GatewayHandler(socketserver.BaseRequestHandler):
         client, server = self.request, self.server
         upstream = None
         try:
-            client.settimeout(server.head_timeout)
-            head, early = read_head(client)
+            head, early = read_head(client, timeout=server.head_timeout)
             method, target, version, headers = parse_head(head)
             session_id, cap, kind, path = split_target(target)
             lease = server.authorize(session_id, cap, kind)
@@ -166,9 +195,11 @@ class GatewayHandler(socketserver.BaseRequestHandler):
                 upstream = socket.create_connection(("127.0.0.1", port), timeout=server.connect_timeout)
             except OSError:
                 raise Reject(502) from None
+            if not server.lease_alive(lease):
+                raise Reject(404)  # ended while connecting: the port may already belong to a newer box
             server.track(client, upstream)
-            client.settimeout(server.idle_timeout)
-            upstream.settimeout(server.idle_timeout)
+            client.settimeout(server.send_timeout)  # recv only runs once select says readable
+            upstream.settimeout(server.send_timeout)
             upstream.sendall(upstream_head(method, path, version, headers, port) + early)
             pipe(client, upstream, lambda: server.lease_alive(lease), server.idle_timeout)
         except Reject as exc:
@@ -185,7 +216,7 @@ class GatewayHandler(socketserver.BaseRequestHandler):
                         pass
 
 
-class GatewayServer(socketserver.ThreadingTCPServer):
+class GatewayServer(pool.CappedConnections, socketserver.ThreadingTCPServer):
     """Forwards authorised requests to boxes; ``server_close`` also closes every open tunnel.
 
     A plain ``ThreadingTCPServer`` rather than ``ThreadingHTTPServer``: the
@@ -198,8 +229,11 @@ class GatewayServer(socketserver.ThreadingTCPServer):
     block_on_close = False
 
     def __init__(self, address, service, head_timeout=HEAD_TIMEOUT_SECONDS,
-                 connect_timeout=CONNECT_TIMEOUT_SECONDS, idle_timeout=IDLE_TIMEOUT_SECONDS):
+                 connect_timeout=CONNECT_TIMEOUT_SECONDS, idle_timeout=IDLE_TIMEOUT_SECONDS,
+                 send_timeout=SEND_TIMEOUT_SECONDS, max_connections=MAX_CONNECTIONS):
         self.service = service
+        self.max_connections = max_connections
+        self.send_timeout = send_timeout
         self.head_timeout = head_timeout
         self.connect_timeout = connect_timeout
         self.idle_timeout = idle_timeout
@@ -219,6 +253,9 @@ class GatewayServer(socketserver.ThreadingTCPServer):
         if not (matched and expected):
             raise Reject(404)
         return lease
+
+    def reject_busy(self, sock):
+        send_status(sock, 503)
 
     def lease_alive(self, lease):
         """Lock-free: the gateway is open, the lease has not ended and has not run past its expiry."""
