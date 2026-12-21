@@ -248,6 +248,17 @@ class MenuLoop(unittest.TestCase):
         self.assertIn('no menu command "File > Archive"', note)
         self.assertIn("New Folder with Selection", note)
 
+    def test_naming_a_whole_menu_lists_what_is_in_it(self):
+        h, r, done = self._run(['menu "File"', 'menu "File"', 'done "Looked."'], "what can the File menu do")
+        self.assertEqual(h.world()["menu_pressed"], [])
+        note = last_user_text(h.model.requests[1]["body"])
+        self.assertIn("The File menu of Files has: ", note)
+        self.assertIn("New Folder with Selection", note)
+        self.assertIn("(greyed out)", note)                         # Compress, with nothing selected
+        self.assertNotIn("no menu command", note)
+        self.assertNotIn("You asked this before", note)
+        self.assertIn("You asked this before", last_user_text(h.model.requests[2]["body"]))
+
     def test_a_loose_name_is_rated_by_the_item_it_really_is(self):
         """`Restart` names `Restart…`, and `Empty Trash` the real item: the
         card is raised on the real title, and nothing is pressed without a yes."""
@@ -292,6 +303,31 @@ class Stuck(unittest.TestCase):
                      "keep repeating the same steps" in (e.get("text") or ""), timeout=30)
         self.assertEqual(len(h.model.requests), 5)
         self.assertIn("the same commands 3 times in a row", last_user_text(h.model.requests[3]["body"]))
+
+    def _editor(self, replies):
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            return chunks(replies[min(n, len(replies)) - 1])
+        self.h = h = Harness(rule)
+        h.fake("_fake.front", {"app": "Editor", "focus": "text"})
+        return h, h.pilot.say("tidy up the wording of this note")
+
+    def test_select_all_and_then_the_next_step_is_not_being_stuck(self):
+        """Live: select-all twice on its own, then "select all, delete", and the task ended as
+        stuck on the select-all with the delete never sent."""
+        h, r = self._editor(["key cmd+a", "key cmd+a", "key cmd+a ; key cmd+c", 'done "Copied."'])
+        done = h.wait_done(r["task_id"], timeout=20)
+        self.assertTrue(done["ok"], done)
+        self.assertIn("cmd+c", [x["params"].get("combo") for x in h.input_log() if x["method"] == "key"])
+        self.assertIn("It is still selected", last_user_text(h.model.requests[1]["body"]))
+        self.assertNotIn("did not change the screen; try something different", last_user_text(h.model.requests[2]["body"]))
+        self.assertNotIn("It is still selected", last_user_text(h.model.requests[3]["body"]))   # it was not the last step
+
+    def test_select_all_alone_for_ever_still_ends(self):
+        h, r = self._editor(["key cmd+a"])
+        h.wait_event(lambda e: e.get("event") == "caption" and "What should I do?" in (e.get("text") or "")
+                     or "keep repeating" in str(e.get("text") or ""), timeout=30)
+        self.assertLessEqual(len(h.model.requests), 6)
 
     def test_the_selection_is_on_the_planners_screen(self):
         from pilot.observe import Candidate

@@ -128,6 +128,23 @@ def resolve(menus: List[Dict[str, Any]], path: List[str]) -> Dict[str, Any]:
     return ok([tops[mi], titles[ii], stitles[si]], subs[si])
 
 
+def contents(menus: List[Dict[str, Any]], path: List[str]) -> Optional[Tuple[str, List[str]]]:
+    """(menu name, the commands in it) when `path` names a whole menu and no command, else None.
+    Greyed-out commands are marked, so none is chosen in vain."""
+    path = [p for p in path if p]
+    if len(path) != 1:
+        return None
+    mi, _ = match(path[0], [m.get("title") or "" for m in menus], False)
+    if mi is None:
+        return None
+    out = []  # type: List[str]
+    for it in _items(menus[mi].get("items")):
+        t = it.get("title") or ""
+        if t:
+            out.append(t + (" (has a submenu)" if it.get("submenu") else "" if it.get("enabled", True) else " (greyed out)"))
+    return (menus[mi].get("title") or "", out[:40]) if out else None
+
+
 def top_titles(menus: List[Dict[str, Any]]) -> List[str]:
     """Menu names for the planner's view: not the Apple menu, not Help."""
     return [t for t in (m.get("title") or "" for m in menus) if t and t not in ("Apple", "Help")][:14]

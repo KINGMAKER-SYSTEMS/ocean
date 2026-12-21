@@ -415,6 +415,17 @@ class RealAppSession:
             elif left:
                 self.notes.append("an earlier run's windows would not close (%s); close them by hand" % ", ".join(left))
 
+    def _close_copies_of_ours(self, bundle):
+        """Close an unsaved copy of one of this run's own files ("Untitled (interview copy)") and nothing
+        else: for when someone touched the Mac during the task, so other unsaved windows may be theirs.
+        Live, one was left behind, and its "keep or delete?" panel was in front when a later run began."""
+        ours = {p.stem for p in self.run_dir.rglob("*") if p.is_file()}
+        for w in kit("ax-windows", bundle, benchkit=self.benchkit).get("windows", []):
+            t = w.get("title") or ""
+            m = re.match(r"^(?:Untitled \()?(.+) copy(?: \d+)?\)?$", t)
+            if m and not w.get("document") and m.group(1) in ours:
+                kit("ax-close", bundle, "--title", t, "--discard", benchkit=self.benchkit)
+
     def _close_all(self, bundle, *args, rounds=8):
         """ax-close until a round closes nothing. Tabs of one window are separate windows
         that come into reach one at a time, so one pass closes only the tab in front: live,
@@ -669,6 +680,8 @@ class RealAppSession:
                         t = w.get("title") or ""
                         if t and not w.get("document"):
                             kit("ax-close", b, "--title", t, "--discard", benchkit=self.benchkit)
+                else:
+                    self._close_copies_of_ours(b)
                 r = kit("quit", b, benchkit=self.benchkit)
                 if r.get("still_running"):
                     self.notes.append(f"{app} did not quit; close it by hand")
@@ -681,6 +694,8 @@ class RealAppSession:
                     continue
                 # Forced only when nobody touched the Mac during the task: then the task
                 # opened it. If the person stepped in it may be theirs, with work in it.
+                if getattr(self, "person_was_here", False):
+                    self._close_copies_of_ours(b)
                 force = [] if getattr(self, "person_was_here", False) else ["--force"]
                 r = kit("quit", b, *force, benchkit=self.benchkit, timeout=30)
                 if r.get("still_running"):

@@ -204,6 +204,7 @@ class Task(object):
         self.recalled = []           # ids of the notebook notes shown
         self.force_vision = False
         self.last_key = None
+        self.just_selected = False  # the last step that ran was select-all
         self.same = 0
         self.think_next = False    # let the model reason on the next plan call (stuck)
         self.thought = 0           # plan calls made with reasoning on
@@ -1434,6 +1435,12 @@ class Pilot(object):
             else:
                 self._ask(task, "I could not work out the next step. What should I do?")
                 end = True
+        if task.just_selected and not end:
+            # the reply ended on it, and the element list cannot show a selection
+            task.notes.append("key cmd+a selected everything where the cursor is, even if the list below does not "
+                              "show it. It is still selected: send what comes next now (type, a key, a menu "
+                              "command), not key cmd+a on its own again.")
+        task.just_selected = False
         task.cycles += 1
         task.prev_signature = ob.signature
         wall = (time.monotonic() - t_cycle) * 1000
@@ -2628,6 +2635,7 @@ class Pilot(object):
             return "stop"
         r = menu_names.resolve(listing.get("menus") or [], path[:3])
         asked = " > ".join(path)[:120]
+        holds = menu_names.contents(listing.get("menus") or [], path) if r.get("error") == "not_found" else None
         ix = self._keep_commands(cur.app or {}, listing) if isinstance(listing.get("menus"), list) else None
         self.journal.write(task.id, "menu", {"asked": path, "found": r.get("path"), "error": r.get("error"),
                                              "enabled": r.get("enabled"),
@@ -2641,6 +2649,18 @@ class Pilot(object):
             task.invalid += 1
             task.notes.append('"%s" could be several menu commands in %s: %s. Name one exactly.'
                               % (asked, app, one_line("; ".join(r.get("candidates") or []), 600)))
+            return "stop"
+        if holds:
+            # a whole menu was named ("Window"): that is asking what is in it
+            key = "menu %s|%s" % (app, holds[0].lower())
+            again = key in task.found
+            task.found.add(key)
+            task.notes.append('The %s menu of %s has: %s. Run one with menu "%s > Name".%s'
+                              % (holds[0], app, one_line("; ".join(holds[1]), 900), holds[0],
+                                 " You asked this before: act on it now." if again else ""))
+            task.recent.append('menu "%s" -> listed %d commands' % (holds[0], len(holds[1])))
+            if again:
+                task.invalid += 1
             return "stop"
         if r.get("error"):
             task.invalid += 1
@@ -2972,8 +2992,13 @@ class Pilot(object):
         # and `ob` is the look from before all of them. A picture that did change (drawn on,
         # cropped, undone) is progress the element list cannot show.
         key = a.key()
+        # Select-all changes nothing that can be seen and is only the first half of a move, so asked
+        # for again it is not a step that failed. Live, "select all, then delete" was taken for being
+        # stuck because the reply before it was select-all alone. The count below still ends a loop.
+        selects_all = a.do == "key" and canon_combo(a.combo or "") == SELECT_ALL
         if batch == 0:
-            task.same = task.same + 1 if key == task.last_key and ob.changed is False and not task.pic_moved else 0
+            task.same = task.same + 1 if key == task.last_key and ob.changed is False and not task.pic_moved \
+                and not selects_all else 0
         if task.same >= 2:
             self._ask(task, "I'm stuck: %s does not change anything. What should I do?" % desc)
             return "end"
@@ -3199,6 +3224,7 @@ class Pilot(object):
             if err is None and a.do == "double_click" and g.cand is not None and g.cand.role in ROW_ROLES:
                 self._await_window(cur)
             task.last_key = key
+            task.just_selected = selects_all
             if task.same >= 1:
                 task.force_vision = True
                 task.think_next = True

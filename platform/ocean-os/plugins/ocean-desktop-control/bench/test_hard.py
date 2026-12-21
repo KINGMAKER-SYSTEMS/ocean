@@ -776,6 +776,18 @@ class UnattendedCleanupTests(unittest.TestCase):
         self.assertFalse(any("--force" in c for c in q), q)
         self.assertTrue(any("Archive Utility" in n and "did not quit" in n for n in notes), notes)
 
+    def test_an_unsaved_copy_of_the_runs_own_file_is_closed_even_if_the_person_stepped_in(self):
+        (self.run_dir / "Bench").mkdir(parents=True, exist_ok=True)
+        (self.run_dir / "Bench" / "interview.wav").write_bytes(b"x")
+        self.desk.add_app("QuickTime Player", "com.apple.QuickTimePlayerX", 610, [
+            {"title": "Untitled (interview copy)", "document": ""}, {"title": "Untitled (Birthday copy)", "document": ""},
+            {"title": "Untitled", "document": ""}])
+        s = self.session(apps=("Finder", "QuickTime Player"), before=[])
+        s.person_was_here = True
+        s.teardown()
+        closed = [c for c in self.desk.calls if c[0] == "ax-close" and "--title" in c]
+        self.assertEqual([c[c.index("--title") + 1] for c in closed], ["Untitled (interview copy)"])
+
     def test_only_disk_images_from_the_scratch_folder_are_detached(self):
         import plistlib
         info = {"images": [
