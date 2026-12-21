@@ -288,3 +288,68 @@ mod paste_tests {
         assert!(plain(KeyCode::F(1)).is_empty());
     }
 }
+
+#[cfg(all(test, unix))]
+mod pty_io_tests {
+    use super::TermPane;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::time::{Duration, Instant};
+
+    fn press(pane: &mut TermPane, code: KeyCode) {
+        pane.send_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn send_key_and_pump_round_trip_through_real_shell() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut pane = TermPane::new(dir.path(), 24, 80).expect("spawn shell");
+
+        for c in "echo ocean_pty_ok".chars() {
+            press(&mut pane, KeyCode::Char(c));
+        }
+        press(&mut pane, KeyCode::Enter);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut pumped = false;
+        while Instant::now() < deadline {
+            pumped |= pane.pump();
+            if pane.parser.screen().contents().contains("ocean_pty_ok") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(pumped, "pump never reported shell output");
+        let screen = pane.parser.screen().contents();
+        assert!(screen.contains("ocean_pty_ok"), "screen: {screen:?}");
+
+        // Once the shell goes quiet (prompt redraws included), pump reports
+        // nothing new.
+        let mut drained = false;
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+            if !pane.pump() {
+                drained = true;
+                break;
+            }
+        }
+        assert!(drained, "shell output never settled");
+        assert!(!pane.pump());
+    }
+
+    #[test]
+    fn unmapped_key_sends_nothing_and_does_not_panic() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut pane = TermPane::new(dir.path(), 24, 80).expect("spawn shell");
+        // Let the shell's startup output settle before the keypress.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+            if !pane.pump() {
+                break;
+            }
+        }
+        press(&mut pane, KeyCode::F(1));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!pane.pump(), "unmapped key produced shell output");
+    }
+}

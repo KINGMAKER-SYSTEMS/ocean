@@ -1766,6 +1766,89 @@ mod tests {
         );
     }
 
+    /// An upsert envelope for `id` carrying `{"v": tag}`; `rev` of `None` leaves
+    /// it unversioned (as the daemon relays it).
+    fn upsert_envelope(id: &str, tag: &str, rev: Option<u64>) -> SurfacePatchEnvelope {
+        let mut env = entry("canvas:main", upsert(id, "card", json!({ "v": tag }))).envelope;
+        env.version = rev.map(|r| ComponentVersion::new(r, ActorId::new("agent:sage")));
+        env
+    }
+
+    fn content_v(ledger: &WebCanvasLedger, id: &str) -> Option<Value> {
+        ledger.component(id).map(|c| c.content["v"].clone())
+    }
+
+    #[test]
+    fn apply_envelope_drops_stale_versioned_update() {
+        let mut ledger = WebCanvasLedger::default();
+        ledger.apply_envelope(&upsert_envelope("c1", "rev5", Some(5)));
+        ledger.apply_envelope(&upsert_envelope("c1", "rev3", Some(3)));
+        assert_eq!(content_v(&ledger, "c1"), Some(json!("rev5")));
+        assert_eq!(ledger.components.len(), 1);
+    }
+
+    #[test]
+    fn apply_envelope_newer_version_wins() {
+        let mut ledger = WebCanvasLedger::default();
+        ledger.apply_envelope(&upsert_envelope("c1", "rev5", Some(5)));
+        ledger.apply_envelope(&upsert_envelope("c1", "rev7", Some(7)));
+        assert_eq!(content_v(&ledger, "c1"), Some(json!("rev7")));
+        // A late rev 6 is now superseded by the rev 7 winner.
+        ledger.apply_envelope(&upsert_envelope("c1", "rev6", Some(6)));
+        assert_eq!(content_v(&ledger, "c1"), Some(json!("rev7")));
+    }
+
+    #[test]
+    fn apply_envelope_unversioned_is_stamped_from_local_clock() {
+        let mut ledger = WebCanvasLedger::default();
+        ledger.apply_envelope(&upsert_envelope("c1", "first", None));
+        assert_eq!(content_v(&ledger, "c1"), Some(json!("first")));
+        // Later unversioned patches get later clock stamps, so they win in order.
+        ledger.apply_envelope(&upsert_envelope("c1", "second", None));
+        assert_eq!(content_v(&ledger, "c1"), Some(json!("second")));
+        // An observed incoming rev advances the clock, so the next unversioned
+        // patch is stamped past it and is not dropped.
+        ledger.apply_envelope(&upsert_envelope("c1", "rev50", Some(50)));
+        ledger.apply_envelope(&upsert_envelope("c1", "after", None));
+        assert_eq!(content_v(&ledger, "c1"), Some(json!("after")));
+    }
+
+    #[test]
+    fn apply_envelope_applies_non_component_patch_ungated() {
+        let mut ledger = WebCanvasLedger::default();
+        let mut env = entry(
+            "canvas:main",
+            SurfacePatch::Connect {
+                edge: CanvasEdgePatch {
+                    id: EdgeId::new("e1"),
+                    from: Endpoint {
+                        component_id: ComponentId::new("a"),
+                        port: None,
+                    },
+                    to: Endpoint {
+                        component_id: ComponentId::new("b"),
+                        port: None,
+                    },
+                    kind: None,
+                    label: None,
+                    metadata: Value::Null,
+                },
+            },
+        )
+        .envelope;
+        assert!(env.patch.target_component().is_none());
+        // Even a rev-0 version is never merge-gated for a no-target patch.
+        env.version = Some(ComponentVersion::new(0, ActorId::new("agent:sage")));
+        ledger.apply_envelope(&env);
+        ledger.apply_envelope(&env);
+        assert_eq!(
+            ledger.edges.len(),
+            1,
+            "applied directly (edge upsert by id)"
+        );
+        assert_eq!(ledger.edges[0].id, "e1");
+    }
+
     #[test]
     fn replayed_versioned_patch_is_idempotent() {
         let mv = versioned_move_entry("canvas:main", "c1", 42.0, 5, "agent", "sage");
