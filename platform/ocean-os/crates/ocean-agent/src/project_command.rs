@@ -285,6 +285,66 @@ mod tests {
         );
     }
 
+    fn catalog_fixture(temp: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let root = temp.join("project");
+        let config_dir = temp.join("config");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join(".claude/commands")).unwrap();
+        fs::create_dir(&config_dir).unwrap();
+        fs::write(root.join(".claude/commands/deploy.md"), "deploy $ARGUMENTS").unwrap();
+        (root.canonicalize().unwrap(), config_dir)
+    }
+
+    #[test]
+    fn catalog_lists_commands_for_granted_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, config_dir) = catalog_fixture(temp.path());
+        let config = DaemonConfig {
+            project_compatibility: vec![ProjectCompatibility {
+                root: root.clone(),
+                sources: vec![ProjectSource::Claude],
+            }],
+            ..Default::default()
+        };
+        fs::write(
+            config_dir.join("ocean.toml"),
+            toml::to_string(&config).unwrap(),
+        )
+        .unwrap();
+
+        let catalog = catalog(&root, &config_dir).unwrap();
+
+        assert_eq!(catalog.root, root.to_string_lossy());
+        let names: Vec<_> = catalog.commands.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["/deploy"]);
+        let intent = ProjectCommandIntent {
+            root: catalog.root.clone(),
+            name: names[0].into(),
+            arguments: "production".into(),
+        };
+        assert_eq!(
+            expand(&root, &config_dir, &intent).unwrap(),
+            "deploy production"
+        );
+    }
+
+    #[test]
+    fn catalog_lists_nothing_without_grant() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, config_dir) = catalog_fixture(temp.path());
+
+        assert!(catalog(&root, &config_dir).unwrap().commands.is_empty());
+    }
+
+    #[test]
+    fn catalog_returns_config_parse_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, config_dir) = catalog_fixture(temp.path());
+        fs::write(config_dir.join("ocean.toml"), "not = [valid").unwrap();
+
+        assert!(catalog(&root, &config_dir).is_err());
+    }
+
     #[test]
     fn expand_returns_config_parse_errors() {
         let temp = tempfile::tempdir().unwrap();
