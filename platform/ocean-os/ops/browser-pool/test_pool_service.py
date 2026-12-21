@@ -44,6 +44,12 @@ class FakeRuntime:
         self.fail_remove = set()
         self.network_removals = []
         self.volume_removals = []
+        self.leaks = set()
+        self.probes = []
+        self.probe_error = None
+        self.egress_fixes = 0
+        self.fix_works = False
+        self.fix_returns = False
         self.vnc_passwords = {}
 
     def create(self, session_id, headful, seed_profile=None, vnc_passwords=None):
@@ -71,6 +77,18 @@ class FakeRuntime:
 
     def list_networks(self):
         return sorted(self.networks)
+
+    def probe_isolation(self, probe_id, targets):
+        self.probes.append((probe_id, tuple(targets)))
+        if self.probe_error is not None:
+            raise self.probe_error
+        return [t for t in targets if t in self.leaks]
+
+    def ensure_egress_rules(self):
+        self.egress_fixes += 1
+        if self.fix_works:
+            self.leaks = set()
+        return self.fix_returns
 
     def list_volumes(self):
         return sorted(v[len(pool.VOLUME_PREFIX):] for v in self.volumes)
@@ -601,6 +619,104 @@ class ConcurrencyAndOrphanTests(PoolServiceTests):
         self.assertIn("alpha", self.runtime.removed)
 
 
+class IsolationCheckTests(PoolServiceTests):
+    """B1: prove boxes cannot reach the pool host; self-fix once; then refuse leases."""
+
+    TARGETS = ("192.168.5.2:40999", "100.101.102.103:8765")
+
+    def test_without_a_configured_check_nothing_is_probed(self):
+        self.pool.acquire("alpha")
+        self.assertIsNone(self.pool.check_isolation())
+        self.assertIsNone(self.pool.check_isolation_if_due())
+        self.assertEqual(self.runtime.probes, [])
+        self.assertIsNone(self.pool.health()["isolation"])
+
+    def test_leases_wait_for_the_first_passing_probe(self):
+        self.pool.configure_isolation(self.TARGETS)
+        self.assertPoolError(503, "isolation_failed", lambda: self.pool.acquire("alpha"))
+        self.assertEqual(self.runtime.created, [])
+        self.assertEqual(self.pool.check_isolation(), {"ok": True, "detail": "isolated"})
+        self.assertEqual([t for _, t in self.runtime.probes], [self.TARGETS])
+        self.pool.acquire("alpha")
+        self.assertEqual((self.pool.health()["isolation"], self.pool.health()["status"]), ("ok", "ok"))
+
+    def test_a_leak_is_fixed_by_the_egress_hook_and_reprobed(self):
+        self.pool.configure_isolation(self.TARGETS)
+        self.runtime.leaks = {"192.168.5.2:40999"}
+        self.runtime.fix_works = self.runtime.fix_returns = True
+        result = self.pool.check_isolation()
+        self.assertTrue(result["ok"])
+        self.assertIn("re-applied", result["detail"])
+        self.assertEqual((self.runtime.egress_fixes, len(self.runtime.probes)), (1, 2))
+        self.pool.acquire("alpha")
+
+    def test_a_leak_the_hook_cannot_fix_refuses_leases(self):
+        self.pool.configure_isolation(self.TARGETS)
+        self.runtime.leaks = {"192.168.5.2:40999", "100.101.102.103:8765"}
+        self.runtime.fix_returns = True  # the command ran, but the leak is still there
+        result = self.pool.check_isolation()
+        self.assertFalse(result["ok"])
+        self.assertIn("192.168.5.2:40999", result["detail"])
+        self.assertEqual((self.runtime.egress_fixes, len(self.runtime.probes)), (1, 2))
+        error = self.assertPoolError(503, "isolation_failed", lambda: self.pool.acquire("alpha"))
+        self.assertIn("can reach", error.message)
+        health = self.pool.health()
+        self.assertEqual((health["status"], health["isolation"]), ("isolation_failed", "failed"))
+
+    def test_without_a_working_hook_there_is_no_reprobe(self):
+        self.pool.configure_isolation(self.TARGETS)
+        self.runtime.leaks = {"100.101.102.103:8765"}
+        result = self.pool.check_isolation()
+        self.assertFalse(result["ok"])
+        self.assertIn("not configured or failed", result["detail"])
+        self.assertEqual((self.runtime.egress_fixes, len(self.runtime.probes)), (1, 1))
+
+    def test_a_probe_that_cannot_run_fails_closed(self):
+        self.pool.configure_isolation(self.TARGETS)
+        for error in (pool.RuntimeUnavailable("docker run exited 125"), RuntimeError("boom")):
+            self.runtime.probe_error = error
+            self.assertFalse(self.pool.check_isolation()["ok"])
+            self.assertPoolError(503, "isolation_failed", lambda: self.pool.acquire("alpha"))
+
+    def test_a_failed_check_is_retried_every_sweep_and_heals(self):
+        self.pool.configure_isolation(self.TARGETS)
+        self.runtime.leaks = {"192.168.5.2:40999"}
+        self.assertFalse(self.pool.check_isolation_if_due()["ok"])
+        self.assertFalse(self.pool.check_isolation_if_due()["ok"])  # failing: due again at once
+        self.runtime.leaks = set()  # the operator (or a VM restart's provision) fixed the firewall
+        self.assertTrue(self.pool.check_isolation_if_due()["ok"])
+        self.pool.acquire("alpha")
+
+    def test_a_passing_check_is_repeated_only_after_the_interval(self):
+        self.pool.configure_isolation(self.TARGETS)
+        clock = [1000.0]
+        with patch.object(pool.time, "monotonic", side_effect=lambda: clock[0]):
+            self.assertTrue(self.pool.check_isolation_if_due()["ok"])
+            clock[0] += pool.ISOLATION_CHECK_SECONDS - 1
+            self.assertIsNone(self.pool.check_isolation_if_due())
+            clock[0] += 2
+            self.assertTrue(self.pool.check_isolation_if_due()["ok"])
+        self.assertEqual(len(self.runtime.probes), 2)
+
+    def test_the_probe_session_is_busy_so_reconcile_leaves_its_network(self):
+        self.pool.configure_isolation(self.TARGETS)
+        seen = []
+
+        def probe(probe_id, targets):
+            seen.append((probe_id, probe_id in self.pool._busy))
+            self.runtime.networks.add(probe_id)
+            self.pool.reconcile()
+            self.assertIn(probe_id, self.runtime.networks)
+            self.runtime.networks.discard(probe_id)
+            return []
+
+        with patch.object(self.runtime, "probe_isolation", side_effect=probe):
+            self.assertTrue(self.pool.check_isolation()["ok"])
+        self.assertRegex(seen[0][0], r"^probe-[0-9a-f]{8}$")
+        self.assertTrue(seen[0][1])
+        self.assertNotIn(seen[0][0], self.pool._busy)
+
+
 class AdvertiseHostTests(PoolServiceTests):
     def test_ip_literals_and_localhost_are_accepted(self):
         for host in ("127.0.0.1", "100.64.0.7", "::1", "[::1]", "localhost"):
@@ -637,6 +753,9 @@ class HealthTests(PoolServiceTests):
 
     def test_format_utc(self):
         self.assertEqual(pool.format_utc(NOW), "2027-01-15T08:00:00Z")
+
+
+REAL_SUBPROCESS_RUN = subprocess.run
 
 
 class DockerRuntimeContractTests(unittest.TestCase):
@@ -727,7 +846,8 @@ class DockerRuntimeContractTests(unittest.TestCase):
 
     def test_create_copies_seed_then_starts_container(self):
         runtime = self._ready_runtime()
-        with patch.object(runtime, "_get_json", return_value=self.VERSION) as get_json:
+        with patch.object(runtime, "_get_json", return_value=self.VERSION) as get_json, \
+                patch.object(pool.secrets, "randbelow", return_value=7):
             container = runtime.create("s1", True, "/seeds/default", vnc_passwords=self.PASSWORDS)
         get_json.assert_called_once_with("http://127.0.0.1:49153/json/version")
         self.assertEqual(container, pool.Container("s1", "abc123", 49153, 49154, "/devtools/browser/guid-1"))
@@ -735,10 +855,13 @@ class DockerRuntimeContractTests(unittest.TestCase):
                                          "--label", "ocean.browser-pool.session=s1", "ocean-browser-profile-s1"])
         self.assertEqual(self.calls[1], [
             "docker", "network", "create",
+            "--subnet", "10.213.7.0/24",
+            "--opt", f"com.docker.network.bridge.name={pool.bridge_for('ocean-browser-net-s1')}",
             "--label", "agentsworld.job=ocean-browser-pool",
             "--label", "ocean.browser-pool.session=s1",
             "ocean-browser-net-s1",
         ])
+        self.assertRegex(pool.bridge_for("ocean-browser-net-" + "x" * 64), r"^obp-[0-9a-f]{11}$")
         self.assertEqual(self.calls[2], [
             "docker", "create",
             "--name", "ocean-browser-seed-s1",
@@ -822,6 +945,70 @@ class DockerRuntimeContractTests(unittest.TestCase):
                                  ["network", "rm", "ocean-browser-net-s1"]])
         self.assertNotIn("docker: daemon error", " ".join(str(a) for c in self.calls for a in c))
 
+    def test_network_create_retries_other_subnets(self):
+        runtime = pool.DockerRuntime()
+        self.answers[("network", "create")] = ("", "Pool overlaps with other one on this address space", 1)
+        with patch.object(pool.secrets, "randbelow", side_effect=[3, 9] + [4] * 6):
+            with self.assertRaises(pool.RuntimeUnavailable):
+                runtime.create_network("s1")
+        subnets = [c[c.index("--subnet") + 1] for c in self.calls]
+        self.assertEqual(subnets[:2], ["10.213.3.0/24", "10.213.9.0/24"])
+        self.assertEqual(len(subnets), pool.NETWORK_CREATE_ATTEMPTS)
+        self.calls.clear()
+        self.answers[("network", "create")] = ("net\n", "", 0)
+        self.assertEqual(runtime.create_network("s1"), "ocean-browser-net-s1")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_probe_runs_a_pool_style_network_and_reports_only_reachable_targets(self):
+        runtime = pool.DockerRuntime(job="job-1")
+        self.answers[("network", "create")] = ("net\n", "", 0)
+        self.answers[("run", "--rm")] = ("192.168.5.2:40999\njunk\n", "", 0)
+        with patch.object(pool.secrets, "randbelow", return_value=5):
+            leaks = runtime.probe_isolation("probe-ab12cd34", ["192.168.5.2:40999", "100.101.102.103:8765"])
+        self.assertEqual(leaks, ["192.168.5.2:40999"])
+        create, run, remove = self.calls
+        self.assertEqual(create[create.index("--subnet") + 1], "10.213.5.0/24")
+        self.assertIn(f"com.docker.network.bridge.name={pool.bridge_for('ocean-browser-net-probe-ab12cd34')}", create)
+        self.assertEqual(run[:4], ["docker", "run", "--rm", "--pull"])
+        for flag in ("--cap-drop", "ALL", "no-new-privileges", "ocean-browser-net-probe-ab12cd34", "python3"):
+            self.assertIn(flag, run)
+        self.assertEqual(run[-2:], ["192.168.5.2:40999", "100.101.102.103:8765"])
+        self.assertEqual(remove, ["docker", "network", "rm", "ocean-browser-net-probe-ab12cd34"])
+
+    def test_probe_removes_its_network_when_the_probe_cannot_run(self):
+        runtime = pool.DockerRuntime()
+        self.answers[("network", "create")] = ("net\n", "", 0)
+        self.answers[("run", "--rm")] = ("", "Unable to find image", 125)
+        with self.assertRaises(pool.RuntimeUnavailable):
+            runtime.probe_isolation("probe-1", ["192.168.5.2:1"])
+        self.assertEqual(self.calls[-1][1:3], ["network", "rm"])
+
+    def test_probe_script_connects_and_prints_only_open_targets(self):
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        self.addCleanup(listener.close)
+        closed = socket.socket()
+        closed.bind(("127.0.0.1", 0))
+        closed_port = closed.getsockname()[1]
+        closed.close()
+        open_target = f"127.0.0.1:{listener.getsockname()[1]}"
+        result = REAL_SUBPROCESS_RUN([sys.executable, "-c", pool.PROBE_SCRIPT, open_target, f"127.0.0.1:{closed_port}",
+                                 "not-a-target"], capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.stdout.split(), [open_target])
+
+    def test_ensure_egress_rules_runs_the_configured_command(self):
+        self.assertFalse(pool.DockerRuntime().ensure_egress_rules())
+        self.assertEqual(self.calls, [])
+        runtime = pool.DockerRuntime(egress_fix_command=["colima", "ssh", "--", "sudo", "fix"])
+        for reply, expected in ((("", "", 0), True), (("", "", 1), False),
+                                (FileNotFoundError("colima"), False),
+                                (subprocess.TimeoutExpired("colima", 60), False)):
+            self.answers[("ssh", "--")] = reply
+            self.assertIs(runtime.ensure_egress_rules(), expected)
+        self.assertEqual(list(self.calls[-1]), ["colima", "ssh", "--", "sudo", "fix"])
+        self.assertEqual(self.kwargs[-1][1]["timeout"], pool.EGRESS_FIX_TIMEOUT_SECONDS)
+
     def test_failed_network_create_leaks_nothing(self):
         runtime = pool.DockerRuntime()
         self.answers[("volume", "create")] = ("ocean-browser-profile-s1\n", "", 0)
@@ -829,6 +1016,9 @@ class DockerRuntimeContractTests(unittest.TestCase):
         with self.assertRaises(pool.RuntimeUnavailable):
             runtime.create("s1", False, vnc_passwords=self.PASSWORDS)
         self.assertFalse(any(c[1] in ("run", "create", "exec") for c in self.calls))
+        creates = [c for c in self.calls if c[1:3] == ["network", "create"]]
+        self.assertEqual(len(creates), pool.NETWORK_CREATE_ATTEMPTS)
+        self.calls[1:1 + len(creates)] = [creates[0]]
         self.assertEqual([c[1:4] for c in self.calls[2:]], [["rm", "--force", "ocean-browser-s1"], ["volume", "rm", "ocean-browser-profile-s1"],
                          ["network", "rm", "ocean-browser-net-s1"]])
 
@@ -1169,7 +1359,7 @@ class EntryPointTests(PoolServiceTests):
         calls = []
         stop = threading.Event()
 
-        reconciles = []
+        reconciles, checks = [], []
 
         class Service:
             def expire_idle(self):
@@ -1186,10 +1376,14 @@ class EntryPointTests(PoolServiceTests):
                     raise RuntimeError("boom")
                 return 0
 
+            def check_isolation_if_due(self):
+                checks.append(1)
+
         with patch.object(pool, "_log"):
             pool._sweep(Service(), stop, 0.001)
         self.assertEqual(len(calls), 3)
         self.assertEqual(len(reconciles), 3)
+        self.assertEqual(len(checks), 3)
 
     def test_sweep_reaps_a_dead_box_and_frees_its_slot(self):
         self.pool.acquire("alpha")
@@ -1278,15 +1472,64 @@ class EntryPointTests(PoolServiceTests):
         self.assertEqual(status, 0)
         self.assertEqual(bound, [[True]], "the socket must be bound before Docker is touched")
         self.assertEqual(self.runtime.removed, ["orphan"])
-        runtime_cls.assert_called_once_with(["docker", "--context", "colima"], image="img:1", job="job-7")
+        runtime_cls.assert_called_once_with(["docker", "--context", "colima"], image="img:1", job="job-7",
+                                            egress_fix_command=[])
         self.assertEqual((server.service.max_sessions, server.advertise_host), (3, "127.0.0.1"))
         self.assertEqual(server.server_address[0], "127.0.0.1")
         gateway = self.captured_gateway
         self.assertEqual(gateway.server_address[0], "127.0.0.1")
         self.assertEqual(server.service.gateway_port, gateway.server_address[1])
 
+    def test_main_proves_isolation_before_leasing_and_closes_its_canaries(self):
+        with patch.object(pool, "primary_ipv4", return_value=None):
+            status, server, _ = self.run_main(["--port", "0", "--advertise-host", "127.0.0.1"])
+        self.assertEqual(status, 0)
+        (_, targets), = self.runtime.probes
+        self.assertEqual(len(targets), 1)
+        host, _, port = targets[0].rpartition(":")
+        self.assertEqual(host, "192.168.5.2")
+        with self.assertRaises(OSError):  # the canary is closed once serve returns
+            socket.create_connection(("127.0.0.1", int(port)), timeout=1).close()
+        self.assertEqual(server.service.health()["isolation"], "ok")
+
+    def test_main_fails_closed_when_isolation_cannot_be_proved(self):
+        self.runtime.probe_error = pool.RuntimeUnavailable("no image")
+        status, server, _ = self.run_main(["--port", "0"])
+        self.assertEqual(status, 0)  # it serves, so health shows why, but leases are refused
+        self.assertPoolError(503, "isolation_failed", lambda: server.service.acquire("alpha"))
+
+    def test_isolation_targets_cover_the_tailnet_and_lan_paths(self):
+        class Server:
+            advertise_host = "100.101.102.103"
+            server_address = ("100.101.102.103", 8765)
+
+        class Gateway:
+            server_address = ("100.101.102.103", 8766)
+
+        opened = []
+
+        def fake_canary(host):
+            sock = socket.socket()
+            sock.bind(("127.0.0.1", 0))
+            opened.append(host)
+            self.addCleanup(sock.close)
+            return sock
+
+        with patch.object(pool, "open_canary", side_effect=fake_canary), \
+                patch.object(pool, "primary_ipv4", return_value="192.168.1.20"):
+            targets, canaries = pool.isolation_targets(Server(), Gateway())
+        self.assertEqual(opened, ["127.0.0.1", "192.168.1.20"])
+        self.assertEqual([t.rpartition(":")[0] for t in targets],
+                         ["192.168.5.2", "100.101.102.103", "100.101.102.103", "192.168.1.20"])
+        self.assertEqual(targets[1:3], ["100.101.102.103:8765", "100.101.102.103:8766"])
+        self.assertEqual(len(canaries), 2)
+        with patch.object(pool, "open_canary", side_effect=fake_canary), \
+                patch.object(pool, "primary_ipv4", return_value="8.8.4.4"):  # public: not probed
+            targets, _ = pool.isolation_targets(Server(), None)
+        self.assertEqual(len(targets), 2)
+
     def test_main_without_a_gateway_keeps_direct_links(self):
-        status, server, _ = self.run_main(["--port", "0", "--no-gateway"])
+        status, server, _ = self.run_main(["--port", "0", "--no-gateway", "--no-isolation-check"])
         self.assertEqual(status, 0)
         self.assertIsNone(self.captured_gateway)
         self.assertIsNone(server.service.gateway_port)

@@ -15,6 +15,7 @@ box's CDP and noVNC without publishing them beyond the pool host's loopback.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import hmac
 import ipaddress
 import json
@@ -69,6 +70,28 @@ DEFAULT_MIN_FREE_GB = 30
 MIN_TOKEN_LENGTH = 16
 BROWSER_UID = "1000:1000"  # the image's `browser` user (Dockerfile useradd --uid 1000)
 DISK_CACHE_SECONDS = 30.0
+
+# Isolation (B1). Pool networks come from a dedicated range and bridge-name
+# prefix so the VM firewall can match them (`-i obp+`); see the LANE-REPORT /
+# README "B1 contract". The probe proves boxes cannot reach the pool host.
+NETWORK_SUBNET_PREFIX = "10.213"  # one /24 per network: 10.213.<n>.0/24
+BRIDGE_PREFIX = "obp-"  # + 11 hex chars = 15, the Linux interface-name limit
+NETWORK_CREATE_ATTEMPTS = 8
+SHARED_SPACE = ipaddress.ip_network("100.64.0.0/10")  # carrier-grade NAT; Tailscale addresses
+LIMA_HOST_GATEWAY = "192.168.5.2"  # Lima's host.lima.internal: the pool host's loopback, seen from the VM
+ISOLATION_CHECK_SECONDS = 600
+PROBE_CONNECT_SECONDS = 2
+EGRESS_FIX_TIMEOUT_SECONDS = 60
+PROBE_SCRIPT = """
+import socket, sys
+for target in sys.argv[1:]:
+    host, _, port = target.rpartition(":")
+    try:
+        socket.create_connection((host.strip("[]"), int(port)), timeout=%d).close()
+    except (OSError, ValueError):
+        continue
+    print(target, flush=True)
+""" % PROBE_CONNECT_SECONDS
 DEFAULT_READY_SECONDS = 90.0
 
 # HTTP layer defaults.
@@ -145,6 +168,11 @@ def volume_for(session_id):
 def network_for(session_id):
     """User-defined Docker network that isolates one session (CDP has no authentication)."""
     return NETWORK_PREFIX + session_id
+
+
+def bridge_for(network):
+    """Linux bridge name for a pool network: ``obp-`` + 11 hex chars of its name's SHA-256."""
+    return BRIDGE_PREFIX + hashlib.sha256(network.encode("utf-8")).hexdigest()[:11]
 
 
 def new_vnc_passwords():
@@ -259,12 +287,14 @@ class DockerRuntime:
     """
 
     def __init__(self, command=("docker",), image=DEFAULT_IMAGE, job=DEFAULT_JOB, timeout=120.0,
-                 ready_seconds=DEFAULT_READY_SECONDS):
+                 ready_seconds=DEFAULT_READY_SECONDS, egress_fix_command=None):
         self.command = tuple(command)
         self.image = image
         self.job = job
         self.timeout = timeout
         self.ready_seconds = ready_seconds
+        # argv run (not through docker) to (re)apply the VM egress firewall; None = cannot self-fix.
+        self.egress_fix_command = tuple(egress_fix_command) if egress_fix_command else None
         self._disk_cache = None  # (monotonic time, free GiB) of the last successful measurement
 
     def run(self, *args, check=True, input=None):
@@ -292,10 +322,13 @@ class DockerRuntime:
 
         Loopback-only ephemeral host ports, no host mounts: the profile is a
         named volume populated by copy, never a bind mount. Each session runs
-        on its own user-defined network, never the default bridge: CDP has no
-        authentication, and Docker does not route between bridge networks, so
-        one box cannot reach another while egress and the published loopback
-        ports keep working. ``/tmp`` is a
+        on its own user-defined network from the pool's range (10.213.0.0/16,
+        bridge ``obp-*``), never the default bridge. That alone does NOT
+        isolate boxes under Colima/Lima: the VM's host gateway (192.168.5.2)
+        is the pool host's loopback, where every box's published ports are
+        forwarded, and egress reaches the tailnet. The VM firewall installed
+        for ``obp-*`` bridges blocks those paths, and
+        ``PoolService.check_isolation`` proves it before leasing. ``/tmp`` is a
         tmpfs, which the image's entrypoint requires for its profile and VNC
         secrets. The environment names where the VNC secrets will appear; the
         secrets themselves arrive over ``docker exec`` stdin after start.
@@ -362,13 +395,54 @@ class DockerRuntime:
                 return int(host_port)
         raise RuntimeUnavailable(f"no host port published for {container_port}/tcp")
 
-    def _network_args(self, session_id):
+    def _network_args(self, session_id, subnet_index):
+        network = network_for(session_id)
         return [
             "network", "create",
+            "--subnet", f"{NETWORK_SUBNET_PREFIX}.{subnet_index}.0/24",
+            "--opt", f"com.docker.network.bridge.name={bridge_for(network)}",
             "--label", f"{JOB_LABEL}={self.job}",
             "--label", f"{SESSION_LABEL}={session_id}",
-            network_for(session_id),
+            network,
         ]
+
+    def create_network(self, session_id):
+        """Create the session's network on a free /24 of the pool range, trying a few random ones."""
+        for _ in range(NETWORK_CREATE_ATTEMPTS):
+            if self.run(*self._network_args(session_id, secrets.randbelow(256)), check=False).returncode == 0:
+                return network_for(session_id)
+        raise RuntimeUnavailable(f"network {network_for(session_id)} could not be created")
+
+    def probe_isolation(self, probe_id, targets):
+        """Targets (``host:port``) a throwaway box on a fresh pool network can open a TCP connection to.
+
+        Runs the pool image (``--pull never``) with no privileges on a network
+        made exactly like a session's, so the VM firewall applies to it as it
+        does to boxes. The network is removed whatever happens.
+        """
+        self.create_network(probe_id)
+        try:
+            output = self.run(
+                "run", "--rm", "--pull", "never",
+                "--network", network_for(probe_id),
+                "--label", f"{JOB_LABEL}={self.job}",
+                "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                "--entrypoint", "python3",
+                self.image, "-c", PROBE_SCRIPT, *targets,
+            ).stdout
+        finally:
+            self.run("network", "rm", network_for(probe_id), check=False)
+        return [line.strip() for line in output.splitlines() if line.strip() in targets]
+
+    def ensure_egress_rules(self):
+        """Run the configured egress-firewall command; True when it exited 0, False when none is set or it failed."""
+        if self.egress_fix_command is None:
+            return False
+        try:
+            result = subprocess.run(self.egress_fix_command, capture_output=True, timeout=EGRESS_FIX_TIMEOUT_SECONDS)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return result.returncode == 0
 
     def _deliver_vnc_secrets(self, container_id, vnc_passwords):
         """Write the x11vnc password file into the container's tmpfs over stdin, atomically.
@@ -416,7 +490,7 @@ class DockerRuntime:
         self.run(*self._volume_args(session_id))
         container_id = None
         try:
-            self.run(*self._network_args(session_id))
+            self.create_network(session_id)
             if seed_profile is not None:
                 self._seed(session_id, seed_profile)
             container_id = self.run(*self.run_args(session_id, headful)).stdout.strip() or None
@@ -575,6 +649,9 @@ class PoolService:
         self._lock = threading.RLock()
         self._leases = {}
         self._busy = set()  # sessions with a launch or removal in flight that no live lease owns
+        self._isolation_targets = None  # None: no isolation check configured (unit tests, standalone use)
+        self._isolation = None  # {"ok": bool, "detail": str} once configured
+        self._isolation_checked = None  # monotonic time of the last probe
         self._draining = False
         self.gateway_port = None  # set by gateway.start_gateway; documents then route through it
 
@@ -661,6 +738,8 @@ class PoolService:
         with self._lock:
             if self._draining:
                 raise PoolError(503, "draining", "pool is draining")
+            if self._isolation is not None and not self._isolation["ok"]:
+                raise PoolError(503, "isolation_failed", self._isolation["detail"])
             if session_id in self._leases:
                 raise PoolError(409, "session_exists", "session already holds a lease")
             if session_id in self._busy:
@@ -799,16 +878,72 @@ class PoolService:
             pass  # what failed is an orphan now: reconcile below retries it and raises if it stays
         return len(leases) + self.reconcile()
 
+    # Isolation (B1) -----------------------------------------------------------
+
+    def configure_isolation(self, targets):
+        """Refuse leases until a probe proves no box can reach any of ``targets`` (``host:port``)."""
+        with self._lock:
+            self._isolation_targets = tuple(targets)
+            self._isolation = {"ok": False, "detail": "isolation not checked yet"}
+            self._isolation_checked = None
+
+    def check_isolation(self):
+        """Probe isolation; on a leak re-apply the egress rules and probe again; record and return the result.
+
+        Self-resolves first and fails closed after: while the result is not
+        ok, ``acquire`` refuses with 503 ``isolation_failed``. A probe that
+        cannot run counts as failed. Returns None when no check is configured.
+        """
+        targets = self._isolation_targets
+        if targets is None:
+            return None
+        probe_id = f"probe-{secrets.token_hex(4)}"
+        with self._lock:
+            self._busy.add(probe_id)  # reconcile must not remove the probe's network mid-probe
+        try:
+            leaks = self._runtime.probe_isolation(probe_id, targets)
+            fixed = False
+            if leaks:
+                fixed = self._runtime.ensure_egress_rules()
+                if fixed:
+                    leaks = self._runtime.probe_isolation(probe_id, targets)
+            if leaks:
+                why = "after re-applying the egress rules" if fixed else "and the egress fix is not configured or failed"
+                result = {"ok": False, "detail": f"boxes can reach {', '.join(leaks)} {why}"}
+            else:
+                result = {"ok": True, "detail": "egress rules re-applied; isolated" if fixed else "isolated"}
+        except PoolError as exc:
+            result = {"ok": False, "detail": f"isolation probe could not run: {exc.message}"}
+        except Exception as exc:  # noqa: BLE001 - fail closed on anything
+            result = {"ok": False, "detail": f"isolation probe could not run: {type(exc).__name__}"}
+        finally:
+            with self._lock:
+                self._busy.discard(probe_id)
+        with self._lock:
+            self._isolation = result
+            self._isolation_checked = time.monotonic()
+        return result
+
+    def check_isolation_if_due(self):
+        """Run ``check_isolation`` when it never ran, last failed, or is ISOLATION_CHECK_SECONDS old."""
+        with self._lock:
+            due = self._isolation_targets is not None and (
+                self._isolation_checked is None or not self._isolation["ok"]
+                or time.monotonic() - self._isolation_checked >= ISOLATION_CHECK_SECONDS)
+        return self.check_isolation() if due else None
+
     def health(self):
         """Capacity and runtime summary; never raises."""
         with self._lock:
-            draining, sessions = self._draining, len(self._leases)
+            draining, sessions, isolation = self._draining, len(self._leases), self._isolation
         try:
             free_gb = float(self._disk_free_gb())
         except PoolError:
             free_gb = None
         if draining:
             status = "draining"
+        elif isolation is not None and not isolation["ok"]:
+            status = "isolation_failed"
         elif free_gb is None:
             status = "unavailable"
         elif free_gb < self.min_free_gb:
@@ -823,6 +958,8 @@ class PoolService:
             "free_gb": free_gb,
             "min_free_gb": self.min_free_gb,
             "draining": draining,
+            "isolation": None if isolation is None else ("ok" if isolation["ok"] else "failed"),
+            "isolation_detail": None if isolation is None else isolation["detail"],
         }
 
     # Internals --------------------------------------------------------------
@@ -1100,15 +1237,17 @@ def _sweep(service, stop, interval):
 
     ``reconcile`` removes orphans and ends leases whose box exited or
     vanished, and retries anything an earlier removal left behind.
+    ``check_isolation_if_due`` re-proves box isolation every
+    ISOLATION_CHECK_SECONDS, and every pass while it is failing.
     """
     while not stop.wait(interval):
-        for step in (service.expire_idle, service.reconcile):
+        for step in ("expire_idle", "reconcile", "check_isolation_if_due"):
             try:
-                step()
+                getattr(service, step)()
             except PoolError as exc:
-                _log(f"{step.__name__} failed, retrying next sweep: {exc.message}")
+                _log(f"{step} failed, retrying next sweep: {exc.message}")
             except Exception:  # noqa: BLE001 - keep sweeping
-                _log(f"{step.__name__} failed, retrying next sweep")
+                _log(f"{step} failed, retrying next sweep")
 
 
 def serve(server, sweep_seconds=60, gateway=None):
@@ -1142,6 +1281,66 @@ def serve(server, sweep_seconds=60, gateway=None):
     return status
 
 
+def primary_ipv4():
+    """The pool host's source address for its default route (no packet is sent), or None."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("192.0.2.1", 9))  # TEST-NET-1: only picks a route
+            return sock.getsockname()[0]
+    except OSError:
+        return None
+
+
+def isolation_targets(server, gateway):
+    """``host:port`` targets a box must NOT reach, plus the canary listeners opened for them.
+
+    - 192.168.5.2:<canary on 127.0.0.1>: Lima's host gateway is the pool
+      host's loopback, where every box's published CDP/VNC ports live (B1).
+    - <advertise IP>:<API port> and :<gateway port> when that IP is not
+      loopback (the tailnet path, 100.64.0.0/10 on Tailscale).
+    - <primary LAN IPv4>:<canary> when it is private or shared (RFC1918 /
+      100.64/10): the LAN path. Real listeners make a connect a proof.
+    """
+    canaries, targets = [], []
+    loop = open_canary("127.0.0.1")
+    canaries.append(loop)
+    targets.append(f"{LIMA_HOST_GATEWAY}:{loop.getsockname()[1]}")
+    advertise = server.advertise_host.strip("[]")
+    if advertise != "localhost" and not ipaddress.ip_address(advertise).is_loopback:
+        targets.append(f"{_url_host(advertise)}:{server.server_address[1]}")
+        if gateway is not None:
+            targets.append(f"{_url_host(advertise)}:{gateway.server_address[1]}")
+    lan = primary_ipv4()
+    if lan and lan != advertise and (ipaddress.ip_address(lan).is_private or ipaddress.ip_address(lan) in SHARED_SPACE) \
+            and not ipaddress.ip_address(lan).is_loopback:
+        try:
+            canary = open_canary(lan)
+        except OSError:
+            canary = None
+        if canary is not None:
+            canaries.append(canary)
+            targets.append(f"{lan}:{canary.getsockname()[1]}")
+    return targets, canaries
+
+
+def open_canary(host):
+    """A listener on ``host`` that accepts and closes at once; the isolation probe must not reach it."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind((host, 0))
+    sock.listen(16)
+
+    def accept_forever():
+        while True:
+            try:
+                conn, _ = sock.accept()
+            except OSError:
+                return
+            conn.close()
+
+    threading.Thread(target=accept_forever, name="browser-pool-canary", daemon=True).start()
+    return sock
+
+
 def main(argv=None):
     env = os.environ
     parser = argparse.ArgumentParser(description="Lease containerised browsers over a bearer-authenticated HTTP API.")
@@ -1164,6 +1363,10 @@ def main(argv=None):
                         help=f"session gateway port (default {DEFAULT_GATEWAY_PORT}; 0 picks a free port)")
     parser.add_argument("--no-gateway", action="store_true",
                         help="no session gateway: lease links point at the pool host's loopback ports")
+    parser.add_argument("--egress-fix-command", default=env.get("OCEAN_BROWSER_POOL_EGRESS_FIX"),
+                        help="command that (re)applies the VM egress firewall when the isolation probe finds a leak")
+    parser.add_argument("--no-isolation-check", action="store_true",
+                        help="lease without proving that boxes cannot reach the pool host (development only)")
     args = parser.parse_args(argv)
     try:
         token = require_token(args.token)
@@ -1173,7 +1376,8 @@ def main(argv=None):
     if not docker:
         parser.error("--docker must name a command")
 
-    runtime = DockerRuntime(docker, image=args.image, job=args.job_label)
+    runtime = DockerRuntime(docker, image=args.image, job=args.job_label,
+                            egress_fix_command=shlex.split(args.egress_fix_command or ""))
     service = PoolService(runtime, token, args.seed_root, max_sessions=args.max_sessions,
                           ttl_seconds=args.ttl_seconds, min_free_gb=args.min_free_gb)
     try:
@@ -1208,9 +1412,19 @@ def main(argv=None):
         server.server_close()
         return 1
     host, port = server.server_address[:2]
-    via = f"; gateway on {_url_host(gateway.server_address[0])}:{gateway.server_address[1]}" if gateway else ""
-    _log(f"listening on {_url_host(host)}:{port}{via} (removed {removed} orphaned containers)")
-    return serve(server, gateway=gateway)
+    canaries = []
+    try:
+        if not args.no_isolation_check:
+            targets, canaries = isolation_targets(server, gateway)
+            service.configure_isolation(targets)
+            result = service.check_isolation()
+            _log(f"isolation {'ok' if result['ok'] else 'FAILED, refusing leases'}: {result['detail']}")
+        via = f"; gateway on {_url_host(gateway.server_address[0])}:{gateway.server_address[1]}" if gateway else ""
+        _log(f"listening on {_url_host(host)}:{port}{via} (removed {removed} orphaned containers)")
+        return serve(server, gateway=gateway)
+    finally:
+        for canary in canaries:
+            canary.close()
 
 
 if __name__ == "__main__":
