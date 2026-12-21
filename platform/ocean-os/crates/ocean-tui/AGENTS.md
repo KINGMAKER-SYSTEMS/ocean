@@ -604,6 +604,14 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   history load, and new-session reset must not leak pinned state. Treat every
   component prop as agent-controlled terminal text: sanitize controls, measure
   Unicode display cells, and clamp to the card viewport before creating spans.
+- Confirm cards answer through the daemon. Unmodified `Y`/`N` (Shift allowed;
+  Ctrl stays on the permission/yank path, Alt is not an answer) marks the
+  newest unresolved confirm, inline or pinned, in flight and emits
+  `Action::ComponentConfirm`; App posts `/v1/component/event`. The card settles
+  as Confirmed or Declined only on `ComponentConfirmResult` `Ok` for the same
+  mount (a re-rendered confirm gets a new mount sequence). A duplicate `Y`/`N`
+  during the POST is ignored. A failed post or no bound session surfaces
+  `confirm: …` and leaves the card answerable.
 
 - Normal launch (2026-07-13, owner-directed) opens a centered OCEAN chooser
   over a clean chat-only workspace: `+ new in <cwd>`, `resume session`, blank
@@ -649,6 +657,7 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   `cargo test --locked -p ocean-tui --bin ocean-tui shell::restart`.
 - Run `cargo test -p ocean-tui errfmt` for transport patterns, JSON messages, URL hosts and error copy.
 - Splash banner palette and width: `cargo test -p ocean-tui splash::tests`.
+- Panel display-cell padding and footer rendering: `cargo test -p ocean-tui panel::`.
 - Status bar token formatting and display-cell clipping: `cargo test -p ocean-tui status`.
 - Session rail message filtering, title clipping, worktree labels and ages: `cargo test -p ocean-tui sessions`.
 - Markdown block helpers and rendering: `cargo test -p ocean-tui shell::markdown`.
@@ -659,11 +668,13 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 - Room URL path-segment guards and encoding: `cargo test --locked -p ocean-tui --bin ocean-tui shell::client::tests::room_url_`.
 - Component event POST client helper and confirm payload contract: `cargo test -p ocean-tui component_event`.
 - Confirm choice dispatch posts `/v1/component/event` and reports the daemon result: `cargo test --locked -p ocean-tui confirm_dispatch`.
+- Confirm Y/N answers, in-flight dedupe and settle-on-accept: `cargo test --locked -p ocean-tui confirm_answer`.
 - SSE readers in `shell/client.rs` frame on raw bytes and decode only complete
   frames, preserving UTF-8 characters split across network chunks.
 - Daemon health/autostart policy: `cargo test --locked -p ocean-tui --bin ocean-tui shell::daemon_boot::tests`.
 - Git status polling: `cargo test --locked -p ocean-tui --bin ocean-tui git_status`.
 - File tree selection, directory toggling, activation, and rescan: `cargo test --locked -p ocean-tui shell::tree::tests`.
+- @-mention file index scan (gitignore, hidden files and directories excluded): `cargo test --locked -p ocean-tui mentions::`.
 - Kanban board replay, transcript-row clock choice (`BoardRow::from_message`), selection clamping, and move actions: `cargo test --locked -p ocean-tui --bin ocean-tui shell::components::board::tests`.
 - Repaint pacing (idle, busy, live shell, dictation, FLOW rail, polls): `cargo test --locked -p ocean-tui --bin ocean-tui repaint`.
 - `cargo build -p ocean-tui --release`

@@ -96,3 +96,62 @@ impl Component for PtyComponent {
         panel::footer(frame, area, "");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyModifiers};
+
+    fn key(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+    }
+
+    fn with_area(width: u16, height: u16) -> PtyComponent {
+        PtyComponent {
+            last_area: Rect::new(0, 0, width, height),
+            ..PtyComponent::default()
+        }
+    }
+
+    #[test]
+    fn default_component_is_not_active() {
+        let pty = PtyComponent::default();
+        assert!(!pty.is_active());
+        assert!(!pty.focused);
+    }
+
+    #[test]
+    fn key_and_paste_ignored_when_unfocused() {
+        let mut pty = PtyComponent::default();
+        assert!(!pty.focused);
+        assert!(pty.handle_key(key('a')).is_none());
+        assert!(pty.handle_paste("hello").is_none());
+        assert!(!pty.is_active());
+    }
+
+    #[test]
+    fn key_and_paste_ignored_when_focused_without_terminal() {
+        let mut pty = PtyComponent {
+            focused: true,
+            ..PtyComponent::default()
+        };
+        assert!(pty.handle_key(key('a')).is_none());
+        assert!(pty.handle_paste("hello").is_none());
+        assert!(!pty.is_active());
+    }
+
+    #[test]
+    fn body_size_clamps_zero_area_to_minimum() {
+        assert_eq!(PtyComponent::default().body_size(), (2, 8));
+    }
+
+    #[test]
+    fn body_size_clamps_tiny_area_to_minimum() {
+        assert_eq!(with_area(3, 1).body_size(), (2, 8));
+    }
+
+    #[test]
+    fn body_size_subtracts_border_from_area() {
+        assert_eq!(with_area(40, 20).body_size(), (18, 38));
+    }
+}
