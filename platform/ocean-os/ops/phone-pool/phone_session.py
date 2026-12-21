@@ -5,8 +5,8 @@ A pure function, shaped like the browser pool's ``session_document`` so the
 daemon and Surface treat both kinds the same way: noVNC links with the
 passwords in the URL fragment (browsers never send it to a server),
 ``view_only`` explicit, and ``path`` set when the links go through the
-session gateway. There is no adb endpoint in it. Agents act through
-``actions_url`` and nothing else.
+session gateway. There is no adb endpoint in it: adbd's port is never
+published at all. Agents act through ``actions_url`` and nothing else.
 """
 
 from __future__ import annotations
@@ -32,18 +32,20 @@ def _url_host(host):
     return f"[{host}]" if ":" in host and not host.startswith("[") else host
 
 
-def phone_session_document(session_id, vnc_port, vnc_passwords, expires_at, advertise_host, screen,
-                           gateway=None):
+def phone_session_document(container, expires_at, advertise_host, screen, gateway=None):
     """The 201/200 body for a phone lease.
 
-    ``vnc_passwords`` is the (control, view-only) pair given to x11vnc.
+    ``container`` is the ``PhoneContainer`` from ``PhoneRuntime.create``: it
+    carries the session id, the noVNC loopback port and the (control,
+    view-only) VNC passwords the runtime delivered to x11vnc.
     ``expires_at`` is epoch seconds. ``screen`` is the device-reported
     ``{"width", "height"}`` plus the boot ``dpi``. ``gateway`` is
     ``(port, vnc_capability)`` when the session gateway fronts the box.
     """
+    session_id, vnc_port = container.session_id, container.vnc_port
     if not isinstance(session_id, str) or not SESSION_ID_PATTERN.fullmatch(session_id):
         raise PoolError(400, "invalid_session", "session id is malformed")
-    control, view = vnc_passwords
+    control, view = container.vnc_passwords
     if not all(isinstance(p, str) and VNC_PASSWORD_PATTERN.fullmatch(p) for p in (control, view)) or control == view:
         raise PoolError(500, "invalid_vnc_passwords", "VNC passwords must be two distinct 8-character alphanumerics")
     host = _url_host(advertise_host)

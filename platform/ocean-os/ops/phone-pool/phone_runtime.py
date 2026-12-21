@@ -13,15 +13,31 @@ Each phone session is two containers on their own Docker network:
 ``PhoneRuntime`` offers the same ``create`` / ``remove`` / ``list_containers``
 / ``disk_free_gb`` duck type as ``DockerRuntime``, so an unchanged
 ``PoolService`` leases phones. Agent input is built by ``phone_actions`` and
-run by ``phone_runner`` with adb inside the viewer, so adbd never leaves the
-phone's network.
+run by ``phone_runner`` with adb inside the viewer.
+
+adb exposure: redroid's adbd is unauthenticated and allows ``adb root``, so
+its port is never published. The only published port is noVNC (6080, on
+loopback). adbd listens on the phone's per-session network, which only the
+phone and its viewer share. The VM itself can still route to that bridge,
+but a VM shell already has docker, and so root, anyway. The pool host (the
+Mac) has no published port and no route to it.
+
+VNC secrets follow the browser pool's scheme: two distinct random
+8-character passwords, sent over ``docker exec`` stdin into the viewer's
+tmpfs. They are never in argv, the environment, ``docker inspect`` or the
+logs. x11vnc deletes the file once it has read it. The runtime keeps them on
+the ``PhoneContainer`` for the session document.
 See docs/specs/2026-12-21-ocean-vm-phone-box.md.
 """
 
 from __future__ import annotations
 
+import re
+import secrets
+import string
+import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "browser-pool"))
@@ -35,7 +51,6 @@ PHONE_MEMORY = "3g"
 PHONE_CPUS = "2"
 VIEWER_MEMORY = "512m"
 VIEWER_CPUS = "0.5"
-VIEWER_RESTARTS = 5
 ADB_PORT = 5555
 VNC_PORT = 6080
 SCREEN_WIDTH = 720
@@ -54,15 +69,32 @@ DEFAULT_MAX_SESSIONS = 4
 ADB_SERIAL = f"127.0.0.1:{ADB_PORT}"
 LIST_FORMAT = '{{.ID}}\t{{.Label "%s"}}\t{{.Label "%s"}}\t{{.Ports}}' % (SESSION_LABEL, ROLE_LABEL)
 
+# VNC secrets: the same shape as the browser pool (pool-http lane), so the
+# later merge into PoolService is mechanical. The environment only names
+# the tmpfs path; the secrets arrive over `docker exec` stdin.
+VNC_SECRETS_ENV = "OCEAN_PHONE_VNC_SECRETS"
+VNC_SECRETS_PATH = "/tmp/ocean-vnc-secrets"
+VNC_PASSWORD_LENGTH = 8  # VNC authentication only uses the first 8 characters.
+VNC_PASSWORD_ALPHABET = string.ascii_letters + string.digits
+VNC_PASSWORD_PATTERN = re.compile(r"[A-Za-z0-9]{%d}" % VNC_PASSWORD_LENGTH)
+VIEW_ONLY_MARKER = "__BEGIN_VIEWONLY__"
+
+
 @dataclass
 class PhoneContainer:
-    """One phone session: the phone and viewer containers and the phone's loopback host ports."""
+    """One phone session: both containers, the noVNC loopback host port and the VNC passwords."""
 
     session_id: str
     container_id: str
     viewer_id: str
-    adb_port: int
     vnc_port: int
+    vnc_password: str = field(default="", repr=False)
+    view_password: str = field(default="", repr=False)
+
+    @property
+    def vnc_passwords(self):
+        """(control, view-only)."""
+        return self.vnc_password, self.view_password
 
 
 def volume_for(session_id):
@@ -75,6 +107,23 @@ def network_for(session_id):
     return NETWORK_PREFIX + session_id
 
 
+def new_vnc_passwords():
+    """Two distinct random VNC passwords: (control, view-only)."""
+    while True:
+        control, view = ("".join(secrets.choice(VNC_PASSWORD_ALPHABET) for _ in range(VNC_PASSWORD_LENGTH))
+                         for _ in range(2))
+        if control != view:
+            return control, view
+
+
+def vnc_passfile(control, view):
+    """x11vnc ``-passwdfile`` text: the control password, then the view-only one after the marker."""
+    if (not all(isinstance(p, str) and VNC_PASSWORD_PATTERN.fullmatch(p) for p in (control, view))
+            or control == view):
+        raise ValueError("VNC passwords must be two distinct 8-character alphanumeric strings")
+    return f"{control}\n{VIEW_ONLY_MARKER}\n{view}\n"
+
+
 class PhoneRuntime(pool.DockerRuntime):
     """Runs phone sessions through the ``docker`` command line; ``PoolService`` never sees Docker."""
 
@@ -82,6 +131,24 @@ class PhoneRuntime(pool.DockerRuntime):
                  job=DEFAULT_JOB, timeout=180.0):
         super().__init__(command, image=image, job=job, timeout=timeout)
         self.viewer_image = viewer_image
+
+    def run(self, *args, check=True, input=None):
+        """Run ``docker <args>`` (``input`` goes to stdin) and return the CompletedProcess with text output."""
+        command = [*self.command, *args]
+        try:
+            result = subprocess.run(
+                command,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=self.timeout,
+                input=input,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise pool.RuntimeUnavailable(f"docker {args[0] if args else ''} could not run") from exc
+        if check and result.returncode != 0:
+            raise pool.RuntimeUnavailable("docker " + " ".join(args[:2]) + f" exited {result.returncode}")
+        return result
 
     def _labels(self, session_id, role=None):
         labels = ["--label", f"{pool.JOB_LABEL}={self.job}", "--label", f"{SESSION_LABEL}={session_id}"]
@@ -97,8 +164,9 @@ class PhoneRuntime(pool.DockerRuntime):
     def phone_run_args(self, session_id):
         """Exact ``docker run`` arguments for the phone.
 
-        Privileged because redroid opens the VM's binder devices; ports go to
-        ephemeral loopback host ports only; /data is a named volume.
+        Privileged because redroid opens the VM's binder devices. Only noVNC
+        is published, and only to an ephemeral loopback host port; adbd's
+        5555 is never published. /data is a named volume.
         """
         return [
             "run", "--detach",
@@ -109,7 +177,6 @@ class PhoneRuntime(pool.DockerRuntime):
             "--memory", PHONE_MEMORY,
             "--memory-swap", PHONE_MEMORY,
             "--cpus", PHONE_CPUS,
-            "--publish", f"127.0.0.1::{ADB_PORT}",
             "--publish", f"127.0.0.1::{VNC_PORT}",
             "--mount", f"type=volume,source={volume_for(session_id)},target={DATA_TARGET}",
             self.image,
@@ -125,15 +192,16 @@ class PhoneRuntime(pool.DockerRuntime):
         """Exact ``docker run`` arguments for the viewer.
 
         Joins the phone's network namespace (so adb reaches 127.0.0.1:5555
-        and the phone's published 6080 reaches noVNC), has no capabilities,
-        and restarts itself if scrcpy loses the device.
+        and the phone's published 6080 reaches noVNC) and has no
+        capabilities. There is no restart policy: tmpfs is emptied on
+        restart, which would lose the VNC secrets. The entrypoint restarts
+        scrcpy itself instead.
         """
         return [
             "run", "--detach",
             "--name", VIEWER_PREFIX + session_id,
             *self._labels(session_id, "viewer"),
             "--network", f"container:{PHONE_PREFIX}{session_id}",
-            "--restart", f"on-failure:{VIEWER_RESTARTS}",
             "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges",
             "--memory", VIEWER_MEMORY,
@@ -141,17 +209,36 @@ class PhoneRuntime(pool.DockerRuntime):
             "--tmpfs", "/tmp",
             "--env", f"PHONE_SERIAL={ADB_SERIAL}",
             "--env", f"PHONE_SCREEN={SCREEN_WIDTH}x{SCREEN_HEIGHT}",
+            "--env", f"{VNC_SECRETS_ENV}={VNC_SECRETS_PATH}",
             self.viewer_image,
         ]
 
-    def create(self, session_id, headful=False, seed_profile=None):
-        """Create the network and volume, start the phone, then its viewer.
+    def _deliver_vnc_secrets(self, viewer_id, vnc_passwords):
+        """Write the x11vnc password file into the viewer's tmpfs over stdin, atomically.
 
-        Any failure after the first resource exists removes everything the
-        session created before it propagates.
+        Nothing secret is in argv, the environment or ``docker inspect``; the
+        entrypoint waits for the file and x11vnc deletes it once read.
+        """
+        self.run(
+            "exec", "--interactive", viewer_id,
+            "sh", "-c", 'umask 077 && cat > "$1.part" && mv "$1.part" "$1"', "sh", VNC_SECRETS_PATH,
+            input=vnc_passfile(*vnc_passwords),
+        )
+
+    def create(self, session_id, headful=False, seed_profile=None, vnc_passwords=None):
+        """Create the network and volume, start the phone, then its viewer, then hand it the VNC secrets.
+
+        ``vnc_passwords`` is the (control, view-only) pair for x11vnc. The
+        browser pool's PoolService generates it; with today's PoolService it
+        is None and the runtime generates it. Any failure after the first
+        resource exists removes everything the session created before it
+        propagates.
         """
         if seed_profile is not None:
             raise pool.PoolError(400, "seed_unsupported", "phones do not take a seed profile")
+        if vnc_passwords is None:
+            vnc_passwords = new_vnc_passwords()
+        vnc_passfile(*vnc_passwords)  # refuse malformed secrets before any docker call
         self.run(*self.network_args(session_id))
         try:
             self.run("volume", "create", *self._labels(session_id), volume_for(session_id))
@@ -161,13 +248,9 @@ class PhoneRuntime(pool.DockerRuntime):
             viewer_id = self.run(*self.viewer_run_args(session_id)).stdout.strip()
             if not viewer_id:
                 raise pool.RuntimeUnavailable("docker run returned no viewer container id")
-            return PhoneContainer(
-                session_id,
-                phone_id,
-                viewer_id,
-                self._host_port(phone_id, ADB_PORT),
-                self._host_port(phone_id, VNC_PORT),
-            )
+            self._deliver_vnc_secrets(viewer_id, vnc_passwords)
+            return PhoneContainer(session_id, phone_id, viewer_id, self._host_port(phone_id, VNC_PORT),
+                                  *vnc_passwords)
         except Exception:
             self.discard(session_id)
             raise
@@ -202,7 +285,7 @@ class PhoneRuntime(pool.DockerRuntime):
             raise pool.RuntimeUnavailable(f"network {network_for(session_id)} still present after removal")
 
     def list_containers(self):
-        """One record per session that has any labelled phone or viewer container."""
+        """One record per session that has any labelled phone or viewer container (no secrets)."""
         text = self.run(
             "ps", "--all",
             "--filter", f"label={SESSION_LABEL}",
@@ -215,12 +298,10 @@ class PhoneRuntime(pool.DockerRuntime):
             if len(fields) != 4:
                 continue
             container_id, session_id, role, ports = fields
-            record = sessions.setdefault(session_id, PhoneContainer(session_id, "", "", 0, 0))
+            record = sessions.setdefault(session_id, PhoneContainer(session_id, "", "", 0))
             if role == "phone":
-                host = pool._host_ports(ports)
                 record.container_id = container_id
-                record.adb_port = host.get(ADB_PORT, 0)
-                record.vnc_port = host.get(VNC_PORT, 0)
+                record.vnc_port = pool._host_ports(ports).get(VNC_PORT, 0)
             elif role == "viewer":
                 record.viewer_id = container_id
         return list(sessions.values())

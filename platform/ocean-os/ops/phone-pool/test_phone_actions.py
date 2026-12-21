@@ -17,9 +17,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import phone_actions as actions  # noqa: E402
 from phone_actions import Device, PoolError  # noqa: E402
 import phone_session  # noqa: E402
+from phone_runtime import PhoneContainer  # noqa: E402
 
 ADB = ("adb", "-s", "127.0.0.1:5555")
 DEVICE = Device("127.0.0.1:5555", 720, 1280)
+IME = Device("127.0.0.1:5555", 720, 1280, unicode_ime=True)
 INJECTIONS = ("a'; reboot; '", "$(reboot)", "`reboot`", "a && reboot", "a | sh", "a > /data/x", "'\"'\"'", "\\'")
 
 
@@ -117,7 +119,10 @@ class TypeTests(ActionTestCase):
     def test_unicode_needs_the_ime_then_uses_base64_broadcast(self):
         self.assertRefused("type", 400, "unicode_needs_ime", text="héllo")
         ime = Device("127.0.0.1:5555", 720, 1280, unicode_ime=True)
-        [step] = actions.build_plan(ime, "type", {"text": "héllo 你好 'x'"}).steps
+        plan = actions.build_plan(ime, "type", {"text": "héllo 你好 'x'"})
+        check_ime, step = plan.steps
+        self.assertEqual(check_ime, (*ADB, "shell", "settings", "get", "secure", "default_input_method"))
+        self.assertEqual(plan.checks, (("ime_active",), ("broadcast",)))
         self.assertEqual(step[:10], (*ADB, "shell", "am", "broadcast", "-a", "ADB_INPUT_B64", "--es", "msg"))
         self.assertEqual(base64.b64decode(step[-1]).decode("utf-8"), "héllo 你好 'x'")
         self.assertEqual(len(device_line(step)), 7)
@@ -158,11 +163,17 @@ class AppActionTests(ActionTestCase):
         self.assertEqual(shot.steps, ((*ADB, "exec-out", "screencap", "-p"),))
         self.assertEqual((shot.output, shot.max_output_bytes), ("png", actions.SCREENSHOT_MAX_BYTES))
         dump = self.plan("ui_dump")
+        path = dump.steps[0][-1]
+        self.assertRegex(path, r"\A/data/local/tmp/ocean-ui-[0-9a-f]{16}\.xml\Z")
         self.assertEqual(dump.steps, (
-            (*ADB, "shell", "uiautomator", "dump", "/data/local/tmp/ocean-ui.xml"),
-            (*ADB, "exec-out", "cat", "/data/local/tmp/ocean-ui.xml"),
+            (*ADB, "shell", "uiautomator", "dump", path),
+            (*ADB, "exec-out", "cat", path),
         ))
-        self.assertEqual((dump.output, dump.max_output_bytes), ("xml", actions.UI_DUMP_MAX_BYTES))
+        self.assertEqual(dump.checks, (("dumped", path), None))
+        self.assertEqual(dump.cleanup, ((*ADB, "shell", "rm", "-f", path),))
+        self.assertEqual((dump.output, dump.max_output_bytes, dump.result_step), ("xml", actions.UI_DUMP_MAX_BYTES, 1))
+        # Every call gets its own file, so concurrent dumps cannot read each other's.
+        self.assertNotEqual(self.plan("ui_dump").steps[0][-1], path)
         self.assertEqual(self.plan("screen_size").steps, ((*ADB, "shell", "wm", "size"),))
 
     def test_unknown_action_bad_params_and_bad_serial(self):
@@ -202,12 +213,13 @@ class InstallApkTests(ActionTestCase):
         self.assertEqual(plan.stdin_path, str(self.root / "app.apk"))
         self.assertEqual((plan.output, plan.timeout_seconds), ("install", actions.INSTALL_TIMEOUT))
 
-    def test_refuses_paths_outside_the_root_even_via_dotdot_or_symlink(self):
-        self.assertRefused("install_apk", 403, "apk_outside_root", self.device, path=str(self.root / ".." / "outside.apk"))
-        self.assertRefused("install_apk", 403, "apk_outside_root", self.device, path=str(self.root / "link.apk"))
+    def test_outside_root_and_missing_look_the_same(self):
+        # One answer for both, so the endpoint is not a host file-existence oracle.
+        for path in (self.root / ".." / "outside.apk", self.root / "link.apk", Path("/etc/hosts"),
+                     self.root / "nope.apk", Path("/nonexistent/x.apk")):
+            self.assertRefused("install_apk", 404, "apk_not_found", self.device, path=str(path))
 
     def test_refuses_missing_non_apk_empty_unset_root_and_oversize(self):
-        self.assertRefused("install_apk", 404, "apk_not_found", self.device, path=str(self.root / "nope.apk"))
         self.assertRefused("install_apk", 400, "invalid_apk", self.device, path=str(self.root / "notes.txt"))
         self.assertRefused("install_apk", 400, "invalid_apk", self.device, path=str(self.root))
         self.assertRefused("install_apk", 413, "apk_too_large", self.device, path=str(self.root / "empty.apk"))
@@ -222,23 +234,40 @@ class InstallApkTests(ActionTestCase):
 
 
 class ParseOutputTests(unittest.TestCase):
-    def parse(self, action, data, **params):
-        return actions.parse_output(actions.build_plan(DEVICE, action, params), data)
+    def outputs(self, action, result, *, before=b"", **params):
+        plan = actions.build_plan(DEVICE if action != "type" else IME, action, params)
+        data = [before] * len(plan.steps)
+        data[plan.result_step] = result
+        return plan, data
 
-    def assertBad(self, action, data, status=502, code="bad_output", **params):
+    def parse(self, action, result, **params):
+        return actions.parse_output(*self.outputs(action, result, **params))
+
+    def assertBad(self, action, result, status=502, code="bad_output", **params):
         with self.assertRaises(PoolError) as caught:
-            self.parse(action, data, **params)
+            self.parse(action, result, **params)
         self.assertEqual((caught.exception.status, caught.exception.code), (status, code))
+        return caught.exception
 
     def test_png_checked(self):
         png = actions.PNG_MAGIC + b"rest"
         self.assertEqual(self.parse("screenshot", png), png)
         self.assertBad("screenshot", b"error: device offline")
 
-    def test_ui_dump_trims_trailing_status_text(self):
+    def test_ui_dump_needs_a_fresh_dump_and_trims_status_text(self):
         xml = '<?xml version="1.0" encoding="UTF-8"?><hierarchy rotation="0"><node text="é"/></hierarchy>'
-        self.assertEqual(self.parse("ui_dump", (xml + "\nUI hierchary dumped to: /dev/tty\n").encode()), xml)
-        self.assertBad("ui_dump", b"ERROR: null root node returned by UiTestAutomationBridge.")
+        plan = actions.build_plan(DEVICE, "ui_dump", {})
+        path = plan.steps[0][-1]
+        dumped = f"UI hierchary dumped to: {path}\n".encode()
+        self.assertEqual(actions.parse_output(plan, [dumped, (xml + "\n").encode()]), xml)
+        # uiautomator often exits 0 after failing; even well-formed XML in step 2 must not be trusted then.
+        for step1 in (b"ERROR: null root node returned by UiTestAutomationBridge.\n",
+                      b"UI hierchary dumped to: /data/local/tmp/ocean-ui-0000000000000000.xml\n", b""):
+            with self.assertRaises(PoolError) as caught:
+                actions.parse_output(plan, [step1, xml.encode()])
+            self.assertEqual(caught.exception.code, "ui_dump_failed")
+        with self.assertRaises(PoolError):
+            actions.parse_output(plan, [dumped, b"cat: No such file or directory"])
 
     def test_packages_parsed_and_filtered(self):
         data = b"package:com.b.app\npackage:com.a.app\npackage:bad name\nWARNING: x\n"
@@ -255,26 +284,62 @@ class ParseOutputTests(unittest.TestCase):
             (Path(root) / "a.apk").write_bytes(b"PK")
             device = Device("127.0.0.1:5555", 720, 1280, apk_root=Path(root))
             plan = actions.build_plan(device, "install_apk", {"path": str(Path(root) / "a.apk")})
-        self.assertEqual(actions.parse_output(plan, b"Success\n"), {"installed": True})
+        self.assertEqual(actions.parse_output(plan, [b"Success\n"]), {"installed": True})
+        for text in (b"Failure [INSTALL_FAILED_INVALID_APK: x]\n", b"Error: no Success here\n"):
+            with self.assertRaises(PoolError) as caught:
+                actions.parse_output(plan, [text])
+            self.assertEqual((caught.exception.status, caught.exception.code), (422, "install_failed"))
         with self.assertRaises(PoolError) as caught:
-            actions.parse_output(plan, b"Failure [INSTALL_FAILED_INVALID_APK: x]\n")
-        self.assertEqual((caught.exception.status, caught.exception.message), (422, "INSTALL_FAILED_INVALID_APK"))
+            actions.parse_output(plan, [b"Failure [INSTALL_FAILED_INVALID_APK: x]\n"])
+        self.assertEqual(caught.exception.message, "INSTALL_FAILED_INVALID_APK")
+
+    def test_open_url_failure_text_is_an_error_not_ok(self):
+        ok = b"Starting: Intent { act=android.intent.action.VIEW dat=https://example.com/... }\n"
+        self.assertIsNone(self.parse("open_url", ok, url="https://example.com"))
+        for text in (b"Starting: Intent { ... }\nError: Activity not started, unable to resolve Intent { ... }\n",
+                     b"Exception occurred while executing 'start':\n"):
+            error = self.assertBad("open_url", text, 422, "open_url_failed", url="https://example.com")
+            self.assertNotIn("Intent", error.message)
+
+    def test_launch_needs_an_injected_event(self):
+        ok = b"  bash arg: -p\nEvents injected: 1\n## Network stats: elapsed time=12ms\n"
+        self.assertIsNone(self.parse("launch", ok, package="com.example.app"))
+        for text in (b"** No activities found to run, monkey aborted.\n", b""):
+            self.assertBad("launch", text, 422, "launch_failed", package="com.example.app")
+
+    def test_unicode_type_checks_the_ime_and_the_broadcast(self):
+        plan = actions.build_plan(IME, "type", {"text": "héllo"})
+        good_ime, good_cast = actions.UNICODE_IME.encode() + b"\n", b"Broadcasting: Intent { ... }\nBroadcast completed: result=0\n"
+        self.assertIsNone(actions.parse_output(plan, [good_ime, good_cast]))
+        for outputs, status, code in (
+            ([b"com.android.inputmethod.latin/.LatinIME\n", good_cast], 409, "unicode_ime_inactive"),
+            ([b"null\n", good_cast], 409, "unicode_ime_inactive"),
+            ([good_ime, b"Broadcasting: Intent { ... }\n"], 502, "action_failed"),
+        ):
+            with self.assertRaises(PoolError) as caught:
+                actions.parse_output(plan, outputs)
+            self.assertEqual((caught.exception.status, caught.exception.code), (status, code))
+
+    def test_missing_step_output_refused(self):
+        plan = actions.build_plan(DEVICE, "ui_dump", {})
+        with self.assertRaises(PoolError):
+            actions.parse_output(plan, [b"x"])
 
     def test_oversize_output_refused(self):
         plan = actions.build_plan(DEVICE, "tap", {"x": 1, "y": 1})
         with self.assertRaises(PoolError) as caught:
-            actions.parse_output(plan, b"x" * (plan.max_output_bytes + 1))
+            actions.parse_output(plan, [b"x" * (plan.max_output_bytes + 1)])
         self.assertEqual(caught.exception.code, "output_too_large")
 
 
 class SessionDocumentTests(unittest.TestCase):
     SCREEN = {"width": 720, "height": 1280, "dpi": 320}
 
-    def document(self, **overrides):
-        args = dict(session_id="s1", vnc_port=42000, vnc_passwords=("Ctrl1234", "View5678"),
-                    expires_at=1_800_000_000, advertise_host="100.64.0.1", screen=self.SCREEN)
+    def document(self, container=None, **overrides):
+        args = dict(expires_at=1_800_000_000, advertise_host="100.64.0.1", screen=self.SCREEN)
         args.update(overrides)
-        return phone_session.phone_session_document(**args)
+        container = container or PhoneContainer("s1", "cid-phone", "cid-view", 42000, "Ctrl1234", "View5678")
+        return phone_session.phone_session_document(container, **args)
 
     def test_direct_document_shape(self):
         doc = self.document()
@@ -305,9 +370,14 @@ class SessionDocumentTests(unittest.TestCase):
             self.assertNotIn(leak, text)
 
     def test_refuses_bad_inputs(self):
-        for overrides in ({"session_id": "../x"}, {"vnc_passwords": ("same1234", "same1234")},
-                          {"vnc_passwords": ("short", "View5678")}, {"advertise_host": "evil.example"},
-                          {"vnc_port": 0}, {"gateway": (7791, "short")}):
+        for container in (PhoneContainer("../x", "p", "v", 42000, "Ctrl1234", "View5678"),
+                          PhoneContainer("s1", "p", "v", 42000, "same1234", "same1234"),
+                          PhoneContainer("s1", "p", "v", 42000, "short", "View5678"),
+                          PhoneContainer("s1", "p", "v", 0, "Ctrl1234", "View5678"),
+                          PhoneContainer("s1", "p", "v", 42000)):
+            with self.assertRaises(PoolError, msg=repr(container)):
+                self.document(container)
+        for overrides in ({"advertise_host": "evil.example"}, {"gateway": (7791, "short")}):
             with self.assertRaises(PoolError, msg=overrides):
                 self.document(**overrides)
 

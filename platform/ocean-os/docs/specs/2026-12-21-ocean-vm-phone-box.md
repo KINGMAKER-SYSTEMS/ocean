@@ -1,7 +1,9 @@
 # Ocean VM phone box: a disposable Android phone per agent session
 
 Status: design proposal with an offline-tested prototype (`ops/phone-pool/`).
-Nothing here has been run against a real VM, image or device yet.
+Nothing here has been run against a real VM, image or device yet. Every
+claim about Colima, the kernel and redroid is a paper claim until the
+stage 0 proof commands (section 7) pass on the real VM.
 Date: 2026-12-21.
 
 ## 1. What we want
@@ -26,9 +28,12 @@ The pool hosts are Apple Silicon Macs running Colima (arm64 Linux guest).
 
 ## 2. Options
 
-Evidence key: **[verified]** means checked in a source or on a local machine
-in this session; **[unverified]** means a claim we could not check and that
-stage 1 must measure.
+Evidence key: **[verified]** means checked against a source document (a
+package list, a manifest, a README, upstream code) or a local command such
+as `colima start --help` in this session. It does **not** mean proven
+inside a running Colima VM; nothing has been run there yet (section 7,
+stage 0). **[unverified]** means a claim we could not check, which stage 0
+or 1 must measure.
 
 ### (a) redroid: Android in a container (recommended)
 
@@ -76,9 +81,14 @@ away, with no reboot.
 - On noble arm64, `binder_linux.ko` is in `linux-modules-extra`
   (`/lib/modules/6.8.0-31-generic/kernel/drivers/android/binder_linux.ko.zst`)
   [verified: https://packages.ubuntu.com/noble/arm64/linux-modules-extra-6.8.0-31-generic/filelist].
+  That listing is for 6.8.0-31; today's minimal image manifest carries a
+  later 6.8.0 build. The module's location has not changed across noble
+  updates as far as we know, but the package for the running kernel is
+  checked only by the stage 0 commands [unverified for the exact kernel].
 - So: `apt-get install linux-modules-extra-$(uname -r)` inside the VM, then
   `modprobe binder_linux devices=binder,hwbinder,vndbinder`. A module load
-  needs no VM restart and no macOS reboot. Whether Ubuntu builds
+  should need no VM restart and no macOS reboot (a paper claim until stage 0).
+  Whether Ubuntu builds
   `CONFIG_ANDROID_BINDERFS` into that module is [unverified]; it does not
   matter, because the `devices=` parameter creates the legacy device nodes
   redroid opens. One report of redroid failing when only binderfs was mapped
@@ -192,9 +202,12 @@ the cheapest per phone. Its weak point is isolation: see section 6.
 All agent actions go through the pool, not to adb directly:
 `POST /sessions/{id}/phone` with `{"action": ..., ...}`. The pool runs
 `docker exec <viewer> timeout --kill-after=2 <secs> adb -s 127.0.0.1:5555
-<args>`. adbd never leaves the phone's network namespace, and the daemon
-needs no adb binary and no network path to the VM (the pool is reached over
-Tailscale; #1978).
+<args>`. adbd's port is never published (a test fails if any run argv
+publishes 5555), so the pool host cannot reach it. adbd is reachable only
+from the phone's own per-session network, which only the phone and its
+viewer share, and from the VM itself, where a shell already means docker and
+root. The daemon needs no adb binary and no network path to the VM (the pool
+is reached over Tailscale; #1978).
 
 Built in `ops/phone-pool/phone_actions.py` (the closed allow-list: pure
 `build_plan` and `parse_output`), `phone_runner.py` (`DockerExecRunner` and
@@ -205,14 +218,14 @@ exact `adb -s <serial> ...` argv steps:
 |---|---|---|---|
 | `tap` | `x`, `y` (int, `0 <= x < width`, `0 <= y < height`) | `shell input tap X Y` | `null` |
 | `swipe` | `x1`, `y1`, `x2`, `y2`; `duration_ms` (0–10000, default 300) | `shell input swipe X1 Y1 X2 Y2 MS` | `null` |
-| `type` | `text` (1–1000 chars, no control chars) | ASCII: `shell input text '<chunk>'` per chunk; other text: `shell am broadcast -a ADB_INPUT_B64 --es msg <base64>` | `null` |
+| `type` | `text` (1–1000 chars, no control chars) | ASCII: `shell input text '<chunk>'` per chunk. Other text: `shell settings get secure default_input_method` (must be ADBKeyBoard, else 409 `unicode_ime_inactive`), then `shell am broadcast -a ADB_INPUT_B64 --es msg <base64>` (must print `Broadcast completed`) | `null` |
 | `key` | `key`: `home back enter recents power wakeup delete forward_delete tab space escape menu search up down left right volume_up volume_down` | `shell input keyevent KEYCODE_*` | `null` |
-| `open_url` | `url` (`http`/`https`, printable ASCII, up to 2048) | `shell am start -a android.intent.action.VIEW -d '<url>'` | `null` |
-| `launch` | `package` (`com.example.app` form, up to 255) | `shell monkey -p <pkg> -c android.intent.category.LAUNCHER 1` | `null` |
-| `install_apk` | `path` (an `.apk` inside the pool's APK root, up to 512 MiB) | `exec-in cmd package install -r -t -S <size>`, with the file on stdin | `{installed: true}`, or 422 `install_failed` with the package manager's `INSTALL_FAILED_*` code |
+| `open_url` | `url` (`http`/`https`, printable ASCII, up to 2048) | `shell am start -a android.intent.action.VIEW -d '<url>'` | `null`; 422 `open_url_failed` when the output has an `Error` line or an `Exception` |
+| `launch` | `package` (`com.example.app` form, up to 255) | `shell monkey -p <pkg> -c android.intent.category.LAUNCHER 1` | `null`; 422 `launch_failed` unless the output says `Events injected: 1` |
+| `install_apk` | `path` (an `.apk` inside the pool's APK root, up to 512 MiB) | `exec-in cmd package install -r -t -S <size>`, with the file on stdin | `{installed: true}` only when the output starts with `Success`; otherwise 422 `install_failed` with the package manager's `INSTALL_FAILED_*` code. A missing path and a path outside the root both get 404 `apk_not_found`, so the endpoint does not reveal which host files exist |
 | `list_packages` | `third_party` (bool, default false) | `shell pm list packages [-3]` | sorted package names |
 | `screenshot` | none | `exec-out screencap -p` | PNG bytes (checked, up to 16 MiB) |
-| `ui_dump` | none | `shell uiautomator dump /data/local/tmp/ocean-ui.xml`, then `exec-out cat` of that file | UI hierarchy XML (up to 4 MiB) |
+| `ui_dump` | none | `shell uiautomator dump /data/local/tmp/ocean-ui-<random>.xml` (must print `dumped to: <that path>`, else 502 `ui_dump_failed`), then `exec-out cat` of that file, then always `shell rm -f` it | UI hierarchy XML (up to 4 MiB) |
 | `screen_size` | none | `shell wm size` | `{width, height}`, override size first |
 
 Rules the code enforces, with tests:
@@ -255,16 +268,27 @@ Rules the code enforces, with tests:
   [verified: AOSP `adb/client/adb_install.cpp`]. The `adb exec-in` spelling
   must be confirmed on the device in stage 1 [unverified]. `-t` allows our
   own test builds.
+- **Exit 0 is not success.** `am start`, `am broadcast`, `monkey` and
+  `uiautomator dump` can exit 0 after failing. Each step has a named check
+  on its own output (`ActionPlan.checks`). A failure is an error with a
+  fixed message, never `ok`, and device text is never copied into it.
+- **No stale UI dumps.** Each `ui_dump` uses a fresh random file, so a
+  failed dump cannot return an older screen, and two concurrent dumps on one
+  phone cannot collide. The step-1 check proves the dump happened, and a
+  cleanup step deletes the file even after a failure. With a unique name,
+  an `rm -f` before the dump would add a round trip and catch nothing.
 - **Bounds on every run.** Coreutils `timeout` kills adb inside the
   container (15 s for input, 30 s for captures, 300 s for installs), and a
-  host timer kills `docker exec` 5 s later. stdout is read up to the cap plus
+  host timer kills `docker exec` 5 s later. The limits are per step, so a
+  two-step `ui_dump` can take up to 2 × 30 s plus 2 × 5 s. The host kill
+  reaches only the direct child, so the runner's command must be the docker
+  binary itself, never a wrapper script. stdout is read up to the cap plus
   one byte and the process is killed beyond it. stderr is discarded, so
   device and Docker text never reach an error message. Errors: 504
   `action_timeout`, 502 `output_too_large` / `action_failed` / `bad_output`,
   503 `runtime_unavailable`.
-- [unverified] whether `monkey` exits non-zero for a missing package (it
-  prints "No activities found"). Stage 1 checks it, and if it exits 0,
-  `parse_output` must look for that text.
+- `launch` succeeds only on `Events injected: 1`, whatever `monkey`'s exit
+  code is [the exact output wording is unverified on redroid; stage 1].
 
 Known limits: no audio, camera, GPS, SMS or telephony. Software GPU
 rendering, so heavy 3D apps will be slow.
@@ -280,7 +304,7 @@ phone container (redroid, privileged)  <-- shares network namespace -->  viewer 
                                                                            scrcpy (window on Xvfb)
                                                                            x11vnc 127.0.0.1:5900
                                                                            websockify/noVNC 0.0.0.0:6080
-published by the phone container: 127.0.0.1::5555 (debug only) and 127.0.0.1::6080
+published by the phone container: 127.0.0.1::6080 only (adbd's 5555 is never published)
 ```
 
 - scrcpy (Apache-2.0) streams the screen and injects mouse and keyboard input
@@ -373,15 +397,27 @@ The phone document is built by the pure `phone_session_document` in
 tile. Through the session gateway, the links use the prefix
 `p/<session>/<capability>/vnc/`, not the desktop's `b/...`, so one
 `session_id` can hold a desktop and a phone. The gateway must route `p/`
-to the phone's noVNC port. The adb endpoint (`127.0.0.1:<port>` on the pool
-host) is published only for debugging on the pool host, and the tests check
-that no port, serial or "adb" appears in the document.
+to the phone's noVNC port. adbd's port is never published. The tests check
+the run argv for that, and check that no port, serial or "adb" appears in
+the document.
 
-The viewer still reads `VNC_PASSWORD` / `VNC_VIEW_PASSWORD` from its
-environment, which `docker inspect` shows. When phones are wired into the
-pool, the viewer switches to the browser pool's scheme on the pool-http
-branch: the password file is written over `docker exec` stdin to a tmpfs
-path, and x11vnc reads it with `-passwdfile rm:`.
+VNC secrets use the browser pool's scheme (pool-http lane): two distinct
+random 8-character alphanumeric passwords (`new_vnc_passwords`), written as an
+x11vnc password file (`vnc_passfile`: control, `__BEGIN_VIEWONLY__`, view)
+over `docker exec --interactive` stdin to `/tmp/ocean-vnc-secrets` in the
+viewer's tmpfs. The viewer's environment names only that path
+(`OCEAN_PHONE_VNC_SECRETS`). The entrypoint waits for a regular file it
+owns, moves it into its runtime directory, and x11vnc reads it with
+`-passwdfile rm:`, which deletes it. Secrets never appear in argv, the
+environment, `docker inspect` or the logs, and the entrypoint has no
+fallback that generates or prints one. `PhoneRuntime.create(...,
+vnc_passwords=None)` takes the pool's pair when the merged `PoolService`
+passes one, and generates its own with today's. The pair rides on the
+`PhoneContainer` (hidden from `repr`) to `phone_session_document`. The
+viewer has no Docker restart policy, because a restart empties tmpfs and
+loses the secrets. The entrypoint restarts scrcpy itself instead, and gives
+up after 5 quick failures in a row, so the container exits and the pool
+reaps it.
 
 Daemon side (Rust, stage 3): `[phone] enabled = true` uses the same
 `pool_url` and token as `[browser]`; `phone_*` tools are registered only
@@ -417,12 +453,14 @@ disk. That is a gap in the browser pool too (section 9).
 
 ## 6. Security
 
-- **adb is unauthenticated.** adbd listens on port 5555 inside the phone's
-  network namespace. It is published only to `127.0.0.1` on the pool host,
-  and agents reach it only through the pool's bearer-authenticated,
-  allow-listed actions. Each phone gets its own Docker network
+- **adb is unauthenticated** and allows `adb root`. adbd listens on port
+  5555 inside the phone's network namespace and is **never published**. No
+  process on the pool Mac can reach it. Agents reach it only through the
+  pool's bearer-authenticated, allow-listed actions, which run over
+  `docker exec`. Each phone gets its own Docker network
   (`ocean-phone-net-<id>`), never the default bridge, so other phones and
-  browser boxes cannot reach its adbd or noVNC.
+  browser boxes cannot reach its adbd or noVNC. The VM can still route to
+  the bridge, but a VM shell already has docker, and so root.
 - **The phone is one trust domain.** Apps on the phone can reach their own
   adbd on localhost, and redroid builds allow `adb root`. Treat anything that
   runs on the phone as able to become root in the phone.
@@ -448,15 +486,32 @@ disk. That is a gap in the browser pool too (section 9).
 
 ## 7. Staged plan with acceptance tests
 
-**Stage 0: operator, one time** (section 8). Accept when, inside the VM,
-`ls -l /dev/binder /dev/hwbinder /dev/vndbinder` shows character devices,
-and `docker --context colima-ocean-phones images` lists the pinned redroid
-image and `ocean-phone-viewer`.
+**Stage 0: operator, one time** (section 8). This is the first acceptance
+step. Until it passes, the binder, kernel and no-reboot claims above are
+claims about package lists and docs, not about a running Colima VM. Accept
+when all of these, run on the real VM, print what is shown:
+
+```bash
+colima ssh --profile ocean-phones -- uname -r                     # e.g. 6.8.0-NNN-generic
+colima ssh --profile ocean-phones -- sh -c 'dpkg -s "linux-modules-extra-$(uname -r)" | grep Status'
+                                                                  # Status: install ok installed
+colima ssh --profile ocean-phones -- sudo modprobe binder_linux devices=binder,hwbinder,vndbinder && echo loaded
+colima ssh --profile ocean-phones -- ls -l /dev/binder /dev/hwbinder /dev/vndbinder
+                                                                  # three character devices (c...)
+colima ssh --profile ocean-phones -- getconf PAGESIZE              # 4096
+colima ssh --profile ocean-phones -- cat /proc/filesystems | grep -E 'binder|tmpfs'
+docker --context colima-ocean-phones images                       # pinned redroid tag and ocean-phone-viewer
+```
+
+Record each output in the events file with the date. If `getconf PAGESIZE`
+is not 4096 or the binder devices are missing, stop: the redroid option
+does not hold on that host as built.
 
 **Stage 1: runtime, actions and image** (offline part BUILT on
 `ec/ocean-vm-phone-box`: `PhoneRuntime`, `phone_actions`, `phone_runner`,
-`phone_session`, the viewer `Dockerfile` and `entrypoint.sh`, 57 offline
-tests). Still to do: a labelled smoke run on the phone VM:
+`phone_session`, the viewer `Dockerfile` and `entrypoint.sh`, 68 offline
+tests, after the independent review's fixes). Still to do: a labelled smoke
+run on the phone VM:
 
 1. `create("smoke")` returns within 90 s, and the viewer logs
    `phone-viewer: ready`. Record the real boot time.
@@ -532,13 +587,14 @@ tools):
   device.
 - `phone_busy:` the phone pool is at capacity (429 `capacity_reached`).
   Mirrors `browser_busy:`.
-- `phone_invalid_request:` the pool answered 400, 403, 404 or 413 (bad
-  coordinates, unknown key, `unicode_needs_ime`, an APK outside the root,
-  and so on). The pool's `code` follows the prefix, for example
+- `phone_invalid_request:` the pool answered 400, 404, 409 or 413 (bad
+  coordinates, unknown key, `unicode_needs_ime`, `unicode_ime_inactive`,
+  `apk_not_found` for a missing APK or one outside the root, and so on). The pool's `code` follows the prefix, for example
   `phone_invalid_request: unicode_needs_ime`.
-- `phone_action_failed:` the pool answered 422 `install_failed` (with the
-  `INSTALL_FAILED_*` code), 502 or 504 (`action_failed`, `bad_output`,
-  `output_too_large`, `action_timeout`).
+- `phone_action_failed:` the pool answered 422 (`install_failed` with the
+  `INSTALL_FAILED_*` code, `open_url_failed`, `launch_failed`), 502 or 504
+  (`action_failed`, `bad_output`, `ui_dump_failed`, `output_too_large`,
+  `action_timeout`).
 
 Rust must not re-validate more strictly than the pool, since the pool owns
 the allow-list. Schemas only help the model build a valid call.

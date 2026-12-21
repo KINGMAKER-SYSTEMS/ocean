@@ -20,7 +20,8 @@ import phone_runtime as phone  # noqa: E402  (import after sys.path)
 
 pool = phone.pool
 TOKEN = "pool-token-0123456789abcdef"
-CONTAINER = phone.PhoneContainer("s1", "cid-phone", "cid-view", 41000, 42000)
+PASSWORDS = ("Ctrl1234", "View5678")
+CONTAINER = phone.PhoneContainer("s1", "cid-phone", "cid-view", 42000, *PASSWORDS)
 
 
 class FakeDocker:
@@ -28,6 +29,7 @@ class FakeDocker:
 
     def __init__(self, test):
         self.calls = []
+        self.inputs = []
         self.answers = {}
         patcher = patch.object(subprocess, "run", side_effect=self._run)
         patcher.start()
@@ -35,6 +37,7 @@ class FakeDocker:
 
     def _run(self, command, **kwargs):
         self.calls.append(command)
+        self.inputs.append(kwargs.get("input"))
         key = ("port", command[-2], command[-1]) if command[1] == "port" else tuple(command[1:3])
         reply = self.answers.get(key, ("", 0))
         if isinstance(reply, list):
@@ -63,7 +66,6 @@ class RunArgsTests(unittest.TestCase):
                 "--memory", "3g",
                 "--memory-swap", "3g",
                 "--cpus", "2",
-                "--publish", "127.0.0.1::5555",
                 "--publish", "127.0.0.1::6080",
                 "--mount", "type=volume,source=ocean-phone-data-s1,target=/data",
                 "redroid/redroid:14.0.0_64only-240527",
@@ -86,7 +88,6 @@ class RunArgsTests(unittest.TestCase):
                 "--label", "ocean.phone-pool.session=s1",
                 "--label", "ocean.phone-pool.role=viewer",
                 "--network", "container:ocean-phone-s1",
-                "--restart", "on-failure:5",
                 "--cap-drop", "ALL",
                 "--security-opt", "no-new-privileges",
                 "--memory", "512m",
@@ -94,6 +95,7 @@ class RunArgsTests(unittest.TestCase):
                 "--tmpfs", "/tmp",
                 "--env", "PHONE_SERIAL=127.0.0.1:5555",
                 "--env", "PHONE_SCREEN=720x1280",
+                "--env", "OCEAN_PHONE_VNC_SECRETS=/tmp/ocean-vnc-secrets",
                 "ocean-phone-viewer:latest",
             ],
         )
@@ -111,6 +113,19 @@ class RunArgsTests(unittest.TestCase):
         self.assertNotIn("--privileged", self.runtime.viewer_run_args("s1"))
         self.assertNotIn("--publish", self.runtime.viewer_run_args("s1"))
 
+    def test_adb_is_never_published(self):
+        # Unauthenticated root adb must not reach the pool host: only noVNC is published.
+        for args in (self.runtime.phone_run_args("s1"), self.runtime.viewer_run_args("s1")):
+            for flag in ("--publish-all", "-P", "--network=host", "host"):
+                self.assertNotIn(flag, args)
+            published = [args[i + 1] for i, a in enumerate(args) if a in ("--publish", "-p")]
+            published += [a.split("=", 1)[1] for a in args if a.startswith("--publish=")]
+            for spec in published:
+                self.assertNotIn(str(phone.ADB_PORT), spec)
+                self.assertEqual(spec, f"127.0.0.1::{phone.VNC_PORT}")
+            self.assertFalse(any(str(phone.ADB_PORT) in a and "publish" in a for a in args))
+        self.assertFalse(hasattr(phone.PhoneContainer("s", "", "", 0), "adb_port"))
+
     def test_contract_constants(self):
         self.assertEqual(phone.DEFAULT_MAX_SESSIONS, 4)
         self.assertEqual((phone.ADB_PORT, phone.VNC_PORT), (5555, 6080))
@@ -126,20 +141,47 @@ class LifecycleTests(unittest.TestCase):
         self.docker = FakeDocker(self)
         self.runtime = phone.PhoneRuntime()
         self.docker.answers[("run", "--detach")] = [("cid-phone\n", 0), ("cid-view\n", 0)]
-        self.docker.answers[("port", "cid-phone", "5555/tcp")] = ("127.0.0.1:41000\n", 0)
         self.docker.answers[("port", "cid-phone", "6080/tcp")] = ("127.0.0.1:42000\n", 0)
 
-    def test_create_order_and_ports(self):
-        container = self.runtime.create("s1")
+    def test_create_order_ports_and_secret_delivery(self):
+        container = self.runtime.create("s1", vnc_passwords=PASSWORDS)
         self.assertEqual(container, CONTAINER)
+        self.assertEqual(container.vnc_passwords, PASSWORDS)
         verbs = [tuple(c[1:3]) for c in self.docker.calls]
         self.assertEqual(
             verbs,
             [("network", "create"), ("volume", "create"), ("run", "--detach"), ("run", "--detach"),
-             ("port", "cid-phone"), ("port", "cid-phone")],
+             ("exec", "--interactive"), ("port", "cid-phone")],
         )
         self.assertEqual(self.docker.calls[2][1:], self.runtime.phone_run_args("s1"))
         self.assertEqual(self.docker.calls[3][1:], self.runtime.viewer_run_args("s1"))
+        self.assertEqual(self.docker.calls[4][1:4], ["exec", "--interactive", "cid-view"])
+        # The secrets travel only on stdin, as an x11vnc password file.
+        self.assertEqual(self.docker.inputs[4], "Ctrl1234\n__BEGIN_VIEWONLY__\nView5678\n")
+        for argv in self.docker.calls:
+            for secret in PASSWORDS:
+                self.assertFalse(any(secret in a for a in argv), argv)
+        self.assertNotIn("Ctrl1234", repr(container))
+
+    def test_create_generates_distinct_passwords_when_the_pool_gives_none(self):
+        container = self.runtime.create("s1")
+        control, view = container.vnc_passwords
+        self.assertNotEqual(control, view)
+        for password in (control, view):
+            self.assertRegex(password, r"\A[A-Za-z0-9]{8}\Z")
+        self.assertEqual(self.docker.inputs[4], phone.vnc_passfile(control, view))
+
+    def test_malformed_passwords_are_refused_before_docker_runs(self):
+        for bad in (("same1234", "same1234"), ("short", "View5678"), ("Ctrl1234", "View 678")):
+            with self.assertRaises(ValueError):
+                self.runtime.create("s1", vnc_passwords=bad)
+        self.assertEqual(self.docker.calls, [])
+
+    def test_failed_secret_delivery_tears_down_everything(self):
+        self.docker.answers[("exec", "--interactive")] = ("", 1)
+        with self.assertRaises(pool.RuntimeUnavailable):
+            self.runtime.create("s1", vnc_passwords=PASSWORDS)
+        self.assertEqual(self.docker.calls[-4][1:], ["rm", "--force", "ocean-phone-view-s1"])
 
     def test_seed_profile_is_refused_before_docker_runs(self):
         with self.assertRaises(pool.PoolError) as caught:
@@ -185,12 +227,12 @@ class LifecycleTests(unittest.TestCase):
             0,
         )
         records = {r.session_id: r for r in self.runtime.list_containers()}
-        self.assertEqual(records["s1"], CONTAINER)
-        self.assertEqual(records["s2"], phone.PhoneContainer("s2", "", "cid-lone", 0, 0))
+        self.assertEqual(records["s1"], phone.PhoneContainer("s1", "cid-phone", "cid-view", 42000))
+        self.assertEqual(records["s2"], phone.PhoneContainer("s2", "", "cid-lone", 0))
         self.assertIn("label=agentsworld.job=ocean-phone-pool", self.docker.calls[0])
 
     def test_orphan_viewer_removal_skips_the_missing_phone(self):
-        self.runtime.remove(phone.PhoneContainer("s2", "", "cid-lone", 0, 0))
+        self.runtime.remove(phone.PhoneContainer("s2", "", "cid-lone", 0))
         self.assertEqual(self.docker.calls[0][1:], ["rm", "--force", "cid-lone"])
         self.assertEqual(self.docker.calls[1][1:3], ["network", "rm"])
 
@@ -199,7 +241,6 @@ class PoolRoundTripTests(unittest.TestCase):
     def test_unchanged_pool_service_leases_and_releases_a_phone(self):
         docker = FakeDocker(self)
         docker.answers[("run", "--detach")] = [("cid-phone\n", 0), ("cid-view\n", 0)]
-        docker.answers[("port", "cid-phone", "5555/tcp")] = ("127.0.0.1:41000\n", 0)
         docker.answers[("port", "cid-phone", "6080/tcp")] = ("127.0.0.1:42000\n", 0)
         docker.answers[("info", "--format")] = ("/var/lib/docker\n", 0)
         with tempfile.TemporaryDirectory() as seeds:
@@ -207,7 +248,7 @@ class PoolRoundTripTests(unittest.TestCase):
             self.assertEqual(service.max_sessions, 4)
             with patch.object(pool.shutil, "disk_usage", return_value=type("U", (), {"free": 100 * pool.BYTES_PER_GB})()):
                 lease = service.acquire("s1")
-                self.assertEqual((lease.container.adb_port, lease.container.vnc_port), (41000, 42000))
+                self.assertEqual(lease.container.vnc_port, 42000)
                 service.release("s1")
         self.assertIn(["docker", "volume", "rm", "ocean-phone-data-s1"], docker.calls)
         self.assertIsNone(service.lease("s1"))
@@ -226,11 +267,32 @@ class ViewerImageContract(unittest.TestCase):
         for marker in ("VOLUME", "ADD http", "PASSWORD=", "TOKEN="):
             self.assertNotIn(marker, self.dockerfile)
 
-    def test_view_only_is_enforced_by_x11vnc_and_vnc_stays_on_loopback(self):
-        self.assertIn("__BEGIN_VIEWONLY__", self.entrypoint)
-        self.assertIn('-passwdfile "${VNC_PASSFILE}"', self.entrypoint)
-        self.assertIn('-localhost -rfbport "${VNC_PORT}"', self.entrypoint)
-        self.assertIn('"${control_secret:0:8}" == "${view_secret:0:8}"', self.entrypoint)
+    def test_passfile_gives_the_view_password_no_control(self):
+        # Read the file the way x11vnc -passwdfile does: lines after the marker are view-only.
+        for _ in range(50):
+            control, view = phone.new_vnc_passwords()
+            lines = phone.vnc_passfile(control, view).splitlines()
+            marker = lines.index("__BEGIN_VIEWONLY__")
+            full, view_only = set(lines[:marker]), set(lines[marker + 1:])
+            self.assertEqual((full, view_only), ({control}, {view}))
+            # VNC compares only 8 characters, so the two must differ within them.
+            self.assertNotEqual(control[:8], view[:8])
+
+    def test_entrypoint_refuses_secrets_outside_tmp(self):
+        # Run the real entrypoint with only its tmpfs probe stubbed; it must stop at the secrets check.
+        with tempfile.TemporaryDirectory() as stubs:
+            awk = Path(stubs) / "awk"
+            awk.write_text("#!/bin/sh\nexit 0\n")
+            awk.chmod(0o755)
+            for value in (None, "/etc/passwd", "/tmp/../etc/passwd", "relative"):
+                env = {"PATH": f"{stubs}:/usr/bin:/bin", "PHONE_SCREEN": "720x1280"}
+                if value is not None:
+                    env["OCEAN_PHONE_VNC_SECRETS"] = value
+                result = subprocess.run(["bash", str(HERE / "entrypoint.sh")], env=env, capture_output=True,
+                                        text=True, timeout=10, check=False)
+                self.assertEqual(result.returncode, 1, value)
+                self.assertIn("OCEAN_PHONE_VNC_SECRETS must name a path under /tmp", result.stderr)
+                self.assertEqual(result.stdout, "")
 
     def test_refuses_without_tmpfs_and_waits_for_boot_before_ready(self):
         self.assertLess(self.entrypoint.index('$3 == "tmpfs"'), self.entrypoint.index("mktemp -d /tmp/phone-viewer"))

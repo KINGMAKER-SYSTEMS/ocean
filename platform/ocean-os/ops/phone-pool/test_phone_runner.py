@@ -35,6 +35,9 @@ elif mode == "sleep":
 elif mode == "fail":
     sys.stderr.write("secret device text")
     sys.exit(3)
+elif mode.startswith("log:"):
+    with open(mode[4:], "a") as log:
+        log.write("cleanup\n")
 elif mode == "inner-timeout":
     sys.exit(124)
 else:
@@ -42,9 +45,10 @@ else:
 """
 
 
-def plan(*modes, cap=1024, timeout=10.0, stdin_path=None):
-    return ActionPlan("test", tuple(("adb", "-s", "127.0.0.1:5555", mode) for mode in modes), "none", cap, timeout,
-                      stdin_path)
+def plan(*modes, cap=1024, timeout=10.0, stdin_path=None, cleanup=()):
+    steps = tuple(("adb", "-s", "127.0.0.1:5555", mode) for mode in modes)
+    return ActionPlan("test", steps, "none", cap, timeout, stdin_path, False, (None,) * len(steps), len(steps) - 1,
+                      tuple(("adb", "-s", "127.0.0.1:5555", mode) for mode in cleanup))
 
 
 class DockerExecRunnerTests(unittest.TestCase):
@@ -60,16 +64,35 @@ class DockerExecRunnerTests(unittest.TestCase):
         )
         self.assertEqual(runner.argv("cid-view", ("adb",), 0.2, interactive=True)[3:6], ["exec", "--interactive", "cid-view"])
 
-    def test_runs_steps_in_order_and_returns_the_last_output(self):
-        self.assertEqual(self.runner.run("cid-view", plan("first", "second")), b"second")
-        argv = self.runner.run("cid-view", plan("echo-argv")).split(b"\x00")
+    def test_runs_steps_in_order_and_returns_every_output(self):
+        self.assertEqual(self.runner.run("cid-view", plan("first", "second")), [b"first", b"second"])
+        [out] = self.runner.run("cid-view", plan("echo-argv"))
+        argv = out.split(b"\x00")
         self.assertEqual(argv[:5], [b"exec", b"cid-view", b"timeout", b"--kill-after=2", b"10"])
 
     def test_streams_stdin_file_to_the_last_step(self):
         with tempfile.TemporaryDirectory() as scratch:
             apk = Path(scratch) / "a.apk"
             apk.write_bytes(b"PK\x03\x04" * 1000)
-            self.assertEqual(self.runner.run("cid-view", plan("stdin", cap=10_000, stdin_path=str(apk))), b"PK\x03\x04" * 1000)
+            self.assertEqual(self.runner.run("cid-view", plan("stdin", cap=10_000, stdin_path=str(apk))), [b"PK\x03\x04" * 1000])
+
+    def test_only_the_result_step_gets_the_large_cap(self):
+        with self.assertRaises(PoolError) as caught:
+            self.runner.run("cid-view", plan("flood", "small", cap=1_000_000))
+        self.assertEqual(caught.exception.code, "output_too_large")
+        self.assertEqual(self.runner.run("cid-view", plan("small", "flood", cap=1_000_000))[1], b"x" * 100000)
+
+    def test_cleanup_runs_after_success_and_after_failure(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            log = Path(scratch) / "log"
+            self.runner.run("cid-view", plan("ok", cleanup=[f"log:{log}"]))
+            with self.assertRaises(PoolError):
+                self.runner.run("cid-view", plan("fail", "never", cleanup=[f"log:{log}"]))
+            # A failing cleanup step is swallowed; the original error still surfaces.
+            with self.assertRaises(PoolError) as caught:
+                self.runner.run("cid-view", plan("inner-timeout", cleanup=["fail"]))
+            self.assertEqual(caught.exception.code, "action_timeout")
+            self.assertEqual(log.read_text(), "cleanup\ncleanup\n")
 
     def test_output_over_the_cap_is_killed_and_refused(self):
         with self.assertRaises(PoolError) as caught:
@@ -105,9 +128,9 @@ class DockerExecRunnerTests(unittest.TestCase):
 
 
 class FakeRunner:
-    """Records (target, plan) and answers with canned bytes."""
+    """Records (target, plan) and answers with canned per-step outputs."""
 
-    def __init__(self, answer=b""):
+    def __init__(self, answer=()):
         self.answer = answer
         self.calls = []
 
@@ -118,7 +141,7 @@ class FakeRunner:
 
 class PerformTests(unittest.TestCase):
     def test_perform_builds_runs_and_parses(self):
-        runner = FakeRunner(b"Physical size: 720x1280\n")
+        runner = FakeRunner([b"Physical size: 720x1280\n"])
         self.assertEqual(phone_runner.perform(runner, "cid-view", DEVICE, "screen_size"), {"width": 720, "height": 1280})
         [(target, sent)] = runner.calls
         self.assertEqual((target, sent.steps), ("cid-view", (("adb", "-s", "127.0.0.1:5555", "shell", "wm", "size"),)))
@@ -131,7 +154,7 @@ class PerformTests(unittest.TestCase):
 
     def test_bad_output_is_refused(self):
         with self.assertRaises(PoolError) as caught:
-            phone_runner.perform(FakeRunner(b"not a png"), "cid-view", DEVICE, "screenshot")
+            phone_runner.perform(FakeRunner([b"not a png"]), "cid-view", DEVICE, "screenshot")
         self.assertEqual(caught.exception.code, "bad_output")
 
 

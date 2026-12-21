@@ -3,8 +3,8 @@
 
 Everything here is pure: ``build_plan`` turns an action name and its JSON
 parameters into an ``ActionPlan`` (one or more ``adb -s <serial> ...`` argv
-lists plus limits), and ``parse_output`` turns the bytes of the last step
-into the action's result. Nothing runs here; ``phone_runner`` does that.
+lists plus limits), and ``parse_output`` checks every step's stdout
+and turns the result step's bytes into the action's result. Nothing runs here; ``phone_runner`` does that.
 
 The device shell: ``adb shell``, ``exec-out`` and ``exec-in`` join their
 arguments with spaces into ONE command line that the phone's ``sh`` parses.
@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import base64
 import re
+import secrets
 import shlex
 import sys
 from dataclasses import dataclass, field
@@ -50,7 +51,7 @@ INPUT_TIMEOUT = 15.0
 CAPTURE_TIMEOUT = 30.0
 INSTALL_TIMEOUT = 300.0
 
-UI_DUMP_PATH = "/data/local/tmp/ocean-ui.xml"
+UI_DUMP_DIR = "/data/local/tmp"
 UNICODE_IME = "com.android.adbkeyboard/.AdbIME"
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
@@ -107,7 +108,13 @@ class Device:
 
 @dataclass(frozen=True)
 class ActionPlan:
-    """Exact argv steps for one action, run in order; the last step's stdout is the result."""
+    """Exact argv steps for one action, run in order.
+
+    ``checks[i]`` names the check ``parse_output`` applies to step i's
+    stdout (None for no check). Step ``result_step`` (default: the last)
+    carries the result. ``cleanup`` steps always run afterwards, best effort.
+    ``stdin_path`` is streamed to the last step.
+    """
 
     action: str
     steps: tuple[tuple[str, ...], ...]
@@ -116,6 +123,9 @@ class ActionPlan:
     timeout_seconds: float
     stdin_path: str | None = None
     mutates: bool = field(default=False)
+    checks: tuple = ()
+    result_step: int = -1
+    cleanup: tuple[tuple[str, ...], ...] = ()
 
 
 def _bad(message, code="invalid_action"):
@@ -149,8 +159,11 @@ def _device(device, service, *args):
     return _adb(device, service, *args)
 
 
-def _plan(action, steps, output="none", max_output=SMALL_OUTPUT_BYTES, timeout=INPUT_TIMEOUT, stdin_path=None):
-    return ActionPlan(action, tuple(steps), output, max_output, timeout, stdin_path, action in MUTATING)
+def _plan(action, steps, output="none", max_output=SMALL_OUTPUT_BYTES, timeout=INPUT_TIMEOUT, stdin_path=None,
+          checks=(), result_step=-1, cleanup=()):
+    checks = tuple(checks) + (None,) * (len(steps) - len(checks))
+    return ActionPlan(action, tuple(steps), output, max_output, timeout, stdin_path, action in MUTATING,
+                      checks, result_step % len(steps), tuple(cleanup))
 
 
 def _coordinate(params, name, limit):
@@ -205,7 +218,11 @@ def _type(device, params):
     if not device.unicode_ime:
         raise _bad("non-ASCII text needs the ADBKeyBoard input method on this phone", "unicode_needs_ime")
     encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
-    return _plan("type", [_device(device, "shell", "am", "broadcast", "-a", "ADB_INPUT_B64", "--es", "msg", encoded)])
+    # Check the IME is still the active one first: am broadcast reports success even with no receiver.
+    return _plan("type", [
+        _device(device, "shell", "settings", "get", "secure", "default_input_method"),
+        _device(device, "shell", "am", "broadcast", "-a", "ADB_INPUT_B64", "--es", "msg", encoded),
+    ], checks=[("ime_active",), ("broadcast",)])
 
 
 def _open_url(device, params):
@@ -217,7 +234,7 @@ def _open_url(device, params):
     if not all("!" <= ch <= "~" for ch in url):
         raise _bad("url must be printable ASCII without spaces; percent-encode the rest")
     return _plan("open_url", [_device(device, "shell", "am", "start", "-a", "android.intent.action.VIEW",
-                                      "-d", shlex.quote(url))])
+                                      "-d", shlex.quote(url))], checks=[("am_start",)])
 
 
 def _package(params):
@@ -231,7 +248,9 @@ def resolve_apk(apk_root, path):
     """Return (resolved path, size) when ``path`` is an .apk file inside ``apk_root``; refuse anything else.
 
     Mirrors PoolService.resolve_seed: symlinks and ``..`` are resolved first,
-    so nothing outside the root can be reached through them.
+    so nothing outside the root can be reached through them. A missing path
+    and a path outside the root get the same 404, so the answer says nothing
+    about which host files exist.
     """
     if apk_root is None:
         raise PoolError(503, "apk_root_unset", "this pool has no APK root configured")
@@ -240,10 +259,10 @@ def resolve_apk(apk_root, path):
     root = Path(apk_root).resolve()
     try:
         candidate = Path(path).resolve(strict=True)
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise PoolError(404, "apk_not_found", "APK not found") from exc
-    if candidate != root and not candidate.is_relative_to(root):
-        raise PoolError(403, "apk_outside_root", "APK must be inside the APK root")
+    except (OSError, RuntimeError, ValueError):
+        candidate = None
+    if candidate is None or (candidate != root and not candidate.is_relative_to(root)):
+        raise PoolError(404, "apk_not_found", "no such APK inside the APK root")
     if not candidate.is_file() or candidate.suffix.lower() != ".apk":
         raise _bad("path must be an .apk file", "invalid_apk")
     size = candidate.stat().st_size
@@ -290,7 +309,7 @@ def build_plan(device, action, params=None):
     if action == "launch":
         package = _package(params)
         return _plan("launch", [_device(device, "shell", "monkey", "-p", package,
-                                        "-c", "android.intent.category.LAUNCHER", "1")])
+                                        "-c", "android.intent.category.LAUNCHER", "1")], checks=[("monkey",)])
     if action == "list_packages":
         third_party = params.get("third_party", False)
         if type(third_party) is not bool:
@@ -298,17 +317,51 @@ def build_plan(device, action, params=None):
         args = ["pm", "list", "packages", *(["-3"] if third_party else [])]
         return _plan("list_packages", [_device(device, "shell", *args)], "packages", PACKAGES_MAX_BYTES, CAPTURE_TIMEOUT)
     if action == "ui_dump":
+        # A fresh path per call: a failed dump can never return an older
+        # screen, and concurrent calls on one phone cannot collide.
+        path = f"{UI_DUMP_DIR}/ocean-ui-{secrets.token_hex(8)}.xml"
         return _plan("ui_dump", [
-            _device(device, "shell", "uiautomator", "dump", UI_DUMP_PATH),
-            _device(device, "exec-out", "cat", UI_DUMP_PATH),
-        ], "xml", UI_DUMP_MAX_BYTES, CAPTURE_TIMEOUT)
+            _device(device, "shell", "uiautomator", "dump", path),
+            _device(device, "exec-out", "cat", path),
+        ], "xml", UI_DUMP_MAX_BYTES, CAPTURE_TIMEOUT, checks=[("dumped", path)],
+            cleanup=[_device(device, "shell", "rm", "-f", path)])
     if action == "screen_size":
         return _plan("screen_size", [_device(device, "shell", "wm", "size")], "screen")
     raise _bad("unknown action; allowed: " + ", ".join(ACTIONS))
 
 
-def parse_output(plan, data):
-    """Turn the last step's stdout into the action's result; malformed output is a 502."""
+def _check(plan, check, data):
+    """Refuse a step whose output shows the device did not do what was asked (exit 0 is not enough)."""
+    text = data.decode("utf-8", errors="replace")
+    name = check[0]
+    if name == "am_start":
+        # am start prints "Error: Activity not started, unable to resolve Intent ..." and may still exit 0.
+        if any(line.startswith("Error") for line in text.splitlines()) or "Exception" in text:
+            raise PoolError(422, "open_url_failed", "no app on the phone opened the URL")
+    elif name == "monkey":
+        if "Events injected: 1" not in text:
+            raise PoolError(422, "launch_failed", "package is not installed or has no launcher activity")
+    elif name == "ime_active":
+        if text.strip() != UNICODE_IME:
+            raise PoolError(409, "unicode_ime_inactive", "ADBKeyBoard is not the active input method")
+    elif name == "broadcast":
+        if "Broadcast completed" not in text:
+            raise PoolError(502, "action_failed", "the text broadcast was not delivered")
+    elif name == "dumped":
+        if f"dumped to: {check[1]}" not in text:
+            raise PoolError(502, "ui_dump_failed", "uiautomator could not dump the screen")
+    else:
+        raise PoolError(500, "unknown_check", name)
+
+
+def parse_output(plan, outputs):
+    """Check every step's stdout, then turn the result step's into the action's result; bad output is refused."""
+    if len(outputs) != len(plan.steps):
+        raise PoolError(502, "action_failed", f"{plan.action} did not run every step")
+    for check, data in zip(plan.checks, outputs):
+        if check is not None:
+            _check(plan, check, data)
+    data = outputs[plan.result_step]
     if len(data) > plan.max_output_bytes:
         raise PoolError(502, "output_too_large", f"{plan.action} output exceeded {plan.max_output_bytes} bytes")
     if plan.output == "none":
@@ -334,7 +387,7 @@ def parse_output(plan, data):
             raise PoolError(502, "bad_output", "wm size reported no screen size")
         return {"width": size[0], "height": size[1]}
     if plan.output == "install":
-        if "Success" in text:
+        if text.strip().startswith("Success"):
             return {"installed": True}
         failure = INSTALL_FAILURE.search(text)
         raise PoolError(422, "install_failed", failure.group(1) if failure else "package manager refused the APK")

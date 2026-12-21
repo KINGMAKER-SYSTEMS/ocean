@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
-# Starts the phone viewer: waits for the phone's adbd (same network namespace)
-# to finish booting, then runs Xvfb, scrcpy, x11vnc (loopback only) and noVNC
-# on 6080. Waits until readiness is proven, then until any child exits, so
-# Docker's restart policy brings the viewer back if the phone drops scrcpy.
-# Tears the rest down and removes the runtime directory on every exit path.
+# Starts the phone viewer. It takes the VNC password file the pool sends over
+# `docker exec` stdin, waits for the phone's adbd (same network namespace) to
+# finish booting, then runs Xvfb, scrcpy (restarted here if the phone drops
+# it), x11vnc (loopback only) and noVNC on 6080. It waits until readiness is
+# proven, then until any child exits, so the pool can reap the box. It tears
+# the rest down and removes the runtime directory on every exit path.
+# Secrets are never printed and never taken from the environment.
 set -euo pipefail
 
 DISPLAY_VALUE="${DISPLAY:-:0}"
 SERIAL="${PHONE_SERIAL:-127.0.0.1:5555}"
 SCREEN="${PHONE_SCREEN:-720x1280}"
 BOOT_TIMEOUT="${PHONE_BOOT_TIMEOUT:-180}"
+SCRCPY_MAX_FAILURES=5
 VNC_PORT=5900
 NOVNC_PORT=6080
 NOVNC_WEB=/usr/share/novnc
@@ -24,6 +27,12 @@ HEIGHT="${BASH_REMATCH[2]}"
 # adb keys and VNC passwords must never reach the container's writable overlay.
 if ! awk '$2 == "/tmp" && $3 == "tmpfs" { found = 1 } END { exit !found }' /proc/mounts; then
   echo "phone-viewer: /tmp must be a tmpfs mount (run with --tmpfs /tmp)" >&2
+  exit 1
+fi
+
+SECRETS="${OCEAN_PHONE_VNC_SECRETS:-}"
+if [[ "${SECRETS}" != /tmp/* || "${SECRETS}" == *..* ]]; then
+  echo "phone-viewer: OCEAN_PHONE_VNC_SECRETS must name a path under /tmp" >&2
   exit 1
 fi
 
@@ -82,6 +91,48 @@ wait_for_boot() {
   return 1
 }
 
+# Succeeds once a regular file we own (not a symlink) exists at the path.
+wait_for_owned_file() {
+  local path="$1" attempt
+  for attempt in $(seq 1 300); do
+    [[ -f "${path}" && ! -L "${path}" && -O "${path}" ]] && return 0
+    sleep 0.1
+  done
+  echo "phone-viewer: timed out waiting for ${path}" >&2
+  return 1
+}
+
+# Runs scrcpy and restarts it when the phone drops the stream (for example
+# after Android restarts). A run that lasted a minute resets the count; after
+# SCRCPY_MAX_FAILURES quick failures in a row it gives up, so the container
+# exits and the pool reaps the box.
+supervise_scrcpy() {
+  local failures=0 started
+  while ((failures < SCRCPY_MAX_FAILURES)); do
+    wait_for_boot || true
+    started=${SECONDS}
+    DISPLAY="${DISPLAY_VALUE}" scrcpy \
+      --serial "${SERIAL}" \
+      --no-audio \
+      --no-clipboard-autosync \
+      --window-borderless \
+      --window-x 0 --window-y 0 \
+      --window-width "${WIDTH}" --window-height "${HEIGHT}" \
+      --max-fps 15 \
+      --video-bit-rate 4M \
+      --render-driver software || true
+    if ((SECONDS - started >= 60)); then
+      failures=0
+    else
+      failures=$((failures + 1))
+    fi
+    echo "phone-viewer: scrcpy stopped; restarting (${failures}/${SCRCPY_MAX_FAILURES})" >&2
+    sleep 2
+  done
+  echo "phone-viewer: scrcpy keeps failing; stopping" >&2
+  return 1
+}
+
 # Succeeds once the URL answers with an HTTP 2xx; ignores environment proxies.
 wait_for_http() {
   local url="$1" name="$2" attempt
@@ -133,47 +184,22 @@ require_children_running() {
   done
 }
 
+# The x11vnc password file: the control password, then __BEGIN_VIEWONLY__ and
+# the view-only password, so x11vnc itself enforces view-only. The pool
+# writes it over `docker exec` stdin; x11vnc deletes it once read (rm:).
+wait_for_owned_file "${SECRETS}"
+mv "${SECRETS}" "${VNC_PASSFILE}"
+
 adb start-server >/dev/null
 wait_for_boot
 
 start Xvfb "${DISPLAY_VALUE}" -screen 0 "${WIDTH}x${HEIGHT}x24" -nolisten tcp -ac
 wait_for_socket "/tmp/.X11-unix/X${DISPLAY_VALUE#:}"
 
-DISPLAY="${DISPLAY_VALUE}" start scrcpy \
-  --serial "${SERIAL}" \
-  --no-audio \
-  --no-clipboard-autosync \
-  --window-borderless \
-  --window-x 0 --window-y 0 \
-  --window-width "${WIDTH}" --window-height "${HEIGHT}" \
-  --max-fps 15 \
-  --video-bit-rate 4M \
-  --render-driver software
-
-# Control password first; lines after __BEGIN_VIEWONLY__ are view-only, so
-# view-only is enforced by x11vnc, not by the noVNC client.
-if [[ -n "${VNC_PASSWORD:-}" ]]; then
-  control_secret="${VNC_PASSWORD}"
-else
-  control_secret="$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
-  echo "phone-viewer: generated VNC control password: ${control_secret}"
-fi
-if [[ -n "${VNC_VIEW_PASSWORD:-}" ]]; then
-  view_secret="${VNC_VIEW_PASSWORD}"
-else
-  view_secret="$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
-  echo "phone-viewer: generated VNC view password: ${view_secret}"
-fi
-# VNC authentication only uses the first 8 characters of a password.
-if [[ "${control_secret:0:8}" == "${view_secret:0:8}" ]]; then
-  echo "phone-viewer: control and view passwords must differ in their first 8 characters" >&2
-  exit 1
-fi
-(umask 077 && printf '%s\n__BEGIN_VIEWONLY__\n%s\n' "${control_secret}" "${view_secret}" > "${VNC_PASSFILE}")
-unset control_secret view_secret
+start supervise_scrcpy
 
 start x11vnc -display "${DISPLAY_VALUE}" -localhost -rfbport "${VNC_PORT}" \
-  -passwdfile "${VNC_PASSFILE}" -forever -shared -noxdamage -quiet
+  -passwdfile "rm:${VNC_PASSFILE}" -forever -shared -noxdamage -quiet
 
 start websockify --web "${NOVNC_WEB}" "0.0.0.0:${NOVNC_PORT}" "127.0.0.1:${VNC_PORT}"
 

@@ -1,16 +1,23 @@
 #!/usr/bin/env python3
 """Runs phone action plans inside a session's viewer sidecar with ``docker exec``.
 
-The spec puts adb in the viewer, which shares the phone's network namespace,
-so adbd (127.0.0.1:5555 there) is never reachable from the pool host or the
-network. ``DockerExecRunner`` is the only code here that starts a process;
-``perform`` composes plan, run and parse, and tests swap in a fake runner.
+The spec puts adb in the viewer, which shares the phone's network namespace.
+adbd (5555) is never published, so it is not reachable from the pool host.
+Only ``docker exec`` reaches it. ``DockerExecRunner`` is the only code here
+that starts a process; ``perform`` composes plan, run and parse, and tests
+swap in a fake runner.
 
 Every step is bounded twice: coreutils ``timeout`` inside the container kills
 the adb client, and a host-side timer kills ``docker exec`` slightly later in
-case the daemon itself hangs. stdout is read up to the plan's cap plus one
-byte. Anything larger is killed and refused, never buffered whole. stderr is
-discarded, so no device or Docker text reaches an error message.
+case the daemon itself hangs. The limits are per step, so a two-step action
+such as ``ui_dump`` can take up to twice the plan's timeout plus twice the
+grace. The host-side kill reaches only the direct child, so ``command`` must
+be the docker binary itself (optionally with ``--context``), never a wrapper
+script that could leave a grandchild holding the pipe. stdout is read up to
+the step's cap plus one byte; anything larger is killed and refused, never
+buffered whole. stderr is discarded, so no device or Docker text reaches an
+error message. Cleanup steps (for example deleting a UI dump) always run,
+best effort.
 """
 
 from __future__ import annotations
@@ -39,19 +46,27 @@ class DockerExecRunner:
         ]
 
     def run(self, target, plan):
-        """Run every step in order and return the last step's stdout (bounded)."""
-        output = b""
-        for index, step in enumerate(plan.steps):
-            last = index == len(plan.steps) - 1
-            stdin_path = plan.stdin_path if last else None
-            output = self._bounded(
-                self.argv(target, step, plan.timeout_seconds, stdin_path is not None),
-                plan.action,
-                plan.timeout_seconds + HOST_GRACE_SECONDS,
-                plan.max_output_bytes if last else actions.SMALL_OUTPUT_BYTES,
-                stdin_path,
-            )
-        return output
+        """Run every step in order and return each step's stdout (bounded); then run the cleanup steps."""
+        outputs = []
+        try:
+            for index, step in enumerate(plan.steps):
+                last = index == len(plan.steps) - 1
+                stdin_path = plan.stdin_path if last else None
+                outputs.append(self._bounded(
+                    self.argv(target, step, plan.timeout_seconds, stdin_path is not None),
+                    plan.action,
+                    plan.timeout_seconds + HOST_GRACE_SECONDS,
+                    plan.max_output_bytes if index == plan.result_step else actions.SMALL_OUTPUT_BYTES,
+                    stdin_path,
+                ))
+        finally:
+            for step in plan.cleanup:
+                try:
+                    self._bounded(self.argv(target, step, actions.INPUT_TIMEOUT), plan.action,
+                                  actions.INPUT_TIMEOUT + HOST_GRACE_SECONDS, actions.SMALL_OUTPUT_BYTES, None)
+                except PoolError:
+                    pass
+        return outputs
 
     def _bounded(self, argv, action, timeout, cap, stdin_path):
         timed_out = threading.Event()
