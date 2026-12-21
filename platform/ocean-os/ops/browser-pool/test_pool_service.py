@@ -47,6 +47,7 @@ class FakeRuntime:
         self.leaks = set()
         self.probes = []
         self.probe_error = None
+        self.egress_error = None  # None: the probe box reached the internet
         self.egress_fixes = 0
         self.fix_works = False
         self.fix_returns = False
@@ -82,12 +83,13 @@ class FakeRuntime:
         self.probes.append((probe_id, tuple(targets)))
         if self.probe_error is not None:
             raise self.probe_error
-        return [t for t in targets if t in self.leaks]
+        return [t for t in targets if t in self.leaks], self.egress_error
 
     def ensure_egress_rules(self):
         self.egress_fixes += 1
         if self.fix_works:
             self.leaks = set()
+            self.egress_error = None
         return self.fix_returns
 
     def list_volumes(self):
@@ -636,7 +638,7 @@ class IsolationCheckTests(PoolServiceTests):
         self.pool.configure_isolation(self.TARGETS)
         self.assertPoolError(503, "isolation_failed", lambda: self.pool.acquire("alpha"))
         self.assertEqual(self.runtime.created, [])
-        self.assertEqual(self.pool.check_isolation(), {"ok": True, "detail": "isolated"})
+        self.assertEqual(self.pool.check_isolation(), {"ok": True, "code": "ok", "detail": "isolated"})
         self.assertEqual([t for _, t in self.runtime.probes], [self.TARGETS])
         self.pool.acquire("alpha")
         self.assertEqual((self.pool.health()["isolation"], self.pool.health()["status"]), ("ok", "ok"))
@@ -662,7 +664,7 @@ class IsolationCheckTests(PoolServiceTests):
         error = self.assertPoolError(503, "isolation_failed", lambda: self.pool.acquire("alpha"))
         self.assertIn("can reach", error.message)
         health = self.pool.health()
-        self.assertEqual((health["status"], health["isolation"]), ("isolation_failed", "failed"))
+        self.assertEqual((health["status"], health["isolation"]), ("isolation_failed", "isolation_failed"))
 
     def test_without_a_working_hook_there_is_no_reprobe(self):
         self.pool.configure_isolation(self.TARGETS)
@@ -671,6 +673,46 @@ class IsolationCheckTests(PoolServiceTests):
         self.assertFalse(result["ok"])
         self.assertIn("not configured or failed", result["detail"])
         self.assertEqual((self.runtime.egress_fixes, len(self.runtime.probes)), (1, 1))
+
+    def test_a_box_without_internet_is_fixed_by_the_egress_hook(self):
+        self.pool.configure_isolation(self.TARGETS)
+        self.runtime.egress_error = "dns_failed gaierror"
+        self.runtime.fix_works = self.runtime.fix_returns = True
+        result = self.pool.check_isolation()
+        self.assertEqual((result["ok"], result["code"]), (True, "ok"))
+        self.assertEqual((self.runtime.egress_fixes, len(self.runtime.probes)), (1, 2))
+        self.pool.acquire("alpha")
+
+    def test_a_box_without_internet_the_hook_cannot_fix_is_egress_broken(self):
+        self.pool.configure_isolation(self.TARGETS)
+        self.runtime.egress_error = "dns_timeout"
+        self.runtime.fix_returns = True  # ran, but DNS is still dead
+        result = self.pool.check_isolation()
+        self.assertEqual((result["ok"], result["code"]), (False, "egress_broken"))
+        self.assertIn("dns_timeout", result["detail"])
+        self.assertEqual((self.runtime.egress_fixes, len(self.runtime.probes)), (1, 2))
+        error = self.assertPoolError(503, "egress_broken", lambda: self.pool.acquire("alpha"))
+        self.assertIn("cannot reach the internet", error.message)
+        health = self.pool.health()
+        self.assertEqual((health["status"], health["isolation"]), ("egress_broken", "egress_broken"))
+        self.assertEqual(self.runtime.created, [])
+
+    def test_a_leak_outranks_broken_egress(self):
+        self.pool.configure_isolation(self.TARGETS)
+        self.runtime.leaks = {"192.168.5.2:40999"}
+        self.runtime.egress_error = "connect_failed TimeoutError"
+        self.assertEqual(self.pool.check_isolation()["code"], "isolation_failed")
+        self.assertPoolError(503, "isolation_failed", lambda: self.pool.acquire("alpha"))
+
+    def test_a_box_dying_under_a_lease_triggers_a_reprobe(self):
+        self.pool.configure_isolation(self.TARGETS)
+        self.assertTrue(self.pool.check_isolation_if_due()["ok"])
+        self.assertIsNone(self.pool.check_isolation_if_due())  # fresh: not due
+        self.pool.acquire("alpha")
+        self.runtime.dead.add("alpha")  # e.g. the VM restarted
+        self.pool.reconcile()
+        self.assertTrue(self.pool.check_isolation_if_due()["ok"])
+        self.assertEqual(len(self.runtime.probes), 2)
 
     def test_a_probe_that_cannot_run_fails_closed(self):
         self.pool.configure_isolation(self.TARGETS)
@@ -709,7 +751,7 @@ class IsolationCheckTests(PoolServiceTests):
             self.pool.reconcile()
             self.assertIn(probe_id, self.runtime.networks)
             self.runtime.networks.discard(probe_id)
-            return []
+            return [], None
 
         with patch.object(self.runtime, "probe_isolation", side_effect=probe):
             self.assertTrue(self.pool.check_isolation()["ok"])
@@ -856,6 +898,7 @@ class DockerRuntimeContractTests(unittest.TestCase):
                 patch.object(pool.secrets, "randbelow", return_value=7):
             container = runtime.create("s1", True, "/seeds/default", vnc_passwords=self.PASSWORDS)
         get_json.assert_called_once_with("http://127.0.0.1:49153/json/version")
+        self.assertEqual(self.calls.pop(0)[1:3], ["volume", "ls"])  # no leftover volume to reuse
         self.assertEqual(container, pool.Container("s1", "abc123", 49153, 49154, "/devtools/browser/guid-1"))
         self.assertEqual(self.calls[0], ["docker", "volume", "create", "--label", "agentsworld.job=ocean-browser-pool",
                                          "--label", "ocean.browser-pool.session=s1", "ocean-browser-profile-s1"])
@@ -944,6 +987,7 @@ class DockerRuntimeContractTests(unittest.TestCase):
         self.answers[("run", "--detach")] = ("", "docker: daemon error", 125)
         with self.assertRaises(pool.RuntimeUnavailable):
             runtime.create("s1", False, vnc_passwords=self.PASSWORDS)
+        self.assertEqual(self.calls.pop(0)[1:3], ["volume", "ls"])  # no leftover volume to reuse
         self.assertEqual(self.calls[0], ["docker", "volume", "create", "--label", "agentsworld.job=ocean-browser-pool",
                                          "--label", "ocean.browser-pool.session=s1", "ocean-browser-profile-s1"])
         self.assertEqual(self.calls[1][:3], ["docker", "network", "create"])
@@ -964,23 +1008,31 @@ class DockerRuntimeContractTests(unittest.TestCase):
         self.assertEqual(len(subnets), pool.NETWORK_CREATE_ATTEMPTS)
         self.calls.clear()
         self.answers[("network", "create")] = ("net\n", "", 0)
-        self.assertEqual(runtime.create_network("s1"), "ocean-browser-net-s1")
+        self.assertRegex(runtime.create_network("s1"), r"^10\.213\.\d{1,3}\.1$")
         self.assertEqual(len(self.calls), 1)
 
-    def test_probe_runs_a_pool_style_network_and_reports_only_reachable_targets(self):
+    def test_probe_runs_a_pool_style_network_and_reports_leaks_and_egress(self):
         runtime = pool.DockerRuntime(job="job-1")
         self.answers[("network", "create")] = ("net\n", "", 0)
-        self.answers[("run", "--rm")] = ("192.168.5.2:40999\njunk\n", "", 0)
-        with patch.object(pool.secrets, "randbelow", return_value=5):
-            leaks = runtime.probe_isolation("probe-ab12cd34", ["192.168.5.2:40999", "100.101.102.103:8765"])
-        self.assertEqual(leaks, ["192.168.5.2:40999"])
+        targets = ["192.168.5.2:40999", "100.101.102.103:8765"]
+        for stdout, expected in (
+                ("OPEN 192.168.5.2:40999\nOPEN 10.213.5.1:22\nOPEN elsewhere:1\njunk\nEGRESS ok\n",
+                 (["192.168.5.2:40999", "10.213.5.1:22"], None)),
+                ("EGRESS dns_failed gaierror\n", ([], "dns_failed gaierror")),
+                ("", ([], "probe printed no egress result"))):  # a probe that died midway is not a pass
+            with self.subTest(stdout=stdout):
+                self.calls.clear()
+                self.answers[("run", "--rm")] = (stdout, "", 0)
+                with patch.object(pool.secrets, "randbelow", return_value=5):
+                    self.assertEqual(runtime.probe_isolation("probe-ab12cd34", targets), expected)
         create, run, remove = self.calls
         self.assertEqual(create[create.index("--subnet") + 1], "10.213.5.0/24")
         self.assertIn(f"com.docker.network.bridge.name={pool.bridge_for('ocean-browser-net-probe-ab12cd34')}", create)
         self.assertEqual(run[:4], ["docker", "run", "--rm", "--pull"])
-        for flag in ("--cap-drop", "ALL", "no-new-privileges", "ocean-browser-net-probe-ab12cd34", "python3"):
+        for flag in ("--cap-drop", "ALL", "no-new-privileges", "--read-only", "ocean-browser-net-probe-ab12cd34",
+                     "python3"):
             self.assertIn(flag, run)
-        self.assertEqual(run[-2:], ["192.168.5.2:40999", "100.101.102.103:8765"])
+        self.assertEqual(run[-4:], [pool.EGRESS_CHECK_TARGET, *targets, "10.213.5.1:22"])
         self.assertEqual(remove, ["docker", "network", "rm", "ocean-browser-net-probe-ab12cd34"])
 
     def test_probe_removes_its_network_when_the_probe_cannot_run(self):
@@ -991,19 +1043,40 @@ class DockerRuntimeContractTests(unittest.TestCase):
             runtime.probe_isolation("probe-1", ["192.168.5.2:1"])
         self.assertEqual(self.calls[-1][1:3], ["network", "rm"])
 
-    def test_probe_script_connects_and_prints_only_open_targets(self):
+    def test_probe_script_reports_open_targets_and_egress_without_the_internet(self):
         listener = socket.socket()
         listener.bind(("127.0.0.1", 0))
-        listener.listen(1)
+        listener.listen(4)
         self.addCleanup(listener.close)
         closed = socket.socket()
         closed.bind(("127.0.0.1", 0))
         closed_port = closed.getsockname()[1]
         closed.close()
         open_target = f"127.0.0.1:{listener.getsockname()[1]}"
-        result = REAL_SUBPROCESS_RUN([sys.executable, "-c", pool.PROBE_SCRIPT, open_target, f"127.0.0.1:{closed_port}",
-                                 "not-a-target"], capture_output=True, text=True, timeout=20)
-        self.assertEqual(result.stdout.split(), [open_target])
+        for egress, verdict in ((open_target, "EGRESS ok"),  # a local stand-in for the public name
+                                (f"127.0.0.1:{closed_port}", "EGRESS connect_failed ConnectionRefusedError")):
+            with self.subTest(egress=egress):
+                result = REAL_SUBPROCESS_RUN(
+                    [sys.executable, "-c", pool.PROBE_SCRIPT, egress, open_target, f"127.0.0.1:{closed_port}",
+                     "not-a-target"], capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.stdout.splitlines(), [f"OPEN {open_target}", verdict])
+
+    def test_a_leftover_volume_is_removed_before_launch_or_the_launch_fails(self):
+        runtime = pool.DockerRuntime()
+        listing = iter(["ocean-browser-profile-s1\n", ""])
+        self.answers[("volume", "ls")] = None
+        with patch.object(runtime, "_volume_exists", side_effect=lambda v: bool(next(listing))):
+            self.answers[("network", "create")] = ("", "boom", 1)  # stop right after the volume step
+            with self.assertRaises(pool.RuntimeUnavailable):
+                runtime.create("s1", False, vnc_passwords=self.PASSWORDS)
+        self.assertEqual(self.calls[0][1:4], ["volume", "rm", "ocean-browser-profile-s1"])
+        self.assertEqual(self.calls[1][1:3], ["volume", "create"])
+        self.calls.clear()
+        with patch.object(runtime, "_volume_exists", return_value=True):
+            with self.assertRaises(pool.RuntimeUnavailable) as caught:
+                runtime.create("s1", False, vnc_passwords=self.PASSWORDS)
+        self.assertIn("left over", caught.exception.message)
+        self.assertFalse(any(c[1:3] == ["volume", "create"] for c in self.calls))
 
     def test_ensure_egress_rules_runs_the_configured_command(self):
         self.assertFalse(pool.DockerRuntime().ensure_egress_rules())
@@ -1023,6 +1096,7 @@ class DockerRuntimeContractTests(unittest.TestCase):
         self.answers[("network", "create")] = ("", "all predefined address pools have been fully subnetted", 1)
         with self.assertRaises(pool.RuntimeUnavailable):
             runtime.create("s1", False, vnc_passwords=self.PASSWORDS)
+        self.assertEqual(self.calls.pop(0)[1:3], ["volume", "ls"])  # no leftover volume to reuse
         self.assertFalse(any(c[1] in ("run", "create", "exec") for c in self.calls))
         creates = [c for c in self.calls if c[1:3] == ["network", "create"]]
         self.assertEqual(len(creates), pool.NETWORK_CREATE_ATTEMPTS)
@@ -1345,6 +1419,50 @@ class PoolHTTPTests(PoolServiceTests):
             self.assertEqual(sock.recv(1024), b"")
         self.assertLess(time.monotonic() - started, 3)
 
+    def test_a_cut_request_line_logs_no_traceback(self):
+        self.server.request_read_seconds = 0.3
+        with patch.object(self.server, "handle_error") as handle_error:
+            for partial in (b"POS", b"GET /hea", b"POST /sessions HTTP/1.1\r\nContent-Length: 50\r\n\r\n{"):
+                sock = socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=5)
+                self.addCleanup(sock.close)
+                sock.sendall(partial)
+                sock.settimeout(3)
+                try:
+                    while sock.recv(1024):
+                        pass
+                except OSError:
+                    pass
+            time.sleep(0.2)
+        handle_error.assert_not_called()
+
+    def test_a_request_whose_deadline_fired_is_not_acted_on(self):
+        self.server.request_read_seconds = 0.3
+        original = pool.PoolHandler.read_body
+
+        def slow_read_body(handler):
+            body = original(handler)
+            time.sleep(0.6)  # the deadline fires after the body is in but before dispatch
+            return body
+
+        routed = threading.Event()
+        original_route = pool.PoolHandler.route
+
+        def route(handler, method):
+            try:
+                original_route(handler, method)
+            finally:
+                routed.set()
+
+        with patch.object(pool.PoolHandler, "read_body", slow_read_body), \
+                patch.object(pool.PoolHandler, "route", route), patch.object(self.server, "handle_error"):
+            try:
+                self.call("POST", "/sessions", {"session_id": "alpha"})
+            except (OSError, http.client.HTTPException):
+                pass  # the client sees the socket shut at the deadline
+            self.assertTrue(routed.wait(5))
+        self.assertEqual(self.runtime.created, [])  # no box launched that nobody would hear about
+        self.assertIsNone(self.pool.lease("alpha"))
+
     def test_connections_past_the_cap_get_503_at_once(self):
         self.server.max_connections = 2
         held = [socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=5) for _ in range(2)]
@@ -1458,6 +1576,27 @@ class EntryPointTests(PoolServiceTests):
         self.assertIsNone(self.pool.lease("alpha"))
         self.assertEqual(self.runtime.removed, ["alpha"])
         self.pool.acquire("gamma")  # max_sessions is 2
+
+    def test_serve_drains_even_when_a_sweep_is_stuck(self):
+        self.pool.acquire("alpha")
+        server = pool.PoolHTTPServer(("127.0.0.1", 0), self.pool, log_requests=False)
+        stuck = threading.Event()
+
+        def hung_sweep(service, stop, interval):
+            stuck.set()
+            time.sleep(30)  # a hung runtime
+
+        def interrupt():
+            self.assertTrue(stuck.wait(5))
+            os.kill(os.getpid(), signal.SIGINT)
+
+        threading.Thread(target=interrupt, daemon=True).start()
+        started = time.monotonic()
+        with patch.object(pool, "_sweep", hung_sweep), patch.object(pool, "SWEEP_JOIN_SECONDS", 0.5), \
+                patch.object(pool, "_log"):
+            self.assertEqual(pool.serve(server, sweep_seconds=3600), 0)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(self.runtime.removed, ["alpha"])
 
     def test_serve_drains_the_pool_on_sigint(self):
         self.pool.acquire("alpha")

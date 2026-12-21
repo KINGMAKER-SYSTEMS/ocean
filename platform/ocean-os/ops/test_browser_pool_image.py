@@ -134,12 +134,17 @@ class LiveSmokeScriptContract(unittest.TestCase):
         probe = library + (
             "\nassert vnc_response('12345678', bytes(16)) == vnc_response('123456789', bytes(16))"  # 8 chars count
             "\nprint(novnc_websocket('http://10.0.0.1:8766/b/s/c/vnc/vnc.html#path=b/s/c/vnc/websockify&password=pw'))"
+            "\ntry:\n    refuse_loopback_pool_url()\nexcept Failed:\n    print('loopback refused')"
         )
         env = {"OCEAN_BROWSER_POOL_URL": "http://127.0.0.1:1", "OCEAN_BROWSER_POOL_TOKEN": "x",
-               "DOCKER": "docker", "LIMA_HOST_GATEWAY": "192.168.5.2", "PATH": "/usr/bin:/bin"}
+               "DOCKER": "docker", "LIMA_HOST_GATEWAY": "192.168.5.2", "SMOKE_INTERNET_URL": "https://example.com/",
+               "PATH": "/usr/bin:/bin"}
         result = subprocess.run(["python3", "-I", "-c", probe], capture_output=True, text=True, env=env, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)  # includes the DES known-answer self-test
-        self.assertEqual(result.stdout.strip(), "('ws://10.0.0.1:8766/b/s/c/vnc/websockify', 'pw')")
+        self.assertEqual(result.stdout.splitlines(),
+                         ["('ws://10.0.0.1:8766/b/s/c/vnc/websockify', 'pw')", "loopback refused"])
+        self.assertIn('"--user", "0", container, "sh", "-c", "touch /smoke-rootfs-write"', text)  # root, not uid 1000
+        self.assertIn('inspect["HostConfig"].get("ReadonlyRootfs") is True', text)
 
 
 if __name__ == "__main__":

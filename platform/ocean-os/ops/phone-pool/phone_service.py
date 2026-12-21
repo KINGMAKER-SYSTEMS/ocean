@@ -82,9 +82,15 @@ class PooledPhoneRuntime(phone.PhoneRuntime):
 
     def create_network(self, session_id):
         """Create the session's network on a free /24 of the pool range, trying a few random ones."""
+        self._create_network(session_id)
+        return phone.network_for(session_id)
+
+    def _create_network(self, session_id):
+        """Create the network; returns its gateway address (the VM's side of the bridge)."""
         for _ in range(pool.NETWORK_CREATE_ATTEMPTS):
-            if self.run(*self._network_args(session_id, secrets.randbelow(256)), check=False).returncode == 0:
-                return phone.network_for(session_id)
+            index = secrets.randbelow(256)
+            if self.run(*self._network_args(session_id, index), check=False).returncode == 0:
+                return f"{pool.NETWORK_SUBNET_PREFIX}.{index}.1"
         raise pool.RuntimeUnavailable(f"network {phone.network_for(session_id)} could not be created")
 
     def remove_network(self, session_id):
@@ -206,9 +212,15 @@ class PooledPhoneRuntime(phone.PhoneRuntime):
             "-Pk", "/",
         ]
 
-    def probe_isolation(self, probe_id, targets):
-        """Targets (``host:port``) a throwaway viewer-image box on a fresh phone network can connect to."""
-        self.create_network(probe_id)
+    def probe_isolation(self, probe_id, targets, egress=pool.EGRESS_CHECK_TARGET):
+        """Probe from a throwaway viewer-image box on a fresh phone network; returns ``(leaks, egress_error)``.
+
+        The same contract as the desktop runtime's probe: ``leaks`` are the
+        targets (plus the network gateway's sshd) the box can connect to, and
+        ``egress_error`` is None only when the box reached the internet.
+        """
+        gateway = self._create_network(probe_id)
+        targets = [*targets, f"{gateway}:22"]
         try:
             output = self.run(
                 "run", "--rm", "--pull", "never",
@@ -216,11 +228,11 @@ class PooledPhoneRuntime(phone.PhoneRuntime):
                 "--label", f"{pool.JOB_LABEL}={self.job}",
                 *pool.HARDENING, "--read-only", "--pids-limit", "16", "--memory", "128m",
                 "--entrypoint", "python3",
-                self.viewer_image, "-c", pool.PROBE_SCRIPT, *targets,
+                self.viewer_image, "-c", pool.PROBE_SCRIPT, egress, *targets,
             ).stdout
         finally:
             self.run("network", "rm", phone.network_for(probe_id), check=False)
-        return [line.strip() for line in output.splitlines() if line.strip() in targets]
+        return pool.parse_probe_output(output, targets)
 
 
 class PhonePoolService(pool.PoolService):

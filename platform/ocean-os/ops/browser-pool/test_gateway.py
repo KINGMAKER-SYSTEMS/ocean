@@ -46,7 +46,10 @@ class FakeBox(socketserver.ThreadingTCPServer):
 class FakeBoxHandler(socketserver.BaseRequestHandler):
     def handle(self):
         sock = self.request
-        head, rest = gateway.read_head(sock)
+        try:
+            head, rest = gateway.read_head(sock)
+        except gateway.Reject:
+            return  # the gateway hung up before sending a head (a refused tunnel)
         text = head.decode("latin-1")
         self.server.heads.append(text)
         if "\r\nUpgrade: websocket" in text:

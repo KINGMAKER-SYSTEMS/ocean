@@ -88,7 +88,7 @@ class FakePhoneRuntime:
 
     def probe_isolation(self, probe_id, targets):
         self.probes.append(probe_id)
-        return [t for t in targets if t in self.leaks]
+        return [t for t in targets if t in self.leaks], None
 
     def ensure_egress_rules(self):
         return False
@@ -190,9 +190,18 @@ class PooledRuntimeTests(Refusals):
     def test_disk_and_isolation_probes_run_the_viewer_image_never_android(self):
         self.assertIn(phone.VIEWER_IMAGE, self.runtime.disk_free_args())
         self.assertNotIn(phone.PHONE_IMAGE, self.runtime.disk_free_args())
-        self.docker.answers[("run", "--rm")] = ("192.168.5.2:9\nnoise\n", 0)
-        self.assertEqual(self.runtime.probe_isolation("probe-1", ["192.168.5.2:9", "10.0.0.1:1"]), ["192.168.5.2:9"])
+        self.docker.answers[("run", "--rm")] = ("OPEN 192.168.5.2:9\nOPEN 9.9.9.9:9\nnoise\nEGRESS ok\n", 0)
+        self.assertEqual(self.runtime.probe_isolation("probe-1", ["192.168.5.2:9", "10.0.0.1:1"]),
+                         (["192.168.5.2:9"], None))
         run = self.docker.calls[1]
+        create = self.docker.calls[0]
+        gateway = create[create.index("--subnet") + 1].replace(".0/24", ".1")
+        self.assertEqual(run[-4:], [pool.EGRESS_CHECK_TARGET, "192.168.5.2:9", "10.0.0.1:1", f"{gateway}:22"],
+                         "the probe also checks the internet and the VM's sshd")
+        # A phone VM with no internet does not pass as isolated.
+        self.docker.answers[("run", "--rm")] = ("EGRESS timed out\n", 0)
+        self.assertEqual(self.runtime.probe_isolation("probe-2", []), ([], "timed out"))
+        self.docker.calls[:] = self.docker.calls[:3]
         self.assertIn(phone.VIEWER_IMAGE, run)
         self.assertNotIn(phone.PHONE_IMAGE, run)
         self.assertNotIn("--privileged", run)

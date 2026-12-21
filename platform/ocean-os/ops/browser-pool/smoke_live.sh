@@ -1,20 +1,24 @@
 #!/usr/bin/env bash
 # Live smoke test for a running browser pool. Run it on the pool host (it calls
 # the docker CLI for the box it leases). It leases one session and checks:
-#   1. CDP works through the session gateway (Browser.getVersion, a page loads);
+#   1. CDP works through the session gateway (Browser.getVersion, a page loads),
+#      and the box reaches the internet: an https:// page loads by name (DNS + 443);
 #   2. the view-only VNC password cannot type or click, while the control
 #      password can (a positive control, so "no input seen" is meaningful);
 #   3. the box cannot reach the pool host: the pool's /health says isolation
 #      is ok, and from inside the box TCP connects to the Lima host gateway
 #      (the box's own published CDP port), the API port and the gateway port
 #      all fail;
-#   4. the box runs with a read-only root and stays well under its task limit;
+#   4. the box's root filesystem is mounted read-only (Docker says so, /proc/mounts
+#      says so, and even root cannot write to /), it has no IPv6 address, and it
+#      stays well under its task limit;
 #   5. after release no container, volume or network of the session is left.
 #
 # Usage:
 #   OCEAN_BROWSER_POOL_URL=http://<advertise-ip>:8765 \
 #   OCEAN_BROWSER_POOL_TOKEN=... \
-#   [DOCKER="docker --context colima"] [LIMA_HOST_GATEWAY=192.168.5.2] \
+#   [DOCKER="docker --context colima-ocean-browsers"] [LIMA_HOST_GATEWAY=192.168.5.2] \
+#   [SMOKE_INTERNET_URL=https://example.com/] \
 #   ops/browser-pool/smoke_live.sh
 # Exit 0 = every check passed; non-zero = the first failed check is printed.
 # Std-lib Python only (RFB, WebSocket and DES are implemented inline).
@@ -26,6 +30,7 @@ set -euo pipefail
 export OCEAN_BROWSER_POOL_URL OCEAN_BROWSER_POOL_TOKEN
 export DOCKER="${DOCKER:-docker}"
 export LIMA_HOST_GATEWAY="${LIMA_HOST_GATEWAY:-192.168.5.2}"
+export SMOKE_INTERNET_URL="${SMOKE_INTERNET_URL:-https://example.com/}"
 
 exec python3 -I - <<'PY'
 import base64
@@ -46,6 +51,7 @@ POOL = os.environ["OCEAN_BROWSER_POOL_URL"].rstrip("/")
 TOKEN = os.environ.pop("OCEAN_BROWSER_POOL_TOKEN")
 DOCKER = shlex.split(os.environ["DOCKER"])
 LIMA = os.environ["LIMA_HOST_GATEWAY"]
+INTERNET_URL = os.environ["SMOKE_INTERNET_URL"]
 SESSION_LABEL = "ocean.browser-pool.session"
 PIDS_LIMIT = 512
 
@@ -311,7 +317,19 @@ PAGE = ("data:text/html,<input id=i style='position:fixed;left:0;top:0;width:100
         "t=>addEventListener(t,()=>window.ev++,true))</script>")
 
 
+def refuse_loopback_pool_url():
+    """From inside a box a loopback API address is the box itself, so the isolation check would prove nothing."""
+    import ipaddress
+    host = urllib.parse.urlsplit(POOL).hostname or ""
+    try:
+        loopback = host == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        loopback = False
+    check(not loopback, "OCEAN_BROWSER_POOL_URL must be the advertise address, not loopback")
+
+
 def main():
+    refuse_loopback_pool_url()
     session_id = f"smoke-{secrets.token_hex(4)}"
     status, health = api("GET", "/health")
     check(status == 200, f"/health returned {status}")
@@ -354,6 +372,18 @@ def main():
         check(seen.split("|")[0] != "0" and seen.endswith("zz"),
               f"control VNC input did not reach the page (the view-only check proves nothing): {seen}")
         step(f"control VNC: input arrives ({seen})")
+
+        # 1b. Positive egress control: a real page by name over https (DNS through the VM firewall + TCP 443).
+        navigated = cdp.call("Page.navigate", {"url": INTERNET_URL}, session=page)
+        check(not navigated.get("errorText"), f"the box cannot load {INTERNET_URL}: {navigated.get('errorText')}")
+        deadline = time.monotonic() + 20
+        while cdp.evaluate(page, "document.readyState") != "complete":
+            check(time.monotonic() < deadline, f"{INTERNET_URL} never finished loading")
+            time.sleep(0.5)
+        landed = cdp.evaluate(page, "location.protocol + '//' + location.host")
+        check(landed == "https://" + urllib.parse.urlsplit(INTERNET_URL).netloc,
+              f"the box did not reach {INTERNET_URL} (landed on {landed})")
+        step(f"internet ok: loaded {INTERNET_URL}")
         cdp.ws.close()
 
         # 3. Isolation from inside the box: every one of these must fail to connect.
@@ -375,9 +405,18 @@ def main():
             step(f"from the box: {line}")
         check("OPEN" not in out, "the box can reach the pool host (B1 isolation is broken)")
 
-        # 4. Hardening holds at runtime.
-        touched = docker("exec", container, "sh", "-c", "touch /smoke-rootfs-write", check_ok=False)
-        check(touched.returncode != 0, "the box root filesystem is writable (--read-only not in effect)")
+        # 4. Hardening holds at runtime. The write runs as root, which owns / and needs no capability to write
+        # there, so only a read-only mount can stop it (as uid 1000 it would fail either way).
+        check(inspect["HostConfig"].get("ReadonlyRootfs") is True, "Docker reports a writable root (no --read-only)")
+        root_options = docker("exec", container, "awk", '$2 == "/" { print $4 }', "/proc/mounts").stdout.split()
+        check(root_options and root_options[-1].split(",")[0] == "ro", f"/ is not mounted ro: {root_options}")
+        touched = docker("exec", "--user", "0", container, "sh", "-c", "touch /smoke-rootfs-write", check_ok=False)
+        if touched.returncode == 0:
+            docker("exec", "--user", "0", container, "rm", "-f", "/smoke-rootfs-write", check_ok=False)
+        check(touched.returncode != 0, "root could write to / inside the box (the read-only root is not in effect)")
+        inet6 = docker("exec", container, "cat", "/proc/net/if_inet6", check_ok=False).stdout.split("\n")
+        v6 = [line.split()[-1] for line in inet6 if line.strip() and line.split()[-1] != "lo"]
+        check(not v6, f"the box has IPv6 addresses on {sorted(set(v6))}: the IPv4 egress rules do not cover them")
         pids = int(docker("exec", container, "cat", "/sys/fs/cgroup/pids.current").stdout.strip())
         step(f"read-only root ok; tasks {pids}/{PIDS_LIMIT}")
         check(pids < PIDS_LIMIT * 0.8, f"{pids} tasks is close to the {PIDS_LIMIT} limit: raise PIDS_LIMIT")
