@@ -607,3 +607,15 @@ Passed: activity-monitor-pid, calculator-hex-colours, textedit-combine-memos, fi
 - `open "Finder"` was looked for in /Applications and failed all five times it was ever sent. An app that is running but not in the usual folders is now brought forward.
 
 Hard tier, counted by `bench/tally.py`: 79 passes in 236 runs, 17 of 33 tasks passed at least once, 17 run. No Skydive baseline has been run.
+
+### Batch 57 (2026-12-21): all 14 twice, and the model server was full
+
+3 of 28 as scored, and **20 of the 28 never got a working model**: this batch does not show whether batch 56 holds. The model is shared. Until about 09:00 the bench was nearly its only user; then four other machines began sending it agent work, with middle request times of 6 to 15 minutes by the hour. From 09:49 no run got further than one reply.
+
+- Of the 8 runs that did have a model, 3 passed: activity-monitor-pid, calculator-hex-colours, and crop-annotate (4 of 4, its third pass). Replies took 7 to 38 s in the middle. The other five: two ended at a high card, three ran out of time. Someone also used the Mac during the memos run.
+- The bench went on asking for two hours, which held the Mac and stood in other people's queue. It now stops after two runs in a row with no answer from the model.
+- Each of those runs also sat for six minutes before saying so. The assistant now says the model is slow after the first try, and gives up after two tries when the model has not answered once in the task. A model that has answered still gets three rounds.
+- `bench/tally.py` names such runs on their own line. They stay in the count as failures: a person would have seen one.
+- **A local model on a shared server is only as fast as the queue.** Batch 56 (9 of 14) and this one differ by who else was using it. An assistant meant to feel instant needs a lane of its own there, or a model on the machine it runs on. The server has another owner; nothing on it was changed.
+
+Hard tier, counted by `bench/tally.py`: 82 passes in 264 runs, 17 of 33 tasks passed at least once, 17 run. 20 of those runs ended because the model server stopped answering; without them, 82 passes in 244. No Skydive baseline has been run.

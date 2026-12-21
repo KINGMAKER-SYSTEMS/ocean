@@ -192,6 +192,28 @@ class Tally(unittest.TestCase):
         self.assertEqual(t["tasks"], {"a": (1, 3, 0, 2), "b": (0, 1, 0, 1), "c": (0, 0, 0, 0)})
         self.assertEqual((t["passes"], t["runs"], t["passed"], t["run"], t["of"], t["void"]), (1, 4, 1, 2, 3, 1))
 
+    def test_runs_the_model_server_never_answered_are_counted_and_named(self):
+        import tally
+        gone = [{"event": "task_done", "ok": False, "summary": "The model is not answering (model timed out)."}]
+        with tempfile.TemporaryDirectory() as d:
+            for run, ok, tl, noted in (("1", True, [], None), ("2", False, gone, None), ("3", False, gone, True),
+                                       ("4", False, [{"event": "task_done", "ok": False, "summary": "Cancelled."}], None)):
+                (Path(d) / run / "runs").mkdir(parents=True)
+                (Path(d) / run / "runs" / ("%s.json" % run)).write_text(json.dumps({"timeline": tl}))
+                row = {"run_id": run, "task": "a", "rep": 1, "success": ok}
+                if noted is not None:
+                    row["no_model"] = noted
+                (Path(d) / run / "results.jsonl").write_text(json.dumps(row) + "\n")
+            t = tally.tally(tally.rows(d), ["a"])
+        self.assertEqual((t["passes"], t["runs"], t["no_model"]), (1, 4, 2))
+
+    def test_a_batch_stops_after_two_runs_with_no_model(self):
+        import run
+        gone, ok = {"no_model": True}, {"no_model": False}
+        self.assertTrue(run.model_gone([ok, gone, gone]))
+        for rows in ([], [gone], [gone, ok], [gone, ok, gone], [ok, ok]):
+            self.assertFalse(run.model_gone(rows), rows)
+
 
 # ---------------------------------------------------------------- every task: good passes, bad fails
 

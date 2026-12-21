@@ -32,6 +32,7 @@ import fixtures  # noqa: E402
 import metrics  # noqa: E402
 import realapps  # noqa: E402
 import report  # noqa: E402
+import tally  # noqa: E402
 from adapters import ExternalAdapter, PilotAdapter, Prompter, ScriptedOperator, TtyOperator  # noqa: E402
 from server import BenchServer  # noqa: E402
 from signals import DeskdObserver, KitObserver, Timeline  # noqa: E402
@@ -415,6 +416,7 @@ def run_one(a, task, rep, session, out_dir, tl, adapter, server_url, host, posit
     (out_dir / "runs" / f"{rid}.json").write_text(json.dumps(rec, default=str))
     row = {k: rec[k] for k in ("run_id", "task", "suite", "category", "rep", "adapter", "label", "status", "ended_by", "notes")}
     row["void"] = status in ("void", "skip")
+    row["no_model"] = tally.no_model(rec["timeline"])
     row.update(rec["metrics"])
     row["checkpoints"] = [{"name": c["name"], "ok": c["ok"]} for c in cps]
     return row, status
@@ -425,6 +427,13 @@ def run_one(a, task, rep, session, out_dir, tl, adapter, server_url, host, posit
 # The hard tier (bench/tasks/hard.json, HARD.md): its checkers, setups and
 # task list join the harness here, so `--tasks <hard id>` and `--suite hard` work.
 hard_checks.install(sys.modules[__name__])
+
+
+def model_gone(rows):
+    """Whether the last two runs both ended with no answer from the model server. A batch once went on for
+    two hours after it stopped answering: 20 runs that tested nothing, held the Mac, and stood in the queue
+    of the people using the server."""
+    return len(rows) > 1 and all(r.get("no_model") for r in rows[-2:])
 
 
 def main(argv=None):
@@ -554,6 +563,10 @@ def main(argv=None):
                 print(f"  {t['id']} r{rep}: {'PASS' if row['success'] else 'fail'} ({row['checkpoints_passed']}/{row['checkpoints_total']})"
                       + (f" [{status}]" if status != "ok" else ""), flush=True)
                 if status == "quit":
+                    quit_all = True
+                    break
+                if model_gone(rows):
+                    print("The model did not answer in two runs in a row: the rest of the batch was not run.", flush=True)
                     quit_all = True
                     break
             if quit_all:

@@ -443,10 +443,12 @@ class LoopTests(unittest.TestCase):
 
         # now the model never answers in time: error event, task fails, session lives
         h.model.rule = lambda body, idx, srv: {"delay": 2.0, "chunks": reply({"actions": [{"do": "done"}]})}
-        n0 = len(h.events)
+        n0, m0 = len(h.events), len(h.model.requests)
         r = h.pilot.say("anything again")
         done = h.wait_done(r["task_id"], timeout=20)
         self.assertFalse(done["ok"])
+        self.assertLessEqual(len(h.model.requests) - m0, 2)      # live it kept the person waiting for six
+        self.assertTrue(any(e["event"] == "caption" and "slow to answer" in e["text"] for e in h.events[n0:]))
         self.assertTrue(any(e["event"] == "error" and "timed out" in e["message"] for e in h.events[n0:]))
         self.assertIn("timed out", h.pilot.status()["last_error"]["message"])
         h.model.rule = lambda body, idx, srv: reply({"actions": [{"do": "done", "summary": "back"}]})

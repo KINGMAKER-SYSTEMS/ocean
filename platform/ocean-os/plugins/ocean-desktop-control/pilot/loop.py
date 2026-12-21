@@ -293,6 +293,7 @@ class Task(object):
         self.drag_check = None     # type: Optional[Dict[str, Any]]  rows a drag and drop should have moved
         self.win_check = None      # (title, frame) of the window in front before a drag, to tell if the drag moved it
         self.model_failures = 0
+        self.model_answered = False  # the model has replied at least once in this task
         self.refusals = 0
         self.waiting_answer = False
         self.plan = None
@@ -1054,7 +1055,9 @@ class Pilot(object):
                 task.notes.append("You have sent the same commands %d times in a row and they ran every time. "
                                   "Sending them again changes nothing. Send the NEXT step toward the goal "
                                   "(the change itself, then save), or done, or ask." % times)
-            if task.model_failures >= 3:
+            # Live, on a server busy with other people's work, 20 tasks each sat for six minutes and
+            # then said this. A model that has not answered once is not worth more than two tries.
+            if task.model_failures >= (3 if task.model_answered else 1):
                 self._finish(task, False, "The model is not answering (%s)." %
                              ((self.last_error or {}).get("message") or "timeout"), "failed")
                 return
@@ -1434,6 +1437,7 @@ class Pilot(object):
             except ModelTimeout as e:
                 if executed == 0 and not retried and self.epoch == epoch_box[0]:
                     retried = True
+                    self._caption("The model is slow to answer. Still trying.", "status", 8000)
                     self.journal.write(task.id, "model_call", {**call.stats(), "error": "timeout: %s" % e,
                                                                "retry": True})
                     if think:
@@ -1465,6 +1469,7 @@ class Pilot(object):
             self._call = None
         if (raw_seen or top_obj is not None) and not instant:
             task.model_failures = 0
+            task.model_answered = True
             self.journal.write(task.id, "model_reply", {
                 **call.stats(), "say": say, "actions": len(raw_seen),
                 "cmds": [json.dumps({k: v for k, v in r.items() if k != "text"}, sort_keys=True)[:160]
