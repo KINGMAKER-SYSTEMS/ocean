@@ -1,5 +1,15 @@
 # ocean-daemon — HTTP Daemon
 
+## Voice STT upstream core (#1783)
+
+`voice_speech.rs` owns typed, sanitized STT provider errors, provider/local-kind
+selection, duration-scaled request timeouts, multipart builders, and the
+injectable-URL `transcribe`/shared `stt_post` path. `POST /v1/voice/stt`
+supplies `XAI_STT_URL` for xAI and falls back to OpenAI (`transcribe_openai`)
+via `resolve_openai_realtime_api_key()`. Verify with
+`cargo test --locked -p ocean-daemon --bin ocean-daemon voice_speech`.
+
+
 ## Purpose
 
 This crate owns the long-running Ocean HTTP service on `:4780`, including API routes, SSE event streaming, daemon runtime authority, and client-facing turn orchestration.
@@ -543,6 +553,32 @@ target.
   The route carries a route-specific `DefaultBodyLimit` of
   `voice_speech::MAX_STT_AUDIO_BYTES` (12 MiB) so a 5-minute 16 kHz mono WAV
   (~9.6 MB) is accepted; larger bodies return `413 Payload Too Large`.
+- `src/voice_speech.rs` classifies STT request, transport, HTTP status and
+  malformed-success errors. Only transport/timeout failures and 5xx warrant
+  fallback. Deferred request-builder failures stay local request errors;
+  successful JSON must be valid UTF-8. HTTP errors are classified directly from
+  the status without reading or forwarding raw provider bodies, and
+  `sanitize_upstream_error` strips credentials, links, headers, and opaque
+  tokens from local transport/parse details before Unicode-safe truncation.
+  Its OpenAI multipart client (`transcribe_openai`) uses `whisper-1`, English
+  and JSON with format-specific MIME metadata.
+- `POST /v1/voice/stt` is xAI-first with an OpenAI (`whisper-1`) fallback via
+  `voice_speech::transcribe_with_fallback`, bounded auth-file credential lookups
+  (`startup::resolve_*_stt_key_bounded`), and a shared 95s/55s timeout deadline.
+  xAI (`transcribe`) is tried when `XAI_API_KEY` / auth.json `xai` resolves;
+  OpenAI is used when xAI has no key or fails with a transport/timeout error or
+  5xx. Other xAI errors (4xx, request, malformed) return 502 prefixed `xAI: `
+  without calling OpenAI. The OpenAI key comes only from
+  `ocean_providers::resolve_openai_realtime_api_key` (dedicated voice credential);
+  the route must never read the agent `openai` provider block. Responses: `200
+  {"text"}`, `503` naming both credential sources when neither key exists (checked
+  before the empty-body `400`), `502 {"error"}` on failure (`xAI: ...`,
+  `OpenAI: ...`, or `xAI: ...; OpenAI: ...` when both ran). The answering provider
+  is logged as `tracing::info!(provider = "xai"|"openai", "voice stt answered")`;
+  fallback and failures log at `warn`. `startup::stt_readiness` and `/health`
+  `stt` recognize both xAI (`xai-batch`/`xai`) and OpenAI Realtime
+  (`openai-batch`/`openai`) while keeping Deepgram-only not ready. Verify with
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon voice` and `stt_readiness`.
 - `POST /v1/voice/realtime/client-secret` resolves only the dedicated Realtime
   voice credential (`OCEAN_OPENAI_REALTIME_API_KEY`,
   `OPENAI_REALTIME_API_KEY`, or auth-file `openai-realtime.api_key`). It must
@@ -1351,6 +1387,14 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
 
 ## Child devlog Index
 
+- `tests/voice_speech/openai_client.rs` — OpenAI STT multipart, loopback HTTP
+  and structured failure classification fixtures, including credential redaction,
+  deferred builder failures and invalid UTF-8 → `src/voice_speech.rs`.
+- `tests/voice_speech/stt_fallback.rs` — `POST /v1/voice/stt` handler-level
+  fallback order fixtures (xAI first, OpenAI fallback on missing xAI key / 5xx /
+  transport error, no fallback on 4xx, 503 naming both missing credentials,
+  provider logging) → `src/main.rs`.
+
 - [Call HTTP adapters](../../docs/specs/2026-12-15-ocean-daemon-calls-extraction-manifest.md) and
   [call sessions](../../docs/specs/2026-12-15-ocean-daemon-call-session-extraction-manifest.md) → `src/calls.rs`.
 - [LiveKit room token extraction](../../docs/specs/2026-12-15-ocean-daemon-livekit-room-token-extraction-manifest.md) → `src/calls.rs` with parent filters `token_handler_`, `call_room`, `publish_` and `router_contract_`.
@@ -1403,6 +1447,10 @@ Verify with `cargo test --locked -p ocean-daemon room_tools::tests::outbound_url
 
 Issue #1238 adds direct, network-free tests for `bounded_text`, `url_ip_host`,
 and `is_loopback_host`. Verify with `cargo test -p ocean-daemon room_tools`.
+
+Issue #1986 directly tests `RoomTurnBinding::require_grant` for granted and
+ungranted capabilities and cancellation overriding a grant. Verify with
+`cargo test -p ocean-daemon room_tools::`.
 
 Issue #692: outbound Room tool fixtures must persist the Human owner, bootstrap
 the package-derived Agent and its attribution, then authorize the explicit
