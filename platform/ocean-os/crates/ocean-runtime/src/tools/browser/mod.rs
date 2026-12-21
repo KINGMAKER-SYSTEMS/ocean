@@ -30,6 +30,8 @@ pub mod perceive;
 pub mod tabs;
 
 #[cfg(feature = "legacy-chromium")]
+use std::collections::HashMap;
+#[cfg(feature = "legacy-chromium")]
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -60,6 +62,41 @@ pub(crate) fn browser_host_unavailable() -> String {
      connected yet. Report browsing as unavailable to the operator instead of \
      retrying in a loop."
         .to_string()
+}
+
+/// How the provider gives each session a browser. Compiled in both build
+/// modes so callers need no `#[cfg]`; without a browser engine it is unused.
+#[derive(Debug, Clone)]
+pub struct BrowserProviderConfig {
+    /// Open a visible window. Off by default: browsers run headless and never
+    /// steal focus unless the operator opts in.
+    pub headful: bool,
+    /// Profile to copy into each session's private profile.
+    pub seed_profile: Option<PathBuf>,
+    /// How many sessions may hold a browser at once (`browser_busy` beyond).
+    pub max_sessions: usize,
+    /// Close a session's browser after this many seconds without a tool call.
+    pub idle_secs: u64,
+    /// Where private profiles are created (`None` = the system temp dir).
+    pub temp_root: Option<PathBuf>,
+    /// Unpacked extension to preload. Only forwarded when `headful` is true.
+    pub extension_dir: Option<PathBuf>,
+    /// Explicit Chrome binary (`None` = auto-detect).
+    pub chrome_executable: Option<PathBuf>,
+}
+
+impl Default for BrowserProviderConfig {
+    fn default() -> Self {
+        Self {
+            headful: false,
+            seed_profile: None,
+            max_sessions: 4,
+            idle_secs: 900,
+            temp_root: None,
+            extension_dir: None,
+            chrome_executable: None,
+        }
+    }
 }
 
 #[cfg(feature = "legacy-chromium")]
@@ -169,48 +206,303 @@ where
     Ok(handle)
 }
 
-/// A lazily-launched, shared Chrome handle. Tools hold this and call
+/// What the per-session pool needs from a browser handle. Production uses
+/// `ocean_browser::BrowserHandle`; tests use deterministic fakes.
+#[cfg(feature = "legacy-chromium")]
+#[async_trait]
+trait PoolHandle: Send + Sync + 'static {
+    async fn is_alive(&self) -> bool;
+    /// End the browser: kill its process and delete its private profile.
+    async fn close(&self);
+    fn profile_dir(&self) -> Option<PathBuf>;
+}
+
+#[cfg(feature = "legacy-chromium")]
+#[async_trait]
+impl PoolHandle for BrowserHandle {
+    async fn is_alive(&self) -> bool {
+        BrowserHandle::is_alive(self).await
+    }
+    async fn close(&self) {
+        BrowserHandle::close(self).await
+    }
+    fn profile_dir(&self) -> Option<PathBuf> {
+        BrowserHandle::profile_dir(self)
+    }
+}
+
+/// One session's browser: its single-flight launch state and when a tool last
+/// used it.
+#[cfg(feature = "legacy-chromium")]
+struct SessionSlot<H> {
+    flight: Mutex<BrowserSlot<H>>,
+    last_used: std::sync::Mutex<Instant>,
+}
+
+#[cfg(feature = "legacy-chromium")]
+impl<H> SessionSlot<H> {
+    fn new() -> Self {
+        Self {
+            flight: Mutex::new(BrowserSlot::default()),
+            last_used: std::sync::Mutex::new(Instant::now()),
+        }
+    }
+
+    fn touch(&self) {
+        *self.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    fn last_used(&self) -> Instant {
+        *self.last_used.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Take the browser out of this slot and end it.
+    async fn close(&self)
+    where
+        H: PoolHandle,
+    {
+        let handle = {
+            let mut flight = self.flight.lock().await;
+            flight.validated_at = None;
+            flight.handle.take()
+        };
+        if let Some(handle) = handle {
+            handle.close().await;
+        }
+    }
+}
+
+/// Browsers keyed by Ocean session id: each session drives its own browser and
+/// never sees another session's tabs or cookies. Capacity is capped
+/// (`browser_busy`), and a browser unused for `idle` is closed.
+#[cfg(feature = "legacy-chromium")]
+struct BrowserPool<H> {
+    max_sessions: usize,
+    idle: Duration,
+    deadlines: BrowserDeadlines,
+    slots: std::sync::Mutex<HashMap<String, Arc<SessionSlot<H>>>>,
+}
+
+/// Frees a session's slot again when its first launch failed, timed out or was
+/// cancelled, so a browser that never started does not hold capacity.
+#[cfg(feature = "legacy-chromium")]
+struct VacateEmptySlot<'a, H> {
+    pool: &'a BrowserPool<H>,
+    session_id: &'a str,
+    slot: &'a Arc<SessionSlot<H>>,
+}
+
+#[cfg(feature = "legacy-chromium")]
+impl<H> Drop for VacateEmptySlot<'_, H> {
+    fn drop(&mut self) {
+        let mut slots = self.pool.slots();
+        let ours = slots
+            .get(self.session_id)
+            .is_some_and(|current| Arc::ptr_eq(current, self.slot));
+        // Two references = the map and this caller: no peer is waiting on it.
+        if ours
+            && Arc::strong_count(self.slot) <= 2
+            && self
+                .slot
+                .flight
+                .try_lock()
+                .is_ok_and(|flight| flight.handle.is_none())
+        {
+            slots.remove(self.session_id);
+        }
+    }
+}
+
+#[cfg(feature = "legacy-chromium")]
+impl<H> BrowserPool<H> {
+    fn slots(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<SessionSlot<H>>>> {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+#[cfg(feature = "legacy-chromium")]
+impl<H: PoolHandle> BrowserPool<H> {
+    fn new(max_sessions: usize, idle: Duration, deadlines: BrowserDeadlines) -> Self {
+        Self {
+            max_sessions,
+            idle,
+            deadlines,
+            slots: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Get this session's browser, launching it on first use. Concurrent calls
+    /// in one session share a single bounded launch; different sessions launch
+    /// independently.
+    async fn acquire<Launch, LaunchFuture>(
+        &self,
+        session_id: &str,
+        launch: Launch,
+    ) -> Result<Arc<H>, String>
+    where
+        Launch: FnOnce() -> LaunchFuture + Send,
+        LaunchFuture: Future<Output = Result<H, String>> + Send,
+    {
+        self.reap_idle().await;
+        let slot = {
+            let mut slots = self.slots();
+            match slots.get(session_id) {
+                Some(slot) => slot.clone(),
+                None => {
+                    if slots.len() >= self.max_sessions {
+                        return Err(format!(
+                            "browser_busy: maximum concurrent browser sessions ({}) reached. \
+                             Wait for another session to finish browsing, then retry.",
+                            self.max_sessions
+                        ));
+                    }
+                    let slot = Arc::new(SessionSlot::new());
+                    slots.insert(session_id.to_string(), slot.clone());
+                    slot
+                }
+            }
+        };
+        slot.touch();
+        let _vacate = VacateEmptySlot {
+            pool: self,
+            session_id,
+            slot: &slot,
+        };
+        get_or_launch_with(
+            &slot.flight,
+            self.deadlines,
+            |handle| async move { handle.is_alive().await },
+            launch,
+        )
+        .await
+    }
+
+    /// Close one session's browser and free its slot.
+    async fn close_session(&self, session_id: &str) -> bool {
+        let slot = self.slots().remove(session_id);
+        match slot {
+            Some(slot) => {
+                slot.close().await;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Close every browser no tool has used for `idle`. A slot another caller
+    /// is acquiring right now is never reaped.
+    async fn reap_idle(&self) -> usize {
+        let now = Instant::now();
+        let idle: Vec<Arc<SessionSlot<H>>> = {
+            let mut slots = self.slots();
+            let expired: Vec<String> = slots
+                .iter()
+                .filter(|(_, slot)| {
+                    Arc::strong_count(slot) == 1
+                        && now.saturating_duration_since(slot.last_used()) >= self.idle
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            expired.iter().filter_map(|id| slots.remove(id)).collect()
+        };
+        for slot in &idle {
+            slot.close().await;
+        }
+        idle.len()
+    }
+
+    async fn shutdown_all(&self) {
+        let all: Vec<Arc<SessionSlot<H>>> = self.slots().drain().map(|(_, slot)| slot).collect();
+        for slot in all {
+            slot.close().await;
+        }
+    }
+
+    async fn session_profile_dir(&self, session_id: &str) -> Option<PathBuf> {
+        let slot = self.slots().get(session_id).cloned()?;
+        let flight = slot.flight.lock().await;
+        flight.handle.as_ref()?.profile_dir()
+    }
+
+    /// The most recently used session that has a live profile directory.
+    async fn active_session(&self) -> Option<(String, PathBuf)> {
+        let mut recent: Vec<(String, Arc<SessionSlot<H>>)> = self
+            .slots()
+            .iter()
+            .map(|(id, slot)| (id.clone(), slot.clone()))
+            .collect();
+        recent.sort_by_key(|(_, slot)| std::cmp::Reverse(slot.last_used()));
+        for (id, slot) in recent {
+            let profile = slot
+                .flight
+                .lock()
+                .await
+                .handle
+                .as_ref()
+                .and_then(|handle| handle.profile_dir());
+            if let Some(profile) = profile {
+                return Some((id, profile));
+            }
+        }
+        None
+    }
+}
+
+/// State one provider shares with every tool it hands out.
+#[cfg(feature = "legacy-chromium")]
+struct ProviderInner {
+    cfg: BrowserProviderConfig,
+    pool: BrowserPool<BrowserHandle>,
+}
+
+/// One session's lazily-launched browser. Tools hold this and call
 /// `.get().await` only when they actually run — so merely LISTING the browser
 /// tools (which happens on every turn) never launches Chrome. Chrome boots on
-/// the first real browser action, and is reused after.
+/// the session's first real browser action and is reused by that session only.
 #[cfg(feature = "legacy-chromium")]
 #[derive(Clone)]
 pub struct LazyBrowser {
-    cfg: Arc<LaunchConfig>,
-    handle: Arc<Mutex<BrowserSlot<BrowserHandle>>>,
+    inner: Arc<ProviderInner>,
+    session_id: String,
 }
 
 #[cfg(feature = "legacy-chromium")]
 impl LazyBrowser {
-    pub fn new(cfg: LaunchConfig) -> Self {
-        Self {
-            cfg: Arc::new(cfg),
-            handle: Arc::new(Mutex::new(BrowserSlot::default())),
-        }
-    }
-
-    /// Get-or-launch the shared browser. Called from inside a tool's execute().
-    /// If the cached handle's browser process/websocket is dead we drop it and
-    /// re-launch — this is the fix for "CDP receiver is gone" / stale handles
-    /// persisting across turns.
+    /// Get-or-launch this session's browser. Called from inside a tool's
+    /// execute(). A dead cached handle is dropped and re-launched; when every
+    /// slot is taken by other sessions the call fails with `browser_busy:`.
     pub async fn get(&self) -> Result<Arc<BrowserHandle>, String> {
-        let cfg = self.cfg.clone();
-        get_or_launch_with(
-            &self.handle,
-            BROWSER_DEADLINES,
-            |handle| async move { handle.is_alive().await },
-            move || async move {
-                BrowserHandle::launch((*cfg).clone())
-                    .await
-                    .map_err(|error| format!("could not start browser: {error}"))
-            },
-        )
-        .await
+        let cfg = self.inner.cfg.clone();
+        self.inner
+            .pool
+            .acquire(
+                &self.session_id,
+                move || async move { launch_local(&cfg).await },
+            )
+            .await
     }
 }
 
-/// Shared dependency injected into every browser tool. Holds a LAZY browser —
-/// listing tools never launches Chrome; the first tool that runs does.
+/// Launch a fresh Chrome on a private per-session profile.
+#[cfg(feature = "legacy-chromium")]
+async fn launch_local(cfg: &BrowserProviderConfig) -> Result<BrowserHandle, String> {
+    let launch = LaunchConfig {
+        // Replaced by the private per-session directory.
+        profile_dir: PathBuf::new(),
+        profile_directory: None,
+        extension_dir: cfg.extension_dir.clone().filter(|_| cfg.headful),
+        chrome_executable: cfg.chrome_executable.clone(),
+        headless: !cfg.headful,
+        port: 0,
+    };
+    BrowserHandle::launch_isolated(launch, cfg.temp_root.clone(), cfg.seed_profile.clone())
+        .await
+        .map_err(|error| format!("could not start browser: {error}"))
+}
+
+/// Dependency injected into every browser tool of one session. Holds a LAZY
+/// browser — listing tools never launches Chrome; the first tool that runs
+/// in the session does.
 #[cfg(feature = "legacy-chromium")]
 #[derive(Clone)]
 pub struct BrowserToolCtx {
@@ -262,13 +554,13 @@ pub fn browser_tools(ctx: BrowserToolCtx) -> Vec<Arc<dyn AgentTool>> {
 }
 
 /// Capability provider that advertises the browser tools WITHOUT launching
-/// Chrome. The tools share one [`LazyBrowser`]; Chrome boots on the first
-/// actual browser action and is reused afterward. Listing tools (which happens
-/// on every single turn) is therefore free — a "what's 2+2" turn never starts
-/// a browser.
+/// Chrome. Every Ocean session gets its own browser: tools are bound to the
+/// session id and Chrome boots on that session's first actual browser action.
+/// Listing tools (which happens on every single turn) is therefore free — a
+/// "what's 2+2" turn never starts a browser.
 #[cfg(feature = "legacy-chromium")]
 pub struct BrowserProvider {
-    lazy: LazyBrowser,
+    inner: Arc<ProviderInner>,
 }
 
 /// Stub provider for builds without a browser engine: advertises the SAME 19
@@ -278,43 +570,96 @@ pub struct BrowserProvider {
 #[cfg(not(feature = "legacy-chromium"))]
 pub struct BrowserProvider;
 
-#[cfg(feature = "legacy-chromium")]
-impl BrowserProvider {
-    /// Build a provider. `profile_dir` is Chrome's user-data dir;
-    /// `profile_directory` is the sub-profile (e.g. "Default"); `extension_dir`
-    /// (if it exists) preloads the Ocean cockpit extension; `chrome_executable`
-    /// should point at Chrome for Testing so the extension auto-loads.
-    pub fn new(
-        profile_dir: PathBuf,
-        profile_directory: Option<String>,
-        extension_dir: Option<PathBuf>,
-        chrome_executable: Option<PathBuf>,
-    ) -> Self {
-        Self {
-            lazy: LazyBrowser::new(LaunchConfig {
-                profile_dir,
-                profile_directory,
-                extension_dir,
-                chrome_executable,
-                headless: false,
-                port: 0,
-            }),
-        }
+impl std::fmt::Debug for BrowserProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrowserProvider").finish_non_exhaustive()
     }
 }
 
-#[cfg(not(feature = "legacy-chromium"))]
 impl BrowserProvider {
-    /// Same signature as the Chromium provider so capability assembly
-    /// (`ocean-agent`) is engine-agnostic and compiles unchanged in both
-    /// modes. Every argument is ignored in this build mode.
+    /// Legacy constructor kept so capability assembly compiles in both build
+    /// modes. The shared profile arguments are ignored: every session now gets
+    /// a private profile and browsers are headless unless
+    /// [`BrowserProviderConfig::headful`] is set through [`Self::with_config`].
     pub fn new(
         _profile_dir: PathBuf,
         _profile_directory: Option<String>,
-        _extension_dir: Option<PathBuf>,
-        _chrome_executable: Option<PathBuf>,
+        extension_dir: Option<PathBuf>,
+        chrome_executable: Option<PathBuf>,
     ) -> Self {
+        Self::with_config(BrowserProviderConfig {
+            extension_dir,
+            chrome_executable,
+            ..BrowserProviderConfig::default()
+        })
+    }
+}
+
+#[cfg(feature = "legacy-chromium")]
+impl BrowserProvider {
+    pub fn with_config(cfg: BrowserProviderConfig) -> Self {
+        let pool = BrowserPool::new(
+            cfg.max_sessions,
+            Duration::from_secs(cfg.idle_secs),
+            BROWSER_DEADLINES,
+        );
+        Self {
+            inner: Arc::new(ProviderInner { cfg, pool }),
+        }
+    }
+
+    /// Close one session's browser (killing Chrome and deleting its private
+    /// profile) and free its slot. False when the session had none.
+    pub async fn close_session(&self, session_id: &str) -> bool {
+        self.inner.pool.close_session(session_id).await
+    }
+
+    /// Close every browser idle longer than `idle_secs`; returns how many.
+    pub async fn reap_idle(&self) -> usize {
+        self.inner.pool.reap_idle().await
+    }
+
+    /// Close every session's browser and delete every private profile.
+    pub async fn shutdown_all(&self) {
+        self.inner.pool.shutdown_all().await
+    }
+
+    /// The live private profile directory of `session_id`'s browser.
+    pub async fn session_profile_dir(&self, session_id: &str) -> Option<PathBuf> {
+        self.inner.pool.session_profile_dir(session_id).await
+    }
+
+    /// The most recently used session with a live browser, as
+    /// `(session_id, profile_dir)`.
+    pub async fn active_session(&self) -> Option<(String, PathBuf)> {
+        self.inner.pool.active_session().await
+    }
+}
+
+/// With no browser engine there is nothing to close or look up; the methods
+/// exist so downstream crates need no `#[cfg]`.
+#[cfg(not(feature = "legacy-chromium"))]
+impl BrowserProvider {
+    pub fn with_config(_cfg: BrowserProviderConfig) -> Self {
         Self
+    }
+
+    pub async fn close_session(&self, _session_id: &str) -> bool {
+        false
+    }
+
+    pub async fn reap_idle(&self) -> usize {
+        0
+    }
+
+    pub async fn shutdown_all(&self) {}
+
+    pub async fn session_profile_dir(&self, _session_id: &str) -> Option<PathBuf> {
+        None
+    }
+
+    pub async fn active_session(&self) -> Option<(String, PathBuf)> {
+        None
     }
 }
 
@@ -325,10 +670,18 @@ impl CapabilityProvider for BrowserProvider {
         "browser"
     }
 
-    async fn tools(&self, _ctx: &SessionContext) -> Vec<SharedTool> {
-        // No launch here — just hand the tools a clone of the lazy browser.
+    async fn tools(&self, ctx: &SessionContext) -> Vec<SharedTool> {
+        // No launch here — just bind the tools to this session's lazy browser.
+        // A turn without a session id gets a browser of its own.
+        let session_id = ctx
+            .session_id
+            .clone()
+            .unwrap_or_else(|| format!("ephemeral-{}", uuid::Uuid::new_v4()));
         browser_tools(BrowserToolCtx {
-            lazy: self.lazy.clone(),
+            lazy: LazyBrowser {
+                inner: self.inner.clone(),
+                session_id,
+            },
         })
     }
 
@@ -745,6 +1098,308 @@ mod tests {
         .expect("mutex and cache remain retryable after cancellation");
         assert_eq!(retry.id, 9);
         assert_eq!(counters.attempts.load(Ordering::SeqCst), 2);
+    }
+}
+
+/// Per-session pool behaviour, proven with fake handles (no Chrome).
+#[cfg(all(test, feature = "legacy-chromium"))]
+mod pool_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PoolFake {
+        id: usize,
+        closes: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl PoolHandle for PoolFake {
+        async fn is_alive(&self) -> bool {
+            true
+        }
+        async fn close(&self) {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+        }
+        fn profile_dir(&self) -> Option<PathBuf> {
+            Some(PathBuf::from(format!("profile-{}", self.id)))
+        }
+    }
+
+    struct Harness {
+        pool: BrowserPool<PoolFake>,
+        launches: Arc<AtomicUsize>,
+        closes: Arc<AtomicUsize>,
+    }
+
+    impl Harness {
+        fn new(max_sessions: usize) -> Self {
+            Self {
+                pool: BrowserPool::new(
+                    max_sessions,
+                    Duration::from_secs(900),
+                    BrowserDeadlines {
+                        single_flight: Duration::from_secs(1),
+                        liveness: Duration::from_millis(100),
+                        launch: Duration::from_millis(250),
+                    },
+                ),
+                launches: Arc::new(AtomicUsize::new(0)),
+                closes: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+
+        async fn get(&self, session: &str) -> Result<Arc<PoolFake>, String> {
+            let launches = self.launches.clone();
+            let closes = self.closes.clone();
+            self.pool
+                .acquire(session, move || async move {
+                    let id = launches.fetch_add(1, Ordering::SeqCst) + 1;
+                    Ok(PoolFake { id, closes })
+                })
+                .await
+        }
+
+        fn sessions(&self) -> usize {
+            self.pool.slots().len()
+        }
+    }
+
+    #[tokio::test]
+    async fn sessions_are_isolated_and_a_session_reuses_its_browser() {
+        let h = Harness::new(4);
+        let a1 = h.get("session-a").await.unwrap();
+        let b1 = h.get("session-b").await.unwrap();
+        let a2 = h.get("session-a").await.unwrap();
+
+        assert!(Arc::ptr_eq(&a1, &a2), "one session keeps one browser");
+        assert!(!Arc::ptr_eq(&a1, &b1), "sessions never share a browser");
+        assert_eq!(h.launches.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            h.pool.session_profile_dir("session-b").await,
+            Some(PathBuf::from("profile-2"))
+        );
+        assert_eq!(h.pool.session_profile_dir("unknown").await, None);
+        assert_eq!(
+            h.pool.active_session().await,
+            Some(("session-a".to_string(), PathBuf::from("profile-1")))
+        );
+    }
+
+    #[tokio::test]
+    async fn full_pool_answers_browser_busy_until_a_session_closes() {
+        let h = Harness::new(2);
+        h.get("a").await.unwrap();
+        h.get("b").await.unwrap();
+
+        let busy = h.get("c").await.err().expect("third session is refused");
+        assert!(
+            busy.starts_with("browser_busy: maximum concurrent browser sessions (2) reached"),
+            "{busy}"
+        );
+        assert_eq!(h.launches.load(Ordering::SeqCst), 2, "no launch when busy");
+        h.get("a").await.expect("a session already in still works");
+
+        assert!(h.pool.close_session("a").await);
+        assert!(!h.pool.close_session("a").await, "already closed");
+        assert_eq!(h.closes.load(Ordering::SeqCst), 1);
+        h.get("c").await.expect("closing a session frees capacity");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_sessions_are_reaped_and_free_capacity() {
+        let h = Harness::new(1);
+        h.get("old").await.unwrap();
+        tokio::time::advance(Duration::from_secs(899)).await;
+        assert_eq!(h.pool.reap_idle().await, 0, "not idle long enough yet");
+        assert!(h
+            .get("new")
+            .await
+            .err()
+            .unwrap()
+            .starts_with("browser_busy:"));
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        // The next session's first call reaps before it checks capacity.
+        h.get("new").await.expect("idle session was reaped");
+        assert_eq!(h.closes.load(Ordering::SeqCst), 1);
+        assert_eq!(h.sessions(), 1);
+
+        tokio::time::advance(Duration::from_secs(900)).await;
+        assert_eq!(h.pool.reap_idle().await, 1);
+        assert_eq!(h.closes.load(Ordering::SeqCst), 2);
+        assert_eq!(h.sessions(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tool_call_keeps_its_session_from_idling_out() {
+        let h = Harness::new(2);
+        h.get("busy").await.unwrap();
+        tokio::time::advance(Duration::from_secs(600)).await;
+        h.get("busy").await.unwrap();
+        tokio::time::advance(Duration::from_secs(600)).await;
+        assert_eq!(h.pool.reap_idle().await, 0);
+        assert_eq!(h.launches.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn shutdown_closes_every_browser_and_clears_the_pool() {
+        let h = Harness::new(4);
+        h.get("a").await.unwrap();
+        h.get("b").await.unwrap();
+        h.get("c").await.unwrap();
+        h.pool.shutdown_all().await;
+        assert_eq!(h.closes.load(Ordering::SeqCst), 3);
+        assert_eq!(h.sessions(), 0);
+        assert_eq!(h.pool.active_session().await, None);
+    }
+
+    #[tokio::test]
+    async fn failed_or_timed_out_first_launch_frees_the_slot() {
+        let h = Harness::new(1);
+        let failed = h
+            .pool
+            .acquire("a", || async {
+                Err::<PoolFake, _>("no chrome".to_string())
+            })
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(failed, "no chrome");
+        assert_eq!(h.sessions(), 0, "a failed launch holds no capacity");
+
+        let stalled = h
+            .pool
+            .acquire("a", || async {
+                std::future::pending::<()>().await;
+                Err::<PoolFake, _>(String::new())
+            })
+            .await
+            .err()
+            .unwrap();
+        assert!(stalled.contains("launch timed out"), "{stalled}");
+        assert_eq!(h.sessions(), 0, "a timed-out launch holds no capacity");
+        h.get("b")
+            .await
+            .expect("capacity is free for another session");
+    }
+
+    #[tokio::test]
+    async fn cancelled_first_launch_frees_the_slot() {
+        let h = Arc::new(Harness::new(1));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let task_h = h.clone();
+        let task = tokio::spawn(async move {
+            task_h
+                .pool
+                .acquire("a", move || async move {
+                    let _ = started_tx.send(());
+                    std::future::pending::<()>().await;
+                    Err::<PoolFake, _>(String::new())
+                })
+                .await
+                .map(|_| ())
+        });
+        started_rx.await.expect("launch started");
+        assert_eq!(h.sessions(), 1);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(h.sessions(), 0, "a cancelled launch holds no capacity");
+        h.get("b")
+            .await
+            .expect("capacity is free for another session");
+    }
+
+    #[tokio::test]
+    async fn concurrent_calls_in_one_session_share_one_launch() {
+        let h = Arc::new(Harness::new(4));
+        let mut calls = Vec::new();
+        for _ in 0..8 {
+            let h = h.clone();
+            calls.push(tokio::spawn(async move {
+                let launches = h.launches.clone();
+                let closes = h.closes.clone();
+                h.pool
+                    .acquire("a", move || async move {
+                        let id = launches.fetch_add(1, Ordering::SeqCst) + 1;
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        Ok(PoolFake { id, closes })
+                    })
+                    .await
+                    .map(|handle| handle.id)
+            }));
+        }
+        for call in calls {
+            assert_eq!(call.await.unwrap().unwrap(), 1);
+        }
+        assert_eq!(h.launches.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn listing_tools_binds_sessions_without_launching() {
+        let provider = BrowserProvider::with_config(BrowserProviderConfig::default());
+        for session in [Some("a"), Some("b"), None] {
+            let ctx = SessionContext {
+                session_id: session.map(str::to_string),
+                ..SessionContext::default()
+            };
+            assert_eq!(provider.tools(&ctx).await.len(), 19);
+        }
+        assert!(provider.inner.pool.slots().is_empty(), "listing is lazy");
+        assert_eq!(provider.active_session().await, None);
+        assert!(!provider.close_session("a").await);
+        assert_eq!(provider.reap_idle().await, 0);
+        provider.shutdown_all().await;
+    }
+}
+
+/// Contract shared by both build modes.
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+
+    #[test]
+    fn provider_config_defaults_are_headless_capped_and_unseeded() {
+        let cfg = BrowserProviderConfig::default();
+        assert!(!cfg.headful);
+        assert_eq!(cfg.max_sessions, 4);
+        assert_eq!(cfg.idle_secs, 900);
+        assert_eq!(cfg.seed_profile, None);
+        assert_eq!(cfg.temp_root, None);
+    }
+
+    #[tokio::test]
+    async fn provider_lists_the_same_19_tool_names_in_every_build() {
+        let provider = BrowserProvider::new(PathBuf::from("unused"), None, None, None);
+        let mut names: Vec<String> = provider
+            .tools(&SessionContext::default())
+            .await
+            .iter()
+            .map(|tool| tool.name().to_string())
+            .collect();
+        names.sort_unstable();
+        let mut expected = vec![
+            "browser_navigate",
+            "browser_read_page",
+            "browser_screenshot",
+            "browser_click",
+            "browser_type",
+            "browser_key",
+            "browser_scroll",
+            "browser_eval_js",
+            "browser_console",
+            "browser_network",
+            "browser_list_tabs",
+            "browser_open_tab",
+            "browser_switch_tab",
+            "browser_close_tab",
+            "browser_capture_network",
+            "browser_captured_requests",
+            "browser_response_body",
+            "browser_enable_downloads",
+            "browser_downloads",
+        ];
+        expected.sort_unstable();
+        assert_eq!(names, expected, "browser tool contract drifted");
     }
 }
 
