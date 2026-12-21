@@ -313,7 +313,7 @@ pub enum BrowserLocalMode {
 /// [browser]
 /// # backend        = "local"   (default) or "remote"
 /// # local_mode     = "shared"  (default) or "per_session" (local only; remote is always per session)
-/// # pool_url       = "http://pool-host:7790"   (required for "remote")
+/// # pool_url       = "http://pool-host:8765"   (required for "remote")
 /// # fallback_local = false     (remote only: use a local browser if the pool fails)
 /// # headful        = false     (per_session only: open a visible window)
 /// # seed_profile   = "/path"   (profile copied into each session's browser)
