@@ -75,7 +75,7 @@ fn turn_guidance() -> Option<Vec<String>> {
 /// disciplined and its neighbour not.
 ///
 /// Pure Rust (no js_sys) so it runs under native `cargo test`.
-fn encode_path_segment(s: &str) -> String {
+pub(crate) fn encode_path_segment(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {
