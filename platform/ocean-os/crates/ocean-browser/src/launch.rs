@@ -1,7 +1,7 @@
 //! Chrome discovery + launch flag assembly. The flag list is pure and unit
 //! tested; the actual spawn is delegated to chromiumoxide.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use chromiumoxide::browser::{Browser, BrowserConfig};
 use futures::StreamExt;
@@ -56,6 +56,28 @@ impl LaunchConfig {
 /// A launched Chrome plus its CDP handler task. Dropping this kills Chrome.
 pub struct LaunchedChrome {
     pub browser: Browser,
+    /// Private per-session profile owned by this Chrome (isolated launches
+    /// only). Declared after `browser` so the process is dropped before its
+    /// profile directory is removed.
+    pub(crate) temp_profile: Option<TempProfileDir>,
+}
+
+impl LaunchedChrome {
+    /// The private profile directory of an isolated launch, while it exists.
+    pub fn profile_dir(&self) -> Option<&Path> {
+        self.temp_profile.as_ref().map(TempProfileDir::path)
+    }
+
+    /// Kill the owned Chrome process (if this handle launched one) and delete
+    /// its private profile. A browser reached through [`connect`] owns no
+    /// process, so only its websocket goes away when the handle drops.
+    pub async fn close(&mut self) {
+        if let Some(Err(error)) = self.browser.kill().await {
+            tracing::warn!(error = %error.kind(), "could not kill browser process");
+        }
+        let _ = self.browser.wait().await;
+        self.temp_profile = None;
+    }
 }
 
 /// Spawn the CDP handler-polling task that keeps a Browser making progress.
@@ -126,7 +148,10 @@ pub async fn launch(cfg: &LaunchConfig) -> Result<LaunchedChrome, BrowserError> 
             Ok((browser, handler)) => {
                 spawn_handler(handler);
                 tracing::info!(%endpoint, "attached to already-running Chrome");
-                return Ok(LaunchedChrome { browser });
+                return Ok(LaunchedChrome {
+                    browser,
+                    temp_profile: None,
+                });
             }
             Err(e) => {
                 tracing::warn!(error = %e, "attach to running Chrome failed; launching fresh");
@@ -179,13 +204,246 @@ async fn launch_fresh(cfg: &LaunchConfig) -> Result<LaunchedChrome, BrowserError
         .await
         .map_err(|e| BrowserError::Launch(e.to_string()))?;
     spawn_handler(handler);
-    Ok(LaunchedChrome { browser })
+    Ok(LaunchedChrome {
+        browser,
+        temp_profile: None,
+    })
+}
+
+/// Launch a brand-new Chrome on a private, freshly created profile directory
+/// (see [`prepare_isolated_profile`]). Never attaches to a running Chrome, so
+/// two sessions can never share tabs or cookies. `cfg.profile_dir` is ignored;
+/// a headless launch never loads an extension. The returned handle owns the
+/// profile: closing or dropping it kills Chrome and removes the directory.
+pub async fn launch_isolated(
+    cfg: &LaunchConfig,
+    temp_root: Option<&Path>,
+    seed_profile: Option<&Path>,
+) -> Result<LaunchedChrome, BrowserError> {
+    let temp_profile = prepare_isolated_profile(temp_root, seed_profile)?;
+    let mut cfg = cfg.clone();
+    cfg.profile_dir = temp_profile.path().to_path_buf();
+    if cfg.headless {
+        cfg.extension_dir = None;
+    }
+    let mut chrome = launch_fresh(&cfg).await?;
+    chrome.temp_profile = Some(temp_profile);
+    Ok(chrome)
+}
+
+/// Connect to a Chrome that is already running somewhere else (for example a
+/// leased browser-pool container) through its DevTools websocket URL. Owns no
+/// process: dropping the handle closes only the websocket.
+pub async fn connect(cdp_ws_url: &str) -> Result<LaunchedChrome, BrowserError> {
+    let (mut browser, handler) = Browser::connect(cdp_ws_url)
+        .await
+        .map_err(|e| BrowserError::Launch(e.to_string()))?;
+    spawn_handler(handler);
+    // Learn the tabs that already exist so the first action drives the tab an
+    // operator is watching instead of opening a second one. Best effort.
+    let _ = browser.fetch_targets().await;
+    Ok(LaunchedChrome {
+        browser,
+        temp_profile: None,
+    })
+}
+
+/// Owns a private session directory and removes it recursively on drop.
+#[derive(Debug)]
+pub struct TempProfileDir {
+    path: PathBuf,
+}
+
+impl TempProfileDir {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempProfileDir {
+    fn drop(&mut self) {
+        // Best effort: a missing directory or a failed removal must not panic.
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Creates a fresh, uniquely named directory under `root` (0700 on Unix).
+/// `create_dir` fails when the name exists, so a pre-existing directory is
+/// never reused; name collisions are retried with a new suffix.
+fn create_session_dir(root: &Path) -> Result<TempProfileDir, BrowserError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let root = root.canonicalize().map_err(|e| {
+        BrowserError::Launch(format!("could not resolve profile root: {}", e.kind()))
+    })?;
+    for _ in 0..16 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = root.join(format!(
+            "ocean-chrome-{}-{nanos:x}-{seq:x}",
+            std::process::id()
+        ));
+        #[cfg(unix)]
+        let create_result = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700).create(&path)
+        };
+        #[cfg(not(unix))]
+        let create_result = std::fs::create_dir(&path);
+
+        match create_result {
+            Ok(()) => {
+                return Ok(TempProfileDir { path });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(BrowserError::Launch(format!(
+                    "could not create profile directory: {}",
+                    e.kind()
+                )))
+            }
+        }
+    }
+    Err(BrowserError::Launch(
+        "could not allocate a unique profile directory".into(),
+    ))
+}
+
+/// Prepares an isolated Chrome profile directory under `temp_root` (or the
+/// system temp dir). Seed validation and copying are not implemented yet: a
+/// `Some` seed is currently ignored and the empty session directory returned.
+pub fn prepare_isolated_profile(
+    temp_root: Option<&Path>,
+    seed_profile: Option<&Path>,
+) -> Result<TempProfileDir, BrowserError> {
+    let root = match temp_root {
+        Some(root) => root.to_path_buf(),
+        None => std::env::temp_dir(),
+    };
+    let dir = create_session_dir(&root)?;
+    // TODO(#2017): validate and copy `seed_profile` into `dir` in the follow-up PRs.
+    let _ = seed_profile;
+    Ok(dir)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
+
+    fn scratch_root(tag: &str) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("ocean-browser-test-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn session_dirs_are_unique_and_under_root() {
+        let root = scratch_root("unique");
+        let a = create_session_dir(&root).unwrap();
+        let b = create_session_dir(&root).unwrap();
+        assert_ne!(a.path(), b.path());
+        let expected_root = root.canonicalize().unwrap();
+        assert!(a.path().starts_with(&expected_root) && a.path().is_dir());
+        assert!(b.path().starts_with(&expected_root) && b.path().is_dir());
+        drop((a, b));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn drop_removes_directory_with_contents() {
+        let root = scratch_root("drop");
+        let dir = create_session_dir(&root).unwrap();
+        let path = dir.path().to_path_buf();
+        std::fs::create_dir(path.join("Default")).unwrap();
+        std::fs::write(path.join("Default").join("Cookies"), b"x").unwrap();
+        drop(dir);
+        assert!(!path.exists());
+        assert!(root.is_dir());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn relative_root_cleanup_runs_in_isolated_process() {
+        let cwd = scratch_root("relative-process");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "launch::tests::relative_root_cleanup_helper",
+                "--nocapture",
+            ])
+            .current_dir(&cwd)
+            .env("OCEAN_RELATIVE_CLEANUP_HELPER", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(!cwd.join("relative-root").exists());
+        std::fs::remove_dir_all(cwd).unwrap();
+    }
+
+    #[test]
+    fn relative_root_cleanup_helper() {
+        if std::env::var_os("OCEAN_RELATIVE_CLEANUP_HELPER").is_none() {
+            return;
+        }
+        let root = Path::new("relative-root");
+        assert!(root.is_relative());
+        std::fs::create_dir(root).unwrap();
+        let dir = create_session_dir(root).unwrap();
+        let path = dir.path().to_path_buf();
+        drop(dir);
+        assert!(!path.exists());
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_isolated_launch_leaves_no_profile_behind() {
+        let root = scratch_root("isolated-fail");
+        let cfg = LaunchConfig {
+            profile_dir: PathBuf::new(),
+            profile_directory: None,
+            extension_dir: None,
+            chrome_executable: Some(root.join("no-such-browser")),
+            headless: true,
+            port: 0,
+        };
+        assert!(launch_isolated(&cfg, Some(&root), None).await.is_err());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_dir_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch_root("perm");
+        let dir = create_session_dir(&root).unwrap();
+        let mode = std::fs::metadata(dir.path()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        drop(dir);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn prepare_isolated_profile_without_seed_returns_empty_dir() {
+        let root = scratch_root("prepare");
+        let dir = prepare_isolated_profile(Some(&root), None).unwrap();
+        let expected_root = root.canonicalize().unwrap();
+        assert!(dir.path().starts_with(&expected_root));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        drop(dir);
+        let default = prepare_isolated_profile(None, None).unwrap();
+        let expected_temp = std::env::temp_dir().canonicalize().unwrap();
+        assert!(default.path().starts_with(expected_temp));
+        drop(default);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[cfg(unix)]
     struct AbortTaskOnDrop<T> {

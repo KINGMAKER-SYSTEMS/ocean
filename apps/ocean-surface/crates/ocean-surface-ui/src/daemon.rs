@@ -75,7 +75,7 @@ fn turn_guidance() -> Option<Vec<String>> {
 /// disciplined and its neighbour not.
 ///
 /// Pure Rust (no js_sys) so it runs under native `cargo test`.
-fn encode_path_segment(s: &str) -> String {
+pub(crate) fn encode_path_segment(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {
@@ -869,6 +869,38 @@ pub enum AgentEvent {
         steer_id: String,
         text: String,
     },
+    /// The turn moved to another model. Status-only: shown on the live turn.
+    ModelRerouted {
+        #[serde(default)]
+        session_id: String,
+        #[serde(default)]
+        turn_id: String,
+        #[serde(default)]
+        requested: String,
+        #[serde(default)]
+        effective: String,
+        #[serde(default)]
+        #[allow(dead_code)]
+        reason: String,
+    },
+    /// The turn moved to another account or plan. Status-only: shown on the live turn.
+    AccountSwitched {
+        #[serde(default)]
+        session_id: String,
+        #[serde(default)]
+        turn_id: String,
+        #[serde(default)]
+        provider: String,
+        #[serde(default)]
+        from: String,
+        #[serde(default)]
+        to: String,
+        #[serde(default)]
+        #[allow(dead_code)]
+        reason: String,
+        #[serde(default)]
+        resets_in_secs: Option<u64>,
+    },
     #[serde(other)]
     Other,
 }
@@ -918,7 +950,25 @@ pub(crate) const AGENT_EVENT_NAMES: &[&str] = &[
     "surface_patch",
     "extension",
     "steering_delivered",
+    "model_rerouted",
+    "account_switched",
 ];
+
+/// Status-line infix for a `model_rerouted` notice. The notice text starts with
+/// the variable requested model, so the clear step matches this fixed infix.
+const REROUTE_STATUS_MARKER: &str = " unavailable — running on ";
+/// Status-line infix for an `account_switched` notice (`{provider}: {from} → {to}`).
+const ACCOUNT_STATUS_MARKER: &str = " → ";
+
+/// Clears a reroute or account notice from the status line. Called on the next
+/// progress, turn start or turn finish so a stale notice never outlives its turn.
+fn clear_notice_status(status: RwSignal<String>) {
+    let stale = status
+        .with_untracked(|s| s.contains(REROUTE_STATUS_MARKER) || s.contains(ACCOUNT_STATUS_MARKER));
+    if stale {
+        status.set("connected".into());
+    }
+}
 
 impl AgentEvent {
     /// The session this event belongs to, if it carries one. Used to drop
@@ -939,7 +989,9 @@ impl AgentEvent {
             | AgentEvent::ComponentUnmount { session_id, .. }
             | AgentEvent::BrowserActivity { session_id, .. }
             | AgentEvent::SurfacePatch { session_id, .. }
-            | AgentEvent::SteeringDelivered { session_id, .. } => session_id.as_str(),
+            | AgentEvent::SteeringDelivered { session_id, .. }
+            | AgentEvent::ModelRerouted { session_id, .. }
+            | AgentEvent::AccountSwitched { session_id, .. } => session_id.as_str(),
             // An extension event's scope (when set) is its session id; a
             // council-wide one has no scope and is treated as unscoped.
             AgentEvent::Extension { scope, .. } => scope.as_deref().unwrap_or(""),
@@ -7372,6 +7424,20 @@ fn apply_event(
         activity_revision.update(|revision| *revision = revision.wrapping_add(1));
     }
 
+    // A stale reroute/account notice clears on the next progress, turn start or finish.
+    if matches!(
+        event,
+        AgentEvent::TurnStarted { .. }
+            | AgentEvent::TurnFinished { .. }
+            | AgentEvent::AssistantTextDelta { .. }
+            | AgentEvent::ThinkingDelta { .. }
+            | AgentEvent::ToolCallStarted { .. }
+            | AgentEvent::ToolCallChunk { .. }
+            | AgentEvent::ToolCallFinished { .. }
+    ) {
+        clear_notice_status(status);
+    }
+
     match event {
         AgentEvent::SessionCreated {
             title, cwd: dir, ..
@@ -7742,6 +7808,34 @@ fn apply_event(
             // state is read via the daemon's durable `GET /v1/longhouse/topics`
             // snapshot (polled by the council deck), not from this stream.
             log::debug!("ignoring extension event: {extension}");
+        }
+        AgentEvent::ModelRerouted {
+            turn_id,
+            requested,
+            effective,
+            ..
+        } => {
+            // Status-only: no transcript content, so it does not bump
+            // activity_revision or join the sync_pending suppression set.
+            if active_turn_id.with_untracked(|a| a.as_deref() == Some(turn_id.as_str())) {
+                status.set(format!("{requested}{REROUTE_STATUS_MARKER}{effective}"));
+            }
+        }
+        AgentEvent::AccountSwitched {
+            turn_id,
+            provider,
+            from,
+            to,
+            resets_in_secs,
+            ..
+        } => {
+            if active_turn_id.with_untracked(|a| a.as_deref() == Some(turn_id.as_str())) {
+                let mut line = format!("{provider}: {from}{ACCOUNT_STATUS_MARKER}{to}");
+                if let Some(secs) = resets_in_secs {
+                    line.push_str(&format!(" — {from} back in {secs}s"));
+                }
+                status.set(line);
+            }
         }
         AgentEvent::SteeringDelivered { .. } => {
             // Handled before `apply_event` at the stream call site, which has
@@ -9326,7 +9420,6 @@ pub(crate) fn is_path_prefix(prefix: &str, candidate: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
 
     #[test]
     fn only_single_component_writes_have_a_merge_target() {
@@ -11426,6 +11519,8 @@ mod tests {
             "browser_activity",
             "surface_patch",
             "steering_delivered",
+            "model_rerouted",
+            "account_switched",
         ];
         let mut expected = expected_daemon_names.to_vec();
         expected.sort_unstable();
@@ -14718,6 +14813,115 @@ mod tests {
     }
 
     // ── 5. suppression gate: state/Stop flow through ───────────────────────────
+
+    fn notice_frame(json: serde_json::Value) -> AgentEvent {
+        // Exact daemon wire shape: internally tagged by `type`.
+        serde_json::from_str(&json.to_string()).expect("daemon frame parses")
+    }
+
+    fn reroute_frame(turn: &str) -> AgentEvent {
+        notice_frame(serde_json::json!({
+            "type": "model_rerouted",
+            "session_id": "s1",
+            "turn_id": turn,
+            "requested": "claude-sonnet-5",
+            "effective": "claude-haiku-5",
+            "reason": "rate_limited"
+        }))
+    }
+
+    #[test]
+    fn model_rerouted_frame_shows_status_on_active_turn() {
+        let daemon = daemon_with_sync(false, None);
+        daemon.session_id.set(Some("s1".into()));
+        daemon.active_turn_id.set(Some("t1".into()));
+        daemon.status.set("connected".into());
+
+        apply_test_event(&daemon, reroute_frame("t1"));
+
+        assert_eq!(
+            daemon.status.get_untracked(),
+            "claude-sonnet-5 unavailable — running on claude-haiku-5"
+        );
+    }
+
+    #[test]
+    fn model_rerouted_frame_ignored_for_other_turn() {
+        let daemon = daemon_with_sync(false, None);
+        daemon.session_id.set(Some("s1".into()));
+        daemon.active_turn_id.set(Some("t2".into()));
+        daemon.status.set("connected".into());
+
+        apply_test_event(&daemon, reroute_frame("t1"));
+
+        assert_eq!(daemon.status.get_untracked(), "connected");
+    }
+
+    #[test]
+    fn account_switched_frame_shows_status_with_reset_time() {
+        let daemon = daemon_with_sync(false, None);
+        daemon.session_id.set(Some("s1".into()));
+        daemon.active_turn_id.set(Some("t1".into()));
+        apply_test_event(
+            &daemon,
+            notice_frame(serde_json::json!({
+                "type": "account_switched",
+                "session_id": "s1",
+                "turn_id": "t1",
+                "provider": "anthropic",
+                "from": "max-1",
+                "to": "max-2",
+                "reason": "usage_limit",
+                "resets_in_secs": 300
+            })),
+        );
+
+        assert_eq!(
+            daemon.status.get_untracked(),
+            "anthropic: max-1 → max-2 — max-1 back in 300s"
+        );
+    }
+
+    #[test]
+    fn account_switched_frame_without_reset_time_has_no_suffix() {
+        let daemon = daemon_with_sync(false, None);
+        daemon.session_id.set(Some("s1".into()));
+        daemon.active_turn_id.set(Some("t1".into()));
+        apply_test_event(
+            &daemon,
+            notice_frame(serde_json::json!({
+                "type": "account_switched",
+                "session_id": "s1",
+                "turn_id": "t1",
+                "provider": "anthropic",
+                "from": "max-1",
+                "to": "max-2",
+                "reason": "usage_limit"
+            })),
+        );
+
+        assert_eq!(daemon.status.get_untracked(), "anthropic: max-1 → max-2");
+    }
+
+    #[test]
+    fn reroute_notice_clears_on_next_text_delta() {
+        let daemon = daemon_with_sync(false, None);
+        daemon.session_id.set(Some("s1".into()));
+        daemon.active_turn_id.set(Some("t1".into()));
+        apply_test_event(&daemon, reroute_frame("t1"));
+
+        apply_test_event(
+            &daemon,
+            notice_frame(serde_json::json!({
+                "type": "assistant_text_delta",
+                "session_id": "s1",
+                "turn_id": "t1",
+                "delta": "hi"
+            })),
+        );
+
+        assert_eq!(daemon.status.get_untracked(), "connected");
+    }
 
     #[test]
     fn apply_event_passes_turn_started_when_sync_pending() {

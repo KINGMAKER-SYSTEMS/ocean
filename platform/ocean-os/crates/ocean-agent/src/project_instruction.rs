@@ -411,6 +411,89 @@ mod project_skill_tests {
     }
 
     #[test]
+    fn resolve_and_directories_stop_at_nearest_git_marker() {
+        let f = Fixture::new();
+        let root = f.root.join("nested");
+        f.write("nested/.git", "gitdir: /not-consulted");
+        let parent = root.join("src");
+        let cwd = parent.join("deep");
+        fs::create_dir_all(&cwd).unwrap();
+
+        let instructions = ProjectInstructions::resolve(&cwd, &[]).unwrap();
+
+        assert_eq!(instructions.root, root);
+        assert_eq!(
+            instructions.directories().collect::<Vec<_>>(),
+            [cwd.as_path(), parent.as_path(), root.as_path()]
+        );
+    }
+
+    #[test]
+    fn resolve_uses_cwd_without_git_marker() {
+        let temp = tempfile::tempdir().unwrap();
+        let temp_path = temp.path().canonicalize().unwrap();
+        // If TMPDIR is inside a checkout, use an existing directory above all
+        // Git markers so this branch can be tested without writing outside TMPDIR.
+        let cwd = temp_path
+            .ancestors()
+            .filter(|dir| fs::symlink_metadata(dir.join(".git")).is_ok())
+            .last()
+            .map_or(temp_path.as_path(), |checkout| checkout.parent().unwrap());
+
+        let instructions = ProjectInstructions::resolve(cwd, &[]).unwrap();
+
+        assert_eq!(instructions.root, cwd);
+        assert_eq!(instructions.directories().collect::<Vec<_>>(), [cwd]);
+    }
+
+    #[test]
+    fn open_confined_rejects_paths_outside_workspace_or_with_parent_components() {
+        let f = Fixture::new();
+        let path = f.write("docs/guide.md", "Project guidance");
+        let outside = f.root.parent().unwrap().join("outside.md");
+        fs::write(&outside, "Outside the workspace").unwrap();
+        let instructions = ProjectInstructions::resolve(&f.root, &[]).unwrap();
+        let parent_component = f.root.join("docs/../docs/guide.md");
+        assert_eq!(parent_component.canonicalize().unwrap(), path);
+
+        for path in [&outside, &f.root, &parent_component] {
+            let error = instructions
+                .open_confined(path, "test instruction")
+                .err()
+                .expect("expected a workspace boundary error");
+            assert!(error
+                .to_string()
+                .ends_with("expected a path inside the workspace"));
+        }
+    }
+
+    #[test]
+    fn open_confined_returns_none_for_missing_file() {
+        let f = Fixture::new();
+        let instructions = ProjectInstructions::resolve(&f.root, &[]).unwrap();
+
+        assert!(instructions
+            .open_confined(&f.root.join("missing.md"), "test instruction")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn open_confined_reads_existing_file() {
+        let f = Fixture::new();
+        let contents = "Project guidance";
+        let path = f.write("docs/guide.md", contents);
+        let instructions = ProjectInstructions::resolve(&f.root, &[]).unwrap();
+
+        let file = instructions
+            .open_confined(&path, "test instruction")
+            .unwrap()
+            .expect("existing in-root file should open");
+
+        assert_eq!(file.read(contents.len()).unwrap(), (contents.into(), false));
+    }
+
+    #[test]
     fn project_skill_sources_and_checkout_grants() {
         let f = Fixture::new();
         for (folder, source) in [

@@ -540,8 +540,8 @@ fn log_readiness_summary(longhouse_mode: LonghouseMode) {
 /// Which speech-to-text lane the voice handlers will use, and whether
 /// dictation is ready. `provider` mirrors the runtime order — the Deepgram
 /// streaming lane first (only when the `deepgram-stt` feature is built), then
-/// the xAI batch lane. `ready` is *dictation* readiness (issue #1717 review):
-/// it tracks the xAI credential `POST /v1/voice/stt` — the transcription seam
+/// the xAI batch lane (or `openai-batch` fallback, #1718). `ready` is *dictation* readiness (issue #1717 review):
+/// it tracks the xAI (or OpenAI Realtime) credential `POST /v1/voice/stt` — the transcription seam
 /// every first-party surface uses — actually requires, independent of the
 /// streaming lane. A Deepgram key alone runs the live-call streaming loop but
 /// cannot transcribe dictation, so `ready` stays false and `reason` names the
@@ -579,11 +579,11 @@ pub(crate) fn stt_readiness() -> SttReadiness {
         };
     }
     let reason = if streaming_lane {
-        "deepgram streaming configured but dictation needs an xAI or OpenAI voice credential (XAI_API_KEY / OCEAN_OPENAI_REALTIME_API_KEY / auth file)"
+        "deepgram streaming configured but dictation needs an xAI (XAI_API_KEY / auth file) or OpenAI Realtime voice (OCEAN_OPENAI_REALTIME_API_KEY / OPENAI_REALTIME_API_KEY / auth file) credential"
     } else if is_set("DEEPGRAM_API_KEY") {
-        "DEEPGRAM_API_KEY set but deepgram-stt feature is off; no xAI or OpenAI voice key"
+        "DEEPGRAM_API_KEY set but deepgram-stt feature is off; no xAI or OpenAI Realtime voice key"
     } else {
-        "no XAI_API_KEY or OCEAN_OPENAI_REALTIME_API_KEY in env or Ocean auth file"
+        "no XAI_API_KEY or OpenAI Realtime voice key (OCEAN_OPENAI_REALTIME_API_KEY / OPENAI_REALTIME_API_KEY) in env or Ocean auth file"
     };
     SttReadiness {
         provider: if streaming_lane {
@@ -623,7 +623,7 @@ const STT_READINESS_TIMEOUT: std::time::Duration = std::time::Duration::from_mil
 /// moved INTO the blocking task, so it stays held until the read itself
 /// finishes; while it is out, further probes degrade to not-ready instead of
 /// queueing more reads.
-static STT_READ_PERMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+pub(crate) static STT_READ_PERMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 /// The STT lane the environment alone selects, without touching the
 /// filesystem. Keeps the degraded `provider` meaningful while the credential
@@ -631,6 +631,8 @@ static STT_READ_PERMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_n
 fn stt_env_lane() -> &'static str {
     if cfg!(feature = "deepgram-stt") && is_set("DEEPGRAM_API_KEY") {
         "deepgram-streaming"
+    } else if is_set("OCEAN_OPENAI_REALTIME_API_KEY") || is_set("OPENAI_REALTIME_API_KEY") {
+        "openai-batch"
     } else {
         "xai-batch"
     }
@@ -640,29 +642,44 @@ fn stt_env_lane() -> &'static str {
 /// sniffing stays inline (cheap, lock-free), but the only blocking part — the
 /// Ocean auth-file read and JSON parse — rides `spawn_blocking` under a bounded
 /// wait. On timeout or join failure the field degrades to not ready with an
-/// explicit reason instead of stalling the health probe. The xAI env fast path
+/// explicit reason (or stays ready on `openai-batch` if an OpenAI Realtime env
+/// key is set, #1718) instead of stalling the health probe. The xAI env fast path
 /// never touches the filesystem; a Deepgram key alone is NOT dictation-ready
-/// (dictation needs the xAI credential, which may live only in the auth file),
-/// so that configuration takes the bounded read too.
+/// (dictation needs an xAI or OpenAI Realtime credential, which may live only
+/// in the auth file), so that configuration takes the bounded read too.
 pub(crate) async fn stt_readiness_bounded() -> SttReadiness {
-    // Env-only fast path: the resolver returns from env without reading the
-    // auth file, so no blocking worker is needed.
-    if is_set("XAI_API_KEY")
-        || is_set("OCEAN_OPENAI_REALTIME_API_KEY")
-        || is_set("OPENAI_REALTIME_API_KEY")
-    {
+    let ready = |provider| SttReadiness {
+        provider,
+        ready: true,
+        reason: None,
+    };
+    let streaming_lane = cfg!(feature = "deepgram-stt") && is_set("DEEPGRAM_API_KEY");
+    let has_openai_env =
+        is_set("OCEAN_OPENAI_REALTIME_API_KEY") || is_set("OPENAI_REALTIME_API_KEY");
+    if is_set("XAI_API_KEY") {
         return stt_readiness();
     }
-    let degraded = |reason: &'static str| SttReadiness {
-        provider: stt_env_lane(),
-        ready: false,
-        reason: Some(reason),
+    if streaming_lane && has_openai_env {
+        return ready("deepgram-streaming");
+    }
+    let degraded = |reason: &'static str| {
+        if has_openai_env {
+            ready("openai-batch")
+        } else {
+            SttReadiness {
+                provider: stt_env_lane(),
+                ready: false,
+                reason: Some(reason),
+            }
+        }
     };
     // One outstanding credential read at a time (see `STT_READ_PERMIT`).
     let permit = match STT_READ_PERMIT.try_acquire() {
         Ok(permit) => permit,
         Err(_) => {
-            return degraded("xAI credential check already in progress; set XAI_API_KEY in env")
+            return degraded(
+                "STT credential check already in progress; set XAI_API_KEY or OPENAI_REALTIME_API_KEY in env",
+            )
         }
     };
     // The permit moves into the task: it is released only when the read
@@ -673,9 +690,51 @@ pub(crate) async fn stt_readiness_bounded() -> SttReadiness {
     });
     match tokio::time::timeout(STT_READINESS_TIMEOUT, task).await {
         Ok(Ok(readiness)) => readiness,
-        Ok(Err(_)) => degraded("xAI credential check failed; set XAI_API_KEY in env"),
-        Err(_) => degraded("xAI credential check timed out; set XAI_API_KEY in env"),
+        Ok(Err(_)) => degraded(
+            "STT credential check failed; set XAI_API_KEY or OPENAI_REALTIME_API_KEY in env",
+        ),
+        Err(_) => degraded(
+            "STT credential check timed out; set XAI_API_KEY or OPENAI_REALTIME_API_KEY in env",
+        ),
     }
+}
+
+pub(crate) async fn resolve_stt_key_bounded_with<F>(
+    sem: &'static tokio::sync::Semaphore,
+    timeout: std::time::Duration,
+    lookup: F,
+) -> Option<String>
+where
+    F: FnOnce() -> Option<String> + Send + 'static,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    let permit = tokio::time::timeout_at(deadline, sem.acquire())
+        .await
+        .ok()?
+        .ok()?;
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        lookup()
+    });
+    tokio::time::timeout_at(deadline, task).await.ok()?.ok()?
+}
+
+pub(crate) async fn resolve_xai_stt_key_bounded() -> Option<String> {
+    if let Some(key) = opt("XAI_API_KEY") {
+        return Some(key);
+    }
+    let f = ocean_providers::resolve_xai_api_key;
+    resolve_stt_key_bounded_with(&STT_READ_PERMIT, STT_READINESS_TIMEOUT, f).await
+}
+
+pub(crate) async fn resolve_openai_stt_key_bounded() -> Option<String> {
+    if let Some(key) =
+        opt("OCEAN_OPENAI_REALTIME_API_KEY").or_else(|| opt("OPENAI_REALTIME_API_KEY"))
+    {
+        return Some(key);
+    }
+    let f = ocean_providers::resolve_openai_realtime_api_key;
+    resolve_stt_key_bounded_with(&STT_READ_PERMIT, STT_READINESS_TIMEOUT, f).await
 }
 
 /// The `longhouse=` field of the readiness summary for a boot mode. Pure, so
@@ -1253,14 +1312,35 @@ mod tests {
         assert_eq!(stt_readiness().provider, "xai-batch");
         env::remove_var("XAI_API_KEY");
 
-        // No key anywhere: none, not ready, with a reason.
+        // Auth-file and env OpenAI Realtime keys are ready; ordinary OPENAI_API_KEY is not.
+        std::fs::write(
+            &auth,
+            r#"{"providers":{"openai-realtime":{"api_key":"oai-rt"}}}"#,
+        )
+        .unwrap();
+        env::set_var("OCEAN_AUTH_FILE", &auth);
+        let openai_ready = SttReadiness {
+            provider: "openai-batch",
+            ready: true,
+            reason: None,
+        };
+        assert_eq!(stt_readiness(), openai_ready);
+        env::set_var("OCEAN_AUTH_FILE", tmp.path().join("missing.json"));
+        env::set_var("OPENAI_REALTIME_API_KEY", "oai-rt-env");
+        assert_eq!(stt_readiness(), openai_ready);
+        env::remove_var("OPENAI_REALTIME_API_KEY");
+        env::set_var("OPENAI_API_KEY", "ordinary-openai");
+        assert!(!stt_readiness().ready && stt_readiness().provider == "none");
+        env::remove_var("OPENAI_API_KEY");
+
+        // No key anywhere: none, not ready, with a reason naming both credentials.
         assert_eq!(
             stt_readiness(),
             SttReadiness {
                 provider: "none",
                 ready: false,
                 reason: Some(
-                    "no XAI_API_KEY or OCEAN_OPENAI_REALTIME_API_KEY in env or Ocean auth file"
+                    "no XAI_API_KEY or OpenAI Realtime voice key (OCEAN_OPENAI_REALTIME_API_KEY / OPENAI_REALTIME_API_KEY) in env or Ocean auth file"
                 ),
             }
         );
@@ -1290,7 +1370,17 @@ mod tests {
             !readiness.ready,
             "a Deepgram key alone must not pass the dictation preflight"
         );
-        assert!(readiness.reason.unwrap().contains("xAI"));
+        let reason = readiness.reason.unwrap();
+        assert!(reason.contains("xAI") && reason.contains("OpenAI Realtime"));
+        env::set_var("OPENAI_REALTIME_API_KEY", "oai-rt");
+        let r2 = stt_readiness();
+        assert!(r2.ready && r2.reason.is_none());
+        let expected = if cfg!(feature = "deepgram-stt") {
+            "deepgram-streaming"
+        } else {
+            "openai-batch"
+        };
+        assert_eq!(r2.provider, expected);
         clear_all();
     }
 
@@ -1335,7 +1425,7 @@ mod tests {
     }
 
     /// The `/health` wire provider is the coarse family (`deepgram`/`xai`/
-    /// `none`), not the build-specific lane name the boot summary logs.
+    /// `openai`/`none`), not the build-specific lane name the boot summary logs.
     #[test]
     fn stt_wire_provider_maps_lanes_to_provider_families() {
         assert_eq!(stt_wire_provider("deepgram-streaming"), "deepgram");
@@ -1356,7 +1446,7 @@ mod tests {
         clear_all();
         env::set_var("OCEAN_AUTH_FILE", "/nonexistent/ocean-auth.json");
 
-        // Env key: inline fast path, ready, filesystem never touched.
+        // Env xAI key: inline fast path, ready, filesystem never touched.
         env::set_var("XAI_API_KEY", "synthetic-env");
         let bounded = stt_readiness_bounded().await;
         assert_eq!(bounded.provider, "xai-batch");
@@ -1364,11 +1454,12 @@ mod tests {
         assert_eq!(bounded.reason, None);
         env::remove_var("XAI_API_KEY");
 
-        // OpenAI voice env key: same inline fast path, OpenAI lane.
-        env::set_var("OCEAN_OPENAI_REALTIME_API_KEY", "synthetic-env");
+        // Env OpenAI Realtime key: ready on openai-batch.
+        env::set_var("OCEAN_OPENAI_REALTIME_API_KEY", "synthetic-openai-rt");
         let bounded = stt_readiness_bounded().await;
         assert_eq!(bounded.provider, "openai-batch");
         assert!(bounded.ready);
+        assert_eq!(bounded.reason, None);
         env::remove_var("OCEAN_OPENAI_REALTIME_API_KEY");
 
         // No key anywhere: same verdict as the sync helper, with a reason.
