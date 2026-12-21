@@ -934,6 +934,53 @@ fn resolve_api_key(
 /// Requests one model on a mesh peer may run at once: `OCEAN_MESH_PARALLEL`.
 pub const MESH_PARALLEL_ENV: &str = "OCEAN_MESH_PARALLEL";
 
+/// Requests one model on a same-machine server (`ollama`, `llama-cpp`, or an
+/// `openai-compatible` route on loopback) may run at once:
+/// `OCEAN_LOCAL_PARALLEL`, comma-separated `key=n` where a key is the server's
+/// base URL or `*`. Unset means 1.
+pub const LOCAL_PARALLEL_ENV: &str = "OCEAN_LOCAL_PARALLEL";
+
+/// Providers whose requests wait in the machine-wide line for a local model.
+///
+/// A one-slot local server sends nothing for a request queued behind another,
+/// so the stall timeout fires on the queued request, the retry re-queues it
+/// behind the same work, and the server still runs the abandoned copy. Waiting
+/// here instead costs no server time and no stall window. An
+/// `openai-compatible` route is gated when its base URL is on this machine.
+/// Cloud providers and mesh peers (another machine) are not.
+fn gated_provider(provider: &str, base_url: &str) -> bool {
+    match provider {
+        "ollama" | "llama-cpp" => true,
+        "openai-compatible" => loopback_url(base_url),
+        _ => false,
+    }
+}
+
+/// True when `base_url` points at this machine.
+fn loopback_url(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url) else {
+        return false;
+    };
+    match url.host() {
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+/// How many requests the gate for `provider` at `base_url` admits at once.
+fn gate_capacity(provider: &str, base_url: &str) -> usize {
+    if provider == "mesh" {
+        let spec = std::env::var(MESH_PARALLEL_ENV).unwrap_or_default();
+        let peers = std::env::var("OCEAN_MESH_PEERS").unwrap_or_default();
+        mesh_parallel(&spec, &peers, base_url)
+    } else {
+        let spec = std::env::var(LOCAL_PARALLEL_ENV).unwrap_or_default();
+        mesh_parallel(&spec, "", base_url)
+    }
+}
+
 /// How many requests the peer at `base_url` takes per model at once.
 ///
 /// `spec` is `OCEAN_MESH_PARALLEL`: comma-separated `key=n`, where a key is a
@@ -979,7 +1026,11 @@ fn mesh_parallel(spec: &str, peers: &str, base_url: &str) -> usize {
 /// resource reservation. A request beyond what the server runs at once would
 /// only queue there, or make the server hold a second copy of its context, so
 /// requests from this daemon wait here instead, in arrival order.
-fn mesh_gate(base_url: &str, model: &str) -> std::sync::Arc<tokio::sync::Semaphore> {
+fn mesh_gate(
+    provider: &str,
+    base_url: &str,
+    model: &str,
+) -> std::sync::Arc<tokio::sync::Semaphore> {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, OnceLock, PoisonError};
     type Gates = Mutex<HashMap<(String, String), Arc<tokio::sync::Semaphore>>>;
@@ -994,10 +1045,8 @@ fn mesh_gate(base_url: &str, model: &str) -> std::sync::Arc<tokio::sync::Semapho
             model.to_string(),
         ))
         .or_insert_with(|| {
-            let spec = std::env::var(MESH_PARALLEL_ENV).unwrap_or_default();
-            let peers = std::env::var("OCEAN_MESH_PEERS").unwrap_or_default();
-            Arc::new(tokio::sync::Semaphore::new(mesh_parallel(
-                &spec, &peers, base_url,
+            Arc::new(tokio::sync::Semaphore::new(gate_capacity(
+                provider, base_url,
             )))
         })
         .clone()
@@ -1006,11 +1055,12 @@ fn mesh_gate(base_url: &str, model: &str) -> std::sync::Arc<tokio::sync::Semapho
 /// Wait for the mesh gate of `model` at `base_url`; `Err(Cancelled)` when the
 /// turn is cancelled while waiting.
 async fn acquire_mesh_gate(
+    provider: &str,
     base_url: &str,
     model: &str,
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<tokio::sync::OwnedSemaphorePermit> {
-    let acquire = mesh_gate(base_url, model).acquire_owned();
+    let acquire = mesh_gate(provider, base_url, model).acquire_owned();
     let permit = match cancel {
         Some(cancel) => tokio::select! {
             permit = acquire => permit,
@@ -1020,6 +1070,294 @@ async fn acquire_mesh_gate(
     };
     // The semaphore is never closed.
     permit.map_err(|_| Error::Cancelled)
+}
+
+/// Directory holding the cross-process slot locks: `OCEAN_LOCAL_GATE_DIR`,
+/// else `ocean-model-gate` under the system temporary directory.
+pub const LOCAL_GATE_DIR_ENV: &str = "OCEAN_LOCAL_GATE_DIR";
+
+/// One admitted request: this process's gate permit plus, for a local model on Unix, a slot lock
+/// shared with every other Ocean process on the host. Dropping it frees both.
+struct GatePermit {
+    _process: tokio::sync::OwnedSemaphorePermit,
+    _host: Option<std::fs::File>,
+}
+
+/// FNV-1a: a lock file name that every Ocean build on the host agrees on.
+fn gate_key(base_url: &str, model: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in base_url
+        .trim_end_matches('/')
+        .bytes()
+        .chain(*b"\n")
+        .chain(model.bytes())
+    {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+/// Admit one request to `model` at `base_url`: first this process's gate, then
+/// a host-wide slot, so daemons in separate processes sharing one local server
+/// also wait their turn instead of queueing silently at the server.
+async fn acquire_gate(
+    provider: &str,
+    base_url: &str,
+    model: &str,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<GatePermit> {
+    let process = acquire_mesh_gate(provider, base_url, model, cancel).await?;
+    let host = acquire_host_slot(
+        &default_or_env_gate_dir(),
+        gate_capacity(provider, base_url),
+        base_url,
+        model,
+        cancel,
+    )
+    .await?;
+    Ok(GatePermit {
+        _process: process,
+        _host: host,
+    })
+}
+
+/// The host's gate directory: `OCEAN_LOCAL_GATE_DIR`, else the default.
+fn default_or_env_gate_dir() -> std::path::PathBuf {
+    std::env::var_os(LOCAL_GATE_DIR_ENV)
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(default_gate_dir)
+}
+
+/// The host's shared gate directory when `OCEAN_LOCAL_GATE_DIR` is unset.
+#[cfg(not(test))]
+fn default_gate_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join("ocean-model-gate")
+}
+
+/// Unit tests never lock the host's real gate directory, which live daemons
+/// on the same machine may be using.
+#[cfg(test)]
+fn default_gate_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("ocean-model-gate-unit-{}", std::process::id()))
+}
+
+/// Try to lock `path` exclusively without waiting. `Ok(None)` when another
+/// open description holds it.
+#[cfg(unix)]
+fn try_lock_file(path: &std::path::Path, create: bool) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::OpenOptions::new()
+        .create(create)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    // SAFETY: flock on a descriptor this function owns.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(Some(file));
+    }
+    let error = std::io::Error::last_os_error();
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        Ok(None)
+    } else {
+        Err(error)
+    }
+}
+
+/// True while `path` still names the inode `file` has open.
+#[cfg(unix)]
+fn still_named(path: &std::path::Path, file: &std::fs::File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(path), file.metadata()) {
+        (Ok(named), Ok(open)) => named.dev() == open.dev() && named.ino() == open.ino(),
+        _ => false,
+    }
+}
+
+/// A waiter's place in line: a locked ticket file named by arrival time.
+/// Removed when the waiter is admitted, cancelled or dropped.
+#[cfg(unix)]
+struct Ticket {
+    path: std::path::PathBuf,
+    _lock: std::fs::File,
+}
+
+#[cfg(unix)]
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// The sortable part of a ticket name: arrival time, then process and counter
+/// to break ties.
+#[cfg(unix)]
+fn ticket_unique(nanos: u128, pid: u32, counter: u64) -> String {
+    format!("{nanos:024}-{pid:010}-{counter:020}")
+}
+
+/// Take a ticket. It is locked under a private name first and only then
+/// renamed into line, so no other process can see it unlocked and mistake it
+/// for a dead waiter's.
+#[cfg(unix)]
+fn take_ticket(dir: &std::path::Path, key: u64) -> std::io::Result<Ticket> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let unique = ticket_unique(
+        nanos,
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed),
+    );
+    let pending = dir.join(format!("{key:016x}-p-{unique}"));
+    let lock = try_lock_file(&pending, true)?
+        .ok_or_else(|| std::io::Error::other("fresh ticket already locked"))?;
+    let path = dir.join(format!("{key:016x}-t-{unique}"));
+    if let Err(error) = std::fs::rename(&pending, &path) {
+        let _ = std::fs::remove_file(&pending);
+        return Err(error);
+    }
+    Ok(Ticket { path, _lock: lock })
+}
+
+/// How many live tickets for `key` are ahead of `mine`. A ticket whose lock
+/// is free belongs to a waiter that died, and is removed.
+#[cfg(unix)]
+fn tickets_ahead(
+    dir: &std::path::Path,
+    key: u64,
+    mine: &std::path::Path,
+) -> std::io::Result<usize> {
+    let prefix = format!("{key:016x}-t-");
+    let mine = mine.file_name().unwrap_or_default();
+    let mut ahead = 0;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(text) = name.to_str() else { continue };
+        if !text.starts_with(&prefix) || name.as_os_str() >= mine {
+            continue;
+        }
+        let path = dir.join(&name);
+        match try_lock_file(&path, false) {
+            Ok(Some(_dead)) => {
+                let _ = std::fs::remove_file(&path);
+            }
+            Ok(None) => ahead += 1,
+            // Already admitted and removed by its owner.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(ahead)
+}
+
+/// How long a gate directory may keep failing during a wait before the turn
+/// falls back to the per-process gate.
+#[cfg(unix)]
+const GATE_RECOVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// One look at the line: the slot file this turn now holds, or `None` to wait.
+#[cfg(unix)]
+fn poll_host_slot(
+    dir: &std::path::Path,
+    key: u64,
+    slots: usize,
+    ticket: &std::path::Path,
+) -> std::io::Result<Option<std::fs::File>> {
+    if tickets_ahead(dir, key, ticket)? >= slots {
+        return Ok(None);
+    }
+    for slot in 0..slots {
+        let path = dir.join(format!("{key:016x}-{slot}.lock"));
+        if let Some(file) = try_lock_file(&path, true)? {
+            // Removed or replaced between open and lock: the lock excludes no
+            // one, so try again on the next poll.
+            if !still_named(&path, &file) {
+                continue;
+            }
+            // Mark it just used so an age-based temp cleaner leaves it alone
+            // while held. Best effort: the lock is what excludes.
+            let _ = file.set_modified(std::time::SystemTime::now());
+            return Ok(Some(file));
+        }
+    }
+    Ok(None)
+}
+
+/// Wait for one of `slots` host-wide lock files for this model, first come
+/// first served across every Ocean process on the host: a holder that frees a
+/// slot and asks again at once goes behind turns already waiting. An unusable
+/// lock directory degrades to the per-process gate rather than failing the
+/// turn. The kernel releases a lock when its holder exits, so a crashed daemon
+/// never holds a slot or a place in line.
+#[cfg(unix)]
+async fn acquire_host_slot(
+    dir: &std::path::Path,
+    slots: usize,
+    base_url: &str,
+    model: &str,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<Option<std::fs::File>> {
+    let key = gate_key(base_url, model);
+    let degrade = |error: std::io::Error| {
+        tracing::warn!(%error, dir = %dir.display(), "model gate unusable; gating this process only");
+        Ok(None)
+    };
+    if let Err(error) = std::fs::create_dir_all(dir) {
+        return degrade(error);
+    }
+    let slots = slots.max(1);
+    let ticket = match take_ticket(dir, key) {
+        Ok(ticket) => ticket,
+        Err(error) => return degrade(error),
+    };
+    let mut ticket = ticket;
+    // When the directory errors while a turn waits, keep waiting and retry:
+    // letting the turn in would run it beside the slot's holder. Only an error
+    // that lasts GATE_RECOVERY falls back to the per-process gate.
+    let mut failing_since: Option<std::time::Instant> = None;
+    loop {
+        match poll_host_slot(dir, key, slots, &ticket.path) {
+            Ok(Some(file)) => return Ok(Some(file)),
+            Ok(None) => failing_since = None,
+            Err(error) => {
+                let since = *failing_since.get_or_insert_with(std::time::Instant::now);
+                if since.elapsed() >= GATE_RECOVERY {
+                    return degrade(error);
+                }
+                // Repair what can be repaired: the directory, then our place.
+                let _ = std::fs::create_dir_all(dir);
+                if !ticket.path.exists() {
+                    if let Ok(fresh) = take_ticket(dir, key) {
+                        ticket = fresh;
+                    }
+                }
+            }
+        }
+        let wait = tokio::time::sleep(std::time::Duration::from_millis(20));
+        match cancel {
+            Some(cancel) => tokio::select! {
+                () = wait => {}
+                () = cancel.cancelled() => return Err(Error::Cancelled),
+            },
+            None => wait.await,
+        }
+    }
+}
+
+#[cfg(not(unix))]
+async fn acquire_host_slot(
+    _dir: &std::path::Path,
+    _slots: usize,
+    _base_url: &str,
+    _model: &str,
+    _cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<Option<std::fs::File>> {
+    Ok(None)
 }
 
 #[async_trait]
@@ -1053,7 +1391,13 @@ impl Provider for OpenAiProvider {
         let extra_headers: BTreeMap<String, String> = options.headers.clone();
         // Held until the response stream ends or is dropped.
         let mesh_permit = if model.provider == "mesh" {
-            Some(acquire_mesh_gate(&base_url, &model.id, cancel.as_ref()).await?)
+            Some(GatePermit {
+                _process: acquire_mesh_gate(&model.provider, &base_url, &model.id, cancel.as_ref())
+                    .await?,
+                _host: None,
+            })
+        } else if gated_provider(&model.provider, &base_url) {
+            Some(acquire_gate(&model.provider, &base_url, &model.id, cancel.as_ref()).await?)
         } else {
             None
         };
@@ -3401,9 +3745,13 @@ mod tests {
             messages: vec![Message::user_text("hello")],
             ..Default::default()
         };
+        let options = StreamOptions {
+            api_key: Some("fixture-key".into()),
+            ..Default::default()
+        };
         let turn = || async {
             let mut stream = OpenAiProvider::new()
-                .stream(&model, &context, &StreamOptions::default())
+                .stream(&model, &context, &options)
                 .await
                 .unwrap();
             let mut done = false;
@@ -3429,7 +3777,7 @@ mod tests {
         // The same server without the gate sees both at once, so the count
         // above is the gate's doing, not the stub's.
         assert_eq!(
-            concurrent_requests_seen("ollama", "qwen-gate-test:27b").await,
+            concurrent_requests_seen("openai", "qwen-gate-test:27b").await,
             2
         );
     }
@@ -3459,25 +3807,308 @@ mod tests {
     #[tokio::test]
     async fn the_mesh_gate_is_per_model_and_released_when_a_turn_is_cancelled() {
         let base = "http://mesh-gate-test.invalid/v1";
-        let held = acquire_mesh_gate(base, "model-a", None).await.unwrap();
+        let held = acquire_mesh_gate("mesh", base, "model-a", None)
+            .await
+            .unwrap();
         // Another model on the same peer is not blocked.
-        let other = acquire_mesh_gate(base, "model-b", None).await.unwrap();
+        let other = acquire_mesh_gate("mesh", base, "model-b", None)
+            .await
+            .unwrap();
         drop(other);
         // A waiting turn that is cancelled gives up instead of waiting forever.
         let cancel = tokio_util::sync::CancellationToken::new();
         cancel.cancel();
         assert!(matches!(
-            acquire_mesh_gate(base, "model-a", Some(&cancel)).await,
+            acquire_mesh_gate("mesh", base, "model-a", Some(&cancel)).await,
             Err(Error::Cancelled)
         ));
         // Releasing the held permit admits the next request.
         drop(held);
         let next = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            acquire_mesh_gate(base, "model-a", None),
+            acquire_mesh_gate("mesh", base, "model-a", None),
         )
         .await;
         assert!(matches!(next, Ok(Ok(_))));
+    }
+
+    #[tokio::test]
+    async fn a_same_machine_local_model_gets_one_request_at_a_time() {
+        for provider in ["ollama", "llama-cpp", "openai-compatible"] {
+            assert_eq!(
+                concurrent_requests_seen(provider, "local-gate-test:8b").await,
+                1,
+                "{provider}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_host_slot_is_held_shared_by_count_and_freed_on_drop() {
+        let dir = std::env::temp_dir().join(format!("ocean-gate-unit-{}", std::process::id()));
+        let url = "http://127.0.0.1:9/v1";
+        let held = acquire_host_slot(&dir, 1, url, "m", None).await.unwrap();
+        assert!(held.is_some());
+        // Another model on the same server has its own slot.
+        assert!(acquire_host_slot(&dir, 1, url, "other", None)
+            .await
+            .unwrap()
+            .is_some());
+        // A second slot exists only when the capacity says so.
+        assert!(acquire_host_slot(&dir, 2, url, "m", None)
+            .await
+            .unwrap()
+            .is_some());
+        // A waiter gives up when its turn is cancelled.
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        assert!(matches!(
+            acquire_host_slot(&dir, 1, url, "m", Some(&cancel)).await,
+            Err(Error::Cancelled)
+        ));
+        // Dropping the holder frees the slot.
+        drop(held);
+        let next = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            acquire_host_slot(&dir, 1, url, "m", None),
+        )
+        .await;
+        assert!(matches!(next, Ok(Ok(Some(_)))));
+        // An unusable directory degrades to no host slot instead of failing.
+        let blocked = dir.join("not-a-dir");
+        std::fs::write(&blocked, b"").unwrap();
+        assert!(acquire_host_slot(&blocked, 1, url, "m", None)
+            .await
+            .unwrap()
+            .is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A busy holder that frees its slot and asks again at once must not
+    /// starve a turn that was already waiting (an agent loop on one seat
+    /// versus a voice turn on another).
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_waiting_turn_is_not_starved_by_a_holder_that_asks_again() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = std::env::temp_dir().join(format!("ocean-gate-fair-{}", std::process::id()));
+        let url = "http://127.0.0.1:9/v1";
+        // Count the busy holder's turns, not the clock: under load a fair wait
+        // can take long, but it never lets the holder in again and again.
+        let holds = std::sync::Arc::new(AtomicUsize::new(0));
+        let busy = tokio::spawn({
+            let dir = dir.clone();
+            let holds = holds.clone();
+            async move {
+                for _ in 0..40 {
+                    let slot = acquire_host_slot(&dir, 1, url, "m", None).await.unwrap();
+                    holds.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                    drop(slot);
+                }
+            }
+        });
+        while holds.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let before = holds.load(Ordering::SeqCst);
+        let slot = acquire_host_slot(&dir, 1, url, "m", None).await.unwrap();
+        let holder_turns_while_waiting = holds.load(Ordering::SeqCst) - before;
+        drop(slot);
+        busy.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        println!("GATE_FAIRNESS holder_turns_while_waiting={holder_turns_while_waiting}");
+        // Fair: the holder finishes the hold it has, takes at most one more
+        // that began before our ticket, and then we are in.
+        assert!(
+            holder_turns_while_waiting <= 1,
+            "waiting turn starved for {holder_turns_while_waiting} holder turns"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dead_waiters_ticket_does_not_hold_up_the_line() {
+        let dir = std::env::temp_dir().join(format!("ocean-gate-dead-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = "http://127.0.0.1:9/v1";
+        let key = gate_key(url, "m");
+        // An older, unlocked ticket: its waiter exited without cleaning up.
+        let stale = dir.join(format!("{key:016x}-t-{:024}-1-0", 1));
+        std::fs::write(&stale, b"").unwrap();
+        let admitted = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            acquire_host_slot(&dir, 1, url, "m", None),
+        )
+        .await;
+        assert!(matches!(admitted, Ok(Ok(Some(_)))));
+        assert!(!stale.exists(), "the dead ticket is removed");
+        // The admitted waiter's own ticket is gone too.
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|name| name.contains("-t-") || name.contains("-p-"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Hosts that spell loopback unusually are still this machine; hosts that
+    /// merely look like it are not.
+    #[test]
+    fn loopback_check_handles_normalised_spellings() {
+        for (url, local) in [
+            ("http://127.1/v1", true),
+            ("http://2130706433/v1", true),
+            ("http://0x7f.0.0.1:11434/v1", true),
+            ("http://[::ffff:127.0.0.1]/v1", false),
+            ("http://[0:0:0:0:0:0:0:1]:8080/v1", true),
+            ("http://LocalHost/v1", true),
+            ("http://localhost./v1", false),
+            ("http://127.0.0.1.nip.io/v1", false),
+        ] {
+            assert_eq!(loopback_url(url), local, "{url}");
+        }
+    }
+
+    /// Line order is arrival order; ties at the same instant break by
+    /// process id and counter as numbers, not as text ("9" before "10").
+    #[cfg(unix)]
+    #[test]
+    fn ticket_names_sort_in_arrival_order() {
+        assert!(ticket_unique(5, 9, 0) < ticket_unique(5, 10, 0));
+        assert!(ticket_unique(5, 7, 9) < ticket_unique(5, 7, 10));
+        assert!(ticket_unique(5, u32::MAX, u64::MAX) < ticket_unique(6, 0, 0));
+    }
+
+    /// A temp cleaner removes slot files by age. Taking a slot marks the file
+    /// as just used, so an idle-for-days file taken for a turn is not removed
+    /// under its holder (which would let the next waiter in beside it).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn taking_a_slot_marks_its_lock_file_as_just_used() {
+        let dir = std::env::temp_dir().join(format!("ocean-gate-touch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let url = "http://127.0.0.1:9/v1";
+        drop(acquire_host_slot(&dir, 1, url, "m", None).await.unwrap());
+        let slot = dir.join(format!("{:016x}-0.lock", gate_key(url, "m")));
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(10 * 24 * 3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&slot)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let held = acquire_host_slot(&dir, 1, url, "m", None).await.unwrap();
+        assert!(held.is_some());
+        let age = std::fs::metadata(&slot)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .elapsed()
+            .unwrap();
+        assert!(
+            age < std::time::Duration::from_secs(60),
+            "slot file still looks {age:?} old"
+        );
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A slot whose file was removed or replaced after it was opened is not a
+    /// slot: its lock no longer excludes anyone who opens the path.
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_on_a_removed_slot_file_is_not_held() {
+        let dir = std::env::temp_dir().join(format!("ocean-gate-inode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("slot.lock");
+        let file = try_lock_file(&path, true).unwrap().unwrap();
+        assert!(still_named(&path, &file));
+        std::fs::remove_file(&path).unwrap();
+        assert!(!still_named(&path, &file));
+        std::fs::write(&path, b"").unwrap();
+        assert!(
+            !still_named(&path, &file),
+            "a new file at the same path is not ours"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A brief error on the gate directory while a turn waits must not let
+    /// that turn in while another holds the slot; the wait carries on once the
+    /// directory is usable again.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_brief_gate_dir_error_does_not_let_a_waiter_jump_the_holder() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root ignores directory permissions, so no error can be injected");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("ocean-gate-outage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let url = "http://127.0.0.1:9/v1";
+        let held = acquire_host_slot(&dir, 1, url, "m", None).await.unwrap();
+        assert!(held.is_some());
+        let waiter = tokio::spawn({
+            let dir = dir.clone();
+            async move { acquire_host_slot(&dir, 1, url, "m", None).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let jumped = waiter.is_finished();
+        drop(held);
+        let admitted = tokio::time::timeout(std::time::Duration::from_secs(2), waiter).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!jumped, "the waiter was let in while the slot was held");
+        assert!(
+            matches!(admitted, Ok(Ok(Ok(Some(_))))),
+            "the waiter gets the host slot once it is free"
+        );
+    }
+
+    #[test]
+    fn only_local_providers_are_gated() {
+        let remote = "https://api.example.com/v1";
+        for provider in ["ollama", "llama-cpp"] {
+            assert!(gated_provider(provider, remote), "{provider}");
+        }
+        // An openai-compatible route is local when its URL is on this machine.
+        for local in [
+            "http://127.0.0.1:11434/v1",
+            "http://localhost:8110/v1",
+            "http://[::1]:8080/v1",
+        ] {
+            assert!(gated_provider("openai-compatible", local), "{local}");
+        }
+        for provider in ["openai-compatible", "openai", "anthropic"] {
+            assert!(!gated_provider(provider, remote), "{provider}");
+        }
+        assert!(!gated_provider("openai", "http://127.0.0.1:11434/v1"));
+    }
+
+    #[test]
+    fn a_local_model_takes_one_request_unless_local_parallel_says_more() {
+        // `OCEAN_LOCAL_PARALLEL` uses the same `key=n` form as the mesh spec.
+        let url = "http://127.0.0.1:8080/v1";
+        assert_eq!(mesh_parallel("", "", url), 1);
+        assert_eq!(mesh_parallel("http://127.0.0.1:8080/v1/=4", "", url), 4);
+        assert_eq!(mesh_parallel("*=2", "", url), 2);
+        assert_eq!(mesh_parallel("http://127.0.0.1:11434/v1=4", "", url), 1);
+    }
+
+    #[test]
+    fn the_gate_key_is_stable_and_ignores_a_trailing_slash() {
+        assert_eq!(gate_key("http://a/v1/", "m"), gate_key("http://a/v1", "m"));
+        assert_ne!(gate_key("http://a/v1", "m"), gate_key("http://a/v1", "n"));
+        // Fixed value: every Ocean build on a host must name the same file.
+        assert_eq!(gate_key("", ""), 0xaf63_c74c_8601_c8dd);
     }
 
     #[test]
