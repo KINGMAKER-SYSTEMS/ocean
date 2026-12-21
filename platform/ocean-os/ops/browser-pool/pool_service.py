@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 # Image and container contract. Every value the browser image and the daemon
 # rely on is pinned here; change the image and these together.
@@ -1366,25 +1366,37 @@ class PoolHandler(BaseHTTPRequestHandler):
         if body is None:
             return
         try:
-            parts = urlsplit(self.path).path.split("/")[1:]
+            url = urlsplit(self.path)
+            parts = url.path.split("/")[1:]
+            phones = self.server.phone_service
             if parts == ["health"]:
                 self.allow(method, "GET")
-                self.send_json(200, service.health())
+                self.send_json(200, {**service.health(), "phone": None if phones is None else phones.summary()})
             elif parts == ["sessions"]:
                 if method == "GET":
-                    self.send_json(200, service.list_sessions(self.server.advertise_host))
+                    sessions = [{"kind": "desktop", **item}
+                                for item in service.list_sessions(self.server.advertise_host)["sessions"]]
+                    if phones is not None:
+                        sessions += phones.list_sessions(self.server.advertise_host)["sessions"]
+                    self.send_json(200, {"sessions": sessions})
                 elif method == "POST":
-                    self.create_session(service, body)
+                    self.create_session(body)
                 else:
                     raise MethodNotAllowed("GET, POST")
             elif len(parts) == 2 and parts[0] == "sessions":
                 self.allow(method, "DELETE")
-                service.release(require_session_id(parts[1]))
+                self.service_for(self.query_kind(url)).release(require_session_id(parts[1]))
                 self.send_json(200, {"session_id": parts[1], "status": "released"})
             elif len(parts) == 3 and parts[0] == "sessions" and parts[2] == "renew":
                 self.allow(method, "POST")
-                lease = service.renew(require_session_id(parts[1]))
-                self.send_json(200, service.session_document(lease, self.server.advertise_host))
+                chosen = self.service_for(self.query_kind(url))
+                lease = chosen.renew(require_session_id(parts[1]))
+                self.send_json(200, chosen.session_document(lease, self.server.advertise_host))
+            elif len(parts) == 3 and parts[0] == "sessions" and parts[2] == "phone":
+                self.allow(method, "POST")
+                action, params = self.action_request(body)
+                self.send_action_result(
+                    self.service_for("phone").phone_action(require_session_id(parts[1]), action, params))
             elif len(parts) == 3 and parts[0] == "sessions" and parts[2] == "desktop":
                 self.allow(method, "POST")
                 action, params = self.action_request(body)
@@ -1422,8 +1434,27 @@ class PoolHandler(BaseHTTPRequestHandler):
         request = self.json_object(body)
         return request.pop("action", None), request
 
-    def create_session(self, service, body):
+    def service_for(self, kind):
+        """The lease service for ``kind``: desktops (the default) or phones."""
+        if kind is None or kind == "desktop":
+            return self.server.service
+        if kind == "phone":
+            if self.server.phone_service is None:
+                raise PoolError(503, "phone_unavailable", "this pool has no phone runtime configured")
+            return self.server.phone_service
+        raise PoolError(400, "invalid_kind", 'kind must be "desktop" or "phone"')
+
+    @staticmethod
+    def query_kind(url):
+        """The ``kind`` query parameter (None when absent); more than one value is refused."""
+        kinds = parse_qs(url.query, keep_blank_values=True).get("kind", [])
+        if len(kinds) > 1:
+            raise PoolError(400, "invalid_kind", "kind may be given once")
+        return kinds[0] if kinds else None
+
+    def create_session(self, body):
         request = self.json_object(body)
+        service = self.service_for(request.get("kind"))
         session_id = require_session_id(request.get("session_id"))
         headful = request.get("headful", False)
         if not isinstance(headful, bool):
@@ -1450,8 +1481,9 @@ class PoolHTTPServer(CappedConnections, ThreadingHTTPServer):
         sock.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
                      b"Content-Length: %d\r\nRetry-After: 1\r\nConnection: close\r\n\r\n%s" % (len(body), body))
 
-    def __init__(self, address, service, advertise_host=None, log_requests=True):
+    def __init__(self, address, service, advertise_host=None, log_requests=True, phone_service=None):
         self.service = service
+        self.phone_service = phone_service  # leases phones when configured (ops/phone-pool/phone_service.py)
         self.log_requests = log_requests
         host = address[0]
         if ":" in host:
@@ -1496,7 +1528,9 @@ def _sweep(service, stop, interval):
 def serve(server, sweep_seconds=60, gateway=None):
     """Serve until SIGINT or SIGTERM, then stop the sweeper and gateway and drain the pool; returns an exit code."""
     stop = threading.Event()
-    sweeper = threading.Thread(target=_sweep, args=(server.service, stop, sweep_seconds), daemon=True)
+    services = [server.service] + ([server.phone_service] if server.phone_service is not None else [])
+    sweepers = [threading.Thread(target=_sweep, args=(service, stop, sweep_seconds), daemon=True)
+                for service in services]
 
     def on_signal(signum, _frame):
         _log(f"signal {signum}: draining")
@@ -1505,19 +1539,22 @@ def serve(server, sweep_seconds=60, gateway=None):
     previous = {sig: signal.signal(sig, on_signal) for sig in (signal.SIGINT, signal.SIGTERM)}
     status = 0
     try:
-        sweeper.start()
+        for sweeper in sweepers:
+            sweeper.start()
         server.serve_forever()
     finally:
         stop.set()
-        sweeper.join()
+        for sweeper in sweepers:
+            sweeper.join()
         if gateway is not None:
             gateway.shutdown()
             gateway.server_close()
-        try:
-            server.service.drain()
-        except PoolError as exc:
-            _log(f"drain failed: {exc.message}")
-            status = 1
+        for service in services:
+            try:
+                service.drain()
+            except PoolError as exc:
+                _log(f"drain failed: {exc.message}")
+                status = 1
         server.server_close()
         for sig, handler in previous.items():
             signal.signal(sig, handler)
@@ -1610,6 +1647,16 @@ def main(argv=None):
                         help="command that (re)applies the VM egress firewall when the isolation probe finds a leak")
     parser.add_argument("--no-isolation-check", action="store_true",
                         help="lease without proving that boxes cannot reach the pool host (development only)")
+    parser.add_argument("--phone-docker", default=env.get("OCEAN_PHONE_POOL_DOCKER"),
+                        help="docker command prefix of the phone runtime, e.g. 'docker --context colima-ocean-phones'; "
+                             "without it the pool leases no phones (kind=phone answers 503 phone_unavailable)")
+    parser.add_argument("--phone-max-sessions", type=int, default=None, help="phones leased at once (default 4)")
+    parser.add_argument("--phone-min-free-gb", type=float, default=None,
+                        help="free-disk floor of the phone runtime in GB (default 10)")
+    parser.add_argument("--phone-apk-root", default=env.get("OCEAN_PHONE_POOL_APK_ROOT"),
+                        help="the only directory install_apk installs from (default: installs are refused)")
+    parser.add_argument("--phone-egress-fix-command", default=env.get("OCEAN_PHONE_POOL_EGRESS_FIX"),
+                        help="command that (re)applies the phone VM's egress firewall when its probe finds a leak")
     args = parser.parse_args(argv)
     try:
         token = require_token(args.token)
@@ -1625,8 +1672,19 @@ def main(argv=None):
                             egress_fix_command=shlex.split(args.egress_fix_command or ""))
     service = PoolService(runtime, token, args.seed_root, max_sessions=args.max_sessions,
                           ttl_seconds=args.ttl_seconds, min_free_gb=args.min_free_gb)
+    phones = None
+    phone_docker = shlex.split(args.phone_docker or "")
+    if phone_docker:
+        _alias_module()  # the phone modules import this module by name
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "phone-pool"))
+        import phone_service
+        limits = {name: value for name, value in (("max_sessions", args.phone_max_sessions),
+                                                  ("min_free_gb", args.phone_min_free_gb)) if value is not None}
+        phones = phone_service.build(phone_docker, token, apk_root=args.phone_apk_root,
+                                     egress_fix_command=shlex.split(args.phone_egress_fix_command or ""),
+                                     ttl_seconds=args.ttl_seconds, **limits)
     try:
-        server = PoolHTTPServer((args.host, args.port), service, args.advertise_host)
+        server = PoolHTTPServer((args.host, args.port), service, args.advertise_host, phone_service=phones)
     except PoolError as exc:
         parser.error(f"--advertise-host / OCEAN_BROWSER_POOL_ADVERTISE_HOST: {exc.message}")
     except OSError as exc:
@@ -1646,6 +1704,9 @@ def main(argv=None):
             _log(f"cannot bind the gateway on {gateway_host}:{args.gateway_port}: {exc.strerror or exc}")
             server.server_close()
             return 1
+        if phones is not None:
+            gateway.phone_service = phones
+            phones.gateway_port = service.gateway_port
     try:
         removed = service.reconcile()
     except PoolError as exc:
@@ -1655,14 +1716,24 @@ def main(argv=None):
             gateway.server_close()
         server.server_close()
         return 1
+    if phones is not None:
+        # A phone runtime that is down must not stop desktops: phones refuse closed (503) and every
+        # sweep retries the reconcile until the runtime answers again.
+        try:
+            _log(f"phone runtime ready (removed {phones.reconcile()} orphaned phone sessions)")
+        except PoolError as exc:
+            _log(f"phone runtime unreachable, refusing phone leases until it answers: {exc.message}")
     host, port = server.server_address[:2]
     canaries = []
     try:
         if not args.no_isolation_check:
             targets, canaries = isolation_targets(server, gateway)
-            service.configure_isolation(targets)
-            result = service.check_isolation()
-            _log(f"isolation {'ok' if result['ok'] else 'FAILED, refusing leases'}: {result['detail']}")
+            for name, checked in (("isolation", service), ("phone isolation", phones)):
+                if checked is None:
+                    continue
+                checked.configure_isolation(targets)
+                result = checked.check_isolation()
+                _log(f"{name} {'ok' if result['ok'] else 'FAILED, refusing leases'}: {result['detail']}")
         via = f"; gateway on {_url_host(gateway.server_address[0])}:{gateway.server_address[1]}" if gateway else ""
         _log(f"listening on {_url_host(host)}:{port}{via} (removed {removed} orphaned containers)")
         return serve(server, gateway=gateway)

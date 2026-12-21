@@ -242,14 +242,15 @@ class PoolRoundTripTests(unittest.TestCase):
         docker = FakeDocker(self)
         docker.answers[("run", "--detach")] = [("cid-phone\n", 0), ("cid-view\n", 0)]
         docker.answers[("port", "cid-phone", "6080/tcp")] = ("127.0.0.1:42000\n", 0)
-        docker.answers[("info", "--format")] = ("/var/lib/docker\n", 0)
+        # The pool measures free disk with `df` in a throwaway container (KiB columns).
+        docker.answers[("run", "--rm")] = ("Filesystem 1024-blocks Used Available Capacity Mounted on\n"
+                                           "overlay 209715200 1 104857600 1% /\n", 0)
         with tempfile.TemporaryDirectory() as seeds:
             service = phone.phone_pool(token=TOKEN, seed_root=seeds)
             self.assertEqual(service.max_sessions, 4)
-            with patch.object(pool.shutil, "disk_usage", return_value=type("U", (), {"free": 100 * pool.BYTES_PER_GB})()):
-                lease = service.acquire("s1")
-                self.assertEqual(lease.container.vnc_port, 42000)
-                service.release("s1")
+            lease = service.acquire("s1")
+            self.assertEqual(lease.container.vnc_port, 42000)
+            service.release("s1")
         self.assertIn(["docker", "volume", "rm", "ocean-phone-data-s1"], docker.calls)
         self.assertIsNone(service.lease("s1"))
 
