@@ -556,6 +556,8 @@ transcripts by session id.
 
 ## Verification
 
+- `cargo test -p ocean-agent --test new_session_client_type` covers preservation
+  of present client types and the headless fallback for absent or blank values.
 - `cargo test -p ocean-agent session::` covers Recall hit ordering and phrase
   normalization, plus the persisted workspace-folder slug format.
 
