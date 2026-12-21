@@ -84,6 +84,31 @@ fn on_cloud_tts_failure(fallback_enabled: bool, device_speech_available: bool) -
     }
 }
 
+/// How handing the cloud audio to the `<audio>` element went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlayOutcome {
+    /// Playback was started (the `play()` promise may still reject later).
+    Started,
+    /// The mp3 bytes could not be wrapped in a Blob.
+    BlobFailed,
+    /// The Blob could not be given an object URL.
+    UrlFailed,
+    /// The persistent element was never primed by a user gesture.
+    NotPrimed,
+}
+
+/// Did playback fail before it started, so the reply would be lost?
+fn playback_needs_fallback(outcome: PlayOutcome) -> bool {
+    outcome != PlayOutcome::Started
+}
+
+/// The `play()` promise rejected with this DOMException name: should the reply
+/// be read on-device instead? Not for an `AbortError`: that is what a barge-in
+/// `stop()` (pause) causes, and the user asked for silence.
+fn play_rejection_needs_fallback(error_name: &str) -> bool {
+    error_name != "AbortError"
+}
+
 /// The device's own speech engine (Web Speech `speechSynthesis`), if this
 /// browser or WebView exposes one. Checked by property, not by `instanceof`,
 /// so a WebView that lacks the API entirely yields `None` instead of throwing.
@@ -200,13 +225,18 @@ pub fn speak(text: String, muted: RwSignal<bool>) {
                 return;
             }
         };
-        play_mp3(bytes);
+        if playback_needs_fallback(play_mp3(bytes, &text, muted)) {
+            fall_back(&text, muted);
+        }
     });
 }
 
 /// Build a Blob from mp3 bytes, object-URL it, and play through the persistent
-/// audio element. Revokes the URL when playback ends.
-fn play_mp3(bytes: Vec<u8>) {
+/// audio element. Revokes the URL when playback ends. Returns how far it got,
+/// so the caller can read the reply on-device if it never started. A later
+/// rejection of the `play()` promise (autoplay blocked, undecodable audio)
+/// falls back here, unless it was a barge-in `stop()`.
+fn play_mp3(bytes: Vec<u8>, text: &str, muted: RwSignal<bool>) -> PlayOutcome {
     // Uint8Array → Blob([..], {type:"audio/mpeg"}).
     let array = js_sys::Uint8Array::from(bytes.as_slice());
     let parts = js_sys::Array::new();
@@ -217,14 +247,14 @@ fn play_mp3(bytes: Vec<u8>) {
         Ok(b) => b,
         Err(_) => {
             log::warn!("tts: failed to build blob");
-            return;
+            return PlayOutcome::BlobFailed;
         }
     };
     let url = match Url::create_object_url_with_blob(&blob) {
         Ok(u) => u,
         Err(_) => {
             log::warn!("tts: failed to create object url");
-            return;
+            return PlayOutcome::UrlFailed;
         }
     };
 
@@ -237,7 +267,7 @@ fn play_mp3(bytes: Vec<u8>) {
             None => {
                 log::warn!("tts: not primed — call tts::prime() from a gesture handler");
                 let _ = Url::revoke_object_url(&url);
-                return;
+                return PlayOutcome::NotPrimed;
             }
         };
 
@@ -259,14 +289,26 @@ fn play_mp3(bytes: Vec<u8>) {
         audio.set_onended(Some(on_ended.unchecked_ref()));
 
         // play() returns a promise that rejects if autoplay is blocked. With a
-        // primed element this should succeed even on mobile. If it still fails
-        // the audio is silently skipped (no crash).
+        // primed element this should succeed even on mobile. If it still fails,
+        // read the reply on-device instead (no crash) — except for the
+        // AbortError a barge-in pause causes.
         if let Ok(promise) = audio.play() {
+            let text = text.to_string();
             spawn_local(async move {
-                let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+                if let Err(err) = wasm_bindgen_futures::JsFuture::from(promise).await {
+                    let name = js_sys::Reflect::get(&err, &wasm_bindgen::JsValue::from_str("name"))
+                        .ok()
+                        .and_then(|n| n.as_string())
+                        .unwrap_or_default();
+                    log::warn!("tts: play() rejected ({name})");
+                    if play_rejection_needs_fallback(&name) {
+                        fall_back(&text, muted);
+                    }
+                }
             });
         }
-    });
+        PlayOutcome::Started
+    })
 }
 
 /// Is Ocean currently speaking? True only while the persistent audio element is
@@ -351,5 +393,28 @@ mod tests {
             on_cloud_tts_failure(false, false),
             CloudTtsFailure::StaySilent
         );
+    }
+
+    #[test]
+    fn a_play_time_failure_falls_back_but_started_playback_does_not() {
+        for failed in [
+            PlayOutcome::BlobFailed,
+            PlayOutcome::UrlFailed,
+            PlayOutcome::NotPrimed,
+        ] {
+            assert!(playback_needs_fallback(failed), "{failed:?}");
+        }
+        // Never read a reply twice.
+        assert!(!playback_needs_fallback(PlayOutcome::Started));
+    }
+
+    #[test]
+    fn a_rejected_play_falls_back_unless_the_user_barged_in() {
+        // Autoplay blocked, or audio the element cannot decode.
+        assert!(play_rejection_needs_fallback("NotAllowedError"));
+        assert!(play_rejection_needs_fallback("NotSupportedError"));
+        // `stop()` pauses mid-load: the promise rejects with AbortError. The
+        // user just talked over Ocean, so it must stay quiet.
+        assert!(!play_rejection_needs_fallback("AbortError"));
     }
 }
