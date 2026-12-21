@@ -65,6 +65,10 @@ IMAGE="ocean-browser:latest"
 VM_CPUS=12
 VM_MEMORY_GIB=48
 VM_DISK_GIB=40
+# Colima keeps the root filesystem on a second disk (`colima start --help`:
+# "--root-disk int  disk size in GiB for the root filesystem (default 20)").
+VM_ROOT_DISK_GIB=20
+VM_HOST_DISK_GIB=$((VM_DISK_GIB + VM_ROOT_DISK_GIB))
 # Colima keeps every VM disk under COLIMA_HOME; export it so the guard and colima agree.
 export COLIMA_HOME="${COLIMA_HOME:-$HOME/.colima}"
 POOL_DIR="$HOME/.local/share/ocean/browser-pool"
@@ -224,6 +228,35 @@ PATH="$LAUNCH_PATH" command -v docker >/dev/null || \
   fail "The docker CLI is required on the LaunchAgent PATH; run brew install docker."
 SERVICE_SRC="$REPO/ops/browser-pool/pool_service.py"
 [[ -f "$SERVICE_SRC" ]] || fail "Missing $SERVICE_SRC."
+
+# An older Colima without these flags would silently mount the operator's home
+# or size the root disk on its own; refuse instead.
+COLIMA_HELP="$(colima start --help 2>&1)" || fail "Cannot read colima start --help."
+[[ "$COLIMA_HELP" == *"disable with 'none'"* ]] || \
+  fail "This Colima cannot start a VM without host mounts (--mount none); upgrade colima."
+[[ "$COLIMA_HELP" == *"--root-disk"* ]] || \
+  fail "This Colima has no --root-disk flag, so the VM's host disk use is not bounded; upgrade colima."
+
+# Both VM disks are sparse files under COLIMA_HOME that can grow to their full
+# size, so the host must have room for whatever they have not yet allocated.
+existing_parent() {
+  local path="$1"
+  while [[ ! -e "$path" ]]; do path="$(dirname "$path")"; done
+  printf '%s\n' "$path"
+}
+VM_DIR="$COLIMA_HOME/_lima/$CONTEXT"
+ALLOCATED_KIB=0
+if [[ -e "$VM_DIR" ]]; then
+  ALLOCATED_KIB="$(du -sk "$VM_DIR" | awk 'NR == 1 { print $1 }')" || fail "Cannot measure $VM_DIR."
+  [[ "$ALLOCATED_KIB" =~ ^[0-9]+$ ]] || fail "Cannot measure $VM_DIR."
+fi
+FREE_KIB="$(df -Pk "$(existing_parent "$COLIMA_HOME")" | awk 'NR == 2 { print $4 }')" || \
+  fail "Cannot read free space for $COLIMA_HOME."
+[[ "$FREE_KIB" =~ ^[0-9]+$ ]] || fail "Cannot read free space for $COLIMA_HOME."
+NEEDED_KIB=$((VM_HOST_DISK_GIB * 1024 * 1024 - ALLOCATED_KIB))
+if [[ "$NEEDED_KIB" -gt "$FREE_KIB" ]]; then
+  fail "The $PROFILE VM can use up to $VM_HOST_DISK_GIB GiB ($VM_DISK_GIB GiB data + $VM_ROOT_DISK_GIB GiB root) and needs $((NEEDED_KIB / 1024 / 1024)) GiB more; only $((FREE_KIB / 1024 / 1024)) GiB is free."
+fi
 mkdir -p "$POOL_DIR/seeds" "$LOG_DIR" "$(dirname "$PLIST_DST")" "$(dirname "$TOKEN_FILE")"
 [[ ! -d "$SERVICE_DST" ]] || fail "Service destination is a directory: $SERVICE_DST"
 
@@ -249,7 +282,8 @@ fi
 # Converge the VM to the capped shape. A running VM with the right shape is left
 # alone; a wrong shape is restarted with the caps. --activate=false keeps the
 # operator's current docker context; --mount none keeps the operator's files
-# out of the VM.
+# out of the VM. docker build streams its context over the API, so no mount is
+# needed for the image.
 vm_matches() {
   local listing
   listing="$(colima list --json)" || return 2
@@ -276,7 +310,8 @@ if colima status --profile "$PROFILE" >/dev/null 2>&1; then
 fi
 if ! colima status --profile "$PROFILE" >/dev/null 2>&1; then
   colima start --profile "$PROFILE" --runtime docker --cpu "$VM_CPUS" --memory "$VM_MEMORY_GIB" \
-    --disk "$VM_DISK_GIB" --mount none --activate=false || fail "Cannot start the $PROFILE VM."
+    --disk "$VM_DISK_GIB" --root-disk "$VM_ROOT_DISK_GIB" --mount none --activate=false || \
+    fail "Cannot start the $PROFILE VM."
 fi
 docker --context "$CONTEXT" build --tag "$IMAGE" "$REPO/ops/browser-pool" || \
   fail "Cannot build $IMAGE in the $CONTEXT docker context."
@@ -411,3 +446,4 @@ echo "Browser pool answered http://$ADVERTISE:$PORT/health."
 echo "Set the daemon's [browser] pool_url to http://$ADVERTISE:$PORT"
 echo "The pool token is OCEAN_BROWSER_POOL_TOKEN in $TOKEN_FILE (owner-only; not printed)."
 echo "Installed $LABEL on $BIND:$PORT with the $PROFILE VM and $IMAGE."
+echo "The $PROFILE VM can use up to $VM_HOST_DISK_GIB GiB of host disk ($VM_DISK_GIB GiB data + $VM_ROOT_DISK_GIB GiB root) under $COLIMA_HOME."

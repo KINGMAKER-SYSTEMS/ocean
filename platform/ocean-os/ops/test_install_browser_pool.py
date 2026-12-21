@@ -21,7 +21,13 @@ LABEL = "dev.risingtides.ocean-browser-pool"
 TOKEN = "f" * 16 + "0123456789abcdef" * 3
 TAILNET = "100.64.0.7"
 VM_START = ["start", "--profile", "ocean-browsers", "--runtime", "docker", "--cpu", "12",
-            "--memory", "48", "--disk", "40", "--mount", "none", "--activate=false"]
+            "--memory", "48", "--disk", "40", "--root-disk", "20", "--mount", "none",
+            "--activate=false"]
+# Lines from `colima start --help` (0.10.3) the installer relies on.
+COLIMA_HELP = """  -d, --disk int                    disk size in GiB (default 100)
+  -V, --mount strings               directories to mount, suffix ':w' for writable, disable with 'none'
+      --root-disk int               disk size in GiB for the root filesystem (default 20)"""
+GIB_KIB = 1024 * 1024
 
 MOCK = r'''
 import json, os, pathlib, plistlib, subprocess, sys
@@ -48,8 +54,18 @@ if name == "openssl":
 if name == "tailscale":
     assert args == ["ip", "-4"], args
     end(state.get("tailscale_status", 0), state.get("tailscale_ip", "100.64.0.7\nfd7a::1"))
+if name == "df":
+    assert args[0] == "-Pk" and len(args) == 2, args
+    state["df_path"] = args[1]
+    end(0, "Filesystem 1024-blocks Used Available Capacity Mounted on\n"
+        f"/dev/fixture 999999999 1 {state.get('free_kib', 500 << 20)} 1% /")
+if name == "du":
+    assert args[0] == "-sk" and len(args) == 2, args
+    end(0, f"{state.get('allocated_kib', 0)}\t{args[1]}")
 if name == "colima":
     vm = state.get("vm")
+    if args == ["start", "--help"]:
+        end(0, state.get("help", os.environ["POOL_COLIMA_HELP"]))
     if args[0] == "status":
         end(0 if vm and vm["status"] == "Running" else 1)
     if args == ["list", "--json"]:
@@ -159,7 +175,7 @@ class BrowserPoolInstaller(unittest.TestCase):
         mock.write_text(f"#!{sys.executable}\n" + MOCK)
         mock.chmod(0o755)
         for name in ("uname", "brew", "openssl", "tailscale", "colima", "docker",
-                     "launchctl", "lsof", "curl", "sleep", "plutil"):
+                     "launchctl", "lsof", "curl", "sleep", "plutil", "df", "du"):
             (self.bin / name).symlink_to(mock)
         launch_docker = self.root / "homebrew/bin/docker"
         launch_docker.parent.mkdir(parents=True)
@@ -168,6 +184,7 @@ class BrowserPoolInstaller(unittest.TestCase):
         self.env.update(PATH=f"{self.bin}:/usr/bin:/bin:/usr/sbin:/sbin",
                         POOL_FIXTURE_ROOT=str(self.root),
                         OCEAN_POOL_FIXTURE_HOME=str(self.home),
+                        POOL_COLIMA_HELP=COLIMA_HELP,
                         OCEAN_BROWSER_POOL_HEALTH_ATTEMPTS="3")
         real_plutil = shutil.which("plutil")
         if real_plutil:
@@ -198,7 +215,8 @@ class BrowserPoolInstaller(unittest.TestCase):
 
     def calls(self, name, action=None):
         return [c[1:] for c in self.state()["calls"]
-                if c[0] == name and (action is None or c[1] == action)]
+                if c[0] == name and (action is None or c[1] == action)
+                and c[1:] != ["start", "--help"]]  # the flag probe is asserted separately
 
     def rendered(self):
         return plistlib.loads(self.plist.read_bytes())
@@ -227,6 +245,13 @@ class BrowserPoolInstaller(unittest.TestCase):
     def test_install_creates_capped_vm_builds_image_and_renders_owner_only_plist(self):
         result = self.run_script()
         self.assertEqual(self.calls("colima", "start"), [VM_START])
+        # No host directory is ever mounted; the build context reaches the VM over
+        # the docker API from the checkout path, not through a mount.
+        for call in self.calls("colima"):
+            if "--mount" in call:
+                self.assertEqual(call[call.index("--mount") + 1], "none")
+        self.assertIn("up to 60 GiB of host disk (40 GiB data + 20 GiB root)", result.stdout)
+        self.assertEqual(self.state()["df_path"], str(self.home))
         self.assertEqual(self.calls("docker"), [["--context", "colima-ocean-browsers", "build",
                                                  "--tag", "ocean-browser:latest",
                                                  str(self.repo / "ops/browser-pool")]])
@@ -301,6 +326,34 @@ class BrowserPoolInstaller(unittest.TestCase):
         self.assertEqual([c[0] for c in self.state()["calls"]], ["uname"] * 4)
         self.assertFalse(self.token_file.exists())
         self.assert_no_staging()
+
+    def test_colima_without_mount_none_or_root_disk_is_refused(self):
+        for help_text, message in (
+                (COLIMA_HELP.replace(", disable with 'none'", ""), "--mount none"),
+                (COLIMA_HELP.replace("--root-disk", "--rootfs"), "--root-disk")):
+            with self.subTest(message=message):
+                self.configure(help=help_text)
+                self.assertIn(message, self.run_script(ok=False).stderr)
+        self.assertEqual(self.calls("colima", "start"), [])
+        self.assertFalse(self.token_file.exists())
+        self.assertFalse(self.plist.exists())
+
+    def test_free_space_preflight_counts_data_and_root_disks(self):
+        self.configure(free_kib=60 * GIB_KIB - 1)
+        result = self.run_script(ok=False)
+        self.assertIn("up to 60 GiB (40 GiB data + 20 GiB root)", result.stderr)
+        self.assertEqual(self.calls("colima", "start"), [])
+        self.assertFalse(self.token_file.exists())
+        self.configure(free_kib=60 * GIB_KIB)
+        self.run_script()
+        self.assertEqual(self.calls("colima", "start"), [VM_START])
+
+    def test_free_space_preflight_credits_space_an_existing_vm_already_holds(self):
+        (self.home / ".colima/_lima/colima-ocean-browsers").mkdir(parents=True)
+        self.configure(free_kib=10 * GIB_KIB, allocated_kib=50 * GIB_KIB)
+        self.run_script()
+        self.configure(allocated_kib=50 * GIB_KIB - 1)
+        self.run_script(ok=False)
 
     def test_internal_colima_home_override_is_accepted(self):
         colima_home = self.root / "colima-internal"
