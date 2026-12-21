@@ -122,5 +122,25 @@ class BrowserPoolImageContract(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
+class LiveSmokeScriptContract(unittest.TestCase):
+    """smoke_live.sh is never run here (it needs a real pool); keep it parseable and its crypto right."""
+
+    def test_smoke_script_is_valid_bash_and_python(self):
+        script = POOL / "smoke_live.sh"
+        self.assertEqual(subprocess.run(["bash", "-n", str(script)], capture_output=True).returncode, 0)
+        text = script.read_text(encoding="utf-8")
+        body = text.split("<<'PY'\n", 1)[1].rsplit("\nPY\n", 1)[0]
+        library = body.split("\ntry:\n    main()", 1)[0]
+        probe = library + (
+            "\nassert vnc_response('12345678', bytes(16)) == vnc_response('123456789', bytes(16))"  # 8 chars count
+            "\nprint(novnc_websocket('http://10.0.0.1:8766/b/s/c/vnc/vnc.html#path=b/s/c/vnc/websockify&password=pw'))"
+        )
+        env = {"OCEAN_BROWSER_POOL_URL": "http://127.0.0.1:1", "OCEAN_BROWSER_POOL_TOKEN": "x",
+               "DOCKER": "docker", "LIMA_HOST_GATEWAY": "192.168.5.2", "PATH": "/usr/bin:/bin"}
+        result = subprocess.run(["python3", "-I", "-c", probe], capture_output=True, text=True, env=env, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)  # includes the DES known-answer self-test
+        self.assertEqual(result.stdout.strip(), "('ws://10.0.0.1:8766/b/s/c/vnc/websockify', 'pw')")
+
+
 if __name__ == "__main__":
     unittest.main()
