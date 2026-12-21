@@ -238,10 +238,11 @@ so they stay out of access logs. Give the operator `vnc_view_url` to watch and
 The box ports are published on the pool host's loopback only, because CDP has
 no authentication. A gateway makes them reachable from another machine. It
 listens on `--gateway-host` (default: the advertise host) and `--gateway-port`
-(default 8766). Lease links look like:
+(default 8766 when run by hand; the macOS installer passes 8768, because 8766
+was already taken on the Studio). Lease links look like:
 
-- `ws://<advertise>:8766/b/<session>/<cdp capability>/cdp/devtools/browser/<id>`
-- `http://<advertise>:8766/b/<session>/<vnc capability>/vnc/vnc.html#...`
+- `ws://<advertise>:<gateway port>/b/<session>/<cdp capability>/cdp/devtools/browser/<id>`
+- `http://<advertise>:<gateway port>/b/<session>/<vnc capability>/vnc/vnc.html#...`
 
 Each lease has one random capability per kind. An unknown session and a wrong
 capability both get 404. The gateway sets the `Host` header the box's
@@ -341,9 +342,9 @@ read-only root filesystem. `/tmp` and `/home/browser` (256 MiB, owned by uid
 1000, mode 0700) are tmpfs; everything the box writes goes there. The
 profile volume is mounted read-only and copied into the tmpfs profile at
 start. Helper containers (seed copy, disk check, isolation probe) are
-hardened the same way with a 16-task limit. Whether the read-only root and the
-task limit hold under real Chromium load is checked by `smoke_live.sh`, not
-yet measured.
+hardened the same way with a 16-task limit. In the first live test
+(2026-12-21) the read-only root held, and a box used 142-214 tasks of its 512
+with up to three real sites open.
 
 ### Seed profiles
 
@@ -394,6 +395,114 @@ Run the checks from `platform/ocean-os`; no Docker is required:
 ```sh
 python3 -B -m unittest discover -s ops/browser-pool -p 'test_*.py'
 ```
+
+### Install on macOS
+
+`ops/install-browser-pool.sh` sets up the whole pool on a Mac: a Colima VM, the
+`ocean-browser` image, an egress firewall inside the VM, and a LaunchAgent that
+runs `pool_service.py` and the session gateway. Run it from a checkout:
+
+```sh
+platform/ocean-os/ops/install-browser-pool.sh
+```
+
+Installing on a shared host, such as the Studio, needs the host owner's OK
+first. It starts a 48 GiB VM and can use 60 GiB of disk.
+
+| Flag | Meaning |
+| --- | --- |
+| `--bind ADDRESS` | IPv4 address to listen on. Default: the Mac's `tailscale ip -4`. `0.0.0.0` is accepted only when given here; the pool then advertises the Tailscale address and prints a warning. |
+| `--port PORT` | Pool API port, 1-65535. Default `8765`. |
+| `--gateway-port PORT` | Session gateway port on the advertised address, 1-65535. Default `8768`. Must differ from `--port`. |
+| `--uninstall` | Unload the LaunchAgent and stop the VM. Keeps the token, the pool files, seed profiles and the VM disks. |
+| `--purge` | With `--uninstall` only. Also deletes the VM, the pool files, logs, seed profiles and the token. |
+
+There is no `--dry-run`. Without `--bind`, the installer stops if it cannot read
+a Tailscale address. If another program holds either port, it stops and keeps
+the previous pool running. Installing needs Homebrew only when `colima` or
+`docker` is missing.
+
+**VM size.** The VM is the Colima profile `ocean-browsers` (docker context
+`colima-ocean-browsers`) with 12 CPUs, 48 GiB of memory, a 40 GiB data disk and
+a 20 GiB root disk. That is 60 GiB of host disk at most. Before it touches
+anything, the installer checks the host has room for all of it and that
+`COLIMA_HOME` does not resolve under `/Volumes`.
+
+The VM lives in a Colima home of its own, `~/.local/share/ocean/colima`, not
+in `~/.colima`. Every VM in one Colima home shares one virtual network, and on
+a Mac that already runs Colima VMs that sharing let the new VM's address land
+on another VM during the first live test. Setting `COLIMA_HOME` picks another
+directory, but the installer refuses any home that holds a profile other than
+`ocean-browsers`. `--uninstall` and `--purge` use the same home, and `--purge`
+deletes the default one. It starts the VM with
+`--mount none`, so the VM sees none of your files, and refuses a Colima that
+lacks that option or `--root-disk`. It does not switch your active docker
+context. A running VM with the wrong size or any mount is restarted with the
+right ones.
+
+**Egress firewall.** `ops/browser-pool/ocean-pool-egress` runs as root inside
+the VM and is installed at `/usr/local/sbin/ocean-pool-egress`. It drops
+traffic from session networks (`obp-*` bridges, `10.213.0.0/16`) to the Mac's
+loopback, the tailnet, private and link-local ranges and the VM's own
+services. It keeps internet access and DNS to the resolvers Docker uses.
+
+- `ocean-pool-egress apply` installs the rules. It does nothing when they are
+  already in place, so it is safe to repeat. The installer adds it to the VM's
+  Colima provision list so it runs on every VM start. The pool also runs it
+  as `--egress-fix-command` when its isolation check finds a leak.
+- `ocean-pool-egress check [HOST]` exits 0 only when every rule is in place
+  and a throwaway box can reach `HOST` (default `example.com`) on port 443.
+
+The installer runs `apply` and then `check` before it loads the LaunchAgent,
+and stops if either fails. It edits only its own marked provision block in
+`$COLIMA_HOME/ocean-browsers/colima.yaml` and refuses to touch provision
+entries it did not write.
+
+**Token.** The installer creates `OCEAN_BROWSER_POOL_TOKEN` in
+`~/.config/ocean-rs/browser-pool.env` (owner-only) and reuses it on later runs.
+It never prints the token. The service gets it through the LaunchAgent
+environment, not on its command line. Put the same token in the daemon's auth
+file as `{"browser-pool": {"key": "<token>"}}`, or in its environment as
+`OCEAN_BROWSER_POOL_TOKEN`.
+
+**What the installer sets.** It copies `pool_service.py` and `gateway.py` to
+`~/.local/share/ocean/browser-pool/` (seed profiles go in `seeds/` there), builds
+the image from the checkout, and loads the LaunchAgent
+`dev.risingtides.ocean-browser-pool`. It passes `--min-free-gb 5`, because the
+VM's data disk is small and already holds the image. The health check needs
+the job to own both the API and the gateway port. Re-running is safe: a failed
+health check restores the previous LaunchAgent and files. Logs are in
+`~/Library/Logs/ocean-browser-pool/stderr.log`.
+
+**Measured** (2026-12-21, Mac Studio M5 Ultra, Colima 0.10.3, Chromium 156):
+
+| What | Result |
+| --- | --- |
+| First install (VM create, image build, firewall, LaunchAgent) | 1 min 42 s |
+| Re-install with nothing changed | 15.8 s |
+| `--uninstall --purge` | 8.2 s |
+| Image | 1.74 GB on disk, 459 MB of content |
+| Box cold start (lease request to Chromium answering CDP) | about 1 s |
+| Box memory, idle | 258 MiB |
+| Box memory, 3 real sites open | 576 MiB |
+| Box memory cap | 2 GiB |
+
+At about 0.6 GiB a busy box, the default 20 sessions fit the 48 GiB VM.
+
+When it finishes it prints the daemon's pool address. Paste this into the
+daemon's `ocean.toml`, using the printed address:
+
+```toml
+[browser]
+backend = "remote"
+pool_url = "http://<pool-host>:8765"
+```
+
+Then run `ops/browser-pool/smoke_live.sh` on the pool host (see the live smoke test in the Browser pool section).
+
+Remove everything with `ops/install-browser-pool.sh --uninstall --purge`.
+Checks that need no Docker or Colima: `bash -n ops/install-browser-pool.sh` and
+`python3 -B ops/test_install_browser_pool.py`.
 
 ## Local model sessions
 Configure local models in the **Ocean daemon** environment. Each list takes
