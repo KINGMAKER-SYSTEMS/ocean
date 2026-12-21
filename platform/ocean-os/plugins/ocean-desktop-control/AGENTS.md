@@ -462,3 +462,21 @@ QuickTime trimming stands at 0 passes in 8 runs. The five runs of this night eac
 Checks: pilot 579 OK (3 skipped), bench 100 OK, ordinary tables 121 and 117 steps with 0 cards and 0 of 2 must-pause steps missed.
 
 Hard tier after batch 40: 48 passes in 148 cold runs, across 18 of the 33 tasks. No Skydive baseline has been run.
+
+### Batches 41 to 45 (2026-12-21): one model that plans and sees
+
+- The planner model on the Studio reads pictures. It had been recorded here as text-only, which was wrong: a second, slower model on this Mac did all the looking. With `--sight-url` and `--sight-model` equal to the planner's, `cfg.planner_sees` is on: while a picture is being worked on, the front window's picture goes into the planner's own request (`_planner_picture`), everything outside that window painted grey by the helper (`capture` with `keep`). A pilot prints which model is its eyes when it starts, or that it has none.
+- Give-up rules: three undo keys in one reply no longer count as "the same thing again", and a third reply without a command gets one reasoned turn before the person is asked.
+- Batch 41 (planner as eyes only): QuickTime 1 of 2, crop 0 of 4, both cut short by those give-up rules.
+- Batch 42 (planner sees): QuickTime 1 of 2 in 109 s. The trim was right for the first time (4.7 s of sound exported), saved one folder up from the one asked for. Crop 0 of 4: cropped, typed the word, then marked "Text Style" as high risk, which the bench denies.
+- Batch 43 (DeepSeek V4.1 Flash plans and sees): crop 0 of 4. It had cropped by 25 s, then one reply waited 84 s behind another person's long chat and it kept looking. The QuickTime run was stopped by hand to free the model and is not counted.
+- Batch 44 is not counted: started without the sight flags, so the pilot was blind.
+- Batch 45 (planner sees, other work on the server): crop 2 of 4 in 206 s, the first time through to the end: cropped, APPROVED in red, a 600-wide JPEG in the right folder. The red text was too small to count and the original had been cropped. QuickTime 1 of 2, cut at 240 s with a median of 11 s per reply; exported to the right folder, not trimmed.
+- `panels.elsewhere`: a save panel in a folder this task has not used is pointed out before the button is pressed. It came up in both runs of batch 45, and both files went where they were asked for.
+- `_ask_keep` and `_copy_first`: when a file from before the task is open in front, one side question ("change, copy or read") settles what happens to it; before the first change to one that has to stay, the pilot runs File > Duplicate. A reminder alone did nothing (0 of 3). The question is right on 18 of 20 requests; none of the edits in place was taken for a copy. Not yet seen live.
+- The planner's speed depends on what else the server does: 29 to 40 tokens a second between video renders and 6 to 13 during one, measured minutes apart. Compare times between batches only with that in mind.
+- The up-front plan had not begun to arrive after 20 s in 15 of 86 runs, so those runs lost 20 s for nothing. Not changed yet.
+
+Checks: pilot 589 OK (3 skipped).
+
+Hard tier after batch 45: 48 passes in 155 cold runs, across 18 of the 33 tasks. QuickTime trimming 0 of 11. No Skydive baseline has been run.
