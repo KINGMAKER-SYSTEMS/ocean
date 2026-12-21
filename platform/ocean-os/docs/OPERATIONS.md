@@ -129,6 +129,17 @@ under the system temporary directory); every process that shares a server must
 use the same one. The gate is Unix only. If the directory cannot be used for
 several seconds, a turn falls back to the per-process gate.
 
+Both settings below are opt-in; with neither set, each URL keeps its own line
+per model. A server reached by more than one URL (a relay and a direct port)
+looks like two servers, so name it: `OCEAN_LOCAL_SERVER` takes comma-separated
+`url=name` entries, and URLs given one name share one line per model, for
+example `OCEAN_LOCAL_SERVER=http://127.0.0.1:8110/v1=ds41u,http://100.113.218.15:8001/v1=ds41u`.
+`OCEAN_LOCAL_SERVER_PARALLEL` caps requests across all models of one named
+server, as comma-separated `name=n` entries, for example
+`OCEAN_LOCAL_SERVER_PARALLEL=ds41u=1`: a second model then waits for the
+server's slot even though its own model slot is free. A cap needs a named
+server and a count of at least 1; anything else sets no cap.
+
 Add a backup login in either of these ways:
 
 - Sign in through the daemon with an account label:
