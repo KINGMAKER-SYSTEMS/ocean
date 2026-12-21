@@ -295,3 +295,32 @@ Changed after it, all general:
 - Bench: windows are closed in rounds until none is left, because tabs of one window come into reach one at a time.
 
 Hard tier after batch 26: 22 passes in 91 cold runs across all builds. No Skydive baseline has been run.
+
+### Batches 27 and 28 (2026-12-20): nine long tasks twice, on a busy shared planner
+
+Nine hard tasks that need no sign-off (collect by content, merge chapters, crop and annotate, process ID, hex colours, combine memos, duplicate photos, tidy downloads, fill a PDF form), one run each, twice: plain (27), then with the planner thinking before every step (28).
+
+Both ran while the shared planner endpoint was several times slower than in batches 25 and 26, with replies of the same length:
+
+| batch | first token, median | whole reply, median | 90th percentile |
+|---|---|---|---|
+| 25 | 0.73 s | 1.4 s | 3.8 s |
+| 26 | 0.64 s | 1.1 s | 3.4 s |
+| 27 (plain) | 2.4 s | 5.5 s | 18.7 s |
+| 28 (thinking) | 6.2 s | 8.2 s | 23.3 s |
+
+So these two are a measure of the assistant on a busy shared model, not a clean comparison of thinking against not thinking.
+
+- Batch 27: 3 of 9 (process ID, tidy downloads, fill form). The up-front plan hit its 20 s limit on eight of nine tasks, so they ran without one. First actions came at 17 to 33 s.
+- Batch 28: 4 of 9 (the same three and combine memos). Merge 2 of 3, collect 2 of 4. Crop and annotate went the whole way for the first time (crop, text, resize to 600, export panel, name typed) and stopped at the last press: the planner itself marked an ordinary Save in the export panel as high risk, the bench declines high cards, and no file was written.
+- Duplicate photos and hex colours failed in both.
+- Three review cards in 18 runs: two medium (a Replace, a planner-marked Save), one high (that Save).
+
+What this showed and what changed:
+- The planner seat sits on a shared machine and its speed moved fourfold within the evening. Nothing in this plugin can fix that; a planner of its own is a decision for the machine's owner.
+- A plan that is being written when its deadline comes is now let finish (25 s more at most); one that has not begun is dropped as before.
+- The instructions now say that saving or exporting to a new file takes no risk mark. The gate is unchanged: it still honours any mark the planner sets and applies its own rules.
+
+Offline, by hand: on the 30 recorded single screens the planner's next move was right on about 28; the replay grader still does not know `goto` and menu paths, so that is a hand count, not a score.
+
+Hard tier after batch 28: 29 passes in 109 cold runs across all builds. No Skydive baseline has been run.

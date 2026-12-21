@@ -52,6 +52,30 @@ class PlanFirst(unittest.TestCase):
         log = log.get("log", log) if isinstance(log, dict) else log
         self.assertEqual([e["params"].get("combo") for e in log if e.get("method") == "key"], ["cmd+a"])
 
+    def test_a_plan_that_is_being_written_at_the_deadline_is_let_finish(self):
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            return chunks(PLAN, size=40, delay=0.12) if n == 1 else chunks(["key cmd+a", 'done "ok"'][min(n, 3) - 2])
+        self.h = h = Harness(rule, plan_first=True, plan_timeout_s=0.3, plan_grace_s=6.0)
+        h.fake("_fake.front", {"app": "Editor"})
+        done = h.wait_done(h.pilot.say(LONG)["task_id"], timeout=20)
+        self.assertTrue(done["ok"], done)
+        self.assertIn("  1. Editor: key cmd+a to select the text.", goal_text(h.model.requests[1]["body"]))
+        plan = [x for x in h.pilot.journal.history(done["task_id"]) if x.get("kind") == "plan"][0]
+        self.assertTrue(plan["ok"] and plan["ms"] > 300, plan)
+
+    def test_a_plan_that_has_not_begun_by_the_deadline_is_dropped(self):
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            return chunks(PLAN, size=4000, delay=1.5) if n == 1 else chunks(["key cmd+a", 'done "ok"'][min(n, 3) - 2])
+        self.h = h = Harness(rule, plan_first=True, plan_timeout_s=0.3, plan_grace_s=6.0)
+        h.fake("_fake.front", {"app": "Editor"})
+        done = h.wait_done(h.pilot.say(LONG)["task_id"], timeout=20)
+        self.assertTrue(done["ok"], done)
+        self.assertNotIn(prompts.PLAN, goal_text(h.model.requests[1]["body"]))
+        plan = [x for x in h.pilot.journal.history(done["task_id"]) if x.get("kind") == "plan"][0]
+        self.assertTrue(not plan["ok"] and plan["ms"] < 1400, plan)
+
     def test_a_short_goal_acts_at_once(self):
         h, done = self._run(["key cmd+a", 'done "ok"'], say="select everything here", plan_first=True)
         self.assertTrue(done["ok"], done)

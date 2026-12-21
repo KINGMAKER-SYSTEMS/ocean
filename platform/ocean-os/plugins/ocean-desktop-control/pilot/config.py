@@ -41,6 +41,7 @@ class Config:
     plan_reasoning: str = "low"
     plan_max_tokens: int = 1500
     plan_timeout_s: float = 20.0        # no plan by then: go on without one
+    plan_grace_s: float = 25.0          # unless the model has begun answering: then this much longer, at most
     think_always: bool = False          # let the planner reason before every reply, not only when stuck (slower; for measuring)
     stuck_max_tokens: int = 1500
     # Screen models that answer in the UI-TARS format (see pilot/tars.py).

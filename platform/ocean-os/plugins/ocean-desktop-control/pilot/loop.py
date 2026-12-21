@@ -2059,8 +2059,21 @@ class Pilot(object):
             self._call = call
         self._caption("Thinking it through.", "status", 8000)
         t0 = time.monotonic()
-        timer = threading.Timer(self.cfg.plan_timeout_s, call.cancel)
+        timers = []     # type: List[threading.Timer]
+
+        def deadline():
+            # A plan that is being written is let finish, within reason: on a busy shared model
+            # every plan was cut at the deadline and the long tasks then ran without one.
+            if (call.ttft_ms is not None or call.text) and self.cfg.plan_grace_s > 0 and len(timers) < 2:
+                more = threading.Timer(self.cfg.plan_grace_s, call.cancel)
+                more.daemon = True
+                timers.append(more)
+                more.start()
+            else:
+                call.cancel()
+        timer = threading.Timer(self.cfg.plan_timeout_s, deadline)
         timer.daemon = True
+        timers.append(timer)
         timer.start()
         text, err = "", None
         try:
@@ -2072,7 +2085,8 @@ class Pilot(object):
         except (ModelError, ModelCancelled, ModelTimeout, ModelUnavailable, OSError) as e:
             err = one_line(e, 160) or type(e).__name__
         finally:
-            timer.cancel()
+            for t in list(timers):
+                t.cancel()
             with self._cv:
                 if self._call is call:
                     self._call = None
