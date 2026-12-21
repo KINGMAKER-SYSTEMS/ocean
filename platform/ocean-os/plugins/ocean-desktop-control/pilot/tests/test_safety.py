@@ -167,6 +167,13 @@ class Labels(unittest.TestCase):
         self.assertEqual(tiers("press 1 ; press 2 ; press 3 ; press 4", shop),
                          ["high", "high", "high", "low"])
 
+    def test_a_button_that_only_says_download_is_reviewed(self):
+        # it fetches software or content onto this Mac; a button that names a file is an ordinary step
+        lib = ob_with("Studio", "Sound Library", [btn("Download"), btn("Download All…"), btn("Download and Install"),
+                                                  btn("Download PDF"), btn("Downloads"), btn("Show Downloads")])
+        self.assertEqual(tiers("press 1 ; press 2 ; press 3 ; press 4 ; press 5 ; press 6", lib),
+                         ["high", "high", "high", "low", "low", "low"])
+
     def test_newline_in_editor_terminal(self):
         code = ob_with("Code", "main.py - Visual Studio Code", [fld("Terminal 1", True, "AXTextArea")],
                        bundle="com.microsoft.VSCode")

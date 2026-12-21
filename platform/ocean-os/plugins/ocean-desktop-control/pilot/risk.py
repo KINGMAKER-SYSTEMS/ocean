@@ -117,6 +117,9 @@ MAIL_APPS = ("mail", "outlook", "spark", "airmail", "mimestream", "canary", "sup
 PANEL_SCHEMES = frozenset(["x-apple.systempreferences"])
 # A button whose whole name is one of these words commits to something.
 WHOLE_LABEL_HIGH = re.compile(r"^\s*(get|buy|install|order|subscribe|redeem)\s*$", re.I)
+# A button that only says to download: it fetches software or content onto this Mac, which the user is asked about first.
+# A longer name ("Download PDF", "Download invoice") names a file the user can see and is left alone.
+WHOLE_LABEL_FETCH = re.compile(r"^\s*(download|download all|download now|download and install|get all)(?:\s*(?:…|\.\.\.))?\s*$", re.I)
 # On a web page these one-word buttons commit to money; in a native app "Swap" or "Book" is usually harmless.
 WHOLE_LABEL_HIGH_WEB = re.compile(r"^\s*(rent|bid|book|reserve|sell|trade|swap|pay|donate|checkout)\s*$", re.I)
 # A long link or line of page text that still reads as a commitment.
@@ -1062,6 +1065,8 @@ def _rate_label(v: Verdict, cand: Optional[Candidate], lab: str, high_only: bool
             v.raise_to("high", reason)
     if cand is not None and any(WHOLE_LABEL_HIGH.match(part) for part in (cand.label or "").split(" / ")):
         v.raise_to("high", "pays, buys, orders or installs")
+    if cand is not None and any(WHOLE_LABEL_FETCH.match(part) for part in (cand.label or "").split(" / ")):
+        v.raise_to("high", "downloads software or content")
     if v.tier != "high" and not high_only:
         for reason, rx in MEDIUM_LABEL:
             if rx.search(lab):
