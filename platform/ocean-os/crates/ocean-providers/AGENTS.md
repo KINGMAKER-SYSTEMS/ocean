@@ -218,6 +218,7 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 
 ## Verification
 
+- Configured picker readiness: `cargo test -p ocean-providers --test configured_catalog_readiness`.
 - Run `cargo test -p ocean-providers operator_key` for Unix operator key reads and file validation.
 - Run `cargo test -p ocean-providers --test login_hub` for bearer key validation and URL rejection without echoing input.
 - Run `cargo test -p ocean-providers --test claude_fallback_matching` for Claude subscription fallback eligibility and policy vetoes using an explicit, credential-free environment.
