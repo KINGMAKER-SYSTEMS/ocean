@@ -213,7 +213,7 @@ class Task(object):
         self.declined = 0          # reviews the person said no to in this task
         self.declined_what = []    # type: List[str]  # those actions, as they were described
         self.declined_ctl = set()  # the controls they would have pressed, as (role, name): a no is to the control
-        self.look_cache = {}       # type: Dict[Tuple[str, str, str], Tuple[list, str]]  # an unchanged picture, asked again
+        self.look_cache = {}       # type: Dict[Tuple[str, str, str], Tuple[list, str, Optional[list]]]  # an unchanged picture, asked again
         self.held_back = None      # type: Optional[Tuple[str, int]]  a risky step held back mid-reply, and in which cycle
         self.drag_check = None     # type: Optional[Dict[str, Any]]  rows a drag and drop should have moved
         self.model_failures = 0
@@ -1892,6 +1892,7 @@ class Pilot(object):
         call = ModelCall()
         prev = None
         boxes, answer, err, frame, digest, cached = [], "", None, None, "", None
+        inner, closer_ms = None, None   # what a close-up of the one thing found shows inside it, as screen points
         try:
             b64, frame, digest = self._window_shot(cur)
             # a smaller copy to compare later ones with: two of these cost the screen model half the time
@@ -1900,7 +1901,7 @@ class Pilot(object):
             task.look_steps, task.pic_watch = task.steps, LOOK_TURNS
             cached = task.look_cache.get((digest, kind, q.lower()))
             if cached is not None:
-                boxes, answer = list(cached[0]), cached[1]     # the same picture, the same question
+                boxes, answer, inner = list(cached[0]), cached[1], cached[2]     # the same picture, the same question
             else:
                 with self._cv:
                     if self.epoch != epoch_box[0] or self.stopped:
@@ -1915,7 +1916,40 @@ class Pilot(object):
                     answer = one_line(text, 400)
                 else:
                     boxes = grounders.parse_boxes(text)
-                task.look_cache[(digest, kind, q.lower())] = (list(boxes), answer)
+            if kind == "find" and boxes and inner is None and self.cfg.look_closer:
+                # The whole window told a screen model a trim bar was all sound; a close-up of the bar showed
+                # where the sound began and ended. So a small thing, or one the planner looks for a second
+                # time on the same picture, is looked at again close up, and what is inside it is listed.
+                rect = _close_rect(frame, boxes[0])
+                if rect is not None and (cached is not None or (len(boxes) == 1 and
+                                                                 min(rect[4], rect[5]) <= self.cfg.look_closer_px)):
+                    t1 = time.monotonic()
+                    try:
+                        cap = self.deskd.call("capture", {"max_width": self.cfg.look_max_width, "format": "jpeg",
+                                                          "quality": 0.8, "out": "b64",
+                                                          "region": [round(v) for v in rect[:4]]}) or {}
+                        if cap.get("b64"):
+                            with self._cv:
+                                if self.epoch != epoch_box[0] or self.stopped:
+                                    return "abandon"
+                                if cached is not None:
+                                    prev = self._call      # no call of this look is registered yet
+                                call = ModelCall()
+                                self._call = call
+                            self._caption("Looking closer.", "status", 6000)
+                            for _ in self.sight.stream(grounders.look_messages("close", boxes[0][0] or q, cap["b64"]),
+                                                       call, 400, {"reasoning_effort": "none"}):
+                                pass
+                            cf = Frame.from_capture(cap)
+                            inner = []
+                            for label, x1, y1, x2, y2 in grounders.parse_boxes(grounders.strip_thinking(call.text or ""), 8):
+                                if (x2 - x1) * (y2 - y1) >= 850000:
+                                    continue      # the thing itself, not something inside it
+                                inner.append((label,) + cf.to_screen(x1, y1) + cf.to_screen(x2, y2))
+                            closer_ms = round((time.monotonic() - t1) * 1000)
+                    except (DeskdError, ModelError, ModelTimeout, ModelUnavailable, ValueError, OSError):
+                        inner = None       # the look itself stands; the close-up can be tried again
+            task.look_cache[(digest, kind, q.lower())] = (list(boxes), answer, inner)
         except ModelCancelled:
             return "abandon"
         except (DeskdError, ModelError, ModelTimeout, ModelUnavailable, ValueError, OSError) as e:
@@ -1931,10 +1965,18 @@ class Pilot(object):
             ax, ay = to_norm.to_norm(*frame.to_screen(x1, y1))
             bx, by = to_norm.to_norm(*frame.to_screen(x2, y2))
             places.append((one_line(label, 60).replace(";", ",") or "(no name)", ax, ay, bx, by))
-        self.journal.write(task.id, "look", {"mode": kind, "query": q, "ms": ms, "model": self.sight.model,
-                                             "error": err, "things": [list(p) for p in places],
-                                             "answer": answer or None, "image": digest,
-                                             "cached": cached is not None})
+        inside = []  # type: List[Tuple[str, int, int, int, int]]
+        for label, sx1, sy1, sx2, sy2 in (inner or []):
+            inside.append((one_line(label, 60).replace(";", ",") or "(no name)",) + to_norm.to_norm(sx1, sy1)
+                          + to_norm.to_norm(sx2, sy2))
+        row = {"mode": kind, "query": q, "ms": ms, "model": self.sight.model, "error": err,
+               "things": [list(p) for p in places], "answer": answer or None, "image": digest,
+               "cached": cached is not None}
+        if inner is not None:
+            row["inside"] = [list(p) for p in inside]
+        if closer_ms is not None:
+            row["closer_ms"] = closer_ms
+        self.journal.write(task.id, "look", row)
         key = "look %s %s" % (q.lower(), digest)
         again = key in task.found
         task.found.add(key)
@@ -1959,11 +2001,18 @@ class Pilot(object):
                     % (' for "%s"' % q if q else "",
                        "; ".join("%s: %d %d to %d %d" % p for p in places),
                        first[1], first[2], first[3], first[4]))
+            if inside:
+                note += (" A closer look at %s shows, inside it: %s. To move one of these (a handle to an edge, a knob "
+                         "to a mark), drag from its middle to where it should end up."
+                         % (first[0], "; ".join("%s: %d %d to %d %d" % p for p in inside)))
+        # a close-up made on this call is new to the planner, even when the look itself was a repeat
+        again = again and closer_ms is None
         task.looked, task.looked_ttl = note, (LOOK_TURNS if places else 0)
         task.notes.append(note + (" You looked at this same picture before and it has not changed: act on what it showed, or if that did not "
                                  "tell you what you need, ask it as a question, like look \"which of these is empty?\"."
                                  if again else ""))
-        task.recent.append("%s -> %s" % (what, ("answered" if kind == "ask" else "%d things" % len(places))))
+        task.recent.append("%s -> %s" % (what, ("answered" if kind == "ask" else
+                                                "%d things%s" % (len(places), ", %d inside it" % len(inside) if inside else ""))))
         if again:
             task.invalid += 1
         return None
@@ -3402,6 +3451,31 @@ def _reaches_declined(declined: set, a: Action, g, cur: Observation) -> bool:
 
 
 LOOK_TURNS = 4     # planner turns that what a look saw stays in front of it
+
+
+def _close_rect(frame: Frame, box: Tuple[str, float, float, float, float]) -> Optional[Tuple[float, float, float, float, float, float]]:
+    """Where on the screen to take a close-up of one thing a look found: its box with as
+    much again on every side (cut tight around the sound in a trim bar, the close-up showed
+    only sound; with the bar around it, where the sound began and ended), at least
+    160 x 80 points, kept inside the picture it was found in. Returns
+    (x, y, w, h, the thing's own width, its own height), or None when the thing already
+    fills most of that picture, so a close-up would show nothing new."""
+    _, x1, y1, x2, y2 = box
+    if (x2 - x1) * (y2 - y1) >= 600000:
+        return None
+    ax, ay = frame.to_screen(x1, y1)
+    bx, by = frame.to_screen(x2, y2)
+    w, h = bx - ax, by - ay
+    if w < 2 or h < 2:
+        return None
+    mx, my = max(12.0, w), max(12.0, h)
+    rw, rh = max(160.0, w + 2 * mx), max(80.0, h + 2 * my)
+    left, top = frame.to_screen(0, 0)
+    right, bottom = frame.to_screen(1000, 1000)
+    rw, rh = min(rw, right - left), min(rh, bottom - top)
+    rx = min(max(left, (ax + bx) / 2 - rw / 2), right - rw)
+    ry = min(max(top, (ay + by) / 2 - rh / 2), bottom - rh)
+    return (rx, ry, rw, rh, w, h)
 PIC_DIFFS_MAX = 10  # before-and-after questions to the screen model per task
 _SIGHT_VERBS = {"press": "click", "click": "click", "double_click": "double_click", "right_click": "right_click"}
 _NAV_KEYS = frozenset(["up", "down", "left", "right", "pageup", "pagedown", "tab", "space", "home", "end"])

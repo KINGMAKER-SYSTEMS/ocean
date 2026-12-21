@@ -329,6 +329,9 @@ LOOK_FIND = ('Find {target} in this screenshot. Reply with only JSON: [{{"label"
              '"bbox_2d": [x1, y1, x2, y2]}}], one item for each match, at most 6. Reply [] if it is not there.')
 LOOK_ASK = ("Answer from what this screenshot shows, in one or two short sentences. Say so if it cannot be told "
             "from the screenshot. The question: {target}")
+LOOK_CLOSE = ('This is a close-up of one part of a Mac app window: {target}. List each distinct thing drawn inside it: '
+              'blocks, bars, handles, knobs, marks, shapes, words. Reply with only JSON: [{{"label": "<a few words: its '
+              'colour and what it is>", "bbox_2d": [x1, y1, x2, y2]}}], at most 8 items.')
 DIFF_ASK = ("In one short sentence, say what changed in the picture or document shown in the window. If nothing in it "
             "changed, reply exactly: nothing changed.")
 
@@ -345,15 +348,16 @@ def diff_messages(before_b64: str, after_b64: str, mime: str = "image/jpeg") -> 
         {"type": "text", "text": DIFF_ASK}]}]
 
 
-LOOK_KINDS = ("list", "find", "ask")
+LOOK_KINDS = ("list", "find", "ask", "close")
 
 
 def look_messages(kind: str, words: str, image_b64: str, mime: str = "image/jpeg") -> List[Dict[str, Any]]:
     """One question to a Qwen3-VL family model about a screenshot: `list` what is
-    drawn, `find` the thing called `words`, or `ask` the question in `words`."""
+    drawn, `find` the thing called `words`, `ask` the question in `words`, or, for
+    a `close`-up of the thing called `words`, list what is drawn inside it."""
     if kind not in LOOK_KINDS:
         raise ValueError("unknown look %r" % kind)
-    text = LOOK_LIST if kind == "list" else (LOOK_FIND if kind == "find" else LOOK_ASK).format(target=words)
+    text = LOOK_LIST if kind == "list" else {"find": LOOK_FIND, "ask": LOOK_ASK, "close": LOOK_CLOSE}[kind].format(target=words)
     return [{"role": "user", "content": [_image_part(image_b64, mime), {"type": "text", "text": text}]}]
 
 

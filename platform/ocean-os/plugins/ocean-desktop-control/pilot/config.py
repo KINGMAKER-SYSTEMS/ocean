@@ -95,6 +95,8 @@ class Config:
     look_max_width: int = 800
     # Two captures go to the screen model when it is asked what a step changed. Measured on frames from a live
     # run (Qwen 3.5 9B, an M4): 800 px 5 s, 560 px 2.7 s, 448 px 2 s; at 448 it misread a word, at 560 it did not.
+    look_closer: bool = True            # a small thing a look finds, or one looked for twice, is looked at again close up
+    look_closer_px: int = 24            # "small": this many screen points or fewer on its shorter side
     diff_max_width: int = 560           # a look at a picture: the local model's time grows with the pixels it is sent
     speak: bool = False                 # speak step status aloud (captions are always shown)
     speak_done: bool = True             # speak the summary / questions for voice-started tasks

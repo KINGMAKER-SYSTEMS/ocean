@@ -128,13 +128,95 @@ class Look(unittest.TestCase):
         self.assertEqual(shown, list(range(1, LOOK_TURNS + 1)))
 
     def test_the_same_picture_asked_again_is_answered_without_the_model(self):
-        h, done = self._run(['look "the company logo"', 'look "the company logo"', 'done "ok"'],
-                            '[{"label": "logo", "bbox_2d": [10, 10, 110, 60]}]')
+        # a question: the same answer again. (A thing looked for twice is looked at close up instead.)
+        h, done = self._run(['look "is the logo there?"', 'look "is the logo there?"', 'done "ok"'], "Yes, top left.")
         self.assertEqual(len(self.sight_bodies), 1)
         rows = [x for x in h.pilot.journal.history(done["task_id"]) if x.get("kind") == "look"]
         self.assertEqual([r["cached"] for r in rows], [False, True])
-        self.assertEqual(rows[0]["things"], rows[1]["things"])
+        self.assertEqual(rows[0]["answer"], rows[1]["answer"])
         self.assertIn("You looked at this same picture before", self._planner_texts(h)[2])
+
+    def test_looked_for_twice_it_is_looked_at_close_up_and_what_is_inside_is_listed(self):
+        h0 = Harness(lambda body, idx, srv: chunks('done "x"'))
+        try:
+            h0.fake("_fake.front", {"app": "Files"})
+            wx, wy, ww, wh = self._window(h0)
+        finally:
+            h0.close()
+        from pilot.model import ModelClient
+        seen = []
+
+        def rule(body, idx, srv):
+            if has_image(body):
+                seen.append(last_user_text(body))
+                if "close-up" in seen[-1]:
+                    return chunks('[{"label": "whole bar", "bbox_2d": [0, 0, 1000, 1000]}, '
+                                  '{"label": "white block", "bbox_2d": [250, 200, 750, 800]}]')
+                return chunks('[{"label": "trim bar", "bbox_2d": [200, 400, 800, 500]}]')
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            return chunks(['look "the bar"', 'look "the bar"', 'look "the bar"', 'done "ok"'][min(n, 4) - 1])
+        self.h = h = Harness(rule)
+        h.fake("_fake.front", {"app": "Files"})
+        h.pilot.cfg.sight_family = "qwen"
+        h.pilot.sight = ModelClient(h.pilot.planner.url, "screen-model", None, 10.0, 15.0, 96)
+        done = h.wait_done(h.pilot.say(GOAL)["task_id"], timeout=20)
+        self.assertTrue(done["ok"], done)
+        # the first look finds it; the second, on the same picture, goes closer; the third costs nothing
+        self.assertEqual(["close-up" in s for s in seen], [False, True])
+        self.assertIn("close-up of one part of a Mac app window: trim bar", seen[1])
+        rows = [x for x in h.pilot.journal.history(done["task_id"]) if x.get("kind") == "look"]
+        self.assertEqual([("inside" in r, "closer_ms" in r, r["cached"]) for r in rows],
+                         [(False, False, False), (True, True, True), (True, False, True)])
+        self.assertEqual(len(rows[1]["inside"]), 1)      # the box that is the whole close-up is the thing itself
+        # the close-up is the bar with as much again around it, kept inside the window;
+        # the block's corners come back as places on the screen
+        bx1, by1, bx2, by2 = wx + ww * 0.2, wy + wh * 0.4, wx + ww * 0.8, wy + wh * 0.5
+        mx, my = max(12.0, bx2 - bx1), max(12.0, by2 - by1)
+        rw, rh = min(max(160.0, bx2 - bx1 + 2 * mx), ww), min(max(80.0, by2 - by1 + 2 * my), wh)
+        rx = round(min(max(wx, (bx1 + bx2) / 2 - rw / 2), wx + ww - rw))
+        ry = round(min(max(wy, (by1 + by2) / 2 - rh / 2), wy + wh - rh))
+        rw, rh = round(rw), round(rh)
+        want = (round(rx + rw * 0.25), round((ry + rh * 0.2) / 800.0 * 1000),
+                round(rx + rw * 0.75), round((ry + rh * 0.8) / 800.0 * 1000))
+        got = rows[1]["inside"][0]
+        self.assertEqual(got[0], "white block")
+        for a, b in zip(got[1:], want):
+            self.assertAlmostEqual(a, b, delta=2)
+        texts = self._planner_texts(h)
+        self.assertNotIn("A closer look", texts[1])
+        self.assertIn("A closer look at trim bar shows, inside it: white block: %d %d to %d %d" % tuple(got[1:]), texts[2])
+        self.assertNotIn("You looked at this same picture before", texts[2])     # the close-up is news
+        self.assertIn("You looked at this same picture before", texts[3])
+        self.assertIn('look "the bar" -> 1 things, 1 inside it', texts[3])
+
+    def test_a_very_thin_thing_is_looked_at_close_up_the_first_time(self):
+        seen = []
+        from pilot.model import ModelClient
+
+        def rule(body, idx, srv):
+            if has_image(body):
+                seen.append(last_user_text(body))
+                if "close-up" in seen[-1]:
+                    return chunks('[{"label": "knob", "bbox_2d": [400, 300, 500, 700]}]')
+                return chunks('[{"label": "thin strip", "bbox_2d": [100, 500, 900, 520]}]')
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            return chunks(['look "the strip"', 'done "ok"'][min(n, 2) - 1])
+        self.h = h = Harness(rule)
+        h.fake("_fake.front", {"app": "Files"})
+        h.pilot.cfg.sight_family = "qwen"
+        h.pilot.sight = ModelClient(h.pilot.planner.url, "screen-model", None, 10.0, 15.0, 96)
+        done = h.wait_done(h.pilot.say(GOAL)["task_id"], timeout=20)
+        self.assertEqual(["close-up" in s for s in seen], [False, True])
+        self.assertIn("A closer look at thin strip shows, inside it: knob:", self._planner_texts(h)[1])
+        # and with the close-up switched off, one question only
+        h.close()
+        del seen[:]
+        self.h = h = Harness(rule)
+        h.fake("_fake.front", {"app": "Files"})
+        h.pilot.cfg.sight_family, h.pilot.cfg.look_closer = "qwen", False
+        h.pilot.sight = ModelClient(h.pilot.planner.url, "screen-model", None, 10.0, 15.0, 96)
+        h.wait_done(h.pilot.say(GOAL)["task_id"], timeout=20)
+        self.assertEqual(["close-up" in s for s in seen], [False])
 
     def test_words_about_looking_with_no_command_become_a_look(self):
         from pilot import prompts

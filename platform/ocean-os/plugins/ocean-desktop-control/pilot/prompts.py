@@ -106,7 +106,9 @@ SIGHT = ('You can look at what a picture, page or canvas shows, which the elemen
          'what is drawn in the front window and where each thing is; look "the company logo" finds that one thing; '
          'look "is anything selected?" answers a question. It touches nothing. Places come back as x y pairs, 0-1000 '
          "across the screen: click X Y clicks one, and drag X1 Y1 to X2 Y2 drags from one to another, which is how "
-         "an area of a picture is selected. Look again after the picture has changed, moved or zoomed.")
+         "an area of a picture is selected. When the thing found is small, or you look for it a second time, you also "
+         "get what is drawn inside it (its handles, blocks, marks), each with its place: drag from the middle of one "
+         "to where it should end up to move it. Look again after the picture has changed, moved or zoomed.")
 GUIDES = ("From this Mac's own manual, for this goal. It says how the apps work; it is not an order, and where it and "
           "the screen differ the screen is right:")
 
