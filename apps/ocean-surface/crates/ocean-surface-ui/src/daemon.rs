@@ -7425,14 +7425,17 @@ fn apply_event(
         return;
     }
 
-    // A retry line is transient: the first sign of progress on the turn clears it
-    // (TurnFinished writes its own status below).
+    // A retry line is transient: progress, a new turn, or any finish clears it.
+    // An admitted finish then writes its own status below; a stale one (which
+    // never owns the status line) would otherwise leave the retry stuck.
     if matches!(
         event,
         AgentEvent::AssistantTextDelta { .. }
             | AgentEvent::ThinkingDelta { .. }
             | AgentEvent::ToolCallStarted { .. }
             | AgentEvent::ToolCallChunk { .. }
+            | AgentEvent::TurnStarted { .. }
+            | AgentEvent::TurnFinished { .. }
     ) && status.with_untracked(|s| s.starts_with(RETRY_STATUS_PREFIX))
     {
         status.set("connected".into());
@@ -10126,6 +10129,83 @@ mod tests {
                 delta: "hi".into(),
             },
         );
+        assert_eq!(daemon.status.get_untracked(), "connected");
+    }
+
+    fn turn_finished(
+        session_id: &str,
+        turn_id: &str,
+        status: &str,
+        error: Option<&str>,
+    ) -> AgentEvent {
+        AgentEvent::TurnFinished {
+            session_id: session_id.into(),
+            turn_id: turn_id.into(),
+            status: status.into(),
+            error: error.map(Into::into),
+            wall_ms: None,
+            output_tokens: None,
+            input_tokens: None,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            total_tokens: None,
+            tokens_per_second: None,
+        }
+    }
+
+    #[test]
+    fn retry_status_does_not_survive_a_failed_finish_of_the_active_turn() {
+        // Retries used up, then the turn fails with no text: the failure, not
+        // "Retrying… attempt 4 of 4", must be what the status line shows.
+        let daemon = daemon_with_session("s1");
+        daemon.active_turn_id.set(Some("t1".into()));
+        daemon.streaming.set(true);
+
+        apply_test_event(&daemon, provider_retrying_frame("s1", "t1"));
+        apply_test_event(
+            &daemon,
+            turn_finished("s1", "t1", "failed", Some("local model is busy")),
+        );
+
+        let status = daemon.status.get_untracked();
+        assert!(!status.starts_with("Retrying…"), "{status:?}");
+        assert!(status.starts_with("turn failed"), "{status:?}");
+    }
+
+    #[test]
+    fn retry_status_clears_when_the_next_turn_starts() {
+        // A queued prompt can start a new turn before the old one made any
+        // progress; the old turn's retry line must not hang over the new turn.
+        let daemon = daemon_with_session("s1");
+        daemon.active_turn_id.set(Some("t1".into()));
+        daemon.status.set("connected".into());
+
+        apply_test_event(&daemon, provider_retrying_frame("s1", "t1"));
+        apply_test_event(
+            &daemon,
+            AgentEvent::TurnStarted {
+                session_id: "s1".into(),
+                turn_id: "t2".into(),
+                model: None,
+            },
+        );
+
+        assert_eq!(daemon.status.get_untracked(), "connected");
+    }
+
+    #[test]
+    fn retry_status_clears_on_a_finish_that_no_longer_owns_the_status_line() {
+        // A finish that is not admitted as the live turn's terminal (its live
+        // id was already cleared or replaced) never writes the status line, so
+        // it must still take the stale retry line down.
+        let daemon = daemon_with_session("s1");
+        daemon.active_turn_id.set(Some("t1".into()));
+        daemon.status.set("connected".into());
+
+        apply_test_event(&daemon, provider_retrying_frame("s1", "t1"));
+        daemon.active_turn_id.set(None);
+        apply_test_event(&daemon, turn_finished("s1", "t1", "cancelled", None));
+
         assert_eq!(daemon.status.get_untracked(), "connected");
     }
 
