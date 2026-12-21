@@ -1607,10 +1607,13 @@ async fn main() -> anyhow::Result<()> {
     // being ignored. `supervised_drain` enforces both; on the happy path it just
     // awaits `drain_request_tasks` and returns.
     supervised_drain(&drain_requests, shutdown_grace(), shutdown_hard_ceiling()).await;
-    // Close every session browser and give leased browser computers back to
-    // the pool, so nothing outlives the daemon.
+    // Plugin children are reaped first so that step always fits the service
+    // manager's exit window. Then close every per-session browser and give
+    // leased browser computers back to the pool (bounded; see
+    // `shutdown_browsers`), so nothing outlives the daemon.
+    let plugins = plugin_shutdown.shutdown_plugins().await;
     plugin_shutdown.shutdown_browsers().await;
-    plugin_shutdown.shutdown_plugins().await?;
+    plugins?;
     Ok(())
 }
 

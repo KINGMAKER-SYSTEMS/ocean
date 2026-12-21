@@ -32,15 +32,15 @@ pub mod tabs;
 
 pub use remote::{
     BrowserBox, BrowserLease, PoolClock, PoolTokenSource, RemoteBrowserConfig, RemoteBrowserPool,
-    Takeover, DEFAULT_TAKEOVER_TTL,
+    Takeover, TakeoverRefused, DEFAULT_TAKEOVER_TTL,
 };
 
 /// What every browser tool answers while the operator has taken the session's
 /// browser computer over. The stable `browser_operator_control` prefix lets
 /// agents and surfaces parse it.
 pub const BROWSER_OPERATOR_CONTROL: &str = "browser_operator_control: the operator has taken \
-     over this session's browser computer. Nothing was done. Do not retry in a loop: wait, or \
-     ask the operator to hand the browser back.";
+     over this session's browser computer. This call did not act on it. Do not retry in a loop: \
+     wait, or ask the operator to hand the browser back.";
 
 #[cfg(feature = "legacy-chromium")]
 use std::collections::HashMap;
@@ -99,6 +99,11 @@ pub struct BrowserProviderConfig {
     /// Lease each session's browser from a browser pool instead of launching
     /// one on this machine (`None` = local).
     pub remote: Option<RemoteBrowserConfig>,
+    /// Per-session browsers only: close a session's browser (and give back
+    /// its lease) this many seconds after the session's last turn finished,
+    /// unless a new turn starts first. Ocean has no "session ended" event, so
+    /// this is how a finished session stops holding a browser.
+    pub release_after_turn_secs: u64,
     /// Local backend only. `Some(dir)` = shared mode: every session drives ONE
     /// visible Chrome on this persistent profile (attached to if it is already
     /// running), it is never idle-closed, and the other per-session settings
@@ -142,6 +147,7 @@ impl Default for BrowserProviderConfig {
             extension_dir: None,
             chrome_executable: None,
             remote: None,
+            release_after_turn_secs: 300,
             shared_profile: None,
         }
     }
@@ -292,6 +298,9 @@ impl PoolHandle for BrowserHandle {
 struct SessionSlot<H> {
     flight: Mutex<BrowserSlot<H>>,
     last_used: std::sync::Mutex<Instant>,
+    /// When the session's last turn finished; `None` while a turn is running
+    /// or before the first one ends.
+    turn_ended: std::sync::Mutex<Option<Instant>>,
 }
 
 #[cfg(feature = "legacy-chromium")]
@@ -300,7 +309,16 @@ impl<H> SessionSlot<H> {
         Self {
             flight: Mutex::new(BrowserSlot::default()),
             last_used: std::sync::Mutex::new(Instant::now()),
+            turn_ended: std::sync::Mutex::new(None),
         }
+    }
+
+    fn set_turn_ended(&self, at: Option<Instant>) {
+        *self.turn_ended.lock().unwrap_or_else(|e| e.into_inner()) = at;
+    }
+
+    fn turn_ended(&self) -> Option<Instant> {
+        *self.turn_ended.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn touch(&self) {
@@ -334,6 +352,8 @@ impl<H> SessionSlot<H> {
 struct BrowserPool<H> {
     max_sessions: usize,
     idle: Duration,
+    /// How long after a session's last turn finished its browser is closed.
+    after_turn: Duration,
     deadlines: BrowserDeadlines,
     slots: std::sync::Mutex<HashMap<String, Arc<SessionSlot<H>>>>,
     /// Set when browsers are leased from a browser pool. Closing a session's
@@ -389,9 +409,25 @@ impl<H: PoolHandle> BrowserPool<H> {
         Self {
             max_sessions,
             idle,
+            after_turn: Duration::MAX,
             deadlines,
             slots: std::sync::Mutex::new(HashMap::new()),
             remote,
+        }
+    }
+
+    /// A turn of `session_id` started: its browser is in use again.
+    fn turn_started(&self, session_id: &str) {
+        if let Some(slot) = self.slots().get(session_id) {
+            slot.set_turn_ended(None);
+        }
+    }
+
+    /// A turn of `session_id` finished, failed or was cancelled. If no new
+    /// turn starts within `after_turn`, upkeep closes the session's browser.
+    fn turn_finished(&self, session_id: &str) {
+        if let Some(slot) = self.slots().get(session_id) {
+            slot.set_turn_ended(Some(Instant::now()));
         }
     }
 
@@ -413,14 +449,16 @@ impl<H: PoolHandle> BrowserPool<H> {
         LaunchFuture: Future<Output = Result<H, String>> + Send,
     {
         let remote = self.remote.clone();
-        if remote
-            .as_ref()
-            .is_some_and(|remote| remote.operator_control(session_id))
-        {
+        let operator_control = || {
+            self.remote
+                .as_ref()
+                .is_some_and(|remote| remote.operator_control(session_id))
+        };
+        if operator_control() {
             return Err(BROWSER_OPERATOR_CONTROL.to_string());
         }
         let session = session_id.to_string();
-        self.acquire(session_id, move || async move {
+        let handle = self.acquire(session_id, move || async move {
             let Some(remote) = remote else {
                 return launch_local().await;
             };
@@ -443,18 +481,25 @@ impl<H: PoolHandle> BrowserPool<H> {
             }
             leased
         })
-        .await
+        .await?;
+        // Getting the browser can take a while (waiting for a peer call or a
+        // launch). If the operator took over meanwhile, this call must not act.
+        if operator_control() {
+            return Err(BROWSER_OPERATOR_CONTROL.to_string());
+        }
+        Ok(handle)
     }
 
     /// The operator takes over (or refreshes the takeover of) this session's
     /// leased browser. Counts as use, so the browser is not idle when the
-    /// takeover ends. Returns when the takeover ends, `None` without a lease.
-    fn take_over(&self, session_id: &str) -> Option<Takeover> {
-        let takeover = self.remote.as_ref()?.take_over(session_id)?;
+    /// takeover ends.
+    fn take_over(&self, session_id: &str, refresh_only: bool) -> Result<Takeover, TakeoverRefused> {
+        let remote = self.remote.as_ref().ok_or(TakeoverRefused::NoLease)?;
+        let takeover = remote.take_over(session_id, refresh_only)?;
         if let Some(slot) = self.slots().get(session_id) {
             slot.touch();
         }
-        Some(takeover)
+        Ok(takeover)
     }
 
     /// One pass of background upkeep: close idle browsers, give back leases
@@ -545,9 +590,10 @@ impl<H: PoolHandle> BrowserPool<H> {
         had_browser || had_lease
     }
 
-    /// Close every browser no tool has used for `idle`. A slot another caller
-    /// is acquiring right now is never reaped, and neither is a browser the
-    /// operator has taken over.
+    /// Close every browser no tool has used for `idle`, and every browser whose
+    /// session finished its last turn `after_turn` ago without starting
+    /// another. A slot another caller is acquiring right now is never reaped,
+    /// and neither is a browser the operator has taken over.
     async fn reap_idle(&self) -> usize {
         let now = Instant::now();
         let idle: Vec<(String, Arc<SessionSlot<H>>)> = {
@@ -556,7 +602,10 @@ impl<H: PoolHandle> BrowserPool<H> {
                 .iter()
                 .filter(|(id, slot)| {
                     Arc::strong_count(slot) == 1
-                        && now.saturating_duration_since(slot.last_used()) >= self.idle
+                        && (now.saturating_duration_since(slot.last_used()) >= self.idle
+                            || slot.turn_ended().is_some_and(|ended| {
+                                now.saturating_duration_since(ended) >= self.after_turn
+                            }))
                         && !self
                             .remote
                             .as_ref()
@@ -832,7 +881,7 @@ impl BrowserProvider {
 #[cfg(feature = "legacy-chromium")]
 impl BrowserProvider {
     pub fn with_config(cfg: BrowserProviderConfig) -> Self {
-        let pool = BrowserPool::new(
+        let mut pool = BrowserPool::new(
             cfg.max_sessions,
             // The shared browser is the operator's own window: never idle-closed.
             if cfg.is_shared() {
@@ -843,6 +892,9 @@ impl BrowserProvider {
             BROWSER_DEADLINES,
             cfg.remote.clone().map(RemoteBrowserPool::new).map(Arc::new),
         );
+        if !cfg.is_shared() {
+            pool.after_turn = Duration::from_secs(cfg.release_after_turn_secs);
+        }
         Self {
             inner: Arc::new(ProviderInner {
                 cfg,
@@ -859,11 +911,35 @@ impl BrowserProvider {
 
     /// The operator takes over (or refreshes the takeover of) `session_id`'s
     /// leased browser. Until the returned takeover's end time every browser
-    /// tool call in that session answers [`BROWSER_OPERATOR_CONTROL`] and does
-    /// nothing; the lease keeps being renewed. `None` when the session has no
-    /// leased browser.
-    pub fn take_over(&self, session_id: &str) -> Option<Takeover> {
-        self.inner.pool.take_over(session_id)
+    /// tool call that starts in that session answers
+    /// [`BROWSER_OPERATOR_CONTROL`] without acting, and so does one that was
+    /// still waiting for the browser; an action already running in the browser
+    /// (a navigation in flight) finishes. The lease keeps being renewed.
+    /// `refresh_only` extends a running takeover and never starts one.
+    pub fn take_over(
+        &self,
+        session_id: &str,
+        refresh_only: bool,
+    ) -> Result<Takeover, TakeoverRefused> {
+        self.inner.pool.take_over(session_id, refresh_only)
+    }
+
+    /// A turn of `session_id` started (see [`Self::turn_finished`]).
+    pub fn turn_started(&self, session_id: &str) {
+        self.inner.pool.turn_started(session_id);
+    }
+
+    /// A turn of `session_id` finished, failed or was cancelled. Ocean has no
+    /// "session ended" event, so this is the release signal: unless another
+    /// turn starts within `release_after_turn_secs`, the session's browser is
+    /// closed and its lease given back by the next upkeep pass.
+    pub fn turn_finished(&self, session_id: &str) {
+        self.inner.pool.turn_finished(session_id);
+    }
+
+    /// True when every session shares one local browser.
+    pub fn is_shared(&self) -> bool {
+        self.inner.cfg.is_shared()
     }
 
     /// Close one session's browser (killing Chrome and deleting its private
@@ -916,8 +992,26 @@ impl BrowserProvider {
 
     /// Record an operator takeover of `session_id`'s lease (see the
     /// `legacy-chromium` build; this build's tools drive no browser).
-    pub fn take_over(&self, session_id: &str) -> Option<Takeover> {
-        self.remote.as_ref()?.take_over(session_id)
+    pub fn take_over(
+        &self,
+        session_id: &str,
+        refresh_only: bool,
+    ) -> Result<Takeover, TakeoverRefused> {
+        self.remote
+            .as_ref()
+            .ok_or(TakeoverRefused::NoLease)?
+            .take_over(session_id, refresh_only)
+    }
+
+    /// No browser engine: nothing to release after a turn.
+    pub fn turn_started(&self, _session_id: &str) {}
+
+    /// No browser engine: nothing to release after a turn.
+    pub fn turn_finished(&self, _session_id: &str) {}
+
+    /// This build drives no local browser, shared or otherwise.
+    pub fn is_shared(&self) -> bool {
+        false
     }
 
     pub async fn close_session(&self, session_id: &str) -> bool {
@@ -1704,6 +1798,14 @@ mod pool_tests {
         }
         assert!(provider.inner.pool.slots().is_empty(), "listing is lazy");
         assert_eq!(provider.inner.pool.idle, Duration::MAX, "never idle-closed");
+        assert_eq!(
+            provider.inner.pool.after_turn,
+            Duration::MAX,
+            "a finished turn never closes the shared browser"
+        );
+        provider.turn_started("a");
+        provider.turn_finished("a");
+        assert!(provider.is_shared());
         assert!(!provider.close_session(SHARED_SESSION_KEY).await);
         provider.shutdown_all().await;
         assert!(provider.boxes().is_empty());
@@ -2044,9 +2146,13 @@ mod remote_pool_tests {
         ));
         h.pool.idle = Duration::from_millis(20);
 
-        assert_eq!(h.pool.take_over("a"), None, "nothing leased yet");
+        assert_eq!(
+            h.pool.take_over("a", false).unwrap_err(),
+            TakeoverRefused::NoLease,
+            "nothing leased yet"
+        );
         let browser = h.get("a").await.unwrap();
-        assert!(h.pool.take_over("a").is_some());
+        assert!(h.pool.take_over("a", false).is_ok());
 
         let blocked = h.get("a").await.err().unwrap();
         assert!(
@@ -2067,7 +2173,7 @@ mod remote_pool_tests {
 
         // The operator refreshes, then goes away. 120s later the takeover is
         // over without anyone releasing it, and the tool call just works.
-        assert!(h.pool.take_over("a").is_some());
+        assert!(h.pool.take_over("a", false).is_ok());
         *now.lock().unwrap() += chrono::Duration::seconds(119);
         assert!(h.get("a").await.is_err(), "still inside the takeover");
         *now.lock().unwrap() += chrono::Duration::seconds(1);
@@ -2077,11 +2183,89 @@ mod remote_pool_tests {
     }
 
     #[tokio::test]
+    async fn takeover_during_the_wait_for_the_browser_stops_the_call() {
+        let pool = MockPool::healthy().await;
+        let h = Arc::new(Harness::new(pool.config()));
+        h.get("a").await.unwrap();
+
+        // Hold the session's single-flight lock, as a peer call or a launch
+        // would, so the next call passes the first check and then waits.
+        let slot = h.pool.slots().get("a").cloned().unwrap();
+        let held = slot.flight.lock().await;
+        let caller = {
+            let h = h.clone();
+            tokio::spawn(async move { h.get("a").await.map(|_| ()) })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!caller.is_finished(), "the call is waiting for the browser");
+        h.pool.take_over("a", false).unwrap();
+        drop(held);
+
+        let blocked = caller.await.unwrap().err().expect("must not act");
+        assert_eq!(blocked, BROWSER_OPERATOR_CONTROL);
+    }
+
+    #[tokio::test]
+    async fn finished_session_gives_its_browser_back_after_the_turn_window() {
+        let pool = MockPool::healthy().await;
+        let mut h = Harness::new(pool.config());
+        h.pool.after_turn = Duration::from_millis(40);
+
+        h.pool.turn_started("a");
+        h.get("a").await.unwrap();
+        h.get("b").await.unwrap();
+        // Mid-turn: however long the turn runs, nothing is released.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        h.pool.maintain().await;
+        assert_eq!(h.pool.slots().len(), 2);
+
+        // a's turn ends and a new one starts in time: still kept.
+        h.pool.turn_finished("a");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        h.pool.turn_started("a");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        h.pool.maintain().await;
+        assert_eq!(h.pool.slots().len(), 2, "a new turn keeps the browser");
+
+        // a's last turn ends and nothing follows: released. b never finished
+        // a turn and stays.
+        h.pool.turn_finished("a");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        h.pool.maintain().await;
+        assert_eq!(pool.calls().last().unwrap(), "DELETE /sessions/a");
+        assert_eq!(h.closes.load(Ordering::SeqCst), 1);
+        assert!(h.pool.slots().contains_key("b") && !h.pool.slots().contains_key("a"));
+        assert_eq!(h.remote().boxes().len(), 1);
+
+        // The session comes back later: it simply leases again.
+        h.get("a").await.expect("leases a fresh browser");
+    }
+
+    #[tokio::test]
+    async fn operator_takeover_outlasts_the_turn_window() {
+        let pool = MockPool::healthy().await;
+        let mut h = Harness::new(pool.config());
+        h.pool.after_turn = Duration::from_millis(20);
+        h.get("a").await.unwrap();
+        h.pool.turn_finished("a");
+        h.pool.take_over("a", false).unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        h.pool.maintain().await;
+        assert!(
+            h.pool.slots().contains_key("a"),
+            "not released under the operator"
+        );
+        h.remote().release_takeover("a");
+        h.pool.maintain().await;
+        assert!(h.pool.slots().is_empty(), "released once handed back");
+    }
+
+    #[tokio::test]
     async fn operator_handing_back_lets_tools_run_again() {
         let pool = MockPool::healthy().await;
         let h = Harness::new(pool.config());
         h.get("a").await.unwrap();
-        h.pool.take_over("a").unwrap();
+        h.pool.take_over("a", false).unwrap();
         assert!(h.get("a").await.is_err());
         assert!(h.remote().release_takeover("a"));
         h.get("a").await.expect("tools run again");

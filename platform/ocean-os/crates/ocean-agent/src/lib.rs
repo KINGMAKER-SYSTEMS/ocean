@@ -895,21 +895,18 @@ impl AgentRuntime {
         self.browser.clone()
     }
 
-    /// Close one session's browser and give back its pool lease. False when
-    /// the session had none.
-    pub async fn close_browser_session(&self, session_id: &str) -> bool {
-        match &self.browser {
-            Some(browser) => browser.close_session(session_id).await,
-            None => false,
-        }
-    }
-
-    /// Close every session browser and give every pool lease back. Called on
-    /// daemon shutdown so no Chrome process, temp profile or leased computer
-    /// outlives the daemon.
+    /// Close every per-session browser and give every pool lease back. Called
+    /// on daemon shutdown so no Chrome process, temp profile or leased computer
+    /// outlives the daemon. Bounded: after eight seconds it gives up (dropping
+    /// the provider still kills local Chrome, and the pool expires leases it
+    /// did not hear about), so a dead pool cannot hold up process exit.
     pub async fn shutdown_browsers(&self) {
         if let Some(browser) = &self.browser {
-            browser.shutdown_all().await;
+            let bounded =
+                tokio::time::timeout(std::time::Duration::from_secs(8), browser.shutdown_all());
+            if bounded.await.is_err() {
+                tracing::warn!("browser shutdown timed out; leaving cleanup to process exit");
+            }
         }
     }
 
@@ -3849,6 +3846,9 @@ impl AgentRuntime {
             mutation_sink: None,
         };
         let mut tools = self.capabilities.tools_for_session(&tool_ctx).await;
+        // From here until this turn ends (finished, failed or cancelled) the
+        // session's browser counts as in use; see `BrowserTurn`.
+        let _browser_turn = BrowserTurn::start(self.browser.clone(), session_id.to_string());
         for tool in project_tools {
             if !tools.iter().any(|existing| existing.name() == tool.name()) {
                 tools.push(tool);
@@ -5375,6 +5375,40 @@ struct BuiltCapabilities {
     startup_native_mcp: std::collections::HashSet<String>,
 }
 
+/// Marks one running turn on the session's browser. Ocean has no "session
+/// ended" event, so the end of a turn is the release signal: when this guard
+/// drops, the browser provider starts the session's `release_after_turn_secs`
+/// window, and closes the session's browser (giving back its pool lease) if no
+/// new turn starts inside it. Dropping covers every way a turn ends, including
+/// cancellation and panics.
+struct BrowserTurn {
+    browser: Option<Arc<ocean_runtime::tools::browser::BrowserProvider>>,
+    session_id: String,
+}
+
+impl BrowserTurn {
+    fn start(
+        browser: Option<Arc<ocean_runtime::tools::browser::BrowserProvider>>,
+        session_id: String,
+    ) -> Self {
+        if let Some(browser) = &browser {
+            browser.turn_started(&session_id);
+        }
+        Self {
+            browser,
+            session_id,
+        }
+    }
+}
+
+impl Drop for BrowserTurn {
+    fn drop(&mut self) {
+        if let Some(browser) = &self.browser {
+            browser.turn_finished(&self.session_id);
+        }
+    }
+}
+
 /// Turn the `[browser]` table into the provider's settings. The pool token is
 /// looked up on every pool call (auth file `browser-pool` block or
 /// `OCEAN_BROWSER_POOL_TOKEN`), never stored here.
@@ -5416,6 +5450,7 @@ fn browser_provider_config(
         extension_dir,
         chrome_executable: resolve_chrome_for_testing(config_dir),
         remote,
+        release_after_turn_secs: section.release_after_turn_secs,
         shared_profile,
     }
 }
@@ -11070,10 +11105,13 @@ done
             &local,
             &config::BrowserSection {
                 local_mode: config::BrowserLocalMode::PerSession,
+                release_after_turn_secs: 45,
                 ..Default::default()
             },
         );
         assert!(!per_session.is_shared() && per_session.shared_profile.is_none());
+        assert_eq!(per_session.release_after_turn_secs, 45);
+        assert_eq!(default_cfg.release_after_turn_secs, 300);
         let remote_cfg = browser_provider_config(
             &local,
             &config::BrowserSection {

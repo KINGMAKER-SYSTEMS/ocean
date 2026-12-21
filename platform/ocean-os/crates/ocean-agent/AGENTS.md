@@ -132,10 +132,14 @@ transcripts by session id.
   window; opt-in until per-session screencast and local seed copy land).
   `"remote"` is always per session and ignores `local_mode`; with an http(s) `pool_url` (a browser
   computer leased from the browser pool; `fallback_local` defaults false).
-  `max_sessions` (4) and `idle_secs` (900) must be at least 1; unknown keys are
+  `max_sessions` (4), `idle_secs` (900) and `release_after_turn_secs` (300:
+  a per-session browser is closed this long after the session's last turn
+  finished, because there is no session-end event; `run_prompt` holds a
+  `BrowserTurn` guard for this) must be at least 1; unknown keys are
   rejected, so the pool token can never be put here (it lives in the auth
   file). `AgentRuntime::browser()` hands the daemon the one `BrowserProvider`;
-  `shutdown_browsers` runs at daemon shutdown.
+  `shutdown_browsers` runs at daemon shutdown, after plugin reaping and
+  bounded to 8 s.
 - In `ocean.toml`, `[provider_round_timeout_secs]` sets positive total ceilings
   for a provider or exact route, for example `glm = 1800` and
   `"glm/glm-5.4" = 2400`. Exact route wins, then provider, then
