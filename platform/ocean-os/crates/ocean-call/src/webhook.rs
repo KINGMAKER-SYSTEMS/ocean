@@ -99,6 +99,50 @@ pub fn verify_and_decide(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use livekit_api::access_token::AccessToken;
+
+    const API_KEY: &str = "test-api-key";
+    const API_SECRET: &str = "test-webhook-secret";
+    const ROOM_STARTED_BODY: &str = r#"{"event":"room_started","room":{"name":"call_test_room"}}"#;
+    // Base64-encoded SHA-256 of the exact bytes in ROOM_STARTED_BODY.
+    const ROOM_STARTED_SHA256: &str = "kjKFyFjCtz3sTawclxGM2PWzee2u6zzwf9RD7mLOBUE=";
+
+    fn signed_room_started_token(secret: &str) -> String {
+        AccessToken::with_api_key(API_KEY, secret)
+            .with_sha256(ROOM_STARTED_SHA256)
+            .to_jwt()
+            .expect("mint test webhook token")
+    }
+
+    fn assert_webhook_rejected(auth_token: &str) {
+        let error = verify_and_decide(API_KEY, API_SECRET, ROOM_STARTED_BODY, auth_token)
+            .expect_err("unverified webhook must not return an action");
+        assert!(error.to_string().contains("webhook verify failed"));
+    }
+
+    #[test]
+    fn verify_and_decide_rejects_empty_auth_token() {
+        assert_webhook_rejected("");
+    }
+
+    #[test]
+    fn verify_and_decide_rejects_non_jwt_auth_token() {
+        assert_webhook_rejected("not-a-jwt");
+    }
+
+    #[test]
+    fn verify_and_decide_rejects_token_signed_with_wrong_secret() {
+        let token = signed_room_started_token("different-test-webhook-secret");
+        assert_webhook_rejected(&token);
+    }
+
+    #[test]
+    fn verify_and_decide_accepts_correctly_signed_webhook() {
+        let token = signed_room_started_token(API_SECRET);
+        let action = verify_and_decide(API_KEY, API_SECRET, ROOM_STARTED_BODY, &token)
+            .expect("correctly signed webhook should verify");
+        assert_eq!(action, decide("room_started", "call_test_room"));
+    }
 
     #[test]
     fn room_started_on_call_room_joins() {
