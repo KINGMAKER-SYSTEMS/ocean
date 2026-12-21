@@ -5,22 +5,31 @@ The daemon's remote-browser backend leases a containerised browser from this
 pool. ``DockerRuntime`` is the only code that talks to Docker, and it does so
 through the ``docker`` command line so ``--context colima`` and friends work
 unchanged. ``PoolService`` owns the leases and never touches Docker directly,
-which is what keeps the lease model testable without a daemon. There is no
-HTTP layer here yet.
+which is what keeps the lease model testable without a daemon. ``PoolHandler``
+serves the bearer-authenticated lease API over HTTP and ``main()`` is the
+executable entry point.
 """
 
 from __future__ import annotations
 
+import argparse
 import hmac
+import json
 import os
 import re
+import shlex
 import shutil
+import signal
+import socket
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
 # Image and container contract. Every value the browser image and the daemon
 # rely on is pinned here; change the image and these together.
@@ -43,6 +52,12 @@ DEFAULT_MAX_SESSIONS = 20
 DEFAULT_TTL_SECONDS = 30 * 60
 DEFAULT_MIN_FREE_GB = 30
 MIN_TOKEN_LENGTH = 16
+
+# HTTP layer defaults.
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8765
+MAX_BODY_BYTES = 64 * 1024
+REQUEST_TIMEOUT_SECONDS = 30
 
 BYTES_PER_GB = 1 << 30
 SESSION_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
@@ -492,3 +507,270 @@ class PoolService:
             raise
         except Exception as exc:
             raise RuntimeUnavailable("free disk space could not be measured") from exc
+
+
+# HTTP layer ---------------------------------------------------------------------
+
+
+class MethodNotAllowed(PoolError):
+    """405 for a known path; ``allowed`` becomes the Allow header."""
+
+    def __init__(self, allowed):
+        super().__init__(405, "method_not_allowed", f"use {allowed}")
+        self.allowed = allowed
+
+
+def _url_host(host):
+    """Bracket an IPv6 literal so it can sit in a URL authority."""
+    return f"[{host}]" if ":" in host and not host.startswith("[") else host
+
+
+class PoolHandler(BaseHTTPRequestHandler):
+    """The lease API. Every endpoint, ``/health`` included, requires the bearer token.
+
+    HTTP/1.1 keep-alive is on, so every response carries Content-Length and a
+    request whose body cannot be consumed exactly is answered with
+    ``Connection: close`` instead of leaving the stream out of sync.
+    """
+
+    protocol_version = "HTTP/1.1"
+    server_version = "ocean-browser-pool"
+    sys_version = ""
+    timeout = REQUEST_TIMEOUT_SECONDS
+
+    def setup(self):
+        super().setup()
+        # Headers and body go out as two writes; without this Nagle holds the body for the peer's delayed ACK.
+        self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+    def do_GET(self):
+        self.route("GET")
+
+    def do_POST(self):
+        self.route("POST")
+
+    def do_DELETE(self):
+        self.route("DELETE")
+
+    def do_PUT(self):
+        self.route("PUT")
+
+    def do_PATCH(self):
+        self.route("PATCH")
+
+    def do_OPTIONS(self):
+        self.route("OPTIONS")
+
+    def do_HEAD(self):
+        self.route("HEAD")
+
+    def log_message(self, format, *args):  # noqa: A002 - BaseHTTPRequestHandler signature
+        if getattr(self.server, "log_requests", True):
+            super().log_message(format, *args)
+
+    def send_json(self, status, body, close=False, headers=()):
+        """Write one JSON response; ``close`` ends the connection after it."""
+        payload = json.dumps(body, separators=(",", ":")).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
+        for name, value in headers:
+            self.send_header(name, value)
+        if close:
+            self.send_header("Connection", "close")
+            self.close_connection = True
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(payload)
+
+    def send_error_json(self, status, code, message, close=False, headers=()):
+        self.send_json(status, {"error": code, "message": message}, close=close, headers=headers)
+
+    def read_body(self):
+        """The request body, bounded to MAX_BODY_BYTES; None once a response has been sent."""
+        if self.headers.get("Transfer-Encoding"):
+            self.send_error_json(400, "unsupported_encoding", "send a Content-Length body", close=True)
+            return None
+        lengths = self.headers.get_all("Content-Length") or ["0"]
+        raw = lengths[0].strip() or "0"
+        if len(lengths) != 1 or not (raw.isascii() and raw.isdigit()):
+            self.send_error_json(400, "invalid_length", "Content-Length must be a non-negative integer", close=True)
+            return None
+        length = int(raw)
+        if length > MAX_BODY_BYTES:
+            self.send_error_json(413, "body_too_large", f"request body exceeds {MAX_BODY_BYTES} bytes", close=True)
+            return None
+        try:
+            body = self.rfile.read(length) if length else b""
+        except OSError:
+            body = None
+        if body is None or len(body) != length:
+            self.close_connection = True
+            return None
+        return body
+
+    def route(self, method):
+        """Bound and drain the body, authorize, then dispatch on path and method."""
+        body = self.read_body()
+        if body is None:
+            return
+        service = self.server.service
+        try:
+            service.authorize(self.headers.get("Authorization"))
+            parts = urlsplit(self.path).path.split("/")[1:]
+            if parts == ["health"]:
+                self.allow(method, "GET")
+                self.send_json(200, service.health())
+            elif parts == ["sessions"]:
+                self.allow(method, "POST")
+                self.create_session(service, body)
+            elif len(parts) == 2 and parts[0] == "sessions":
+                self.allow(method, "DELETE")
+                service.release(require_session_id(parts[1]))
+                self.send_json(200, {"session_id": parts[1], "status": "released"})
+            elif len(parts) == 3 and parts[0] == "sessions" and parts[2] == "renew":
+                self.allow(method, "POST")
+                lease = service.renew(require_session_id(parts[1]))
+                self.send_json(200, {"session_id": lease.session_id, "expires_at": format_utc(lease.expires_at)})
+            else:
+                raise PoolError(404, "not_found", "no such endpoint")
+        except PoolError as exc:
+            headers = []
+            if exc.status == 401:
+                headers.append(("WWW-Authenticate", "Bearer"))
+            if isinstance(exc, MethodNotAllowed):
+                headers.append(("Allow", exc.allowed))
+            self.send_error_json(exc.status, exc.code, exc.message, headers=headers)
+        except Exception:  # noqa: BLE001 - never leak internals to the caller
+            self.log_error("unhandled error serving %s %s", method, urlsplit(self.path).path)
+            self.send_error_json(500, "internal_error", "internal error")
+
+    @staticmethod
+    def allow(method, allowed):
+        if method != allowed:
+            raise MethodNotAllowed(allowed)
+
+    def create_session(self, service, body):
+        try:
+            request = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise PoolError(400, "invalid_json", "body must be a JSON object") from exc
+        if not isinstance(request, dict):
+            raise PoolError(400, "invalid_json", "body must be a JSON object")
+        session_id = require_session_id(request.get("session_id"))
+        headful = request.get("headful", False)
+        if not isinstance(headful, bool):
+            raise PoolError(400, "invalid_headful", "headful must be a boolean")
+        lease = service.acquire(session_id, request.get("seed_profile"), headful)
+        host = _url_host(self.server.advertise_host)
+        self.send_json(201, {
+            "cdp_ws_url": f"ws://{host}:{lease.container.cdp_port}",
+            "vnc_url": f"http://{host}:{lease.container.vnc_port}/vnc.html",
+            "expires_at": format_utc(lease.expires_at),
+        })
+
+
+class PoolHTTPServer(ThreadingHTTPServer):
+    """Binds ``address`` to ``service``; URLs in lease replies name ``advertise_host``."""
+
+    daemon_threads = True
+
+    def __init__(self, address, service, advertise_host=None, log_requests=True):
+        self.service = service
+        self.log_requests = log_requests
+        host = address[0]
+        if ":" in host:
+            self.address_family = socket.AF_INET6
+        self.advertise_host = advertise_host or (host if host not in ("", "0.0.0.0", "::") else DEFAULT_HOST)
+        super().__init__(address, PoolHandler)
+
+
+def _log(message):
+    print(f"ocean-browser-pool: {message}", file=sys.stderr, flush=True)
+
+
+def _sweep(service, stop, interval):
+    """Expire idle leases every ``interval`` seconds until ``stop`` is set; never dies on a failure."""
+    while not stop.wait(interval):
+        try:
+            service.expire_idle()
+        except PoolError as exc:
+            _log(f"idle sweep failed: {exc.message}")
+        except Exception:  # noqa: BLE001 - keep sweeping
+            _log("idle sweep failed")
+
+
+def serve(server, sweep_seconds=60):
+    """Serve until SIGINT or SIGTERM, then stop the sweeper and drain the pool; returns an exit code."""
+    stop = threading.Event()
+    sweeper = threading.Thread(target=_sweep, args=(server.service, stop, sweep_seconds), daemon=True)
+
+    def on_signal(signum, _frame):
+        _log(f"signal {signum}: draining")
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    previous = {sig: signal.signal(sig, on_signal) for sig in (signal.SIGINT, signal.SIGTERM)}
+    status = 0
+    try:
+        sweeper.start()
+        server.serve_forever()
+    finally:
+        stop.set()
+        sweeper.join()
+        try:
+            server.service.drain()
+        except PoolError as exc:
+            _log(f"drain failed: {exc.message}")
+            status = 1
+        server.server_close()
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    return status
+
+
+def main(argv=None):
+    env = os.environ
+    parser = argparse.ArgumentParser(description="Lease containerised browsers over a bearer-authenticated HTTP API.")
+    parser.add_argument("--host", default=env.get("OCEAN_BROWSER_POOL_HOST", DEFAULT_HOST))
+    parser.add_argument("--port", type=int, default=env.get("OCEAN_BROWSER_POOL_PORT", str(DEFAULT_PORT)))
+    parser.add_argument("--token", default=env.get("OCEAN_BROWSER_POOL_TOKEN"))
+    parser.add_argument("--max-sessions", type=int, default=DEFAULT_MAX_SESSIONS)
+    parser.add_argument("--ttl-seconds", type=int, default=DEFAULT_TTL_SECONDS)
+    parser.add_argument("--min-free-gb", type=float, default=DEFAULT_MIN_FREE_GB)
+    parser.add_argument("--image", default=DEFAULT_IMAGE)
+    parser.add_argument("--docker", default="docker", help="docker command prefix, e.g. 'docker --context colima'")
+    parser.add_argument("--advertise-host", default=env.get("OCEAN_BROWSER_POOL_ADVERTISE_HOST"))
+    parser.add_argument("--seed-root", default=env.get("OCEAN_BROWSER_POOL_SEED_ROOT",
+                                                       str(Path.home() / ".ocean" / "browser-pool" / "seeds")))
+    parser.add_argument("--job-label", default=env.get("AGENTSWORLD_JOB") or DEFAULT_JOB)
+    args = parser.parse_args(argv)
+    try:
+        token = require_token(args.token)
+    except PoolError as exc:
+        parser.error(f"--token / OCEAN_BROWSER_POOL_TOKEN: {exc.message}")
+    docker = shlex.split(args.docker)
+    if not docker:
+        parser.error("--docker must name a command")
+
+    runtime = DockerRuntime(docker, image=args.image, job=args.job_label)
+    service = PoolService(runtime, token, args.seed_root, max_sessions=args.max_sessions,
+                          ttl_seconds=args.ttl_seconds, min_free_gb=args.min_free_gb)
+    try:
+        server = PoolHTTPServer((args.host, args.port), service, args.advertise_host)
+    except OSError as exc:
+        _log(f"cannot bind {args.host}:{args.port}: {exc.strerror or exc}")
+        return 1
+    try:
+        removed = service.reconcile()
+    except PoolError as exc:
+        _log(f"runtime unreachable: {exc.message}")
+        server.server_close()
+        return 1
+    host, port = server.server_address[:2]
+    _log(f"listening on {_url_host(host)}:{port} (removed {removed} orphaned containers)")
+    return serve(server)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

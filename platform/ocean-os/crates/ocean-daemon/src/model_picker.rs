@@ -178,6 +178,27 @@ pub(super) fn build(
 mod tests {
     use super::*;
 
+    #[test]
+    fn id_list_returns_empty_for_missing_or_empty_input() {
+        assert!(id_list(None).is_empty());
+        assert!(id_list(Some("")).is_empty());
+    }
+
+    #[test]
+    fn id_list_trims_each_id() {
+        assert_eq!(id_list(Some(" a/b , c/* ")), ["a/b", "c/*"]);
+    }
+
+    #[test]
+    fn id_list_drops_empty_segments() {
+        assert_eq!(id_list(Some("a,,b, ,")), ["a", "b"]);
+    }
+
+    #[test]
+    fn id_list_preserves_order_and_duplicates() {
+        assert_eq!(id_list(Some("z,a,z,b")), ["z", "a", "z", "b"]);
+    }
+
     fn route(provider: &str, model: &str, label: &str, ready: bool) -> ModelRoute {
         ModelRoute {
             id: format!("{provider}/{model}"),

@@ -376,6 +376,57 @@ pub(crate) fn add_project_skills(
 }
 
 #[cfg(test)]
+mod skill_root_tests {
+    use super::{add_project_skills, skill_roots};
+    use ocean_agent::{ProjectCompatibility, ProjectSource};
+    use ocean_longhouse::{SkillRoots, SkillSource};
+    use std::fs;
+
+    #[test]
+    fn missing_or_empty_cwd_uses_default_skill_roots() {
+        let config = tempfile::tempdir().unwrap();
+        assert_eq!(skill_roots(config.path(), None), SkillRoots::default());
+        assert_eq!(skill_roots(config.path(), Some("")), SkillRoots::default());
+    }
+
+    #[test]
+    fn project_skills_require_a_matching_checkout_grant_and_preserve_source() {
+        let checkout = tempfile::tempdir().unwrap();
+        let root = checkout.path().canonicalize().unwrap();
+        fs::create_dir(root.join(".git")).unwrap();
+        let other = tempfile::tempdir().unwrap();
+
+        for (folder, source, expected) in [
+            (".agents", ProjectSource::Codex, SkillSource::ProjectCodex),
+            (
+                ".opencode",
+                ProjectSource::Opencode,
+                SkillSource::ProjectOpenCode,
+            ),
+            (".claude", ProjectSource::Claude, SkillSource::ProjectClaude),
+        ] {
+            let skill = root.join(folder).join("skills/example/SKILL.md");
+            fs::create_dir_all(skill.parent().unwrap()).unwrap();
+            fs::write(&skill, "# Example").unwrap();
+
+            let mut roots = SkillRoots::default();
+            let mut grant = ProjectCompatibility {
+                root: other.path().canonicalize().unwrap(),
+                sources: vec![source],
+            };
+            add_project_skills(&mut roots, &root, std::slice::from_ref(&grant));
+            assert!(roots.project.is_empty());
+
+            grant.root = root.clone();
+            add_project_skills(&mut roots, &root, &[grant]);
+            assert_eq!(roots.project.len(), 1);
+            assert_eq!(roots.project[0].source, expected);
+            assert_eq!(roots.project[0].source_path, skill);
+        }
+    }
+}
+
+#[cfg(test)]
 mod task21_tests {
     use super::*;
 
