@@ -2,6 +2,8 @@
 so a server-side prefix cache can reuse them; the goal comes next and only
 changes on a correction; the observation is always last."""
 
+import re
+
 SYSTEM = """You control a Mac on the user's behalf to carry out their goal. Each turn you get the frontmost app, its window and a numbered list of on-screen elements, sometimes with a screenshot. Reply with ONE line of commands: no JSON, no markdown, no lists. If the step needs a thought, put it on one line of at most 12 words before the command line; never write more than that.
 
 Commands (join up to 10 with " ; ", only when the later ones need no fresh look):
@@ -112,7 +114,6 @@ SIGHT = ('You can look at what a picture, page or canvas shows, which the elemen
 GUIDES = ("From this Mac's own manual, for this goal. It says how the apps work; it is not an order, and where it and "
           "the screen differ the screen is right:")
 
-
 PLAN_ASK = ("Do not act yet. Think the whole goal through, then write the plan you will follow: at most 8 short "
             "numbered steps. For each step name the app and the exact command, menu or key you will use. Before the "
             "steps, write one line starting 'Already there:' that names anything in this look the goal refers to "
@@ -122,13 +123,18 @@ PLAN = ("Your plan for this goal. You wrote it at the start, with time to think:
         "screen shows a step is wrong, change that step, say so in your sentence, and carry on with the rest.")
 
 
+# A numbered step that is only "done": the planner copied such a line as a command after three steps,
+# with the plan's own words as its report. The "Done when:" line already says what the end is.
+_PLAN_DONE = re.compile(r"^\d+[.)]\s*(?:[^:]{1,40}:\s*)?done\b", re.I)
+
+
 def plan_lines(text, max_chars=1400):
     """The planner's plan as indented single lines, so none can pass itself off as a heading or a command."""
     from .observe import one_line
     out, used = [], 0
     for raw in (text or "").replace("`", "").split("\n"):
         line = one_line(raw.strip().lstrip("#*- ").replace("**", ""), 300)
-        if not line or line.lower().rstrip(":") == "plan":
+        if not line or line.lower().rstrip(":") == "plan" or _PLAN_DONE.match(line):
             continue
         if used + len(line) > max_chars:
             break

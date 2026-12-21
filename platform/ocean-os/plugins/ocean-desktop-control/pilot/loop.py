@@ -202,6 +202,7 @@ class Task(object):
         self.last_invalid = None   # type: Optional[str]   # the last reply that had no command, to spot it sent again
         self.unread_reply = None   # type: Optional[str]   # a reply with no command, shown back once so it can be put right
         self.done_checked = False  # a long task's "done" is checked against the goal once
+        self.done_missing = 0      # times a "done" was refused for naming a file that is not there
         self.last_look = ""        # the look the planner was last shown, for the second pass on a reply with no command
         self.restated = 0
         self.said = []             # type: List[str]   # the planner's own remarks, carried as its working memory
@@ -2235,16 +2236,32 @@ class Pilot(object):
         and goes to look at an unfinished one; asked without time to think
         it does neither. True when the check was started: the done waits."""
         n = self.cfg.done_check_after
+        if not n:
+            return False
         # `done` with nothing said is not a report: one such reply ended a task whose own sentence
         # said what it still had to do. It is checked against the goal like a long task's done.
-        empty = not (a.summary or "").strip()
-        if not n or task.done_checked or (task.cycles < n and not empty):   # looks, not key presses: one long reply is not a long task
+        # So is a done that comes before half the plan was run, and one whose report names a file
+        # that no folder of this task holds: live, a task ended after three steps with the plan's
+        # last line as its report, naming an export that was never made.
+        why, missing = _done_doubt(a.summary, task.places, task.plan, task.steps, task.cycles, n)
+        if why == "missing":
+            if task.done_missing >= 2:
+                return False
+            task.done_missing += 1
+        elif why is None or task.done_checked:
             return False
         task.done_checked = True
         task.think_next = True
         task.unread_reply = "done \"%s\"" % one_line(a.summary or "", 400).replace('"', "'")
-        task.notes.append(prompts.DONE_CHECK)
-        self.journal.write(task.id, "done_check", {"summary": one_line(a.summary, 200), "steps": task.steps})
+        if why == "missing":
+            task.notes.append("You said this is done and named %s, but no folder seen in this task holds a file called "
+                              "that (looked in %s). It has not been made. Do the steps that make it, and send done only "
+                              "after the screen shows it." % (", ".join(missing), ", ".join(
+                                  '"%s"' % os.path.basename(d) for d in panels.known_dirs(task.places)[:4])))
+        else:
+            task.notes.append(prompts.DONE_CHECK)
+        self.journal.write(task.id, "done_check", {"summary": one_line(a.summary, 200), "steps": task.steps,
+                                                   "why": why, "missing": missing})
         return True
 
     def _guide(self, task: Task, ob: Observation) -> None:
@@ -3276,6 +3293,47 @@ class Pilot(object):
 
 
 _FILE_NAME = re.compile(r"^[^/:]{1,200}\.[A-Za-z0-9]{1,8}$")
+
+
+# file types a report can claim to have made; a word with another ending (a site, a version) is not looked for
+_MADE_EXT = frozenset(("txt rtf rtfd md pdf doc docx pages xls xlsx csv tsv numbers key ppt pptx png jpg jpeg gif heic "
+                       "tif tiff bmp svg webp mp3 m4a wav aif aiff flac aac caf mp4 mov m4v avi mkv zip dmg json xml "
+                       "html htm plist ics vcf eml epub band logicx psd sketch").split())
+_FILE_WORD = re.compile(r"(?<![\w/.\-])([\w][\w\-]*(?:\.[\w\-]+)*\.([A-Za-z][A-Za-z0-9]{1,5}))(?![\w])")
+
+
+def _in_places(places: Dict[str, str], name: str) -> bool:
+    """Whether a file called `name` is in a folder this task has seen, or in a folder directly inside one."""
+    for d in panels.known_dirs(places)[:12]:
+        if os.path.exists(os.path.join(d, name)):
+            return True
+        try:
+            subs = [n for n in os.listdir(d) if not n.startswith(".")][:60]
+        except OSError:
+            continue
+        if any(os.path.exists(os.path.join(d, s, name)) for s in subs if os.path.isdir(os.path.join(d, s))):
+            return True
+    return False
+
+
+def _done_doubt(summary, places, plan, steps, cycles, after):
+    """Why a `done` is checked against the goal before it ends the task: ("missing", names) when its report
+    names a file that no folder seen in this task holds; ("empty", []) when it says nothing; ("early", [])
+    when fewer than half the plan's steps were run; ("long", []) after many looks; (None, []) otherwise."""
+    missing = []  # type: List[str]
+    if panels.known_dirs(places):
+        for name, ext in _FILE_WORD.findall(summary or ""):
+            if ext.lower() in _MADE_EXT and name not in missing and not _in_places(places, name):
+                missing.append(name)
+    if missing:
+        return "missing", missing[:4]
+    if not (summary or "").strip():
+        return "empty", []
+    if plan and steps < (len(plan) + 1) // 2:
+        return "early", []
+    if cycles >= after:
+        return "long", []
+    return None, []
 
 
 def _file_named(places: Dict[str, str], name: str) -> Optional[str]:

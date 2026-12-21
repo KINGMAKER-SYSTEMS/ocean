@@ -34,7 +34,7 @@ class PlanFirst(unittest.TestCase):
         return h, h.wait_done(r["task_id"], timeout=20)
 
     def test_a_long_goal_is_planned_once_and_the_plan_stays_with_the_goal(self):
-        h, done = self._run([PLAN, "key cmd+a", 'done "ok"'], plan_first=True)
+        h, done = self._run([PLAN, "key cmd+a ; key cmd+c", 'done "ok"'], plan_first=True)
         self.assertTrue(done["ok"], done)
         first, second, third = (r["body"] for r in h.model.requests[:3])
         self.assertIn(prompts.PLAN_ASK, last_user_text(first))           # asked for with the first look in hand
@@ -50,7 +50,13 @@ class PlanFirst(unittest.TestCase):
         self.assertEqual(len(h.model.requests), 3)                       # one planning call, not one per look
         log = h.fake("_fake.log")
         log = log.get("log", log) if isinstance(log, dict) else log
-        self.assertEqual([e["params"].get("combo") for e in log if e.get("method") == "key"], ["cmd+a"])
+        self.assertEqual([e["params"].get("combo") for e in log if e.get("method") == "key"], ["cmd+a", "cmd+c"])
+
+    def test_a_done_after_one_step_of_a_three_step_plan_is_checked_against_the_goal(self):
+        h, done = self._run([PLAN, "key cmd+a", 'done "ok"', 'done "all three steps are shown finished"'], plan_first=True)
+        self.assertEqual(len(h.model.requests), 4)                       # the early done did not end the task
+        self.assertIn(prompts.DONE_CHECK, last_user_text(h.model.requests[3]["body"]))
+        self.assertEqual(done["summary"], "all three steps are shown finished")
 
     def test_a_plan_that_is_being_written_at_the_deadline_is_let_finish(self):
         def rule(body, idx, srv):
@@ -148,3 +154,39 @@ class FinderSearchSeen(unittest.TestCase):
         h.pilot._finder_search_seen(other, self._look("com.example.browser", "Quillfeather Partners"))
         h.pilot._finder_search_seen(other, self._look("com.apple.finder", "Qu"))
         self.assertEqual(other.notes, [])                                # another app's search field, or two letters
+
+
+class DoubtedDone(unittest.TestCase):
+    """A done is checked before it ends the task when its report cannot be true or comes too soon."""
+
+    def setUp(self):
+        self.dir = os.path.realpath(tempfile.mkdtemp(prefix="pilot-done-"))
+        os.makedirs(os.path.join(self.dir, "Bench", "Sorted"))
+        for n in ("interview.wav", os.path.join("Sorted", "notes.txt")):
+            with open(os.path.join(self.dir, "Bench", n), "w") as f:
+                f.write("x")
+        self.places = {'Player window "interview.wav"': os.path.join(self.dir, "Bench", "interview.wav")}
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_a_report_naming_a_file_that_was_never_made_is_doubted(self):
+        from pilot.loop import _done_doubt
+        d = _done_doubt("Trimmed interview.wav and exported interview.m4a to the Bench folder.", self.places, None, 3, 5, 8)
+        self.assertEqual(d, ("missing", ["interview.m4a"]))
+        open(os.path.join(self.dir, "Bench", "interview.m4a"), "w").close()
+        self.assertEqual(_done_doubt("Exported interview.m4a; notes.txt is in Sorted.", self.places, None, 3, 5, 8), (None, []))
+        # a site, a version or a time is not a file, and with no folder seen nothing is looked for
+        self.assertEqual(_done_doubt("Opened example.com on version 26.5.2 at 3.5s.", self.places, None, 3, 5, 8), (None, []))
+        self.assertEqual(_done_doubt("Exported clip.m4a.", {}, None, 3, 5, 8), (None, []))
+
+    def test_a_done_before_half_the_plan_was_run_is_doubted_and_a_plan_has_no_done_step(self):
+        from pilot.loop import _done_doubt
+        plan = ["%d. step" % i for i in range(1, 9)]
+        self.assertEqual(_done_doubt("All finished.", self.places, plan, 3, 5, 8), ("early", []))
+        self.assertEqual(_done_doubt("All finished.", self.places, plan, 4, 5, 8), (None, []))
+        self.assertEqual(_done_doubt("", self.places, None, 9, 2, 8), ("empty", []))
+        self.assertEqual(_done_doubt("All finished.", self.places, None, 9, 8, 8), ("long", []))
+        lines = prompts.plan_lines("Plan:\n1. Player: menu Edit > Trim\n2. Player: done — the file is there.\n3. Done.\n"
+                                   "Done when: the file is there.")
+        self.assertEqual([l.strip() for l in lines], ["1. Player: menu Edit > Trim", "Done when: the file is there."])
