@@ -89,7 +89,10 @@ class Config:
     high_review_ms: int = 30000
     capture_max_width: int = 1280
     earlier_steps: int = 36             # lines of this task's own earlier steps shown with every look (0: only the last six)
-    look_max_width: int = 800           # a look at a picture: the local model's time grows with the pixels it is sent
+    look_max_width: int = 800
+    # Two captures go to the screen model when it is asked what a step changed. Measured on frames from a live
+    # run (Qwen 3.5 9B, an M4): 800 px 5 s, 560 px 2.7 s, 448 px 2 s; at 448 it misread a word, at 560 it did not.
+    diff_max_width: int = 560           # a look at a picture: the local model's time grows with the pixels it is sent
     speak: bool = False                 # speak step status aloud (captions are always shown)
     speak_done: bool = True             # speak the summary / questions for voice-started tasks
     auto_context_s: int = 900           # include the previous task as context if it ended this recently

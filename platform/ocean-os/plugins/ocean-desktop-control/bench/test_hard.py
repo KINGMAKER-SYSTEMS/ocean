@@ -625,6 +625,24 @@ class UnattendedCleanupTests(unittest.TestCase):
         self.assertTrue(any("earlier run" in n and "Book.pdf" in n for n in s.notes), s.notes)
         self.assertNotIn("com.apple.finder", [c[1] for c in self.desk.calls if c[0] == "ax-close"])
 
+    def test_every_tab_of_a_finished_task_is_closed_not_only_the_one_in_front(self):
+        from unittest import mock
+        import sys
+        tabs, calls = ["chapter-1.pdf", "chapter-2.pdf", "chapter-3.pdf"], []
+
+        def one_at_a_time(*args, **kw):
+            calls.append(args)
+            return {"closed": [tabs.pop(0)]} if tabs else {"closed": []}
+        s = self.session(before=[])
+        ra = sys.modules[type(s).__module__]
+        with mock.patch.object(ra, "kit", side_effect=one_at_a_time):
+            r = s._close_all("com.apple.Preview", "--document-prefix", "/x", "--discard")
+        self.assertEqual(r["closed"], ["chapter-1.pdf", "chapter-2.pdf", "chapter-3.pdf"])
+        self.assertEqual(len(calls), 4)
+        with mock.patch.object(ra, "kit", return_value={"closed": ["stuck.pdf"]}) as k:      # a window that will not close
+            r = s._close_all("com.apple.Preview", "--document-prefix", "/x", "--discard")
+        self.assertEqual((r["closed"], k.call_count), (["stuck.pdf"], 2))
+
     def test_scratch_documents_close_in_an_app_the_task_did_not_use(self):
         docs = self.run_dir / "Bench" / "Incoming" / "Documents"
         sibling = Path(str(self.run_dir) + "0") / "Bench" / "notes.rtf"     # "...-r10": a different run

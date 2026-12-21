@@ -760,7 +760,18 @@ enum AX {
         guard action.hasPrefix("AX"), action.count < 64 else { throw badRequest("action must be an AX action name") }
         return try InputGate.shared.run(.ax) { ctx in
             try InputGate.shared.checkpoint(ctx)
+            var probe: CFTypeRef?
+            let alive = AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &probe) == .success
             let err = AXUIElementPerformAction(el, action as CFString)
+            if err != .success, alive, err == .invalidUIElement || err == .cannotComplete {
+                // A button that closes its own window, sheet or popover is gone before the press
+                // returns, and the press is then reported as failed although it ran. Live, a
+                // close button was reported "not found" while its window had in fact closed.
+                var after: CFTypeRef?
+                if AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &after) == .invalidUIElement {
+                    return ["gone": true]
+                }
+            }
             guard err == .success else { throw WireError(err == .actionUnsupported ? "bad_request" : "not_found", "AX action \(action) failed (\(err.rawValue))") }
             return [:]
         }

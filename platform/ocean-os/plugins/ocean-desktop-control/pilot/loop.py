@@ -1427,7 +1427,13 @@ class Pilot(object):
     def _messages(self, task: Task, ob: Observation):
         self._guide(task, ob)
         self._finder_search_seen(task, ob)
-        self._picture_since(task, ob)
+        items_now = items_of(ob)
+        prev_items = task.prev_items
+        # the element list itself shows what the last steps did when its named things changed
+        listed = bool(prev_items) and (prev_items.get("app") != items_now.get("app") or
+                                       prev_items.get("window") != items_now.get("window") or
+                                       set(prev_items.get("names") or {}) != set(items_now.get("names") or {}))
+        self._picture_since(task, ob, listed)
         if task.pic_watch > 0:
             task.pic_watch -= 1
         self._looked_again(task)
@@ -1451,9 +1457,9 @@ class Pilot(object):
             notes.append(told)
         notes.extend(self._panel_notes(task, ob))
         here = ob.window.get("document") if isinstance(ob.window, dict) else None
-        places = ["%s is at %s" % (n, p) for n, p in task.places.items() if p != here]
+        places = [("%s (seen earlier in this task; it may be closed now): its file is %s" if ' window "' in n
+                   else "%s is at %s") % (n, p) for n, p in task.places.items() if p != here]
         # what this look shows that the look the planner last saw did not
-        items_now = items_of(ob)
         obs_text = ob.to_text(task.recent, show_apps=True, note=" ".join(notes) if notes else None,
                               places=places, menus=self._menu_tops(ob), said=task.said,
                               changes=changes_between(task.prev_items, items_now),
@@ -1756,11 +1762,11 @@ class Pilot(object):
         elif task.looked:
             task.looked = None
 
-    def _window_shot(self, cur: Observation) -> Tuple[str, Frame, str]:
+    def _window_shot(self, cur: Observation, max_width: Optional[int] = None) -> Tuple[str, Frame, str]:
         """The front window as a small jpeg for the screen model, where it is on the screen,
         and a digest of it. The window alone: less for the model to read, and nothing of the
         person's other windows; the whole screen only when the window is partly off it."""
-        params = {"max_width": min(self.cfg.capture_max_width, self.cfg.look_max_width), "format": "jpeg",
+        params = {"max_width": min(self.cfg.capture_max_width, max_width or self.cfg.look_max_width), "format": "jpeg",
                   "quality": 0.7, "out": "b64"}
         wf = cur.window.get("frame") if isinstance(cur.window, dict) else None
         cap = None
@@ -1776,12 +1782,15 @@ class Pilot(object):
             raise ValueError("no screenshot")
         return b64, Frame.from_capture(cap), hashlib.sha256(b64.encode()).hexdigest()[:12]
 
-    def _picture_since(self, task: Task, ob: Observation) -> None:
+    def _picture_since(self, task: Task, ob: Observation, listed: bool = False) -> None:
         """After steps taken on a picture the planner has just looked at: what they did to
         it, from the screen model shown the window before and after. The element list
         does not change when a picture is cropped, drawn on or selected in, so live the
         planner cropped a picture, could not tell, and cropped it again four times. An
-        unchanged picture costs one capture and no model call."""
+        unchanged picture costs one capture and no model call. When the element list
+        did change (`listed`: files moved, a row renamed) it already says what happened,
+        and the model is not asked: in a file list it took 5 s a step and once reported
+        a deletion that was a scroll."""
         shot = task.look_shot
         if (shot is None or not self._can_look() or task.steps <= task.look_steps or task.pic_watch <= 0
                 or task.pic_diffs >= PIC_DIFFS_MAX or (ob.app or {}).get("pid") != shot[2] or self.stopped):
@@ -1789,10 +1798,15 @@ class Pilot(object):
         task.look_steps = task.steps
         t0 = time.monotonic()
         try:
-            b64, _, digest = self._window_shot(ob)
+            b64, _, digest = self._window_shot(ob, self.cfg.diff_max_width)
         except (DeskdError, ValueError, OSError):
             return
         said, err = "", None
+        if listed:
+            task.look_shot = (b64, digest, shot[2])     # the new starting point, nothing asked
+            self.journal.write(task.id, "picture_diff", {"ms": round((time.monotonic() - t0) * 1000), "same": None,
+                                                         "said": None, "error": None, "skipped": "listed"})
+            return
         if digest != shot[1]:
             task.pic_diffs += 1
             call = ModelCall()
@@ -1852,7 +1866,9 @@ class Pilot(object):
         boxes, answer, err, frame, digest, cached = [], "", None, None, "", None
         try:
             b64, frame, digest = self._window_shot(cur)
-            task.look_shot = (b64, digest, (cur.app or {}).get("pid"))
+            # a smaller copy to compare later ones with: two of these cost the screen model half the time
+            small = self._window_shot(cur, self.cfg.diff_max_width)
+            task.look_shot = (small[0], small[2], (cur.app or {}).get("pid"))
             task.look_steps, task.pic_watch = task.steps, LOOK_TURNS
             cached = task.look_cache.get((digest, kind, q.lower()))
             if cached is not None:
@@ -1916,7 +1932,9 @@ class Pilot(object):
                        "; ".join("%s: %d %d to %d %d" % p for p in places),
                        first[1], first[2], first[3], first[4]))
         task.looked, task.looked_ttl = note, (LOOK_TURNS if places else 0)
-        task.notes.append(note + (" You looked at this same picture before: act on it now." if again else ""))
+        task.notes.append(note + (" You looked at this same picture before and it has not changed: act on what it showed, or if that did not "
+                                 "tell you what you need, ask it as a question, like look \"which of these is empty?\"."
+                                 if again else ""))
         task.recent.append("%s -> %s" % (what, ("answered" if kind == "ask" else "%d things" % len(places))))
         if again:
             task.invalid += 1

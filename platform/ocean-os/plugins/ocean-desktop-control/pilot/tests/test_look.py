@@ -187,8 +187,8 @@ class Look(unittest.TestCase):
         h.pilot.sight = ModelClient(h.pilot.planner.url, "screen-model", None, 10.0, 15.0, 96)
         orig, shots = h.pilot._window_shot, []
 
-        def shot(cur):
-            b64, frame, digest = orig(cur)
+        def shot(cur, *a):
+            b64, frame, digest = orig(cur, *a)
             shots.append(1)
             return b64, frame, (digest + "-%d" % len(shots)) if changes and len(shots) > 1 else digest
         h.pilot._window_shot = shot
@@ -210,6 +210,24 @@ class Look(unittest.TestCase):
         self.assertTrue(done["ok"], done)
         self.assertEqual((len(self.looks), len(self.diffs)), (1, 0))
         self.assertIn("the picture is as it was at your last look", self._planner_texts(h)[2])
+
+    def test_when_the_element_list_shows_the_change_the_model_is_not_asked(self):
+        from unittest import mock
+        import pilot.loop as loop_mod
+        real, n = loop_mod.items_of, [0]
+
+        def moving(ob):
+            d = real(ob)
+            n[0] += 1
+            d["names"] = dict(d["names"])
+            d["names"][("row", "file-%d.txt" % n[0])] = 1      # a new named row at every look
+            return d
+        with mock.patch.object(loop_mod, "items_of", side_effect=moving):
+            h, done = self._acting_on_a_picture(['look "the blue panel"', "key down", 'done "ok"'], changes=True)
+        self.assertTrue(done["ok"], done)
+        self.assertEqual((len(self.looks), len(self.diffs)), (1, 0))
+        rows = [x for x in h.pilot.journal.history(done["task_id"]) if x.get("kind") == "picture_diff"]
+        self.assertEqual([r.get("skipped") for r in rows], ["listed"])
 
     def test_no_look_no_check_and_the_watch_ends_after_a_few_turns(self):
         h, done = self._acting_on_a_picture(["key down", "key up", 'done "ok"'], changes=True)

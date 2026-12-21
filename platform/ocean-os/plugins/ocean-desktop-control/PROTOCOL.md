@@ -279,7 +279,9 @@ target_mismatch`. When several rules refuse at once the error is, in order:
 - `key {combo}`, for example `"cmd+shift+t"`, `"return"`, `"escape"`, `"down"`
 - `type {text, interval_ms?}`: Unicode text through keyboard events
 - `ax_press {id, action?}`: perform `AXPress` (or a named action) on an element
-  from the current snapshot; no pointer movement
+  from the current snapshot; no pointer movement. Result `{}`, or `{gone: true}`
+  when the press took the element away with it (a button that closes its own
+  window, sheet or popover): the press ran, although the system reports it failed
 - `menus {pid, max_items?, max_ms?, titles_only?}` (read-only: no safety rule applies, nothing is
   opened or pressed) → `{menus: [{title, items: [{title, enabled, shortcut?,
   mark?, alternate?, submenu?: [{title, enabled, shortcut?, mark?,

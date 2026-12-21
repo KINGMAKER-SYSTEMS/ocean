@@ -277,3 +277,21 @@ After that batch: a before-and-after check. When steps are taken on a picture th
 The Studio planner's endpoint returns option probabilities and takes a forced choice (150 to 310 ms for a short question), so a decide-fast, think-when-unsure step can be built on the model already served. JEV, an open decision-model family, is a candidate for that seat; trying it needs a download that has been asked for and not yet approved.
 
 Hard tier after batch 25: 20 passes in 86 cold runs. No Skydive baseline has been run.
+
+### Batch 26 (2026-12-20): the picture check live, and what it cost
+
+Same flags as batch 25 plus the before-and-after picture check, one run each: 2 of 5.
+- Combine memos: pass, 33 s. Tidy downloads: pass, 33 s. Both passed before.
+- Crop and annotate: 0 of 4, but a different run. One crop instead of four, then the text typed and coloured red by 112 s, each step confirmed by the check. It then meant to close a popover, pressed the window's close button, and lost the window with the document in it; the helper reported that press as "not found" although it ran; a tab left open by the previous task came forward; it asked for `menu "Window > site.png"` six times and was cancelled at 157 s.
+- Merge chapters: 0 of 3 (was 2 of 3). Cancelled at 327 s with a six-page Book open: 120 s had gone on looks and 73 s on picture checks, most of them after steps that did not touch a picture (a toolbar toggled, a tab switched, a name typed). It could not tell which page was the blank one and kept listing thumbnails instead of asking.
+- Duplicate photos: 0 of 1. No Terminal this time, but it picked three "duplicates" by their names and moved those.
+
+Changed after it, all general:
+- The picture check is skipped when the element list or the window title already shows the change, and compares 560 px captures: measured 2.7 s against 5 s at 800 px, with the change still named correctly (448 px misread a word).
+- The helper reports a press that takes its own element away (a button that closes its window) as done, `{gone: true}`, not as "not found".
+- A window remembered from earlier in a task is described as possibly closed, with where its file is.
+- A look repeated on an unchanged picture is answered with a nudge to ask a question about it.
+- Know-how: escape closes a popover; the close-window button closes the document's window.
+- Bench: windows are closed in rounds until none is left, because tabs of one window come into reach one at a time.
+
+Hard tier after batch 26: 22 passes in 91 cold runs across all builds. No Skydive baseline has been run.

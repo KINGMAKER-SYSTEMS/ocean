@@ -382,9 +382,23 @@ class RealAppSession:
                 if rel is not None and len(rel.parts) > 2 and root / rel.parts[0] / rel.parts[1] != self.run_dir:
                     stale.add(str(root / rel.parts[0] / rel.parts[1]))
             for prefix in sorted(stale):
-                r = kit("ax-close", b, "--document-prefix", prefix, "--discard", benchkit=self.benchkit)
+                r = self._close_all(b, "--document-prefix", prefix, "--discard")
                 if r.get("closed"):
                     self.notes.append("closed windows an earlier run left open: %s" % ", ".join(r["closed"]))
+
+    def _close_all(self, bundle, *args, rounds=8):
+        """ax-close until a round closes nothing. Tabs of one window are separate windows
+        that come into reach one at a time, so one pass closes only the tab in front: live,
+        a second tab of a finished task was still open when the next task began, and came
+        forward the moment that task's own window closed."""
+        closed, last = [], {}
+        for _ in range(rounds):
+            last = kit("ax-close", bundle, *args, benchkit=self.benchkit)
+            got = last.get("closed") or []
+            if not got or (closed and got == closed[-len(got):]):     # nothing more, or the same again
+                break
+            closed.extend(got)
+        return dict(last, closed=closed)
 
     def setup(self):
         self.t_start = time.time()
@@ -439,7 +453,7 @@ class RealAppSession:
                 continue
             if with_windows is not None and a.get("pid") not in with_windows and b in self.before:
                 continue   # nothing on screen and not new: nothing to close
-            r = kit("ax-close", b, "--document-prefix", root, "--discard", benchkit=self.benchkit)
+            r = self._close_all(b, "--document-prefix", root, "--discard")
             if r.get("closed"):
                 self.notes.append("closed %s windows left open on scratch files: %s" % (a.get("name") or b, ", ".join(r["closed"])))
             elif r.get("error") and b not in self.before:
@@ -459,7 +473,7 @@ class RealAppSession:
             b = a.get("bundle")
             if not b or b in self.before or b in NO_DOC_CLOSE:
                 continue
-            r = kit("ax-close", b, "--born-after", "%.0f" % self.t_start, "--discard", benchkit=self.benchkit)
+            r = self._close_all(b, "--born-after", "%.0f" % self.t_start, "--discard")
             if r.get("closed"):
                 self.notes.append("discarded %s documents the task created outside the scratch folder: %s"
                                   % (a.get("name") or b, ", ".join(r["closed"])))
@@ -617,7 +631,7 @@ class RealAppSession:
                 b = BUNDLES.get(app)
                 if not b or app in ("Finder", "Safari") or b in self.before:
                     continue
-                kit("ax-close", b, "--document-prefix", prefix, "--discard", benchkit=self.benchkit)
+                self._close_all(b, "--document-prefix", prefix, "--discard")
                 r = kit("quit", b, benchkit=self.benchkit)
                 if r.get("still_running"):
                     self.notes.append(f"{app} did not quit; close it by hand")
