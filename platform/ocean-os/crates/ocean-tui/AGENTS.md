@@ -432,7 +432,13 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   without draining the visible FIFO. First-session binding re-fences pre-ACK
   intent; plain interrupt, `/new`, session switches, and nonterminal cancel
   failures discard the replacement. Overlays and dictation retain first claim
-  on `Esc`. Verify: `cargo test --locked -p ocean-tui shell::app`.
+  on `Esc`. While busy, the chat panel footer (above the composer) shows a
+  plain `ctrl+enter interrupt & send · esc stop` key hint beside steer/queue
+  (`esc` reads `interrupt & send` when the composer holds a draft; narrow
+  panes fall back to the interrupt shortcuts alone, never clipping a label;
+  the hint is hidden while an overlay or dictation owns the keys);
+  idle and scrolled-idle footers stay blank and the bottom status bar is
+  untouched. Verify: `cargo test --locked -p ocean-tui shell::app`.
   Detached scrollback keeps
   its viewport anchored when live content grows. `/compact` is an idle, bound-session action over the daemon-owned
   atomic compaction route. Replace chat only from the response's bounded public

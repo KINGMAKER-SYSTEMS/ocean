@@ -47,8 +47,38 @@ const DRAWER_BODY_ROWS: usize = 40;
 /// Kill-ring depth (⌃U / ⌃K push, ⌃Y yanks the newest).
 const KILL_RING_CAP: usize = 10;
 
-/// Footer hint shown while an agent turn is running.
-const BUSY_FOOTER_HINT: &str = "enter steer · alt+enter queue · esc interrupt";
+/// Footer hint shown while an agent turn is running and the composer is blank
+/// (`Esc` only stops; `Ctrl+Enter` is inert until there is text).
+const BUSY_FOOTER_HINT: &str =
+    "enter steer · alt+enter queue · ctrl+enter interrupt & send · esc stop";
+
+/// Same hint when the composer holds a draft: `Esc` then interrupts and sends
+/// the draft once the turn settles instead of only stopping.
+const BUSY_FOOTER_HINT_DRAFT: &str =
+    "enter steer · alt+enter queue · ctrl+enter/esc interrupt & send";
+
+/// Pick the fullest busy hint whose complete labels fit `width` cells, falling
+/// back to the interrupt shortcuts alone, then to a symbol form, so narrow
+/// panes never clip a shortcut mid-label.
+fn busy_footer_hint(draft: bool, width: usize) -> &'static str {
+    let tiers: [&'static str; 3] = if draft {
+        [
+            BUSY_FOOTER_HINT_DRAFT,
+            "ctrl+enter/esc interrupt & send",
+            "^↵/esc interrupt & send",
+        ]
+    } else {
+        [
+            BUSY_FOOTER_HINT,
+            "ctrl+enter interrupt & send · esc stop",
+            "^↵ interrupt & send · esc stop",
+        ]
+    };
+    tiers
+        .into_iter()
+        .find(|hint| UnicodeWidthStr::width(*hint) <= width)
+        .unwrap_or(tiers[2])
+}
 
 /// How a submit key (`Enter`, `Alt+Enter`, or `Tab`) routes while a turn is
 /// running: plain Enter steers the active turn, while Alt+Enter and Tab append
@@ -5581,9 +5611,19 @@ impl Component for ChatComponent {
             body.width.saturating_sub(2),
         );
         frame.render_widget(para.scroll((scroll, 0)), body);
-        // Idle footer stays blank; while a turn is running, surface the busy
-        // steer/queue/interrupt key hint.
-        let footer = if self.busy { BUSY_FOOTER_HINT } else { "" };
+        // Idle and idle-scrolled footers stay blank; only while a turn is
+        // running does the footer carry the plain steer/queue/interrupt-and-send
+        // key hint (no counters or activity copy; that is the status row's job).
+        // The hint is withheld while an overlay or dictation owns the keys, since
+        // `Ctrl+Enter` / `Esc` then act on that control instead.
+        let footer = if self.busy && !self.overlay_active() && !self.dictation_blocks_input() {
+            busy_footer_hint(
+                !self.input.trim().is_empty(),
+                usize::from(transcript_area.width.saturating_sub(2)),
+            )
+        } else {
+            ""
+        };
         panel::footer(frame, transcript_area, footer);
 
         if self.dictation.replaces_composer() {
@@ -7764,9 +7804,14 @@ mod tests {
         chat.busy = true;
         let busy = render_chat_to_string(&mut chat, 80, 12);
         assert!(
-            !busy.contains("streaming"),
+            busy.contains("ctrl+enter interrupt & send"),
+            "busy footer shows the interrupt-and-send hint, got: {busy:?}"
+        );
+        assert!(
+            !busy.contains("streaming") && !busy.contains("lines back"),
             "activity belongs to the bottom status row, not the chat footer"
         );
+        chat.busy = false;
         // Detached from the live tail: still blank — no scroll counter either.
         for i in 0..30 {
             chat.turns.push(Turn::User(format!("turn {i}")));
@@ -9127,9 +9172,78 @@ mod tests {
         chat.busy = true;
         let busy = render_chat_to_string(&mut chat, 80, 12);
         assert!(
-            busy.contains("enter steer · alt+enter queue · esc interrupt"),
+            busy.contains(BUSY_FOOTER_HINT),
             "busy footer must show exact hint, got: {busy:?}"
         );
+        assert!(
+            busy.contains("ctrl+enter interrupt & send · esc stop"),
+            "busy footer lists the interrupt-and-send shortcut, got: {busy:?}"
+        );
+        chat.busy = false;
+        let cleared = render_chat_to_string(&mut chat, 80, 12);
+        assert!(
+            !cleared.contains("interrupt & send"),
+            "footer returns to blank when busy clears, got: {cleared:?}"
+        );
+    }
+
+    #[test]
+    fn busy_footer_hint_hidden_while_overlay_or_dictation_owns_keys() {
+        let mut chat = ChatComponent::default();
+        chat.turns.push(Turn::User("hi".into()));
+        chat.busy = true;
+
+        chat.input = "/".into();
+        assert!(chat.overlay_active(), "bare `/` opens the command palette");
+        let palette = render_chat_to_string(&mut chat, 80, 20);
+        assert!(
+            !palette.contains("interrupt & send"),
+            "palette owns Ctrl+Enter/Esc, got: {palette:?}"
+        );
+
+        chat.input.clear();
+        chat.dictation.phase = DictationPhase::Recording;
+        let dictating = render_chat_to_string(&mut chat, 80, 20);
+        assert!(
+            !dictating.contains("interrupt & send"),
+            "dictation owns Esc, got: {dictating:?}"
+        );
+
+        chat.dictation.phase = DictationPhase::Idle;
+        let normal = render_chat_to_string(&mut chat, 80, 20);
+        assert!(normal.contains("interrupt & send"), "got: {normal:?}");
+    }
+
+    #[test]
+    fn busy_footer_distinguishes_esc_stop_from_send_and_fits_narrow_panes() {
+        let mut chat = ChatComponent::default();
+        chat.turns.push(Turn::User("hi".into()));
+        chat.busy = true;
+
+        let blank = render_chat_to_string(&mut chat, 80, 12);
+        assert!(
+            blank.contains("esc stop"),
+            "blank composer stops: {blank:?}"
+        );
+
+        chat.input = "draft".into();
+        let draft = render_chat_to_string(&mut chat, 80, 12);
+        assert!(
+            draft.contains(BUSY_FOOTER_HINT_DRAFT) && !draft.contains("esc stop"),
+            "draft composer: esc sends, got: {draft:?}"
+        );
+
+        for (input, full) in [
+            ("", "ctrl+enter interrupt & send · esc stop"),
+            ("draft", "ctrl+enter/esc interrupt & send"),
+        ] {
+            chat.input = input.into();
+            let narrow = render_chat_to_string(&mut chat, 60, 12);
+            assert!(
+                narrow.contains(full),
+                "60-col pane keeps whole shortcut labels, got: {narrow:?}"
+            );
+        }
     }
 
     #[test]
