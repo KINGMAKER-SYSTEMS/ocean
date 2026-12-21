@@ -16184,6 +16184,41 @@ done
     }
 
     #[test]
+    fn list_sessions_carries_client_type_cwd_and_user_count() {
+        let config_dir = temp_config_dir("list-sessions-summary-fields");
+        let model = ocean_protocol::Model::anthropic_claude_sonnet_4_6();
+
+        let mut s = session::Session::new(&model);
+        s.workspace_root = Some("/tmp/project-a".into());
+        s.cwd = Some("/tmp/project-a/app".into());
+        s.client_type = Some("tui".into());
+        s.messages = vec![
+            Message::user_text("[TUI] first question"),
+            Message::user_text("<environment_context>noise</environment_context>"),
+            Message::user_text("second question"),
+        ];
+        session::save(&config_dir, &s).unwrap();
+
+        let mut legacy = session::Session::new(&model);
+        legacy.workspace_root = Some("/tmp/project-b".into());
+        legacy.updated_ms = s.updated_ms - 1;
+        session::save(&config_dir, &legacy).unwrap();
+
+        let listed = session::list(&config_dir, None).unwrap();
+        let got = listed.iter().find(|x| x.id == s.id).unwrap();
+        assert_eq!(got.client_type.as_deref(), Some("tui"));
+        assert_eq!(got.cwd.as_deref(), Some("/tmp/project-a/app"));
+        assert_eq!(got.user_messages, Some(2));
+
+        let got = listed.iter().find(|x| x.id == legacy.id).unwrap();
+        assert_eq!(got.client_type, None);
+        assert_eq!(got.cwd, None);
+        assert_eq!(got.user_messages, Some(0));
+
+        let _ = std::fs::remove_dir_all(config_dir);
+    }
+
+    #[test]
     fn list_sessions_groups_workspace_root_before_recency() {
         let config_dir = temp_config_dir("list-sessions-workspace-root-order");
         let model = ocean_protocol::Model::anthropic_claude_sonnet_4_6();

@@ -151,3 +151,22 @@ fn transcribed_maps_to_200_text() {
     assert_eq!(body, json!({ "text": "hi" }));
     assert_eq!(SttProvider::Xai.as_str(), "xai");
 }
+
+#[test]
+fn xai_upstream_errors_map_to_fallback_policy() {
+    for (err, fallback) in [
+        (SttUpstreamError::Unavailable { status: 503 }, true),
+        (SttUpstreamError::Unavailable { status: 429 }, false),
+        (SttUpstreamError::Rejected { status: 401 }, false),
+        (SttUpstreamError::Timeout, true),
+        (SttUpstreamError::RequestFailed, true),
+        (SttUpstreamError::Misconfigured, false),
+        (SttUpstreamError::InvalidResponse, false),
+    ] {
+        assert_eq!(
+            SttError::from_xai(err).warrants_fallback(),
+            fallback,
+            "{err:?}"
+        );
+    }
+}
