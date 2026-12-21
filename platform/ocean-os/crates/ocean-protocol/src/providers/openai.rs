@@ -1185,10 +1185,107 @@ async fn acquire_gate_unbounded(
     })
 }
 
-/// Wait for one of `slots` host-wide lock files for this model. An unusable
+/// Try to lock `path` exclusively without waiting. `Ok(None)` when another
+/// open description holds it.
+#[cfg(unix)]
+fn try_lock_file(path: &std::path::Path, create: bool) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::OpenOptions::new()
+        .create(create)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    // SAFETY: flock on a descriptor this function owns.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(Some(file));
+    }
+    let error = std::io::Error::last_os_error();
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        Ok(None)
+    } else {
+        Err(error)
+    }
+}
+
+/// A waiter's place in line: a locked ticket file named by arrival time.
+/// Removed when the waiter is admitted, cancelled or dropped.
+#[cfg(unix)]
+struct Ticket {
+    path: std::path::PathBuf,
+    _lock: std::fs::File,
+}
+
+#[cfg(unix)]
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Take a ticket. It is locked under a private name first and only then
+/// renamed into line, so no other process can see it unlocked and mistake it
+/// for a dead waiter's.
+#[cfg(unix)]
+fn take_ticket(dir: &std::path::Path, key: u64) -> std::io::Result<Ticket> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let unique = format!(
+        "{nanos:024}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let pending = dir.join(format!("{key:016x}-p-{unique}"));
+    let lock = try_lock_file(&pending, true)?
+        .ok_or_else(|| std::io::Error::other("fresh ticket already locked"))?;
+    let path = dir.join(format!("{key:016x}-t-{unique}"));
+    if let Err(error) = std::fs::rename(&pending, &path) {
+        let _ = std::fs::remove_file(&pending);
+        return Err(error);
+    }
+    Ok(Ticket { path, _lock: lock })
+}
+
+/// How many live tickets for `key` are ahead of `mine`. A ticket whose lock
+/// is free belongs to a waiter that died, and is removed.
+#[cfg(unix)]
+fn tickets_ahead(
+    dir: &std::path::Path,
+    key: u64,
+    mine: &std::path::Path,
+) -> std::io::Result<usize> {
+    let prefix = format!("{key:016x}-t-");
+    let mine = mine.file_name().unwrap_or_default();
+    let mut ahead = 0;
+    for entry in std::fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        let Some(text) = name.to_str() else { continue };
+        if !text.starts_with(&prefix) || name.as_os_str() >= mine {
+            continue;
+        }
+        let path = dir.join(&name);
+        match try_lock_file(&path, false) {
+            Ok(Some(_dead)) => {
+                let _ = std::fs::remove_file(&path);
+            }
+            Ok(None) => ahead += 1,
+            // Already admitted and removed by its owner.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(ahead)
+}
+
+/// Wait for one of `slots` host-wide lock files for this model, first come
+/// first served across every Ocean process on the host: a holder that frees a
+/// slot and asks again at once goes behind turns already waiting. An unusable
 /// lock directory degrades to the per-process gate rather than failing the
 /// turn. The kernel releases a lock when its holder exits, so a crashed daemon
-/// never holds a slot.
+/// never holds a slot or a place in line.
 #[cfg(unix)]
 async fn acquire_host_slot(
     dir: &std::path::Path,
@@ -1197,39 +1294,35 @@ async fn acquire_host_slot(
     model: &str,
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<Option<std::fs::File>> {
-    use std::os::fd::AsRawFd;
+    let degrade = |error: std::io::Error| {
+        tracing::warn!(%error, dir = %dir.display(), "model gate unusable; gating this process only");
+        Ok(None)
+    };
     if let Err(error) = std::fs::create_dir_all(dir) {
-        tracing::warn!(%error, dir = %dir.display(), "model gate directory unusable; gating this process only");
-        return Ok(None);
+        return degrade(error);
     }
     let key = gate_key(base_url, model);
+    let slots = slots.max(1);
+    let ticket = match take_ticket(dir, key) {
+        Ok(ticket) => ticket,
+        Err(error) => return degrade(error),
+    };
     loop {
-        for slot in 0..slots.max(1) {
-            let path = dir.join(format!("{key:016x}-{slot}.lock"));
-            let file = match std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(&path)
-            {
-                Ok(file) => file,
-                Err(error) => {
-                    tracing::warn!(%error, path = %path.display(), "model gate lock unusable; gating this process only");
-                    return Ok(None);
+        let ahead = match tickets_ahead(dir, key, &ticket.path) {
+            Ok(ahead) => ahead,
+            Err(error) => return degrade(error),
+        };
+        if ahead < slots {
+            for slot in 0..slots {
+                let path = dir.join(format!("{key:016x}-{slot}.lock"));
+                match try_lock_file(&path, true) {
+                    Ok(Some(file)) => return Ok(Some(file)),
+                    Ok(None) => {}
+                    Err(error) => return degrade(error),
                 }
-            };
-            // SAFETY: flock on a descriptor this function owns.
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return Ok(Some(file));
-            }
-            let error = std::io::Error::last_os_error();
-            if error.kind() != std::io::ErrorKind::WouldBlock {
-                tracing::warn!(%error, path = %path.display(), "model gate lock failed; gating this process only");
-                return Ok(None);
             }
         }
-        let wait = tokio::time::sleep(std::time::Duration::from_millis(50));
+        let wait = tokio::time::sleep(std::time::Duration::from_millis(20));
         match cancel {
             Some(cancel) => tokio::select! {
                 () = wait => {}
@@ -3796,6 +3889,66 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A busy holder that frees its slot and asks again at once must not
+    /// starve a turn that was already waiting (an agent loop on one seat
+    /// versus a voice turn on another).
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_waiting_turn_is_not_starved_by_a_holder_that_asks_again() {
+        let dir = std::env::temp_dir().join(format!("ocean-gate-fair-{}", std::process::id()));
+        let url = "http://127.0.0.1:9/v1";
+        let busy = tokio::spawn({
+            let dir = dir.clone();
+            async move {
+                for _ in 0..40 {
+                    let slot = acquire_host_slot(&dir, 1, url, "m", None).await.unwrap();
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                    drop(slot);
+                }
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let start = std::time::Instant::now();
+        let slot = acquire_host_slot(&dir, 1, url, "m", None).await.unwrap();
+        let waited = start.elapsed();
+        drop(slot);
+        busy.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        println!("GATE_FAIRNESS waited_ms={}", waited.as_millis());
+        // Fair: one 30ms hold plus a 20ms poll. Unfair waits ran 400ms+.
+        assert!(
+            waited < std::time::Duration::from_millis(150),
+            "waiting turn starved for {waited:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dead_waiters_ticket_does_not_hold_up_the_line() {
+        let dir = std::env::temp_dir().join(format!("ocean-gate-dead-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = "http://127.0.0.1:9/v1";
+        let key = gate_key(url, "m");
+        // An older, unlocked ticket: its waiter exited without cleaning up.
+        let stale = dir.join(format!("{key:016x}-t-{:024}-1-0", 1));
+        std::fs::write(&stale, b"").unwrap();
+        let admitted = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            acquire_host_slot(&dir, 1, url, "m", None),
+        )
+        .await;
+        assert!(matches!(admitted, Ok(Ok(Some(_)))));
+        assert!(!stale.exists(), "the dead ticket is removed");
+        // The admitted waiter's own ticket is gone too.
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|name| name.contains("-t-") || name.contains("-p-"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

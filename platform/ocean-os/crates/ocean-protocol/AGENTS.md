@@ -23,7 +23,9 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   `mesh`, `ollama` and `llama-cpp` routes, and for `openai-compatible`
   routes on a loopback URL or one named in `OCEAN_LOCAL_PARALLEL` (`OCEAN_MESH_PARALLEL`,
   `OCEAN_LOCAL_PARALLEL`; unset means 1), plus a host-wide `flock` slot in
-  `OCEAN_LOCAL_GATE_DIR` so daemons in separate processes share the limit.
+  `OCEAN_LOCAL_GATE_DIR` so daemons in separate processes share the limit,
+  admitted first come first served through locked ticket files (a dead
+  waiter's ticket is detected by its free lock and removed).
   Waiting at the gate spends no stall window and no server time. `tests/local_contention.rs` drives
   concurrent turns at a one-slot stub server and fails if any turn goes
   without a reply or a queued request is sent twice. Verify with
