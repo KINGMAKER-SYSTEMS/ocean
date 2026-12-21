@@ -36,25 +36,45 @@ class FakeRuntime:
         self.removals = 0
         self.created_count = 0
         self.volumes = set()
+        self.networks = set()
+        self.dead = set()
+        self.vanished = set()
+        self.fail_remove = set()
+        self.network_removals = []
+        self.vnc_passwords = {}
 
-    def create(self, session_id, headful, seed_profile=None):
+    def create(self, session_id, headful, seed_profile=None, vnc_passwords=None):
         if self.fail_create:
             raise pool.RuntimeUnavailable("docker run exited 125")
         self.created.append((session_id, headful, seed_profile))
+        self.vnc_passwords[session_id] = vnc_passwords
         self.created_count += 1
         self.volumes.add(pool.volume_for(session_id))
-        return pool.Container(session_id, f"cid-{session_id}", 40000 + self.created_count, 50000 + self.created_count)
+        self.networks.add(session_id)
+        return pool.Container(session_id, f"cid-{session_id}", 40000 + self.created_count,
+                              50000 + self.created_count, f"/devtools/browser/fake-{session_id}")
 
     def remove(self, container):
         self.removals += 1
+        if container.session_id in self.fail_remove:
+            raise pool.RuntimeUnavailable(f"volume {pool.volume_for(container.session_id)} still present after removal")
         self.removed.append(container.session_id)
         self.volumes.discard(pool.volume_for(container.session_id))
+        self.remove_network(container.session_id)
+
+    def remove_network(self, session_id):
+        self.network_removals.append(session_id)
+        self.networks.discard(session_id)
+
+    def list_networks(self):
+        return sorted(self.networks)
 
     def list_containers(self):
         return self._live_containers()
 
     def _live_containers(self):
-        return [pool.Container(s, f"cid-{s}", 40000, 50000) for s in self._live]
+        return [pool.Container(s, f"cid-{s}", 40000, 50000, running=s not in self.dead)
+                for s in self._live if s not in self.vanished]
 
     def disk_free_gb(self):
         if self.free_error is not None:
@@ -258,6 +278,190 @@ class AccessAndSeedTests(PoolServiceTests):
         self.assertEqual(self.pool.leases(), [])
 
 
+class VncAndDocumentTests(PoolServiceTests):
+    def test_each_lease_gets_distinct_control_and_view_passwords_passed_to_runtime(self):
+        alpha = self.pool.acquire("alpha")
+        beta = self.pool.acquire("beta")
+        self.assertEqual(self.runtime.vnc_passwords["alpha"], (alpha.vnc_password, alpha.view_password))
+        for lease in (alpha, beta):
+            self.assertRegex(lease.vnc_password, r"^[A-Za-z0-9]{8}$")
+            self.assertRegex(lease.view_password, r"^[A-Za-z0-9]{8}$")
+            self.assertNotEqual(lease.vnc_password, lease.view_password)
+        self.assertNotEqual(alpha.vnc_password, beta.vnc_password)
+        self.assertNotIn(alpha.vnc_password, repr(alpha))
+        self.assertNotIn(alpha.view_password, repr(alpha))
+
+    def test_new_vnc_passwords_never_returns_equal_pair(self):
+        letters = iter("A" * 16 + "A" * 8 + "B" * 8)
+        with patch.object(pool.secrets, "choice", side_effect=lambda alphabet: next(letters)):
+            self.assertEqual(pool.new_vnc_passwords(), ("AAAAAAAA", "BBBBBBBB"))
+
+    def test_vnc_passfile_marks_the_second_password_view_only(self):
+        self.assertEqual(pool.vnc_passfile("Ctl12345", "View6789"), "Ctl12345\n__BEGIN_VIEWONLY__\nView6789\n")
+        for control, view in (("Ctl12345", "Ctl12345"), ("short", "View6789"), ("Ctl1234\n", "View6789"),
+                              ("Ctl12345", "View678#"), (None, "View6789")):
+            with self.assertRaises(ValueError):
+                pool.vnc_passfile(control, view)
+
+    def test_session_document_contract(self):
+        lease = self.pool.acquire("alpha")
+        control, view = lease.vnc_password, lease.view_password
+        self.assertEqual(pool.session_document(lease, "127.0.0.1"), {
+            "cdp_ws_url": "ws://127.0.0.1:40001/devtools/browser/fake-alpha",
+            "vnc_url": f"http://127.0.0.1:50001/vnc.html#autoconnect=1&view_only=0&password={control}",
+            "vnc_view_url": f"http://127.0.0.1:50001/vnc.html#autoconnect=1&view_only=1&password={view}",
+            "expires_at": pool.format_utc(NOW + pool.DEFAULT_TTL_SECONDS),
+        })
+
+    def test_session_document_keeps_secrets_out_of_the_query_string(self):
+        document = pool.session_document(self.pool.acquire("alpha"), "127.0.0.1")
+        for key in ("vnc_url", "vnc_view_url"):
+            self.assertNotIn("?", document[key])
+            self.assertIn("#", document[key])
+            self.assertLess(document[key].index("#"), document[key].index("password="))
+
+    def test_session_document_brackets_ipv6_advertise_host(self):
+        document = pool.session_document(self.pool.acquire("alpha"), "::1")
+        self.assertTrue(document["cdp_ws_url"].startswith("ws://[::1]:40001/"))
+        self.assertTrue(document["vnc_view_url"].startswith("http://[::1]:50001/vnc.html#"))
+
+    def test_renewed_lease_document_carries_the_new_expiry(self):
+        self.pool.acquire("alpha")
+        self.now += 100
+        document = pool.session_document(self.pool.renew("alpha"), "127.0.0.1")
+        self.assertEqual(document["expires_at"], pool.format_utc(NOW + 100 + pool.DEFAULT_TTL_SECONDS))
+
+    def test_list_sessions_shape_order_and_in_flight_exclusion(self):
+        self.assertEqual(self.pool.list_sessions("127.0.0.1"), {"sessions": []})
+        beta = self.pool.acquire("beta", headful=True)
+        self.now += 5
+        alpha = self.pool.acquire("alpha")
+        self.pool._leases["gamma"] = pool.Lease("gamma", 0.0, 0.0)  # reservation still launching
+        listed = self.pool.list_sessions("127.0.0.1")["sessions"]
+        self.assertEqual([s["session_id"] for s in listed], ["beta", "alpha"])
+        self.assertEqual(listed[0], {
+            "session_id": "beta",
+            "vnc_url": pool.session_document(beta, "127.0.0.1")["vnc_url"],
+            "vnc_view_url": pool.session_document(beta, "127.0.0.1")["vnc_view_url"],
+            "expires_at": pool.format_utc(NOW + pool.DEFAULT_TTL_SECONDS),
+            "headful": True,
+        })
+        self.assertFalse(listed[1]["headful"])
+        self.assertIn(alpha.view_password, listed[1]["vnc_view_url"])
+
+    def test_list_sessions_drops_released_sessions(self):
+        self.pool.acquire("alpha")
+        self.pool.release("alpha")
+        self.assertEqual(self.pool.list_sessions("127.0.0.1"), {"sessions": []})
+
+
+class IsolationAndReapingTests(PoolServiceTests):
+    def test_each_session_gets_its_own_network(self):
+        self.pool.acquire("alpha")
+        self.pool.acquire("beta")
+        self.assertEqual(self.runtime.networks, {"alpha", "beta"})
+
+    def test_network_is_removed_on_release_expiry_and_drain(self):
+        self.pool.acquire("alpha")
+        self.pool.release("alpha")
+        self.assertEqual(self.runtime.networks, set())
+        self.pool.acquire("beta")
+        self.now += pool.DEFAULT_TTL_SECONDS + 1
+        self.pool.expire_idle()
+        self.assertEqual(self.runtime.networks, set())
+        self.pool.acquire("gamma")
+        self.pool.drain()
+        self.assertEqual(self.runtime.networks, set())
+
+    def test_orphan_network_is_removed_but_a_launching_session_keeps_its_own(self):
+        self.runtime.networks |= {"orphan", "launching"}
+        self.pool._leases["launching"] = pool.Lease("launching", 0.0, 0.0)  # reservation still launching
+        self.pool.acquire("alpha")
+        self.assertEqual(self.pool.reconcile(), 0)
+        self.assertEqual(self.runtime.networks, {"alpha", "launching"})
+        self.assertEqual(self.runtime.network_removals, ["orphan"])
+
+    def test_exited_container_is_reaped_and_frees_its_slot(self):
+        self.pool.acquire("alpha")
+        self.pool.acquire("beta")
+        self.runtime.dead.add("alpha")
+        self.assertEqual(self.pool.reconcile(), 1)
+        self.assertIsNone(self.pool.lease("alpha"))
+        self.assertEqual(self.runtime.removed, ["alpha"])
+        self.assertNotIn("alpha", self.runtime.networks)
+        self.assertNotIn(pool.volume_for("alpha"), self.runtime.volumes)
+        self.pool.acquire("gamma")  # max_sessions is 2: the slot really is free
+        self.assertPoolError(404, "not_found", lambda: self.pool.renew("alpha"))
+
+    def test_vanished_container_ends_its_lease_and_cleans_up(self):
+        self.pool.acquire("alpha")
+        self.runtime.vanished.add("alpha")
+        self.assertEqual(self.pool.reconcile(), 1)
+        self.assertIsNone(self.pool.lease("alpha"))
+        self.assertEqual(self.runtime.removed, ["alpha"])
+        self.assertNotIn("alpha", self.runtime.networks)
+
+    def test_docker_short_ids_match_full_lease_ids(self):
+        lease = self.pool.acquire("alpha")
+        lease.container.container_id = "cid-alpha" + "0" * 50
+        self.assertEqual(self.pool.reconcile(), 0)
+        self.assertIsNotNone(self.pool.lease("alpha"))
+
+    def test_reconcile_attempts_every_removal_before_raising(self):
+        orphans = [pool.Container(s, f"cid-{s}", 0, 0) for s in ("stuck", "next")]
+        self.runtime.fail_remove.add("stuck")
+        with patch.object(self.runtime, "list_containers", return_value=orphans):
+            self.assertPoolError(503, "runtime_unavailable", self.pool.reconcile)
+        self.assertEqual(self.runtime.removed, ["next"])
+
+    def test_failed_expiry_removal_is_retried_by_reconcile(self):
+        self.pool.acquire("alpha")
+        self.runtime.fail_remove.add("alpha")
+        self.now += pool.DEFAULT_TTL_SECONDS + 1
+        self.assertPoolError(503, "runtime_unavailable", self.pool.expire_idle)
+        self.assertIsNone(self.pool.lease("alpha"))
+        self.runtime.fail_remove.clear()
+        self.assertEqual(self.pool.reconcile(), 1)
+        self.assertEqual(self.runtime.removed, ["alpha"])
+        self.assertEqual(self.runtime.networks, set())
+
+    def test_drain_retries_a_failed_removal_through_reconcile(self):
+        self.pool.acquire("alpha")
+        calls = []
+        original = self.runtime.remove
+
+        def flaky(container):
+            calls.append(container.session_id)
+            if len(calls) == 1:
+                raise pool.RuntimeUnavailable("busy")
+            return original(container)
+
+        with patch.object(self.runtime, "remove", side_effect=flaky):
+            self.assertEqual(self.pool.drain(), 2)
+        self.assertEqual(calls, ["alpha", "alpha"])
+        self.assertEqual(self.runtime.removed, ["alpha"])
+        self.assertEqual(self.runtime.networks, set())
+
+
+class AdvertiseHostTests(PoolServiceTests):
+    def test_ip_literals_and_localhost_are_accepted(self):
+        for host in ("127.0.0.1", "100.64.0.7", "::1", "[::1]", "localhost"):
+            self.assertEqual(pool.require_advertise_host(host), host)
+
+    def test_hostname_fails_loudly(self):
+        for host in ("pool.example.internal", "box", "", None):
+            with self.assertRaises(pool.PoolError) as caught:
+                pool.require_advertise_host(host)
+            self.assertEqual(caught.exception.code, "invalid_advertise_host")
+            self.assertIn("must be an IP address or localhost", caught.exception.message)
+
+    def test_documents_refuse_a_hostname(self):
+        self.pool.acquire("alpha")
+        self.assertPoolError(500, "invalid_advertise_host",
+                             lambda: pool.session_document(self.pool.lease("alpha"), "pool.example.internal"))
+        self.assertPoolError(500, "invalid_advertise_host", lambda: self.pool.list_sessions("pool.example.internal"))
+
+
 class HealthTests(PoolServiceTests):
     def test_health_ok(self):
         self.pool.acquire("alpha")
@@ -284,8 +488,11 @@ class DockerRuntimeContractTests(unittest.TestCase):
         self.calls = []
         self.answers = {}
 
+        self.kwargs = []
+
         def fake_run(command, **kwargs):
             self.calls.append(command)
+            self.kwargs.append((command, kwargs))
             reply = self.answers.get(command[-1] if command[1:2] != ["cp"] and False else self._key(command))
             if isinstance(reply, Exception):
                 raise reply
@@ -318,20 +525,25 @@ class DockerRuntimeContractTests(unittest.TestCase):
                 "--name", "ocean-browser-s1",
                 "--label", "agentsworld.job=ocean-browser-pool",
                 "--label", "ocean.browser-pool.session=s1",
+                "--network", "ocean-browser-net-s1",
                 "--memory", "2g",
                 "--cpus", "1.5",
+                "--tmpfs", "/tmp",
                 "--publish", "127.0.0.1::9222",
                 "--publish", "127.0.0.1::6080",
                 "--env", "OCEAN_BROWSER_PROFILE=/profile",
-                "--env", "OCEAN_BROWSER_HEADLESS=1",
-                "--mount", "type=volume,source=ocean-browser-profile-s1,target=/profile",
+                "--env", "OCEAN_BROWSER_HEADLESS=0",
+                "--env", "OCEAN_BROWSER_VNC_SECRETS=/tmp/ocean-vnc-secrets",
+                "--mount", "type=volume,source=ocean-browser-profile-s1,target=/profile,readonly",
                 "ocean-browser:latest",
             ],
         )
-        self.assertIn("OCEAN_BROWSER_HEADLESS=0", runtime.run_args("s1", True))
+        # Every box is headful so the operator can watch it; headful=False is only recorded on the lease.
+        self.assertEqual(runtime.run_args("s1", True), runtime.run_args("s1", False))
         args = runtime.run_args("s1", False)
         self.assertNotIn("--volume", args)
         self.assertFalse(any(":" in a and a.startswith("/") for a in args))
+        self.assertFalse(any("PASSWORD" in a for a in args))
 
     def test_module_constants(self):
         self.assertEqual(pool.DEFAULT_IMAGE, "ocean-browser:latest")
@@ -345,43 +557,143 @@ class DockerRuntimeContractTests(unittest.TestCase):
         self.assertEqual(pool.MIN_TOKEN_LENGTH, 16)
         self.assertEqual(pool.volume_for("s1"), "ocean-browser-profile-s1")
 
-    def test_create_copies_seed_then_starts_container(self):
-        runtime = pool.DockerRuntime()
+    def _ready_runtime(self, **kwargs):
+        runtime = pool.DockerRuntime(**kwargs)
         self.answers[("volume", "create")] = ("ocean-browser-profile-s1\n", "", 0)
+        self.answers[("network", "create")] = ("net123\n", "", 0)
         self.answers[("create", "--name")] = ("helper123\n", "", 0)
         self.answers[("run", "--detach")] = ("abc123\n", "", 0)
         self.answers[("port", "9222/tcp")] = ("127.0.0.1:49153\n", "", 0)
         self.answers[("port", "6080/tcp")] = ("127.0.0.1:49154\n", "", 0)
-        container = runtime.create("s1", True, "/seeds/default")
-        self.assertEqual(container, pool.Container("s1", "abc123", 49153, 49154))
-        keys = [self._key(c) for c in self.calls]
-        self.assertEqual(keys[0], ("volume", "create"))
-        self.assertEqual(self.calls[0], ["docker", "volume", "create", "ocean-browser-profile-s1"])
-        seed_create = self.calls[1]
-        self.assertEqual(seed_create[:2], ["docker", "create"])
-        self.assertIn("agentsworld.job=ocean-browser-pool", seed_create)
-        self.assertEqual(self.calls[2], ["docker", "cp", "/seeds/default/.", "helper123:/profile"])
-        self.assertEqual(self.calls[3], ["docker", "rm", "--force", "helper123"])
-        self.assertEqual(self.calls[4], ["docker", *runtime.run_args("s1", True)])
-        self.assertIn("OCEAN_BROWSER_HEADLESS=0", self.calls[4])
+        return runtime
 
-    def test_failed_create_discards_container_and_volume(self):
+    def test_create_copies_seed_then_starts_container(self):
+        runtime = self._ready_runtime()
+        with patch.object(runtime, "_get_json", return_value=self.VERSION) as get_json:
+            container = runtime.create("s1", True, "/seeds/default", vnc_passwords=self.PASSWORDS)
+        get_json.assert_called_once_with("http://127.0.0.1:49153/json/version")
+        self.assertEqual(container, pool.Container("s1", "abc123", 49153, 49154, "/devtools/browser/guid-1"))
+        self.assertEqual(self.calls[0], ["docker", "volume", "create", "ocean-browser-profile-s1"])
+        self.assertEqual(self.calls[1], [
+            "docker", "network", "create",
+            "--label", "agentsworld.job=ocean-browser-pool",
+            "--label", "ocean.browser-pool.session=s1",
+            "ocean-browser-net-s1",
+        ])
+        self.assertEqual(self.calls[2], [
+            "docker", "create",
+            "--name", "ocean-browser-seed-s1",
+            "--label", "agentsworld.job=ocean-browser-pool",
+            "--label", "ocean.browser-pool.session=s1",
+            "--network", "none",
+            "--user", "0",
+            "--entrypoint", "chown",
+            "--mount", "type=volume,source=ocean-browser-profile-s1,target=/profile",
+            "ocean-browser:latest",
+            "-R", "1000:1000", "/profile",
+        ])
+        self.assertEqual(self.calls[3], ["docker", "cp", "/seeds/default/.", "helper123:/profile"])
+        self.assertEqual(self.calls[4], ["docker", "start", "--attach", "helper123"])
+        self.assertEqual(self.calls[5], ["docker", "rm", "--force", "helper123"])
+        self.assertEqual(self.calls[6], ["docker", *runtime.run_args("s1", True)])
+        self.assertEqual(self.calls[7][:4], ["docker", "exec", "--interactive", "abc123"])
+
+    def test_failed_seed_ownership_handoff_fails_the_launch_and_cleans_up(self):
+        runtime = self._ready_runtime()
+        self.answers[("start", "--attach")] = ("", "chown: failed", 1)
+        with self.assertRaises(pool.RuntimeUnavailable):
+            runtime.create("s1", False, "/seeds/default", vnc_passwords=self.PASSWORDS)
+        self.assertIn(["docker", "rm", "--force", "helper123"], self.calls)
+        self.assertFalse(any(c[1:3] == ["run", "--detach"] for c in self.calls))
+        self.assertEqual([c[1:4] for c in self.calls[-3:]],
+                         [["rm", "--force", "ocean-browser-s1"], ["volume", "rm", "ocean-browser-profile-s1"],
+                          ["network", "rm", "ocean-browser-net-s1"]])
+
+    VERSION = {"webSocketDebuggerUrl": "ws://127.0.0.1:49153/devtools/browser/guid-1"}
+    PASSWORDS = ("Ctl12345", "View6789")
+
+    def test_vnc_secrets_travel_on_exec_stdin_never_argv(self):
+        runtime = self._ready_runtime()
+        with patch.object(runtime, "_get_json", return_value=self.VERSION):
+            runtime.create("s1", False, vnc_passwords=self.PASSWORDS)
+        execs = [(c, kw) for c, kw in self.kwargs if c[1] == "exec"]
+        self.assertEqual(len(execs), 1)
+        command, kwargs = execs[0]
+        self.assertEqual(kwargs["input"], "Ctl12345\n__BEGIN_VIEWONLY__\nView6789\n")
+        self.assertEqual(command[-1], "/tmp/ocean-vnc-secrets")
+        for call in self.calls:
+            self.assertFalse(any("Ctl12345" in a or "View6789" in a for a in call), call)
+
+    def test_create_discards_the_session_when_cdp_never_answers(self):
+        runtime = self._ready_runtime(ready_seconds=0)
+        with patch.object(runtime, "_get_json", side_effect=ConnectionRefusedError()):
+            with self.assertRaises(pool.RuntimeUnavailable) as caught:
+                runtime.create("s1", False, vnc_passwords=self.PASSWORDS)
+        self.assertEqual(caught.exception.message, "browser never became ready")
+        self.assertEqual([c[1:4] for c in self.calls[-3:]],
+                         [["rm", "--force", "ocean-browser-s1"], ["volume", "rm", "ocean-browser-profile-s1"],
+                                 ["network", "rm", "ocean-browser-net-s1"]])
+
+    def test_cdp_readiness_retries_until_a_browser_target_appears(self):
+        runtime = pool.DockerRuntime()
+        answers = [OSError("refused"), {"Browser": "x"}, ["not", "a", "dict"],
+                   {"webSocketDebuggerUrl": "ws://h/devtools/page/1"},
+                   {"webSocketDebuggerUrl": "ws://127.0.0.1:1/devtools/browser/abc"}]
+        with patch.object(runtime, "_get_json", side_effect=answers), patch.object(pool.time, "sleep") as sleep:
+            self.assertEqual(runtime._cdp_path(1), "/devtools/browser/abc")
+        self.assertEqual(sleep.call_count, 4)
+
+    def test_create_without_vnc_passwords_is_refused_before_docker(self):
+        with self.assertRaises(ValueError):
+            pool.DockerRuntime().create("s1", False)
+        self.assertEqual(self.calls, [])
+
+    def test_failed_create_discards_container_volume_and_network(self):
         runtime = pool.DockerRuntime()
         self.answers[("volume", "create")] = ("ocean-browser-profile-s1\n", "", 0)
         self.answers[("run", "--detach")] = ("", "docker: daemon error", 125)
         with self.assertRaises(pool.RuntimeUnavailable):
-            runtime.create("s1", False)
+            runtime.create("s1", False, vnc_passwords=self.PASSWORDS)
         self.assertEqual(self.calls[0], ["docker", "volume", "create", "ocean-browser-profile-s1"])
-        self.assertEqual(self.calls[1][:2], ["docker", "run"])
-        tail = [c[1:4] for c in self.calls[2:]]
-        self.assertEqual(tail, [["rm", "--force", "ocean-browser-s1"], ["volume", "rm", "ocean-browser-profile-s1"]])
+        self.assertEqual(self.calls[1][:3], ["docker", "network", "create"])
+        self.assertEqual(self.calls[2][:2], ["docker", "run"])
+        tail = [c[1:4] for c in self.calls[3:]]
+        self.assertEqual(tail, [["rm", "--force", "ocean-browser-s1"], ["volume", "rm", "ocean-browser-profile-s1"],
+                                 ["network", "rm", "ocean-browser-net-s1"]])
         self.assertNotIn("docker: daemon error", " ".join(str(a) for c in self.calls for a in c))
+
+    def test_failed_network_create_leaks_nothing(self):
+        runtime = pool.DockerRuntime()
+        self.answers[("volume", "create")] = ("ocean-browser-profile-s1\n", "", 0)
+        self.answers[("network", "create")] = ("", "all predefined address pools have been fully subnetted", 1)
+        with self.assertRaises(pool.RuntimeUnavailable):
+            runtime.create("s1", False, vnc_passwords=self.PASSWORDS)
+        self.assertFalse(any(c[1] in ("run", "create", "exec") for c in self.calls))
+        self.assertEqual([c[1:4] for c in self.calls[2:]], [["rm", "--force", "ocean-browser-s1"], ["volume", "rm", "ocean-browser-profile-s1"],
+                         ["network", "rm", "ocean-browser-net-s1"]])
+
+    def test_list_networks_returns_this_pools_sessions(self):
+        runtime = pool.DockerRuntime(job="job-1")
+        self.answers[("network", "ls")] = (
+            "ocean-browser-net-s1\ts1\nocean-browser-net-s2\ts2\nsomething-else\ts3\nunlabelled\t\n", "", 0)
+        self.assertEqual(runtime.list_networks(), ["s1", "s2"])
+        self.assertIn("label=agentsworld.job=job-1", self.calls[0])
+        self.assertIn("label=ocean.browser-pool.session", self.calls[0])
+
+    def test_remove_network_succeeds_only_once_it_is_gone(self):
+        runtime = pool.DockerRuntime()
+        self.answers[("network", "ls")] = ("ocean-browser-net-s1\n", "", 0)
+        with self.assertRaises(pool.RuntimeUnavailable):
+            runtime.remove_network("s1")
+        self.assertEqual(self.calls[0], ["docker", "network", "rm", "ocean-browser-net-s1"])
+        self.answers[("network", "ls")] = ("", "", 0)
+        runtime.remove_network("s1")
 
     def test_missing_docker_binary_is_runtime_unavailable(self):
         runtime = pool.DockerRuntime(("docker-missing-xyz",))
         with patch.object(pool.subprocess, "run", side_effect=FileNotFoundError("docker-missing-xyz")):
             with self.assertRaises(pool.RuntimeUnavailable):
-                runtime.create("s1", False)
+                runtime.create("s1", False, vnc_passwords=self.PASSWORDS)
 
     def test_remove_succeeds_only_once_volume_is_confirmed_gone(self):
         runtime = pool.DockerRuntime()
@@ -391,52 +703,72 @@ class DockerRuntimeContractTests(unittest.TestCase):
             runtime.remove(container)
         self.assertEqual(self.calls[0], ["docker", "rm", "--force", "abc123"])
         self.assertEqual(self.calls[1], ["docker", "volume", "rm", "ocean-browser-profile-s1"])
-        self.assertEqual(self.calls[2][:3], ["docker", "volume", "ls"])
+        self.assertEqual(self.calls[2], ["docker", "network", "rm", "ocean-browser-net-s1"])
+        self.assertEqual(self.calls[3][:3], ["docker", "network", "ls"])
+        self.assertEqual(self.calls[4][:3], ["docker", "volume", "ls"])
         self.answers[("volume", "ls")] = ("", "", 0)
         runtime.remove(container)
-        self.assertEqual(self.calls[3:], self.calls[:3])
+        self.assertEqual(self.calls[5:], self.calls[:5])
 
     def test_list_containers_parses_labelled_containers(self):
         runtime = pool.DockerRuntime()
         self.answers[("ps", "--all")] = (
-            "abc123\ts1\t127.0.0.1:49153->9222/tcp, 127.0.0.1:49154->6080/tcp\n"
-            "def456\ts2\t\n"
+            "abc123\ts1\trunning\t127.0.0.1:49153->9222/tcp, 127.0.0.1:49154->6080/tcp\n"
+            "def456\ts2\texited\t\n"
             "junk\n",
             "",
             0,
         )
         self.assertEqual(
             runtime.list_containers(),
-            [pool.Container("s1", "abc123", 49153, 49154), pool.Container("s2", "def456", 0, 0)],
+            [pool.Container("s1", "abc123", 49153, 49154), pool.Container("s2", "def456", 0, 0, running=False)],
         )
         ps = self.calls[0]
         self.assertEqual(ps[:3], ["docker", "ps", "--all"])
         self.assertIn("label=ocean.browser-pool.session", ps)
         self.assertIn("label=agentsworld.job=ocean-browser-pool", ps)
 
-    def test_disk_free_gb_measures_the_data_root(self):
-        scratch = tempfile.TemporaryDirectory()
-        self.addCleanup(scratch.cleanup)
-        data_root = Path(scratch.name).resolve()
-        self.answers[("info", "--format")] = (f"{data_root}\n", "", 0)
-        usage = type("Usage", (), {"free": 30 * pool.BYTES_PER_GB})()
-        with patch.object(pool.shutil, "disk_usage", return_value=usage) as measure:
-            self.assertEqual(pool.DockerRuntime().disk_free_gb(), 30.0)
-        measure.assert_called_once_with(data_root)
+    DF = "Filesystem     1024-blocks     Used Available Capacity Mounted on\noverlay          61255492 20000000  31457280      39% /\n"
 
-    def test_disk_free_gb_walks_up_from_a_vm_data_root(self):
-        runtime = pool.DockerRuntime()
-        self.answers[("info", "--format")] = (str(Path.home() / "does-not-exist" / "docker") + "\n", "", 0)
-        with patch.object(pool.shutil, "disk_usage", return_value=type("Usage", (), {"free": pool.BYTES_PER_GB})()) as usage:
-            self.assertEqual(runtime.disk_free_gb(), 1.0)
-        self.assertTrue(usage.call_args.args[0].exists())
+    def test_disk_free_gb_measures_the_engine_disk_from_inside_a_container(self):
+        runtime = pool.DockerRuntime(("docker", "--context", "colima"), job="job-1")
+        self.answers[("--context", "colima")] = (self.DF, "", 0)  # _key reads argv[1:3]
+        self.assertEqual(runtime.disk_free_gb(), 30.0)
+        self.assertEqual(self.calls, [[
+            "docker", "--context", "colima",
+            "run", "--rm", "--pull", "never", "--network", "none",
+            "--label", "agentsworld.job=job-1",
+            "--entrypoint", "df",
+            "ocean-browser:latest",
+            "-Pk", "/",
+        ]])
+        self.assertFalse(any("--mount" in c or "--volume" in c or "-v" in c for c in self.calls))
 
-    def test_disk_free_gb_refuses_when_docker_cannot_answer(self):
+    def test_disk_free_gb_is_cached_briefly_and_failures_are_not(self):
         runtime = pool.DockerRuntime()
-        self.answers[("info", "--format")] = ("", "Cannot connect to the Docker daemon", 1)
+        self.answers[("run", "--rm")] = ("", "Cannot connect to the Docker daemon", 1)
         with self.assertRaises(pool.RuntimeUnavailable):
             runtime.disk_free_gb()
+        self.answers[("run", "--rm")] = (self.DF, "", 0)
+        clock = [1000.0]
+        with patch.object(pool.time, "monotonic", side_effect=lambda: clock[0]):
+            self.assertEqual(runtime.disk_free_gb(), 30.0)
+            self.answers[("run", "--rm")] = (self.DF.replace("31457280", "1048576"), "", 0)
+            clock[0] += pool.DISK_CACHE_SECONDS - 1
+            self.assertEqual(runtime.disk_free_gb(), 30.0)
+            clock[0] += 2
+            self.assertEqual(runtime.disk_free_gb(), 1.0)
+        self.assertEqual(len(self.calls), 3)
 
+    def test_disk_free_gb_refuses_when_docker_cannot_answer_or_df_is_unreadable(self):
+        for reply in (("", "Cannot connect to the Docker daemon", 1),
+                      ("", "Unable to find image 'ocean-browser:latest' locally", 125),
+                      ("Filesystem 1024-blocks Used Available Capacity Mounted on\n", "", 0),
+                      ("garbage\n", "", 0)):
+            runtime = pool.DockerRuntime()
+            self.answers[("run", "--rm")] = reply
+            with self.assertRaises(pool.RuntimeUnavailable):
+                runtime.disk_free_gb()
 
 class PoolHTTPTests(PoolServiceTests):
     """The lease API over a real loopback socket against the fake runtime."""

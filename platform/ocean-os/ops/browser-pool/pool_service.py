@@ -7,25 +7,30 @@ through the ``docker`` command line so ``--context colima`` and friends work
 unchanged. ``PoolService`` owns the leases and never touches Docker directly,
 which is what keeps the lease model testable without a daemon. ``PoolHandler``
 serves the bearer-authenticated lease API over HTTP and ``main()`` is the
-executable entry point.
+executable entry point. ``session_document`` and ``PoolService.list_sessions``
+build the documents it returns; ``gateway.py`` lets other machines reach a
+box's CDP and noVNC without publishing them beyond the pool host's loopback.
 """
 
 from __future__ import annotations
 
 import argparse
 import hmac
+import ipaddress
 import json
 import os
 import re
+import secrets
 import shlex
-import shutil
 import signal
 import socket
+import string
 import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass
+import urllib.request
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -42,16 +47,29 @@ JOB_LABEL = "agentsworld.job"
 SESSION_LABEL = "ocean.browser-pool.session"
 NAME_PREFIX = "ocean-browser-"
 VOLUME_PREFIX = "ocean-browser-profile-"
+NETWORK_PREFIX = "ocean-browser-net-"
 DEFAULT_JOB = "ocean-browser-pool"
 PROFILE_TARGET = "/profile"
 PROFILE_ENV = "OCEAN_BROWSER_PROFILE"
 HEADLESS_ENV = "OCEAN_BROWSER_HEADLESS"
+# The VNC passwords reach the container over ``docker exec`` stdin and land at
+# this tmpfs path; the environment only carries the path, never a secret.
+VNC_SECRETS_ENV = "OCEAN_BROWSER_VNC_SECRETS"
+VNC_SECRETS_PATH = "/tmp/ocean-vnc-secrets"
+# VNC authentication only uses the first 8 characters of a password.
+VNC_PASSWORD_LENGTH = 8
+VNC_PASSWORD_ALPHABET = string.ascii_letters + string.digits
+VNC_PASSWORD_PATTERN = re.compile(r"[A-Za-z0-9]{%d}" % VNC_PASSWORD_LENGTH)
+VIEW_ONLY_MARKER = "__BEGIN_VIEWONLY__"
 
 # Pool policy defaults.
 DEFAULT_MAX_SESSIONS = 20
 DEFAULT_TTL_SECONDS = 30 * 60
 DEFAULT_MIN_FREE_GB = 30
 MIN_TOKEN_LENGTH = 16
+BROWSER_UID = "1000:1000"  # the image's `browser` user (Dockerfile useradd --uid 1000)
+DISK_CACHE_SECONDS = 30.0
+DEFAULT_READY_SECONDS = 90.0
 
 # HTTP layer defaults.
 DEFAULT_HOST = "127.0.0.1"
@@ -63,7 +81,8 @@ BYTES_PER_GB = 1 << 30
 SESSION_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 TOKEN_PATTERN = re.compile(r"[A-Za-z0-9\-._~+/]+=*")  # RFC 6750 b64token
 PORT_MAPPING = re.compile(r"([\d.]+):(\d+)->(\d+)/tcp")
-LIST_FORMAT = '{{.ID}}\t{{.Label "%s"}}\t{{.Ports}}' % SESSION_LABEL
+LIST_FORMAT = '{{.ID}}\t{{.Label "%s"}}\t{{.State}}\t{{.Ports}}' % SESSION_LABEL
+NETWORK_LIST_FORMAT = '{{.Name}}\t{{.Label "%s"}}' % SESSION_LABEL
 
 
 class PoolError(Exception):
@@ -91,6 +110,8 @@ class Container:
     container_id: str
     cdp_port: int
     vnc_port: int
+    cdp_path: str = ""  # browser target Chromium reported once ready: /devtools/browser/<id>
+    running: bool = True  # False when Docker lists the container as anything but running
 
 
 @dataclass
@@ -106,11 +127,94 @@ class Lease:
     expires_at: float
     container: Container | None = None
     headful: bool = False
+    vnc_password: str = field(default="", repr=False)
+    view_password: str = field(default="", repr=False)
+    # Session gateway capabilities (gateway.py): one for CDP, one for noVNC, so
+    # a view-only link never carries the key to the unauthenticated CDP.
+    cdp_cap: str = field(default="", repr=False)
+    vnc_cap: str = field(default="", repr=False)
 
 
 def volume_for(session_id):
     """Named Docker volume that holds the session's copied profile."""
     return VOLUME_PREFIX + session_id
+
+
+def network_for(session_id):
+    """User-defined Docker network that isolates one session (CDP has no authentication)."""
+    return NETWORK_PREFIX + session_id
+
+
+def new_vnc_passwords():
+    """Two distinct random VNC passwords: (control, view-only)."""
+    while True:
+        control, view = ("".join(secrets.choice(VNC_PASSWORD_ALPHABET) for _ in range(VNC_PASSWORD_LENGTH))
+                         for _ in range(2))
+        if control != view:
+            return control, view
+
+
+def vnc_passfile(control, view):
+    """x11vnc ``-passwdfile`` text: the control password, then the view-only one after the marker."""
+    if (not all(isinstance(p, str) and VNC_PASSWORD_PATTERN.fullmatch(p) for p in (control, view))
+            or control == view):
+        raise ValueError("VNC passwords must be two distinct 8-character alphanumeric strings")
+    return f"{control}\n{VIEW_ONLY_MARKER}\n{view}\n"
+
+
+def require_advertise_host(host):
+    """Return ``host`` when it is an IP literal or ``localhost``; refuse anything else loudly.
+
+    Chromium's DevTools endpoint rejects requests whose Host header is a DNS
+    name (DNS-rebinding protection), so a ``cdp_ws_url`` built on a hostname
+    would never connect.
+    """
+    if host == "localhost":
+        return host
+    try:
+        ipaddress.ip_address(host.strip("[]") if isinstance(host, str) else host)
+    except ValueError:
+        raise PoolError(500, "invalid_advertise_host",
+                        f"advertise host must be an IP address or localhost, not {host!r}: "
+                        "Chromium DevTools refuses connections addressed to a DNS name") from None
+    return host
+
+
+def _url_host(host):
+    """``host`` ready for a URL authority: IPv6 literals are bracketed."""
+    return f"[{host}]" if ":" in host and not host.startswith("[") else host
+
+
+def session_document(lease, advertise_host, gateway_port=None):
+    """The document POST /sessions (201) and POST /sessions/{id}/renew (200) return.
+
+    Without ``gateway_port`` the links point straight at the published
+    loopback ports, which only works on the pool host itself. With it they go
+    through the session gateway on ``advertise_host:gateway_port`` under
+    ``/b/<session>/<capability>/{cdp,vnc}/``; noVNC then needs ``path`` (no
+    leading slash: noVNC 1.3.0 builds ``'/' + path``) to find websockify
+    behind that prefix. The noVNC passwords sit in the URL fragment, which
+    browsers never send to a server, so they stay out of access logs; noVNC
+    reads ``password``, ``autoconnect``, ``path`` and ``view_only`` from the
+    fragment first. ``view_only`` and ``path`` are explicit because noVNC
+    stores settings per origin, and with a gateway every session shares one.
+    """
+    container = lease.container
+    host = _url_host(require_advertise_host(advertise_host))
+    if gateway_port is None:
+        cdp = f"ws://{host}:{container.cdp_port}{container.cdp_path}"
+        novnc = f"http://{host}:{container.vnc_port}/vnc.html#autoconnect=1"
+    else:
+        base = f"b/{lease.session_id}"
+        cdp = f"ws://{host}:{gateway_port}/{base}/{lease.cdp_cap}/cdp{container.cdp_path}"
+        vnc_prefix = f"{base}/{lease.vnc_cap}/vnc"
+        novnc = f"http://{host}:{gateway_port}/{vnc_prefix}/vnc.html#autoconnect=1&path={vnc_prefix}/websockify"
+    return {
+        "cdp_ws_url": cdp,
+        "vnc_url": f"{novnc}&view_only=0&password={lease.vnc_password}",
+        "vnc_view_url": f"{novnc}&view_only=1&password={lease.view_password}",
+        "expires_at": format_utc(lease.expires_at),
+    }
 
 
 def format_utc(epoch_seconds):
@@ -132,12 +236,9 @@ def require_session_id(session_id):
     return session_id
 
 
-def _nearest_existing(path):
-    """Walk up to the closest existing ancestor so a VM data root still measures its backing disk."""
-    path = Path(path)
-    while not path.exists():
-        path = path.parent
-    return path
+def _same_container(a, b):
+    """``docker ps`` prints short ids and ``docker run`` full ones: equal when one prefixes the other."""
+    return bool(a) and bool(b) and (a.startswith(b) or b.startswith(a))
 
 
 def _host_ports(ports):
@@ -155,14 +256,17 @@ class DockerRuntime:
     text.
     """
 
-    def __init__(self, command=("docker",), image=DEFAULT_IMAGE, job=DEFAULT_JOB, timeout=120.0):
+    def __init__(self, command=("docker",), image=DEFAULT_IMAGE, job=DEFAULT_JOB, timeout=120.0,
+                 ready_seconds=DEFAULT_READY_SECONDS):
         self.command = tuple(command)
         self.image = image
         self.job = job
         self.timeout = timeout
+        self.ready_seconds = ready_seconds
+        self._disk_cache = None  # (monotonic time, free GiB) of the last successful measurement
 
-    def run(self, *args, check=True):
-        """Run ``docker <args>`` and return the CompletedProcess with text output."""
+    def run(self, *args, check=True, input=None):
+        """Run ``docker <args>`` (``input`` goes to stdin) and return the CompletedProcess with text output."""
         command = [*self.command, *args]
         try:
             result = subprocess.run(
@@ -171,6 +275,7 @@ class DockerRuntime:
                 encoding="utf-8",
                 errors="replace",
                 timeout=self.timeout,
+                input=input,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise RuntimeUnavailable(f"docker {args[0] if args else ''} could not run") from exc
@@ -184,32 +289,58 @@ class DockerRuntime:
         """Exact ``docker run`` arguments (after the command prefix) for one browser.
 
         Loopback-only ephemeral host ports, no host mounts: the profile is a
-        named volume populated by copy, never a bind mount.
+        named volume populated by copy, never a bind mount. Each session runs
+        on its own user-defined network, never the default bridge: CDP has no
+        authentication, and Docker does not route between bridge networks, so
+        one box cannot reach another while egress and the published loopback
+        ports keep working. ``/tmp`` is a
+        tmpfs, which the image's entrypoint requires for its profile and VNC
+        secrets. The environment names where the VNC secrets will appear; the
+        secrets themselves arrive over ``docker exec`` stdin after start.
+
+        The profile volume is mounted read-only: the entrypoint copies it into
+        its tmpfs profile and Chromium never uses it in place. Every box is
+        headful on its own Xvfb display, whatever ``headful`` says, so the
+        operator can always watch and take over; ``headful`` is only recorded
+        on the lease. Headless saves little inside a box (Xvfb is virtual and
+        steals no focus) and would leave the operator a blank screen.
         """
         return [
             "run", "--detach",
             "--name", NAME_PREFIX + session_id,
             "--label", f"{JOB_LABEL}={self.job}",
             "--label", f"{SESSION_LABEL}={session_id}",
+            "--network", network_for(session_id),
             "--memory", MEMORY_LIMIT,
             "--cpus", CPU_LIMIT,
+            "--tmpfs", "/tmp",
             "--publish", f"127.0.0.1::{CDP_PORT}",
             "--publish", f"127.0.0.1::{VNC_PORT}",
             "--env", f"{PROFILE_ENV}={PROFILE_TARGET}",
-            "--env", f"{HEADLESS_ENV}={'0' if headful else '1'}",
-            "--mount", f"type=volume,source={volume_for(session_id)},target={PROFILE_TARGET}",
+            "--env", f"{HEADLESS_ENV}=0",
+            "--env", f"{VNC_SECRETS_ENV}={VNC_SECRETS_PATH}",
+            "--mount", f"type=volume,source={volume_for(session_id)},target={PROFILE_TARGET},readonly",
             self.image,
         ]
 
     def _seed_args(self, session_id):
-        """A throwaway, labelled container that only holds the volume for ``docker cp``."""
+        """A throwaway, labelled, offline container that holds the volume for ``docker cp``.
+
+        When started it only hands the copied files to the browser user:
+        ``docker cp`` creates them owned by root, and Chromium profiles hold
+        owner-only files the browser could not otherwise read.
+        """
         return [
             "create",
             "--name", f"{NAME_PREFIX}seed-{session_id}",
             "--label", f"{JOB_LABEL}={self.job}",
             "--label", f"{SESSION_LABEL}={session_id}",
+            "--network", "none",
+            "--user", "0",
+            "--entrypoint", "chown",
             "--mount", f"type=volume,source={volume_for(session_id)},target={PROFILE_TARGET}",
             self.image,
+            "-R", BROWSER_UID, PROFILE_TARGET,
         ]
 
     def _seed(self, session_id, seed_profile):
@@ -217,6 +348,7 @@ class DockerRuntime:
         helper = self.run(*self._seed_args(session_id)).stdout.strip()
         try:
             self.run("cp", f"{seed_profile}/.", f"{helper}:{PROFILE_TARGET}")
+            self.run("start", "--attach", helper)
         finally:
             self.run("rm", "--force", helper, check=False)
 
@@ -228,26 +360,70 @@ class DockerRuntime:
                 return int(host_port)
         raise RuntimeUnavailable(f"no host port published for {container_port}/tcp")
 
-    def create(self, session_id, headful, seed_profile=None):
-        """Create the session volume, copy the seed profile in, start the browser.
+    def _network_args(self, session_id):
+        return [
+            "network", "create",
+            "--label", f"{JOB_LABEL}={self.job}",
+            "--label", f"{SESSION_LABEL}={session_id}",
+            network_for(session_id),
+        ]
 
-        Any failure after the volume exists tears the session down before it
-        propagates, so a failed launch leaves neither container nor volume.
+    def _deliver_vnc_secrets(self, container_id, vnc_passwords):
+        """Write the x11vnc password file into the container's tmpfs over stdin, atomically.
+
+        Nothing secret is in argv, the environment or ``docker inspect``; the
+        entrypoint waits for the file and x11vnc deletes it once read.
         """
+        self.run(
+            "exec", "--interactive", container_id,
+            "sh", "-c", 'umask 077 && cat > "$1.part" && mv "$1.part" "$1"', "sh", VNC_SECRETS_PATH,
+            input=vnc_passfile(*vnc_passwords),
+        )
+
+    def _get_json(self, url):
+        """GET ``url`` without any environment proxy and decode the JSON body."""
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(url, timeout=2) as response:
+            return json.loads(response.read(1 << 16))
+
+    def _cdp_path(self, cdp_port):
+        """Wait (bounded) until Chromium answers ``/json/version``; return its browser target path."""
+        deadline = time.monotonic() + self.ready_seconds
+        while True:
+            try:
+                ws_url = self._get_json(f"http://127.0.0.1:{cdp_port}/json/version")["webSocketDebuggerUrl"]
+                path = urlsplit(ws_url).path
+                if path.startswith("/devtools/browser/"):
+                    return path
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                pass
+            if time.monotonic() >= deadline:
+                raise RuntimeUnavailable("browser never became ready")
+            time.sleep(0.5)
+
+    def create(self, session_id, headful, seed_profile=None, vnc_passwords=None):
+        """Create the session volume and network, copy the seed profile in, start the browser.
+
+        ``vnc_passwords`` is the (control, view-only) pair handed to x11vnc.
+        Returns once CDP answers. Any failure after the volume exists tears
+        the session down before it propagates, so a failed launch leaves no
+        container, volume or network.
+        """
+        if vnc_passwords is None:
+            raise ValueError("create needs the session's VNC passwords")
         volume = volume_for(session_id)
         self.run("volume", "create", volume)
         try:
+            self.run(*self._network_args(session_id))
             if seed_profile is not None:
                 self._seed(session_id, seed_profile)
             container_id = self.run(*self.run_args(session_id, headful)).stdout.strip()
             if not container_id:
                 raise RuntimeUnavailable("docker run returned no container id")
-            return Container(
-                session_id,
-                container_id,
-                self._host_port(container_id, CDP_PORT),
-                self._host_port(container_id, VNC_PORT),
-            )
+            self._deliver_vnc_secrets(container_id, vnc_passwords)
+            cdp_port = self._host_port(container_id, CDP_PORT)
+            vnc_port = self._host_port(container_id, VNC_PORT)
+            return Container(session_id, container_id, cdp_port, vnc_port, self._cdp_path(cdp_port))
         except Exception:
             self.discard(session_id)
             raise
@@ -257,6 +433,7 @@ class DockerRuntime:
         try:
             self.run("rm", "--force", NAME_PREFIX + session_id, check=False)
             self.run("volume", "rm", volume_for(session_id), check=False)
+            self.run("network", "rm", network_for(session_id), check=False)
         except PoolError:
             pass
 
@@ -264,16 +441,43 @@ class DockerRuntime:
         text = self.run("volume", "ls", "--filter", f"name={volume}", "--format", "{{.Name}}").stdout
         return volume in text.split()
 
+    def _network_exists(self, network):
+        text = self.run("network", "ls", "--filter", f"name={network}", "--format", "{{.Name}}").stdout
+        return network in text.split()
+
     def remove(self, container):
-        """Remove the container and its volume; succeed only once the volume is confirmed gone."""
+        """Remove the container, its volume and network; succeed only once both are confirmed gone."""
         volume = volume_for(container.session_id)
         self.run("rm", "--force", container.container_id, check=False)
         self.run("volume", "rm", volume, check=False)
+        self.remove_network(container.session_id)
         if self._volume_exists(volume):
             raise RuntimeUnavailable(f"volume {volume} still present after removal")
 
+    def remove_network(self, session_id):
+        """Remove the session's network; succeed only once it is confirmed gone."""
+        network = network_for(session_id)
+        self.run("network", "rm", network, check=False)
+        if self._network_exists(network):
+            raise RuntimeUnavailable(f"network {network} still present after removal")
+
+    def list_networks(self):
+        """Session ids of every network carrying this pool's job and session labels."""
+        text = self.run(
+            "network", "ls",
+            "--filter", f"label={SESSION_LABEL}",
+            "--filter", f"label={JOB_LABEL}={self.job}",
+            "--format", NETWORK_LIST_FORMAT,
+        ).stdout
+        sessions = []
+        for line in text.splitlines():
+            name, _, session_id = line.partition("\t")
+            if session_id and name == network_for(session_id):
+                sessions.append(session_id)
+        return sessions
+
     def list_containers(self):
-        """Every container carrying this pool's job and session labels, with its published host ports."""
+        """Every container carrying this pool's job and session labels, with its state and host ports."""
         text = self.run(
             "ps", "--all",
             "--filter", f"label={SESSION_LABEL}",
@@ -283,28 +487,47 @@ class DockerRuntime:
         records = []
         for line in text.splitlines():
             fields = line.split("\t")
-            if len(fields) != 3:
+            if len(fields) != 4:
                 continue
-            container_id, session_id, ports = fields
+            container_id, session_id, state, ports = fields
             host = _host_ports(ports)
-            records.append(Container(session_id, container_id, host.get(CDP_PORT, 0), host.get(VNC_PORT, 0)))
+            records.append(Container(session_id, container_id, host.get(CDP_PORT, 0), host.get(VNC_PORT, 0),
+                                     running=state == "running"))
         return records
 
-    def disk_free_gb(self):
-        """Free space in GiB on the disk backing the daemon's data root.
+    def disk_free_args(self):
+        """A throwaway, offline container of the pool image that runs ``df`` on its own root.
 
-        ``docker info`` names the data root as the daemon sees it. On a
-        VM-backed context (colima, Docker Desktop) that path does not exist on
-        the host, so the nearest existing ancestor is measured: the host disk
-        that holds the VM disk image.
+        A container's root is an overlay whose writable layer lives under the
+        engine's data root, and overlayfs reports the upper layer's filesystem
+        for statfs, so this measures the disk containers actually fill: the
+        VM's disk under Colima, OrbStack or Docker Desktop, not the host's.
+        ``--pull never``: a refusal check never downloads anything.
         """
-        data_root = self.run("info", "--format", "{{.DockerRootDir}}").stdout.strip()
-        if not data_root:
-            raise RuntimeUnavailable("docker reported no data root")
+        return [
+            "run", "--rm", "--pull", "never", "--network", "none",
+            "--label", f"{JOB_LABEL}={self.job}",
+            "--entrypoint", "df",
+            self.image,
+            "-Pk", "/",
+        ]
+
+    def disk_free_gb(self):
+        """Free space in GiB on the disk backing the engine's containers, cached for DISK_CACHE_SECONDS.
+
+        Failures are never cached; an unparseable answer refuses closed.
+        """
+        now = time.monotonic()
+        if self._disk_cache is not None and now - self._disk_cache[0] < DISK_CACHE_SECONDS:
+            return self._disk_cache[1]
+        lines = self.run(*self.disk_free_args()).stdout.strip().splitlines()
         try:
-            return shutil.disk_usage(_nearest_existing(data_root)).free / BYTES_PER_GB
-        except OSError as exc:
-            raise RuntimeUnavailable("free disk space could not be measured") from exc
+            available_kib = int(lines[-1].split()[3])
+        except (IndexError, ValueError):
+            raise RuntimeUnavailable("free disk space could not be measured") from None
+        free_gb = available_kib * 1024 / BYTES_PER_GB
+        self._disk_cache = (now, free_gb)
+        return free_gb
 
 
 class PoolService:
@@ -322,6 +545,7 @@ class PoolService:
         self._lock = threading.RLock()
         self._leases = {}
         self._draining = False
+        self.gateway_port = None  # set by gateway.start_gateway; documents then route through it
 
     # Access and seeds -------------------------------------------------------
 
@@ -360,13 +584,38 @@ class PoolService:
         with self._lock:
             return list(self._leases.values())
 
+    def session_document(self, lease, advertise_host):
+        """``session_document`` for ``lease``, through the session gateway when one is running."""
+        return session_document(lease, advertise_host, self.gateway_port)
+
+    def list_sessions(self, advertise_host):
+        """The GET /sessions document: every launched lease, oldest first, with its noVNC links.
+
+        In-flight reservations are left out; they have no container to watch yet.
+        """
+        with self._lock:
+            leases = sorted((l for l in self._leases.values() if l.container is not None),
+                            key=lambda l: (l.created_at, l.session_id))
+            sessions = []
+            for lease in leases:
+                document = self.session_document(lease, advertise_host)
+                sessions.append({
+                    "session_id": lease.session_id,
+                    "vnc_url": document["vnc_url"],
+                    "vnc_view_url": document["vnc_view_url"],
+                    "expires_at": document["expires_at"],
+                    "headful": lease.headful,
+                })
+            return {"sessions": sessions}
+
     def acquire(self, session_id, seed_profile=None, headful=False):
         """Lease a browser for ``session_id``: reserved first, then launched.
 
         Reservations count against ``max_sessions`` and the disk floor is
         checked before anything is created. A failed launch frees its
         reservation; a session released mid-launch has its late container
-        removed instead of leaked.
+        removed instead of leaked. Each lease gets a fresh control and
+        view-only VNC password.
         """
         require_session_id(session_id)
         seed = self.resolve_seed(seed_profile) if seed_profile is not None else None
@@ -382,8 +631,9 @@ class PoolService:
             if free_gb < self.min_free_gb:
                 raise PoolError(507, "low_disk", f"{free_gb:.1f} GB free is below the {self.min_free_gb} GB floor")
             self._leases[session_id] = Lease(session_id, 0.0, 0.0, None, bool(headful))
+        vnc_passwords = new_vnc_passwords()
         try:
-            container = self._runtime.create(session_id, bool(headful), seed)
+            container = self._runtime.create(session_id, bool(headful), seed, vnc_passwords=vnc_passwords)
         except Exception as exc:
             with self._lock:
                 self._leases.pop(session_id, None)
@@ -394,6 +644,8 @@ class PoolService:
             lease = self._leases.get(session_id)
             if lease is not None:
                 lease.container = container
+                lease.vnc_password, lease.view_password = vnc_passwords
+                lease.cdp_cap, lease.vnc_cap = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
                 lease.created_at = self._clock()
                 lease.expires_at = lease.created_at + self.ttl_seconds
                 return lease
@@ -421,28 +673,48 @@ class PoolService:
         return lease
 
     def expire_idle(self):
-        """Remove every lease whose container outlived its TTL; returns how many expired."""
+        """Remove every lease whose container outlived its TTL; returns how many expired.
+
+        The lease is dropped even when removal fails, so what is left shows up
+        as an orphan and the next ``reconcile`` retries it.
+        """
         with self._lock:
             expired = self._expire_locked()
-            failure = None
-            for lease in expired:
-                try:
-                    self._remove(lease.container)
-                except PoolError as exc:
-                    failure = failure or exc
-            if failure is not None:
-                raise failure
+            self._remove_all([lease.container for lease in expired])
             return len(expired)
 
     def reconcile(self):
-        """Remove pool containers no lease owns; returns how many were removed."""
+        """Converge Docker and the leases; returns how many containers were removed.
+
+        Removes pool containers no lease owns, ends leases whose container
+        exited or vanished (removing its container, volume and network and
+        freeing the slot), then removes pool networks no lease owns.
+        In-flight reservations are left alone. Every removal is attempted
+        before the first failure is raised, so one stuck container never
+        shields the rest.
+        """
         with self._lock:
-            removed = 0
-            for container in self._runtime.list_containers():
-                if container.session_id not in self._leases:
-                    self._remove(container)
-                    removed += 1
-            return removed
+            listed = self._runtime.list_containers()
+            doomed = [c for c in listed if c.session_id not in self._leases]
+            for lease in list(self._leases.values()):
+                if lease.container is None:
+                    continue
+                match = next((c for c in listed if _same_container(c.container_id, lease.container.container_id)), None)
+                if match is None or not match.running:
+                    del self._leases[lease.session_id]
+                    doomed.append(lease.container)
+            failure = None
+            try:
+                self._remove_all(doomed)
+            except PoolError as exc:
+                failure = exc
+            try:
+                self._remove_orphan_networks()
+            except PoolError as exc:
+                failure = failure or exc
+            if failure is not None:
+                raise failure
+            return len(doomed)
 
     def drain(self):
         """Refuse new leases, release every lease and remove every pool container."""
@@ -450,9 +722,10 @@ class PoolService:
             self._draining = True
             leases = list(self._leases.values())
             self._leases.clear()
-        for lease in leases:
-            if lease.container is not None:
-                self._remove(lease.container)
+        try:
+            self._remove_all([lease.container for lease in leases if lease.container is not None])
+        except PoolError:
+            pass  # what failed is an orphan now: reconcile below retries it and raises if it stays
         return len(leases) + self.reconcile()
 
     def health(self):
@@ -490,6 +763,32 @@ class PoolService:
         for lease in expired:
             del self._leases[lease.session_id]
         return expired
+
+    def _remove_orphan_networks(self):
+        """Remove pool networks whose session holds no lease (a launch or removal died midway). Lock held."""
+        failure = None
+        for session_id in self._runtime.list_networks():
+            if session_id in self._leases:
+                continue
+            try:
+                self._runtime.remove_network(session_id)
+            except PoolError as exc:
+                failure = failure or exc
+            except Exception:
+                failure = failure or RuntimeUnavailable("network removal failed")
+        if failure is not None:
+            raise failure
+
+    def _remove_all(self, containers):
+        """Remove each container, attempting all of them; raise the first failure afterwards."""
+        failure = None
+        for container in containers:
+            try:
+                self._remove(container)
+            except PoolError as exc:
+                failure = failure or exc
+        if failure is not None:
+            raise failure
 
     def _remove(self, container):
         try:
