@@ -12,15 +12,14 @@ Each phone session is two containers on their own Docker network:
 
 ``PhoneRuntime`` offers the same ``create`` / ``remove`` / ``list_containers``
 / ``disk_free_gb`` duck type as ``DockerRuntime``, so an unchanged
-``PoolService`` leases phones. Agent input goes through ``action_argv``: the
-pool runs adb inside the viewer, so adbd never leaves the phone's network.
+``PoolService`` leases phones. Agent input is built by ``phone_actions`` and
+run by ``phone_runner`` with adb inside the viewer, so adbd never leaves the
+phone's network.
 See docs/specs/2026-12-21-ocean-vm-phone-box.md.
 """
 
 from __future__ import annotations
 
-import shlex
-import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -55,26 +54,6 @@ DEFAULT_MAX_SESSIONS = 4
 ADB_SERIAL = f"127.0.0.1:{ADB_PORT}"
 LIST_FORMAT = '{{.ID}}\t{{.Label "%s"}}\t{{.Label "%s"}}\t{{.Ports}}' % (SESSION_LABEL, ROLE_LABEL)
 
-# Agent action limits.
-MAX_COORDINATE = 10_000
-MAX_DURATION_MS = 10_000
-MAX_TEXT_LENGTH = 500
-MAX_URL_LENGTH = 2048
-KEYCODES = {
-    "home": "KEYCODE_HOME",
-    "back": "KEYCODE_BACK",
-    "enter": "KEYCODE_ENTER",
-    "recents": "KEYCODE_APP_SWITCH",
-    "power": "KEYCODE_POWER",
-    "delete": "KEYCODE_DEL",
-    "tab": "KEYCODE_TAB",
-    "escape": "KEYCODE_ESCAPE",
-    "menu": "KEYCODE_MENU",
-    "search": "KEYCODE_SEARCH",
-}
-BINARY_ACTIONS = frozenset({"screenshot", "ui_tree"})
-
-
 @dataclass
 class PhoneContainer:
     """One phone session: the phone and viewer containers and the phone's loopback host ports."""
@@ -94,39 +73,6 @@ def volume_for(session_id):
 def network_for(session_id):
     """The session's own Docker network; never the default bridge."""
     return NETWORK_PREFIX + session_id
-
-
-def _bad(message):
-    return pool.PoolError(400, "invalid_action", message)
-
-
-def _int(params, name, high):
-    value = params.get(name)
-    # bool is an int subclass; a JSON true must not become a coordinate.
-    if type(value) is not int or not 0 <= value <= high:
-        raise _bad(f"{name} must be an integer from 0 to {high}")
-    return str(value)
-
-
-def _text(params):
-    text = params.get("text")
-    if not isinstance(text, str) or not 1 <= len(text) <= MAX_TEXT_LENGTH:
-        raise _bad(f"text must be 1 to {MAX_TEXT_LENGTH} characters")
-    if not all(" " <= ch <= "~" for ch in text):
-        raise _bad("text must be printable ASCII")
-    # `input text` reads %s as a space; adb shell hands the line to the device shell.
-    return shlex.quote(text.replace(" ", "%s"))
-
-
-def _url(params):
-    url = params.get("url")
-    if not isinstance(url, str) or not 1 <= len(url) <= MAX_URL_LENGTH:
-        raise _bad(f"url must be 1 to {MAX_URL_LENGTH} characters")
-    if not url.lower().startswith(("http://", "https://")):
-        raise _bad("url must be http or https")
-    if not all("!" <= ch <= "~" for ch in url):
-        raise _bad("url must be printable ASCII without spaces")
-    return shlex.quote(url)
 
 
 class PhoneRuntime(pool.DockerRuntime):
@@ -278,52 +224,6 @@ class PhoneRuntime(pool.DockerRuntime):
             elif role == "viewer":
                 record.viewer_id = container_id
         return list(sessions.values())
-
-    # Agent actions ----------------------------------------------------------
-
-    def action_argv(self, container, action, params=None):
-        """Exact docker argv for one agent action, run by adb inside the viewer.
-
-        ``adb shell`` joins its arguments into one line for the device shell,
-        so every argument is a checked integer, a fixed table value, or a
-        single-quoted string. Anything else is refused with 400.
-        """
-        params = params or {}
-        if not isinstance(params, dict):
-            raise _bad("parameters must be an object")
-        adb = ["exec", container.viewer_id, "adb", "-s", ADB_SERIAL]
-        if action == "tap":
-            return adb + ["shell", "input", "tap", _int(params, "x", MAX_COORDINATE), _int(params, "y", MAX_COORDINATE)]
-        if action == "swipe":
-            points = [_int(params, name, MAX_COORDINATE) for name in ("x1", "y1", "x2", "y2")]
-            return adb + ["shell", "input", "swipe", *points, _int(params, "duration_ms", MAX_DURATION_MS)]
-        if action == "type":
-            return adb + ["shell", "input", "text", _text(params)]
-        if action == "key":
-            key = params.get("key")
-            if not isinstance(key, str) or key not in KEYCODES:
-                raise _bad("key must be one of " + ", ".join(sorted(KEYCODES)))
-            return adb + ["shell", "input", "keyevent", KEYCODES[key]]
-        if action == "open_url":
-            return adb + ["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", _url(params)]
-        if action == "screenshot":
-            return adb + ["exec-out", "screencap", "-p"]
-        if action == "ui_tree":
-            return adb + ["exec-out", "uiautomator", "dump", "/dev/tty"]
-        raise _bad("unknown action")
-
-    def act(self, container, action, params=None):
-        """Run one action; returns stdout bytes (PNG for screenshot, XML for ui_tree, else adb's output)."""
-        command = [*self.command, *self.action_argv(container, action, params)]
-        try:
-            result = subprocess.run(command, capture_output=True, timeout=self.timeout)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise pool.RuntimeUnavailable(f"phone {action} could not run") from exc
-        if result.returncode != 0:
-            raise pool.RuntimeUnavailable(f"phone {action} exited {result.returncode}")
-        if action in BINARY_ACTIONS and not result.stdout:
-            raise pool.RuntimeUnavailable(f"phone {action} returned nothing")
-        return result.stdout
 
 
 def phone_pool(command=("docker",), token=None, seed_root=".", **kwargs):

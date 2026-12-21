@@ -1,13 +1,12 @@
-"""Phone-pool checks without Docker: the exact docker argv, teardown, action
-quoting, a lease round trip through the unchanged PoolService, and static
-contract checks on the viewer image.
+"""Phone-pool runtime checks without Docker: the exact docker argv, teardown,
+a lease round trip through the unchanged PoolService, and static contract
+checks on the viewer image.
 
 Run from platform/ocean-os:
-    python3 -B -m unittest discover -s ops/phone-pool -p test_phone_runtime.py
+    python3 -B -m unittest discover -s ops/phone-pool -p 'test_*.py'
 """
 
 from pathlib import Path
-import shlex
 import subprocess
 import sys
 import tempfile
@@ -30,15 +29,12 @@ class FakeDocker:
     def __init__(self, test):
         self.calls = []
         self.answers = {}
-        self.binary_calls = []
         patcher = patch.object(subprocess, "run", side_effect=self._run)
         patcher.start()
         test.addCleanup(patcher.stop)
 
     def _run(self, command, **kwargs):
         self.calls.append(command)
-        if "encoding" not in kwargs:
-            self.binary_calls.append(command)
         key = ("port", command[-2], command[-1]) if command[1] == "port" else tuple(command[1:3])
         reply = self.answers.get(key, ("", 0))
         if isinstance(reply, list):
@@ -197,73 +193,6 @@ class LifecycleTests(unittest.TestCase):
         self.runtime.remove(phone.PhoneContainer("s2", "", "cid-lone", 0, 0))
         self.assertEqual(self.docker.calls[0][1:], ["rm", "--force", "cid-lone"])
         self.assertEqual(self.docker.calls[1][1:3], ["network", "rm"])
-
-
-class ActionTests(unittest.TestCase):
-    def setUp(self):
-        self.runtime = phone.PhoneRuntime()
-        self.adb = ["exec", "cid-view", "adb", "-s", "127.0.0.1:5555"]
-
-    def argv(self, action, **params):
-        return self.runtime.action_argv(CONTAINER, action, params)
-
-    def assertRefused(self, action, **params):
-        with self.assertRaises(pool.PoolError) as caught:
-            self.argv(action, **params)
-        self.assertEqual((caught.exception.status, caught.exception.code), (400, "invalid_action"))
-
-    def test_tap_swipe_key_screenshot_ui_tree(self):
-        self.assertEqual(self.argv("tap", x=10, y=20), self.adb + ["shell", "input", "tap", "10", "20"])
-        self.assertEqual(
-            self.argv("swipe", x1=1, y1=2, x2=3, y2=4, duration_ms=300),
-            self.adb + ["shell", "input", "swipe", "1", "2", "3", "4", "300"],
-        )
-        self.assertEqual(self.argv("key", key="back"), self.adb + ["shell", "input", "keyevent", "KEYCODE_BACK"])
-        self.assertEqual(self.argv("screenshot"), self.adb + ["exec-out", "screencap", "-p"])
-        self.assertEqual(self.argv("ui_tree"), self.adb + ["exec-out", "uiautomator", "dump", "/dev/tty"])
-
-    def test_numbers_must_be_in_range_integers(self):
-        for bad in (-1, 10_001, 1.5, "5", True, None):
-            self.assertRefused("tap", x=bad, y=1)
-        self.assertRefused("swipe", x1=1, y1=2, x2=3, y2=4, duration_ms=10_001)
-
-    def test_type_is_one_quoted_word_for_the_device_shell(self):
-        argv = self.argv("type", text="a b'c;reboot $(id)")
-        self.assertEqual(argv[:-1], self.adb + ["shell", "input", "text"])
-        # The device shell must see exactly one word that decodes back to the input.
-        self.assertEqual(shlex.split(argv[-1]), ["a%sb'c;reboot%s$(id)"])
-
-    def test_type_refuses_non_ascii_control_empty_and_long_text(self):
-        for bad in ("", "é", "line\nbreak", "tab\t", "x" * 501, 5, None):
-            self.assertRefused("type", text=bad)
-
-    def test_open_url_accepts_http_and_quotes(self):
-        argv = self.argv("open_url", url="https://example.com/a?b=1&c='x'")
-        self.assertEqual(argv[:-1], self.adb + ["shell", "am", "start", "-a", "android.intent.action.VIEW", "-d"])
-        self.assertEqual(shlex.split(argv[-1]), ["https://example.com/a?b=1&c='x'"])
-
-    def test_open_url_refuses_other_schemes_and_spaces(self):
-        for bad in ("javascript:alert(1)", "intent://x#Intent;end", "file:///data", "content://x",
-                    "https://a b", "", "https://é", None):
-            self.assertRefused("open_url", url=bad)
-
-    def test_unknown_key_action_and_params(self):
-        self.assertRefused("key", key="KEYCODE_HOME")
-        self.assertRefused("reboot")
-        with self.assertRaises(pool.PoolError):
-            self.runtime.action_argv(CONTAINER, "tap", ["x", 1])
-
-    def test_act_runs_binary_and_refuses_empty_screenshot(self):
-        docker = FakeDocker(self)
-        docker.answers[("exec", "cid-view")] = (b"\x89PNG", 0)
-        self.assertEqual(self.runtime.act(CONTAINER, "screenshot"), b"\x89PNG")
-        self.assertEqual(docker.binary_calls, [["docker", *self.adb, "exec-out", "screencap", "-p"]])
-        docker.answers[("exec", "cid-view")] = (b"", 0)
-        with self.assertRaises(pool.RuntimeUnavailable):
-            self.runtime.act(CONTAINER, "screenshot")
-        docker.answers[("exec", "cid-view")] = (b"", 1)
-        with self.assertRaises(pool.RuntimeUnavailable):
-            self.runtime.act(CONTAINER, "tap", {"x": 1, "y": 1})
 
 
 class PoolRoundTripTests(unittest.TestCase):

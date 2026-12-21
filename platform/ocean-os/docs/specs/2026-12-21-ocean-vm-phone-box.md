@@ -191,29 +191,83 @@ the cheapest per phone. Its weak point is isolation: see section 6.
 
 All agent actions go through the pool, not to adb directly:
 `POST /sessions/{id}/phone` with `{"action": ..., ...}`. The pool runs
-`docker exec <viewer> adb -s 127.0.0.1:5555 <args>`. adbd never leaves the
-phone's network namespace, and the daemon needs no adb binary and no network
-path to the VM (the pool is reached over Tailscale; #1978).
+`docker exec <viewer> timeout --kill-after=2 <secs> adb -s 127.0.0.1:5555
+<args>`. adbd never leaves the phone's network namespace, and the daemon
+needs no adb binary and no network path to the VM (the pool is reached over
+Tailscale; #1978).
 
-| Action | Parameters | adb command |
-|---|---|---|
-| `tap` | `x`, `y` | `shell input tap X Y` |
-| `swipe` | `x1`, `y1`, `x2`, `y2`, `duration_ms` | `shell input swipe X1 Y1 X2 Y2 MS` |
-| `type` | `text` (printable ASCII, up to 500 chars) | `shell input text '<quoted>'` |
-| `key` | `key` (`home`, `back`, `enter`, `recents`, `power`, `delete`, `tab`, `escape`, `menu`, `search`) | `shell input keyevent KEYCODE_*` |
-| `open_url` | `url` (`http`/`https` only) | `shell am start -a android.intent.action.VIEW -d '<quoted>'` |
-| `screenshot` | none | `exec-out screencap -p` (PNG bytes) |
-| `ui_tree` | none | `exec-out uiautomator dump /dev/tty` (XML) [unverified on redroid] |
-| `install_apk` | upload | stage 4: `docker cp` into the viewer, then `adb install -r` |
+Built in `ops/phone-pool/phone_actions.py` (the closed allow-list: pure
+`build_plan` and `parse_output`), `phone_runner.py` (`DockerExecRunner` and
+`perform`) and `phone_session.py` (the session document). Each action becomes
+exact `adb -s <serial> ...` argv steps:
 
-`adb shell` joins its arguments into one command line for the device's
-shell, so every argument is either a checked integer, a value from a fixed
-table, or a single-quoted string (`shlex.quote`). This is the one place where
-untrusted text meets a shell, and the prototype tests it.
+| Action | Parameters | adb argv after `adb -s <serial>` | Result |
+|---|---|---|---|
+| `tap` | `x`, `y` (int, `0 <= x < width`, `0 <= y < height`) | `shell input tap X Y` | `null` |
+| `swipe` | `x1`, `y1`, `x2`, `y2`; `duration_ms` (0–10000, default 300) | `shell input swipe X1 Y1 X2 Y2 MS` | `null` |
+| `type` | `text` (1–1000 chars, no control chars) | ASCII: `shell input text '<chunk>'` per chunk; other text: `shell am broadcast -a ADB_INPUT_B64 --es msg <base64>` | `null` |
+| `key` | `key`: `home back enter recents power wakeup delete forward_delete tab space escape menu search up down left right volume_up volume_down` | `shell input keyevent KEYCODE_*` | `null` |
+| `open_url` | `url` (`http`/`https`, printable ASCII, up to 2048) | `shell am start -a android.intent.action.VIEW -d '<url>'` | `null` |
+| `launch` | `package` (`com.example.app` form, up to 255) | `shell monkey -p <pkg> -c android.intent.category.LAUNCHER 1` | `null` |
+| `install_apk` | `path` (an `.apk` inside the pool's APK root, up to 512 MiB) | `exec-in cmd package install -r -t -S <size>`, with the file on stdin | `{installed: true}`, or 422 `install_failed` with the package manager's `INSTALL_FAILED_*` code |
+| `list_packages` | `third_party` (bool, default false) | `shell pm list packages [-3]` | sorted package names |
+| `screenshot` | none | `exec-out screencap -p` | PNG bytes (checked, up to 16 MiB) |
+| `ui_dump` | none | `shell uiautomator dump /data/local/tmp/ocean-ui.xml`, then `exec-out cat` of that file | UI hierarchy XML (up to 4 MiB) |
+| `screen_size` | none | `shell wm size` | `{width, height}`, override size first |
 
-Known limits in v1: `input text` is ASCII only and turns spaces into `%s`
-(Unicode needs an input-method app; stage 4). No audio, camera, GPS, SMS or
-telephony. Software GPU rendering, so heavy 3D apps will be slow.
+Rules the code enforces, with tests:
+
+- **The device shell.** `adb shell`, `exec-out` and `exec-in` join their
+  arguments into one line for the phone's `sh`, so an argv list alone does
+  not stop injection. Every device-side argument is a checked integer, a
+  fixed table value, a safe token (`[A-Za-z0-9_.,:/=+@%-]+`) or exactly one
+  `shlex.quote`d word. `_device` refuses anything else before it can run.
+  Tests parse each step the way the phone's shell will and check that
+  injection attempts arrive as one literal word.
+- **Bounds come from the device.** `tap` and `swipe` check against the size
+  the phone reported (`screen_size`, override size first), not the size
+  requested at boot. The pool reads it once after boot and keeps it on the
+  lease. Booleans are not numbers.
+- **`input text` escaping.** AOSP's `InputShellCommand.sendText` turns every
+  `%s` into a space and has no escape for a literal `%s`. So spaces are sent
+  as `%s`, a literal `%` followed by `s` is split across two calls (each call
+  starts a fresh escape state), and text is chunked at 200 characters. The
+  test simulates the AOSP escape pass on every chunk.
+- **Unicode.** `input text` cannot type characters outside the virtual
+  keyboard's key map. `sendText` passes the text to
+  `KeyCharacterMap.getEvents` and does not handle its null result [verified
+  in AOSP `services/core/java/com/android/server/input/InputShellCommand.java`].
+  The standard workaround is the ADBKeyBoard input method (GPL-2.0;
+  `am broadcast -a ADB_INPUT_B64 --es msg <base64>`; IME
+  `com.android.adbkeyboard/.AdbIME`) [verified:
+  https://github.com/senzhk/ADBKeyBoard]. `type` uses it only when the
+  lease records that IME as active (`Device.unicode_ime`); otherwise
+  non-ASCII text is refused with 400 `unicode_needs_ime`. Base64 keeps the
+  device-shell argument inside the safe alphabet. Installing and selecting
+  the IME per phone is stage 4. We do not bake it into any image.
+- **APK install.** The path is resolved like `resolve_seed` (symlinks and
+  `..` first, then it must be inside the APK root), must be a regular `.apk`
+  file and is size-checked. It is streamed over `docker exec --interactive`
+  stdin into `cmd package install -S <size>`, so no copy lands anywhere.
+  `docker cp` cannot write into the viewer's tmpfs `/tmp` [verified:
+  https://docs.docker.com/reference/cli/docker/container/cp/]. Streaming
+  `cmd package install -S` from stdin is how adb's own installer works
+  [verified: AOSP `adb/client/adb_install.cpp`]. The `adb exec-in` spelling
+  must be confirmed on the device in stage 1 [unverified]. `-t` allows our
+  own test builds.
+- **Bounds on every run.** Coreutils `timeout` kills adb inside the
+  container (15 s for input, 30 s for captures, 300 s for installs), and a
+  host timer kills `docker exec` 5 s later. stdout is read up to the cap plus
+  one byte and the process is killed beyond it. stderr is discarded, so
+  device and Docker text never reach an error message. Errors: 504
+  `action_timeout`, 502 `output_too_large` / `action_failed` / `bad_output`,
+  503 `runtime_unavailable`.
+- [unverified] whether `monkey` exits non-zero for a missing package (it
+  prints "No activities found"). Stage 1 checks it, and if it exits 0,
+  `parse_output` must look for that text.
+
+Known limits: no audio, camera, GPS, SMS or telephony. Software GPU
+rendering, so heavy 3D apps will be slow.
 
 ### Watching and taking over
 
@@ -270,10 +324,12 @@ Packaging facts:
 - **One controller at a time.** The daemon keeps one operator-control lock
   per box, keyed by `(kind, session_id)`, the same lock the desktop boxes
   use. While the operator holds it, agent phone actions that change state
-  (`tap`, `swipe`, `type`, `key`, `open_url`, `install_apk`) fail with
+  (`phone_actions.MUTATING`: `tap`, `swipe`, `type`, `key`, `open_url`,
+  `launch`, `install_apk`) fail with
   `phone_operator_control: the operator has control of this phone`, which
-  mirrors `browser_operator_control:`. Read actions (`screenshot`,
-  `ui_tree`) keep working so the agent can see what the operator did.
+  mirrors `browser_operator_control:`. Read actions (`READ_ONLY`:
+  `screenshot`, `ui_dump`, `list_packages`, `screen_size`) keep working so
+  the agent can see what the operator did.
   Releasing the lock hands control back. The lock lives in the daemon,
   not the pool, so the pool stays stateless about who is driving.
 - The control URL is shown only to the operator who takes the lock. Grid
@@ -288,9 +344,9 @@ field and status code keeps its meaning.
 POST /sessions
   {session_id, kind?: "desktop" | "phone", seed_profile?, headful?}
   desktop (default): 201 {cdp_ws_url, vnc_url, vnc_view_url, expires_at}   # unchanged
-  phone:             201 {kind: "phone", vnc_url, vnc_view_url, expires_at,
-                          screen: {width, height, dpi}, android: "14",
-                          actions_url: "/sessions/{id}/phone"}
+  phone:             201 {kind: "phone", session_id, vnc_url, vnc_view_url, expires_at,
+                          screen: {width, height, dpi},
+                          actions_url: "/sessions/{id}/phone", actions: [...]}
   unknown kind       -> 400 invalid_kind
   phone + seed_profile -> 400 seed_unsupported
   phone pool not configured or binder missing -> 503 phone_unavailable
@@ -310,8 +366,22 @@ service by `kind`. `PoolService` itself does not change: `PhoneRuntime`
 provides the same `create` / `remove` / `list_containers` / `disk_free_gb`
 duck type.
 
-The adb endpoint (`127.0.0.1:<port>` on the pool host) is published only for
-debugging on the pool host and is not returned to callers.
+The phone document is built by the pure `phone_session_document` in
+`ops/phone-pool/phone_session.py`, shaped like the browser pool's
+`session_document`. The noVNC passwords go in the URL fragment,
+`view_only` is explicit, and `resize=scale` fits the portrait screen into a
+tile. Through the session gateway, the links use the prefix
+`p/<session>/<capability>/vnc/`, not the desktop's `b/...`, so one
+`session_id` can hold a desktop and a phone. The gateway must route `p/`
+to the phone's noVNC port. The adb endpoint (`127.0.0.1:<port>` on the pool
+host) is published only for debugging on the pool host, and the tests check
+that no port, serial or "adb" appears in the document.
+
+The viewer still reads `VNC_PASSWORD` / `VNC_VIEW_PASSWORD` from its
+environment, which `docker inspect` shows. When phones are wired into the
+pool, the viewer switches to the browser pool's scheme on the pool-http
+branch: the password file is written over `docker exec` stdin to a tmpfs
+path, and x11vnc reads it with `-passwdfile rm:`.
 
 Daemon side (Rust, stage 3): `[phone] enabled = true` uses the same
 `pool_url` and token as `[browser]`; `phone_*` tools are registered only
@@ -383,22 +453,29 @@ disk. That is a gap in the browser pool too (section 9).
 and `docker --context colima-ocean-phones images` lists the pinned redroid
 image and `ocean-phone-viewer`.
 
-**Stage 1: runtime and image** (this branch: offline part). `PhoneRuntime`,
-the viewer `Dockerfile` and `entrypoint.sh`, and argv tests. Then a labelled
-smoke run on the phone VM:
+**Stage 1: runtime, actions and image** (offline part BUILT on
+`ec/ocean-vm-phone-box`: `PhoneRuntime`, `phone_actions`, `phone_runner`,
+`phone_session`, the viewer `Dockerfile` and `entrypoint.sh`, 57 offline
+tests). Still to do: a labelled smoke run on the phone VM:
 
 1. `create("smoke")` returns within 90 s, and the viewer logs
    `phone-viewer: ready`. Record the real boot time.
-2. The `screenshot` action returns a PNG of 720×1280.
+2. `perform(..., "screen_size")` returns 720×1280. `screenshot` returns a
+   PNG of that size.
 3. `tap` on the launcher's app drawer changes the next screenshot.
-4. `type` with `a b'c;reboot` produces the literal text in a focused field,
-   and the phone does not reboot.
-5. noVNC with the control password moves the phone. noVNC with the view
+4. `type` with `a b'c;reboot 100%sure` produces exactly that text in a
+   focused field, and the phone does not reboot.
+5. `install_apk` with a small test APK through `exec-in` gives
+   `{installed: true}`; `launch` opens it; `list_packages third_party=true`
+   lists it.
+6. `ui_dump` returns XML that starts with `<?xml`.
+7. `launch` of a missing package fails (see the monkey note in section 3).
+8. noVNC with the control password moves the phone. noVNC with the view
    password shows the screen but taps do nothing.
-6. `remove()` leaves no container, volume or network with the session
+9. `remove()` leaves no container, volume or network with the session
    label (`docker ps -a`, `docker volume ls`, `docker network ls`).
-7. Record `docker stats` RAM after boot and the size of the `/data` volume;
-   update the caps in section 5.
+10. Record `docker stats` RAM after boot and the size of the `/data` volume;
+    update the caps in section 5.
 
 **Stage 2: pool HTTP** (after #2047 lands). `kind` on `POST /sessions`,
 `DELETE`, `renew` and `GET /sessions`; `POST /sessions/{id}/phone`;
@@ -408,17 +485,71 @@ action gets 400, desktop responses are unchanged byte for byte, and one
 `session_id` can hold one desktop and one phone. Binder preflight at startup
 that **self-heals**: if `/dev/binder` is missing in the VM, the pool runs the
 idempotent stage 0 module command (`colima ssh` with `modprobe`), checks
-again, and only then reports `phone_unavailable`.
+again, and only then reports `phone_unavailable`. Wiring, on top of the
+pool lane's `PoolService` changes: after `PhoneRuntime.create`, the pool
+calls `perform(..., "screen_size")` once and keeps a `phone_actions.Device`
+(serial, reported size, `--apk-root`, `unicode_ime`) on the lease. The
+`/phone` handler calls `phone_runner.perform(runner, viewer_id, device,
+action, params)` and returns `image/png` for `screenshot`, otherwise JSON
+`{"result": ...}`. `PoolError` status and code pass through unchanged.
 
-**Stage 3: daemon tools** (Rust, `ocean-runtime` tools). `phone_tap`,
-`phone_swipe`, `phone_type`, `phone_key`, `phone_open_url`,
-`phone_screenshot`, `phone_ui_tree` as an HTTP client of the pool; the
-operator-control lock with `phone_operator_control:`; `kind` in
-`/v1/browser/boxes`. Mock-pool tests: tools return the documented error while
-the lock is held, and reads still work.
+**Stage 3: daemon tools** (Rust, `ocean-runtime` tools; contract below).
+Mock-pool tests: each tool sends the documented body; tools that change the
+phone return `phone_operator_control:` while the lock is held and read tools
+still work; pool down gives `phone_host_unavailable:`; a pool 4xx gives
+`phone_invalid_request:`; the tool list is empty when the pool reports no
+phone support.
 
-**Stage 4: polish.** Portrait phone tiles in the Surface grid, APK install
-by upload, Unicode text, and a test of removing `--privileged`.
+Rust `phone_*` tool contract. One tool per pool action. The daemon leases a
+phone on the first `phone_*` call of a session (`POST /sessions` with
+`kind: "phone"`), renews it while the session is active, and releases it at
+session end, exactly like the remote browser backend (#1978). Every tool
+calls `POST {pool_url}/sessions/{session_id}/phone` with
+`{"action": <name>, ...params}` and the pool bearer token.
+
+| Tool | JSON schema (`type: object`, `additionalProperties: false`) | Returns | Changes phone |
+|---|---|---|---|
+| `phone_tap` | `x`, `y`: integer ≥ 0 (required) | `"ok"` | yes |
+| `phone_swipe` | `x1`, `y1`, `x2`, `y2`: integer ≥ 0 (required); `duration_ms`: integer 0–10000 | `"ok"` | yes |
+| `phone_type` | `text`: string, 1–1000 (required) | `"ok"` | yes |
+| `phone_key` | `key`: enum of the 19 key names in section 3 (required) | `"ok"` | yes |
+| `phone_open_url` | `url`: string, `^https?://`, up to 2048 (required) | `"ok"` | yes |
+| `phone_launch` | `package`: string matching `^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$` (required) | `"ok"` | yes |
+| `phone_install_apk` | `path`: string, a file under the pool's APK root (required) | `{"installed": true}` | yes |
+| `phone_list_packages` | `third_party`: boolean | `{"packages": [...]}` | no |
+| `phone_screenshot` | none | an image content block (PNG) | no |
+| `phone_ui_dump` | none | UI XML as text (already capped at 4 MiB by the pool; the tool may trim further for context) | no |
+| `phone_screen_size` | none | `{"width", "height"}` | no |
+
+Error prefixes (the first word of the tool error, mirroring the browser
+tools):
+
+- `phone_operator_control:` the operator holds this box's control lock
+  (`(kind="phone", session_id)`); only the "changes phone" tools are refused.
+- `phone_host_unavailable:` the pool is unreachable, has no phone support
+  (503 `phone_unavailable`, `runtime_unavailable`), or the lease could not be
+  made. Mirrors `browser_host_unavailable:`. There is no fallback to a local
+  device.
+- `phone_busy:` the phone pool is at capacity (429 `capacity_reached`).
+  Mirrors `browser_busy:`.
+- `phone_invalid_request:` the pool answered 400, 403, 404 or 413 (bad
+  coordinates, unknown key, `unicode_needs_ime`, an APK outside the root,
+  and so on). The pool's `code` follows the prefix, for example
+  `phone_invalid_request: unicode_needs_ime`.
+- `phone_action_failed:` the pool answered 422 `install_failed` (with the
+  `INSTALL_FAILED_*` code), 502 or 504 (`action_failed`, `bad_output`,
+  `output_too_large`, `action_timeout`).
+
+Rust must not re-validate more strictly than the pool, since the pool owns
+the allow-list. Schemas only help the model build a valid call.
+`/v1/browser/boxes` items gain `kind`. The Surface grid shows phone tiles
+in portrait.
+
+**Stage 4: polish.** Portrait phone tiles in the Surface grid. Install and
+select ADBKeyBoard per phone (an operator-provided APK from the APK root; it
+sets `unicode_ime` on the lease), so non-ASCII text works. APK upload over
+HTTP for daemons that cannot write to the APK root. A test of removing
+`--privileged`.
 
 ## 8. One-time host steps (operator)
 
