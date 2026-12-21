@@ -373,6 +373,91 @@ Run the checks from `platform/ocean-os`; no Docker is required:
 python3 -B -m unittest discover -s ops/browser-pool -p 'test_*.py'
 ```
 
+### Install on macOS
+
+`ops/install-browser-pool.sh` sets up the whole pool on a Mac: a Colima VM, the
+`ocean-browser` image, an egress firewall inside the VM, and a LaunchAgent that
+runs `pool_service.py` and the session gateway. Run it from a checkout:
+
+```sh
+platform/ocean-os/ops/install-browser-pool.sh
+```
+
+Installing on a shared host, such as the Studio, needs the host owner's OK
+first. It starts a 48 GiB VM and can use 60 GiB of disk.
+
+| Flag | Meaning |
+| --- | --- |
+| `--bind ADDRESS` | IPv4 address to listen on. Default: the Mac's `tailscale ip -4`. `0.0.0.0` is accepted only when given here; the pool then advertises the Tailscale address and prints a warning. |
+| `--port PORT` | Pool API port, 1-65535. Default `8765`. |
+| `--gateway-port PORT` | Session gateway port on the advertised address, 1-65535. Default `8766`. Must differ from `--port`. |
+| `--uninstall` | Unload the LaunchAgent and stop the VM. Keeps the token, the pool files, seed profiles and the VM disks. |
+| `--purge` | With `--uninstall` only. Also deletes the VM, the pool files, logs, seed profiles and the token. |
+
+There is no `--dry-run`. Without `--bind`, the installer stops if it cannot read
+a Tailscale address. If another program holds either port, it stops and keeps
+the previous pool running. Installing needs Homebrew only when `colima` or
+`docker` is missing.
+
+**VM size.** The VM is the Colima profile `ocean-browsers` (docker context
+`colima-ocean-browsers`) with 12 CPUs, 48 GiB of memory, a 40 GiB data disk and
+a 20 GiB root disk. That is 60 GiB of host disk at most. Before it touches
+anything, the installer checks the host has room for all of it and that
+`COLIMA_HOME` does not resolve under `/Volumes`. It starts the VM with
+`--mount none`, so the VM sees none of your files, and refuses a Colima that
+lacks that option or `--root-disk`. It does not switch your active docker
+context. A running VM with the wrong size or any mount is restarted with the
+right ones.
+
+**Egress firewall.** `ops/browser-pool/ocean-pool-egress` runs as root inside
+the VM and is installed at `/usr/local/sbin/ocean-pool-egress`. It drops
+traffic from session networks (`obp-*` bridges, `10.213.0.0/16`) to the Mac's
+loopback, the tailnet, private and link-local ranges and the VM's own
+services. It keeps internet access and DNS to the resolvers Docker uses.
+
+- `ocean-pool-egress apply` installs the rules. It does nothing when they are
+  already in place, so it is safe to repeat. The installer adds it to the VM's
+  Colima provision list so it runs on every VM start. The pool also runs it
+  as `--egress-fix-command` when its isolation check finds a leak.
+- `ocean-pool-egress check [HOST]` exits 0 only when every rule is in place
+  and a throwaway box can reach `HOST` (default `example.com`) on port 443.
+
+The installer runs `apply` and then `check` before it loads the LaunchAgent,
+and stops if either fails. It edits only its own marked provision block in
+`$COLIMA_HOME/ocean-browsers/colima.yaml` and refuses to touch provision
+entries it did not write.
+
+**Token.** The installer creates `OCEAN_BROWSER_POOL_TOKEN` in
+`~/.config/ocean-rs/browser-pool.env` (owner-only) and reuses it on later runs.
+It never prints the token. The service gets it through the LaunchAgent
+environment, not on its command line. Put the same token in the daemon's auth
+file as `{"browser-pool": {"key": "<token>"}}`, or in its environment as
+`OCEAN_BROWSER_POOL_TOKEN`.
+
+**What the installer sets.** It copies `pool_service.py` and `gateway.py` to
+`~/.local/share/ocean/browser-pool/` (seed profiles go in `seeds/` there), builds
+the image from the checkout, and loads the LaunchAgent
+`dev.risingtides.ocean-browser-pool`. It passes `--min-free-gb 5`, because the
+VM's data disk is small and already holds the image. The health check needs
+the job to own both the API and the gateway port. Re-running is safe: a failed
+health check restores the previous LaunchAgent and files. Logs are in
+`~/Library/Logs/ocean-browser-pool/stderr.log`.
+
+When it finishes it prints the daemon's pool address. Paste this into the
+daemon's `ocean.toml`, using the printed address:
+
+```toml
+[browser]
+backend = "remote"
+pool_url = "http://<pool-host>:8765"
+```
+
+Then run `ops/browser-pool/smoke_live.sh` on the pool host (see the live smoke test in the Browser pool section).
+
+Remove everything with `ops/install-browser-pool.sh --uninstall --purge`.
+Checks that need no Docker or Colima: `bash -n ops/install-browser-pool.sh` and
+`python3 -B ops/test_install_browser_pool.py`.
+
 ## Local model sessions
 Configure local models in the **Ocean daemon** environment. Each list takes
 comma-separated backend model names, including tags. The two servers use
