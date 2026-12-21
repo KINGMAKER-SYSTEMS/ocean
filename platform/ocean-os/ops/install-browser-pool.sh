@@ -367,65 +367,85 @@ case "$mount_status" in
   *) fail "Cannot read $COLIMA_HOME/_lima/$CONTEXT/lima.yaml to prove the VM has no host mounts." ;;
 esac
 
+docker --context "$CONTEXT" build --tag "$IMAGE" "$REPO/ops/browser-pool" || \
+  fail "Cannot build $IMAGE in the $CONTEXT docker context."
+
 # Boxes must not reach Lima's host gateway (192.168.5.2 is the Mac's loopback,
 # where every box's CDP port is forwarded), the tailnet or private ranges.
 # ocean-pool-egress installs that firewall in DOCKER-USER inside the VM. A
 # Colima provision entry (mode `ready`, run on every VM start after dockerd is
 # up) installs and applies it, because iptables state does not survive a VM
 # restart; dockerd itself never touches DOCKER-USER rules. It is applied right
-# now as well, so this run does not wait for a VM restart.
+# now as well, then checked, which includes a box resolving a public name and
+# reaching it on TCP 443 (so it runs after the image build, before any box).
 EGRESS_SRC="$REPO/ops/browser-pool/ocean-pool-egress"
 EGRESS_BIN="/usr/local/sbin/ocean-pool-egress"
 if grep -qx 'OCEAN_POOL_EGRESS' "$EGRESS_SRC"; then
   fail "$EGRESS_SRC must not contain the heredoc terminator line OCEAN_POOL_EGRESS."
 fi
-PROVISION="sudo mkdir -p /usr/local/sbin
+PROVISION_BODY="sudo mkdir -p /usr/local/sbin
 sudo tee $EGRESS_BIN >/dev/null <<'OCEAN_POOL_EGRESS'
 $(cat "$EGRESS_SRC")
 OCEAN_POOL_EGRESS
 sudo chmod 0755 $EGRESS_BIN
 sudo $EGRESS_BIN apply"
+# Colima re-encodes colima.yaml on every start and drops comments it does not
+# know, so ownership is marked inside the script itself, where it survives as
+# data, together with a digest of the body that follows it.
+PROVISION_MARK="# ocean-browser-pool managed provision sha256=$(printf '%s' "$PROVISION_BODY" | \
+  python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')"
+PROVISION="$PROVISION_MARK
+$PROVISION_BODY"
 COLIMA_CONFIG="$COLIMA_HOME/$PROFILE/colima.yaml"
 [[ -f "$COLIMA_CONFIG" ]] || fail "Colima did not write $COLIMA_CONFIG."
-# Replace only our own marked block; refuse provision entries someone else wrote.
+# Rewrite the top-level provision key only when it is empty or holds exactly one
+# entry carrying our mark; refuse entries someone else wrote.
 OCEAN_PROVISION="$PROVISION" python3 - "$COLIMA_CONFIG" <<'PY' || fail "Cannot add the egress firewall to $COLIMA_CONFIG."
 import os, sys
 path = sys.argv[1]
-begin = "# ocean-browser-pool: managed provision (begin)"
-end = "# ocean-browser-pool: managed provision (end)"
-block = [begin, "provision:", "  - mode: ready", "    script: |"]
-block += [("      " + line) if line else "" for line in os.environ["OCEAN_PROVISION"].splitlines()]
-block.append(end)
+script = os.environ["OCEAN_PROVISION"]
+mark_prefix = "# ocean-browser-pool managed provision "
+mark = script.splitlines()[0]
+block = ["provision:", "  - mode: ready", "    script: |"]
+block += [("      " + line) if line else "" for line in script.splitlines()]
 lines = open(path).read().splitlines()
-if begin in lines and end in lines and lines.index(begin) < lines.index(end):
-    new = lines[:lines.index(begin)] + block + lines[lines.index(end) + 1:]
+tops = [i for i, line in enumerate(lines) if line.startswith("provision:")]
+if len(tops) > 1:
+    print(f"{path} has more than one provision key.", file=sys.stderr)
+    sys.exit(3)
+if not tops:
+    new = lines + block
 else:
-    tops = [i for i, line in enumerate(lines) if line.startswith("provision:")]
-    if not tops:
-        new = lines + block
-    else:
-        i = tops[0]
-        value = lines[i].split("#")[0].strip()
-        following = next((line for line in lines[i + 1:] if line.strip()), "")
-        empty = value in ("provision: null", "provision: []") or (
-            value == "provision:" and not following[:1].isspace() and not following.startswith("-"))
-        if len(tops) != 1 or not empty:
-            print(f"{path} already has provision entries this installer did not write.", file=sys.stderr)
-            sys.exit(3)
-        new = lines[:i] + block + lines[i + 1:]
-if new != lines:
-    tmp = path + ".ocean-tmp"
-    with open(tmp, "w") as handle:
-        handle.write("\n".join(new) + "\n")
-    os.chmod(tmp, os.stat(path).st_mode & 0o777)
-    os.replace(tmp, path)
+    start = tops[0]
+    stop = start + 1
+    while stop < len(lines) and (not lines[stop].strip() or lines[stop][0].isspace()):
+        stop += 1
+    while stop > start + 1 and not lines[stop - 1].strip():
+        stop -= 1  # keep blank lines that separate the next key
+    value = lines[start].split("#")[0].strip()
+    body = lines[start + 1:stop]
+    entries = [l for l in body if l.lstrip().startswith("- ")]
+    level = min((len(l) - len(l.lstrip()) for l in entries), default=0)
+    entries = [l for l in entries if len(l) - len(l.lstrip()) == level]
+    text = "\n".join(body)
+    empty = value in ("provision: null", "provision: []") or (value == "provision:" and not body)
+    ours = value == "provision:" and len(entries) == 1 and mark_prefix in text
+    if not (empty or ours):
+        print(f"{path} already has provision entries this installer did not write.", file=sys.stderr)
+        sys.exit(3)
+    if ours and mark in text:
+        sys.exit(0)  # our current script is already there, in whatever style Colima saved it
+    new = lines[:start] + block + lines[stop:]
+tmp = path + ".ocean-tmp"
+with open(tmp, "w") as handle:
+    handle.write("\n".join(new) + "\n")
+os.chmod(tmp, os.stat(path).st_mode & 0o777)
+os.replace(tmp, path)
 PY
 printf '%s\n' "$PROVISION" | colima ssh --profile "$PROFILE" -- sh -s || \
   fail "Cannot apply the box egress firewall in the $PROFILE VM."
 colima ssh --profile "$PROFILE" -- sudo "$EGRESS_BIN" check || \
-  fail "The box egress firewall in the $PROFILE VM is not in place; boxes could reach the Mac's loopback."
-docker --context "$CONTEXT" build --tag "$IMAGE" "$REPO/ops/browser-pool" || \
-  fail "Cannot build $IMAGE in the $CONTEXT docker context."
+  fail "The box egress check failed in the $PROFILE VM: the firewall is not in place, or boxes cannot reach the internet."
 
 # Escape XML first, then sed's replacement metacharacters (backslash, &, |).
 render_value() {

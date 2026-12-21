@@ -5,31 +5,53 @@
 # entry on every VM start; the pool service runs `apply` again when its
 # isolation probe finds a leak.
 #
-#   apply  install the rules; a no-op when `check` already passes
-#   check  exit 0 only when every rule below is in place
+#   apply         install the rules; a no-op when they are already in place
+#   check [HOST]  exit 0 only when every rule is in place AND a throwaway box on
+#                 a pool-style network can resolve HOST (default example.com)
+#                 and open TCP 443 to it
 #
 # Pool bridges are named obp-<11 hex> on 10.213.0.0/16 (pool_service.py).
-# Boxes keep internet egress and DNS through Lima's resolver at 192.168.5.3,
-# but cannot reach Lima's host gateway (192.168.5.2 is the Mac's loopback, where
-# every box's CDP port is forwarded), the tailnet, private ranges, link-local,
-# or any service of the VM itself. Docker never deletes or modifies rules in
-# DOCKER-USER, so they survive dockerd restarts; iptables state is lost on a VM
-# restart, which is why the provision entry re-applies them.
+# Boxes keep internet egress and DNS to the resolvers Docker forwards to, but
+# cannot reach the rest of Lima's network (192.168.5.2 is the Mac's loopback,
+# where every box's CDP port is forwarded), the tailnet, private ranges,
+# link-local, or any service of the VM itself. Docker never deletes or modifies
+# rules in DOCKER-USER, so they survive dockerd restarts; iptables state is
+# lost on a VM restart, which is why the provision entry re-applies them.
 set -eu
 
 BRIDGES='obp+'
 FWD=OCEAN-POOL-FWD
 IN=OCEAN-POOL-IN
-DNS=192.168.5.3/32
 BLOCKED='192.168.5.0/24 100.64.0.0/10 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 127.0.0.0/8'
+IMAGE='ocean-browser:latest'
 
 ipt() { iptables -w "$@"; }
+
+nameservers() { awk '$1 == "nameserver" { print $2 }' "$1" 2>/dev/null || true; }
+
+# The upstream resolvers Docker's embedded DNS (127.0.0.11) forwards to, as
+# Docker picks them: /run/systemd/resolve/resolv.conf when /etc/resolv.conf
+# names only systemd-resolved's stub 127.0.0.53, else /etc/resolv.conf
+# (moby daemon/libnetwork/internal/resolvconf/resolvconf_path.go, Path()).
+# Loopback upstreams are dialled from the host namespace, every other one from
+# the container's namespace, so through the pool bridge and FORWARD
+# (moby daemon/libnetwork/resolver.go, dialExtDNS: HostLoopback). Only those
+# need a rule here; IPv6 upstreams are unreachable from IPv4-only pool networks.
+resolvers() {
+  conf=/etc/resolv.conf
+  if [ "$(nameservers /etc/resolv.conf)" = 127.0.0.53 ]; then
+    conf=/run/systemd/resolve/resolv.conf
+  fi
+  nameservers "$conf" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | grep -v '^127\.' | sort -u || true
+}
 
 # Rules of the chain DOCKER-USER sends pool bridge traffic to, one per line, in order.
 fwd_rules() {
   echo "-m conntrack --ctstate ESTABLISHED,RELATED -j RETURN"
-  echo "-d $DNS -p udp --dport 53 -j RETURN"
-  echo "-d $DNS -p tcp --dport 53 -j RETURN"
+  for dns in $(resolvers); do
+    echo "-d $dns/32 -p udp --dport 53 -j RETURN"
+    echo "-d $dns/32 -p tcp --dport 53 -j RETURN"
+  done
   for net in $BLOCKED; do echo "-d $net -j DROP"; done
 }
 
@@ -41,10 +63,19 @@ in_rules() {
 
 has_chain() { ipt -n -L "$1" >/dev/null 2>&1; }
 
-# Every expected rule is present and nothing else is in the chain.
-chain_matches() {
-  chain="$1" rules="$2"
-  has_chain "$chain" || return 1
+# The A or B generation of chain $1 that parent chain $2 jumps to, if any.
+active() {
+  for gen in A B; do
+    if ipt -C "$2" -i "$BRIDGES" -j "$1-$gen" 2>/dev/null; then echo "$gen"; return 0; fi
+  done
+  return 1
+}
+
+# Exactly one jump from $2 to a generation of $1, and that chain holds exactly the rules of $3.
+rules_match() {
+  prefix="$1" parent="$2" rules="$3"
+  [ "$(ipt -S "$parent" | grep -cE "^-A $parent -i obp\\+ -j $prefix-[AB]\$")" -eq 1 ] || return 1
+  chain="$prefix-$(active "$prefix" "$parent")" || return 1
   [ "$(ipt -S "$chain" | grep -c '^-A ')" -eq "$("$rules" | wc -l)" ] || return 1
   "$rules" | while read -r rule; do
     # shellcheck disable=SC2086 # each rule is a list of iptables arguments
@@ -52,23 +83,54 @@ chain_matches() {
   done
 }
 
-check() {
+# Build the idle generation, point the parent at it, then retire the old one,
+# so a complete rule set is in force at every moment.
+swap_in() {
+  prefix="$1" parent="$2" rules="$3"
+  old="$(active "$prefix" "$parent" || true)"
+  new=A
+  [ "$old" != A ] || new=B
+  has_chain "$prefix-$new" || ipt -N "$prefix-$new"
+  ipt -F "$prefix-$new"
+  # shellcheck disable=SC2086 # each rule is a list of iptables arguments
+  "$rules" | while read -r rule; do ipt -A "$prefix-$new" $rule; done
+  while ipt -D "$parent" -i "$BRIDGES" -j "$prefix-$new" 2>/dev/null; do :; done
+  ipt -I "$parent" 1 -i "$BRIDGES" -j "$prefix-$new"
+  if [ -n "$old" ]; then
+    while ipt -D "$parent" -i "$BRIDGES" -j "$prefix-$old" 2>/dev/null; do :; done
+    ipt -F "$prefix-$old"
+    ipt -X "$prefix-$old"
+  fi
+}
+
+# Pool networks are IPv4-only; drop any IPv6 from pool bridges as a backstop.
+ip6_ok() {
+  command -v ip6tables >/dev/null || return 0
+  ip6tables -w -C FORWARD -i "$BRIDGES" -j DROP 2>/dev/null &&
+    ip6tables -w -C INPUT -i "$BRIDGES" -j DROP 2>/dev/null
+}
+
+rules_ok() {
   if ! has_chain DOCKER-USER || ! ipt -C FORWARD -j DOCKER-USER 2>/dev/null; then
     echo "ocean-pool-egress: FORWARD does not pass through DOCKER-USER; is dockerd up with the iptables backend?" >&2
     return 1
   fi
-  if ! ipt -C DOCKER-USER -i "$BRIDGES" -j "$FWD" 2>/dev/null || ! chain_matches "$FWD" fwd_rules; then
-    echo "ocean-pool-egress: forward rules for pool bridges are missing or changed." >&2
+  if ! rules_match "$FWD" DOCKER-USER fwd_rules; then
+    echo "ocean-pool-egress: forward rules for pool bridges are missing or out of date." >&2
     return 1
   fi
-  if ! ipt -C INPUT -i "$BRIDGES" -j "$IN" 2>/dev/null || ! chain_matches "$IN" in_rules; then
-    echo "ocean-pool-egress: input rules for pool bridges are missing or changed." >&2
+  if ! rules_match "$IN" INPUT in_rules; then
+    echo "ocean-pool-egress: input rules for pool bridges are missing or out of date." >&2
+    return 1
+  fi
+  if ! ip6_ok; then
+    echo "ocean-pool-egress: IPv6 drop rules for pool bridges are missing." >&2
     return 1
   fi
 }
 
 apply() {
-  if check 2>/dev/null; then
+  if rules_ok 2>/dev/null; then
     echo "ocean-pool-egress: rules already in place."
     return 0
   fi
@@ -76,22 +138,50 @@ apply() {
     echo "ocean-pool-egress: no DOCKER-USER chain; is dockerd up with the iptables backend?" >&2
     return 1
   fi
-  for chain in "$FWD" "$IN"; do
-    has_chain "$chain" || ipt -N "$chain"
-    ipt -F "$chain"
-  done
-  # shellcheck disable=SC2086 # each rule is a list of iptables arguments
-  fwd_rules | while read -r rule; do ipt -A "$FWD" $rule; done
-  # shellcheck disable=SC2086
-  in_rules | while read -r rule; do ipt -A "$IN" $rule; done
-  ipt -C DOCKER-USER -i "$BRIDGES" -j "$FWD" 2>/dev/null || ipt -I DOCKER-USER 1 -i "$BRIDGES" -j "$FWD"
-  ipt -C INPUT -i "$BRIDGES" -j "$IN" 2>/dev/null || ipt -I INPUT 1 -i "$BRIDGES" -j "$IN"
-  check
+  swap_in "$FWD" DOCKER-USER fwd_rules
+  swap_in "$IN" INPUT in_rules
+  if command -v ip6tables >/dev/null; then
+    for parent in FORWARD INPUT; do
+      ip6tables -w -C "$parent" -i "$BRIDGES" -j DROP 2>/dev/null || ip6tables -w -I "$parent" 1 -i "$BRIDGES" -j DROP
+    done
+  fi
+  rules_ok
   echo "ocean-pool-egress: rules applied."
+}
+
+hex() { od -An -N"$1" -tx1 /dev/urandom | tr -d ' \n'; }
+
+# A firewall that also blocks DNS or the internet must not pass: a throwaway
+# box on a pool-style network (obp- bridge, 10.213/16) resolves HOST and opens
+# TCP 443 to it.
+internet_ok() {
+  host="$1" net="ocean-browser-net-egresscheck-$(hex 4)" made=""
+  for _ in 1 2 3 4 5; do
+    octet="$(od -An -N1 -tu1 /dev/urandom | tr -d ' ')"
+    bridge="obp-$(hex 6 | cut -c1-11)"
+    if docker network create --subnet "10.213.$octet.0/24" \
+        --opt "com.docker.network.bridge.name=$bridge" "$net" >/dev/null 2>&1; then
+      made=1
+      break
+    fi
+  done
+  if [ -z "$made" ]; then
+    echo "ocean-pool-egress: cannot create a pool-style network for the internet check." >&2
+    return 1
+  fi
+  status=0
+  timeout 30 docker run --rm --pull never --network "$net" --entrypoint python3 "$IMAGE" -c \
+    'import socket, sys; socket.create_connection((sys.argv[1], 443), timeout=5).close()' "$host" \
+    >/dev/null 2>&1 || status=$?
+  docker network rm "$net" >/dev/null 2>&1 || true
+  if [ "$status" != 0 ]; then
+    echo "ocean-pool-egress: a pool box cannot resolve $host or reach it on TCP 443." >&2
+    return 1
+  fi
 }
 
 case "${1:-}" in
   apply) apply ;;
-  check) check ;;
-  *) echo "usage: ocean-pool-egress apply|check" >&2; exit 64 ;;
+  check) rules_ok && internet_ok "${2:-example.com}" ;;
+  *) echo "usage: ocean-pool-egress apply | check [HOST]" >&2; exit 64 ;;
 esac
