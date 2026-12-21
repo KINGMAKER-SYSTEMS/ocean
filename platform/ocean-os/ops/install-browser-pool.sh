@@ -14,7 +14,7 @@ Run the browser pool in a dedicated Colima VM under a macOS LaunchAgent.
                   0.0.0.0 (every interface) is accepted only when given here
   --port PORT     Listen port, 1-65535 (default: 8765)
   --gateway-port PORT
-                  Session gateway port on the advertised address, 1-65535 (default: 8766)
+                  Session gateway port on the advertised address, 1-65535 (default: 8768)
   --uninstall     Unload the LaunchAgent and stop the ocean-browsers VM
   --purge         Also delete the VM, the pool files and the token; requires --uninstall
   -h, --help      Show this help
@@ -25,7 +25,7 @@ fail() { echo "FATAL: $*" >&2; exit 1; }
 usage_error() { echo "ERROR: $*" >&2; usage >&2; exit 64; }
 BIND=""
 PORT="8765"
-GATEWAY_PORT="8766"
+GATEWAY_PORT="8768"
 UNINSTALL=0
 PURGE=0
 while [[ "$#" -gt 0 ]]; do
@@ -77,8 +77,13 @@ VM_DISK_GIB=40
 # "--root-disk int  disk size in GiB for the root filesystem (default 20)").
 VM_ROOT_DISK_GIB=20
 VM_HOST_DISK_GIB=$((VM_DISK_GIB + VM_ROOT_DISK_GIB))
-# Colima keeps every VM disk under COLIMA_HOME; export it so the guard and colima agree.
-export COLIMA_HOME="${COLIMA_HOME:-$HOME/.colima}"
+# The pool VM gets a COLIMA_HOME of its own, next to the pool files: every VM
+# under one COLIMA_HOME shares one Lima user-v2 network (see vm_is_ours).
+# Setting COLIMA_HOME overrides it, but the install refuses a home that holds
+# other profiles. Colima keeps every VM disk here; export it so the guard,
+# colima and the LaunchAgent agree.
+DEFAULT_COLIMA_HOME="$HOME/.local/share/ocean/colima"
+export COLIMA_HOME="${COLIMA_HOME:-$DEFAULT_COLIMA_HOME}"
 POOL_DIR="$HOME/.local/share/ocean/browser-pool"
 # pool_service.py imports gateway.py from its own directory; both are copied
 # out of the checkout and promoted or restored together.
@@ -188,6 +193,17 @@ vm_is_ours() {
   [[ "$guest" == "$CONTEXT" && "$engine" == "$CONTEXT" ]]
 }
 
+# Directories in COLIMA_HOME (or its _lima) that belong to any other profile.
+foreign_profiles() {
+  local entry name
+  for entry in "$COLIMA_HOME"/* "$COLIMA_HOME"/_lima/*; do
+    [[ -d "$entry" ]] || continue
+    name="${entry##*/}"
+    case "$name" in _*|"$PROFILE"|"$CONTEXT") continue ;; esac
+    printf '%s\n' "$name"
+  done
+}
+
 if [[ "$UNINSTALL" == 1 ]]; then
   unload_if_loaded
   rm -f "$PLIST_DST"
@@ -218,6 +234,11 @@ if [[ "$UNINSTALL" == 1 ]]; then
     # A backup kept after unproven recovery holds the token too.
     rm -f "$(dirname "$PLIST_DST")"/.ocean-browser-pool.backup.*
     echo "Deleted the pool files and token."
+    # The default COLIMA_HOME exists only for this VM; an override is left in place.
+    if [[ "$COLIMA_HOME" == "$DEFAULT_COLIMA_HOME" && -d "$COLIMA_HOME" && -z "$(foreign_profiles)" ]]; then
+      rm -rf "$COLIMA_HOME"
+      echo "Deleted $COLIMA_HOME."
+    fi
   fi
   exit 0
 fi
@@ -237,6 +258,8 @@ for path in "$COLIMA_HOME" "$COLIMA_HOME/$PROFILE" "$COLIMA_HOME/_lima" \
     /volumes/*) fail "$path resolves to $resolved, under /Volumes; the browser pool must stay on the internal disk." ;;
   esac
 done
+FOREIGN="$(foreign_profiles | tr '\n' ' ')"
+[[ -z "$FOREIGN" ]] || fail "COLIMA_HOME $COLIMA_HOME also holds other Colima profiles (${FOREIGN% }); VMs there share one network with the pool VM. Unset COLIMA_HOME to use $DEFAULT_COLIMA_HOME, or point it at a directory of its own."
 
 # Listen on the tailnet address unless --bind says otherwise. Every-interface
 # binding is never chosen implicitly.

@@ -273,6 +273,8 @@ class BrowserPoolInstaller(unittest.TestCase):
         self.service = self.pool / "pool_service.py"
         self.gateway = self.pool / "gateway.py"
         self.token_file = self.home / ".config/ocean-rs/browser-pool.env"
+        # The installer's default COLIMA_HOME: one of its own, next to the pool files.
+        self.colima = self.home / ".local/share/ocean/colima"
 
     def configure(self, **values):
         state = self.state()
@@ -332,7 +334,8 @@ class BrowserPoolInstaller(unittest.TestCase):
             if "--mount" in call:
                 self.assertEqual(call[call.index("--mount") + 1], "none")
         self.assertIn("up to 60 GiB of host disk (40 GiB data + 20 GiB root)", result.stdout)
-        self.assertEqual(self.state()["df_path"], str(self.home))
+        # Measured on the nearest existing parent of the (not yet created) COLIMA_HOME.
+        self.assertEqual(self.state()["df_path"], str(self.home / ".local/share/ocean"))
         self.assertEqual(self.calls("docker"), [["--context", "colima-ocean-browsers", "info", "--format", "{{.Name}}"],
                                                 ["--context", "colima-ocean-browsers", "build",
                                                  "--tag", "ocean-browser:latest",
@@ -344,7 +347,7 @@ class BrowserPoolInstaller(unittest.TestCase):
             "--host", TAILNET, "--port", "8765", "--advertise-host", TAILNET,
             "--docker", "docker --context colima-ocean-browsers",
             "--image", "ocean-browser:latest", "--seed-root", str(self.pool / "seeds"),
-            "--gateway-host", TAILNET, "--gateway-port", "8766", "--min-free-gb", "5",
+            "--gateway-host", TAILNET, "--gateway-port", "8768", "--min-free-gb", "5",
             "--egress-fix-command",
             "colima ssh --profile ocean-browsers -- sudo /usr/local/sbin/ocean-pool-egress apply"])
         # pool_service.py shlex-splits --docker; it must stay one argv string.
@@ -358,7 +361,7 @@ class BrowserPoolInstaller(unittest.TestCase):
             self.assertEqual(plist[key], str(self.home / "Library/Logs/ocean-browser-pool" / filename))
         self.assertEqual(self.service.read_text(), "# fixture service v1\n")
         self.assertEqual(self.gateway.read_text(), "# fixture gateway v1\n")
-        self.assertIn(f"session gateway listens on {TAILNET}:8766", result.stdout)
+        self.assertIn(f"session gateway listens on {TAILNET}:8768", result.stdout)
         for path in (self.plist, self.token_file, self.service, self.gateway):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600, path)
         self.assertEqual(stat.S_IMODE((self.pool / "seeds").stat().st_mode), 0o700)
@@ -373,7 +376,7 @@ class BrowserPoolInstaller(unittest.TestCase):
         self.assertEqual(self.token_file.read_text(), f"OCEAN_BROWSER_POOL_TOKEN={token}\n")
         self.assertEqual(self.rendered()["EnvironmentVariables"], {
             "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-            "COLIMA_HOME": str(self.home / ".colima"),
+            "COLIMA_HOME": str(self.colima),
             "OCEAN_BROWSER_POOL_TOKEN": token})
         self.assertNotIn(token, " ".join(self.rendered()["ProgramArguments"]))
         self.assertNotIn(token, result.stdout + result.stderr)
@@ -445,7 +448,7 @@ class BrowserPoolInstaller(unittest.TestCase):
 
     def test_free_space_preflight_credits_root_and_data_disks_an_existing_vm_holds(self):
         # Real Colima 0.10 layout: the data disk lives apart from the instance dir.
-        lima = self.home / ".colima/_lima"
+        lima = self.colima / "_lima"
         (lima / "colima-ocean-browsers").mkdir(parents=True)
         (lima / "_disks/colima-ocean-browsers").mkdir(parents=True)
         (lima / "_disks/colima-ocean-browsers/datadisk").touch()
@@ -462,8 +465,41 @@ class BrowserPoolInstaller(unittest.TestCase):
 
     def test_internal_colima_home_override_is_accepted(self):
         colima_home = self.root / "colima-internal"
-        self.run_script(env=dict(self.env, COLIMA_HOME=str(colima_home)))
+        env = dict(self.env, COLIMA_HOME=str(colima_home))
+        self.run_script(env=env)
         self.assertEqual(self.calls("colima", "start"), [VM_START])
+        self.assertTrue((colima_home / "ocean-browsers/colima.yaml").exists())
+        self.assertEqual(self.rendered()["EnvironmentVariables"]["COLIMA_HOME"], str(colima_home))
+        self.assertFalse(self.colima.exists())
+        # --purge with an override deletes the VM but leaves the operator's directory.
+        self.run_script("--uninstall", "--purge", env=env)
+        self.assertTrue(colima_home.is_dir())
+
+    def test_default_colima_home_is_the_pool_s_own(self):
+        result = self.run_script()
+        self.assertTrue((self.colima / "ocean-browsers/colima.yaml").exists())
+        self.assertEqual(self.rendered()["EnvironmentVariables"]["COLIMA_HOME"], str(self.colima))
+        self.assertIn(f"under {self.colima}", result.stdout)
+
+    def test_colima_home_with_other_profiles_is_refused(self):
+        shared = self.root / "shared-colima"
+        for other in ("ci/colima.yaml", "_lima/colima-ci2/lima.yaml", "default/MOVED.txt"):
+            with self.subTest(other=other):
+                shutil.rmtree(shared, ignore_errors=True)
+                (shared / other).parent.mkdir(parents=True)
+                (shared / other).touch()
+                (shared / "_lima/_disks").mkdir(parents=True, exist_ok=True)  # Colima's own dirs are fine
+                result = self.run_script(ok=False, env=dict(self.env, COLIMA_HOME=str(shared)))
+                self.assertIn("also holds other Colima profiles", result.stderr)
+                self.assertIn(Path(other).parts[-2], result.stderr)
+        # The default home is guarded the same way.
+        (self.colima / "ci").mkdir(parents=True)
+        self.assertIn("(ci)", self.run_script(ok=False).stderr)
+        self.assertEqual(self.calls("colima"), [])
+        self.assertFalse(self.token_file.exists())
+        # Purge never deletes a home that holds another profile.
+        self.run_script("--uninstall", "--purge")
+        self.assertTrue((self.colima / "ci").is_dir())
 
     def test_bind_guard(self):
         for state, message in (({"tailscale_status": 1}, "pass --bind"),
@@ -580,7 +616,7 @@ class BrowserPoolInstaller(unittest.TestCase):
     def test_foreign_listener_on_either_port_restores_previous_supervision(self):
         self.run_script()
         previous = self.plist.read_bytes()
-        for port in ("8765", "8766"):
+        for port in ("8765", "8768"):
             with self.subTest(port=port):
                 self.configure(foreign_ports=[port])
                 result = self.run_script(ok=False)
@@ -592,7 +628,7 @@ class BrowserPoolInstaller(unittest.TestCase):
 
     def provision_block(self):
         """The one provision entry's script, read back the way YAML would, in either style."""
-        lines = (self.home / ".colima/ocean-browsers/colima.yaml").read_text().splitlines()
+        lines = (self.colima / "ocean-browsers/colima.yaml").read_text().splitlines()
         self.assertEqual([l for l in lines if l.startswith("provision:")], ["provision:"])
         start = lines.index("provision:") + 1
         stop = next(i for i in range(start, len(lines)) if lines[i] and not lines[i][0].isspace())
@@ -614,7 +650,7 @@ class BrowserPoolInstaller(unittest.TestCase):
         self.assertEqual(body[1], f"sudo chmod 0755 {EGRESS_BIN}\nsudo {EGRESS_BIN} apply")
         self.assertIn(["ssh", "--profile", "ocean-browsers", "--", "sudo", EGRESS_BIN, "check"],
                       self.calls("colima", "ssh"))
-        yaml = (self.home / ".colima/ocean-browsers/colima.yaml").read_text()
+        yaml = (self.colima / "ocean-browsers/colima.yaml").read_text()
         self.assertNotIn("provision: null", yaml)
         self.assertTrue(yaml.startswith("# Number of CPUs"))
         self.assertIn("sshConfig: true", yaml)
@@ -629,9 +665,9 @@ class BrowserPoolInstaller(unittest.TestCase):
 
     def test_egress_provision_reruns_converge_without_duplicates(self):
         self.run_script()
-        first = (self.home / ".colima/ocean-browsers/colima.yaml").read_bytes()
+        first = (self.colima / "ocean-browsers/colima.yaml").read_bytes()
         self.run_script()
-        self.assertEqual((self.home / ".colima/ocean-browsers/colima.yaml").read_bytes(), first)
+        self.assertEqual((self.colima / "ocean-browsers/colima.yaml").read_bytes(), first)
         self.assertEqual(len(self.state()["provision_runs"]), 2)
 
     def test_rerun_after_colima_rewrote_the_config_recognises_its_own_entry(self):
@@ -641,7 +677,7 @@ class BrowserPoolInstaller(unittest.TestCase):
         self.configure(vm=dict(self.state()["vm"], status="Stopped"))
         self.run_script()
         self.assertEqual(self.state()["colima_rewrites"], 1)
-        rewritten = (self.home / ".colima/ocean-browsers/colima.yaml").read_text()
+        rewritten = (self.colima / "ocean-browsers/colima.yaml").read_text()
         self.assertIn("      script: |-", rewritten)  # Colima's style, left as Colima saved it
         self.assertEqual(self.provision_block(), script)
         self.configure(vm=dict(self.state()["vm"], status="Stopped"))
@@ -664,7 +700,7 @@ class BrowserPoolInstaller(unittest.TestCase):
         for entries in (foreign, ours_too):
             with self.subTest(entries=entries):
                 custom = COLIMA_YAML.replace("provision: null", "provision:\n" + entries)
-                config = self.home / ".colima/ocean-browsers/colima.yaml"
+                config = self.colima / "ocean-browsers/colima.yaml"
                 config.parent.mkdir(parents=True, exist_ok=True)
                 config.write_text(custom)
                 self.configure(vm=None)
@@ -704,7 +740,7 @@ class BrowserPoolInstaller(unittest.TestCase):
 
     def test_running_vm_that_mounts_host_directories_is_restarted_without_mounts(self):
         self.run_script()
-        lima_yaml = self.home / ".colima/_lima/colima-ocean-browsers/lima.yaml"
+        lima_yaml = self.colima / "_lima/colima-ocean-browsers/lima.yaml"
         lima_yaml.write_text('mounts:\n    - location: "~"\n      writable: true\n')
         self.run_script()
         self.assertEqual([c[0] for c in self.calls("colima") if c[0] in ("stop", "start")],
@@ -752,7 +788,7 @@ class BrowserPoolInstaller(unittest.TestCase):
 
     def test_uninstall_purge_deletes_vm_pool_files_and_token(self):
         self.run_script()
-        self.assertTrue((self.home / ".colima/ocean-browsers/colima.yaml").exists())
+        self.assertTrue((self.colima / "ocean-browsers/colima.yaml").exists())
         kept = self.plist.parent / ".ocean-browser-pool.backup.KEPT01"
         kept.write_text("token-bearing backup")
         self.run_script("--uninstall", "--purge")
@@ -761,12 +797,14 @@ class BrowserPoolInstaller(unittest.TestCase):
                          [["delete", "--force", "--data", "--profile", "ocean-browsers"]])
         for path in (self.plist, self.pool, self.token_file):
             self.assertFalse(path.exists(), path)
-        self.assertFalse((self.home / ".colima/_lima/_disks/colima-ocean-browsers").exists())
+        self.assertFalse((self.colima / "_lima/_disks/colima-ocean-browsers").exists())
+        # The default COLIMA_HOME existed only for this VM.
+        self.assertFalse(self.colima.exists())
 
     def test_uninstall_purge_removes_a_data_disk_colima_delete_left_behind(self):
         # Seen live: after a first start that never finished, `colima delete --data`
         # removed the VM but left its 40 GiB data disk.
-        disk = self.home / ".colima/_lima/_disks/colima-ocean-browsers"
+        disk = self.colima / "_lima/_disks/colima-ocean-browsers"
         disk.mkdir(parents=True)
         (disk / "datadisk").touch()
         self.run_script("--uninstall", "--purge")
