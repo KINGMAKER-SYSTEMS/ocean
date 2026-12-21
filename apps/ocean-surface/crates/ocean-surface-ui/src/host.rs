@@ -817,8 +817,9 @@ pub struct OwnerMutationReply {
     pub body: String,
 }
 
-/// Send one of the three Room owner mutations (`kind`: `rename_owner`,
-/// `run_permission`, `agent_settings`) through the native shell, which reads
+/// Send one of the owner mutations (`kind`: `rename_owner`,
+/// `run_permission`, `agent_settings`, `browser_takeover`,
+/// `browser_hand_back`) through the native shell, which reads
 /// the daemon's operator key on the Rust side and attaches it (operator
 /// decision 2026-10-08). The page never sees the key and never picks the
 /// method, path or headers. `None` off Tauri; `Some(Err)` when the shell

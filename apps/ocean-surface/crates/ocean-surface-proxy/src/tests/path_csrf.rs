@@ -498,13 +498,13 @@ async fn the_upstream_only_ever_receives_the_path_the_proxy_approved() {
             "POST",
             "/v1/browser/boxes/s%2F1/takeover",
             "/v1/browser/boxes/s%2F1/takeover",
-            false,
+            true,
         ),
         (
             "DELETE",
             "/v1/browser/boxes/s%3F1/takeover",
             "/v1/browser/boxes/s%3F1/takeover",
-            false,
+            true,
         ),
         (
             "POST",
@@ -568,6 +568,39 @@ async fn the_upstream_only_ever_receives_the_path_the_proxy_approved() {
         }
     }
     proxy.abort();
+    upstream.abort();
+}
+
+/// Takeover is operator authority: with login on it carries the key (proved
+/// in the case table above) or fails closed before forwarding; with login off
+/// it is forwarded keyless and the daemon keeps refusing. The box list never
+/// carries the key.
+#[tokio::test]
+async fn takeover_carries_the_operator_key_only_when_it_can_and_fails_closed() {
+    let (daemon_url, log, upstream) = spawn_recorder().await;
+    let credential_dir = tempfile::tempdir().expect("credential tempdir");
+    let missing = credential_dir.path().join("absent.key");
+    let (app, _dist) = app_for(state_at(&daemon_url, true, missing));
+    for method in ["POST", "DELETE"] {
+        let (status, body) = send(&app, signed_in(method, "/v1/browser/boxes/s1/takeover")).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{method}");
+        assert_eq!(body, "operator credential unavailable");
+    }
+    assert!(seen(&log).is_empty(), "{:?}", seen(&log));
+
+    let key_path = write_operator_key(credential_dir.path());
+    let (app, _dist) = app_for(state_at(&daemon_url, false, key_path));
+    for (method, uri) in [
+        ("POST", "/v1/browser/boxes/s1/takeover"),
+        ("DELETE", "/v1/browser/boxes/s1/takeover"),
+        ("GET", "/v1/browser/boxes"),
+    ] {
+        let (status, _) = send(&app, bare(method, uri)).await;
+        assert_eq!(status, StatusCode::OK, "{method} {uri}");
+    }
+    let log_now = seen(&log);
+    assert_eq!(log_now.len(), 3);
+    assert!(log_now.iter().all(|s| s.operator.is_none()), "{log_now:?}");
     upstream.abort();
 }
 

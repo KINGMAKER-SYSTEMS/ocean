@@ -7,12 +7,23 @@
 //! (`DELETE .../takeover`) swaps it back. The daemon owns control state: a
 //! failed call leaves the view exactly as it was and shows the error.
 //!
+//! Both calls need the daemon's operator authority and go the way every other
+//! owner mutation goes: the native shell attaches the key on Tauri, the web
+//! proxy attaches it for its logged-in session. While this view holds a box it
+//! re-POSTs takeover every 45s; the daemon releases a box 120s after the last
+//! POST, so a sleeping laptop or a dead tab never leaves an agent paused.
+//! Leaving the focused box, closing the view or unmounting it sends DELETE at
+//! once, best effort. A failed heartbeat shows the error and drops back to the
+//! view-only frame.
+//!
 //! The list is polled while the view is mounted; the daemon pushes no box
 //! events. Both noVNC URLs carry their secret in the fragment, so they are
 //! never logged.
 
 use gloo_net::http::{Request, RequestBuilder};
 use gloo_timers::future::TimeoutFuture;
+use std::sync::{Arc, Mutex};
+
 use leptos::prelude::*;
 use serde::Deserialize;
 use wasm_bindgen::{closure::Closure, JsCast};
@@ -22,6 +33,10 @@ use crate::daemon::{encode_path_segment, Daemon};
 
 const BOXES_PATH: &str = "/v1/browser/boxes";
 const POLL_MS: u32 = 4_000;
+/// Re-POST takeover this often while holding a box (daemon expiry is 120s).
+const HEARTBEAT_MS: f64 = 45_000.0;
+/// How often the heartbeat loop checks whether one is due.
+const HEARTBEAT_TICK_MS: u32 = 5_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct BrowserBox {
@@ -67,10 +82,10 @@ pub(crate) fn frame_src(url: &str) -> Option<String> {
         .then(|| url.to_string())
 }
 
-/// Grid tiles always watch. Only the focused box under operator control gets
-/// the interactive URL.
-pub(crate) fn frame_for(b: &BrowserBox, focused: bool) -> Option<String> {
-    if focused && b.operator_control {
+/// Grid tiles always watch. Only a box this view holds gets the interactive
+/// URL.
+pub(crate) fn frame_for(b: &BrowserBox, interactive: bool) -> Option<String> {
+    if interactive && b.operator_control {
         frame_src(&b.vnc_url)
     } else {
         frame_src(&b.vnc_view_url)
@@ -115,9 +130,14 @@ pub(crate) struct ComputersState {
     pub pending: Option<String>,
     pub list_error: Option<String>,
     pub control_error: Option<String>,
-    /// Bumped whenever a control call starts or ends, so a list read that
-    /// began before it cannot undo the daemon's newer answer.
+    /// The box this view took over and must keep alive or hand back.
+    pub held: Option<String>,
+    /// Bumped whenever a control call starts or ends, so a list read or
+    /// heartbeat that began before it cannot undo the daemon's newer answer.
     control_seq: u64,
+    /// Start time (ms) of the last takeover POST for `held`.
+    heartbeat_at: f64,
+    heartbeat_inflight: bool,
 }
 
 impl ComputersState {
@@ -142,14 +162,88 @@ impl ComputersState {
                     self.focused = None;
                     self.control_error = None;
                 }
+                // The daemon released (or dropped) a box this view held.
+                if self.held.as_ref().is_some_and(|id| {
+                    !self
+                        .boxes
+                        .iter()
+                        .any(|b| &b.session_id == id && b.operator_control)
+                }) {
+                    self.held = None;
+                }
             }
             Err(error) => self.list_error = Some(error),
         }
     }
 
-    pub fn focus(&mut self, session_id: Option<String>) {
+    /// Move focus. Returns the box to hand back when focus leaves the one
+    /// this view holds.
+    pub fn focus(&mut self, session_id: Option<String>) -> Option<String> {
+        let release = if self.held.is_some() && self.held != session_id {
+            self.release_on_close()
+        } else {
+            None
+        };
         self.focused = session_id;
         self.control_error = None;
+        release
+    }
+
+    /// Give up the held box (close or unmount); the caller sends DELETE.
+    pub fn release_on_close(&mut self) -> Option<String> {
+        let held = self.held.take()?;
+        self.control_seq = self.control_seq.wrapping_add(1);
+        self.heartbeat_inflight = false;
+        Some(held)
+    }
+
+    /// The focused box's frame: interactive only while this view holds it.
+    pub fn focused_frame(&self) -> Option<String> {
+        let b = self.focused_box()?;
+        frame_for(b, self.held.as_ref() == Some(&b.session_id))
+    }
+
+    pub fn holds_focused(&self) -> bool {
+        self.held.is_some() && self.held == self.focused
+    }
+
+    /// The held box when its takeover is due to be re-POSTed at `now` (ms).
+    pub fn heartbeat_due(&self, now: f64) -> Option<String> {
+        if self.pending.is_some() || self.heartbeat_inflight {
+            return None;
+        }
+        let held = self.held.as_ref()?;
+        (now - self.heartbeat_at >= HEARTBEAT_MS).then(|| held.clone())
+    }
+
+    pub fn heartbeat_started(&mut self, now: f64) -> u64 {
+        self.heartbeat_inflight = true;
+        self.heartbeat_at = now;
+        self.control_seq
+    }
+
+    /// A failed or refused heartbeat drops back to the view-only frame and
+    /// says why. Answers overtaken by a newer control call are ignored.
+    pub fn heartbeat_finished(
+        &mut self,
+        ticket: u64,
+        session_id: &str,
+        result: Result<ControlReply, String>,
+    ) {
+        if ticket != self.control_seq {
+            return;
+        }
+        self.heartbeat_inflight = false;
+        if self.held.as_deref() != Some(session_id) {
+            return;
+        }
+        let error = match result {
+            Ok(reply) if reply.session_id == session_id && reply.operator_control => return,
+            Ok(_) => "Control ended".to_string(),
+            Err(error) => error,
+        };
+        self.held = None;
+        self.control_error = Some(error);
     }
 
     pub fn focused_box(&self) -> Option<&BrowserBox> {
@@ -168,13 +262,25 @@ impl ComputersState {
         true
     }
 
-    pub fn control_finished(&mut self, session_id: &str, result: Result<ControlReply, String>) {
+    pub fn control_finished(
+        &mut self,
+        session_id: &str,
+        result: Result<ControlReply, String>,
+        now: f64,
+    ) {
         self.pending = None;
         self.control_seq = self.control_seq.wrapping_add(1);
+        self.heartbeat_inflight = false;
         match result {
             Ok(reply) if reply.session_id == session_id => {
                 if let Some(b) = self.boxes.iter_mut().find(|b| b.session_id == session_id) {
                     b.operator_control = reply.operator_control;
+                }
+                if reply.operator_control {
+                    self.held = Some(session_id.to_string());
+                    self.heartbeat_at = now;
+                } else if self.held.as_deref() == Some(session_id) {
+                    self.held = None;
                 }
             }
             Ok(_) => self.control_error = Some("Daemon answered for another computer".into()),
@@ -201,15 +307,40 @@ async fn fetch_boxes(base: &str) -> Result<Vec<BrowserBox>, String> {
     parse_boxes(&read_reply(Request::get(&boxes_url(base))).await?)
 }
 
+/// Take over (POST) or hand back (DELETE) with operator authority: through
+/// the native shell on Tauri, else to `base`, where the web proxy attaches
+/// the key for its logged-in session (a direct daemon refuses).
 async fn set_control(base: &str, session_id: &str, take: bool) -> Result<ControlReply, String> {
-    let url = takeover_url(base, session_id);
-    let request = if take {
-        Request::post(&url)
+    let kind = if take {
+        "browser_takeover"
     } else {
-        Request::delete(&url)
+        "browser_hand_back"
     };
-    let body = read_reply(request).await?;
+    let body = match crate::host::room_owner_mutation(kind, None, Some(session_id), "").await {
+        Some(Ok(reply)) if (200..300).contains(&reply.status) => reply.body,
+        Some(Ok(reply)) => return Err(reply_error(reply.status, &reply.body)),
+        Some(Err(code)) => return Err(code),
+        None => {
+            let url = takeover_url(base, session_id);
+            read_reply(if take {
+                Request::post(&url)
+            } else {
+                Request::delete(&url)
+            })
+            .await?
+        }
+    };
     serde_json::from_str(&body).map_err(|_| "Unreadable takeover reply".to_string())
+}
+
+/// Best-effort hand back when leaving, closing or unmounting.
+fn release(base: RwSignal<String>, session_id: String) {
+    let Some(url) = base.try_get_untracked() else {
+        return;
+    };
+    spawn_local(async move {
+        let _ = set_control(&url, &session_id, false).await;
+    });
 }
 
 #[component]
@@ -233,6 +364,50 @@ pub fn Computers(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
         }
     });
 
+    // Heartbeat: keep a held box alive; ends with `state`.
+    spawn_local(async move {
+        loop {
+            TimeoutFuture::new(HEARTBEAT_TICK_MS).await;
+            let now = js_sys::Date::now();
+            let Some(due) = state.try_with_untracked(|s| s.heartbeat_due(now)) else {
+                break;
+            };
+            let Some(id) = due else { continue };
+            let Some(ticket) = state.try_update(|s| s.heartbeat_started(now)) else {
+                break;
+            };
+            let url = base.get_untracked();
+            spawn_local(async move {
+                let result = set_control(&url, &id, true).await;
+                let _ = state.try_update(|s| s.heartbeat_finished(ticket, &id, result));
+            });
+        }
+    });
+
+    // Unmount hands back whatever this view still holds. The mirror outlives
+    // `state`, which may already be disposed when cleanup runs.
+    let held_mirror = Arc::new(Mutex::new(None::<String>));
+    Effect::new({
+        let held_mirror = Arc::clone(&held_mirror);
+        move |_| {
+            let held = state.with(|s| s.held.clone());
+            if let Ok(mut slot) = held_mirror.lock() {
+                *slot = held;
+            }
+        }
+    });
+    on_cleanup(move || {
+        if let Some(id) = held_mirror.lock().ok().and_then(|mut slot| slot.take()) {
+            release(base, id);
+        }
+    });
+
+    let set_focus = move |next: Option<String>| {
+        if let Some(id) = state.try_update(|s| s.focus(next)).flatten() {
+            release(base, id);
+        }
+    };
+
     let title_of = move |id: &str| -> String {
         sessions
             .with(|list| {
@@ -253,16 +428,17 @@ pub fn Computers(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
         let url = base.get_untracked();
         spawn_local(async move {
             let result = set_control(&url, &id, take).await;
-            let _ = state.try_update(|s| s.control_finished(&id, result));
+            let now = js_sys::Date::now();
+            let _ = state.try_update(|s| s.control_finished(&id, result, now));
         });
     };
 
     let focused_id =
         Memo::new(move |_| state.with(|s| s.focused_box().map(|b| b.session_id.clone())));
-    let focused_src =
-        Memo::new(move |_| state.with(|s| s.focused_box().and_then(|b| frame_for(b, true))));
+    let focused_src = Memo::new(move |_| state.with(ComputersState::focused_frame));
     let focused_control =
         Memo::new(move |_| state.with(|s| s.focused_box().is_some_and(|b| b.operator_control)));
+    let holding = Memo::new(move |_| state.with(ComputersState::holds_focused));
     let busy = Memo::new(move |_| state.with(|s| s.pending.is_some()));
 
     // Escape on a focused computer returns to the grid. The listener sits on
@@ -276,7 +452,7 @@ pub fn Computers(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                 && state.try_with_untracked(|s| s.focused.is_some()) == Some(true)
             {
                 e.prevent_default();
-                state.update(|s| s.focus(None));
+                set_focus(None);
             }
         });
     let doc = document();
@@ -301,7 +477,7 @@ pub fn Computers(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                         class="ocean-computers__icon-button"
                         type="button"
                         aria-label="all computers"
-                        on:click=move |_| state.update(|s| s.focus(None))
+                        on:click=move |_| set_focus(None)
                     >"←"</button>
                 </Show>
                 <strong class="ocean-computers__title">
@@ -316,9 +492,9 @@ pub fn Computers(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                             class="ocean-computers__control"
                             type="button"
                             disabled=move || busy.get()
-                            on:click=move |_| control(!focused_control.get_untracked())
+                            on:click=move |_| control(!holding.get_untracked())
                         >
-                            {move || if focused_control.get() { "Hand back" } else { "Take over" }}
+                            {move || if holding.get() { "Hand back" } else { "Take over" }}
                         </button>
                     </Show>
                     <button
@@ -366,7 +542,7 @@ pub fn Computers(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                                         <button
                                             class="ocean-computers__open"
                                             type="button"
-                                            on:click=move |_| state.update(|s| s.focus(Some(id_for_click.clone())))
+                                            on:click=move |_| set_focus(Some(id_for_click.clone()))
                                         >
                                             <span class="ocean-computers__name">{move || title_of(&id)}</span>
                                             <span class="ocean-computers__status" class:is-operator=operator>
@@ -433,7 +609,7 @@ mod tests {
     }
 
     #[test]
-    fn only_http_frames_render_and_only_a_focused_controlled_box_is_interactive() {
+    fn only_http_frames_render_and_only_a_held_controlled_box_is_interactive() {
         assert_eq!(frame_src(" https://h/x#k "), Some("https://h/x#k".into()));
         assert_eq!(frame_src("HTTP://h/x"), Some("HTTP://h/x".into()));
         for bad in [
@@ -461,70 +637,193 @@ mod tests {
         assert_eq!(boxes_url(""), "/v1/browser/boxes");
     }
 
-    #[test]
-    fn take_over_then_hand_back_follows_the_daemon_answers() {
+    fn answer(id: &str, control: bool) -> Result<ControlReply, String> {
+        Ok(ControlReply {
+            session_id: id.into(),
+            operator_control: control,
+        })
+    }
+
+    /// Two boxes listed, `s1` focused.
+    fn focused_on_s1() -> ComputersState {
         let mut state = ComputersState::default();
         state.listed(0, Ok(vec![boxed("s1", false), boxed("s2", false)]));
-        state.focus(Some("s1".into()));
+        assert_eq!(state.focus(Some("s1".into())), None);
+        state
+    }
+
+    /// `s1` taken over at `now`.
+    fn holding_s1(now: f64) -> ComputersState {
+        let mut state = focused_on_s1();
+        assert!(state.begin_control("s1"));
+        state.control_finished("s1", answer("s1", true), now);
+        state
+    }
+
+    #[test]
+    fn take_over_then_hand_back_follows_the_daemon_answers() {
+        let mut state = focused_on_s1();
+        assert_eq!(
+            state.focused_frame(),
+            frame_src(&state.boxes[0].vnc_view_url)
+        );
 
         assert!(state.begin_control("s1"));
         assert!(!state.begin_control("s1"), "one call at a time");
-        state.control_finished(
-            "s1",
-            Ok(ControlReply {
-                session_id: "s1".into(),
-                operator_control: true,
-            }),
-        );
-        let focused = state.focused_box().unwrap();
-        assert!(focused.operator_control);
-        assert_eq!(frame_for(focused, true), frame_src(&focused.vnc_url));
+        state.control_finished("s1", answer("s1", true), 1_000.0);
+        assert!(state.focused_box().unwrap().operator_control);
+        assert!(state.holds_focused());
+        assert_eq!(state.focused_frame(), frame_src(&state.boxes[0].vnc_url));
         assert!(!state.boxes[1].operator_control);
 
         assert!(state.begin_control("s1"));
-        state.control_finished(
-            "s1",
-            Ok(ControlReply {
-                session_id: "s1".into(),
-                operator_control: false,
-            }),
+        state.control_finished("s1", answer("s1", false), 2_000.0);
+        assert!(!state.focused_box().unwrap().operator_control);
+        assert!(!state.holds_focused());
+        assert_eq!(state.held, None);
+        assert_eq!(
+            state.focused_frame(),
+            frame_src(&state.boxes[0].vnc_view_url)
         );
-        let focused = state.focused_box().unwrap();
-        assert!(!focused.operator_control);
-        assert_eq!(frame_for(focused, true), frame_src(&focused.vnc_view_url));
         assert_eq!(state.pending, None);
         assert_eq!(state.control_error, None);
     }
 
     #[test]
-    fn a_failed_call_keeps_the_prior_view_and_shows_the_error() {
+    fn a_box_controlled_elsewhere_is_watched_not_driven() {
         let mut state = ComputersState::default();
-        state.listed(0, Ok(vec![boxed("s1", false)]));
+        state.listed(0, Ok(vec![boxed("s1", true)]));
         state.focus(Some("s1".into()));
+        assert!(!state.holds_focused());
+        assert_eq!(
+            state.focused_frame(),
+            frame_src(&state.boxes[0].vnc_view_url)
+        );
+        assert_eq!(state.heartbeat_due(1e12), None);
+        assert_eq!(state.focus(None), None, "nothing of ours to hand back");
+    }
+
+    #[test]
+    fn a_failed_call_keeps_the_prior_view_and_shows_the_error() {
+        let mut state = focused_on_s1();
         let before = state.boxes.clone();
 
         assert!(state.begin_control("s1"));
-        state.control_finished("s1", Err(reply_error(409, r#"{"error":"box expired"}"#)));
+        state.control_finished(
+            "s1",
+            Err(reply_error(409, r#"{"error":"box expired"}"#)),
+            0.0,
+        );
         assert_eq!(state.boxes, before);
         assert_eq!(state.focused.as_deref(), Some("s1"));
+        assert_eq!(state.held, None);
         assert_eq!(state.control_error.as_deref(), Some("box expired"));
         assert_eq!(state.pending, None);
 
         // A reply naming another computer changes nothing either.
         assert!(state.begin_control("s1"));
-        state.control_finished(
-            "s1",
-            Ok(ControlReply {
-                session_id: "s9".into(),
-                operator_control: true,
-            }),
-        );
+        state.control_finished("s1", answer("s9", true), 0.0);
         assert_eq!(state.boxes, before);
+        assert_eq!(state.held, None);
         assert!(state.control_error.is_some());
+
+        // A failed hand back keeps control and the interactive frame.
+        let mut state = holding_s1(0.0);
+        assert!(state.begin_control("s1"));
+        state.control_finished("s1", Err("daemon unreachable".into()), 1.0);
+        assert!(state.holds_focused());
+        assert_eq!(state.focused_frame(), frame_src(&state.boxes[0].vnc_url));
+        assert_eq!(state.control_error.as_deref(), Some("daemon unreachable"));
 
         // Moving focus clears a stale error.
         state.focus(None);
         assert_eq!(state.control_error, None);
+    }
+
+    #[test]
+    fn heartbeat_runs_every_45s_while_held_and_stops_on_hand_back() {
+        let mut state = holding_s1(10_000.0);
+        assert_eq!(state.heartbeat_due(10_000.0 + 44_999.0), None);
+        assert_eq!(state.heartbeat_due(55_000.0).as_deref(), Some("s1"));
+
+        let ticket = state.heartbeat_started(55_000.0);
+        assert_eq!(
+            state.heartbeat_due(200_000.0),
+            None,
+            "one in flight at a time"
+        );
+        state.heartbeat_finished(ticket, "s1", answer("s1", true));
+        assert!(state.holds_focused());
+        assert_eq!(state.control_error, None);
+        assert_eq!(state.heartbeat_due(99_999.0), None);
+        assert_eq!(state.heartbeat_due(100_000.0).as_deref(), Some("s1"));
+
+        // No heartbeat while a take over / hand back call is in flight.
+        assert!(state.begin_control("s1"));
+        assert_eq!(state.heartbeat_due(1e12), None);
+        state.control_finished("s1", answer("s1", false), 100_000.0);
+        assert_eq!(state.heartbeat_due(1e12), None, "stopped after hand back");
+    }
+
+    #[test]
+    fn a_heartbeat_overtaken_by_hand_back_cannot_retake_control() {
+        let mut state = holding_s1(0.0);
+        let ticket = state.heartbeat_started(45_000.0);
+        assert!(state.begin_control("s1"));
+        state.control_finished("s1", answer("s1", false), 45_100.0);
+        state.heartbeat_finished(ticket, "s1", answer("s1", true));
+        assert_eq!(state.held, None);
+        assert_eq!(state.heartbeat_due(1e12), None);
+    }
+
+    #[test]
+    fn a_failed_heartbeat_shows_the_error_and_falls_back_to_the_view_frame() {
+        let mut state = holding_s1(0.0);
+        let ticket = state.heartbeat_started(45_000.0);
+        state.heartbeat_finished(ticket, "s1", Err("operator credential unavailable".into()));
+        assert_eq!(state.held, None);
+        assert!(!state.holds_focused());
+        assert_eq!(
+            state.focused_frame(),
+            frame_src(&state.boxes[0].vnc_view_url)
+        );
+        assert_eq!(
+            state.control_error.as_deref(),
+            Some("operator credential unavailable")
+        );
+        assert_eq!(state.heartbeat_due(1e12), None);
+
+        // The daemon refusing to extend counts as lost control too.
+        let mut state = holding_s1(0.0);
+        let ticket = state.heartbeat_started(45_000.0);
+        state.heartbeat_finished(ticket, "s1", answer("s1", false));
+        assert_eq!(state.held, None);
+        assert!(state.control_error.is_some());
+    }
+
+    #[test]
+    fn leaving_or_unmounting_hands_back_the_held_box_once() {
+        // Back to the grid.
+        let mut state = holding_s1(0.0);
+        assert_eq!(state.focus(None).as_deref(), Some("s1"));
+        assert_eq!(state.held, None);
+        assert_eq!(state.heartbeat_due(1e12), None);
+        assert_eq!(state.release_on_close(), None, "already handed back");
+
+        // Straight to another box.
+        let mut state = holding_s1(0.0);
+        assert_eq!(state.focus(Some("s2".into())).as_deref(), Some("s1"));
+
+        // Re-focusing the held box keeps it.
+        let mut state = holding_s1(0.0);
+        assert_eq!(state.focus(Some("s1".into())), None);
+        assert!(state.holds_focused());
+
+        // Close / unmount.
+        let mut state = holding_s1(0.0);
+        assert_eq!(state.release_on_close().as_deref(), Some("s1"));
+        assert_eq!(state.release_on_close(), None);
+        assert_eq!(focused_on_s1().release_on_close(), None);
     }
 
     #[test]
@@ -535,18 +834,20 @@ mod tests {
 
         let stale = state.poll_ticket();
         assert!(state.begin_control("s1"));
-        state.control_finished(
-            "s1",
-            Ok(ControlReply {
-                session_id: "s1".into(),
-                operator_control: true,
-            }),
-        );
+        state.control_finished("s1", answer("s1", true), 0.0);
         state.listed(stale, Ok(vec![boxed("s1", false)]));
-        assert!(state.focused_box().unwrap().operator_control);
+        assert!(state.holds_focused());
 
         state.listed(state.poll_ticket(), Ok(vec![boxed("s1", true)]));
-        assert!(state.focused_box().unwrap().operator_control);
+        assert!(state.holds_focused());
+
+        // A fresh list showing the box released (daemon expiry) drops it.
+        state.listed(state.poll_ticket(), Ok(vec![boxed("s1", false)]));
+        assert_eq!(state.held, None);
+        assert_eq!(
+            state.focused_frame(),
+            frame_src(&state.boxes[0].vnc_view_url)
+        );
     }
 
     #[test]

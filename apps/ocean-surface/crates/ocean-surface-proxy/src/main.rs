@@ -779,7 +779,8 @@ fn build_app(state: Arc<AppState>, dist: &std::path::Path) -> Router {
         .route("/v1/browser/input", post(proxy_browser_input))
         // Computers view: the browser-pool box list and operator takeover of
         // one box. The list carries each box's noVNC URLs (secret in the
-        // fragment), so it stays behind the same session gate.
+        // fragment), so it stays behind the same session gate; takeover
+        // carries the operator key like the owner mutations.
         .route("/v1/browser/boxes", get(proxy_browser_boxes))
         .route(
             "/v1/browser/boxes/{session_id}/takeover",
@@ -1869,7 +1870,11 @@ async fn proxy_browser_boxes(State(state): State<Arc<AppState>>) -> Response {
 }
 
 /// Reverse-proxy POST (take over) / DELETE (hand back)
-/// /v1/browser/boxes/{session_id}/takeover.
+/// /v1/browser/boxes/{session_id}/takeover. Pausing an agent and driving its
+/// computer is operator authority: like the owner mutations, the proxy
+/// attaches the daemon's operator key for its logged-in session (nothing with
+/// login off, so the daemon keeps refusing). The path is checked before the
+/// key is read.
 async fn proxy_browser_takeover(
     State(state): State<Arc<AppState>>,
     method: axum::http::Method,
@@ -1884,7 +1889,11 @@ async fn proxy_browser_takeover(
     } else {
         reqwest::Method::POST
     };
-    proxy_method_json(&state, method, &path, Bytes::new()).await
+    let operator_key = match owner_operator_key(&state) {
+        Ok(key) => key,
+        Err(unavailable) => return unavailable.into_response(),
+    };
+    proxy_send_json_as(&state, method, &path, Bytes::new(), operator_key).await
 }
 
 /// Reverse-proxy POST /v1/requests/{id}/cancel (halt a running turn).
