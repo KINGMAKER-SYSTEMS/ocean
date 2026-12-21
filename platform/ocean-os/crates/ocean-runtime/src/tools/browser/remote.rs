@@ -990,6 +990,36 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn session_ids_is_empty_for_a_fresh_pool() {
+        let pool = MockPool::healthy().await;
+        let remote = RemoteBrowserPool::new(pool.config());
+        assert!(remote.session_ids().is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_ids_lists_leased_sessions_until_released() {
+        let pool = MockPool::healthy().await;
+        let remote = RemoteBrowserPool::new(pool.config());
+        remote.lease("s1").await.unwrap();
+        remote.lease("s2").await.unwrap();
+        let mut ids = remote.session_ids();
+        ids.sort();
+        assert_eq!(ids, ["s1", "s2"]);
+
+        assert!(remote.release("s1").await);
+        assert_eq!(remote.session_ids(), ["s2"]);
+    }
+
+    #[tokio::test]
+    async fn session_ids_lists_a_twice_leased_session_once() {
+        let pool = MockPool::healthy().await;
+        let remote = RemoteBrowserPool::new(pool.config());
+        remote.lease("s1").await.unwrap();
+        remote.lease("s1").await.unwrap();
+        assert_eq!(remote.session_ids(), ["s1"]);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn release_all_is_bounded_when_the_pool_never_answers() {
         // A listener that accepts and then says nothing.
