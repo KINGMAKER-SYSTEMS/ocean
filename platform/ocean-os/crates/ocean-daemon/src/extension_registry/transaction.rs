@@ -3771,7 +3771,11 @@ mod tests {
             let writer = RegistryWriter::new(config.clone());
             let mut lease = writer.begin_acquisition().unwrap();
             writer.fill_local(&mut lease, &source).unwrap();
-            fs::write(config.join(READY), lease.operation_id().to_string()).unwrap();
+            // Publish readiness atomically so the parent never observes a
+            // created-but-unwritten marker.
+            let staged = config.join(format!("{READY}.staged"));
+            fs::write(&staged, lease.operation_id().to_string()).unwrap();
+            fs::rename(&staged, config.join(READY)).unwrap();
             // The parent kills this bounded disposable test process to prove
             // automatic OS lease release without running Rust Drop cleanup.
             std::thread::sleep(Duration::from_secs(60));
@@ -3811,8 +3815,11 @@ mod tests {
             );
             let deadline = Instant::now() + Duration::from_secs(20);
             let operation = loop {
-                if let Ok(ready) = fs::read_to_string(h.config.path().join(READY)) {
-                    break Uuid::parse_str(&ready).unwrap();
+                if let Some(operation) = fs::read_to_string(h.config.path().join(READY))
+                    .ok()
+                    .and_then(|ready| Uuid::parse_str(&ready).ok())
+                {
+                    break operation;
                 }
                 assert!(
                     child.0.try_wait().unwrap().is_none(),
