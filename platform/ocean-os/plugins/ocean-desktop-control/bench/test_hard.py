@@ -528,6 +528,7 @@ class FakeDesk:
         self.wins = {}          # bundle -> [{"title", "document", "frame"}]
         self.calls = []
         self.stubborn = set()   # bundles that ignore a polite quit
+        self.sticky = set()     # window titles that answer a close and stay (a trim still in progress)
         self.folder_existed_at_close = []
 
     def add_app(self, name, bundle, pid, wins=()):
@@ -563,6 +564,8 @@ class FakeDesk:
                         f = [float(v) for v in frame.split(",")]
                         m = m or (w.get("frame") is not None and all(abs(x - y) <= 2 for x, y in zip(w["frame"], f)))
                 (closed if m else keep).append(w)
+                if m and w.get("title") in self.sticky:
+                    keep.append(w)
             if closed:
                 self.folder_existed_at_close.append(self.run_dir.exists())
             self.wins[b] = keep
@@ -624,6 +627,32 @@ class UnattendedCleanupTests(unittest.TestCase):
         self.assertEqual(sorted(w["title"] for w in self.desk.wins["com.apple.Preview"]), ["Holiday.pdf", "cv.docx"])
         self.assertTrue(any("earlier run" in n and "Book.pdf" in n for n in s.notes), s.notes)
         self.assertNotIn("com.apple.finder", [c[1] for c in self.desk.calls if c[0] == "ax-close"])
+
+    def test_an_app_left_holding_only_an_earlier_runs_window_is_quit(self):
+        root = self.run_dir.parent.parent
+        old = root / "20260101-000000" / "20260101-000000-some-task-r1" / "Bench" / "interview.wav"
+        self.desk.add_app("QuickTime Player", "com.apple.QuickTimePlayerX", 610,
+                          [{"title": "interview.wav", "document": "file://" + str(old)}])
+        self.desk.sticky = {"interview.wav"}            # left in trim mode: the close is answered and ignored
+        self.desk.stubborn = {"com.apple.QuickTimePlayerX"}
+        s = self.session(before=["com.apple.QuickTimePlayerX"])
+        s._sweep_earlier_runs()
+        self.assertEqual(self.desk.quits(), [("com.apple.QuickTimePlayerX",), ("com.apple.QuickTimePlayerX", "--force")])
+        self.assertNotIn("com.apple.QuickTimePlayerX", s.before)      # so this task's teardown quits it again
+        self.assertTrue(any("held only an earlier run's windows" in n for n in s.notes), s.notes)
+
+    def test_it_is_not_quit_while_it_also_shows_something_of_the_persons(self):
+        root = self.run_dir.parent.parent
+        old = root / "20260101-000000" / "20260101-000000-some-task-r1" / "Bench" / "interview.wav"
+        self.desk.add_app("QuickTime Player", "com.apple.QuickTimePlayerX", 610,
+                          [{"title": "interview.wav", "document": "file://" + str(old)},
+                           {"title": "Holiday.mov", "document": "file:///Users/sam/Movies/Holiday.mov"}])
+        self.desk.sticky = {"interview.wav"}
+        s = self.session(before=["com.apple.QuickTimePlayerX"])
+        s._sweep_earlier_runs()
+        self.assertEqual(self.desk.quits(), [])
+        self.assertIn("com.apple.QuickTimePlayerX", s.before)
+        self.assertTrue(any("would not close" in n and "by hand" in n for n in s.notes), s.notes)
 
     def test_every_tab_of_a_finished_task_is_closed_not_only_the_one_in_front(self):
         from unittest import mock

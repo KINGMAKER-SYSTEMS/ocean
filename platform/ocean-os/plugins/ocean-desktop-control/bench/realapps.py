@@ -385,6 +385,35 @@ class RealAppSession:
                 r = self._close_all(b, "--document-prefix", prefix, "--discard")
                 if r.get("closed"):
                     self.notes.append("closed windows an earlier run left open: %s" % ", ".join(r["closed"]))
+            if not stale:
+                continue
+            # A window that is in the middle of something (a trim, a crop) answers the close and
+            # stays: live, a recording left in trim mode by one run was still in front when the
+            # next run of the same task began. When every window the app still shows is a scratch
+            # file, nothing of the person's is in it, and the app is quit.
+            left, other = [], 0
+            for w in kit("ax-windows", b, benchkit=self.benchkit).get("windows", []):
+                d = w.get("document") or ""
+                p = Path(unquote(urlparse(d).path) if d.startswith("file://") else d) if d else None
+                try:
+                    under = p is not None and len(p.relative_to(root).parts) > 2
+                except ValueError:
+                    under = False
+                if under:
+                    left.append(w.get("title") or "")
+                else:
+                    other += 1
+            if left and not other:
+                r = kit("quit", b, benchkit=self.benchkit)
+                if r.get("still_running"):
+                    r = kit("quit", b, "--force", benchkit=self.benchkit, timeout=30)
+                if r.get("still_running"):
+                    self.notes.append("an earlier run's windows would not close (%s); close them by hand" % ", ".join(left))
+                else:
+                    self.before = set(self.before) - {b}
+                    self.notes.append("quit an app that held only an earlier run's windows: %s" % ", ".join(left))
+            elif left:
+                self.notes.append("an earlier run's windows would not close (%s); close them by hand" % ", ".join(left))
 
     def _close_all(self, bundle, *args, rounds=8):
         """ax-close until a round closes nothing. Tabs of one window are separate windows
