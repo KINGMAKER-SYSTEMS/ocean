@@ -102,8 +102,62 @@ OCEAN_EVAL_TEST_DAEMON="$PWD/target/debug/ocean-daemon" \
   python3 -B -m unittest discover -s ops -p test_ocean_eval.py -k real_daemon
 ```
 
-## Local model sessions
+## Browser pool
 
+`ops/browser-pool/pool_service.py` holds the runtime abstraction and the
+in-memory lease model the daemon's remote-browser backend will lease from.
+Python std-lib only; there is no HTTP layer yet, so nothing serves the pool.
+
+`DockerRuntime` is the only code that talks to Docker. It runs the `docker`
+command line through a configurable argv prefix, so `DockerRuntime(("docker",
+"--context", "colima"))` targets the same daemon the operator sees. Every
+container is pinned to the image contract in the module constants:
+`ocean-browser:latest`, `--memory 2g --cpus 1.5`, CDP 9222 and noVNC 6080
+published to ephemeral loopback host ports (`127.0.0.1::9222`), labels
+`agentsworld.job=<job>` and `ocean.browser-pool.session=<session id>`, and
+`OCEAN_BROWSER_PROFILE=/profile`. There are no host mounts: `create()` makes a
+named volume per session, copies a seed profile in through a throwaway
+container with `docker cp` (the host copy is never mounted read-write), then
+starts the browser. `remove()` deletes the container and the volume and only
+succeeds once `docker volume ls` confirms the volume is gone. Any failure
+after the volume exists discards the container and volume before it
+propagates, so a failed launch leaves nothing behind. Docker failures surface
+as `RuntimeUnavailable` (a `PoolError` with status 503), never with stderr
+attached.
+
+`PoolService` owns leases and never touches Docker directly; it takes any
+runtime with `create`, `remove`, `list_containers` and `disk_free_gb`, which
+is what keeps the model testable without a daemon.
+
+- `authorize(header)` requires `Bearer <token>` and compares with
+  `hmac.compare_digest`. The pool token must be at least 16 bearer
+  characters; a shorter one is a configuration error (500).
+- `resolve_seed(seed_profile)` returns the directory only when it exists and
+  lies inside `--seed-root`, resolving symlinks first; anything else is 400 or
+  403.
+- `acquire(session_id, seed_profile=None, headful=False)` reserves the slot,
+  then launches. It refuses when the pool is draining (503), the session
+  already holds a lease (409), `max_sessions` is reached (429), or free disk
+  is below `min_free_gb` (507). If `disk_free_gb()` itself fails the pool
+  refuses closed with 503 rather than leasing blind. A failed launch frees the
+  reservation. A lease is a `Lease` (session id, `created_at`, `expires_at`,
+  `Container` with its CDP and VNC host ports, `headful`) that expires
+  `ttl_seconds` after it is granted.
+- `renew(session_id)` extends `expires_at` by the TTL from now; once the
+  lease has lapsed it is 404.
+- `release(session_id)` ends the lease and removes the container.
+- `expire_idle()` removes every lease whose container outlived its TTL.
+  `reconcile()` removes pool containers no lease owns. `drain()` refuses new
+  leases and tears everything down. `health()` reports status, session count,
+  the disk floor and free space without raising.
+
+Run the checks from `platform/ocean-os`; no Docker is required:
+
+```sh
+python3 -B -m unittest discover -s ops/browser-pool -p test_pool_service.py
+```
+
+## Local model sessions
 Configure local models in the **Ocean daemon** environment. Each list takes
 comma-separated backend model names, including tags. The two servers use
 OpenAI-compatible Chat Completions streaming. Ocean stores provider-qualified
