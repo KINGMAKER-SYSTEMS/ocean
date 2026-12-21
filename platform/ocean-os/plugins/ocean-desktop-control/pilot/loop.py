@@ -241,6 +241,8 @@ class Task(object):
         self.force_vision = False
         self.last_key = None
         self.just_selected = False  # the last step that ran was select-all
+        self.plan_ready = None      # type: Optional[Dict[str, Any]]  a plan that landed after the first steps began
+        self.plan_said = 0          # how much the person had added when it was asked for
         self.trash_told = False     # told once that a command trashes the open file, not the selection
         self.stuck_on = None        # a first command that did nothing twice already, until its reply is complete
         self.same = 0
@@ -355,6 +357,7 @@ class Pilot(object):
         self._last_user_input = -1e9  # monotonic can start near 0 on macOS
         self._review = None  # type: Optional[Review]
         self._call = None    # type: Optional[ModelCall]
+        self._plan_call = None    # type: Optional[ModelCall]  the plan being thought of beside the first steps
         self._speaking = False
         self._listening = False
         self.last_error = None
@@ -543,9 +546,9 @@ class Pilot(object):
         self._cancel_call()
 
     def _cancel_call(self):
-        c = self._call
-        if c is not None:
-            c.cancel()
+        for c in (self._call, self._plan_call):
+            if c is not None:
+                c.cancel()
 
     def _on_deskd_event(self, ev: Dict[str, Any]):
         """Runs on the helper reader thread: must not call deskd.call()."""
@@ -860,6 +863,8 @@ class Pilot(object):
             summary = "%s (Declined and not done: %s.)" % (summary.rstrip() or "Done.",
                                                           "; ".join(one_line(d, 80) for d in task.declined_what[:3]))
         with self._cv:
+            if self._plan_call is not None:
+                self._plan_call.cancel()        # a plan for a task that is over
             # detach first so an utterance arriving right after task_done starts a new task
             if self.task is task:
                 self.task = None
@@ -1195,6 +1200,8 @@ class Pilot(object):
         if self.epoch != epoch0:
             return "again"
         # ---- plan
+        if task.plan_ready is not None:
+            self._take_plan(task)              # thought of while the first steps were taken
         messages, client = self._messages(task, ob)
         if client is None:
             self._finish(task, False, "No model is configured (see --model-url).", "failed")
@@ -2373,72 +2380,100 @@ class Pilot(object):
         return self._keep_commands(app, listing)
 
     def _plan_first(self, task: Task, messages: List[Dict[str, Any]], epoch0: int) -> str:
-        """A goal of several parts is thought through once before the first step, with the
-        first look in hand: what is already there, the steps, and what done means. Taking
-        one step at a time without thought, the planner opened a blank document beside the
-        file it was asked to fill in, and reached for a shell to compare pictures; asked
-        for a plan first (3 to 6 s) it did neither. The plan joins the goal text for every
-        later look. The person's Stop or input cancels it like any reply. Returns "again"
-        when the task moved on while it thought, else "ok"."""
+        """A goal of several parts is thought through once, with the first look in hand: what is
+        already there, the steps, and what done means. Taking one step at a time without thought,
+        the planner opened a blank document beside the file it was asked to fill in, and reached
+        for a shell to compare pictures; asked for a plan first it did neither. The plan joins the
+        goal text for every later look. It is waited for `plan_wait_s`; on a busy shared model it
+        took 12 s in the middle and in one task of five it never came, so after that the first
+        steps are taken and the plan joins them when it lands (`_take_plan`). The person's Stop or
+        input cancels it like any reply. Returns "again" when the task moved on while it thought,
+        else "ok"."""
         call = ModelCall()
         with self._cv:
             if self.epoch != epoch0:
                 return "again"
-            self._call = call
+            self._plan_call = call
         self._caption("Thinking it through.", "status", 8000)
         t0 = time.monotonic()
-        timers = []     # type: List[threading.Timer]
+        ready = threading.Event()
+        ask = messages[:-1] + [{"role": "user", "content": messages[-1]["content"] + "\n\n" + prompts.PLAN_ASK}]
 
-        def deadline():
-            # A plan that is being written is let finish, within reason: on a busy shared model
-            # every plan was cut at the deadline and the long tasks then ran without one.
-            if (call.ttft_ms is not None or call.text) and self.cfg.plan_grace_s > 0 and len(timers) < 2:
-                more = threading.Timer(self.cfg.plan_grace_s, call.cancel)
-                more.daemon = True
-                timers.append(more)
-                more.start()
-            else:
+        def work():
+            timers = []     # type: List[threading.Timer]
+
+            def deadline():
+                # A plan that is being written is let finish, within reason: on a busy shared model
+                # every plan was cut at the deadline and the long tasks then ran without one.
+                if (call.ttft_ms is not None or call.text) and self.cfg.plan_grace_s > 0 and len(timers) < 2:
+                    more = threading.Timer(self.cfg.plan_grace_s, call.cancel)
+                    more.daemon = True
+                    timers.append(more)
+                    more.start()
+                else:
+                    call.cancel()
+            timer = threading.Timer(self.cfg.plan_timeout_s, deadline)
+            timer.daemon = True
+            timers.append(timer)
+            timer.start()
+            text, err = "", None
+            try:
+                for _ in self.planner.stream(ask, call, self.cfg.plan_max_tokens,
+                                             {"reasoning_effort": self.cfg.plan_reasoning}):
+                    pass
+                text = call.text or ""
+            except (ModelError, ModelCancelled, ModelTimeout, ModelUnavailable, OSError) as e:
+                err = one_line(e, 160) or type(e).__name__
+            finally:
+                for t in list(timers):
+                    t.cancel()
+                lines = prompts.plan_lines(text) if not err else []
+                ms = round((time.monotonic() - t0) * 1000, 1)
+                with self._cv:
+                    if self._plan_call is call:
+                        self._plan_call = None
+                    task.plan_ready = {"lines": lines, "ms": ms, "error": err, "text": text[:2000]}
+                    self._cv.notify_all()
+                ready.set()
+        task.plan_said = len(task.corrections)
+        threading.Thread(target=work, name="plan", daemon=True).start()
+        until = t0 + max(0.0, self.cfg.plan_wait_s)
+        while not ready.wait(0.05):
+            if self.epoch != epoch0:
                 call.cancel()
-        timer = threading.Timer(self.cfg.plan_timeout_s, deadline)
-        timer.daemon = True
-        timers.append(timer)
-        timer.start()
-        text, err = "", None
-        try:
-            ask = messages[:-1] + [{"role": "user", "content": messages[-1]["content"] + "\n\n" + prompts.PLAN_ASK}]
-            for _ in self.planner.stream(ask, call, self.cfg.plan_max_tokens,
-                                         {"reasoning_effort": self.cfg.plan_reasoning}):
-                pass
-            text = call.text or ""
-        except (ModelError, ModelCancelled, ModelTimeout, ModelUnavailable, OSError) as e:
-            err = one_line(e, 160) or type(e).__name__
-        finally:
-            for t in list(timers):
-                t.cancel()
-            with self._cv:
-                if self._call is call:
-                    self._call = None
-        lines = prompts.plan_lines(text) if not err else []
-        ms = round((time.monotonic() - t0) * 1000, 1)
-        self.journal.write(task.id, "plan", {"ok": bool(lines), "ms": ms, "error": err, "lines": len(lines),
-                                             "text": text[:2000]})
-        if self.epoch != epoch0:
-            return "again"
-        if len(lines) >= 2:
-            task.outline = lines
-            task.prefix_hash = None        # the goal text has changed: journal the new prefix
+                return "again"
+            if time.monotonic() >= until:
+                self.journal.write(task.id, "plan_later", {"ms": round((time.monotonic() - t0) * 1000, 1)})
+                return "ok"
+        self._take_plan(task, messages)
+        return "again" if self.epoch != epoch0 else "ok"
+
+    def _take_plan(self, task: Task, messages: Optional[List[Dict[str, Any]]] = None) -> None:
+        """Put a plan that has landed into the goal text. One thought of before the person changed
+        the request is dropped."""
+        with self._cv:
+            got, task.plan_ready = task.plan_ready, None
+        if got is None:
+            return
+        lines, stale = got["lines"], task.plan_said != len(task.corrections)
+        self.journal.write(task.id, "plan", {"ok": bool(lines), "ms": got["ms"], "error": got["error"], "lines": len(lines),
+                                             "text": got["text"], "after_steps": task.steps, "stale": stale})
+        if len(lines) < 2 or stale:
+            return
+        task.outline = lines
+        task.prefix_hash = None        # the goal text has changed: journal the new prefix
+        if messages is not None:
             messages[1]["content"] = prompts.goal_message(
                 task.goal, task.corrections, task.context, guides=list(task.guides.values()),
                 manual=self.help is not None, plan=task.outline, sight=self._can_look())
-            self.emit("outline", lines=[l.strip() for l in lines], ms=ms)
-            numbered = [l.strip()[:80] for l in lines if l.strip()[:1].isdigit()][:8]
-            if numbered and task.plan is None:
-                # the person sees what it means to do, as they do for a plan a reply carries
-                task.plan = numbered
-                steps = [{"text": t, "state": "todo"} for t in numbered]
-                self.emit("plan", steps=steps)
-                self._overlay("overlay.plan", steps=steps)
-        return "ok"
+        self.emit("outline", lines=[l.strip() for l in lines], ms=got["ms"])
+        numbered = [l.strip()[:80] for l in lines if l.strip()[:1].isdigit()][:8]
+        if numbered and task.plan is None:
+            # the person sees what it means to do, as they do for a plan a reply carries
+            task.plan = numbered
+            steps = [{"text": t, "state": "todo"} for t in numbered]
+            self.emit("plan", steps=steps)
+            self._overlay("overlay.plan", steps=steps)
 
     def _side_ask(self, system: str, user: str, max_tokens: int) -> str:
         """One short question to the planner outside the task's own exchange."""
@@ -2636,7 +2671,7 @@ class Pilot(object):
         from the Spotlight index and find nothing by content where it is off. Looks under
         the folder in front and the folders this task has been in; the home folder when
         there is none. Nothing on the screen is touched and nothing is changed."""
-        q = one_line(raw.get("query"), 120)
+        q = one_line(raw.get("query"), 600)      # a folder's whole path may be in it
         doc = cur.window.get("document") if isinstance(cur.window, dict) else None
         roots = []  # type: List[str]
         if isinstance(doc, str) and doc.startswith("/"):
@@ -2649,6 +2684,7 @@ class Pilot(object):
         # place here, and a file saved a moment ago was not reached in the time a search has.
         roots = [r for r in roots if os.path.realpath(r) != os.path.realpath(home)]
         q, inside = _search_place(q, roots)
+        q = q[:120]
         if inside:
             roots = [inside]
         roots = [r for r in roots if not any(r != o and r.startswith(o.rstrip("/") + "/") for o in roots)]
@@ -3643,8 +3679,15 @@ def _search_place(q: str, dirs: List[str]) -> Tuple[str, Optional[str]]:
     """`report in Bench` as (`report`, the folder Bench) when Bench is one of `dirs`."""
     m = re.match(r"^(.*\S)\s+in\s+(?:the\s+)?[\"\u201c']?([^\"\u201d']+?)[\"\u201d']?(?:\s+folder)?$", q, re.I)
     if m:
+        where = m.group(2).strip()
+        if where[:1] in "~/":               # a folder by its path: one of these, or any in the home folder
+            d = os.path.realpath(os.path.expanduser(where))
+            if os.path.isdir(d) and any(d == t or d.startswith(t.rstrip("/") + "/") for t in
+                                        [os.path.realpath(x) for x in list(dirs) + [os.path.expanduser("~")]]):
+                return m.group(1).strip(" \"'\u201c\u201d"), d
+            return q, None
         for d in dirs:
-            if os.path.basename(d.rstrip("/")).lower() == m.group(2).strip().lower():
+            if os.path.basename(d.rstrip("/")).lower() == where.lower():
                 return m.group(1).strip(" \"'\u201c\u201d"), d
     return q, None
 

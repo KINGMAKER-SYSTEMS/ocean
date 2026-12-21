@@ -514,7 +514,7 @@ def _one_command(toks: List[Tuple[str, Any]]) -> Dict[str, Any]:
         raw["query"] = q
     elif do == "search":
         q = " ".join(str(t[1]) for t in args).strip()
-        if not q or len(q) > 120 or any(ch in q for ch in "\n\r\t"):
+        if not q or len(re.sub(r"\s+in\s+\"?[~/].*$", "", q)) > 120 or len(q) > 600 or any(ch in q for ch in "\n\r\t"):
             raise InvalidAction('search needs the words to look for in quotes: search "quarterly report"')
         raw["query"] = q
     elif do == "help":

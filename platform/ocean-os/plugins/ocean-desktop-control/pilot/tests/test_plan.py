@@ -4,6 +4,7 @@ more reply."""
 import os
 import shutil
 import tempfile
+import time
 import unittest
 
 from pilot import loop, prompts
@@ -62,7 +63,7 @@ class PlanFirst(unittest.TestCase):
         def rule(body, idx, srv):
             n = srv.state["n"] = srv.state.get("n", 0) + 1
             return chunks(PLAN, size=40, delay=0.12) if n == 1 else chunks(["key cmd+a", 'done "ok"'][min(n, 3) - 2])
-        self.h = h = Harness(rule, plan_first=True, plan_timeout_s=0.3, plan_grace_s=6.0)
+        self.h = h = Harness(rule, plan_first=True, plan_wait_s=30.0, plan_timeout_s=0.3, plan_grace_s=6.0)
         h.fake("_fake.front", {"app": "Editor"})
         done = h.wait_done(h.pilot.say(LONG)["task_id"], timeout=20)
         self.assertTrue(done["ok"], done)
@@ -74,13 +75,46 @@ class PlanFirst(unittest.TestCase):
         def rule(body, idx, srv):
             n = srv.state["n"] = srv.state.get("n", 0) + 1
             return chunks(PLAN, size=4000, delay=1.5) if n == 1 else chunks(["key cmd+a", 'done "ok"'][min(n, 3) - 2])
-        self.h = h = Harness(rule, plan_first=True, plan_timeout_s=0.3, plan_grace_s=6.0)
+        self.h = h = Harness(rule, plan_first=True, plan_wait_s=30.0, plan_timeout_s=0.3, plan_grace_s=6.0)
         h.fake("_fake.front", {"app": "Editor"})
         done = h.wait_done(h.pilot.say(LONG)["task_id"], timeout=20)
         self.assertTrue(done["ok"], done)
         self.assertNotIn(prompts.PLAN, goal_text(h.model.requests[1]["body"]))
         plan = [x for x in h.pilot.journal.history(done["task_id"]) if x.get("kind") == "plan"][0]
         self.assertTrue(not plan["ok"] and plan["ms"] < 1400, plan)
+
+    def _slow_plan(self, replies, plan_s=1.2, **cfg):
+        def rule(body, idx, srv):
+            if prompts.PLAN_ASK in last_user_text(body):
+                return chunks(PLAN, size=4000, delay=plan_s)
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            return chunks(replies[min(n, len(replies)) - 1], delay=0.02)
+        self.h = h = Harness(rule, plan_first=True, plan_wait_s=0.2, **cfg)
+        h.fake("_fake.front", {"app": "Editor"})
+        return h
+
+    def test_a_slow_plan_does_not_hold_up_the_first_step_and_joins_when_it_lands(self):
+        h = self._slow_plan(["key cmd+a", "wait 1500", "key cmd+c", 'done "ok"', 'done "it is all there"'])
+        done = h.wait_done(h.pilot.say(LONG)["task_id"], timeout=20)
+        rest = [r["body"] for r in h.model.requests if prompts.PLAN_ASK not in last_user_text(r["body"])]
+        self.assertEqual(len(h.model.requests) - len(rest), 1)
+        self.assertNotIn(prompts.PLAN, goal_text(rest[0]))               # the first step went ahead
+        self.assertIn("  1. Editor: key cmd+a to select the text.", goal_text(rest[2]))
+        plan = [x for x in h.pilot.journal.history(done["task_id"]) if x.get("kind") == "plan"][0]
+        self.assertTrue(plan["ok"] and plan["after_steps"] >= 1 and not plan["stale"], plan)
+
+    def test_a_plan_for_a_request_that_has_changed_or_ended_is_dropped(self):
+        h = self._slow_plan(["key cmd+a", 'done "ok"', 'done "really ok"'], plan_s=1.0)
+        done = h.wait_done(h.pilot.say(LONG)["task_id"], timeout=20)
+        time.sleep(1.3)
+        self.assertIsNone(h.pilot._plan_call)
+        self.assertEqual([e for e in h.events if e["event"] == "outline"], [])
+        task = h.pilot._last_task
+        task.plan_ready, task.plan_said = {"lines": ["  1. a", "  2. b"], "ms": 1, "error": None, "text": ""}, 0
+        task.corrections.append("no, the other one")
+        task.outline = None
+        h.pilot._take_plan(task)
+        self.assertIsNone(task.outline)
 
     def test_a_short_goal_acts_at_once(self):
         h, done = self._run(["key cmd+a", 'done "ok"'], say="select everything here", plan_first=True)
@@ -263,6 +297,20 @@ class DoubtedDone(unittest.TestCase):
         self.assertEqual(_search_place("interview copy.m4a in Bench", dirs), ("interview copy.m4a", "/tmp/x/Bench"))
         self.assertEqual(_search_place('"quarter plan" in the "Notes" folder', dirs), ("quarter plan", "/tmp/x/Notes"))
         self.assertEqual(_search_place("made in Italy", dirs), ("made in Italy", None))
+
+    def test_a_folder_may_be_given_by_its_whole_path(self):
+        """Live: `search "chapter" in "/a/long/path"` was refused for its length, and the turn was lost."""
+        from pilot.actions import InvalidAction, parse_reply
+        from pilot.loop import _search_place
+        with tempfile.TemporaryDirectory() as d:
+            deep = os.path.join(d, "a" * 60, "b" * 60, "Bench")
+            os.makedirs(deep)
+            _, acts = parse_reply('Looking for them.\nsearch "chapter" in "%s"' % deep)
+            self.assertEqual(acts[0]["do"], "search")
+            self.assertEqual(_search_place(acts[0]["query"], [d]), ("chapter", os.path.realpath(deep)))
+            self.assertEqual(_search_place('x in "/private/etc"', [d])[1], None)      # nowhere this task has been
+        with self.assertRaises(InvalidAction):
+            parse_reply('search "%s"' % ("w" * 121))
 
     def test_the_home_folder_does_not_take_the_place_of_the_folders_in_it(self):
         from pilot.loop import Task

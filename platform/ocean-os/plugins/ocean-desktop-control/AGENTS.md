@@ -573,3 +573,15 @@ Hard tier after batch 52: 67 passes in 198 cold runs, across 20 of the 33 tasks.
 - Run 3 ran out of its 480 s at a median of 16 s per reply. The machine that serves the model was busy; the pilot's own time was not the cause.
 
 **The running tally in the sections above was wrong.** It was added up by hand. The raw results from the first hard run on give 68 passes in 210 runs, with 16 of the 33 tasks passed at least once and 17 run. It also said the spreadsheet tasks had never been run; three of them ran nine times each on the first morning (1 of 9 each). Use `python3 bench/tally.py <results folder>` from here on. No Skydive baseline has been run.
+
+### Batch 54 (2026-12-21): looks that list everything
+
+1 of 6 as scored: crop-annotate passed one of two (4 of 4, 220 s), merge-chapters 0 of 2, duplicate photos 0 of 2. Limit 480 s a run; the planner's median reply was 7 to 16 s all morning.
+
+- `look` listed at most 6 matches and did not say so; 58 of 501 looks on disk stopped at exactly six. It now lists up to 24 and says when it stops. In both photo runs it named all 13 pictures with the right colour, and the planner moved the right three copies.
+- **Both photo runs were marked wrong by the bench.** They put Duplicates inside Photos; the check only looked beside it, and the request does not say where. In the first run the folder's contents are on record; in the second the drag of the right three is, and not the folder afterwards. The check now takes either place. These two stay counted as failures; earlier photo runs moved the wrong files and are not affected.
+- The three failures of merge and crop all ran out of time. One merge had reached Create PDF, the way that passed in batch 53.
+- The first step waited for the up-front plan: 12 s in the middle over 138 tasks, and in 28 of them 20 s for no plan. It now waits 4 s; after that the first steps go ahead and the plan joins the task when it lands. A plan for a request that has since changed is dropped.
+- `search "words" in "/a/long/path"` was refused for its length. A search may now name any folder in the home folder by its path.
+
+Hard tier, counted by `bench/tally.py`: 69 passes in 216 runs, 16 of 33 tasks passed at least once, 17 run. No Skydive baseline has been run.

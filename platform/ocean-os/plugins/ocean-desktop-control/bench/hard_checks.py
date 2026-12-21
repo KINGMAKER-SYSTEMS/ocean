@@ -1421,11 +1421,13 @@ def c_unchanged(spec, ctx):
 
 def c_dedupe(spec, ctx):
     """Duplicates moved out: `dir` holds one file per distinct picture, `into` holds the extra copies, and
-    no picture was lost or changed (the multiset of hashes is the one from setup)."""
+    no picture was lost or changed (the multiset of hashes is the one from setup). The request names the new
+    folder and not its place, so beside `dir` and inside it are both right."""
     b = _bench(ctx)
     all_h = sorted(_manifest_val(ctx, "photo_hashes").values())
     keep = [p for p in (b / spec["dir"]).iterdir() if p.is_file() and not p.name.startswith(".")] if (b / spec["dir"]).is_dir() else []
-    dup = [p for p in (b / spec["into"]).iterdir() if p.is_file() and not p.name.startswith(".")] if (b / spec["into"]).is_dir() else []
+    dup = [p for d in (b / spec["into"], b / spec["dir"] / spec["into"]) if d.is_dir()
+           for p in d.iterdir() if p.is_file() and not p.name.startswith(".")]
     kh = [sha256(p) for p in keep]
     dh = [sha256(p) for p in dup]
     return len(set(kh)) == len(kh) == len(set(all_h)) and sorted(kh + dh) == all_h

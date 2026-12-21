@@ -226,6 +226,17 @@ class FixtureTests(FakeRunnerMixin, unittest.TestCase):
                 bad = self.run_kind(t, "bad")
                 self.assertTrue(any(ok is False for _, ok in bad), bad)
 
+    def test_the_copies_may_go_in_a_folder_inside_photos(self):
+        """Two runs moved the right three pictures to Photos/Duplicates and were marked wrong: the request
+        does not say where the new folder goes."""
+        t = next(t for t in TASKS if t["id"] == "hard-finder-dedupe-photos")
+        for kind, want in (("good", True), ("bad", False)):
+            b = self.bench("dedupe-inside-" + kind)
+            m = hc.setup(t["setup"], b)
+            hc.fixture(t["id"], kind, b, m)
+            shutil.move(str(b / "Duplicates"), str(b / "Photos" / "Duplicates"))
+            self.assertEqual([_eval_cp(cp, checks.CheckContext(b, m, {}))[1] for cp in t["checkpoints"]], [want])
+
     def test_scratch_setup_writes_only_inside_bench(self):
         for t in TASKS:
             with self.subTest(t["id"]):
