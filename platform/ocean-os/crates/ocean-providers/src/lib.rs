@@ -1833,6 +1833,23 @@ fn fallback_candidates_matching(
 /// ignored, so a hosted route can never be named here by mistake.
 pub const ENV_LOCAL_FALLBACK: &str = "OCEAN_LOCAL_FALLBACK";
 
+/// True when `base_url` names this machine: `localhost`, `127.0.0.0/8` or `::1`.
+fn loopback_url(base_url: &str) -> bool {
+    let Some((_, rest)) = base_url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.rsplit('@').next().unwrap_or_default();
+    let host = match host_port.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => host_port.split(':').next().unwrap_or_default(),
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 fn is_local_provider(provider: &ProviderId) -> bool {
     matches!(
         provider,
@@ -1840,9 +1857,19 @@ fn is_local_provider(provider: &ProviderId) -> bool {
     )
 }
 
-/// [`fallback_candidates`] for the route that failed. A local or mesh route
-/// gets only the other local routes in [`ENV_LOCAL_FALLBACK`] (never the same
-/// route, never a hosted model); every other route keeps the hosted policy.
+/// Whether a failed route ran on the operator's own machines: Ollama,
+/// llama.cpp, a mesh peer, or an `openai-compatible` server on a loopback URL.
+/// Locality comes only from the provider or a literal loopback host, never
+/// from guessing at a hostname.
+fn is_local_selection(selection: &ModelSelection) -> bool {
+    is_local_provider(&selection.provider)
+        || (selection.provider == ProviderId::OpenAiCompatible && loopback_url(&selection.base_url))
+}
+
+/// [`fallback_candidates`] for the route that failed. A local route (see
+/// [`is_local_selection`]) gets only the other local routes in
+/// [`ENV_LOCAL_FALLBACK`] (never the same route, never a hosted model); every
+/// other route keeps the hosted policy.
 pub fn fallback_candidates_for(env: &ProviderEnv, failed: &ModelSelection) -> Vec<ProviderConfig> {
     fallback_candidates_for_matching(env, failed, |_| true)
 }
@@ -1854,7 +1881,7 @@ pub fn fallback_candidates_for_matching(
     failed: &ModelSelection,
     permits: impl Fn(&ModelSelection) -> bool,
 ) -> Vec<ProviderConfig> {
-    if !is_local_provider(&failed.provider) {
+    if !is_local_selection(failed) {
         return fallback_candidates_matching(env, &failed.provider, false, permits);
     }
     let Some(raw) = env.get(ENV_LOCAL_FALLBACK) else {
@@ -5951,6 +5978,72 @@ mod tests {
         );
         let unset = mesh_env(&[("DEEPSEEK_API_KEY", "sk-test")]);
         assert!(fallback_candidates_for(&unset, &failed).is_empty());
+    }
+
+    /// A local server reached as `openai-compatible` on this machine (how a
+    /// seat often reaches Ollama, llama.cpp or oMLX) is a local route: when it
+    /// fails or is busy, its history must not be re-sent to a hosted model.
+    #[test]
+    fn a_loopback_openai_compatible_route_never_falls_back_to_a_hosted_model() {
+        let failed = |base_url: &str| ModelSelection {
+            provider: ProviderId::OpenAiCompatible,
+            model: "qwen4:35b".into(),
+            base_url: base_url.into(),
+            context_window: 16_384,
+            max_output_tokens: 2_048,
+        };
+        let hosted = env(&[
+            ("DEEPSEEK_API_KEY", "sk-test"),
+            (ENV_PROVIDER_FALLBACK, "deepseek-v4-pro"),
+        ]);
+        for url in [
+            "http://127.0.0.1:11434/v1",
+            "http://localhost:8110/v1/",
+            "http://[::1]:8080/v1",
+        ] {
+            assert!(
+                fallback_candidates_for(&hosted, &failed(url)).is_empty(),
+                "{url} fell back to a hosted model"
+            );
+        }
+        // OCEAN_LOCAL_FALLBACK still applies, and still only to local routes.
+        let local = env(&[
+            ("DEEPSEEK_API_KEY", "sk-test"),
+            (ENV_LOCAL_FALLBACK, "deepseek-v4-pro, ollama/qwen4:8b"),
+        ]);
+        let routes: Vec<_> = fallback_candidates_for(&local, &failed("http://127.0.0.1:11440/v1"))
+            .into_iter()
+            .map(|c| (c.selection.provider, c.selection.model))
+            .collect();
+        assert_eq!(routes, vec![(ProviderId::Ollama, "qwen4:8b".to_string())]);
+        // A remote openai-compatible endpoint keeps the hosted policy.
+        assert!(
+            !fallback_candidates_for(&hosted, &failed("https://api.example.com/v1")).is_empty()
+        );
+    }
+
+    #[test]
+    fn loopback_hosts_are_recognised() {
+        for url in [
+            "http://127.0.0.1:11434/v1",
+            "http://127.8.0.1/v1",
+            "http://localhost/v1",
+            "http://LOCALHOST:1/",
+            "http://[::1]:8080/v1",
+            "http://user@127.0.0.1:1/v1",
+        ] {
+            assert!(loopback_url(url), "{url}");
+        }
+        for url in [
+            "https://api.example.com/v1",
+            "http://localhost.example.com/v1",
+            "http://100.64.0.7:8001/v1",
+            "http://[::2]/v1",
+            "not a url",
+            "",
+        ] {
+            assert!(!loopback_url(url), "{url}");
+        }
     }
 
     #[test]
