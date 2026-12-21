@@ -623,6 +623,15 @@ def handle(method, p):
         if p.get("pid") and p["pid"] != D.apps[D.front]["pid"]:
             return D.background_snapshot(p["pid"])
         return D.snapshot()
+    if method == "window_at":
+        front = D.apps[D.front]["pid"]
+        other = getattr(D, "window_at_pid", None)     # set: another app's window is on top everywhere
+        box = getattr(D, "window_at_box", None)       # set: ... but only inside this [x, y, w, h]
+        if other is not None and box is not None:
+            x, y = p.get("x", 0), p.get("y", 0)
+            if not (box[0] <= x <= box[0] + box[2] and box[1] <= y <= box[1] + box[3]):
+                other = None
+        return {"pid": other or front, "top_window_pid": other or front, "is_deskd": False}
     if method == "ax_at":
         e = D.ax_at_element or D.hit(p.get("x", 0), p.get("y", 0))
         if not e:
@@ -727,6 +736,10 @@ def handle(method, p):
             D.review_timeout_result = p["review_timeout_result"]
         if "ax_at_element" in p:
             D.ax_at_element = p["ax_at_element"]
+        if "window_at_pid" in p:
+            D.window_at_pid = p["window_at_pid"]
+        if "window_at_box" in p:
+            D.window_at_box = p["window_at_box"]
         if "size" in p:
             D.size.update(p["size"])
         if "slow_panel_ms" in p:

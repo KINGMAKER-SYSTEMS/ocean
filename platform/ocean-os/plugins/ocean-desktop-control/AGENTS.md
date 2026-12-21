@@ -428,3 +428,15 @@ Safety gate, tightened: a button whose whole name is Download, Download All, Dow
 Checks: pilot 571 OK (3 skipped), bench OK, ordinary tables 121 and 117 steps with 0 cards and 0 of 2 must-pause steps missed.
 
 Hard tier after batch 35: 48 passes in 144 cold runs, across 18 of the 33 tasks. Never run: the tasks that write to synced accounts (Notes, Reminders, Calendar), change system settings, save into iCloud (Numbers), use the owner's signed-in browser, run scripts (Terminal, Script Editor, Automator), may install components (Xcode), may raise a location prompt (Maps), and Logic Pro. No Skydive baseline has been run.
+
+### Batches 36 and 37 (2026-12-21): QuickTime again, a tainted run, and a place outside the app
+
+- Batch 36 (QuickTime, with reasoning after a repeated look): fail, 1 of 2, and not a fair run. The recording from batch 35 was still open in trim mode: a window in the middle of a trim answers a close and stays, so `ax-close` reported it closed, QuickTime did not quit, and this run began with that window in front. Not counted in the tally.
+- `_sweep_earlier_runs` (bench) now checks again after closing. An app whose every remaining window is a scratch file is quit, forced if it will not, and taken out of `before` so the task's teardown quits it again; one that also shows something of the person's is left alone with a note. Two tests in `bench/test_hard.py`.
+- Batch 37 (QuickTime, clean start): fail, 1 of 2, in 154 s, but the whole route was walked for the first time: trim mode, a close-up, one reasoned reply, two drags, Trim, File > Export As > Audio Only, the name, the folder jump, Save, done. Nothing was trimmed, because the two drags were not on the trim bar.
+- Those two drags are the finding. The close-up had listed the bar's ends at 30 and 350 across, 155 down. The planner then wrote its own numbers and sent `drag 125 500 to 190 500` and `drag 875 500 to 680 500`: the middle of the screen, in the windows of two other apps the person had open. Both ran at risk low; the second brought the other app to the front, and the planner had to switch back. What the drags did inside those windows is not known.
+- Gate, tightened (`_outside_app` in `loop.py`, before a pointer step is rated): a click, drag or type at a place named by coordinates is not run when the helper's `window_at` says that neither the process a click there would reach nor the owner of the topmost window there is the app in front (or the app behind a panel). A drag is checked at both ends. The planner is told the place is in another app's window. A point the helper cannot answer for is not refused. Checked read-only against the real helper at the two places of batch 37: both answer with the other apps. Test in `test_look.py`.
+
+Checks: pilot 572 OK (3 skipped), bench 99 OK, ordinary tables 121 and 117 steps with 0 cards and 0 of 2 must-pause steps missed.
+
+Hard tier after batch 37: 48 passes in 145 cold runs, across 18 of the 33 tasks. No Skydive baseline has been run.

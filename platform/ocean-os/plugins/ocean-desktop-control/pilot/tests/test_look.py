@@ -374,6 +374,31 @@ class APlaceInAPicture(unittest.TestCase):
         self.assertAlmostEqual(clicks[0]["params"]["x"], 250, delta=1.5)
         self.assertAlmostEqual(clicks[0]["params"]["y"], 240, delta=1.5)
 
+    def test_a_place_in_another_apps_window_is_not_clicked_or_dragged_to(self):
+        h = self._run("click 250 300")
+        h.fake("_fake.config", {"window_at_pid": 4242})       # another app's window is on top there
+        r = h.pilot.say("click that part of the picture")
+        h.wait_done(r["task_id"], timeout=10)
+        self.assertEqual([e for e in h.input_log() if e["method"] in ("click", "drag")], [])
+        drops = [x for x in h.pilot.journal.history(r["task_id"]) if x.get("kind") == "dropped"]
+        self.assertEqual((drops[0]["reason"], drops[0]["pid"]), ("outside the app's windows", 4242))
+        told = [last_user_text(q["body"]) for q in h.model.requests]
+        self.assertTrue(any("was not run: that place is not in" in t for t in told), told[-1][-400:])
+        h.close()
+        # a drag that starts in this app and ends in another app's window is not run either
+        h = self._run("drag 250 300 to 900 300")
+        h.fake("_fake.config", {"window_at_pid": 4242, "window_at_box": [800, 0, 200, 800]})
+        r = h.pilot.say("drag that part of the picture")
+        h.wait_done(r["task_id"], timeout=10)
+        self.assertEqual([e for e in h.input_log() if e["method"] in ("click", "drag")], [])
+        h.close()
+        # and inside this app's own window it runs as before
+        h = self._run("drag 250 300 to 400 300")
+        h.fake("_fake.config", {"window_at_pid": 4242, "window_at_box": [800, 0, 200, 800]})
+        r = h.pilot.say("drag that part of the picture")
+        h.wait_done(r["task_id"], timeout=10)
+        self.assertEqual(len([e for e in h.input_log() if e["method"] == "drag"]), 1, h.input_log())
+
     def test_a_small_control_is_still_clicked_in_its_middle(self):
         h = self._run("click 105 127")          # just inside the corner of the Crop button at 100, 100, 200 x 24
         r = h.pilot.say("click that button")

@@ -2675,6 +2675,22 @@ class Pilot(object):
             task.notes.append("Could not place %s: %s." % (desc, e))
             return "stop"
         t_ground = (time.monotonic() - t0) * 1000
+        if a_run.point is not None and a_run.do in POINTER_KINDS and g.x is not None:
+            # A place the planner names by its coordinates is a place in the app it is looking at.
+            # Live, coordinates it made up sent two drags into another app's window, which then
+            # came to the front. Such a step is not run, whatever is under it.
+            pts = [(g.x, g.y)]
+            if a_run.do == "drag" and a_run.to is not None and not isinstance(a_run.to, int) and cur.frame is not None:
+                pts.append(cur.frame.to_screen(a_run.to[0], a_run.to[1]))
+            other = self._outside_app(cur, pts)
+            if other is not None:
+                task.invalid += 1
+                task.notes.append("%s was not run: that place is not in %s's window, it is in another app's. Use "
+                                  "the places a look gave you for this window (they move when the window moves), "
+                                  "or press an element by its number." % (desc, (cur.app or {}).get("name") or "this app"))
+                self.journal.write(task.id, "dropped", {"action": desc, "reason": "outside the app's windows",
+                                                        "pid": other})
+                return "stop"
         at_failed = False
         risk_cand = g.cand
         # a place inside a picture or other large area, not its middle (actions._exact_point):
@@ -3068,6 +3084,25 @@ class Pilot(object):
         cur.frame = ob.frame      # points in the planner's reply refer to what it saw
         self.journal.write(task.id, "fresh_look", {"summary": cur.summary(), "ms": round(cur.ms, 1)})
         return cur
+
+    def _outside_app(self, cur: Observation, points) -> Optional[int]:
+        """The pid of another app that owns what is at one of these screen points, or None.
+        "Another" means that neither the process a click there would reach nor the owner of the
+        topmost window there is the app in front (or the app behind a panel in front): the
+        helper's own captions lie over other windows, and a save panel is drawn by a service
+        inside the app's window. A point the helper cannot answer for is not called outside."""
+        own = {(cur.app or {}).get("pid"), (cur.behind or {}).get("pid")} - {None}
+        if not own:
+            return None
+        for x, y in points:
+            try:
+                r = self.deskd.call("window_at", {"x": x, "y": y}, timeout=2.0) or {}
+            except DeskdError:
+                continue
+            pid, top = r.get("pid"), r.get("top_window_pid")
+            if pid is not None and pid not in own and (top is None or top not in own):
+                return int(pid)
+        return None
 
     def _element_at(self, x: float, y: float) -> Optional[Candidate]:
         """The element under a screen point, from the helper (ax_at), for a
