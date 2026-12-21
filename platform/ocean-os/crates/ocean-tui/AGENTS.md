@@ -90,8 +90,18 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   plan OAuth does not accept backup labels; reject invalid requests before
   starting the browser flow.
 - While a turn runs, Enter steers it through `POST /v1/agent/sessions/{id}/steer`
-  and Alt+Enter or Tab queues a follow-up. An accepted steer adds a pending
-  `↳ steering: <text>` line keyed by the daemon's `steer_id`. When steering is
+  (passing the known active turn ID in `expected_turn_id`, and falling back to
+  the follow-up queue before an active turn ID is known so a late request cannot
+  land in a successor turn's inbox) and Alt+Enter or Tab queues a
+  follow-up. An accepted steer adds a pending `↳ steering: <text>` line keyed
+  by the daemon's `steer_id`. `AgentTurnEvent::SteeringDelivered` clears the
+  pending state of the matching `steer_id` (reconciling deliveries that arrive
+  before `SteerFinished` within the same session binding and ignoring unknown
+  ids). Only authoritative turn settlement (checking the accepted or observed
+  active turn ID, including finish-before-ACK without disturbing a newer active
+  observed turn) settles remaining pending
+  steers, and turn-generation correlation prevents a late `SteerFinished` from
+  marking pending against a successor turn. When steering is
   unavailable (older daemon, no open turn, full inbox, transport failure) the
   text joins the follow-up queue, or runs at once if the turn already ended. A
   refused or oversized steer goes back to the composer. Results for a session
@@ -432,7 +442,13 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   without draining the visible FIFO. First-session binding re-fences pre-ACK
   intent; plain interrupt, `/new`, session switches, and nonterminal cancel
   failures discard the replacement. Overlays and dictation retain first claim
-  on `Esc`. Verify: `cargo test --locked -p ocean-tui shell::app`.
+  on `Esc`. While busy, the chat panel footer (above the composer) shows a
+  plain `ctrl+enter interrupt & send · esc stop` key hint beside steer/queue
+  (`esc` reads `interrupt & send` when the composer holds a draft; narrow
+  panes fall back to the interrupt shortcuts alone, never clipping a label;
+  the hint is hidden while an overlay or dictation owns the keys);
+  idle and scrolled-idle footers stay blank and the bottom status bar is
+  untouched. Verify: `cargo test --locked -p ocean-tui shell::app`.
   Detached scrollback keeps
   its viewport anchored when live content grows. `/compact` is an idle, bound-session action over the daemon-owned
   atomic compaction route. Replace chat only from the response's bounded public
