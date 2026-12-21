@@ -1031,4 +1031,16 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn argv_mode_off_by_default_and_on_after_with_argv_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        assert!(!BashTool::new().argv_mode());
+        assert!(!BashTool::for_cwd(tmp.path().to_path_buf()).argv_mode());
+        assert!(BashTool::new().with_argv_mode().argv_mode());
+        assert!(BashTool::for_cwd(tmp.path().to_path_buf())
+            .with_argv_mode()
+            .argv_mode());
+    }
 }

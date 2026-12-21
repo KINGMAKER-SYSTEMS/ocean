@@ -2888,6 +2888,30 @@ mod tests {
     }
 
     #[test]
+    fn cached_index_uses_the_default_roots_cache_entry() {
+        let guard = ttl_env_guard();
+        clear_index_cache();
+        std::env::set_var("OCEAN_LONGHOUSE_SKILL_TTL_SECS", "60");
+
+        let a = cached_index();
+        let b = cached_index_for(&SkillRoots::default());
+        assert!(
+            std::sync::Arc::ptr_eq(&a, &b),
+            "cached_index must share the default-roots cache entry"
+        );
+
+        clear_index_cache();
+        let c = cached_index();
+        assert!(
+            !std::sync::Arc::ptr_eq(&a, &c),
+            "clearing the cache must force a fresh default-roots entry"
+        );
+
+        clear_index_cache();
+        drop(guard);
+    }
+
+    #[test]
     fn ttl_zero_disables_cache_and_always_reloads() {
         let guard = ttl_env_guard();
         clear_index_cache();

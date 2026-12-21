@@ -477,6 +477,46 @@ mod tests {
         assert_eq!(client.response(id).await, Err(Error::Malformed));
     }
 
+    #[tokio::test]
+    async fn output_events_route_by_category_into_client_output() {
+        let (mut client, mut adapter) = fake_adapter();
+        let fixture = tokio::spawn(async move {
+            let Message::Request { seq, command } = read_frame(&mut adapter).await.unwrap() else {
+                panic!("expected threads");
+            };
+            assert_eq!(command, "threads");
+            for (n, body) in [
+                json!({"output":"plain;"}),
+                json!({"category":"stdout","output":"out;"}),
+                json!({"category":"stderr","output":"err;"}),
+                json!({"category":"console","output":"console;"}),
+                json!({"category":"stderr","output":42}),
+                json!({"category":"stdout"}),
+                json!({"output":"more;"}),
+                json!({"category":"stderr","output":"err2;"}),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                frame(
+                    &mut adapter,
+                    json!({"type":"event","seq":n + 1,"event":"output","body":body}),
+                )
+                .await;
+            }
+            frame(&mut adapter, json!({"type":"response","seq":9,"request_seq":seq,"command":"threads","success":true})).await;
+        });
+        assert_eq!(client.output().stdout.text(), "");
+        assert_eq!(client.output().stderr.text(), "");
+        let threads = client.begin("threads", json!({})).await.unwrap();
+        client.response(threads).await.unwrap();
+        fixture.await.unwrap();
+        assert_eq!(client.output().stdout.text(), "plain;out;more;");
+        assert_eq!(client.output().stderr.text(), "err;err2;");
+        assert!(!client.output().stdout.truncated);
+        assert!(!client.output().stderr.truncated);
+    }
+
     #[test]
     fn output_accumulates_and_truncates_at_the_exact_limit() {
         let mut output = Output::default();
