@@ -595,3 +595,15 @@ Hard tier, counted by `bench/tally.py`: 69 passes in 216 runs, 16 of 33 tasks pa
 - Both crop and merge runs lost a step to a high card (Save in a keep-or-delete panel, Edit > Delete on a page of the assistant's own copy, OK on a notice). The rules for those cards are unchanged.
 
 Hard tier, counted by `bench/tally.py`: 70 passes in 222 runs, 17 of 33 tasks passed at least once, 17 run. No Skydive baseline has been run.
+
+### Batch 56 (2026-12-21): all 14 tasks the bench may run here, once each
+
+**9 of 14**, against 7 of 14 the last time all were run (batch 48). One run each, so a task or two either way is chance. The model server was also less busy: the middle reply took 2 to 6 s a run, against 7 to 16 s that morning. First step after 7 to 47 s, 8.5 s in the middle.
+
+Passed: activity-monitor-pid, calculator-hex-colours, textedit-combine-memos, finder-dedupe-photos, finder-tidy-downloads (47 s), preview-fill-form, safari-find-reset-code, fontbook-styles, dictionary-definition. Failed: finder-collect-by-content, preview-merge-chapters, preview-crop-annotate, quicktime-trim, fontbook-sample-pdf.
+
+- **Four of the five failures ended at an approval card with nobody there to answer.** Three were at the last save of a new file (crop, trim, font sample); whether those files would have been right is not known. The fourth was inserting pages into the assistant's own copy. The bench declines every high card. The rules for cards are unchanged; changing them needs a person's yes and an outside review.
+- The fifth was ours. A file search had found all three files in 3 ms. Searched again later with ~/Documents beside the task's folder, it ran out of time, found one, and that shorter list replaced the full one. Most of that ~/Documents is in iCloud only, and reading such a file downloads it. A search now never opens a file that is in iCloud only (it still matches its name, and says how many it left), folders share the time evenly, and a search cut short keeps what an earlier one found. The same ~/Documents now takes 1.1 s.
+- `open "Finder"` was looked for in /Applications and failed all five times it was ever sent. An app that is running but not in the usual folders is now brought forward.
+
+Hard tier, counted by `bench/tally.py`: 79 passes in 236 runs, 17 of 33 tasks passed at least once, 17 run. No Skydive baseline has been run.

@@ -535,6 +535,34 @@ class TableGrid(unittest.TestCase):
         two = look("Today at 7:23 AM", extra=[("Images", "Yesterday")])
         self.assertIsNone(match_candidate(folder, two))            # two rows of that name: neither is assumed
 
+    def test_open_brings_a_running_app_forward_when_it_is_in_no_usual_folder(self):
+        """Live: `open "Finder"` was looked for in /Applications and failed, five times out of five."""
+        from pilot import actions as A
+        from pilot.deskd_client import NotFound
+
+        class Client(object):
+            def __init__(self):
+                self.sent = []
+
+            def call(self, method, params, timeout=None):
+                if method == "apps":
+                    return [{"name": "Shelf", "pid": 7, "bundle_id": "test.shelf"}]
+                self.sent.append((method, params))
+                if method == "open":
+                    raise NotFound("not_found", "no such file")
+                return {"ok": True}
+
+        def run(name):
+            c = Client()
+            a = A.Action("open")
+            a.app = name
+            A.execute(a, A.Grounded(None, None, None, "key"), c, lambda: None, None)
+            return c.sent
+        self.assertEqual(run("Shelf")[-1], ("activate", {"pid": 7}))
+        for other in ("Shel", "/tmp/Shelf"):              # not that app: still not found
+            with self.assertRaises(NotFound):
+                run(other)
+
     def test_a_file_is_opened_by_name_from_a_folder_the_task_has_seen(self):
         import tempfile, os
         from pilot.loop import _file_named

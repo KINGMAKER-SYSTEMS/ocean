@@ -234,6 +234,7 @@ class Task(object):
         self.prev_items = None       # what the look the planner last saw showed (observe.items_of)
         self.seen_text = collections.OrderedDict()   # "App: window" -> the main text it showed, newest last
         self.found = set()           # find questions already answered in this task
+        self.search_hits = {}        # type: Dict[str, list]   # what a search for these words has found so far
         self.recalled_for = set()    # apps whose notes were already shown in this task
         self.guided_for = set()      # apps whose help book was already asked about this goal
         self.guides = collections.OrderedDict()   # what the help books said: app or question -> marked lines
@@ -2703,6 +2704,12 @@ class Pilot(object):
         if wide:
             roots = list(self.cfg.place_roots or [home]) if self.cfg.place_search else []
         res = file_search.search(q, roots[:6], budget_ms=self.cfg.file_search_ms)
+        if res.stopped:
+            # Live: a search had found all three files; the same words again, cut short in a big folder,
+            # found one, and that shorter list took the place of the whole one.
+            have = set(h[0] for h in res.hits)
+            res.hits += [h for h in task.search_hits.get(q.lower(), []) if h[0] not in have and os.path.exists(h[0])]
+        task.search_hits[q.lower()] = list(res.hits)
         self.journal.write(task.id, "search", {"query": q, "roots": len(res.roots), "hits": len(res.hits),
                                                "read": res.read, "unread": sum(res.unread.values()),
                                                "stopped": res.stopped, "wide": wide, "ms": round(res.ms, 1)})

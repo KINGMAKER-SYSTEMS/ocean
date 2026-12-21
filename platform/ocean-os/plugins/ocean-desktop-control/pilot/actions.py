@@ -1377,7 +1377,15 @@ def execute(a: Action, g: Grounded, client, guard, ob: Observation) -> Dict[str,
             dp.update(hold_ms=150, dwell_ms=250)
         res = send("drag", dp)
     elif a.do == "open":
-        res = send("open", _open_params(a.app))
+        try:
+            res = send("open", _open_params(a.app))
+        except NotFound:
+            # An app that is running but not in the usual folders. "open Finder" was looked for in
+            # /Applications and failed all five times it was sent: bring the running one forward.
+            info = None if a.app.startswith(("/", "~")) or "://" in a.app else _find_app(client, a.app)
+            if not (info and info.get("pid") and (info.get("name") or "").lower() == a.app.lower()):
+                raise
+            res = send("activate", {"pid": info["pid"]})
         via = "key"
     elif a.do == "activate":
         info = _find_app(client, a.app)

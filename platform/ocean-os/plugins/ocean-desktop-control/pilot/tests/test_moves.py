@@ -2013,6 +2013,32 @@ class FileSearch(unittest.TestCase):
             self.assertIn("    Contracts/2031/renewal.rtf", text)
             self.assertNotIn("quillfeather-pen", text)       # a name with one of the words is not the phrase
 
+    def test_a_search_cut_short_does_not_forget_what_an_earlier_one_found(self):
+        from unittest import mock
+        from pilot import loop as L
+        real, calls = L.file_search.search, []
+
+        def cut_second(q, roots, **kw):
+            res = real(q, roots, **kw)
+            calls.append(q)
+            if len(calls) > 1:
+                res.hits, res.stopped = res.hits[:1], True
+            return res
+
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            return chunks(['search "Quillfeather Partners"', 'search "Quillfeather Partners"', 'done "ok"'][min(n, 3) - 1])
+        self.h = h = Harness(rule)
+        h.fake("_fake.config", {"documents": {"Files": self.dir}})
+        h.fake("_fake.front", {"app": "Files"})
+        with mock.patch.object(L.file_search, "search", cut_second):
+            r = h.pilot.say("gather the Quillfeather Partners papers")
+            h.wait_done(r["task_id"], timeout=20)
+        text = last_user_text(h.model.requests[2]["body"])
+        self.assertEqual(len(calls), 2)
+        self.assertIn("    Contracts/2031/supply.txt", text)
+        self.assertIn("    Contracts/2031/renewal.rtf", text)
+
     def test_with_no_folder_in_front_tests_never_walk_the_home_folder(self):
         def rule(body, idx, srv):
             n = srv.state["n"] = srv.state.get("n", 0) + 1

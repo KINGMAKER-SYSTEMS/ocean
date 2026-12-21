@@ -196,6 +196,39 @@ class PdfSearch(unittest.TestCase):
     def path(self, name):
         return os.path.join(self.dir, name)
 
+    def test_a_large_folder_does_not_keep_a_small_one_from_being_read(self):
+        """Live: ~/Documents was searched beside the task's own folder and used up the time for both."""
+        from unittest import mock
+        big, small = os.path.join(self.dir, "big"), os.path.join(self.dir, "small", "a", "b")
+        os.makedirs(small)
+        for i in range(12):
+            os.makedirs(os.path.join(big, "d%02d" % i))
+            with open(os.path.join(big, "d%02d" % i, "slow.txt"), "w") as f:
+                f.write("nothing")
+        with open(os.path.join(small, "note.txt"), "w") as f:
+            f.write("Quillfeather Partners")
+        real = loop.file_search.read_text
+
+        def slow(path, *a):
+            if path.endswith("slow.txt"):
+                time.sleep(0.05)
+            return real(path, *a)
+        with mock.patch.object(loop.file_search, "read_text", slow):
+            res = loop.file_search.search("quillfeather partners", [big, os.path.join(self.dir, "small")], budget_ms=250)
+        self.assertTrue(res.stopped)
+        self.assertEqual([os.path.basename(h[0]) for h in res.hits], ["note.txt"])
+
+    def test_what_is_only_in_icloud_is_never_opened(self):
+        from unittest import mock
+        for name in ("plan.txt", "budget agreed.txt"):
+            with open(os.path.join(self.dir, name), "w") as f:
+                f.write("budget agreed")
+        with mock.patch.object(loop.file_search, "in_cloud", lambda st: True), \
+                mock.patch.object(loop.file_search, "read_text", side_effect=AssertionError("opened")):
+            res = loop.file_search.search("budget agreed", [self.dir])
+        self.assertEqual([os.path.basename(h[0]) for h in res.hits], ["budget agreed.txt"])     # by its name
+        self.assertIn("in iCloud only", loop.file_search.render(res, "budget agreed"))
+
     def test_words_in_a_pdf_are_found_with_their_page(self):
         write_pdf(self.path("Minutes.pdf"), ["Agenda", "Budget agreed", "Any other business"])
         write_pdf(self.path("Other one.pdf"), ["Nothing here"])

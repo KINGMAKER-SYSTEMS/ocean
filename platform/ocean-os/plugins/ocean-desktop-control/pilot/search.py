@@ -138,6 +138,16 @@ def _size(path: str) -> int:
         return 1 << 60
 
 
+CLOUD = "in iCloud only"
+_DATALESS = 0x40000000      # SF_DATALESS: the name is here, the contents are not
+
+
+def in_cloud(st: os.stat_result) -> bool:
+    """A file or folder whose contents are not on this disk. Reading one downloads it. Live, in a
+    ~/Documents kept mostly in iCloud, each search got through two more files before its time was up."""
+    return bool(getattr(st, "st_flags", 0) & _DATALESS)
+
+
 class Result(object):
     __slots__ = ("hits", "read", "unread", "stopped", "ms", "roots")
 
@@ -157,7 +167,10 @@ def search(query: str, roots: Iterable[str], contents: bool = True, budget_ms: f
     A name matches when every word of the query is in it; text matches the
     whole phrase, case and spacing ignored. Hidden files, app bundles and the
     folders a walk never enters are skipped. Folders are read most recently
-    changed first, so what a task just made is found before the budget ends."""
+    changed first, so what a task just made is found before the budget ends.
+    The roots share the time evenly, so a large one does not keep a small one
+    from being read to its end. What is in iCloud only is matched by name and
+    never opened."""
     res = Result()
     want = fold(query)
     t0 = time.monotonic()
@@ -165,15 +178,17 @@ def search(query: str, roots: Iterable[str], contents: bool = True, budget_ms: f
         return res
     words = [w for w in re.split(r"[^\w]+", want) if w]
     seen = set()
-    stack = []
+    left = []           # one [time spent, folders to read] for each root
     for r in roots:
         r = os.path.realpath(os.path.expanduser(r))
         if os.path.isdir(r) and r not in seen:
-            seen.add(r); stack.append(r); res.roots.append(r)
+            seen.add(r); left.append([0.0, [r]]); res.roots.append(r)
     t_end = t0 + budget_ms / 1000.0
     n = 0
     pdfs = []  # type: List[str]
-    while stack:
+    while any(q for _, q in left):
+        turn = min((x for x in left if x[1]), key=lambda x: x[0])      # the root that has had the least time
+        stack, t_dir = turn[1], time.monotonic()
         d = stack.pop(0)
         subs, files = [], []
         try:
@@ -184,14 +199,18 @@ def search(query: str, roots: Iterable[str], contents: bool = True, budget_ms: f
                     try:
                         if e.is_dir(follow_symlinks=False):
                             if e.name not in SKIP_DIRS and not e.name.endswith(_BUNDLES):
-                                subs.append((e.stat(follow_symlinks=False).st_mtime, e.path))
+                                st = e.stat(follow_symlinks=False)
+                                if in_cloud(st):
+                                    res.unread[CLOUD] = res.unread.get(CLOUD, 0) + 1
+                                else:
+                                    subs.append((st.st_mtime, e.path))
                         elif e.is_file(follow_symlinks=False):
-                            files.append(e.path)
+                            files.append((e.path, in_cloud(e.stat(follow_symlinks=False))))
                     except OSError:
                         continue
         except OSError:
             continue
-        for path in sorted(files):
+        for path, cloud in sorted(files):
             if time.monotonic() >= t_end or n >= max_files:
                 res.stopped = True
                 break
@@ -201,7 +220,10 @@ def search(query: str, roots: Iterable[str], contents: bool = True, budget_ms: f
             if words and all(w in name for w in words):
                 hit = (path, "name", "")
             ext = os.path.splitext(path)[1].lower().lstrip(".")
-            if contents and hit is None:
+            if contents and hit is None and cloud:
+                if ext in TEXT_EXT or ext in OPAQUE_EXT:
+                    res.unread[CLOUD] = res.unread.get(CLOUD, 0) + 1
+            elif contents and hit is None:
                 text = read_text(path, max_bytes)
                 if text is None:
                     if ext == "pdf" and len(pdfs) < PDF_FILES and _size(path) <= PDF_BYTES:
@@ -223,6 +245,7 @@ def search(query: str, roots: Iterable[str], contents: bool = True, budget_ms: f
             rp = os.path.realpath(p)
             if rp not in seen:
                 seen.add(rp); stack.append(p)
+        turn[0] += time.monotonic() - t_dir
     if pdfs:
         _search_pdfs(res, pdfs, want, limit, min(budget_ms, 1500.0))
     res.ms = (time.monotonic() - t0) * 1000
@@ -264,7 +287,7 @@ def render(res: Result, query: str, home: Optional[str] = None, max_chars: int =
     tail = []
     if res.unread:
         tail.append("Not read (their text cannot be read from the disk here; open one to check it): %s."
-                    % ", ".join("%d .%s" % (c, e) for e, c in sorted(res.unread.items())))
+                    % ", ".join("%d %s" % (c, e if e == CLOUD else "." + e) for e, c in sorted(res.unread.items())))
     if res.stopped:
         tail.append("The search ran out of time before every folder was read: name a smaller folder to be sure.")
     if not res.hits:
