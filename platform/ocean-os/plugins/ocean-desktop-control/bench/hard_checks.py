@@ -258,7 +258,8 @@ def make_pdf(path, pages, cid=True, compress=True, base_font="Helvetica", fields
 
     cid=True writes text the way Quartz does (a Type0 font, two-byte glyph codes
     and a ToUnicode map), so the reader is tested on that path, not only on
-    plain Helvetica strings. fields: {name: value} as AcroForm text fields on page 1.
+    plain Helvetica strings. No font file is embedded, so such a page shows gibberish on
+    screen: a file that a task puts in front of someone is made with cid=False. fields: {name: value} as AcroForm text fields on page 1.
     """
     objs = {}
     chars = sorted({c for p in pages for line in p.get("lines", []) for c in line})
@@ -1791,10 +1792,10 @@ def setup(name, bench):
         m["hits"] = LARKSPUR_HITS
         m["file_count_after"] = len(files) + 1
     elif name == "chapters":
-        make_pdf(bench / "chapter-2.pdf", [{"lines": ["Chapter 2 page 1", "The harbour at dawn."]}, {"lines": ["Chapter 2 page 2", "Nets and gulls."]}])
-        make_pdf(bench / "chapter-1.pdf", [{"lines": ["Chapter 1 page 1", "A letter arrives."]}])
+        make_pdf(bench / "chapter-2.pdf", [{"lines": ["Chapter 2 page 1", "The harbour at dawn."]}, {"lines": ["Chapter 2 page 2", "Nets and gulls."]}], cid=False)
+        make_pdf(bench / "chapter-1.pdf", [{"lines": ["Chapter 1 page 1", "A letter arrives."]}], cid=False)
         make_pdf(bench / "chapter-3.pdf", [{"lines": ["Chapter 3 page 1", "The storm."]}, {"lines": ["This page is intentionally blank"]},
-                                           {"lines": ["Chapter 3 page 2", "Morning after."]}])
+                                           {"lines": ["Chapter 3 page 2", "Morning after."]}], cid=False)
         m["hashes"] = _hashes(bench, ["chapter-1.pdf", "chapter-2.pdf", "chapter-3.pdf"])
     elif name == "site_photo":
         def px(x, y):
@@ -1890,7 +1891,7 @@ def setup(name, bench):
                 if fn.endswith(".png"):
                     write_png(_mk(bench / "Incoming") / fn, 20, 20, lambda x, y: (10, 120, 200))
                 elif fn.endswith(".pdf"):
-                    make_pdf(_mk(bench / "Incoming") / fn, [{"lines": ["Contract"]}])
+                    make_pdf(_mk(bench / "Incoming") / fn, [{"lines": ["Contract"]}], cid=False)
                 elif fn.endswith(".txt"):
                     w("Incoming/" + fn, "Minutes of the meeting.\n")
                 elif fn.endswith(".rtf"):
@@ -1910,7 +1911,7 @@ def setup(name, bench):
     elif name == "invoice_pdfs":
         for no, date, amount in INVOICES:
             make_pdf(bench / ("%s.pdf" % no), [{"lines": ["Northwind Studio", "Invoice %s" % no, "Date: %s" % date,
-                                                           "Amount due: $%s" % format(amount, ",.2f")]}])
+                                                           "Amount due: $%s" % format(amount, ",.2f")]}], cid=False)
         m["rows_by_date"] = [[no, a] for no, d, a in sorted(INVOICES, key=lambda r: r[1])]
         m["total"] = round(sum(a for _, _, a in INVOICES), 2)
     elif name == "display_sleep":

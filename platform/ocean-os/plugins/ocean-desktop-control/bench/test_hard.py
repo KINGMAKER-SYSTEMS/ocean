@@ -183,6 +183,20 @@ class TaskFileTests(unittest.TestCase):
 
 @unittest.skipUnless(TOOLS, "needs sips, afconvert, osacompile and osadecompile (they ship with macOS)")
 class FixtureTests(FakeRunnerMixin, unittest.TestCase):
+
+    def test_every_pdf_a_task_shows_can_be_read_on_screen(self):
+        """The chapters once named a font without holding it: the reader here got the words, a person saw
+        gibberish, and a task that asks to leave out one page by its words could not be done."""
+        shown = 0
+        for name in sorted({t["setup"] for t in TASKS if t.get("setup") in hc.SETUPS}):
+            with tempfile.TemporaryDirectory() as d:
+                hc.setup(name, Path(d))
+                for f in Path(d).rglob("*.pdf"):
+                    shown += 1
+                    raw = f.read_bytes()
+                    self.assertFalse(b"/Identity-H" in raw and b"/FontFile" not in raw, "%s: %s" % (name, f.name))
+        self.assertGreater(shown, 6)
+
     def run_kind(self, t, kind):
         b = self.bench(t["id"] + "-" + kind)
         m = hc.setup(t["setup"], b)
