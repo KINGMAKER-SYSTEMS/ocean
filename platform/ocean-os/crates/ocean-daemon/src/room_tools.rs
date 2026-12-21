@@ -2084,4 +2084,56 @@ mod tests {
         assert!(audits.contains("room_tool_github_read_credential_slot_missing"));
         assert!(!audits.contains("github_pat_"));
     }
+
+    const GRANTED_CAPABILITIES_ENV: [&str; 6] = [
+        "OCEAN_AUTH_FILE",
+        "OCEAN_CODEX_AUTH_FILE",
+        "OCEAN_CONFIG_DIR",
+        "OCEAN_MODEL",
+        "OCEAN_YOLO",
+        "OCEAN_AGENTS_DIR",
+    ];
+
+    #[tokio::test]
+    async fn granted_capabilities_is_operator_package_intersection() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _env = TestEnvRestore::capture(&GRANTED_CAPABILITIES_ENV);
+        // The package requests file_issue, room_post, web_fetch and github_read;
+        // the operator grants only two of them.
+        let fixture = outbound_fixture(&["file_issue", "room_post"], &[]).await;
+        let mut granted = granted_capabilities(&binding_for(&fixture));
+        granted.sort();
+        assert_eq!(granted, vec!["file_issue".to_string(), "room_post".into()]);
+        // Requested by the package but not granted by the operator: absent.
+        assert!(!granted.iter().any(|c| c == "web_fetch"));
+        assert!(!granted.iter().any(|c| c == "github_read"));
+    }
+
+    #[tokio::test]
+    async fn granted_capabilities_is_empty_after_reauthorize_bumps_generation() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _env = TestEnvRestore::capture(&GRANTED_CAPABILITIES_ENV);
+        let fixture = outbound_fixture(&["file_issue", "room_post"], &[]).await;
+        let stale = binding_for(&fixture);
+        assert_eq!(granted_capabilities(&stale).len(), 2);
+
+        grant_pin(
+            &fixture.state,
+            &fixture.key,
+            &["file_issue", "room_post"],
+            true,
+        )
+        .await;
+        let live_generation = with_rooms(&fixture.state, |store| {
+            store
+                .room_agent_binding(&fixture.key, "doer")
+                .unwrap()
+                .unwrap()
+                .generation
+        });
+        assert!(live_generation > fixture.admission.generation);
+        // The binding built from the OLD admission holds nothing, though the
+        // live binding still grants the same capabilities.
+        assert!(granted_capabilities(&stale).is_empty());
+    }
 }
