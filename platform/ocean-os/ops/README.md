@@ -283,6 +283,53 @@ unless the file is also not group/other-readable; the other keys still load. Res
 unreachable-hub behavior and the providers that must keep a local login are in
 [Login hub](../docs/OPERATIONS.md#login-hub).
 
+## Browser-pool computer image
+
+`browser-pool/` holds the per-session computer the browser pool leases: a
+`debian:bookworm-slim` image (publishes linux/amd64 and linux/arm64) with
+Chromium headful on Xvfb, openbox, x11vnc bound to loopback, and noVNC.
+`browser-pool/entrypoint.sh` starts them in that order and exits if any child
+stops. Chromium's profile is a temporary directory under `/tmp`, which must be
+a tmpfs mount (`--tmpfs /tmp`); the entrypoint refuses to start otherwise.
+
+```bash
+docker build -t ocean-browser-pool platform/ocean-os/ops/browser-pool
+docker network create ocean-browser-pool-session-1
+docker run -d --name ocean-browser-pool-session-1 \
+  --network ocean-browser-pool-session-1 \
+  --tmpfs /tmp --shm-size=1g \
+  -e VNC_PASSWORD='<pick one>' \
+  -p 127.0.0.1:9222:9222 -p 127.0.0.1:6080:6080 \
+  ocean-browser-pool
+curl -fsS --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:9222/json/version
+curl -fsS -o /dev/null --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:6080/vnc.html
+docker rm -f ocean-browser-pool-session-1
+docker network rm ocean-browser-pool-session-1
+```
+
+- Runtime contract (isolation): CDP has no authentication. Each session must
+  run on its own user-defined network (`--network`), never the default bridge,
+  and no other session or container may join it. Host access stays on the
+  loopback `-p` mappings. Do not share one network between sessions.
+- Startup waits until `/json/version` on 9222 and noVNC on 6080 both answer, and
+  exits non-zero if either never becomes ready. Only then does it log `ready`.
+- SIGTERM or SIGINT stops the container promptly and removes the profile.
+
+- CDP on 9222: Chromium is started with `--remote-debugging-address=0.0.0.0`,
+  but headful Chromium keeps DevTools on loopback, so the entrypoint forwards
+  the container's non-loopback address to it on the same port.
+- noVNC on 6080 (`/vnc.html`). The VNC password is `VNC_PASSWORD` when set;
+  otherwise a random value is printed once to the container log.
+- No host mounts and no credentials are baked in. Chromium runs with
+  `--no-sandbox` because the container has no user namespaces by default.
+- Measured size (arm64, Debian 12, Chromium 156): 459 MB of image content
+  (compressed), but 1.74 GB of on-disk footprint (`docker image ls --tree`
+  disk usage on the overlay2 backend). The disk figure is the one for capacity
+  planning and exceeds the 1.5 GB target. Chromium (about 280 MB installed,
+  with about 90 MB of resources) and its Mesa and GTK stack are most of it.
+  The amd64 build was not run on this host.
+- Contract checks: `cd platform/ocean-os/ops && python3 -B -m unittest test_browser_pool_image`.
+
 ## Run from source
 
 From the Ocean OS component directory, run `./ocean` to build missing local
