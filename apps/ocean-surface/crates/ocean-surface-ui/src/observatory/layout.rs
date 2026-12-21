@@ -291,6 +291,21 @@ mod tests {
     }
 
     #[test]
+    fn grid_to_screen_projects_origin_axes_and_diagonal() {
+        assert_eq!(grid_to_screen(0, 0), (0.0, 0.0));
+        assert_eq!(grid_to_screen(1, 0), (TILE_W / 2.0, TILE_H / 2.0));
+        assert_eq!(grid_to_screen(0, 1), (-TILE_W / 2.0, TILE_H / 2.0));
+        assert_eq!(grid_to_screen(2, 2), (0.0, 2.0 * TILE_H));
+    }
+
+    #[test]
+    fn grid_to_screen_projects_negative_coordinates_symmetrically() {
+        assert_eq!(grid_to_screen(-1, 0), (-TILE_W / 2.0, -TILE_H / 2.0));
+        assert_eq!(grid_to_screen(0, -1), (TILE_W / 2.0, -TILE_H / 2.0));
+        assert_eq!(grid_to_screen(-2, -2), (0.0, -2.0 * TILE_H));
+    }
+
+    #[test]
     fn placement_is_stable_across_input_insertion_order() {
         let mut left = ObservatoryState::default();
         left.nodes
