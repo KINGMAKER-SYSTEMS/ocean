@@ -87,16 +87,41 @@ LIMA_HOST_GATEWAY = "192.168.5.2"  # Lima's host.lima.internal: the pool host's 
 ISOLATION_CHECK_SECONDS = 600
 PROBE_CONNECT_SECONDS = 2
 EGRESS_FIX_TIMEOUT_SECONDS = 60
+EGRESS_CHECK_TARGET = "example.com:443"  # a public name a working box must resolve and reach
+EGRESS_DNS_SECONDS = 8
+# argv: <egress host:port> <target>...; prints "OPEN <target>" per reachable target, then one
+# "EGRESS ok" or "EGRESS <reason>" line for the positive control (resolve the name, TCP connect).
 PROBE_SCRIPT = """
-import socket, sys
-for target in sys.argv[1:]:
+import socket, sys, threading
+egress, targets = sys.argv[1], sys.argv[2:]
+for target in targets:
     host, _, port = target.rpartition(":")
     try:
-        socket.create_connection((host.strip("[]"), int(port)), timeout=%d).close()
+        socket.create_connection((host.strip("[]"), int(port)), timeout=%(connect)d).close()
     except (OSError, ValueError):
         continue
-    print(target, flush=True)
-""" % PROBE_CONNECT_SECONDS
+    print("OPEN", target, flush=True)
+host, _, port = egress.rpartition(":")
+found = []
+def resolve():
+    try:
+        found.extend(socket.getaddrinfo(host, int(port), socket.AF_INET, socket.SOCK_STREAM))
+    except (OSError, ValueError) as exc:
+        found.append(exc)
+worker = threading.Thread(target=resolve, daemon=True)
+worker.start()
+worker.join(%(dns)d)
+if not found:
+    print("EGRESS dns_timeout", flush=True)
+elif isinstance(found[0], Exception):
+    print("EGRESS dns_failed", type(found[0]).__name__, flush=True)
+else:
+    try:
+        socket.create_connection(found[0][4], timeout=%(egress)d).close()
+        print("EGRESS ok", flush=True)
+    except OSError as exc:
+        print("EGRESS connect_failed", type(exc).__name__, flush=True)
+""" % {"connect": PROBE_CONNECT_SECONDS, "egress": PROBE_CONNECT_SECONDS + 3, "dns": EGRESS_DNS_SECONDS}
 DEFAULT_READY_SECONDS = 90.0
 
 # HTTP layer defaults.
@@ -106,6 +131,7 @@ DEFAULT_GATEWAY_PORT = 8766  # gateway.py's default; kept here so main() needs n
 MAX_BODY_BYTES = 64 * 1024
 REQUEST_TIMEOUT_SECONDS = 30
 REQUEST_READ_SECONDS = 30  # total time to receive one request (idle wait, head and body) before the socket is shut
+SWEEP_JOIN_SECONDS = 10  # at shutdown, how long to wait for a running sweep before draining anyway
 MAX_API_CONNECTIONS = 64  # concurrent API connections; more get 503 at once
 
 BYTES_PER_GB = 1 << 30
@@ -431,20 +457,28 @@ class DockerRuntime:
         ]
 
     def create_network(self, session_id):
-        """Create the session's network on a free /24 of the pool range, trying a few random ones."""
+        """Create the session's network on a free /24 of the pool range; returns its gateway (the VM side) IP."""
         for _ in range(NETWORK_CREATE_ATTEMPTS):
-            if self.run(*self._network_args(session_id, secrets.randbelow(256)), check=False).returncode == 0:
-                return network_for(session_id)
+            index = secrets.randbelow(256)
+            if self.run(*self._network_args(session_id, index), check=False).returncode == 0:
+                return f"{NETWORK_SUBNET_PREFIX}.{index}.1"
         raise RuntimeUnavailable(f"network {network_for(session_id)} could not be created")
 
-    def probe_isolation(self, probe_id, targets):
-        """Targets (``host:port``) a throwaway box on a fresh pool network can open a TCP connection to.
+    def probe_isolation(self, probe_id, targets, egress=EGRESS_CHECK_TARGET):
+        """Probe from a throwaway box on a fresh pool network; returns ``(leaks, egress_error)``.
+
+        ``leaks``: the targets (``host:port``) the box can open a TCP
+        connection to, plus ``<network gateway>:22`` (the VM's sshd, which the
+        VM's INPUT rules must hide) when reachable. ``egress_error``: None when
+        the box resolved ``egress`` and connected to it, else the reason. So
+        neither an open box nor a box with no internet passes.
 
         Runs the pool image (``--pull never``) with no privileges on a network
         made exactly like a session's, so the VM firewall applies to it as it
         does to boxes. The network is removed whatever happens.
         """
-        self.create_network(probe_id)
+        gateway = self.create_network(probe_id)
+        targets = [*targets, f"{gateway}:22"]
         try:
             output = self.run(
                 "run", "--rm", "--pull", "never",
@@ -452,11 +486,18 @@ class DockerRuntime:
                 "--label", f"{JOB_LABEL}={self.job}",
                 *HARDENING, "--read-only", "--pids-limit", "16", "--memory", "128m",
                 "--entrypoint", "python3",
-                self.image, "-c", PROBE_SCRIPT, *targets,
+                self.image, "-c", PROBE_SCRIPT, egress, *targets,
             ).stdout
         finally:
             self.run("network", "rm", network_for(probe_id), check=False)
-        return [line.strip() for line in output.splitlines() if line.strip() in targets]
+        leaks, egress_error = [], "probe printed no egress result"
+        for line in output.splitlines():
+            word, _, rest = line.strip().partition(" ")
+            if word == "OPEN" and rest in targets:
+                leaks.append(rest)
+            elif word == "EGRESS":
+                egress_error = None if rest == "ok" else rest
+        return leaks, egress_error
 
     def ensure_egress_rules(self):
         """Run the configured egress-firewall command; True when it exited 0, False when none is set or it failed."""
@@ -511,6 +552,11 @@ class DockerRuntime:
         """
         if vnc_passwords is None:
             raise ValueError("create needs the session's VNC passwords")
+        volume = volume_for(session_id)
+        if self._volume_exists(volume):  # a leftover would hand this launch an earlier profile
+            self.run("volume", "rm", volume, check=False)
+            if self._volume_exists(volume):
+                raise RuntimeUnavailable(f"volume {volume} is left over from an earlier session and cannot be removed")
         self.run(*self._volume_args(session_id))
         container_id = None
         try:
@@ -764,7 +810,7 @@ class PoolService:
             if self._draining:
                 raise PoolError(503, "draining", "pool is draining")
             if self._isolation is not None and not self._isolation["ok"]:
-                raise PoolError(503, "isolation_failed", self._isolation["detail"])
+                raise PoolError(503, self._isolation["code"], self._isolation["detail"])
             if session_id in self._leases:
                 raise PoolError(409, "session_exists", "session already holds a lease")
             if session_id in self._busy:
@@ -869,6 +915,8 @@ class PoolService:
                     lease.ended = True
                     ended.append(lease)
             doomed = orphans + [lease.container for lease in ended]
+            if ended and self._isolation_targets is not None:
+                self._isolation_checked = None  # boxes died under leases (a VM restart?): re-prove isolation now
             sessions = {c.session_id for c in doomed}
             self._busy.update(sessions)
         failure = None
@@ -909,15 +957,18 @@ class PoolService:
         """Refuse leases until a probe proves no box can reach any of ``targets`` (``host:port``)."""
         with self._lock:
             self._isolation_targets = tuple(targets)
-            self._isolation = {"ok": False, "detail": "isolation not checked yet"}
+            self._isolation = {"ok": False, "code": "isolation_failed", "detail": "isolation not checked yet"}
             self._isolation_checked = None
 
     def check_isolation(self):
-        """Probe isolation; on a leak re-apply the egress rules and probe again; record and return the result.
+        """Probe isolation and egress; on a failure re-apply the egress rules and probe again; record the result.
 
-        Self-resolves first and fails closed after: while the result is not
-        ok, ``acquire`` refuses with 503 ``isolation_failed``. A probe that
-        cannot run counts as failed. Returns None when no check is configured.
+        Boxes must not reach the pool host (else 503 ``isolation_failed``) and
+        must reach the internet (else 503 ``egress_broken``: a firewall that
+        drops everything would otherwise read as isolated). Self-resolves
+        first and fails closed after: while the result is not ok, ``acquire``
+        refuses with that code. A probe that cannot run counts as
+        ``isolation_failed``. Returns None when no check is configured.
         """
         targets = self._isolation_targets
         if targets is None:
@@ -926,21 +977,25 @@ class PoolService:
         with self._lock:
             self._busy.add(probe_id)  # reconcile must not remove the probe's network mid-probe
         try:
-            leaks = self._runtime.probe_isolation(probe_id, targets)
+            leaks, egress_error = self._runtime.probe_isolation(probe_id, targets)
             fixed = False
-            if leaks:
+            if leaks or egress_error:
                 fixed = self._runtime.ensure_egress_rules()
                 if fixed:
-                    leaks = self._runtime.probe_isolation(probe_id, targets)
+                    leaks, egress_error = self._runtime.probe_isolation(probe_id, targets)
+            why = "after re-applying the egress rules" if fixed else "and the egress fix is not configured or failed"
             if leaks:
-                why = "after re-applying the egress rules" if fixed else "and the egress fix is not configured or failed"
-                result = {"ok": False, "detail": f"boxes can reach {', '.join(leaks)} {why}"}
+                result = {"ok": False, "code": "isolation_failed", "detail": f"boxes can reach {', '.join(leaks)} {why}"}
+            elif egress_error:
+                result = {"ok": False, "code": "egress_broken",
+                          "detail": f"boxes cannot reach the internet ({egress_error}) {why}"}
             else:
-                result = {"ok": True, "detail": "egress rules re-applied; isolated" if fixed else "isolated"}
+                result = {"ok": True, "code": "ok", "detail": "egress rules re-applied; isolated" if fixed else "isolated"}
         except PoolError as exc:
-            result = {"ok": False, "detail": f"isolation probe could not run: {exc.message}"}
+            result = {"ok": False, "code": "isolation_failed", "detail": f"isolation probe could not run: {exc.message}"}
         except Exception as exc:  # noqa: BLE001 - fail closed on anything
-            result = {"ok": False, "detail": f"isolation probe could not run: {type(exc).__name__}"}
+            result = {"ok": False, "code": "isolation_failed",
+                      "detail": f"isolation probe could not run: {type(exc).__name__}"}
         finally:
             with self._lock:
                 self._busy.discard(probe_id)
@@ -968,7 +1023,7 @@ class PoolService:
         if draining:
             status = "draining"
         elif isolation is not None and not isolation["ok"]:
-            status = "isolation_failed"
+            status = isolation["code"]
         elif free_gb is None:
             status = "unavailable"
         elif free_gb < self.min_free_gb:
@@ -983,7 +1038,7 @@ class PoolService:
             "free_gb": free_gb,
             "min_free_gb": self.min_free_gb,
             "draining": draining,
-            "isolation": None if isolation is None else ("ok" if isolation["ok"] else "failed"),
+            "isolation": None if isolation is None else isolation["code"],
             "isolation_detail": None if isolation is None else isolation["detail"],
         }
 
@@ -1148,21 +1203,36 @@ class PoolHandler(BaseHTTPRequestHandler):
         trickles bytes cannot hold a thread. When the deadline passes the
         socket is shut and the connection ends without a reply.
         """
+        self._read_state = threading.Lock()
+        self._read_done = self._read_aborted = False
         self._read_deadline = threading.Timer(getattr(self.server, "request_read_seconds", REQUEST_READ_SECONDS),
                                               self._abort_read)
         self._read_deadline.daemon = True
         self._read_deadline.start()
         try:
             super().handle_one_request()
+        except OSError:
+            self.close_connection = True  # the peer vanished or the deadline shut the socket: no traceback
         finally:
             self._read_deadline.cancel()
 
     def _abort_read(self):
+        with self._read_state:
+            if self._read_done:
+                return
+            self._read_aborted = True
         self.close_connection = True
         try:
             self.connection.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
+
+    def _request_received(self):
+        """Stop the read deadline; False when it already fired (the socket is shut: do not act on the request)."""
+        self._read_deadline.cancel()
+        with self._read_state:
+            self._read_done = True
+            return not self._read_aborted
 
     def do_GET(self):
         self.route("GET")
@@ -1241,7 +1311,8 @@ class PoolHandler(BaseHTTPRequestHandler):
         try:
             service.authorize(self.headers.get("Authorization"))
         except PoolError as exc:
-            self._read_deadline.cancel()
+            if not self._request_received():
+                return
             bodyless = not self.headers.get("Transfer-Encoding") and (self.headers.get("Content-Length") or "0").strip() == "0"
             try:
                 self.send_error_json(exc.status, exc.code, exc.message, close=not bodyless,
@@ -1250,8 +1321,9 @@ class PoolHandler(BaseHTTPRequestHandler):
                 self.close_connection = True
             return
         body = self.read_body()
-        self._read_deadline.cancel()  # the request is in; handling it may take longer (a launch waits for CDP)
-        if body is None:
+        # The request is in; handling it may take longer (a launch waits for CDP). If the deadline fired first
+        # the reply cannot be delivered, so do not launch a box nobody will hear about.
+        if not self._request_received() or body is None:
             return
         try:
             parts = urlsplit(self.path).path.split("/")[1:]
@@ -1373,7 +1445,9 @@ def serve(server, sweep_seconds=60, gateway=None):
         server.serve_forever()
     finally:
         stop.set()
-        sweeper.join()
+        # Bounded: a sweep stuck on a hung runtime must not push the drain past launchd's exit timeout.
+        # drain() is safe alongside a late sweep step (busy sessions and identity checks).
+        sweeper.join(SWEEP_JOIN_SECONDS)
         if gateway is not None:
             gateway.shutdown()
             gateway.server_close()
