@@ -408,4 +408,38 @@ mod tests {
         let error = read_capped(&dir.path().join("missing"), 4).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
     }
+
+    #[test]
+    fn try_canonicalize_returns_canonical_path_for_existing_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let expected = std::fs::canonicalize(dir.path())
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(try_canonicalize(dir.path().to_str().unwrap()), Ok(expected));
+    }
+
+    #[test]
+    fn try_canonicalize_reports_missing_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let error = try_canonicalize(missing.to_str().unwrap()).unwrap_err();
+        assert!(error.starts_with("cannot resolve path:"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn try_canonicalize_resolves_symlink_to_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let expected = std::fs::canonicalize(&target)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(try_canonicalize(link.to_str().unwrap()), Ok(expected));
+    }
 }
