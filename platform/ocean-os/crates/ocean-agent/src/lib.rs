@@ -14157,10 +14157,12 @@ done
     #[tokio::test]
     async fn ordinary_claude_code_real_turn_keeps_oauth_provider_pin() {
         let config_dir = temp_config_dir("claude-code-pin-survives-real-turn");
+        // Its own env, never the process env: Claude Code routes are re-read
+        // from the turn's env, so the primary's credential must be in it.
         let runtime = runtime_with_env(
             config_dir.clone(),
             provider_config(ProviderId::ClaudeCode, "claude-opus-5-5", true),
-            None,
+            Some(provider_env(&[("CLAUDE_CODE_ACCESS_TOKEN", "cc-bearer")])),
         );
 
         let session_id = runtime
@@ -14513,7 +14515,12 @@ done
         // Turn 1: credentialed claude-code primary is READY at selection,
         // enters the real loop, persists the accepted-user checkpoint, then
         // 429s pre-stream → reroutes to fake-ok.
-        let env = provider_env(&[("OCEAN_PROVIDER_FALLBACK", "fake-ok")]);
+        // Claude Code routes are re-read from the turn's env, so the primary's
+        // credential must be in it for the primary to be ready at selection.
+        let env = provider_env(&[
+            ("OCEAN_PROVIDER_FALLBACK", "fake-ok"),
+            ("CLAUDE_CODE_ACCESS_TOKEN", "cc-bearer"),
+        ]);
         let mut runtime = runtime_with_env(
             config_dir.clone(),
             provider_config(ProviderId::ClaudeCode, "claude-opus-5-5", true),
