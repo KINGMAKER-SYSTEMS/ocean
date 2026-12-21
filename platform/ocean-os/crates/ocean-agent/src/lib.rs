@@ -899,7 +899,14 @@ impl AgentRuntime {
     /// the session had none.
     pub async fn close_browser_session(&self, session_id: &str) -> bool {
         match &self.browser {
-            Some(browser) => browser.close_session(session_id).await,
+            Some(browser) => {
+                // The session's phone, if it leased one, goes back with it.
+                let had_phone = match browser.remote_pool() {
+                    Some(remote) => remote.release_phone(session_id).await,
+                    None => false,
+                };
+                browser.close_session(session_id).await || had_phone
+            }
             None => false,
         }
     }
@@ -5454,6 +5461,16 @@ async fn build_capability_registry(
         browser_provider_config(config_dir, &browser_section),
     ));
     providers.push(browser.clone());
+    // Whole-computer and phone control. Only the remote backend has a box, so
+    // this registers nothing for the local one. Plain HTTP to the pool: no
+    // Chromium code is involved, in any build.
+    if let Some(device) = ocean_runtime::tools::device::DeviceProvider::new(
+        browser.clone(),
+        browser_section.phones,
+        std::time::Duration::from_secs(browser_section.idle_secs),
+    ) {
+        providers.push(Arc::new(device));
+    }
 
     // Code intelligence (W5 of the OMP port). Cheap to register: the provider
     // offers the `lsp` tool only for workspaces where a known language server's

@@ -31,8 +31,8 @@ pub mod remote;
 pub mod tabs;
 
 pub use remote::{
-    BrowserBox, BrowserLease, PoolClock, PoolTokenSource, RemoteBrowserConfig, RemoteBrowserPool,
-    Takeover, DEFAULT_TAKEOVER_TTL,
+    BoxKind, BrowserBox, BrowserLease, DeviceReply, PoolClock, PoolTokenSource,
+    RemoteBrowserConfig, RemoteBrowserPool, Takeover, DEFAULT_TAKEOVER_TTL,
 };
 
 /// What every browser tool answers while the operator has taken the session's
@@ -468,7 +468,11 @@ impl<H: PoolHandle> BrowserPool<H> {
         };
         for session_id in remote.session_ids() {
             if !self.slots().contains_key(&session_id) {
-                remote.release(&session_id).await;
+                // A box only the desktop tools are using is theirs to keep,
+                // renew and give back (`maintain_devices`).
+                if !remote.desktop_in_use(&session_id) {
+                    remote.release(&session_id).await;
+                }
                 continue;
             }
             if !remote.expires_within(&session_id, RENEW_WITHIN) {
@@ -557,10 +561,10 @@ impl<H: PoolHandle> BrowserPool<H> {
                 .filter(|(id, slot)| {
                     Arc::strong_count(slot) == 1
                         && now.saturating_duration_since(slot.last_used()) >= self.idle
-                        && !self
-                            .remote
-                            .as_ref()
-                            .is_some_and(|remote| remote.operator_control(id))
+                        && !self.remote.as_ref().is_some_and(|remote| {
+                            // Desktop tools still using the box keep its browser too.
+                            remote.operator_control(id) || remote.desktop_in_use(id)
+                        })
                 })
                 .map(|(id, _)| id.clone())
                 .collect();
@@ -878,6 +882,11 @@ impl BrowserProvider {
         self.inner.pool.reap_idle().await
     }
 
+    /// Whether a browser is attached to `session_id`'s box right now.
+    pub fn session_has_browser(&self, session_id: &str) -> bool {
+        self.inner.pool.slots().contains_key(session_id)
+    }
+
     /// Close every session's browser, delete every private profile and give
     /// every lease back. The shared browser is left running, so the operator's
     /// window and its logins outlive a daemon restart and are attached to again.
@@ -929,6 +938,11 @@ impl BrowserProvider {
 
     pub async fn reap_idle(&self) -> usize {
         0
+    }
+
+    /// This build attaches no browser to any box.
+    pub fn session_has_browser(&self, _session_id: &str) -> bool {
+        false
     }
 
     pub async fn shutdown_all(&self) {
@@ -2097,6 +2111,41 @@ mod remote_pool_tests {
         h.pool.maintain().await;
         assert_eq!(pool.calls(), ["POST /sessions", "DELETE /sessions/orphan"]);
         assert!(h.remote().boxes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_box_the_desktop_tools_are_using_is_not_taken_from_them() {
+        let pool = MockPool::healthy().await;
+        let mut h = Harness::new(pool.config());
+        h.pool.idle = Duration::from_millis(20);
+        let desktop = |session: &'static str| {
+            let remote = h.remote();
+            async move {
+                remote
+                    .device_action(BoxKind::Desktop, session, "screen_size", &json!({}), false)
+                    .await
+                    .unwrap();
+            }
+        };
+        // "desk" has no browser attached at all; "both" has an idle browser.
+        desktop("desk").await;
+        h.get("both").await.unwrap();
+        desktop("both").await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        h.pool.maintain().await;
+        assert_eq!(h.remote().boxes().len(), 2, "both leases are kept");
+        assert_eq!(h.closes.load(Ordering::SeqCst), 0, "the browser is kept");
+        assert!(!pool.calls().iter().any(|call| call.starts_with("DELETE")));
+
+        // Once the desktop tools have gone idle the boxes are given back:
+        // the bare one by device upkeep, the other by the browser's own reap.
+        let has_browser = |session: &str| h.pool.slots().contains_key(session);
+        h.remote()
+            .maintain_devices(Duration::ZERO, has_browser)
+            .await;
+        h.pool.maintain().await;
+        assert!(h.remote().boxes().is_empty());
+        assert_eq!(h.closes.load(Ordering::SeqCst), 1);
     }
 }
 

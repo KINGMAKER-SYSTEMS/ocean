@@ -28,6 +28,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+mod devices;
+pub use devices::{BoxKind, DeviceReply};
+
 /// Starting a lease boots a container, so it gets longer than the other calls.
 const LEASE_TIMEOUT: Duration = Duration::from_secs(20);
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -84,6 +87,8 @@ pub struct BrowserLease {
 /// the operator has taken it over.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BrowserBox {
+    /// A desktop box (the session's browser computer) or its phone.
+    pub kind: BoxKind,
     pub session_id: String,
     pub vnc_url: String,
     pub vnc_view_url: String,
@@ -138,6 +143,8 @@ pub struct RemoteBrowserPool {
     http: reqwest::Client,
     cfg: RemoteBrowserConfig,
     leases: Mutex<HashMap<String, LeaseState>>,
+    /// Phone leases and desktop-tool use (see `devices`).
+    devices: devices::DeviceState,
     clock: PoolClock,
 }
 
@@ -155,6 +162,7 @@ impl RemoteBrowserPool {
             http,
             cfg,
             leases: Mutex::new(HashMap::new()),
+            devices: devices::DeviceState::default(),
             clock: Arc::new(chrono::Utc::now),
         }
     }
@@ -241,11 +249,12 @@ impl RemoteBrowserPool {
         true
     }
 
-    /// Give every leased browser back.
+    /// Give every leased browser and phone back.
     pub async fn release_all(&self) {
         for session_id in self.session_ids() {
             self.release(&session_id).await;
         }
+        self.release_all_phones().await;
     }
 
     /// `GET /health`: the pool's own status document.
@@ -282,14 +291,16 @@ impl RemoteBrowserPool {
         }
     }
 
-    /// Every leased browser, ordered by session id. A takeover that has run
-    /// out is dropped here before the list is built.
+    /// Every leased box, ordered by session id, a session's desktop before
+    /// its phone. A takeover that has run out is dropped here before the list
+    /// is built.
     pub fn boxes(&self) -> Vec<BrowserBox> {
         let now = (self.clock)();
         let mut boxes: Vec<BrowserBox> = self
             .leases()
             .iter_mut()
             .map(|(session_id, state)| BrowserBox {
+                kind: BoxKind::Desktop,
                 session_id: session_id.clone(),
                 vnc_url: state.lease.vnc_url.clone(),
                 vnc_view_url: state.lease.vnc_view_url.clone(),
@@ -298,7 +309,8 @@ impl RemoteBrowserPool {
                 operator_control_expires_at: state.takeover_until.map(rfc3339),
             })
             .collect();
-        boxes.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+        boxes.extend(self.phone_boxes(now));
+        boxes.sort_by(|a, b| (&a.session_id, a.kind).cmp(&(&b.session_id, b.kind)));
         boxes
     }
 
