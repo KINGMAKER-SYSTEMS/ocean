@@ -780,6 +780,32 @@ mod tests {
     }
 
     #[test]
+    fn allocate_slot_uses_first_slot_for_empty_ledger() {
+        let slot = ledger().allocate_slot(300.0, 200.0);
+
+        assert_eq!(slot, Rect::new(80.0, 80.0, 300.0, 200.0));
+    }
+
+    #[test]
+    fn allocate_slot_skips_occupied_slot() {
+        let mut l = ledger();
+        l.apply_patch(
+            upsert("occupied", Some(Rect::new(80.0, 80.0, 300.0, 200.0))),
+            ActorRef::system(),
+            0,
+        );
+
+        let slot = l.allocate_slot(300.0, 200.0);
+
+        assert_eq!((slot.w, slot.h), (300.0, 200.0));
+        assert!(
+            l.components
+                .values()
+                .all(|component| !slot.intersects(&component.rect))
+        );
+    }
+
+    #[test]
     fn upsert_adds_component_and_bumps_revision() {
         let mut l = ledger();
         assert_eq!(l.revision, 0);

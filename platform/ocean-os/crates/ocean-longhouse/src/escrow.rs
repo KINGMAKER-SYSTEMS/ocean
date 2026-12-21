@@ -1448,6 +1448,70 @@ mod tests {
         assert!(reg.lookup(p.title_id).unwrap().is_some());
     }
 
+    // ---- SqliteTitleRegistry::release, asserted directly ---------------------
+
+    #[test]
+    fn release_marks_live_title_released() {
+        let mut reg = SqliteTitleRegistry::open_in_memory().unwrap();
+        reg.migrate().unwrap();
+        let (title, _secret) = reg
+            .grant(uid(1), uid(10), AgentRole::Firekeeper, 0)
+            .unwrap();
+        assert_eq!(
+            reg.lookup(title.title_id).unwrap().unwrap().status,
+            TitleStatus::Live
+        );
+
+        reg.release(title.title_id, 500).unwrap();
+
+        let after = reg.lookup(title.title_id).unwrap().unwrap();
+        assert_eq!(after.status, TitleStatus::Released);
+        assert_eq!(after.closed_at_ms, Some(500));
+    }
+
+    #[test]
+    fn release_is_idempotent_on_closed_title() {
+        let mut reg = SqliteTitleRegistry::open_in_memory().unwrap();
+        let (title, _secret) = reg
+            .grant(uid(1), uid(10), AgentRole::Firekeeper, 0)
+            .unwrap();
+        reg.release(title.title_id, 500).unwrap();
+
+        reg.release(title.title_id, 900).unwrap();
+
+        let after = reg.lookup(title.title_id).unwrap().unwrap();
+        assert_eq!(after.status, TitleStatus::Released);
+        assert_eq!(after.closed_at_ms, Some(500), "second release is a no-op");
+    }
+
+    #[test]
+    fn release_unknown_title_errors() {
+        let mut reg = SqliteTitleRegistry::open_in_memory().unwrap();
+        let missing = Uuid::new_v4();
+        assert!(matches!(
+            reg.release(missing, 0),
+            Err(EscrowError::UnknownTitle(id)) if id == missing
+        ));
+    }
+
+    #[test]
+    fn released_title_fails_verify_title() {
+        let mut reg = SqliteTitleRegistry::open_in_memory().unwrap();
+        let agent = uid(10);
+        let (title, secret) = reg.grant(uid(1), agent, AgentRole::Firekeeper, 0).unwrap();
+        assert_eq!(
+            reg.verify_title(title.title_id, agent, Some(secret.token())),
+            Ok(())
+        );
+
+        reg.release(title.title_id, 500).unwrap();
+
+        assert_eq!(
+            reg.verify_title(title.title_id, agent, Some(secret.token())),
+            Err(ClaimError::ForgedFirekeeper)
+        );
+    }
+
     // ---- (b) Revoker: graduated recall + unforgeable revocation -------------
 
     // A revoked title fails claim_outcome_persisted EVEN WITH THE RIGHT TOKEN.
