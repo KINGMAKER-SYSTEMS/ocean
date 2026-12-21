@@ -607,4 +607,59 @@ mod tests {
         );
         assert_eq!(state.active_session_id(), Some("sess-42"));
     }
+
+    #[test]
+    fn default_state_has_no_active_pane() {
+        let state = GuiControlState::default();
+
+        assert_eq!(state.active_pane(), None);
+        assert_eq!(state.active_region_label(), REGION_CHAT_INLINE);
+    }
+
+    #[test]
+    fn active_region_label_follows_focus_region() {
+        let mut state = GuiControlState::default();
+
+        state.apply(GuiCommand::FocusRegion {
+            region: RegionId::from(REGION_MAIN_CANVAS),
+        });
+        assert_eq!(state.active_region_label(), REGION_MAIN_CANVAS);
+
+        state.apply(GuiCommand::FocusRegion {
+            region: RegionId::from("no.such.region"),
+        });
+        assert_eq!(state.active_region_label(), REGION_MAIN_CANVAS);
+    }
+
+    #[test]
+    fn component_count_in_region_tracks_mounts_and_unmounts() {
+        let mut state = GuiControlState::default();
+        let region_a = RegionId::from(REGION_CHAT_INLINE);
+        let region_b = RegionId::from(REGION_MAIN_CANVAS);
+        let mount = |region: &RegionId, id: &str| GuiCommand::MountComponent {
+            region: region.clone(),
+            component_id: ComponentId::from(id),
+            kind: "confirm".to_string(),
+            props: json!({}),
+            replace: false,
+        };
+
+        state.apply(mount(&region_a, "a-1"));
+        state.apply(mount(&region_a, "a-2"));
+        state.apply(mount(&region_b, "b-1"));
+
+        assert_eq!(state.component_count_in_region(&region_a), 2);
+        assert_eq!(state.component_count_in_region(&region_b), 1);
+        assert_eq!(
+            state.component_count_in_region(&RegionId::from("no.such.region")),
+            0
+        );
+
+        state.apply(GuiCommand::UnmountComponent {
+            component_id: ComponentId::from("a-1"),
+        });
+
+        assert_eq!(state.component_count_in_region(&region_a), 1);
+        assert_eq!(state.component_count_in_region(&region_b), 1);
+    }
 }
