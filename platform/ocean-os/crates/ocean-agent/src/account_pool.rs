@@ -896,6 +896,62 @@ mod tests {
     }
 
     #[test]
+    fn cooling_lists_active_logins_by_reset_and_expires_them() {
+        let cooldowns = AccountCooldowns::default();
+        let now = Instant::now();
+        for (account, resets_in_secs) in [("later", 3), ("sooner", 1)] {
+            cooldowns.note_limited(
+                "test-provider",
+                account,
+                AccountLimit {
+                    quota_exhausted: false,
+                    resets_in_secs: Some(resets_in_secs),
+                },
+                now,
+            );
+        }
+
+        let cooling = cooldowns.cooling(now);
+        assert_eq!(
+            cooling
+                .iter()
+                .map(|row| (row.account.as_str(), row.resets_in_secs))
+                .collect::<Vec<_>>(),
+            [("sooner", 1), ("later", 3)]
+        );
+        assert_eq!(
+            cooldowns.cooling(now + Duration::from_millis(2_500))[0].resets_in_secs,
+            1
+        );
+        assert!(cooldowns.cooling(now + Duration::from_secs(3)).is_empty());
+    }
+
+    #[test]
+    fn cooling_accounts_reads_daemon_wide_cooldowns() {
+        let provider = format!(
+            "test-cooling-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        );
+        shared_cooldowns().note_limited(
+            &provider,
+            "shared-login",
+            AccountLimit {
+                quota_exhausted: false,
+                resets_in_secs: Some(60),
+            },
+            Instant::now(),
+        );
+
+        let matching = cooling_accounts()
+            .into_iter()
+            .filter(|row| row.provider == provider)
+            .collect::<Vec<_>>();
+        assert_eq!(matching.len(), 1);
+        assert_eq!(matching[0].account, "shared-login");
+    }
+
+    #[test]
     fn one_login_keeps_the_plain_route() {
         assert!(AccountPoolProvider::for_turn(
             "openai-codex",
