@@ -9058,7 +9058,20 @@ mod tests {
         use std::os::unix::fs::symlink;
         let fixture = tempfile::tempdir().unwrap();
         let config_dir = fixture.path().to_path_buf();
-        let rt = AgentRuntime::with_config_dir(config_dir.clone()).unwrap();
+        // Hermetic stand-in for `AgentRuntime::with_config_dir`: that constructor
+        // resolves model/credentials from the real process env (and the auth files
+        // under the real home). Build with an empty injected env instead, then run
+        // the same boot migration the constructor runs before recovery.
+        let boot_runtime = || {
+            let rt = runtime_with_env(
+                config_dir.clone(),
+                provider_config(ProviderId::Fake, "fake-ok", false),
+                Some(provider_env(&[])),
+            );
+            rt.migrate_legacy_sessions();
+            rt
+        };
+        let rt = boot_runtime();
         let root = session::sessions_dir(&config_dir);
         let mut fixtures = Vec::new();
         for status in ["running", "completed", "legacy"] {
@@ -9141,7 +9154,7 @@ mod tests {
             std::fs::write(&stale, original).unwrap();
             std::fs::write(&latest, &bytes).unwrap();
             // Seed conflicts BEFORE the production constructor runs migration.
-            let boot = AgentRuntime::with_config_dir(config_dir.clone()).unwrap();
+            let boot = boot_runtime();
             assert!(boot.interrupt_unfinished_turns().is_empty());
             assert_eq!(std::fs::read(&latest).unwrap(), bytes);
             assert_eq!(std::fs::read(&stale).unwrap(), *original);
