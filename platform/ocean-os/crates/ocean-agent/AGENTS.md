@@ -593,7 +593,9 @@ transcripts by session id.
 - `cargo test -p ocean-agent save_removes_orphaned_duplicate_session_files_across_buckets --locked`
 - `cargo test -p ocean-agent project::tests --locked` — concurrent thread/process
   mutations, complete reader snapshots, and temp-file failure cleanup.
-- `cargo test --locked -p ocean-agent --lib project_instruction`
+- `cargo test --locked -p ocean-agent --lib project_instruction::` covers direct
+  workspace boundary resolution, ancestor traversal, and confined reads, as
+  well as project skill snapshots.
 - `cargo test -p ocean-agent room_history --locked`
 - `cargo test -p ocean-agent room_mail::tests` — page-limit clamping, Unicode
   truncation and message ID bounds; sourced list/read/search data, readable
