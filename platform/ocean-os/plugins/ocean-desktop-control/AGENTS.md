@@ -353,3 +353,32 @@ What the journals showed and what changed:
 Checks after these changes: pilot 568 (3 skipped), bench 76, plugin 45; the two ordinary-step tables (121 and 117 steps) raise no card and miss none of the two steps that must pause.
 
 Hard tier after batch 30: 39 passes in 127 cold runs across all builds. On the build of batches 29 and 30: 10 of 18, five tasks passing both runs and four failing both. No Skydive baseline has been run.
+
+### Batches 31 and 32 (2026-12-20 and 21): the four failing tasks again, and where a run's time goes
+
+- Batch 31 (plain, on the build with the menu read): collect 0 of 4, merge 2 of 3, crop 0 of 4, duplicate photos 0 of 1. Batch 32 (crop, thinking before every step): 0 of 4. No task changed from fail to pass.
+- The menu read worked live at 19 to 101 ms a read. It reported "Undo Crop", "Undo Add Text Box", "Undo Change of Bounds" and "Undo New Folder", and Tools > Crop becoming available once a selection was drawn.
+- The folder jump took a copied place line and went there without asking.
+- Collect: the search listed one of the three files, and the planner ended with a done line claiming a copy that the screen showed had not happened.
+- Crop, plain: cropped and added a text box, then sent the same look with no thought until the pilot asked the user. Crop, thinking: switched Instant Alpha on by mistake and spent the run trying to switch it off, so the reworded risk-mark instruction was not reached.
+- Duplicate photos: went to Terminal; the typed shell command raised a high card and was declined.
+
+Where the time went in batch 31 (four tasks, 1,170 s): the planner's replies 59% (129 replies; whole reply 2.3 to 4.3 s at the median per task), looks by the local vision model 26% (5 to 11 s each), the plan before the first step 7% (18 to 24 s), picture checks 3%, acting and waiting for apps about 5%.
+
+The planner's speed is set by other load on the shared machine, not by this plugin. Same model, same reply lengths, from the journals:
+
+| batch | start | first token, median | writing speed, median |
+|---|---|---|---|
+| 25 | 19:33 | 0.72 s | 354 chars/s |
+| 26 | 19:50 | 0.64 s | 388 chars/s |
+| 27 | 20:16 | 2.6 s | 58 chars/s |
+| 29 | 21:55 | 1.7 s | 93 chars/s |
+| 31 | 23:33 | 1.7 s | 97 chars/s |
+
+With no run of ours going, at 00:02: 19 to 27 tokens a second on a 260-token reply, and the first token at 1.7 to 2.2 s on recorded planner prompts. The other model loaded on that machine was used twice during that 49 s test. Both models fit in memory; they share time on one GPU.
+
+Prompt reuse: of the 3,900 to 4,600 prompt tokens of a step, only the first 2,309 (instructions and goal) came from the server's cache. With a whole prompt cached the first token came at 0.8 s. The observation is rebuilt every turn with its slow-changing parts (places, the planner's notes, earlier steps) placed among the fast-changing ones. Not changed yet.
+
+An earlier offline trial of the two small local models as the planner, on 53 recorded screens: 2.2 s and 4.0 s a reply at the median on the test Mac, and the first command matched the big planner's on 1 of 53. Those models are not a planner.
+
+Hard tier after batch 32: 39 passes in 132 cold runs across all builds. No Skydive baseline has been run.
