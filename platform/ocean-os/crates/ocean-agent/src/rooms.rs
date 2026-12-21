@@ -494,4 +494,73 @@ mod tests {
         assert!(decision.should_convene);
         assert_eq!(decision.target_participant.as_deref(), Some("ocean"));
     }
+
+    fn at(secs: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(secs, 0).expect("valid timestamp")
+    }
+
+    #[test]
+    fn update_name_only_keeps_policy_and_bumps_updated_at() {
+        let mut reg = RoomRegistry::new();
+        let key = RoomKey::new("r1");
+        let policy = RoomTriggerPolicy {
+            on_mention: true,
+            ..Default::default()
+        };
+        reg.create(
+            key.clone(),
+            "Old Name",
+            Some(policy.clone()),
+            at(1_700_000_000),
+        )
+        .unwrap();
+
+        let updated_at = at(1_700_003_600);
+        let rec = reg
+            .update(&key, Some("New Name".into()), None, updated_at)
+            .unwrap();
+
+        assert_eq!(rec.room.name, "New Name");
+        // A `None` trigger_policy argument means unchanged: the create-time policy stays.
+        assert_eq!(reg.trigger_policy(&key), Some(policy));
+        assert_eq!(rec.room.updated_at, updated_at);
+        assert_eq!(reg.get(&key).unwrap().room.updated_at, updated_at);
+    }
+
+    #[test]
+    fn update_sets_then_clears_trigger_policy() {
+        let mut reg = RoomRegistry::new();
+        let key = RoomKey::new("r1");
+        reg.create(key.clone(), "R1", None, at(1_700_000_000))
+            .unwrap();
+
+        // Some(Some(policy)) sets the policy; a `None` name leaves it unchanged.
+        let policy = RoomTriggerPolicy {
+            on_thread_reply: true,
+            ..Default::default()
+        };
+        let set_at = at(1_700_003_600);
+        reg.update(&key, None, Some(Some(policy.clone())), set_at)
+            .unwrap();
+        assert_eq!(reg.trigger_policy(&key), Some(policy));
+        assert_eq!(reg.get(&key).unwrap().room.name, "R1");
+        assert_eq!(reg.get(&key).unwrap().room.updated_at, set_at);
+
+        // Some(None) clears the policy.
+        let cleared_at = at(1_700_007_200);
+        reg.update(&key, None, Some(None), cleared_at).unwrap();
+        assert_eq!(reg.trigger_policy(&key), None);
+        assert_eq!(reg.get(&key).unwrap().room.name, "R1");
+        assert_eq!(reg.get(&key).unwrap().room.updated_at, cleared_at);
+    }
+
+    #[test]
+    fn update_unknown_room_errors() {
+        let mut reg = RoomRegistry::new();
+        let key = RoomKey::new("nope");
+        let err = reg
+            .update(&key, Some("x".into()), None, at(1_700_000_000))
+            .unwrap_err();
+        assert_eq!(err, RoomStoreError::UnknownRoom(key));
+    }
 }

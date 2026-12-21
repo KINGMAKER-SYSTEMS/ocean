@@ -501,4 +501,37 @@ mod tests {
         assert_eq!(head("abc", 10), "abc");
         assert_eq!(tail("abc", 10), "abc");
     }
+
+    #[test]
+    fn pretty_json_pretty_prints_compact_objects() {
+        let compact = r#"{"name":"ocean","count":3,"nested":{"a":1}}"#;
+        let parsed: Value = serde_json::from_str(compact).expect("fixture parses");
+        let expected = serde_json::to_string_pretty(&parsed).expect("serializes");
+        let out = pretty_json(compact.to_string());
+        assert_eq!(out, expected);
+        assert!(out.contains('\n'), "pretty-printed object spans lines");
+    }
+
+    #[test]
+    fn pretty_json_pretty_prints_arrays_and_bare_scalars() {
+        let arr = "[1,2,3]";
+        let expected =
+            serde_json::to_string_pretty(&serde_json::from_str::<Value>(arr).unwrap()).unwrap();
+        assert_eq!(pretty_json(arr.to_string()), expected);
+
+        assert_eq!(pretty_json("42".to_string()), "42");
+        assert_eq!(pretty_json("true".to_string()), "true");
+        assert_eq!(pretty_json("\"hi\"".to_string()), "\"hi\"");
+    }
+
+    #[test]
+    fn pretty_json_returns_non_json_untouched() {
+        let plain = "plain text, not JSON";
+        assert_eq!(pretty_json(plain.to_string()), plain);
+
+        assert_eq!(pretty_json(String::new()), "");
+
+        let truncated = "{\"a\":";
+        assert_eq!(pretty_json(truncated.to_string()), truncated);
+    }
 }

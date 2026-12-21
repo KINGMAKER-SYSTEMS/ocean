@@ -270,6 +270,55 @@ mod tests {
         (a - b).abs() < 1e-9
     }
 
+    fn assert_orthonormal(right: Vec3, up: Vec3, forward: Vec3) {
+        for (name, axis) in [("right", right), ("up", up), ("forward", forward)] {
+            assert!(
+                axis.x.is_finite() && axis.y.is_finite() && axis.z.is_finite(),
+                "{name} is not finite: {axis:?}"
+            );
+            assert!(approx(axis.length(), 1.0), "{name} is not unit: {axis:?}");
+        }
+        assert!(approx(right.dot(up), 0.0));
+        assert!(approx(right.dot(forward), 0.0));
+        assert!(approx(up.dot(forward), 0.0));
+    }
+
+    #[test]
+    fn camera_eye_preserves_distance_and_follows_target() {
+        let mut camera = Camera::new();
+        let eye = camera.eye();
+        assert!(approx((eye - camera.target).length(), 4.5));
+
+        let shift = Vec3::new(1.0, -2.0, 3.0);
+        camera.target = camera.target + shift;
+        assert!(approx((camera.eye() - (eye + shift)).length(), 0.0));
+    }
+
+    #[test]
+    fn camera_basis_is_orthonormal_and_faces_target() {
+        let camera = Camera {
+            target: Vec3::new(1.0, -2.0, 3.0),
+            ..Camera::new()
+        };
+        let (right, up, forward) = camera.basis();
+        assert_orthonormal(right, up, forward);
+        let toward_target = (camera.target - camera.eye()).normalize();
+        assert!(approx((forward - toward_target).length(), 0.0));
+    }
+
+    #[test]
+    fn camera_basis_at_pole_uses_x_axis_fallback() {
+        let camera = Camera {
+            phi: 0.0,
+            ..Camera::new()
+        };
+        let (right, up, forward) = camera.basis();
+        assert_orthonormal(right, up, forward);
+        assert!(approx((forward + WORLD_UP).length(), 0.0));
+        // At this pole, crossing forward (-Y) with the fallback X axis gives +Z.
+        assert!(approx((right - Vec3::new(0.0, 0.0, 1.0)).length(), 0.0));
+    }
+
     #[test]
     fn vec3_cross_dot_normalize() {
         let i = Vec3::new(1.0, 0.0, 0.0);
