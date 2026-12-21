@@ -366,6 +366,56 @@ docker network rm ocean-browser-pool-session-1
   The amd64 build was not run on this host.
 - Contract checks: `cd platform/ocean-os/ops && python3 -B -m unittest test_browser_pool_image`.
 
+## Phone pool (prototype)
+
+Status: a design and an offline prototype. Nothing is deployed, no phone has
+ever been started, and no Docker image has been built. The design is in
+[`docs/specs/2026-12-21-ocean-vm-phone-box.md`](../docs/specs/2026-12-21-ocean-vm-phone-box.md).
+
+`ops/phone-pool/` holds code for a disposable Android phone per agent session.
+`PhoneRuntime` extends the browser pool's `DockerRuntime`, so an unchanged
+`PoolService` can lease phones. Each session is two containers on its own
+Docker network:
+
+- The phone: a privileged redroid container (`redroid/redroid:14.0.0_64only-240527`)
+  with `/data` on a named volume.
+- The viewer: an unprivileged sidecar (`ocean-phone-viewer`) that shares the
+  phone's network namespace. It runs adb, scrcpy on Xvfb, x11vnc and noVNC
+  (port 6080). The phone's adb port 5555 is never published. Only noVNC is
+  published, on `127.0.0.1`.
+
+The viewer has a control VNC password and a separate view-only one, so x11vnc
+itself enforces view-only. Agent actions run adb inside the viewer from a
+closed list: `tap`, `swipe`, `type`, `key`, `open_url`, `launch`,
+`install_apk`, `screenshot`, `ui_dump`, `list_packages` and `screen_size`.
+Arguments are checked and shell-quoted first. Apps that need Google Play
+services do not work, and nothing here passes Play Integrity.
+
+Still to build: the HTTP `kind` field, the daemon `phone_*` tools and the
+operator grid tiles. The HTTP and daemon parts are not in this prototype.
+
+Stage 0 is the one-time operator step on the host that will run phones. Do it
+before anything else. It needs the host owner's OK on a shared machine.
+
+1. Create a dedicated VM with no host mounts:
+   `colima start --profile ocean-phones --vm-type vz --arch aarch64 --cpus 8 --memory 16 --disk 40 --mount none --runtime docker`.
+2. Install `linux-modules-extra-$(uname -r)` in the VM, make `binder_linux`
+   load at boot with `devices=binder,hwbinder,vndbinder`, and load it now.
+3. Pull the pinned redroid image and build `ocean-phone-viewer` from
+   `ops/phone-pool` (it needs the `SCRCPY_SERVER_SHA256` build argument).
+4. Run the proof commands in section 7 of the spec (`uname -r`, `dpkg -s`,
+   `modprobe`, `ls /dev/binder*`, `getconf PAGESIZE`, `/proc/filesystems`,
+   `docker images`). If the page size is not 4096 or the binder devices are
+   missing, stop: the design does not hold on that host.
+
+The exact commands are in section 8 of the spec. Checks run offline, with no
+Docker:
+
+```sh
+cd platform/ocean-os
+python3 -B -m unittest discover -s ops/phone-pool -p 'test_*.py'
+```
+
 ## Run from source
 
 From the Ocean OS component directory, run `./ocean` to build missing local
