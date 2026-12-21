@@ -129,7 +129,8 @@ PLAN = ("Your plan for this goal. You wrote it at the start, with time to think:
 PICTURE = ("The picture is the screen as it is now, with everything but the front window painted grey. A place in it, as "
            "x y from 0 to 1000, is the same place in click and drag. Judge from the picture what is already done and what "
            "is not, and send the command for the next part that is not. Send look only with words, for something too small "
-           "to make out.")
+           "to make out. Typing, choosing a colour or style, drawing, looking and exporting to a new file are ordinary "
+           "steps and take no mark.")
 
 _PLAN_DONE = re.compile(r"^\d+[.)]\s*(?:[^:]{1,40}:\s*)?done\b", re.I)
 

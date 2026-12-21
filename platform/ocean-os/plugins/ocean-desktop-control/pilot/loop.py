@@ -227,6 +227,7 @@ class Task(object):
         self.said = []             # type: List[str]   # the planner's own remarks, carried as its working memory
         self.working = None        # type: Optional[str]   # what it last worked out on paper before a command
         self.panel_commit = None   # type: Optional[Dict[str, Any]]   # a Save / Export just pressed in a file panel
+        self.panel_places = set()  # folders a panel was in that the planner was told this task had not used
         self.panel_told = 0        # times the planner was told the panel is in another folder of the same name
         self.acted = []            # type: List[Tuple[str, str]]   # each action that ran: its key, and the screen it was chosen on
         self.repeat_warned = 0
@@ -1564,6 +1565,14 @@ class Pilot(object):
                            % (where, known, ('it lists "%s", which is not there' % one_line(odd, 60)) if odd
                               else "it lists nothing and that folder has files", where))
                 self.journal.write(task.id, "panel_mismatch", {"where": where, "odd": one_line(odd, 60)})
+            else:
+                other = panels.elsewhere(ob, task.places)
+                if other and other[0] not in task.panel_places:
+                    task.panel_places.add(other[0])
+                    out.append('This panel is in the folder "%s", which this task has not used so far (it has used: %s). '
+                               'If the file belongs in one of those, send goto "%s" before pressing the panel\'s button.'
+                               % (other[0], ", ".join('"%s"' % k for k in other[1]), other[1][0]))
+                    self.journal.write(task.id, "panel_elsewhere", {"where": other[0], "used": other[1]})
         pc = task.panel_commit
         if pc and not in_panel:
             asking = any(c.role == "AXButton" and (c.label or "").strip().lower() in ("replace", "cancel")

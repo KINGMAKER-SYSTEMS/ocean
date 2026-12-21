@@ -98,6 +98,18 @@ def mismatch(ob: Observation, places: Dict[str, str]) -> Optional[Tuple[str, str
     return None
 
 
+def elsewhere(ob: Observation, places: Dict[str, str]) -> Optional[Tuple[str, List[str]]]:
+    """(the folder the panel is in, the folders this task has used) when the panel's is none of them:
+    apps open a panel in the folder they used last, which has nothing to do with this task. None when
+    it is one of them, or when there is nothing to compare."""
+    where = panel_where(ob)
+    known = [os.path.basename(d.rstrip("/")) for d in known_dirs(places)]
+    known = [k for i, k in enumerate(known) if k and k not in known[:i]]
+    if not where or not known or where in known:
+        return None
+    return where, known[:3]
+
+
 def written(dirs: List[str], name: str, since: float, wait_s: float = 0.8) -> Optional[str]:
     """The file called `name` (with or without an extension) written at or after `since` in one of `dirs`."""
     stem = os.path.splitext(name)[0] if "." in name else name

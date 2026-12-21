@@ -674,6 +674,10 @@ class FilePanelFolder(unittest.TestCase):
             self.assertIsNone(panels.mismatch(self.panel(["hardware"], lister=False), places))
             self.assertIsNone(panels.mismatch(self.panel(["hardware"], where="Documents"), places))
             self.assertIsNone(panels.mismatch(wrong, {"a": mine, "b": old}))
+            # a folder this task has not used is named together with the ones it has; one it has used is not
+            self.assertEqual(panels.elsewhere(self.panel([], where="Documents"), places), ("Documents", ["Bench"]))
+            self.assertIsNone(panels.elsewhere(wrong, places))
+            self.assertIsNone(panels.elsewhere(self.panel([], where="Documents"), {}))
             # where the file went, from the disk
             t0 = time.time()
             self.assertIsNone(panels.written([mine], "invoices", t0, wait_s=0.0))
