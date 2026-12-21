@@ -38,8 +38,8 @@ from .observe import (DIALOG_SUBROLES, READABLE_ROLES, ROW_ROLES, Candidate, Fra
 from .places import FILE_PANEL_BUTTONS, PlaceIndex, file_panel, resolve_place
 from . import panels
 from . import search as file_search
-from .risk import (ORDER, bare_site, canon_combo, classify, host_was_asked_for, is_nav_combo, is_shell,
-                   review_text, web_host)
+from .risk import (ORDER, bare_site, canon_combo, classify, host_was_asked_for, is_nav_combo, is_return_combo,
+                   is_shell, review_text, web_host)
 
 def _norm_title(s: str) -> str:
     return re.sub(r"\s+", " ", (s or "")).strip().casefold()
@@ -207,6 +207,8 @@ class Task(object):
         self.repeat_warned = 0
         self.declined = 0          # reviews the person said no to in this task
         self.declined_what = []    # type: List[str]  # those actions, as they were described
+        self.declined_ctl = set()  # the controls they would have pressed, as (role, name): a no is to the control
+        self.look_cache = {}       # type: Dict[Tuple[str, str, str], Tuple[list, str]]  # an unchanged picture, asked again
         self.held_back = None      # type: Optional[Tuple[str, int]]  a risky step held back mid-reply, and in which cycle
         self.drag_check = None     # type: Optional[Dict[str, Any]]  rows a drag and drop should have moved
         self.model_failures = 0
@@ -1765,9 +1767,10 @@ class Pilot(object):
         t0 = time.monotonic()
         call = ModelCall()
         prev = None
-        boxes, answer, err, frame, digest = [], "", None, None, ""
+        boxes, answer, err, frame, digest, cached = [], "", None, None, "", None
         try:
-            params = {"max_width": self.cfg.capture_max_width, "format": "jpeg", "quality": 0.7, "out": "b64"}
+            params = {"max_width": min(self.cfg.capture_max_width, self.cfg.look_max_width), "format": "jpeg",
+                      "quality": 0.7, "out": "b64"}
             wf = cur.window.get("frame") if isinstance(cur.window, dict) else None
             cap = None
             if isinstance(wf, (list, tuple)) and len(wf) == 4 and wf[2] >= 80 and wf[3] >= 80:
@@ -1782,19 +1785,24 @@ class Pilot(object):
                 raise ValueError("no screenshot")
             frame = Frame.from_capture(cap)
             digest = hashlib.sha256(b64.encode()).hexdigest()[:12]
-            with self._cv:
-                if self.epoch != epoch_box[0] or self.stopped:
-                    return "abandon"
-                prev, self._call = self._call, call
-            self._caption("Looking at the picture.", "status", 6000)
-            for _ in self.sight.stream(grounders.look_messages(kind, q, b64), call,
-                                       160 if kind == "ask" else 500, {"reasoning_effort": "none"}):
-                pass
-            text = grounders.strip_thinking(call.text or "")
-            if kind == "ask":
-                answer = one_line(text, 400)
+            cached = task.look_cache.get((digest, kind, q.lower()))
+            if cached is not None:
+                boxes, answer = list(cached[0]), cached[1]     # the same picture, the same question
             else:
-                boxes = grounders.parse_boxes(text)
+                with self._cv:
+                    if self.epoch != epoch_box[0] or self.stopped:
+                        return "abandon"
+                    prev, self._call = self._call, call
+                self._caption("Looking at the picture.", "status", 6000)
+                for _ in self.sight.stream(grounders.look_messages(kind, q, b64), call,
+                                           160 if kind == "ask" else 500, {"reasoning_effort": "none"}):
+                    pass
+                text = grounders.strip_thinking(call.text or "")
+                if kind == "ask":
+                    answer = one_line(text, 400)
+                else:
+                    boxes = grounders.parse_boxes(text)
+                task.look_cache[(digest, kind, q.lower())] = (list(boxes), answer)
         except ModelCancelled:
             return "abandon"
         except (DeskdError, ModelError, ModelTimeout, ModelUnavailable, ValueError, OSError) as e:
@@ -1812,7 +1820,8 @@ class Pilot(object):
             places.append((one_line(label, 60).replace(";", ",") or "(no name)", ax, ay, bx, by))
         self.journal.write(task.id, "look", {"mode": kind, "query": q, "ms": ms, "model": self.sight.model,
                                              "error": err, "things": [list(p) for p in places],
-                                             "answer": answer or None, "image": digest})
+                                             "answer": answer or None, "image": digest,
+                                             "cached": cached is not None})
         key = "look %s %s" % (q.lower(), digest)
         again = key in task.found
         task.found.add(key)
@@ -2584,8 +2593,11 @@ class Pilot(object):
                               "Do not choose it again: use a keyboard shortcut, a menu, or type a "
                               "path instead." % (desc, again))
         # review
-        if v.tier in ("medium", "high") and desc in task.declined_what:
-            # the person already said no to exactly this: it is not put to them again
+        if (v.tier in ("medium", "high") and desc in task.declined_what) or \
+                _reaches_declined(task.declined_ctl, a_run, g, cur):
+            # the person already said no to exactly this, or to pressing this very control (now
+            # reached by its number in a new list, by a click, or by the key that presses it):
+            # it is not put to them again, and it does not run
             self.emit("step", n=task.steps + 1, action=pub, target=target, risk=v.tier, ok=False,
                       error="declined (already)", ms=_ms(observe_ms, plan_ms, t_ground, 0, 0), via=g.via)
             task.declined_again += 1
@@ -2593,9 +2605,10 @@ class Pilot(object):
                 self._finish(task, False, "Not done: %s was declined." % (a.summary or desc), "interrupted")
                 return "end"
             task.think_next = True
-            task.notes.append("You sent %s again. The person said no to it and it will never run. Reach the goal "
-                              "another way, in the apps' own windows and menus; if there is none, say what could "
-                              "not be done with done." % desc)
+            task.notes.append("You sent %s again. The person said no to it and it will never run, by this command "
+                              "or by any other that does the same thing (a key, a click, a menu item). Carry on with "
+                              "whatever of the goal does not need it, in the apps' own windows and menus; if "
+                              "nothing is left, say what could not be done with done." % desc)
             return "stop"
         if v.tier == "medium" and task.declined:
             # once the person has said no in a task, nothing risky in it runs on a countdown
@@ -2624,15 +2637,19 @@ class Pilot(object):
                     return "abandon"
                 task.declined += 1
                 task.declined_what.append(desc)
+                if g.cand is not None and (g.cand.label or "").strip():
+                    task.declined_ctl.add(_ctl_key(g.cand))
                 if task.declined >= max(1, self.cfg.max_declines):
                     self._finish(task, False, "Not done: %s was declined." % (a.summary or desc), "interrupted")
                     return "end"
                 # "No, not that": the action is not done and must not be asked
                 # for again; the goal may still be reachable another way.
-                task.notes.append("%s %s and was not done. Do not propose it or anything like it again. If the "
-                                  "goal can be reached another way, do that; if not, say what could not be done "
-                                  "with done." % (desc, "got no answer from the person" if via == "timeout" else
-                                                  "was declined by the person"))
+                task.notes.append("%s %s and was not done. Do not propose it again, and do not get the same "
+                                  "result by another command (a key, a click, a menu item): that will not run "
+                                  "either. If the rest of the goal can be reached without it, do that; if not, say "
+                                  "what could not be done with done."
+                                  % (desc, "got no answer from the person" if via == "timeout" else
+                                     "was declined by the person"))
                 self.journal.write(task.id, "declined", {"action": desc, "n": task.declined})
                 task.think_next = True     # another way has to be found: worth a moment's thought
                 return "stop"
@@ -2661,11 +2678,13 @@ class Pilot(object):
         outcome = "ran"
         res = {"via": g.via}
         task.steps += 1
-        if a.do in ("press", "click") and g.cand is not None and g.cand.role == "AXButton" \
-                and FILE_PANEL_BUTTONS.match(g.cand.label or "") and file_panel(cur):
-            # a Save / Export in a file panel: the next look says, from the disk, where the file went
+        by_button = a.do in ("press", "click") and g.cand is not None and g.cand.role == "AXButton" \
+            and FILE_PANEL_BUTTONS.match(g.cand.label or "")
+        if (by_button or (a.do == "key" and is_return_combo(a.combo or ""))) and file_panel(cur):
+            # a Save / Export in a file panel, by its button or by Return: the next look says, from
+            # the disk, where the file went
             task.panel_commit = {"name": panels.panel_name(cur), "where": panels.panel_where(cur),
-                                 "button": one_line(g.cand.label, 20), "t": time.time()}
+                                 "button": one_line(g.cand.label, 20) if by_button else "Save", "t": time.time()}
         try:
             res = execute(a_run, g, self.deskd, guard, cur)
         except Abandon as e:
@@ -3232,6 +3251,27 @@ def _keep_text(seen: "collections.OrderedDict", ob: Observation) -> List[Tuple[s
 
 
 # commands that can fall back to finding their target by sight, and what they become at a point
+def _ctl_key(c: Candidate) -> Tuple[str, str]:
+    return (c.role or "", " ".join((c.label or "").lower().split()))
+
+
+def _reaches_declined(declined: set, a: Action, g, cur: Observation) -> bool:
+    """Whether this step presses a control the person already said no to in this task:
+    the control itself, however it is numbered now, or the key that presses the button
+    in front (Return, Enter, Space) while that control is on the screen. Typing a new
+    line into a text area is not that."""
+    if not declined:
+        return False
+    if a.do in ("press", "click", "double_click") and g.cand is not None:
+        return _ctl_key(g.cand) in declined
+    if a.do == "key" and (is_return_combo(a.combo or "") or canon_combo(a.combo or "") == canon_combo("space")):
+        f = cur.focused()
+        if f is not None and f.role == "AXTextArea":
+            return False
+        return any(c.enabled and _ctl_key(c) in declined for c in cur.candidates)
+    return False
+
+
 LOOK_TURNS = 4     # planner turns that what a look saw stays in front of it
 _SIGHT_VERBS = {"press": "click", "click": "click", "double_click": "double_click", "right_click": "right_click"}
 _NAV_KEYS = frozenset(["up", "down", "left", "right", "pageup", "pagedown", "tab", "space", "home", "end"])

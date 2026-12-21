@@ -127,6 +127,15 @@ class Look(unittest.TestCase):
         shown = [i for i, t in enumerate(self._planner_texts(h)) if "green square:" in t]
         self.assertEqual(shown, list(range(1, LOOK_TURNS + 1)))
 
+    def test_the_same_picture_asked_again_is_answered_without_the_model(self):
+        h, done = self._run(['look "the company logo"', 'look "the company logo"', 'done "ok"'],
+                            '[{"label": "logo", "bbox_2d": [10, 10, 110, 60]}]')
+        self.assertEqual(len(self.sight_bodies), 1)
+        rows = [x for x in h.pilot.journal.history(done["task_id"]) if x.get("kind") == "look"]
+        self.assertEqual([r["cached"] for r in rows], [False, True])
+        self.assertEqual(rows[0]["things"], rows[1]["things"])
+        self.assertIn("You looked at this same picture before", self._planner_texts(h)[2])
+
     def test_not_seen_and_a_broken_answer_are_said_plainly(self):
         h, done = self._run(['look "the company logo"', 'done "ok"'], "[]")
         self.assertIn('"the company logo" was not seen in it', self._planner_texts(h)[1])

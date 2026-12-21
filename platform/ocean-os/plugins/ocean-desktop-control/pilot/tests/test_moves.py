@@ -921,6 +921,45 @@ class AfterANo(unittest.TestCase):
         self.assertIn("The person said no to it and it will never run",
                       last_user_text(h.model.requests[3]["body"]))
 
+    def test_a_no_to_a_button_is_a_no_to_the_key_that_presses_it(self):
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            return chunks(['press "Send"', "key return", "key space", 'done "Not sent."'][min(n, 4) - 1])
+        self.h = h = Harness(rule)
+        h.fake("_fake.front", {"app": "Mail"})
+        r = h.pilot.say("send it")
+        h.wait_event(lambda e: e["event"] == "review")
+        h.pilot.decide("deny")
+        done = h.wait_done(r["task_id"], timeout=15)
+        self.assertEqual([e["method"] for e in h.input_log() if e["method"] in ("key", "ax_press", "click")], [])
+        self.assertEqual(len([e for e in h.events if e["event"] == "review"]), 1)      # asked once, never again
+        self.assertFalse(done["ok"])                                                   # the second try ends it
+        self.assertIn("by any other that does the same thing", last_user_text(h.model.requests[2]["body"]))
+
+    def test_what_counts_as_the_declined_control(self):
+        from pilot.actions import ground
+        from pilot.loop import _ctl_key, _reaches_declined
+        from pilot.tests.test_units import el, obs
+
+        def reaches(line, els):
+            ob = obs(els, app="Mail")
+            act = validate(parse_reply(line)[1][0], ob)
+            send = next(c for c in ob.candidates if c.label == "Send")
+            return _reaches_declined({_ctl_key(send)}, act, ground(act, ob), ob)
+        send, other = el(1, "AXButton", "Send"), el(2, "AXButton", "Save Draft")
+        field = el(3, "AXTextField", desc="Subject", actions=(), focused=True)
+        area = el(4, "AXTextArea", desc="Message body", actions=(), focused=True)
+        self.assertTrue(reaches("press 1", [send, other]))                 # the control itself, whatever its number
+        self.assertTrue(reaches("click 2", [other, send]))
+        self.assertFalse(reaches("press 2", [send, other]))                # another control
+        self.assertTrue(reaches("key return", [send, other]))              # the key that presses the button in front
+        self.assertTrue(reaches("key space", [send, other]))
+        self.assertTrue(reaches("key return", [send, field]))              # Return in a one-line field commits
+        self.assertFalse(reaches("key return", [send, area]))              # Return in a text area is a new line
+        self.assertFalse(reaches("key cmd+a", [send, other]))
+        self.assertFalse(reaches('type "hello"', [send, area]))
+        self.assertFalse(_reaches_declined(set(), validate(parse_reply("key return")[1][0], obs([send])), None, obs([send])))
+
     def test_after_a_no_nothing_risky_runs_on_a_countdown(self):
         # a different risky step after the no: it would have run by itself when its
         # countdown ended; now it waits for a yes, gets none, and the task ends

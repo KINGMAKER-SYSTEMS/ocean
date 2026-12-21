@@ -325,7 +325,7 @@ LOOK_LIST = ("This is one window of a Mac app. List each distinct thing drawn in
              "shows: shapes, panels, photos, charts, blocks of text. Leave out the app's own toolbar, buttons and "
              'title bar. Reply with only JSON: [{"label": "<a few words: colour and what it is>", '
              '"bbox_2d": [x1, y1, x2, y2]}], at most 12 items.')
-LOOK_FIND = ('Find {target} in this screenshot. Reply with only JSON: [{{"label": "<what it is>", '
+LOOK_FIND = ('Find {target} in this screenshot. Reply with only JSON: [{{"label": "<a few words: its colour and what it shows>", '
              '"bbox_2d": [x1, y1, x2, y2]}}], one item for each match, at most 6. Reply [] if it is not there.')
 LOOK_ASK = ("Answer from what this screenshot shows, in one or two short sentences. Say so if it cannot be told "
             "from the screenshot. The question: {target}")

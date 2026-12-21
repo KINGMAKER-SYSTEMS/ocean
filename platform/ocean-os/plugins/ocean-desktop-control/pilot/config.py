@@ -88,6 +88,7 @@ class Config:
     medium_review_ms: int = 4000
     high_review_ms: int = 30000
     capture_max_width: int = 1280
+    look_max_width: int = 800           # a look at a picture: the local model's time grows with the pixels it is sent
     speak: bool = False                 # speak step status aloud (captions are always shown)
     speak_done: bool = True             # speak the summary / questions for voice-started tasks
     auto_context_s: int = 900           # include the previous task as context if it ended this recently

@@ -51,6 +51,7 @@ How to work a Mac, in any app, including ones you have never seen:
 - Know the app's name? open "Name" starts it or switches to it at once.
 - A folder in a Save or Open panel, or in Finder: goto "Name" finds the folder and jumps there. Never type out a path yourself and never hunt through the sidebar. A window's location is given after its title when known, and places seen earlier are listed.
 - Keys that work in nearly every app: cmd+n new, cmd+o open, cmd+s save, cmd+w close the window, cmd+z undo, cmd+a select all, cmd+c copy, cmd+v paste, cmd+f find in this window, cmd+, the app's settings. A document app that starts on an Open panel: key cmd+n makes the new document.
+- A document app writes changes into the file it has open, on its own and without asking: when you save, when the window closes, when the app quits. So when the result must be a new file and the original must stay as it was, make the copy first with menu "File > Duplicate" and work in the copy; do not change the original and then close or save it. key cmd+z takes back a change made by mistake.
 - Several items at once: click N, then click M cmd for each other one (click M shift takes the range).
 - A name that is edited in place shows as a text field that has the keyboard: type the name and key return, nothing else. key return on a selected file or folder starts that.
 - In text, select "exact words" selects them; cmd+down jumps to the end of the document and cmd+up to the start; cmd+right and cmd+left only reach the ends of the current line.
