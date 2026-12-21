@@ -388,6 +388,125 @@ mod tests {
         }
     }
 
+    fn admitted_event(execution_id: &str) -> crate::EventEnvelope {
+        use crate::*;
+        EventEnvelope {
+            schema_version: SCHEMA_VERSION,
+            cursor: Cursor::new(0),
+            event_id: format!("event-{execution_id}"),
+            observatory_id: "obs".into(),
+            daemon_instance_id: "daemon".into(),
+            occurred_at: "2026-07-17T00:00:00.000Z".into(),
+            recorded_at: "2026-07-17T00:00:00.000Z".into(),
+            kind: EventKind::ExecutionAdmitted,
+            truth: TruthProvenance::HostObserved,
+            producer: Producer {
+                kind: ProducerKind::Daemon,
+                id: "ocean-daemon".into(),
+            },
+            topology: Topology {
+                execution_id: execution_id.into(),
+                root_execution_id: "root".into(),
+                parent_execution_id: None,
+                edge_id: None,
+                session_id: "session".into(),
+                turn_id: "turn".into(),
+                request_id: "request".into(),
+            },
+            correlation: Correlation {
+                tool_call_id: None,
+                permission_id: None,
+            },
+            visibility: Visibility::Metadata,
+            payload: EventPayload::ExecutionAdmitted {
+                phase: ExecutionPhase::Admitted,
+                labels: vec!["safe".into()],
+            },
+        }
+    }
+
+    /// A temp store holding two admitted executions ("parent", "other-parent") under "root".
+    fn store_with_parents() -> (tempfile::TempDir, ObservatoryStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ObservatoryStore::open(
+            &dir.path().join("obs.db"),
+            crate::RetentionPolicy::default(),
+        )
+        .unwrap();
+        store.append_event(admitted_event("root")).unwrap();
+        store.append_event(admitted_event("parent")).unwrap();
+        store.append_event(admitted_event("other-parent")).unwrap();
+        (dir, store)
+    }
+
+    #[test]
+    fn validate_admission_fresh_then_idempotent_replay() {
+        let (_dir, store) = store_with_parents();
+        let mut admissions = AdmissionRegistry::default();
+        let mut bindings = BindingRegistry::new();
+        let config = AdmissionConfig::default();
+        let request = safe_request();
+
+        let first =
+            validate_admission(&request, &store, &mut admissions, &mut bindings, config).unwrap();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(admissions.by_idempotency_key.len(), 1);
+        assert_eq!(first.root_execution_id, "root");
+
+        let second =
+            validate_admission(&request, &store, &mut admissions, &mut bindings, config).unwrap();
+        assert_eq!(first.execution_id, second.execution_id);
+        assert_eq!(first.edge_id, second.edge_id);
+        assert_ne!(first.binding_token, second.binding_token);
+        assert_eq!(bindings.len(), 2);
+        assert_eq!(admissions.by_idempotency_key.len(), 1);
+    }
+
+    #[test]
+    fn validate_admission_reused_key_with_different_parameters_conflicts() {
+        let (_dir, store) = store_with_parents();
+        let mut admissions = AdmissionRegistry::default();
+        let mut bindings = BindingRegistry::new();
+        let config = AdmissionConfig::default();
+        let request = safe_request();
+        validate_admission(&request, &store, &mut admissions, &mut bindings, config).unwrap();
+
+        let mut other_producer = safe_request();
+        other_producer.producer_id = "extension:other".into();
+        let mut other_parent = safe_request();
+        other_parent.parent_execution_id = "other-parent".into();
+        for changed in [other_producer, other_parent] {
+            assert!(matches!(
+                validate_admission(&changed, &store, &mut admissions, &mut bindings, config),
+                Err(AdmissionError::IdempotencyConflict)
+            ));
+        }
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(admissions.by_idempotency_key.len(), 1);
+    }
+
+    #[test]
+    fn validate_admission_unsafe_producer_records_nothing() {
+        let (_dir, store) = store_with_parents();
+        let mut admissions = AdmissionRegistry::default();
+        let mut bindings = BindingRegistry::new();
+        let mut request = safe_request();
+        request.producer_id = "has space/and\nnewline".into();
+
+        assert!(matches!(
+            validate_admission(
+                &request,
+                &store,
+                &mut admissions,
+                &mut bindings,
+                AdmissionConfig::default()
+            ),
+            Err(AdmissionError::UnsafeMetadata)
+        ));
+        assert!(admissions.by_idempotency_key.is_empty());
+        assert!(bindings.is_empty());
+    }
+
     fn repeated(count: usize) -> String {
         "a".repeat(count)
     }
