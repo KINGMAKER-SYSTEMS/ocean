@@ -1433,6 +1433,67 @@ mod tests {
             .collect()
     }
 
+    #[tokio::test]
+    async fn require_grant_allows_granted_capability() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _env = TestEnvRestore::capture(&[
+            "OCEAN_AUTH_FILE",
+            "OCEAN_CODEX_AUTH_FILE",
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_MODEL",
+            "OCEAN_YOLO",
+            "OCEAN_AGENTS_DIR",
+        ]);
+        let fixture = outbound_fixture(&["room_post"], &[]).await;
+        let binding = binding_for(&fixture);
+
+        assert_eq!(binding.require_grant("room_post", "room_post"), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn require_grant_refuses_ungranted_capability() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _env = TestEnvRestore::capture(&[
+            "OCEAN_AUTH_FILE",
+            "OCEAN_CODEX_AUTH_FILE",
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_MODEL",
+            "OCEAN_YOLO",
+            "OCEAN_AGENTS_DIR",
+        ]);
+        let fixture = outbound_fixture(&["room_post"], &[]).await;
+        let binding = binding_for(&fixture);
+
+        let error = binding
+            .require_grant("web_fetch", "web_fetch")
+            .expect_err("the room did not grant web_fetch");
+        assert!(error.contains("`web_fetch`"), "{error}");
+        assert!(error.contains("is not granted"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn require_grant_refuses_granted_capability_after_cancellation() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _env = TestEnvRestore::capture(&[
+            "OCEAN_AUTH_FILE",
+            "OCEAN_CODEX_AUTH_FILE",
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_MODEL",
+            "OCEAN_YOLO",
+            "OCEAN_AGENTS_DIR",
+        ]);
+        let fixture = outbound_fixture(&["room_post"], &[]).await;
+        let binding = binding_for(&fixture);
+
+        assert_eq!(binding.require_grant("room_post", "room_post"), Ok(()));
+        binding.cancel.cancel();
+
+        let error = binding
+            .require_grant("room_post", "room_post")
+            .expect_err("cancellation must take precedence over the grant");
+        assert_eq!(error, "this turn is no longer current");
+    }
+
     /// Every outbound tool refuses when the room did not grant it: an ungranted
     /// binding builds none of them, and a tool built some other way still
     /// refuses on the call and records that refusal.

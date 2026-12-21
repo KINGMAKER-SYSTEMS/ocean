@@ -847,6 +847,84 @@ mod tests {
         assert_eq!(s.load().unwrap(), ledger);
     }
 
+    /// Apply one upsert to the ledger in memory only (nothing persisted).
+    fn apply_in_memory(ledger: &mut CanvasLedger, id: &str) {
+        let env = upsert_env(ledger, id, ledger.revision + 1);
+        let SurfacePatch::UpsertComponent { component } = env.patch else {
+            unreachable!("upsert_env builds an upsert");
+        };
+        let patch = SurfacePatch::UpsertComponent { component };
+        ledger.apply_patch(patch, ActorRef::system(), ledger.revision as i64);
+    }
+
+    fn log_text(s: &CanvasStore) -> String {
+        fs::read_to_string(s.patch_log_path()).unwrap_or_default()
+    }
+
+    #[test]
+    fn persist_snapshot_captures_unpersisted_state_and_truncates_log() {
+        let root = temp_root("snap-truncate");
+        let s = store(&root);
+        let mut ledger = CanvasLedger::new("canvas:main", "sess:1", CanvasMode::Freeform);
+        apply_and_persist(&s, &mut ledger, "a");
+        apply_and_persist(&s, &mut ledger, "b");
+        assert!(!log_text(&s).trim().is_empty(), "log should hold patches");
+
+        // Change the ledger without persisting, as a merged peer snapshot would.
+        apply_in_memory(&mut ledger, "peer");
+        assert_ne!(s.load().unwrap(), ledger, "disk is behind memory");
+
+        s.persist_snapshot(&ledger);
+
+        assert!(
+            log_text(&s).trim().is_empty(),
+            "patch log must be empty after persist_snapshot"
+        );
+        let loaded = s.load().expect("load after persist_snapshot");
+        assert_eq!(loaded, ledger);
+        assert!(loaded.component(&ComponentId::new("peer")).is_some());
+    }
+
+    #[test]
+    fn persist_snapshot_creates_missing_canvas_dir() {
+        let root = temp_root("snap-mkdir");
+        let s = store(&root);
+        let mut ledger = CanvasLedger::new("canvas:main", "sess:1", CanvasMode::Freeform);
+        apply_in_memory(&mut ledger, "a");
+        assert!(!s.canvas_dir.exists(), "canvas dir must not exist yet");
+
+        s.persist_snapshot(&ledger);
+
+        assert!(s.canvas_dir.is_dir(), "canvas dir should be created");
+        assert!(s.snapshot_path().is_file(), "snapshot should be written");
+        assert!(log_text(&s).trim().is_empty());
+        assert_eq!(s.load().unwrap(), ledger);
+    }
+
+    #[test]
+    fn persist_snapshot_rewrites_where_empty_persist_is_a_noop() {
+        let root = temp_root("snap-contrast");
+        let s = store(&root);
+        let mut ledger = CanvasLedger::new("canvas:main", "sess:1", CanvasMode::Freeform);
+        apply_and_persist(&s, &mut ledger, "a");
+        let before = fs::read(s.snapshot_path()).unwrap();
+
+        apply_in_memory(&mut ledger, "peer");
+
+        // A snapshot already exists and no boundary is crossed: a no-op.
+        s.persist(&ledger, &[]);
+        assert_eq!(
+            fs::read(s.snapshot_path()).unwrap(),
+            before,
+            "persist(&ledger, &[]) must leave the snapshot unchanged"
+        );
+
+        s.persist_snapshot(&ledger);
+        let after = fs::read(s.snapshot_path()).unwrap();
+        assert_ne!(after, before, "persist_snapshot must rewrite the snapshot");
+        assert_eq!(s.load().unwrap(), ledger);
+    }
+
     /// Crash-safety regression (P1 from PR #41 review): at a snapshot boundary the
     /// boundary patch must be appended to the log BEFORE the snapshot is written,
     /// so a crash after the append but before/during the snapshot write still
