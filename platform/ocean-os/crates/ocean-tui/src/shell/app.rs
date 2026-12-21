@@ -523,6 +523,14 @@ struct ModelConfigTask {
     handle: tokio::task::JoinHandle<()>,
 }
 
+#[derive(Default)]
+struct SessionTitleSaveState {
+    latest_generation: u64,
+    in_flight_generation: Option<u64>,
+    queued: Option<(u64, String)>,
+    last_confirmed: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PendingModelPin {
     /// `None` only while the first session is still being created.
@@ -550,6 +558,11 @@ struct PendingNewSession {
 }
 
 const MAX_NEW_SESSION_CANCEL_ATTEMPTS: u8 = 3;
+
+struct PendingInterruptSend {
+    prompt: String,
+    binding_generation: u64,
+}
 
 struct PendingPermissionSubmit {
     token: String,
@@ -589,6 +602,7 @@ pub struct App {
     /// Esc may land before either acknowledgement path exposes the request id.
     /// Keep that stop intent armed and fire it the instant the id arrives.
     interrupt_pending: bool,
+    pending_interrupt_send: Option<PendingInterruptSend>,
     /// Monotonic identity for the current session binding. A→B→A rebinding
     /// cannot make an old completion current merely because the UUID matches.
     session_binding_generation: u64,
@@ -624,6 +638,18 @@ pub struct App {
     /// Latest session model read/save. Same-session saves serialize so an older
     /// already-admitted PATCH cannot commit after a newer selection.
     model_config_task: Option<ModelConfigTask>,
+    /// Monotonic local rename generation fencing delayed `/rename` completions.
+    session_title_generation: u64,
+    /// Per-session serialized rename queue so rapid `/rename` commands and
+    /// A→B→A switches never race or let an older rename overwrite a newer one.
+    session_title_saves: HashMap<AgentSessionId, SessionTitleSaveState>,
+    /// Monotonic epoch advanced whenever a daemon-confirmed title is applied,
+    /// reconciling in-flight discovery scans started before that confirmation.
+    session_title_epoch: u64,
+    confirmed_session_titles: HashMap<String, (u64, String)>,
+    rail_dirty: bool,
+    rail_loading: bool,
+    rail_refresh_generation: u64,
     /// Local selection awaiting durable session authority. Revisioned events
     /// remain observable while this optimistic selection is pending; the PATCH
     /// response/event revision decides which authority is newest.
@@ -943,6 +969,7 @@ impl App {
             session_id: None,
             active_request_id: None,
             interrupt_pending: false,
+            pending_interrupt_send: None,
             session_binding_generation: 0,
             stream_generation: 0,
             session_activity_probe_generation: 0,
@@ -955,6 +982,13 @@ impl App {
             model_config_revision: None,
             authoritative_model: None,
             model_config_task: None,
+            session_title_generation: 0,
+            session_title_saves: HashMap::new(),
+            session_title_epoch: 0,
+            confirmed_session_titles: HashMap::new(),
+            rail_dirty: false,
+            rail_loading: false,
+            rail_refresh_generation: 0,
             pending_model_pin: None,
             stream_task: None,
             health_task: None,
@@ -2306,7 +2340,7 @@ impl App {
     fn press(&mut self, btn: Btn) {
         match btn {
             Btn::Sessions => {
-                self.show_sessions = !self.show_sessions;
+                self.set_sessions_visible(!self.show_sessions);
                 if !self.show_sessions && self.focus == Focus::Sessions {
                     self.focus_to(Focus::Center);
                 }
@@ -2517,6 +2551,7 @@ impl App {
         let tray_was_visible = self.tray.is_visible();
         let mut follow_up = None;
         let mut settle_new_session_after_update = false;
+        let mut settle_interrupt_send_after_update = false;
         match &action {
             Action::Quit => {
                 self.herdr.release();
@@ -2531,6 +2566,98 @@ impl App {
                 }
                 self.restart_requested = true;
                 return;
+            }
+            Action::SetSessionTitle(title) => {
+                if let Some(session_id) = self.session_id {
+                    self.session_title_generation = self.session_title_generation.wrapping_add(1);
+                    let generation = self.session_title_generation;
+                    let state = self.session_title_saves.entry(session_id).or_default();
+                    state.latest_generation = generation;
+                    let already_running = state.in_flight_generation.is_some();
+                    if already_running {
+                        state.queued = Some((generation, title.clone()));
+                    } else {
+                        state.in_flight_generation = Some(generation);
+                        state.queued = None;
+                        self.start_session_title_save(session_id, generation, title.clone());
+                    }
+                    self.set_notice(
+                        if self.chat.is_busy() || self.compacting_session == Some(session_id) {
+                            "rename queued · waiting for active session operation".into()
+                        } else if already_running {
+                            "rename queued · waiting for prior rename".into()
+                        } else {
+                            "renaming session…".into()
+                        },
+                    );
+                } else {
+                    self.set_notice("no session yet — send a message first".into());
+                }
+            }
+            Action::SessionTitleWaiting {
+                session_id,
+                generation,
+            } => {
+                if self.session_id == Some(*session_id)
+                    && self.session_title_saves.get(session_id).is_some_and(|s| {
+                        s.in_flight_generation == Some(*generation)
+                            && s.latest_generation == *generation
+                    })
+                {
+                    self.set_notice("rename queued · waiting for active session operation".into());
+                }
+            }
+            Action::SessionTitleResolved {
+                session_id,
+                generation,
+                result,
+            } => {
+                let Some(state) = self.session_title_saves.get_mut(session_id) else {
+                    return;
+                };
+                if state.in_flight_generation != Some(*generation) {
+                    return;
+                }
+                state.in_flight_generation = None;
+                let confirmed = result
+                    .as_ref()
+                    .ok()
+                    .filter(|s| s.session_id == *session_id && !s.title.trim().is_empty())
+                    .map(|s| s.title.clone());
+                if let Some(title) = confirmed.as_ref() {
+                    state.last_confirmed = Some(title.clone());
+                }
+                if state.latest_generation != *generation {
+                    if let Some((next_gen, next_title)) = state.queued.take() {
+                        state.in_flight_generation = Some(next_gen);
+                        self.start_session_title_save(*session_id, next_gen, next_title);
+                        return;
+                    }
+                }
+                let fallback = state.last_confirmed.take();
+                self.session_title_saves.remove(session_id);
+                match (confirmed, result) {
+                    (Some(title), _) => {
+                        self.apply_confirmed_session_title(*session_id, &title);
+                        if self.session_id == Some(*session_id) {
+                            self.set_notice(format!("session renamed · {title}"));
+                        }
+                    }
+                    (None, other) => {
+                        if let Some(title) = fallback {
+                            self.apply_confirmed_session_title(*session_id, &title);
+                        }
+                        if self.session_id == Some(*session_id) {
+                            let msg = match other {
+                                Err(e) => {
+                                    format!("could not rename session · {}", errfmt::humanize(e))
+                                }
+                                Ok(_) => "could not rename session".into(),
+                            };
+                            self.set_notice(msg);
+                        }
+                    }
+                }
             }
             Action::Status(s) => self.set_notice(s.clone()),
             Action::Error(s) => self.set_notice(errfmt::humanize(s)),
@@ -2608,6 +2735,7 @@ impl App {
             Action::TurnSendFailed {
                 submission_id, err, ..
             } if self.chat.has_pending_submission(*submission_id) => {
+                settle_interrupt_send_after_update = true;
                 self.pending_images.append(&mut self.in_flight_images);
                 self.active_request_id = None;
                 self.pending_permission_submit = None;
@@ -2660,6 +2788,7 @@ impl App {
                     .chat
                     .acceptance_already_finished(*submission_id, *turn_id);
                 if already_finished {
+                    settle_interrupt_send_after_update = true;
                     // The terminal event won the race; do not resurrect its id
                     // as a live cancellation target after it already settled.
                     self.active_request_id = None;
@@ -2690,7 +2819,7 @@ impl App {
                         self.set_pending_new_session_request(turn_id.0);
                         self.start_pending_new_session_cancel(turn_id.0);
                     } else if self.interrupt_pending {
-                        follow_up = Some(Action::InterruptTurn);
+                        self.request_turn_interrupt();
                     }
                 }
             }
@@ -2723,6 +2852,7 @@ impl App {
                 }
             }
             Action::RequestNewSession { cwd } => {
+                self.pending_interrupt_send = None;
                 if let Some(pending) = self.pending_new_session.as_mut() {
                     // Keep the old session bound even if the UI's busy bit has
                     // cleared; repeating `/new` is the retry affordance after
@@ -2861,6 +2991,7 @@ impl App {
                                     None => (false, None),
                                 };
                             if installed {
+                                settle_interrupt_send_after_update = true;
                                 self.herdr.resolve_activity();
                                 follow_up = model_follow_up
                                     .or_else(|| self.chat.release_recovered_queued_prompt());
@@ -3147,6 +3278,7 @@ impl App {
                                 None => (false, None),
                             };
                         if installed {
+                            settle_interrupt_send_after_update = true;
                             self.clear_compact_hold();
                             follow_up = model_follow_up
                                 .or_else(|| self.chat.release_recovered_queued_prompt());
@@ -3169,42 +3301,19 @@ impl App {
                 }
             }
             Action::InterruptTurn => {
-                if let Some(request_id) = self.active_request_id {
-                    self.interrupt_pending = false;
-                    self.set_notice("interrupt requested…".into());
-                    if tokio::runtime::Handle::try_current().is_ok() {
-                        let client = self.client.clone();
-                        let tx = self.actions_tx.clone();
-                        tokio::spawn(async move {
-                            let _ = tx.send(Action::InterruptFinished(
-                                client.cancel_request(request_id).await,
-                            ));
-                        });
-                    }
-                } else if self.chat.is_busy()
-                    && !self.chat.has_pending_turn_submission()
-                    && self.session_id.is_some()
+                self.pending_interrupt_send = None;
+                self.request_turn_interrupt();
+            }
+            Action::InterruptAndSend { prompt } => {
+                if self.chat.is_busy() || self.active_request_id.is_some() || self.interrupt_pending
                 {
-                    let session_id = self.session_id.unwrap();
-                    self.interrupt_pending = false;
-                    self.set_notice("interrupt requested…".into());
-                    if tokio::runtime::Handle::try_current().is_ok() {
-                        let client = self.client.clone();
-                        let tx = self.actions_tx.clone();
-                        tokio::spawn(async move {
-                            let _ = tx.send(Action::InterruptFinished(
-                                client.cancel_session_active_request(session_id).await,
-                            ));
-                        });
-                    }
-                } else if self.chat.is_busy() {
-                    self.interrupt_pending = true;
-                    self.set_notice(
-                        "stop armed · cancelling as soon as the turn is accepted".into(),
-                    );
+                    self.pending_interrupt_send = Some(PendingInterruptSend {
+                        prompt: prompt.clone(),
+                        binding_generation: self.session_binding_generation,
+                    });
+                    self.request_turn_interrupt();
                 } else {
-                    self.interrupt_pending = false;
-                    self.set_notice("nothing is running".into());
+                    follow_up = Some(self.chat.begin_interrupt_send_submission(prompt.clone()));
                 }
             }
             Action::InterruptFinished(result) => match result {
@@ -3246,6 +3355,7 @@ impl App {
                             self.set_notice("nothing is running".into());
                         }
                     } else {
+                        self.pending_interrupt_send = None;
                         self.set_notice(errfmt::humanize(error));
                     }
                 }
@@ -3311,10 +3421,11 @@ impl App {
                             self.set_pending_new_session_request(turn_id.0);
                             self.start_pending_new_session_cancel(turn_id.0);
                         } else if self.interrupt_pending {
-                            follow_up = Some(Action::InterruptTurn);
+                            self.request_turn_interrupt();
                         }
                     }
                     AgentTurnEvent::TurnFinished { turn_id, .. } => {
+                        settle_interrupt_send_after_update = true;
                         let matched_active_request = self.active_request_id == Some(turn_id.0);
                         if matched_active_request {
                             self.active_request_id = None;
@@ -3461,7 +3572,10 @@ impl App {
                         }
                         Err(error) => {
                             self.active_dictation_id = None;
-                            self.set_notice(errfmt::humanize(error));
+                            // Local capture errors are already user-facing; humanize
+                            // would truncate the fix hint and misread words like
+                            // "unauthorized" as LLM credential errors.
+                            self.set_notice(error.clone());
                         }
                     }
                 }
@@ -3497,7 +3611,10 @@ impl App {
                         }
                         Err(error) => {
                             self.active_dictation_id = None;
-                            self.set_notice(errfmt::humanize(error));
+                            // Local capture errors are already user-facing; humanize
+                            // would truncate the fix hint and misread words like
+                            // "unauthorized" as LLM credential errors.
+                            self.set_notice(error.clone());
                         }
                     }
                 }
@@ -3618,6 +3735,7 @@ impl App {
             Action::ResumeSessionsLoaded {
                 workspace_root,
                 include_all,
+                title_epoch,
                 fell_back_global,
                 sessions,
             } => {
@@ -3625,13 +3743,34 @@ impl App {
                     self.resume_loading = false;
                     self.resume_fallback_global = *fell_back_global;
                     if self.resume_open {
-                        self.resume_sessions = sessions.clone();
+                        let mut sessions = sessions.clone();
+                        let missing = self.reconcile_confirmed_titles(&mut sessions, *title_epoch);
+                        self.resume_sessions = sessions;
                         let visible = self.resume_filtered().len();
                         self.resume_sel = self.resume_sel.min(visible.saturating_sub(1));
+                        if missing {
+                            self.request_resume_sessions();
+                        }
+                    }
+                }
+            }
+            Action::RailSessionsLoaded {
+                generation,
+                title_epoch,
+                sessions,
+            } => {
+                if *generation == self.rail_refresh_generation {
+                    self.rail_loading = false;
+                    let mut sessions = sessions.clone();
+                    let _ = self.reconcile_confirmed_titles(&mut sessions, *title_epoch);
+                    self.rail.replace_sessions(sessions);
+                    if self.rail_dirty && self.show_sessions {
+                        self.request_rail_sessions();
                     }
                 }
             }
             Action::ResumeSession { id, path, cwd } => {
+                self.pending_interrupt_send = None;
                 if self
                     .pending_new_session
                     .as_ref()
@@ -3645,9 +3784,15 @@ impl App {
                 if !self.set_active_project(cwd.clone()) {
                     return;
                 }
+                let local_path = crate::shell::sessions::find_session_path(&id.0.to_string());
+                let baseline_path = if local_path.as_os_str().is_empty() {
+                    path
+                } else {
+                    &local_path
+                };
                 self.chat
-                    .load_history(crate::shell::sessions::load_transcript(path));
-                self.bind_session_with(*id, false); // transcript came from disk
+                    .load_history(crate::shell::sessions::load_transcript(baseline_path));
+                self.bind_session_with(*id, baseline_path.as_os_str().is_empty());
                 self.rail.live_id = Some(id.0.to_string());
                 if self.compacting_session != Some(*id)
                     && !self.sessions_requiring_sync.contains(id)
@@ -3694,7 +3839,7 @@ impl App {
             }
             Action::Navigate(nav) => match *nav {
                 Nav::Sessions => {
-                    self.show_sessions = true;
+                    self.set_sessions_visible(true);
                     self.focus_to(Focus::Sessions);
                 }
                 Nav::Files => {
@@ -3797,6 +3942,7 @@ impl App {
             // `/new`: drop the bound session (and its stream) so the next turn
             // mints a fresh one; the chat cleared its own transcript already.
             Action::NewSession => {
+                self.pending_interrupt_send = None;
                 let pending = self
                     .pending_new_session
                     .as_ref()
@@ -4660,6 +4806,16 @@ impl App {
         if self.interrupt_pending && !self.chat.is_busy() {
             self.interrupt_pending = false;
         }
+        if !settle_new_session_after_update
+            && settle_interrupt_send_after_update
+            && !self.chat.is_busy()
+        {
+            if let Some(pending) = self.pending_interrupt_send.take() {
+                if pending.binding_generation == self.session_binding_generation {
+                    follow_up = Some(self.chat.begin_interrupt_send_submission(pending.prompt));
+                }
+            }
+        }
         if !settle_new_session_after_update {
             if let Some(next) = chat_follow_up {
                 self.dispatch(next);
@@ -4741,6 +4897,101 @@ impl App {
     fn pending_model_for_session(&self, session_id: AgentSessionId) -> Option<&str> {
         self.pending_model_pin_for_session(session_id)
             .map(|pending| pending.model.as_str())
+    }
+
+    fn apply_confirmed_session_title(&mut self, session_id: AgentSessionId, title: &str) {
+        let id = session_id.to_string();
+        self.session_title_epoch = self.session_title_epoch.wrapping_add(1);
+        self.confirmed_session_titles
+            .insert(id.clone(), (self.session_title_epoch, title.to_string()));
+        for session in &mut self.resume_sessions {
+            if session.id == id {
+                session.title = title.to_string();
+            }
+        }
+        if !self.rail.set_session_title(&id, title) {
+            if self.show_sessions {
+                self.request_rail_sessions();
+            } else {
+                self.rail_dirty = true;
+            }
+        }
+    }
+
+    fn reconcile_confirmed_titles(
+        &self,
+        sessions: &mut [crate::shell::sessions::Session],
+        scan_epoch: u64,
+    ) -> bool {
+        if scan_epoch == self.session_title_epoch {
+            return false;
+        }
+        for s in sessions.iter_mut() {
+            if let Some((e, title)) = self.confirmed_session_titles.get(&s.id) {
+                if *e > scan_epoch {
+                    s.title.clone_from(title);
+                }
+            }
+        }
+        self.confirmed_session_titles
+            .iter()
+            .any(|(id, (e, _))| *e > scan_epoch && !sessions.iter().any(|s| s.id == *id))
+    }
+
+    fn set_sessions_visible(&mut self, visible: bool) {
+        self.show_sessions = visible;
+        if visible && self.rail_dirty {
+            self.request_rail_sessions();
+        }
+    }
+
+    fn request_rail_sessions(&mut self) {
+        if self.rail_loading {
+            self.rail_dirty = true;
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.rail_dirty = true;
+            return;
+        };
+        self.rail_loading = true;
+        self.rail_dirty = false;
+        self.rail_refresh_generation = self.rail_refresh_generation.wrapping_add(1);
+        let generation = self.rail_refresh_generation;
+        let title_epoch = self.session_title_epoch;
+        let root = self.rail.root().to_path_buf();
+        let tx = self.actions_tx.clone();
+        handle.spawn_blocking(move || {
+            let sessions = crate::shell::sessions::discover(&root);
+            let _ = tx.send(Action::RailSessionsLoaded {
+                generation,
+                title_epoch,
+                sessions,
+            });
+        });
+    }
+
+    fn start_session_title_save(&self, session_id: AgentSessionId, generation: u64, title: String) {
+        let (client, tx, wait_tx) = (
+            self.client.clone(),
+            self.actions_tx.clone(),
+            self.actions_tx.clone(),
+        );
+        tokio::spawn(async move {
+            let result = client
+                .set_session_title_when_idle(session_id, &title, move || {
+                    let _ = wait_tx.send(Action::SessionTitleWaiting {
+                        session_id,
+                        generation,
+                    });
+                })
+                .await;
+            let _ = tx.send(Action::SessionTitleResolved {
+                session_id,
+                generation,
+                result,
+            });
+        });
     }
 
     fn start_session_model_save(
@@ -4989,6 +5240,45 @@ impl App {
         });
     }
 
+    /// Request cancellation without changing any armed replacement prompt.
+    fn request_turn_interrupt(&mut self) {
+        if let Some(request_id) = self.active_request_id {
+            self.interrupt_pending = false;
+            self.set_notice("interrupt requested…".into());
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let client = self.client.clone();
+                let tx = self.actions_tx.clone();
+                tokio::spawn(async move {
+                    let _ = tx.send(Action::InterruptFinished(
+                        client.cancel_request(request_id).await,
+                    ));
+                });
+            }
+        } else if self.chat.is_busy()
+            && !self.chat.has_pending_turn_submission()
+            && self.session_id.is_some()
+        {
+            let session_id = self.session_id.unwrap();
+            self.interrupt_pending = false;
+            self.set_notice("interrupt requested…".into());
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let client = self.client.clone();
+                let tx = self.actions_tx.clone();
+                tokio::spawn(async move {
+                    let _ = tx.send(Action::InterruptFinished(
+                        client.cancel_session_active_request(session_id).await,
+                    ));
+                });
+            }
+        } else if self.chat.is_busy() {
+            self.interrupt_pending = true;
+            self.set_notice("stop armed · cancelling as soon as the turn is accepted".into());
+        } else {
+            self.interrupt_pending = false;
+            self.set_notice("nothing is running".into());
+        }
+    }
+
     /// Bind the chat to `id`: abort any superseded stream and subscribe a fresh
     /// self-healing one. Idempotent for the already-bound session.
     fn bind_session_with(&mut self, id: AgentSessionId, replay_first: bool) {
@@ -5006,8 +5296,13 @@ impl App {
             }
             self.session_binding_generation = self.session_binding_generation.wrapping_add(1);
             self.active_request_id = None;
-            if !preserve_pre_ack_interrupt {
+            if preserve_pre_ack_interrupt {
+                if let Some(pending) = self.pending_interrupt_send.as_mut() {
+                    pending.binding_generation = self.session_binding_generation;
+                }
+            } else {
                 self.interrupt_pending = false;
+                self.pending_interrupt_send = None;
             }
             self.model_config_revision = None;
             self.authoritative_model = None;
@@ -5414,15 +5709,46 @@ impl App {
         self.resume_loading = true;
         self.resume_inflight_include_all = show_all;
         let workspace_root = self.workspace_root.clone();
+        let title_epoch = self.session_title_epoch;
         let root = PathBuf::from(&workspace_root);
         let tx = self.actions_tx.clone();
-        tokio::task::spawn_blocking(move || {
-            let found = crate::shell::sessions::discover_for_resume(&root, show_all);
+        let client = self.client.clone();
+        tokio::spawn(async move {
+            let remote = client.resume_sessions(&workspace_root, show_all).await;
+            let (sessions, fell_back_global) = match remote {
+                Ok(sessions) => {
+                    let scoped = sessions
+                        .iter()
+                        .any(|s| !s.cwd.as_os_str().is_empty() && s.cwd.starts_with(&root));
+                    if scoped {
+                        (
+                            sessions
+                                .into_iter()
+                                .filter(|s| s.cwd.starts_with(&root))
+                                .collect(),
+                            false,
+                        )
+                    } else {
+                        (sessions, true)
+                    }
+                }
+                Err(_) => {
+                    let found = tokio::task::spawn_blocking(move || {
+                        crate::shell::sessions::discover_for_resume(&root, show_all)
+                    })
+                    .await;
+                    match found {
+                        Ok(found) => (found.sessions, found.fell_back_global),
+                        Err(_) => (Vec::new(), false),
+                    }
+                }
+            };
             let _ = tx.send(Action::ResumeSessionsLoaded {
                 workspace_root,
                 include_all: show_all,
-                fell_back_global: found.fell_back_global,
-                sessions: found.sessions,
+                title_epoch,
+                fell_back_global,
+                sessions,
             });
         });
     }
@@ -5605,7 +5931,7 @@ impl App {
             KeyCode::Left if self.settings_sel == 3 => self.resize_term(-2),
             KeyCode::Right if self.settings_sel == 3 => self.resize_term(2),
             KeyCode::Enter | KeyCode::Char(' ') => match self.settings_sel {
-                0 => self.show_sessions = !self.show_sessions,
+                0 => self.set_sessions_visible(!self.show_sessions),
                 1 => self.set_tree_visible_by_operator(!self.show_tree),
                 2 => self.show_term = !self.show_term,
                 3 => {} // height adjusts with ←/→
@@ -9365,6 +9691,23 @@ mod tests {
     }
 
     #[test]
+    fn dictation_capture_error_is_surfaced_verbatim() {
+        let mut app = offline_app();
+        let message = "microphone permission denied (input device \"MacBook Pro Microphone\"): \
+            unauthorized timeout; grant Microphone access to iTerm in System Settings → \
+            Privacy & Security → Microphone"
+            .to_string();
+        assert!(message.chars().count() > 120);
+        app.active_dictation_id = Some(7);
+        app.dispatch(Action::DictationCaptured {
+            id: 7,
+            audio: Err(message.clone()),
+        });
+        assert_eq!(app.status, message);
+        assert!(app.active_dictation_id.is_none());
+    }
+
+    #[test]
     fn enhanced_space_tap_inserts_one_space_without_opening_microphone() {
         let mut app = offline_app();
         app.set_hold_to_dictate(true);
@@ -10415,6 +10758,7 @@ mod tests {
     }
 
     mod model_pull;
+    mod rename;
 
     #[tokio::test]
     async fn models_picker_confirms_what_the_endpoint_may_unload() {
@@ -11783,12 +12127,14 @@ mod tests {
         app.dispatch(Action::ResumeSessionsLoaded {
             workspace_root: app.workspace_root.clone(),
             include_all: false,
+            title_epoch: 0,
             fell_back_global: false,
             sessions: vec![resumable_session(7, "stale-hidden")],
         });
         app.dispatch(Action::ResumeSessionsLoaded {
             workspace_root: "not-the-open-workspace".into(),
             include_all: true,
+            title_epoch: 0,
             fell_back_global: true,
             sessions: vec![resumable_session(8, "wrong-root")],
         });
@@ -11817,6 +12163,7 @@ mod tests {
         app.dispatch(Action::ResumeSessionsLoaded {
             workspace_root: app.workspace_root.clone(),
             include_all: true,
+            title_epoch: 0,
             fell_back_global: false,
             sessions: vec![resumable_session(9, "shown-all")],
         });
@@ -11854,6 +12201,7 @@ mod tests {
         app.dispatch(Action::ResumeSessionsLoaded {
             workspace_root: app.workspace_root.clone(),
             include_all: false,
+            title_epoch: 0,
             fell_back_global: true,
             sessions: vec![resumable_session(5, "from-elsewhere")],
         });
@@ -11927,6 +12275,7 @@ mod tests {
         app.dispatch(Action::ResumeSessionsLoaded {
             workspace_root: app.workspace_root.clone(),
             include_all: false,
+            title_epoch: 0,
             fell_back_global: false,
             sessions: vec![alpha.clone(), beta.clone(), gamma.clone()],
         });
@@ -13184,6 +13533,288 @@ mod tests {
                 "a rail click at ({column},{row}) must not take keyboard focus"
             );
         }
+    }
+
+    fn cancelled_agent_event(session_id: AgentSessionId, turn_id: uuid::Uuid) -> Action {
+        let mut action = finished_agent_event(session_id, turn_id);
+        if let Action::AgentEvent(event) = &mut action {
+            if let AgentTurnEvent::TurnFinished { status, .. } = event.as_mut() {
+                *status = ocean_agent_sdk::AgentTurnStatus::Cancelled;
+            }
+        }
+        action
+    }
+
+    fn assert_interrupt_send_submitted(app: &mut App) {
+        assert!(app.pending_interrupt_send.is_none());
+        assert!(app.chat.is_busy());
+        assert!(app.chat.has_pending_turn_submission());
+        // submit_turn creates this token, proving App dispatched SubmitPrompt.
+        assert!(app.pending_permission_submit.is_some());
+        let rendered = render_app_to_string(app, 140, 40);
+        assert!(
+            rendered.contains("⏹ interrupted — sent: replacement"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("keep queued  · queued"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn interrupt_send_waits_for_cancelled_turn_and_preserves_visible_queue() {
+        // Exercise direct dispatch and both composer keyboard gestures.
+        for gesture in 0..3 {
+            let mut app = offline_app();
+            let session_id = AgentSessionId(uuid::Uuid::from_u128(7100));
+            let turn_id = uuid::Uuid::from_u128(7101);
+            app.session_id = Some(session_id);
+            app.chat.adopt_active_turn();
+            app.active_request_id = Some(turn_id);
+            app.chat.seed_queued_prompt_for_test("keep queued");
+            if gesture == 0 {
+                app.dispatch(Action::InterruptAndSend {
+                    prompt: "replacement".into(),
+                });
+            } else {
+                app.dispatch(Action::ComposerInsert("replacement".into()));
+                app.focus_to(Focus::Center);
+                let key = if gesture == 1 {
+                    crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL)
+                } else {
+                    crossterm::event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)
+                };
+                app.on_crossterm(CrosstermEvent::Key(key));
+            }
+            assert!(app.pending_interrupt_send.is_some());
+            assert!(app.status.contains("interrupt requested"));
+            assert!(!app.chat.has_pending_turn_submission());
+            assert!(app.pending_permission_submit.is_none());
+            assert_eq!(app.chat.paused_queued_prompt_count(), 1);
+            app.dispatch(Action::InterruptFinished(Ok("cancelled".into())));
+            assert!(
+                app.pending_interrupt_send.is_some(),
+                "cancel ACK is not turn end"
+            );
+            assert!(app.pending_permission_submit.is_none());
+
+            app.dispatch(cancelled_agent_event(session_id, turn_id));
+
+            assert_interrupt_send_submitted(&mut app);
+            // The FIFO remains available only after the replacement finishes.
+            app.dispatch(finished_agent_event(session_id, turn_id));
+            assert!(app.chat.is_busy(), "old finish cannot settle replacement");
+            assert!(render_app_to_string(&mut app, 140, 40).contains("keep queued"));
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupt_send_pre_ack_survives_first_bind_and_cancels_on_either_id_path() {
+        for use_ack in [false, true] {
+            let mut app = offline_app();
+            let session_id = AgentSessionId(uuid::Uuid::from_u128(7110));
+            let turn_id = ocean_agent_sdk::AgentTurnId(uuid::Uuid::from_u128(7111));
+            app.chat.seed_pending_submission_for_test(95);
+            app.chat.seed_queued_prompt_for_test("keep queued");
+            app.dispatch(Action::InterruptAndSend {
+                prompt: "replacement".into(),
+            });
+            assert!(app.interrupt_pending);
+            app.dispatch(Action::SessionBound(session_id));
+            assert!(app.interrupt_pending);
+            assert_eq!(
+                app.pending_interrupt_send
+                    .as_ref()
+                    .unwrap()
+                    .binding_generation,
+                app.session_binding_generation
+            );
+            if !use_ack {
+                app.dispatch(Action::AgentEvent(Box::new(AgentTurnEvent::TurnStarted {
+                    session_id,
+                    turn_id,
+                    model: None,
+                })));
+                assert!(app.status.contains("interrupt requested"));
+                assert!(!app.interrupt_pending);
+                assert!(app.pending_interrupt_send.is_some());
+            }
+            app.dispatch(Action::TurnAccepted {
+                submission_id: 95,
+                turn_id,
+            });
+            assert_eq!(app.active_request_id, Some(turn_id.0));
+            assert!(!app.interrupt_pending);
+            assert!(app.pending_interrupt_send.is_some());
+            assert!(app.pending_permission_submit.is_none());
+            app.dispatch(cancelled_agent_event(session_id, turn_id.0));
+            assert_interrupt_send_submitted(&mut app);
+            app.abort_model_config_task();
+            if let Some(task) = app.stream_task.take() {
+                task.abort();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupt_send_finish_before_ack_waits_for_matching_acceptance() {
+        let mut app = offline_app();
+        let session_id = AgentSessionId(uuid::Uuid::from_u128(7120));
+        let turn_id = uuid::Uuid::from_u128(7121);
+        app.session_id = Some(session_id);
+        app.chat.seed_pending_submission_for_test(96);
+        app.chat.seed_queued_prompt_for_test("keep queued");
+        app.dispatch(Action::InterruptAndSend {
+            prompt: "replacement".into(),
+        });
+        app.dispatch(cancelled_agent_event(session_id, turn_id));
+        assert!(app.pending_interrupt_send.is_some());
+        assert!(app.pending_permission_submit.is_none());
+        app.dispatch(Action::TurnAccepted {
+            submission_id: 96,
+            turn_id: ocean_agent_sdk::AgentTurnId(turn_id),
+        });
+        assert_interrupt_send_submitted(&mut app);
+    }
+
+    #[tokio::test]
+    async fn interrupt_send_definite_send_failure_settles_armed_replacement() {
+        let mut app = offline_app();
+        app.chat.seed_pending_submission_for_test(97);
+        app.chat.seed_queued_prompt_for_test("keep queued");
+        app.dispatch(Action::InterruptAndSend {
+            prompt: "replacement".into(),
+        });
+        app.dispatch(Action::TurnSendFailed {
+            submission_id: 97,
+            prompt: "root".into(),
+            err: "not admitted".into(),
+        });
+        assert_interrupt_send_submitted(&mut app);
+    }
+
+    #[tokio::test]
+    async fn interrupt_send_idle_sync_settles_without_draining_queue() {
+        for compact in [false, true] {
+            let mut app = offline_app();
+            let session_id = AgentSessionId(uuid::Uuid::from_u128(7130));
+            app.session_id = Some(session_id);
+            let compact_generations = compact.then(|| arm_compact(&mut app, session_id));
+            app.chat.adopt_active_turn();
+            app.chat.seed_queued_prompt_for_test("keep queued");
+            app.dispatch(Action::InterruptAndSend {
+                prompt: "replacement".into(),
+            });
+            let action =
+                if let Some((binding_generation, operation_generation)) = compact_generations {
+                    Action::CompactReloadFinished {
+                        session_id,
+                        binding_generation,
+                        operation_generation,
+                        result: Ok(sync_success(session_id, "settled", 7131)),
+                    }
+                } else {
+                    Action::SessionActivityProbeFinished {
+                        session_id,
+                        binding_generation: app.session_binding_generation,
+                        probe_generation: app.session_activity_probe_generation,
+                        after_busy_rejection: false,
+                        active_was_observed: true,
+                        result: Ok(sync_success(session_id, "settled", 7131)),
+                    }
+                };
+            app.dispatch(action);
+            assert_interrupt_send_submitted(&mut app);
+            if let Some(task) = app.stream_task.take() {
+                task.abort();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupt_send_plain_stop_new_and_session_switch_discard_pending_prompt() {
+        for cleanup in 0..5 {
+            let mut app = offline_app();
+            let session_id = AgentSessionId(uuid::Uuid::from_u128(7140));
+            let turn_id = uuid::Uuid::from_u128(7141);
+            app.session_id = Some(session_id);
+            app.chat.adopt_active_turn();
+            app.active_request_id = Some(turn_id);
+            app.dispatch(Action::InterruptAndSend {
+                prompt: "stale replacement".into(),
+            });
+            match cleanup {
+                0 => app.dispatch(Action::InterruptTurn),
+                1 => app.dispatch(Action::NewSession),
+                2 => app.dispatch(Action::RequestNewSession { cwd: None }),
+                3 => app.dispatch(Action::SessionBound(AgentSessionId(uuid::Uuid::from_u128(
+                    7142,
+                )))),
+                _ => app.dispatch(Action::ResumeSession {
+                    id: session_id,
+                    path: PathBuf::from(&app.workspace_root).join("absent.json"),
+                    cwd: PathBuf::from(&app.workspace_root),
+                }),
+            }
+            assert!(app.pending_interrupt_send.is_none());
+            app.dispatch(cancelled_agent_event(session_id, turn_id));
+            assert!(app.pending_permission_submit.is_none());
+            assert!(!render_app_to_string(&mut app, 140, 40).contains("sent: stale replacement"));
+            app.abort_model_config_task();
+            if let Some(task) = app.stream_task.take() {
+                task.abort();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupt_send_failed_cancel_discards_prompt_but_terminal_cancel_error_keeps_it() {
+        for already_ended in [false, true] {
+            let mut app = offline_app();
+            let session_id = AgentSessionId(uuid::Uuid::from_u128(7150));
+            let turn_id = uuid::Uuid::from_u128(7151);
+            app.session_id = Some(session_id);
+            app.chat.adopt_active_turn();
+            app.active_request_id = Some(turn_id);
+            app.chat.seed_queued_prompt_for_test("keep queued");
+            app.dispatch(Action::InterruptAndSend {
+                prompt: "replacement".into(),
+            });
+            app.dispatch(Action::InterruptFinished(Err(if already_ended {
+                "request is already terminal".into()
+            } else {
+                "cancel unavailable".into()
+            })));
+            assert_eq!(app.pending_interrupt_send.is_some(), already_ended);
+            app.dispatch(cancelled_agent_event(session_id, turn_id));
+            if already_ended {
+                assert_interrupt_send_submitted(&mut app);
+            } else {
+                assert!(app.pending_permission_submit.is_none());
+                assert!(!app.chat.is_busy());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupt_send_generation_mismatch_discards_replacement_and_idle_sends_immediately() {
+        let mut app = offline_app();
+        let session_id = AgentSessionId(uuid::Uuid::from_u128(7160));
+        app.session_id = Some(session_id);
+        app.chat.adopt_active_turn();
+        app.dispatch(Action::InterruptAndSend {
+            prompt: "stale".into(),
+        });
+        app.session_binding_generation += 1;
+        app.dispatch(cancelled_agent_event(
+            session_id,
+            uuid::Uuid::from_u128(7161),
+        ));
+        assert!(app.pending_interrupt_send.is_none());
+        assert!(app.pending_permission_submit.is_none());
+        app.chat.seed_queued_prompt_for_test("keep queued");
+        app.dispatch(Action::InterruptAndSend {
+            prompt: "replacement".into(),
+        });
+        assert_interrupt_send_submitted(&mut app);
     }
 
     #[test]
@@ -15741,6 +16372,83 @@ mod tests {
             app.status.contains("500"),
             "status missing 500: {}",
             app.status
+        );
+    }
+
+    #[tokio::test]
+    async fn confirm_answer_y_posts_event_and_settles_card() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind confirm answer server");
+        let address = listener.local_addr().expect("confirm answer address");
+        let session_id = AgentSessionId(uuid::Uuid::from_u128(0x1745));
+        let component_id = "cmp-confirm-answer".to_string();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept confirm");
+            let captured = read_json_request(&mut socket).await;
+            socket
+                .write_all(http_json("200 OK", r#"{"status":"delivered"}"#).as_bytes())
+                .await
+                .expect("write 200");
+            captured
+        });
+
+        let mut app = offline_app();
+        app.session_id = Some(session_id);
+        app.client = DaemonClient::new(&format!("http://{address}")).expect("client");
+        app.dispatch(Action::AgentEvent(Box::new(
+            AgentTurnEvent::ComponentRender {
+                session_id,
+                component_id: component_id.clone(),
+                kind: "confirm".into(),
+                props: serde_json::json!({ "body": "land the branch" }),
+                replace: true,
+            },
+        )));
+
+        let action = app
+            .chat
+            .handle_key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('y'),
+                crossterm::event::KeyModifiers::NONE,
+            ))
+            .expect("Y answers the confirm");
+        assert!(
+            matches!(&action, Action::ComponentConfirm { component_id: id, confirmed: true } if *id == component_id),
+            "{action:?}"
+        );
+        app.dispatch(action);
+
+        let (request_line, body) = server.await.expect("confirm server finished");
+        assert_eq!(request_line, "POST /v1/component/event HTTP/1.1");
+        assert_eq!(
+            body,
+            crate::shell::client::confirm_component_event_body(session_id, &component_id, true)
+        );
+
+        let result = recv_confirm(&mut app).await;
+        assert!(
+            matches!(
+                &result,
+                Action::ComponentConfirmResult { result: Ok(()), .. }
+            ),
+            "{result:?}"
+        );
+        app.dispatch(result);
+
+        let screen = render_app_to_string(&mut app, 120, 40);
+        let settled = format!("{} Confirmed", crate::shell::theme::g("✓", "+"));
+        assert!(screen.contains(&settled), "{screen}");
+        let next = app.chat.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('n'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(
+            !matches!(next, Some(Action::ComponentConfirm { .. })),
+            "{next:?}"
         );
     }
 
