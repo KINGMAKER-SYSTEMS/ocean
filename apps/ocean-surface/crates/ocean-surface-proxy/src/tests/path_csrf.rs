@@ -493,6 +493,19 @@ async fn the_upstream_only_ever_receives_the_path_the_proxy_approved() {
             "/v1/requests/r%2F1/cancel",
             false,
         ),
+        ("GET", "/v1/browser/boxes", "/v1/browser/boxes", false),
+        (
+            "POST",
+            "/v1/browser/boxes/s%2F1/takeover",
+            "/v1/browser/boxes/s%2F1/takeover",
+            false,
+        ),
+        (
+            "DELETE",
+            "/v1/browser/boxes/s%3F1/takeover",
+            "/v1/browser/boxes/s%3F1/takeover",
+            false,
+        ),
         (
             "POST",
             "/v1/rooms/project%3Asurface-main/livekit-token",
@@ -574,6 +587,8 @@ async fn a_captured_dot_segment_is_refused_on_every_id_family() {
         ("POST", "/v1/agent/sessions/%2e%2e/steer"),
         ("POST", "/v1/permissions/../decision"),
         ("POST", "/v1/requests/%2e%2e/cancel"),
+        ("POST", "/v1/browser/boxes/%2e%2e/takeover"),
+        ("DELETE", "/v1/browser/boxes/../takeover"),
         ("POST", "/v1/rooms/%2e%2e/livekit-token"),
         ("GET", "/v1/repo/github/%2e%2e/pulls"),
         (
@@ -751,6 +766,8 @@ const CROSS_SITE_TARGETS: &[(&str, &str)] = &[
     ("POST", "/v1/rooms/main/livekit-token"),
     ("POST", "/v1/longhouse/demo"),
     ("POST", "/v1/browser/input"),
+    ("POST", "/v1/browser/boxes/s1/takeover"),
+    ("DELETE", "/v1/browser/boxes/s1/takeover"),
     ("POST", "/api/stt"),
     ("POST", "/api/tts"),
 ];

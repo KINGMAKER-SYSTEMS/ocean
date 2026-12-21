@@ -1567,6 +1567,25 @@ commit an organization-owned browser key or restore a compiled-in default.
   passthrough, and refusal of both routes before upstream access without a
   valid existing proxy session. Do not use live daemon/browser state.
 
+### Computers view (browser-pool boxes)
+
+- `computers.rs` renders `GET /v1/browser/boxes` as a grid of `vnc_view_url`
+  frames, polled every 4s while mounted. Titles come from the existing session
+  list; no other daemon calls. Opened from the header overflow and the
+  `open-computers` palette command; it is a reveal-rail peer of Ocean Floor.
+- Take over / Hand back are `POST` / `DELETE /v1/browser/boxes/{id}/takeover`.
+  Only the daemon's answer changes control state; the focused frame shows
+  `vnc_url` only while that box has operator control. A failed call keeps the
+  view and shows the error. Grid tiles always use the view-only URL.
+- Frame URLs from the wire are accepted only with an http(s) scheme. Both URLs
+  carry their secret in the fragment; never log them.
+- The proxy carries the three routes exactly (takeover id via
+  `daemon_path_with_segment`, no operator key). The enforced CSP has no
+  `frame-src`, so pool frames load; the report-only policy logs each one.
+- Verify with `cargo test -p ocean-surface-ui computers`,
+  `cargo test -p ocean-surface-ui escape_closes_one_topmost_reveal` and
+  `cargo test -p ocean-surface-proxy path_csrf`.
+
 ### Upstream paths and the auth-off cross-site gate (ocean-surface#230 port)
 
 What the client sends is what the daemon gets, or nothing. The daemon behind

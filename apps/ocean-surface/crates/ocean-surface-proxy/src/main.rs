@@ -777,6 +777,14 @@ fn build_app(state: Arc<AppState>, dist: &std::path::Path) -> Router {
         // daemon forwarder.
         .route("/v1/browser/screencast", get(proxy_browser_screencast))
         .route("/v1/browser/input", post(proxy_browser_input))
+        // Computers view: the browser-pool box list and operator takeover of
+        // one box. The list carries each box's noVNC URLs (secret in the
+        // fragment), so it stays behind the same session gate.
+        .route("/v1/browser/boxes", get(proxy_browser_boxes))
+        .route(
+            "/v1/browser/boxes/{session_id}/takeover",
+            post(proxy_browser_takeover).delete(proxy_browser_takeover),
+        )
         // Component interaction events (kanban click / form submit) flow from a
         // remote surface back to the daemon through this origin too, so a phone
         // via the tunnel can drive interactive components (OCEAN-62c).
@@ -1853,6 +1861,30 @@ async fn proxy_browser_screencast(State(state): State<Arc<AppState>>, _req: Requ
 /// Forward one browser input event through the authenticated PWA origin.
 async fn proxy_browser_input(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     proxy_post_json(&state, "/v1/browser/input", body).await
+}
+
+/// Reverse-proxy GET /v1/browser/boxes (live browser-pool boxes).
+async fn proxy_browser_boxes(State(state): State<Arc<AppState>>) -> Response {
+    proxy_get_json(&state, "/v1/browser/boxes", None).await
+}
+
+/// Reverse-proxy POST (take over) / DELETE (hand back)
+/// /v1/browser/boxes/{session_id}/takeover.
+async fn proxy_browser_takeover(
+    State(state): State<Arc<AppState>>,
+    method: axum::http::Method,
+    Path(session_id): Path<String>,
+) -> Response {
+    let Some(path) = daemon_path_with_segment("/v1/browser/boxes/", &session_id, "/takeover")
+    else {
+        return invalid_path();
+    };
+    let method = if method == axum::http::Method::DELETE {
+        reqwest::Method::DELETE
+    } else {
+        reqwest::Method::POST
+    };
+    proxy_method_json(&state, method, &path, Bytes::new()).await
 }
 
 /// Reverse-proxy POST /v1/requests/{id}/cancel (halt a running turn).
