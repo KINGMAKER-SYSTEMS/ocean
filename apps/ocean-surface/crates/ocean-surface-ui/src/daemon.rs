@@ -75,7 +75,7 @@ fn turn_guidance() -> Option<Vec<String>> {
 /// disciplined and its neighbour not.
 ///
 /// Pure Rust (no js_sys) so it runs under native `cargo test`.
-fn encode_path_segment(s: &str) -> String {
+pub(crate) fn encode_path_segment(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {
@@ -9420,7 +9420,6 @@ pub(crate) fn is_path_prefix(prefix: &str, candidate: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
 
     #[test]
     fn only_single_component_writes_have_a_merge_target() {
