@@ -662,7 +662,7 @@ POST   /v1/agent/sessions/{id}/steer      steer { text } into the running turn a
 
 # Voice surface support
 POST   /v1/voice/realtime/client-secret   mint an ephemeral OpenAI Realtime client secret
-POST   /v1/voice/stt                      transcribe audio through xAI speech-to-text
+POST   /v1/voice/stt                      transcribe audio through xAI speech-to-text (OpenAI fallback)
 POST   /v1/voice/tts                      synthesize speech through xAI text-to-speech
 
 # Ocean Buddy (typed attachment ingress; native iPhone/watchOS voice reuses the Realtime secret route above)

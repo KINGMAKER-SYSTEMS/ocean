@@ -129,7 +129,9 @@ fn read_root(guard: &AuthFileGuard) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::merge_and_write;
+    use super::{
+        detach_chatgpt_tokens, ensure_chatgpt_host, merge_and_write, read_block, remove_and_write,
+    };
     use serde_json::{json, Value};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -160,6 +162,80 @@ mod tests {
         std::fs::metadata(path)
             .map(|m| m.permissions().mode() & 0o777 == 0o600)
             .unwrap_or(false)
+    }
+
+    #[test]
+    fn remove_does_not_create_a_missing_file() {
+        let (_guard, auth) = fresh();
+        assert!(!remove_and_write(&auth, "claude-code").unwrap());
+        assert!(!auth.exists());
+    }
+
+    #[test]
+    fn remove_deletes_only_the_requested_block() {
+        let (_guard, auth) = fresh();
+        let other = json!({"access": "fake-other"});
+        merge_and_write(&auth, "openai-codex", other.clone()).unwrap();
+        merge_and_write(&auth, "claude-code", json!({"access": "fake-access"})).unwrap();
+
+        assert!(remove_and_write(&auth, "claude-code").unwrap());
+        let root: Value = serde_json::from_slice(&std::fs::read(&auth).unwrap()).unwrap();
+        assert_eq!(root, json!({"openai-codex": other}));
+    }
+
+    #[test]
+    fn read_block_handles_missing_file_missing_key_and_present_key() {
+        let (_guard, auth) = fresh();
+        assert_eq!(read_block(&auth, "claude-code").unwrap(), None);
+
+        let block = json!({"access": "fake-access"});
+        merge_and_write(&auth, "claude-code", block.clone()).unwrap();
+        assert_eq!(read_block(&auth, "openai-codex").unwrap(), None);
+        assert_eq!(read_block(&auth, "claude-code").unwrap(), Some(block));
+    }
+
+    #[test]
+    fn chatgpt_host_is_persisted_and_reused() {
+        let (_guard, auth) = fresh();
+        std::fs::write(&auth, "").unwrap();
+        let first = ensure_chatgpt_host(&auth).unwrap();
+        let id = first["ext_agent_host_id"].as_str().unwrap();
+        assert!(id.starts_with("urn:uuid:"));
+        assert_eq!(
+            read_block(&auth, "openai-chatgpt").unwrap(),
+            Some(first.clone())
+        );
+        assert_eq!(ensure_chatgpt_host(&auth).unwrap(), first);
+    }
+
+    #[test]
+    fn detach_returns_none_without_a_chatgpt_block() {
+        let (_guard, auth) = fresh();
+        merge_and_write(&auth, "claude-code", json!({"access": "fake-access"})).unwrap();
+        assert_eq!(detach_chatgpt_tokens(&auth).unwrap(), None);
+    }
+
+    #[test]
+    fn detach_returns_full_chatgpt_block_and_keeps_only_registration() {
+        let (_guard, auth) = fresh();
+        let registration = json!({
+            "ext_agent_host_id": "urn:uuid:fake-host",
+            "client_id": "fake-client",
+            "issuer": "https://issuer.example",
+            "subject": "fake-subject",
+            "email": "user@example.com"
+        });
+        let mut prior = registration.clone();
+        prior["access_token"] = json!("fake-access");
+        prior["refresh_token"] = json!("fake-refresh");
+        prior["id_token"] = json!("fake-id");
+        merge_and_write(&auth, "openai-chatgpt", prior.clone()).unwrap();
+
+        assert_eq!(detach_chatgpt_tokens(&auth).unwrap(), Some(prior));
+        assert_eq!(
+            read_block(&auth, "openai-chatgpt").unwrap(),
+            Some(registration)
+        );
     }
 
     #[test]

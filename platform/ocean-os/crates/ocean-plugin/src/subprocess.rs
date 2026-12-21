@@ -536,6 +536,41 @@ mod tests {
     use super::*;
     use anyhow::Result;
 
+    fn kv(k: &str, v: &str) -> (String, String) {
+        (k.to_string(), v.to_string())
+    }
+
+    /// `new` keeps the directory and starts with no explicit env entries.
+    #[test]
+    fn launch_options_new_starts_with_empty_env() {
+        let options = LaunchOptions::new("/tmp/x");
+        assert_eq!(options.current_dir(), Path::new("/tmp/x"));
+        assert!(options.env().is_empty());
+    }
+
+    /// `with_env` keeps entries in order and leaves the directory alone.
+    #[test]
+    fn launch_options_with_env_preserves_order() {
+        let a = kv("A", "1");
+        let b = kv("B", "2");
+        let options = LaunchOptions::new("/tmp/x").with_env(&[a.clone(), b.clone()]);
+        assert_eq!(options.env(), [a, b]);
+        assert_eq!(options.current_dir(), Path::new("/tmp/x"));
+    }
+
+    /// A later `with_env` replaces earlier entries instead of appending.
+    #[test]
+    fn launch_options_with_env_replaces_earlier_entries() {
+        let a = kv("A", "1");
+        let b = kv("B", "2");
+        let c = kv("C", "3");
+        let options = LaunchOptions::new("/tmp/x")
+            .with_env(&[a])
+            .with_env(&[b.clone(), c.clone()]);
+        assert_eq!(options.env(), [b, c]);
+        assert_eq!(options.current_dir(), Path::new("/tmp/x"));
+    }
+
     /// Build an `Incoming` whose `id` field is the given raw JSON fragment.
     fn incoming_with_id(id_json: &str) -> Incoming {
         serde_json::from_str(&format!(
