@@ -61,6 +61,10 @@ pub struct DaemonConfig {
     /// the offshore tool family is not registered (zero behavior change).
     #[serde(default)]
     pub offshore: Option<OffshoreSection>,
+    /// The `[browser]` table: where sessions' browsers come from. Absent →
+    /// local, one shared visible Chrome on the persistent profile.
+    #[serde(default, skip_serializing_if = "BrowserSection::is_default")]
+    pub browser: BrowserSection,
     /// Opt-in ordered recipients for the permission-gated `web_search` tool.
     #[serde(default)]
     pub web_search: Option<WebSearchConfig>,
@@ -279,6 +283,139 @@ pub enum SearchAdapter {
     BraveMcp,
 }
 
+/// Where a session's browser runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserBackend {
+    /// A private headless Chrome on this machine.
+    #[default]
+    Local,
+    /// A browser computer leased from the browser pool at `pool_url`.
+    Remote,
+}
+
+/// How the local backend hands out browsers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserLocalMode {
+    /// One visible Chrome on the persistent `chrome-profile`, shared by every
+    /// session. The default: logins persist and the screencast and side panel
+    /// keep working.
+    #[default]
+    Shared,
+    /// A private headless Chrome per session on a temp profile.
+    PerSession,
+}
+
+/// The `[browser]` table: where sessions' browsers come from.
+///
+/// ```toml
+/// [browser]
+/// # backend        = "local"   (default) or "remote"
+/// # local_mode     = "shared"  (default) or "per_session" (local only; remote is always per session)
+/// # pool_url       = "http://pool-host:8765"   (required for "remote")
+/// # fallback_local = false     (remote only: use a local browser if the pool fails)
+/// # headful        = false     (per_session only: open a visible window)
+/// # seed_profile   = "/path"   (profile copied into each session's browser)
+/// # max_sessions   = 4         (sessions that may hold a browser at once)
+/// # idle_secs      = 900       (close a browser unused this long)
+/// # release_after_turn_secs = 300  (per-session browsers: close this long after the session's last turn finished)
+/// # takeover_ttl_secs = 120    (remote only: an operator takeover ends this long after its last refresh)
+/// ```
+///
+/// The pool bearer token is not configured here: it comes from the
+/// `browser-pool` block of the auth file or `OCEAN_BROWSER_POOL_TOKEN`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserSection {
+    #[serde(default)]
+    pub backend: BrowserBackend,
+    #[serde(default)]
+    pub local_mode: BrowserLocalMode,
+    #[serde(default)]
+    pub pool_url: Option<String>,
+    #[serde(default)]
+    pub fallback_local: bool,
+    #[serde(default)]
+    pub headful: bool,
+    #[serde(default)]
+    pub seed_profile: Option<PathBuf>,
+    #[serde(default = "default_browser_max_sessions")]
+    pub max_sessions: usize,
+    #[serde(default = "default_browser_idle_secs")]
+    pub idle_secs: u64,
+    /// Seconds after a session's last turn finished before its per-session
+    /// browser is closed and its pool lease given back, unless a new turn
+    /// starts first. Unused in shared mode.
+    #[serde(default = "default_browser_release_after_turn_secs")]
+    pub release_after_turn_secs: u64,
+    /// Seconds one operator takeover of a leased browser lasts unless the
+    /// operator's client refreshes it.
+    #[serde(default = "default_browser_takeover_ttl_secs")]
+    pub takeover_ttl_secs: u64,
+}
+
+fn default_browser_release_after_turn_secs() -> u64 {
+    300
+}
+
+fn default_browser_takeover_ttl_secs() -> u64 {
+    120
+}
+
+fn default_browser_max_sessions() -> usize {
+    4
+}
+
+fn default_browser_idle_secs() -> u64 {
+    900
+}
+
+impl Default for BrowserSection {
+    fn default() -> Self {
+        Self {
+            backend: BrowserBackend::Local,
+            local_mode: BrowserLocalMode::Shared,
+            pool_url: None,
+            fallback_local: false,
+            headful: false,
+            seed_profile: None,
+            max_sessions: default_browser_max_sessions(),
+            idle_secs: default_browser_idle_secs(),
+            release_after_turn_secs: default_browser_release_after_turn_secs(),
+            takeover_ttl_secs: default_browser_takeover_ttl_secs(),
+        }
+    }
+}
+
+impl BrowserSection {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        if self.max_sessions == 0 {
+            anyhow::bail!("[browser] max_sessions must be at least 1");
+        }
+        if self.idle_secs == 0 {
+            anyhow::bail!("[browser] idle_secs must be at least 1");
+        }
+        if self.release_after_turn_secs == 0 {
+            anyhow::bail!("[browser] release_after_turn_secs must be at least 1");
+        }
+        if self.takeover_ttl_secs == 0 {
+            anyhow::bail!("[browser] takeover_ttl_secs must be at least 1");
+        }
+        if self.backend == BrowserBackend::Remote {
+            let url = self.pool_url.as_deref().unwrap_or_default();
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                anyhow::bail!("[browser] backend = \"remote\" needs an http(s) pool_url");
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The `[offshore]` table: the remote Ocean daemon the offshore tool family
 /// dispatches to, and the ssh path used to provision its git worktrees.
 ///
@@ -463,6 +600,7 @@ impl DaemonConfig {
                 }
             }
         }
+        self.browser.validate()?;
         if let Some(offshore) = &self.offshore {
             offshore.validate()?;
         }
@@ -733,6 +871,89 @@ mod tests {
         let cfg = DaemonConfig::default();
         assert_eq!(cfg.role_model("fast"), None);
         assert_eq!(cfg.advisor_model(), None);
+    }
+
+    fn load_toml(body: &str) -> anyhow::Result<DaemonConfig> {
+        let dir = std::env::temp_dir().join(format!("ocean-cfg-browser-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ocean.toml"), body).unwrap();
+        let loaded = DaemonConfig::load(&dir);
+        let _ = std::fs::remove_dir_all(dir);
+        loaded
+    }
+
+    #[test]
+    fn browser_section_defaults_to_local_headless() {
+        for body in ["", "[browser]\n"] {
+            let browser = load_toml(body).unwrap().browser;
+            assert_eq!(browser, BrowserSection::default());
+            assert_eq!(browser.backend, BrowserBackend::Local);
+            assert_eq!(browser.local_mode, BrowserLocalMode::Shared);
+            assert!(!browser.headful && !browser.fallback_local);
+            assert_eq!((browser.max_sessions, browser.idle_secs), (4, 900));
+            assert_eq!(browser.takeover_ttl_secs, 120);
+            assert_eq!(browser.release_after_turn_secs, 300);
+        }
+        // An untouched section is not written back into the file.
+        let text = toml::to_string(&DaemonConfig::default()).unwrap();
+        assert!(!text.contains("browser"), "{text}");
+    }
+
+    #[test]
+    fn browser_section_loads_the_remote_backend() {
+        let browser = load_toml(
+            r#"
+            [browser]
+            backend = "remote"
+            pool_url = "http://pool.test:7790"
+            fallback_local = true
+            max_sessions = 8
+            idle_secs = 60
+            "#,
+        )
+        .unwrap()
+        .browser;
+        assert_eq!(browser.backend, BrowserBackend::Remote);
+        assert_eq!(browser.pool_url.as_deref(), Some("http://pool.test:7790"));
+        assert!(browser.fallback_local);
+        assert_eq!((browser.max_sessions, browser.idle_secs), (8, 60));
+    }
+
+    #[test]
+    fn browser_section_loads_per_session_local_mode() {
+        let browser = load_toml("[browser]\nlocal_mode = \"per_session\"\nheadful = true")
+            .unwrap()
+            .browser;
+        assert_eq!(browser.local_mode, BrowserLocalMode::PerSession);
+        assert_eq!(browser.backend, BrowserBackend::Local);
+        assert!(browser.headful);
+    }
+
+    #[test]
+    fn browser_section_rejects_bad_values() {
+        for (body, expected) in [
+            (
+                "[browser]\nbackend = \"remote\"",
+                "needs an http(s) pool_url",
+            ),
+            (
+                "[browser]\nbackend = \"remote\"\npool_url = \"pool.test\"",
+                "needs an http(s) pool_url",
+            ),
+            ("[browser]\nmax_sessions = 0", "max_sessions"),
+            ("[browser]\nidle_secs = 0", "idle_secs"),
+            ("[browser]\ntakeover_ttl_secs = 0", "takeover_ttl_secs"),
+            (
+                "[browser]\nrelease_after_turn_secs = 0",
+                "release_after_turn_secs",
+            ),
+            ("[browser]\nbackend = \"cloud\"", "unknown variant"),
+            ("[browser]\nlocal_mode = \"private\"", "unknown variant"),
+            ("[browser]\ntoken = \"secret\"", "unknown field"),
+        ] {
+            let error = format!("{:#}", load_toml(body).unwrap_err());
+            assert!(error.contains(expected), "{body}: {error}");
+        }
     }
 
     #[test]

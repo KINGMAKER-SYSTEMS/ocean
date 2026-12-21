@@ -3,14 +3,15 @@
 ## Local Whisper transcription server (macOS)
 
 From `platform/ocean-os`, run `ops/install-whisper-server.sh` to install
-Homebrew `whisper-cpp`, download the checksum-verified `large-v3-turbo-q5_0`
-model, and supervise `whisper-server` on `127.0.0.1:8178`. Homebrew is required;
+Homebrew `whisper-cpp`, download the checksum-verified default model
+`ggml-large-v3-turbo-q5_0.bin`, and supervise `whisper-server` on `127.0.0.1:8178`. Homebrew is required;
 FFmpeg must be installed on the service PATH (`brew install ffmpeg`); the
 installer checks this and requires the selected server to advertise `--tmp-dir`
 before publication (upgrade `whisper-cpp` if it does not). Metal is enabled
 automatically on Apple Silicon. Use `--model small.en` for a smaller model, `--port 8179` to change the port, or `--sha256 <64-hex>` to supply
 an expected checksum. The default model checksum is pinned; other models use
-the official HuggingFace Git LFS pointer. Matching existing models are reused.
+the official HuggingFace Git LFS pointer. Re-runs are idempotent: matching
+existing models are reused and the managed LaunchAgent is reloaded, not duplicated.
 
 The installer renders `deploy/dev.risingtides.ocean-whisper.plist`; never copy
 this template directly into `~/Library/LaunchAgents`. Logs are under
@@ -18,6 +19,37 @@ this template directly into `~/Library/LaunchAgents`. Logs are under
 `ops/install-whisper-server.sh --uninstall` unloads supervision and retains
 models; add `--purge` to remove that model directory too. Both installation and
 uninstallation operate live launchd; do not use them as smoke tests.
+
+Run from `platform/ocean-os` on the macOS host to supervise:
+
+```bash
+ops/install-whisper-server.sh
+```
+
+Optional: replace the selected model with a smaller English-only model:
+
+```bash
+ops/install-whisper-server.sh --model small.en
+```
+
+Inspect server errors (`stdout.log` is in the same directory):
+
+```bash
+tail -n 60 ~/Library/Logs/ocean-whisper/stderr.log
+```
+
+Remove supervision, keeping downloaded models for a later reinstall:
+
+```bash
+ops/install-whisper-server.sh --uninstall
+```
+
+Alternatively, remove supervision **and delete all downloaded models**:
+
+```bash
+ops/install-whisper-server.sh --uninstall --purge
+```
+
 Install and uninstall share an owner-only `~/.local/share/ocean/.whisper-install-lock`
 directory through recovery; concurrent operations fail without changing managed state.
 Do not remove a live lock. Failed or interrupted reloads restore the previous
@@ -30,8 +62,11 @@ symlinks or foreign ownership, enforces mode 700, and removes abandoned
 Offline verification: `bash -n ops/install-whisper-server.sh` and
 `PYTHONDONTWRITEBYTECODE=1 python3 ops/test_install_whisper_server.py`.
 These fixtures redirect the copied script's home token and mock all network,
-Homebrew, and launchd commands. HTTP `/inference` readiness is a follow-up,
-not an installer success guarantee.
+Homebrew, and launchd commands; they never download models or operate live launchd.
+A real install verifies managed listener ownership and HTTP 200 from a silent-WAV
+POST to `http://127.0.0.1:8178/inference` before reporting success, then prints
+that URL for `voice.stt.local_url`. See the [voice setup note](../docs/OCEAN_RUNTIME_OPERATOR_GUIDE.md#local-whispercpp-stt-server-macos)
+for the daemon configuration boundary.
 
 ## Automatic patch releases
 
@@ -95,6 +130,7 @@ including unignored new files, and test output.
   an outstanding turn or verifier at interruption is reported as interrupted
   and the remaining cases continue without resubmitting that work. To retry
   an interrupted case, create a fresh run.
+- `eval-fixtures/computer-use/tasks.json` is the fixed 20-task computer-use set (browser pages under `pages/`, file tasks with seeded files); `validate_computer_use_tasks` in `ocean_eval.py` enforces its schema. No runner yet.
 
 ```sh
 python3 -B -m unittest discover -s ops -p test_ocean_eval.py
@@ -102,8 +138,62 @@ OCEAN_EVAL_TEST_DAEMON="$PWD/target/debug/ocean-daemon" \
   python3 -B -m unittest discover -s ops -p test_ocean_eval.py -k real_daemon
 ```
 
-## Local model sessions
+## Browser pool
 
+`ops/browser-pool/pool_service.py` holds the runtime abstraction and the
+in-memory lease model the daemon's remote-browser backend will lease from.
+Python std-lib only; there is no HTTP layer yet, so nothing serves the pool.
+
+`DockerRuntime` is the only code that talks to Docker. It runs the `docker`
+command line through a configurable argv prefix, so `DockerRuntime(("docker",
+"--context", "colima"))` targets the same daemon the operator sees. Every
+container is pinned to the image contract in the module constants:
+`ocean-browser:latest`, `--memory 2g --cpus 1.5`, CDP 9222 and noVNC 6080
+published to ephemeral loopback host ports (`127.0.0.1::9222`), labels
+`agentsworld.job=<job>` and `ocean.browser-pool.session=<session id>`, and
+`OCEAN_BROWSER_PROFILE=/profile`. There are no host mounts: `create()` makes a
+named volume per session, copies a seed profile in through a throwaway
+container with `docker cp` (the host copy is never mounted read-write), then
+starts the browser. `remove()` deletes the container and the volume and only
+succeeds once `docker volume ls` confirms the volume is gone. Any failure
+after the volume exists discards the container and volume before it
+propagates, so a failed launch leaves nothing behind. Docker failures surface
+as `RuntimeUnavailable` (a `PoolError` with status 503), never with stderr
+attached.
+
+`PoolService` owns leases and never touches Docker directly; it takes any
+runtime with `create`, `remove`, `list_containers` and `disk_free_gb`, which
+is what keeps the model testable without a daemon.
+
+- `authorize(header)` requires `Bearer <token>` and compares with
+  `hmac.compare_digest`. The pool token must be at least 16 bearer
+  characters; a shorter one is a configuration error (500).
+- `resolve_seed(seed_profile)` returns the directory only when it exists and
+  lies inside `--seed-root`, resolving symlinks first; anything else is 400 or
+  403.
+- `acquire(session_id, seed_profile=None, headful=False)` reserves the slot,
+  then launches. It refuses when the pool is draining (503), the session
+  already holds a lease (409), `max_sessions` is reached (429), or free disk
+  is below `min_free_gb` (507). If `disk_free_gb()` itself fails the pool
+  refuses closed with 503 rather than leasing blind. A failed launch frees the
+  reservation. A lease is a `Lease` (session id, `created_at`, `expires_at`,
+  `Container` with its CDP and VNC host ports, `headful`) that expires
+  `ttl_seconds` after it is granted.
+- `renew(session_id)` extends `expires_at` by the TTL from now; once the
+  lease has lapsed it is 404.
+- `release(session_id)` ends the lease and removes the container.
+- `expire_idle()` removes every lease whose container outlived its TTL.
+  `reconcile()` removes pool containers no lease owns. `drain()` refuses new
+  leases and tears everything down. `health()` reports status, session count,
+  the disk floor and free space without raising.
+
+Run the checks from `platform/ocean-os`; no Docker is required:
+
+```sh
+python3 -B -m unittest discover -s ops/browser-pool -p test_pool_service.py
+```
+
+## Local model sessions
 Configure local models in the **Ocean daemon** environment. Each list takes
 comma-separated backend model names, including tags. The two servers use
 OpenAI-compatible Chat Completions streaming. Ocean stores provider-qualified
@@ -228,6 +318,103 @@ data and never executed. The launcher skips `OCEAN_LOGIN_HUB_KEY` with a warning
 unless the file is also not group/other-readable; the other keys still load. Restart the supervised daemon to load it. Hub routing,
 unreachable-hub behavior and the providers that must keep a local login are in
 [Login hub](../docs/OPERATIONS.md#login-hub).
+
+## Browser-pool computer image
+
+`browser-pool/` holds the per-session computer the browser pool leases: a
+`debian:bookworm-slim` image (publishes linux/amd64 and linux/arm64) with
+Chromium headful on Xvfb, openbox, x11vnc bound to loopback, and noVNC.
+`browser-pool/entrypoint.sh` starts them in that order and exits if any child
+stops. Chromium's profile is a temporary directory under `/tmp`, which must be
+a tmpfs mount (`--tmpfs /tmp`); the entrypoint refuses to start otherwise.
+
+```bash
+docker build -t ocean-browser-pool platform/ocean-os/ops/browser-pool
+docker network create ocean-browser-pool-session-1
+docker run -d --name ocean-browser-pool-session-1 \
+  --network ocean-browser-pool-session-1 \
+  --tmpfs /tmp --shm-size=1g \
+  -e VNC_PASSWORD='<pick one>' \
+  -p 127.0.0.1:9222:9222 -p 127.0.0.1:6080:6080 \
+  ocean-browser-pool
+curl -fsS --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:9222/json/version
+curl -fsS -o /dev/null --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:6080/vnc.html
+docker rm -f ocean-browser-pool-session-1
+docker network rm ocean-browser-pool-session-1
+```
+
+- Runtime contract (isolation): CDP has no authentication. Each session must
+  run on its own user-defined network (`--network`), never the default bridge,
+  and no other session or container may join it. Host access stays on the
+  loopback `-p` mappings. Do not share one network between sessions.
+- Startup waits until `/json/version` on 9222 and noVNC on 6080 both answer, and
+  exits non-zero if either never becomes ready. Only then does it log `ready`.
+- SIGTERM or SIGINT stops the container promptly and removes the profile.
+
+- CDP on 9222: Chromium is started with `--remote-debugging-address=0.0.0.0`,
+  but headful Chromium keeps DevTools on loopback, so the entrypoint forwards
+  the container's non-loopback address to it on the same port.
+- noVNC on 6080 (`/vnc.html`). The VNC password is `VNC_PASSWORD` when set;
+  otherwise a random value is printed once to the container log.
+- No host mounts and no credentials are baked in. Chromium runs with
+  `--no-sandbox` because the container has no user namespaces by default.
+- Measured size (arm64, Debian 12, Chromium 156): 459 MB of image content
+  (compressed), but 1.74 GB of on-disk footprint (`docker image ls --tree`
+  disk usage on the overlay2 backend). The disk figure is the one for capacity
+  planning and exceeds the 1.5 GB target. Chromium (about 280 MB installed,
+  with about 90 MB of resources) and its Mesa and GTK stack are most of it.
+  The amd64 build was not run on this host.
+- Contract checks: `cd platform/ocean-os/ops && python3 -B -m unittest test_browser_pool_image`.
+
+## Phone pool (prototype)
+
+Status: a design and an offline prototype. Nothing is deployed, no phone has
+ever been started, and no Docker image has been built. The design is in
+[`docs/specs/2026-12-21-ocean-vm-phone-box.md`](../docs/specs/2026-12-21-ocean-vm-phone-box.md).
+
+`ops/phone-pool/` holds code for a disposable Android phone per agent session.
+`PhoneRuntime` extends the browser pool's `DockerRuntime`, so an unchanged
+`PoolService` can lease phones. Each session is two containers on its own
+Docker network:
+
+- The phone: a privileged redroid container (`redroid/redroid:14.0.0_64only-240527`)
+  with `/data` on a named volume.
+- The viewer: an unprivileged sidecar (`ocean-phone-viewer`) that shares the
+  phone's network namespace. It runs adb, scrcpy on Xvfb, x11vnc and noVNC
+  (port 6080). The phone's adb port 5555 is never published. Only noVNC is
+  published, on `127.0.0.1`.
+
+The viewer has a control VNC password and a separate view-only one, so x11vnc
+itself enforces view-only. Agent actions run adb inside the viewer from a
+closed list: `tap`, `swipe`, `type`, `key`, `open_url`, `launch`,
+`install_apk`, `screenshot`, `ui_dump`, `list_packages` and `screen_size`.
+Arguments are checked and shell-quoted first. Apps that need Google Play
+services do not work, and nothing here passes Play Integrity.
+
+Still to build: the HTTP `kind` field, the daemon `phone_*` tools and the
+operator grid tiles. The HTTP and daemon parts are not in this prototype.
+
+Stage 0 is the one-time operator step on the host that will run phones. Do it
+before anything else. It needs the host owner's OK on a shared machine.
+
+1. Create a dedicated VM with no host mounts:
+   `colima start --profile ocean-phones --vm-type vz --arch aarch64 --cpus 8 --memory 16 --disk 40 --mount none --runtime docker`.
+2. Install `linux-modules-extra-$(uname -r)` in the VM, make `binder_linux`
+   load at boot with `devices=binder,hwbinder,vndbinder`, and load it now.
+3. Pull the pinned redroid image and build `ocean-phone-viewer` from
+   `ops/phone-pool` (it needs the `SCRCPY_SERVER_SHA256` build argument).
+4. Run the proof commands in section 7 of the spec (`uname -r`, `dpkg -s`,
+   `modprobe`, `ls /dev/binder*`, `getconf PAGESIZE`, `/proc/filesystems`,
+   `docker images`). If the page size is not 4096 or the binder devices are
+   missing, stop: the design does not hold on that host.
+
+The exact commands are in section 8 of the spec. Checks run offline, with no
+Docker:
+
+```sh
+cd platform/ocean-os
+python3 -B -m unittest discover -s ops/phone-pool -p 'test_*.py'
+```
 
 ## Run from source
 

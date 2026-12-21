@@ -32,8 +32,10 @@ transcripts by session id.
   was completely enumerated. Missing optional source directories remain valid;
   read, canonicalization, or bounded-enumeration failures retain diagnostics but
   clear combined commands and bodies, so unknown cross-source duplicates cannot
-  reach daemon session admission. Native source precedence and workspace trust
-  remain enforced. Verify with `cargo test --locked -p ocean-agent project_command::tests`.
+  reach daemon session admission. The public expansion wrapper reloads grants
+  from daemon configuration and surfaces configuration and argument-bound errors.
+  Native source precedence and workspace trust remain enforced. Verify with
+  `cargo test --locked -p ocean-agent project_command::tests`.
 - `run_prompt` derives model identity from the effective provider attempt, including
   retries after a reroute. The turn system prompt names the wire
   model, provider route, and endpoint hostname or configured mesh peer when
@@ -122,6 +124,22 @@ transcripts by session id.
   `cargo test --locked -p ocean-agent --lib turn_limit_reports_the_outcome_and_persists_the_reply`
   and `cargo test --locked -p ocean-agent --lib stop_hook_continuations_share_max_turns_budget`;
   the daemon `agent_turn_max_turns` integration test covers trimmed history.
+- In `ocean.toml`, `[browser]` picks where each session's browser runs:
+  `backend = "local"` (default) or `"remote"`. Local has `local_mode =
+  "shared"` (default: one visible Chrome on `<config_dir>/chrome-profile` for
+  every session, exactly the behaviour before per-session browsers) or
+  `"per_session"` (private headless Chrome per session, `headful` opts into a
+  window; opt-in until per-session screencast and local seed copy land).
+  `"remote"` is always per session and ignores `local_mode`; with an http(s) `pool_url` (a browser
+  computer leased from the browser pool; `fallback_local` defaults false).
+  `max_sessions` (4), `idle_secs` (900) and `release_after_turn_secs` (300:
+  a per-session browser is closed this long after the session's last turn
+  finished, because there is no session-end event; `run_prompt` holds a
+  `BrowserTurn` guard for this) must be at least 1; unknown keys are
+  rejected, so the pool token can never be put here (it lives in the auth
+  file). `AgentRuntime::browser()` hands the daemon the one `BrowserProvider`;
+  `shutdown_browsers` runs at daemon shutdown, after plugin reaping and
+  bounded to 8 s.
 - In `ocean.toml`, `[provider_round_timeout_secs]` sets positive total ceilings
   for a provider or exact route, for example `glm = 1800` and
   `"glm/glm-5.4" = 2400`. Exact route wins, then provider, then
@@ -554,6 +572,8 @@ transcripts by session id.
 
 ## Verification
 
+- `cargo test -p ocean-agent --test new_session_client_type` covers preservation
+  of present client types and the headless fallback for absent or blank values.
 - `cargo test -p ocean-agent session::` covers Recall hit ordering and phrase
   normalization, plus the persisted workspace-folder slug format.
 
@@ -591,7 +611,9 @@ transcripts by session id.
 - `cargo test -p ocean-agent save_removes_orphaned_duplicate_session_files_across_buckets --locked`
 - `cargo test -p ocean-agent project::tests --locked` — concurrent thread/process
   mutations, complete reader snapshots, and temp-file failure cleanup.
-- `cargo test --locked -p ocean-agent --lib project_instruction`
+- `cargo test --locked -p ocean-agent --lib project_instruction::` covers direct
+  workspace boundary resolution, ancestor traversal, and confined reads, as
+  well as project skill snapshots.
 - `cargo test -p ocean-agent room_history --locked`
 - `cargo test -p ocean-agent room_mail::tests` — page-limit clamping, Unicode
   truncation and message ID bounds; sourced list/read/search data, readable
@@ -646,3 +668,7 @@ execution context while retaining the original durable prompt.
   the parent's title and source; `session_display_title` applies the same
   preamble stripping to legacy titles and first-user fallback text. Validate
   with `cargo test --locked -p ocean-agent --lib session::title_tests`.
+- Auto-title prompt tests pin the system instruction to an unquoted,
+  punctuation-free 3-7 word title and preserve multiline or empty conversation
+  excerpts verbatim. Validate with
+  `cargo test --locked -p ocean-agent session::autotitle::`.
