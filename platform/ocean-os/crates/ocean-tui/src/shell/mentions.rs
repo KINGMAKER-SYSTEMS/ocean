@@ -103,4 +103,31 @@ mod tests {
         let i = idx();
         assert!(filter(&i, "zzzq", 10).is_empty());
     }
+
+    #[test]
+    fn scan_excludes_hidden_ignored_and_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // A `.git` directory makes the ignore crate treat this tree as a repo,
+        // so .gitignore rules apply.
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::write(root.join("b.rs"), "fn b() {}\n").unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(root.join(".hidden"), "not for the picker\n").unwrap();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::write(root.join("target/out.bin"), [0u8; 4]).unwrap();
+        std::fs::write(root.join(".gitignore"), "target/\n").unwrap();
+        std::fs::create_dir(root.join("empty")).unwrap();
+
+        let files = scan(root);
+
+        // Only visible, non-ignored files: `.hidden`, the ignored
+        // `target/out.bin` and every directory (including `empty`) are out.
+        // `.gitignore` itself is a hidden file, so the walker skips it too.
+        assert_eq!(files, ["b.rs", "src/a.rs"]);
+        let mut sorted = files.clone();
+        sorted.sort();
+        assert_eq!(files, sorted);
+    }
 }

@@ -1,0 +1,438 @@
+"""Lease-model checks against a fake runtime, plus the exact docker argv contract.
+
+``unittest discover -s ops/browser-pool`` puts this directory on ``sys.path``
+(the directory name has a hyphen, so it is not an importable package).
+"""
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import pool_service as pool  # noqa: E402  (import after sys.path)
+
+TOKEN = "pool-token-0123456789abcdef"
+NOW = 1_800_000_000.0
+
+
+class FakeRuntime:
+    """Stands in for DockerRuntime: records calls, counts live containers, never runs docker."""
+
+    def __init__(self, free_gb=100.0):
+        self.free_gb = free_gb
+        self.free_error = None
+        self.fail_create = False
+        self.created = []
+        self.removed = []
+        self.removals = 0
+        self.created_count = 0
+        self.volumes = set()
+
+    def create(self, session_id, headful, seed_profile=None):
+        if self.fail_create:
+            raise pool.RuntimeUnavailable("docker run exited 125")
+        self.created.append((session_id, headful, seed_profile))
+        self.created_count += 1
+        self.volumes.add(pool.volume_for(session_id))
+        return pool.Container(session_id, f"cid-{session_id}", 40000 + self.created_count, 50000 + self.created_count)
+
+    def remove(self, container):
+        self.removals += 1
+        self.removed.append(container.session_id)
+        self.volumes.discard(pool.volume_for(container.session_id))
+
+    def list_containers(self):
+        return self._live_containers()
+
+    def _live_containers(self):
+        return [pool.Container(s, f"cid-{s}", 40000, 50000) for s in self._live]
+
+    def disk_free_gb(self):
+        if self.free_error is not None:
+            raise self.free_error
+        return self.free_gb
+
+    @property
+    def _live(self):
+        return [s for (s, _, _) in self.created if s not in self.removed]
+
+
+class PoolServiceTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name).resolve()
+        self.seed_root = self.root / "seeds"
+        (self.seed_root / "default").mkdir(parents=True)
+        (self.seed_root / "default" / "Preferences").write_text("{}", encoding="utf-8")
+        (self.root / "outside").mkdir()
+        self.now = NOW
+        self.runtime = FakeRuntime()
+        self.pool = pool.PoolService(self.runtime, TOKEN, self.seed_root, max_sessions=2, clock=self._tick)
+
+    def _tick(self):
+        return self.now
+
+    def assertPoolError(self, status, code, call):
+        with self.assertRaises(pool.PoolError) as caught:
+            call()
+        self.assertEqual((caught.exception.status, caught.exception.code), (status, code))
+        return caught.exception
+
+
+class LeaseModelTests(PoolServiceTests):
+    def test_acquire_creates_container_and_lease(self):
+        lease = self.pool.acquire("alpha")
+        self.assertEqual(self.runtime.created, [("alpha", False, None)])
+        self.assertEqual((lease.session_id, lease.container.cdp_port, lease.container.vnc_port), ("alpha", 40001, 50001))
+        self.assertEqual(lease.expires_at, NOW + pool.DEFAULT_TTL_SECONDS)
+        self.assertEqual(self.pool.lease("alpha"), lease)
+
+    def test_acquire_headful_with_seed_passes_both_to_runtime(self):
+        seed = self.pool.resolve_seed(str(self.seed_root / "default"))
+        lease = self.pool.acquire("beta", seed, headful=True)
+        self.assertEqual(self.runtime.created, [("beta", True, str((self.seed_root / "default").resolve()))])
+        self.assertTrue(lease.headful)
+        self.assertEqual(self.pool.lease("beta").container.container_id, "cid-beta")
+
+    def test_acquire_same_session_twice_is_409(self):
+        self.pool.acquire("alpha")
+        self.assertPoolError(409, "session_exists", lambda: self.pool.acquire("alpha"))
+        self.assertEqual(len(self.runtime.created), 1)
+
+    def test_release_removes_container_and_lease(self):
+        self.pool.acquire("alpha")
+        lease = self.pool.release("alpha")
+        self.assertEqual(lease.session_id, "alpha")
+        self.assertEqual(self.runtime.removed, ["alpha"])
+        self.assertIsNone(self.pool.lease("alpha"))
+
+    def test_release_unknown_session_is_404(self):
+        self.assertPoolError(404, "not_found", lambda: self.pool.release("ghost"))
+
+    def test_idle_lease_expires_and_removes_container(self):
+        self.pool.acquire("alpha")
+        self.now += pool.DEFAULT_TTL_SECONDS + 1
+        self.assertEqual(self.pool.expire_idle(), 1)
+        self.assertEqual(self.runtime.removed, ["alpha"])
+        self.assertIsNone(self.pool.lease("alpha"))
+        self.assertEqual(self.pool.expire_idle(), 0)
+
+    def test_live_lease_is_not_expired(self):
+        self.pool.acquire("alpha")
+        self.now += pool.DEFAULT_TTL_SECONDS - 1
+        self.assertEqual(self.pool.expire_idle(), 0)
+        self.assertEqual(self.runtime.removed, [])
+
+    def test_capacity_reached_is_429(self):
+        self.pool.acquire("alpha")
+        self.pool.acquire("beta")
+        self.assertPoolError(429, "capacity_reached", lambda: self.pool.acquire("gamma"))
+        self.assertEqual(len(self.runtime.created), 2)
+        self.pool.release("alpha")
+        self.pool.acquire("gamma")
+        self.assertEqual(len(self.runtime.created), 3)
+
+    def test_low_disk_refuses_before_creating_anything(self):
+        self.runtime.free_gb = pool.DEFAULT_MIN_FREE_GB - 0.5
+        self.assertPoolError(507, "low_disk", lambda: self.pool.acquire("alpha"))
+        self.assertEqual(self.runtime.created, [])
+        self.assertIsNone(self.pool.lease("alpha"))
+
+    def test_disk_query_failure_refuses_closed(self):
+        self.runtime.free_error = RuntimeError("docker info exploded")
+        self.assertPoolError(503, "runtime_unavailable", lambda: self.pool.acquire("alpha"))
+        self.assertEqual(self.runtime.created, [])
+
+    def test_failed_launch_frees_reservation(self):
+        self.runtime.fail_create = True
+        self.assertPoolError(503, "runtime_unavailable", lambda: self.pool.acquire("alpha"))
+        self.assertIsNone(self.pool.lease("alpha"))
+        self.assertEqual(self.pool.leases(), [])
+        self.runtime.fail_create = False
+        self.pool.acquire("alpha")
+        self.assertEqual(len(self.runtime.created), 1)
+
+    def test_renew_extends_expiry_by_ttl(self):
+        lease = self.pool.acquire("alpha")
+        self.now += 100
+        self.assertIs(self.pool.renew("alpha"), lease)
+        self.assertEqual(lease.expires_at, NOW + 100 + pool.DEFAULT_TTL_SECONDS)
+        self.assertEqual(self.pool.expire_idle(), 0)
+        self.assertEqual(self.runtime.removed, [])
+
+    def test_renew_after_expiry_is_404(self):
+        self.pool.acquire("alpha")
+        self.now += pool.DEFAULT_TTL_SECONDS + 1
+        self.assertPoolError(404, "not_found", lambda: self.pool.renew("alpha"))
+        self.assertEqual(self.runtime.removed, ["alpha"])
+        self.assertIsNone(self.pool.lease("alpha"))
+
+    def test_renew_unknown_session_is_404(self):
+        self.assertPoolError(404, "not_found", lambda: self.pool.renew("ghost"))
+
+    def test_reconcile_removes_orphaned_containers_only(self):
+        self.pool.acquire("alpha")
+        orphan = pool.Container("orphan", "cid-orphan", 40000, 50000)
+        with patch.object(self.runtime, "list_containers", return_value=[self.pool.lease("alpha").container, orphan]):
+            self.assertEqual(self.pool.reconcile(), 1)
+        self.assertEqual(self.runtime.removed, ["orphan"])
+        self.assertIsNotNone(self.pool.lease("alpha"))
+
+    def test_drain_releases_every_lease_and_refuses_new_ones(self):
+        self.pool.acquire("alpha")
+        self.pool.acquire("beta")
+        self.assertEqual(self.pool.drain(), 2)
+        self.assertEqual(sorted(self.runtime.removed), ["alpha", "beta"])
+        self.assertEqual(self.pool.leases(), [])
+        self.assertPoolError(503, "draining", lambda: self.pool.acquire("gamma"))
+        self.assertEqual(self.pool.health()["status"], "draining")
+
+    def test_drain_removes_containers_no_lease_owns(self):
+        orphan = pool.Container("orphan", "cid-orphan", 40000, 50000)
+        with patch.object(self.runtime, "list_containers", return_value=[orphan]):
+            self.assertEqual(self.pool.drain(), 1)
+        self.assertEqual(self.runtime.removed, ["orphan"])
+
+    def test_invalid_session_id_is_400(self):
+        for bad in ("", "-lead", "has space", "a/b", "x" * 65, 7, None):
+            with self.assertRaises(pool.PoolError) as caught:
+                self.pool.acquire(bad)
+            self.assertEqual(caught.exception.status, 400)
+        self.assertEqual(self.runtime.created, [])
+
+
+class AccessAndSeedTests(PoolServiceTests):
+    def test_authorize_accepts_matching_bearer_token(self):
+        self.assertTrue(self.pool.authorize(f"Bearer {TOKEN}"))
+
+    def test_authorize_rejects_wrong_missing_or_malformed_tokens(self):
+        for header in ("Bearer nope", "Bearer", "", TOKEN, f"Basic {TOKEN}", None, f"Bearer {TOKEN}x"):
+            with self.assertRaises(pool.PoolError) as caught:
+                self.pool.authorize(header)
+            self.assertEqual(caught.exception.status, 401)
+
+    def test_authorize_uses_constant_time_compare(self):
+        with patch.object(pool.hmac, "compare_digest", return_value=True) as compare:
+            self.assertTrue(self.pool.authorize(f"Bearer {TOKEN}"))
+        compare.assert_called_once_with(TOKEN.encode("utf-8"), TOKEN.encode("utf-8"))
+
+    def test_short_or_malformed_pool_token_is_refused_at_construction(self):
+        for bad in ("short", "", "has space in it", "a" * 16 + "\n"):
+            with self.assertRaises(pool.PoolError) as caught:
+                pool.PoolService(self.runtime, bad, self.seed_root)
+            self.assertEqual(caught.exception.status, 500)
+
+    def test_seed_inside_root_resolves(self):
+        self.assertEqual(self.pool.resolve_seed(str(self.seed_root / "default")), str((self.seed_root / "default").resolve()))
+        self.assertEqual(self.pool.resolve_seed(str(self.seed_root)), str(self.seed_root))
+
+    def test_seed_outside_root_is_403_even_via_dotdot(self):
+        self.assertPoolError(403, "seed_outside_root", lambda: self.pool.resolve_seed(str(self.root / "outside")))
+        self.assertPoolError(403, "seed_outside_root", lambda: self.pool.resolve_seed(str(self.seed_root / ".." / "outside")))
+        link = self.seed_root / "escape"
+        os.symlink(self.root / "outside", link)
+        self.assertPoolError(403, "seed_outside_root", lambda: self.pool.resolve_seed(str(link)))
+
+    def test_symlink_inside_root_pointing_within_root_resolves(self):
+        os.symlink(self.seed_root / "default", self.seed_root / "alias")
+        self.assertEqual(self.pool.resolve_seed(str(self.seed_root / "alias")), str(self.seed_root / "default"))
+
+    def test_missing_seed_is_400(self):
+        self.assertPoolError(400, "invalid_seed", lambda: self.pool.resolve_seed(str(self.seed_root / "nope")))
+        self.assertPoolError(400, "invalid_seed", lambda: self.pool.acquire("alpha", seed_profile=str(self.seed_root / "nope")))
+        self.assertEqual(self.runtime.created, [])
+
+    def test_acquire_refuses_seed_outside_root(self):
+        self.assertPoolError(403, "seed_outside_root", lambda: self.pool.acquire("alpha", seed_profile=str(self.root / "outside")))
+        self.assertEqual(self.runtime.created, [])
+        self.assertEqual(self.pool.leases(), [])
+
+
+class HealthTests(PoolServiceTests):
+    def test_health_ok(self):
+        self.pool.acquire("alpha")
+        health = self.pool.health()
+        self.assertEqual(health["status"], "ok")
+        self.assertEqual((health["sessions"], health["max_sessions"]), (1, 2))
+        self.assertEqual(health["free_gb"], 100.0)
+
+    def test_health_reports_low_disk_and_unavailable_runtime_without_raising(self):
+        self.runtime.free_gb = 1.0
+        self.assertEqual(self.pool.health()["status"], "low_disk")
+        self.runtime.free_error = OSError("no such device")
+        health = self.pool.health()
+        self.assertEqual((health["status"], health["free_gb"]), ("unavailable", None))
+
+    def test_format_utc(self):
+        self.assertEqual(pool.format_utc(NOW), "2027-01-15T08:00:00Z")
+
+
+class DockerRuntimeContractTests(unittest.TestCase):
+    """The exact docker argv the wrapper builds, with subprocess.run captured."""
+
+    def setUp(self):
+        self.calls = []
+        self.answers = {}
+
+        def fake_run(command, **kwargs):
+            self.calls.append(command)
+            reply = self.answers.get(command[-1] if command[1:2] != ["cp"] and False else self._key(command))
+            if isinstance(reply, Exception):
+                raise reply
+            if reply is None:
+                reply = ("", "", 0)
+            stdout, stderr, returncode = reply
+            return subprocess.CompletedProcess(command, returncode, stdout, stderr)
+
+        patcher = patch.object(pool.subprocess, "run", side_effect=fake_run)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def _key(command):
+        if command[1] == "port":
+            return ("port", command[-1])
+        return tuple(command[1:3])
+
+    def test_run_uses_the_command_prefix_and_captures_output(self):
+        runtime = pool.DockerRuntime(("docker", "--context", "colima"))
+        runtime.run("ps", "-a")
+        self.assertEqual(self.calls, [["docker", "--context", "colima", "ps", "-a"]])
+
+    def test_run_args_exact(self):
+        runtime = pool.DockerRuntime(("docker", "--context", "colima"))
+        self.assertEqual(
+            runtime.run_args("s1", False),
+            [
+                "run", "--detach",
+                "--name", "ocean-browser-s1",
+                "--label", "agentsworld.job=ocean-browser-pool",
+                "--label", "ocean.browser-pool.session=s1",
+                "--memory", "2g",
+                "--cpus", "1.5",
+                "--publish", "127.0.0.1::9222",
+                "--publish", "127.0.0.1::6080",
+                "--env", "OCEAN_BROWSER_PROFILE=/profile",
+                "--env", "OCEAN_BROWSER_HEADLESS=1",
+                "--mount", "type=volume,source=ocean-browser-profile-s1,target=/profile",
+                "ocean-browser:latest",
+            ],
+        )
+        self.assertIn("OCEAN_BROWSER_HEADLESS=0", runtime.run_args("s1", True))
+        args = runtime.run_args("s1", False)
+        self.assertNotIn("--volume", args)
+        self.assertFalse(any(":" in a and a.startswith("/") for a in args))
+
+    def test_module_constants(self):
+        self.assertEqual(pool.DEFAULT_IMAGE, "ocean-browser:latest")
+        self.assertEqual((pool.MEMORY_LIMIT, pool.CPU_LIMIT), ("2g", "1.5"))
+        self.assertEqual((pool.CDP_PORT, pool.VNC_PORT), (9222, 6080))
+        self.assertEqual(pool.JOB_LABEL, "agentsworld.job")
+        self.assertEqual(pool.SESSION_LABEL, "ocean.browser-pool.session")
+        self.assertEqual(pool.DEFAULT_MAX_SESSIONS, 20)
+        self.assertEqual(pool.DEFAULT_TTL_SECONDS, 1800)
+        self.assertEqual(pool.DEFAULT_MIN_FREE_GB, 30)
+        self.assertEqual(pool.MIN_TOKEN_LENGTH, 16)
+        self.assertEqual(pool.volume_for("s1"), "ocean-browser-profile-s1")
+
+    def test_create_copies_seed_then_starts_container(self):
+        runtime = pool.DockerRuntime()
+        self.answers[("volume", "create")] = ("ocean-browser-profile-s1\n", "", 0)
+        self.answers[("create", "--name")] = ("helper123\n", "", 0)
+        self.answers[("run", "--detach")] = ("abc123\n", "", 0)
+        self.answers[("port", "9222/tcp")] = ("127.0.0.1:49153\n", "", 0)
+        self.answers[("port", "6080/tcp")] = ("127.0.0.1:49154\n", "", 0)
+        container = runtime.create("s1", True, "/seeds/default")
+        self.assertEqual(container, pool.Container("s1", "abc123", 49153, 49154))
+        keys = [self._key(c) for c in self.calls]
+        self.assertEqual(keys[0], ("volume", "create"))
+        self.assertEqual(self.calls[0], ["docker", "volume", "create", "ocean-browser-profile-s1"])
+        seed_create = self.calls[1]
+        self.assertEqual(seed_create[:2], ["docker", "create"])
+        self.assertIn("agentsworld.job=ocean-browser-pool", seed_create)
+        self.assertEqual(self.calls[2], ["docker", "cp", "/seeds/default/.", "helper123:/profile"])
+        self.assertEqual(self.calls[3], ["docker", "rm", "--force", "helper123"])
+        self.assertEqual(self.calls[4], ["docker", *runtime.run_args("s1", True)])
+        self.assertIn("OCEAN_BROWSER_HEADLESS=0", self.calls[4])
+
+    def test_failed_create_discards_container_and_volume(self):
+        runtime = pool.DockerRuntime()
+        self.answers[("volume", "create")] = ("ocean-browser-profile-s1\n", "", 0)
+        self.answers[("run", "--detach")] = ("", "docker: daemon error", 125)
+        with self.assertRaises(pool.RuntimeUnavailable):
+            runtime.create("s1", False)
+        self.assertEqual(self.calls[0], ["docker", "volume", "create", "ocean-browser-profile-s1"])
+        self.assertEqual(self.calls[1][:2], ["docker", "run"])
+        tail = [c[1:4] for c in self.calls[2:]]
+        self.assertEqual(tail, [["rm", "--force", "ocean-browser-s1"], ["volume", "rm", "ocean-browser-profile-s1"]])
+        self.assertNotIn("docker: daemon error", " ".join(str(a) for c in self.calls for a in c))
+
+    def test_missing_docker_binary_is_runtime_unavailable(self):
+        runtime = pool.DockerRuntime(("docker-missing-xyz",))
+        with patch.object(pool.subprocess, "run", side_effect=FileNotFoundError("docker-missing-xyz")):
+            with self.assertRaises(pool.RuntimeUnavailable):
+                runtime.create("s1", False)
+
+    def test_remove_succeeds_only_once_volume_is_confirmed_gone(self):
+        runtime = pool.DockerRuntime()
+        container = pool.Container("s1", "abc123", 49153, 49154)
+        self.answers[("volume", "ls")] = ("ocean-browser-profile-s1\n", "", 0)
+        with self.assertRaises(pool.RuntimeUnavailable):
+            runtime.remove(container)
+        self.assertEqual(self.calls[0], ["docker", "rm", "--force", "abc123"])
+        self.assertEqual(self.calls[1], ["docker", "volume", "rm", "ocean-browser-profile-s1"])
+        self.assertEqual(self.calls[2][:3], ["docker", "volume", "ls"])
+        self.answers[("volume", "ls")] = ("", "", 0)
+        runtime.remove(container)
+        self.assertEqual(self.calls[3:], self.calls[:3])
+
+    def test_list_containers_parses_labelled_containers(self):
+        runtime = pool.DockerRuntime()
+        self.answers[("ps", "--all")] = (
+            "abc123\ts1\t127.0.0.1:49153->9222/tcp, 127.0.0.1:49154->6080/tcp\n"
+            "def456\ts2\t\n"
+            "junk\n",
+            "",
+            0,
+        )
+        self.assertEqual(
+            runtime.list_containers(),
+            [pool.Container("s1", "abc123", 49153, 49154), pool.Container("s2", "def456", 0, 0)],
+        )
+        ps = self.calls[0]
+        self.assertEqual(ps[:3], ["docker", "ps", "--all"])
+        self.assertIn("label=ocean.browser-pool.session", ps)
+        self.assertIn("label=agentsworld.job=ocean-browser-pool", ps)
+
+    def test_disk_free_gb_measures_the_data_root(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        data_root = Path(scratch.name).resolve()
+        self.answers[("info", "--format")] = (f"{data_root}\n", "", 0)
+        usage = type("Usage", (), {"free": 30 * pool.BYTES_PER_GB})()
+        with patch.object(pool.shutil, "disk_usage", return_value=usage) as measure:
+            self.assertEqual(pool.DockerRuntime().disk_free_gb(), 30.0)
+        measure.assert_called_once_with(data_root)
+
+    def test_disk_free_gb_walks_up_from_a_vm_data_root(self):
+        runtime = pool.DockerRuntime()
+        self.answers[("info", "--format")] = (str(Path.home() / "does-not-exist" / "docker") + "\n", "", 0)
+        with patch.object(pool.shutil, "disk_usage", return_value=type("Usage", (), {"free": pool.BYTES_PER_GB})()) as usage:
+            self.assertEqual(runtime.disk_free_gb(), 1.0)
+        self.assertTrue(usage.call_args.args[0].exists())
+
+    def test_disk_free_gb_refuses_when_docker_cannot_answer(self):
+        runtime = pool.DockerRuntime()
+        self.answers[("info", "--format")] = ("", "Cannot connect to the Docker daemon", 1)
+        with self.assertRaises(pool.RuntimeUnavailable):
+            runtime.disk_free_gb()
+
+
+if __name__ == "__main__":
+    unittest.main()
