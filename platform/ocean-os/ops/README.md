@@ -130,6 +130,7 @@ including unignored new files, and test output.
   an outstanding turn or verifier at interruption is reported as interrupted
   and the remaining cases continue without resubmitting that work. To retry
   an interrupted case, create a fresh run.
+- `eval-fixtures/computer-use/tasks.json` is the fixed 20-task computer-use set (browser pages under `pages/`, file tasks with seeded files); `validate_computer_use_tasks` in `ocean_eval.py` enforces its schema. No runner yet.
 
 ```sh
 python3 -B -m unittest discover -s ops -p test_ocean_eval.py
