@@ -1,0 +1,413 @@
+#!/usr/bin/env bash
+# Provision the browser pool: a capped Colima VM on the internal disk, the
+# ocean-browser image, and a supervised pool service with bearer-token auth.
+set -euo pipefail
+umask 077
+
+usage() {
+  cat <<'USAGE'
+Usage: install-browser-pool.sh [--bind ADDRESS] [--port PORT]
+       install-browser-pool.sh --uninstall [--purge]
+
+Run the browser pool in a dedicated Colima VM under a macOS LaunchAgent.
+  --bind ADDRESS  IPv4 address to listen on (default: `tailscale ip -4`);
+                  0.0.0.0 (every interface) is accepted only when given here
+  --port PORT     Listen port, 1-65535 (default: 8765)
+  --uninstall     Unload the LaunchAgent and stop the ocean-browsers VM
+  --purge         Also delete the VM, the pool files and the token; requires --uninstall
+  -h, --help      Show this help
+USAGE
+}
+
+fail() { echo "FATAL: $*" >&2; exit 1; }
+usage_error() { echo "ERROR: $*" >&2; usage >&2; exit 64; }
+BIND=""
+PORT="8765"
+UNINSTALL=0
+PURGE=0
+while [[ "$#" -gt 0 ]]; do
+  case "$1" in
+    --bind|--port)
+      [[ "$#" -ge 2 && -n "$2" && "$2" != -* ]] || usage_error "$1 requires a value."
+      case "$1" in
+        --bind) BIND="$2" ;;
+        --port) PORT="$2" ;;
+      esac
+      shift 2 ;;
+    --uninstall) UNINSTALL=1; shift ;;
+    --purge) PURGE=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage_error "Unknown argument: $1" ;;
+  esac
+done
+# A dotted quad with every octet 0-255 and no leading zeros.
+OCTET='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
+IPV4_RE="^$OCTET\\.$OCTET\\.$OCTET\\.$OCTET$"
+[[ "$PURGE" == 0 || "$UNINSTALL" == 1 ]] || usage_error "--purge requires --uninstall."
+[[ -z "$BIND" || "$BIND" =~ $IPV4_RE ]] || usage_error "--bind must be an IPv4 address."
+[[ "$PORT" =~ ^[0-9]{1,5}$ ]] || usage_error "Port must be numeric, 1-65535."
+PORT=$((10#$PORT))
+[[ "$PORT" -ge 1 && "$PORT" -le 65535 ]] || usage_error "Port must be 1-65535."
+if [[ "$UNINSTALL" == 0 ]]; then
+  HEALTH_ATTEMPTS="${OCEAN_BROWSER_POOL_HEALTH_ATTEMPTS:-30}"
+  [[ "$HEALTH_ATTEMPTS" =~ ^[0-9]{1,4}$ && "$((10#$HEALTH_ATTEMPTS))" -ge 1 ]] || \
+    usage_error "OCEAN_BROWSER_POOL_HEALTH_ATTEMPTS must be a positive integer."
+  HEALTH_ATTEMPTS=$((10#$HEALTH_ATTEMPTS))
+fi
+[[ "$(uname -s)" == Darwin ]] || fail "This installer requires macOS."
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LABEL="dev.risingtides.ocean-browser-pool"
+DOMAIN="gui/$(id -u)"
+PROFILE="ocean-browsers"
+CONTEXT="colima-$PROFILE"
+IMAGE="ocean-browser:latest"
+VM_CPUS=12
+VM_MEMORY_GIB=48
+VM_DISK_GIB=40
+# Colima keeps every VM disk under COLIMA_HOME; export it so the guard and colima agree.
+export COLIMA_HOME="${COLIMA_HOME:-$HOME/.colima}"
+POOL_DIR="$HOME/.local/share/ocean/browser-pool"
+SERVICE_DST="$POOL_DIR/pool_service.py"
+LOG_DIR="$HOME/Library/Logs/ocean-browser-pool"
+TOKEN_FILE="$HOME/.config/ocean-rs/browser-pool.env"
+PLIST_DST="$HOME/Library/LaunchAgents/$LABEL.plist"
+LOCK="$HOME/.local/share/ocean/.browser-pool-install-lock"
+PLIST_BACKUP=""
+SERVICE_BACKUP=""
+SERVICE_CREATED=0
+KEEP_BACKUP=0
+PROMOTING=0
+LOCK_HELD=0
+PLIST_TMP=""
+SERVICE_TMP=""
+TOKEN_TMP=""
+cleanup() {
+  local status=$?
+  trap '' INT TERM
+  set +e
+  if [[ "$PROMOTING" == 1 ]]; then
+    if restore_previous; then
+      echo "Restored previous LaunchAgent configuration and supervision." >&2
+    else
+      KEEP_BACKUP=1
+      echo "FATAL: previous supervision recovery is unproven; backup: ${PLIST_BACKUP:-none}${SERVICE_BACKUP:+; service backup: $SERVICE_BACKUP}." >&2
+    fi
+  fi
+  [[ -z "$PLIST_TMP" ]] || rm -f "$PLIST_TMP"
+  [[ -z "$SERVICE_TMP" ]] || rm -f "$SERVICE_TMP"
+  [[ -z "$TOKEN_TMP" ]] || rm -f "$TOKEN_TMP"
+  if [[ -n "$PLIST_BACKUP" && "$KEEP_BACKUP" == 0 ]]; then rm -f "$PLIST_BACKUP"; fi
+  if [[ -n "$SERVICE_BACKUP" && "$KEEP_BACKUP" == 0 ]]; then rm -f "$SERVICE_BACKUP"; fi
+  if [[ "$LOCK_HELD" == 1 ]]; then rmdir "$LOCK"; fi
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Only service-not-found proves absence; observation failures must fail closed.
+job_absent() {
+  local status=0
+  launchctl print "$DOMAIN/$1" >/dev/null 2>&1 || status=$?
+  case "$status" in
+    113) return 0 ;;
+    0) return 1 ;;
+    *) echo "FATAL: cannot observe $1 (launchctl print: $status)." >&2; return 2 ;;
+  esac
+}
+
+wait_unloaded() {
+  local label="$1" attempt
+  for ((attempt=0; attempt<=60; attempt++)); do
+    if job_absent "$label"; then return 0; else
+      [[ "$?" == 1 ]] || return 1
+    fi
+    [[ "$attempt" == 60 ]] || sleep 1
+  done
+  echo "FATAL: $label did not unload within 60 seconds." >&2
+  return 1
+}
+
+bootstrap_unloaded() {
+  local label="$1" plist="$2" attempt
+  for ((attempt=0; attempt<=10; attempt++)); do
+    job_absent "$label" || return 1
+    if launchctl bootstrap "$DOMAIN" "$plist" >/dev/null 2>&1; then return 0; fi
+    [[ "$attempt" == 10 ]] || sleep 1
+  done
+  echo "FATAL: $label bootstrap failed after bounded retries." >&2
+  return 1
+}
+
+unload_if_loaded() {
+  if job_absent "$LABEL"; then return 0; else
+    [[ "$?" == 1 ]] || return 1
+  fi
+  # bootout can race with exit; the subsequent print status is authoritative.
+  launchctl bootout "$DOMAIN/$LABEL" >/dev/null 2>&1 || true
+  wait_unloaded "$LABEL"
+}
+
+# Both operations hold the same owner-only lock through EXIT recovery.
+mkdir -p "$(dirname "$LOCK")"
+mkdir "$LOCK" 2>/dev/null || fail "Another browser pool operation owns $LOCK; do not remove a live lock."
+LOCK_HELD=1
+
+export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:/usr/sbin"
+
+if [[ "$UNINSTALL" == 1 ]]; then
+  unload_if_loaded
+  rm -f "$PLIST_DST"
+  echo "Removed $LABEL supervision."
+  if command -v colima >/dev/null; then
+    if colima status --profile "$PROFILE" >/dev/null 2>&1; then
+      colima stop --profile "$PROFILE" || fail "Cannot stop the $PROFILE VM."
+      echo "Stopped the $PROFILE VM."
+    fi
+    if [[ "$PURGE" == 1 && ( -e "$COLIMA_HOME/$PROFILE" || -e "$COLIMA_HOME/_lima/$CONTEXT" ) ]]; then
+      colima delete --force --data --profile "$PROFILE" || fail "Cannot delete the $PROFILE VM."
+      echo "Deleted the $PROFILE VM."
+    fi
+  fi
+  if [[ "$PURGE" == 1 ]]; then
+    rm -rf "$POOL_DIR" "$LOG_DIR"
+    rm -f "$TOKEN_FILE"
+    echo "Deleted the pool files and token."
+  fi
+  exit 0
+fi
+
+# Every path the VM disk, image layers, or pool state live in must resolve to
+# the internal disk; a symlink into /Volumes counts as external.
+for path in "$COLIMA_HOME" "$COLIMA_HOME/$PROFILE" "$COLIMA_HOME/_lima" \
+            "$COLIMA_HOME/_lima/$CONTEXT" "$POOL_DIR"; do
+  [[ "$path" == /* ]] || fail "COLIMA_HOME must be an absolute path."
+  resolved="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$path")" || \
+    fail "Cannot resolve $path."
+  case "$resolved/" in
+    /Volumes/*) fail "$path resolves to $resolved, under /Volumes; the browser pool must stay on the internal disk." ;;
+  esac
+done
+
+# Listen on the tailnet address unless --bind says otherwise. Every-interface
+# binding is never chosen implicitly.
+TAILSCALE_BIN="$(command -v tailscale || true)"
+[[ -n "$TAILSCALE_BIN" ]] || TAILSCALE_BIN="/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+tailnet_ipv4() {
+  local address
+  [[ -x "$TAILSCALE_BIN" ]] || return 1
+  address="$("$TAILSCALE_BIN" ip -4 2>/dev/null | head -n 1)" || return 1
+  [[ "$address" =~ $IPV4_RE && "$address" != 0.0.0.0 ]] || return 1
+  printf '%s\n' "$address"
+}
+if [[ -z "$BIND" ]]; then
+  BIND="$(tailnet_ipv4)" || fail "Cannot read this host's Tailscale IPv4 address; pass --bind ADDRESS."
+fi
+ADVERTISE="$BIND"
+if [[ "$BIND" == 0.0.0.0 ]]; then
+  echo "WARNING: --bind 0.0.0.0 listens on every interface; the bearer token is the only guard." >&2
+  ADVERTISE="$(tailnet_ipv4)" || fail "--bind 0.0.0.0 needs a Tailscale IPv4 address to advertise."
+fi
+
+command -v python3 >/dev/null || fail "python3 is required."
+PYTHON_BIN="$(command -v python3)"
+[[ "$PYTHON_BIN" == /* && -x "$PYTHON_BIN" ]] || fail "Cannot locate an executable python3."
+if ! command -v colima >/dev/null || ! command -v docker >/dev/null; then
+  command -v brew >/dev/null || fail "Homebrew is required to install colima and docker."
+  command -v colima >/dev/null || brew install colima
+  command -v docker >/dev/null || brew install docker
+fi
+# The pool service runs `docker` from the LaunchAgent PATH, not the interactive PATH.
+LAUNCH_PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+PATH="$LAUNCH_PATH" command -v docker >/dev/null || \
+  fail "The docker CLI is required on the LaunchAgent PATH; run brew install docker."
+SERVICE_SRC="$REPO/ops/browser-pool/pool_service.py"
+[[ -f "$SERVICE_SRC" ]] || fail "Missing $SERVICE_SRC."
+mkdir -p "$POOL_DIR/seeds" "$LOG_DIR" "$(dirname "$PLIST_DST")" "$(dirname "$TOKEN_FILE")"
+[[ ! -d "$SERVICE_DST" ]] || fail "Service destination is a directory: $SERVICE_DST"
+
+# The token lives in an owner-only env file next to federation.env and mesh.env.
+# It is never printed and never passed as a process argument.
+TOKEN_RE='^[A-Za-z0-9._~+/-]{16,}=*$'
+if [[ -e "$TOKEN_FILE" || -L "$TOKEN_FILE" ]]; then
+  [[ -f "$TOKEN_FILE" && ! -L "$TOKEN_FILE" && -O "$TOKEN_FILE" ]] || \
+    fail "$TOKEN_FILE must be a regular file owned by the current user."
+  chmod 600 "$TOKEN_FILE"
+  TOKEN="$(sed -n 's/^OCEAN_BROWSER_POOL_TOKEN=//p' "$TOKEN_FILE" | head -n 1)"
+  [[ "$TOKEN" =~ $TOKEN_RE ]] || \
+    fail "$TOKEN_FILE holds no valid OCEAN_BROWSER_POOL_TOKEN; fix it, or remove it to generate a new token."
+else
+  TOKEN="$(openssl rand -hex 32)" || fail "Cannot generate a token."
+  [[ "$TOKEN" =~ ^[0-9a-f]{64}$ ]] || fail "Token generation returned an unexpected value."
+  TOKEN_TMP="$(mktemp "$(dirname "$TOKEN_FILE")/.browser-pool.env.XXXXXX")"
+  printf 'OCEAN_BROWSER_POOL_TOKEN=%s\n' "$TOKEN" > "$TOKEN_TMP"
+  mv -f "$TOKEN_TMP" "$TOKEN_FILE"
+  TOKEN_TMP=""
+fi
+
+# Converge the VM to the capped shape. A running VM with the right shape is left
+# alone; a wrong shape is restarted with the caps. --activate=false keeps the
+# operator's current docker context; --mount none keeps the operator's files
+# out of the VM.
+vm_matches() {
+  local listing
+  listing="$(colima list --json)" || return 2
+  printf '%s\n' "$listing" | python3 -c '
+import json, sys
+name, cpus, memory = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]) << 30
+for line in sys.stdin:
+    if line.strip():
+        vm = json.loads(line)
+        if vm.get("name") == name:
+            sys.exit(0 if (vm.get("cpus"), vm.get("memory"), vm.get("runtime")) == (cpus, memory, "docker") else 1)
+sys.exit(2)
+' "$PROFILE" "$VM_CPUS" "$VM_MEMORY_GIB"
+}
+if colima status --profile "$PROFILE" >/dev/null 2>&1; then
+  vm_status=0
+  vm_matches || vm_status=$?
+  case "$vm_status" in
+    0) ;;
+    1) echo "The $PROFILE VM does not match its caps; restarting it."
+       colima stop --profile "$PROFILE" || fail "Cannot stop the $PROFILE VM." ;;
+    *) fail "Cannot read the $PROFILE VM shape from colima list." ;;
+  esac
+fi
+if ! colima status --profile "$PROFILE" >/dev/null 2>&1; then
+  colima start --profile "$PROFILE" --runtime docker --cpu "$VM_CPUS" --memory "$VM_MEMORY_GIB" \
+    --disk "$VM_DISK_GIB" --mount none --activate=false || fail "Cannot start the $PROFILE VM."
+fi
+docker --context "$CONTEXT" build --tag "$IMAGE" "$REPO/ops/browser-pool" || \
+  fail "Cannot build $IMAGE in the $CONTEXT docker context."
+
+# Escape XML first, then sed's replacement metacharacters (backslash, &, |).
+render_value() {
+  [[ "$1" != *$'\n'* && "$1" != *$'\r'* ]] || fail "Paths must not contain newlines."
+  printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' \
+    -e 's/[\\&|]/\\&/g'
+}
+RENDER_HOME="$(render_value "$HOME")"
+RENDER_PYTHON="$(render_value "$PYTHON_BIN")"
+RENDER_TOKEN="$(render_value "$TOKEN")"
+PLIST_TMP="$(mktemp "$(dirname "$PLIST_DST")/.ocean-browser-pool.XXXXXX")"
+sed -e "s|__OCEAN_HOME__|$RENDER_HOME|g" \
+  -e "s|__PYTHON3_BIN__|$RENDER_PYTHON|g" \
+  -e "s|__POOL_BIND__|$BIND|g" \
+  -e "s|__POOL_PORT__|$PORT|g" \
+  -e "s|__POOL_ADVERTISE_HOST__|$ADVERTISE|g" \
+  -e "s|__POOL_TOKEN__|$RENDER_TOKEN|g" \
+  "$REPO/deploy/$LABEL.plist" > "$PLIST_TMP"
+plutil -lint "$PLIST_TMP" >/dev/null || fail "Rendered LaunchAgent is not a valid plist."
+if grep -Eq '__[[:alnum:]_]+__' "$PLIST_TMP"; then
+  fail "Unresolved placeholders in rendered LaunchAgent."
+fi
+SERVICE_TMP="$(mktemp "$POOL_DIR/.pool_service.XXXXXX")"
+cp "$SERVICE_SRC" "$SERVICE_TMP"
+
+# Snapshot the service copy and supervision before changing either of them.
+WAS_LOADED=0
+if job_absent "$LABEL"; then :; else
+  [[ "$?" == 1 ]] || exit 1
+  WAS_LOADED=1
+fi
+[[ ! -d "$PLIST_DST" ]] || fail "LaunchAgent destination is a directory."
+if [[ -e "$PLIST_DST" ]]; then
+  PLIST_BACKUP="$(mktemp "$(dirname "$PLIST_DST")/.ocean-browser-pool.backup.XXXXXX")"
+  cp "$PLIST_DST" "$PLIST_BACKUP"
+elif [[ "$WAS_LOADED" == 1 ]]; then
+  fail "Cannot safely reload a loaded job without its previous plist."
+fi
+if [[ -e "$SERVICE_DST" ]]; then
+  SERVICE_BACKUP="$(mktemp "$POOL_DIR/.pool_service.backup.XXXXXX")"
+  cp -p "$SERVICE_DST" "$SERVICE_BACKUP"
+else
+  SERVICE_CREATED=1
+fi
+
+restore_previous() {
+  # Restore disk state even if launchd observation/recovery is unavailable.
+  if [[ -n "$SERVICE_BACKUP" ]]; then
+    mv -f "$SERVICE_BACKUP" "$SERVICE_DST" || return 1
+    SERVICE_BACKUP=""
+  elif [[ "$SERVICE_CREATED" == 1 ]]; then
+    rm -f "$SERVICE_DST" || return 1
+  fi
+  if [[ -n "$PLIST_BACKUP" ]]; then
+    [[ -n "$PLIST_TMP" ]] || PLIST_TMP="$(mktemp "$(dirname "$PLIST_DST")/.ocean-browser-pool.XXXXXX")" || return 1
+    cp "$PLIST_BACKUP" "$PLIST_TMP" || return 1
+    mv -f "$PLIST_TMP" "$PLIST_DST" || return 1
+    PLIST_TMP=""
+  else
+    rm -f "$PLIST_DST" || return 1
+  fi
+  unload_if_loaded || return 1
+  if [[ "$WAS_LOADED" == 1 ]]; then bootstrap_unloaded "$LABEL" "$PLIST_DST" || return 1; fi
+}
+
+# Return the running PID supervised by launchd for $LABEL.
+managed_job_pid() {
+  local info pid
+  info="$(launchctl print "$DOMAIN/$LABEL" 2>/dev/null)" || return 1
+  pid="$(printf '%s\n' "$info" | awk '
+    /^\tstate = running$/ { running = 1 }
+    /^\tpid = [0-9]+$/ { pid = $3 }
+    END { if (running && pid + 0 > 0) print pid }
+  ')"
+  [[ -n "$pid" ]] || return 1
+  printf '%s\n' "$pid"
+}
+
+# Require the supervised PID to be the sole IPv4 listener on $BIND:$PORT.
+listener_owned_by_pid() {
+  local expected="$1" output pids
+  [[ "$expected" =~ ^[0-9]+$ ]] || return 1
+  output="$(lsof -nP -i4TCP:"$PORT" -sTCP:LISTEN -F pn 2>/dev/null)" || return 1
+  pids="$(printf '%s\n' "$output" | awk -v port="$PORT" -v bind="$BIND" '
+    /^p/ { pid = ($0 ~ /^p[0-9]+$/) ? substr($0, 2) : ""; next }
+    pid != "" && ($0 == ("n" bind ":" port) || $0 == ("n*:" port)) { print pid }
+  ' | sort -u)" || return 1
+  [[ "$pids" == "$expected" ]]
+}
+
+# Proves the managed job owns the listener and answers an authorized /health.
+# The bearer header goes to curl as a config file on stdin, never as an argument.
+wait_for_health() {
+  local url="http://$ADVERTISE:$PORT/health" attempt status="" job_pid="" verified_pid=""
+  for ((attempt=1; attempt<=HEALTH_ATTEMPTS; attempt++)); do
+    job_pid="$(managed_job_pid)" || job_pid=""
+    if [[ -n "$job_pid" ]] && listener_owned_by_pid "$job_pid"; then
+      status="$(printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | \
+        curl -q -sS --noproxy '*' -o /dev/null -w '%{http_code}' \
+        --connect-timeout 2 --max-time 10 -K - "$url" 2>/dev/null)" || status=""
+      if [[ "$status" == 200 ]]; then
+        verified_pid="$(managed_job_pid)" || verified_pid=""
+        if [[ "$verified_pid" == "$job_pid" ]] && listener_owned_by_pid "$job_pid"; then
+          return 0
+        fi
+      fi
+    fi
+    [[ "$attempt" == "$HEALTH_ATTEMPTS" ]] || sleep 1
+  done
+  echo "FATAL: $LABEL did not answer HTTP 200 on $url after $HEALTH_ATTEMPTS attempts; see $LOG_DIR/stderr.log." >&2
+  return 1
+}
+
+PROMOTING=1
+if unload_if_loaded; then
+  mv -f "$SERVICE_TMP" "$SERVICE_DST" || exit 1
+  SERVICE_TMP=""
+  mv -f "$PLIST_TMP" "$PLIST_DST" || exit 1
+  PLIST_TMP=""
+else
+  exit "$?"
+fi
+if bootstrap_unloaded "$LABEL" "$PLIST_DST" && wait_for_health; then
+  PROMOTING=0
+else
+  exit "$?"
+fi
+echo "Browser pool answered http://$ADVERTISE:$PORT/health."
+echo "Set the daemon's [browser] pool_url to http://$ADVERTISE:$PORT"
+echo "The pool token is OCEAN_BROWSER_POOL_TOKEN in $TOKEN_FILE (owner-only; not printed)."
+echo "Installed $LABEL on $BIND:$PORT with the $PROFILE VM and $IMAGE."

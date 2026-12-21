@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+"""Offline fixtures: redirect copied HOME tokens, never the process HOME.
+
+Colima, docker, tailscale, openssl, launchd, lsof and curl are mocked; no VM,
+image, token or LaunchAgent is ever created for real. Filesystem operations run
+in a private temporary tree; plutil lint uses the real tool when available.
+"""
+import json
+import os
+from pathlib import Path
+import plistlib
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SOURCE = Path(__file__).with_name("install-browser-pool.sh")
+LABEL = "dev.risingtides.ocean-browser-pool"
+TOKEN = "f" * 16 + "0123456789abcdef" * 3
+TAILNET = "100.64.0.7"
+VM_START = ["start", "--profile", "ocean-browsers", "--runtime", "docker", "--cpu", "12",
+            "--memory", "48", "--disk", "40", "--mount", "none", "--activate=false"]
+
+MOCK = r'''
+import json, os, pathlib, plistlib, subprocess, sys
+root = pathlib.Path(os.environ["POOL_FIXTURE_ROOT"])
+path = root / "state.json"
+state = json.loads(path.read_text())
+name = pathlib.Path(sys.argv[0]).name
+args = sys.argv[1:]
+state["calls"].append([name] + args)
+def end(code=0, text=None):
+    path.write_text(json.dumps(state))
+    if text is not None:
+        print(text)
+    sys.exit(code)
+def flag(key):
+    return args[args.index(key) + 1]
+if name == "uname":
+    end(text=state.get("platform", "Darwin"))
+if name == "brew":
+    end(98)
+if name == "openssl":
+    assert args == ["rand", "-hex", "32"], args
+    end(text=state.get("generated_token", "ab" * 32))
+if name == "tailscale":
+    assert args == ["ip", "-4"], args
+    end(state.get("tailscale_status", 0), state.get("tailscale_ip", "100.64.0.7\nfd7a::1"))
+if name == "colima":
+    vm = state.get("vm")
+    if args[0] == "status":
+        end(0 if vm and vm["status"] == "Running" else 1)
+    if args == ["list", "--json"]:
+        lines = [json.dumps({"name": "default", "status": "Running", "cpus": 12,
+                             "memory": 48 << 30, "runtime": "docker"})]
+        if vm:
+            lines.append(json.dumps(dict(vm, name="ocean-browsers")))
+        end(0, "\n".join(lines))
+    if args[0] == "start":
+        if state.get("start_failure"):
+            end(1)
+        state["vm"] = {"status": "Running", "cpus": int(flag("--cpu")),
+                       "memory": int(flag("--memory")) << 30, "runtime": flag("--runtime")}
+        end()
+    if args[0] == "stop":
+        if vm:
+            vm["status"] = "Stopped"
+        end()
+    if args[0] == "delete":
+        state["vm"] = None
+        end()
+    end(98)
+if name == "docker":
+    if args[:3] == ["--context", "colima-ocean-browsers", "build"]:
+        end(1 if state.get("build_failure") else 0)
+    end(98)
+if name == "launchctl":
+    action = args[0]
+    if action == "print":
+        if state.get("pending", 0):
+            state["pending"] -= 1
+            if state["pending"] == 0:
+                state["loaded"] = False
+                state.pop("job_pid", None)
+        if state.get("loaded"):
+            end(0, f"{args[1]} = {{\n\tstate = running\n\tpid = {state['job_pid']}\n}}")
+        end(113)
+    if action == "bootout":
+        state["pending"] = 2
+        end()
+    if action == "bootstrap":
+        if state.get("loaded"):
+            end(98)
+        plist = plistlib.loads(pathlib.Path(args[-1]).read_bytes())
+        argv = plist["ProgramArguments"]
+        state["bootstraps"] = state.get("bootstraps", 0) + 1
+        state["loaded"] = True
+        state["active_host"] = argv[argv.index("--host") + 1]
+        state["active_port"] = argv[argv.index("--port") + 1]
+        state["service_token"] = plist["EnvironmentVariables"]["OCEAN_BROWSER_POOL_TOKEN"]
+        state["next_pid"] = state.get("next_pid", 5100) + 1
+        state["job_pid"] = state["next_pid"]
+        end()
+    end(98)
+if name == "lsof":
+    port = args[1].split(":", 1)[1]
+    if not (state.get("loaded") and state.get("active_port") == port):
+        end(1)
+    host = state["active_host"]
+    end(0, f"p{state['job_pid']}\nf3\nn{'*' if host == '0.0.0.0' else host}:{port}")
+if name == "curl":
+    config = sys.stdin.read()
+    state["health_url"] = args[-1]
+    state["health_config"] = config
+    expected = f'header = "Authorization: Bearer {state.get("service_token")}"\n'
+    end(0, str(state.get("health_status", 200) if config == expected else 401))
+if name == "sleep":
+    end()
+if name == "plutil":
+    try:
+        plistlib.loads(pathlib.Path(args[-1]).read_bytes())
+    except Exception:
+        end(1)
+    real = os.environ.get("POOL_REAL_PLUTIL")
+    if real:
+        end(subprocess.run([real] + args, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL).returncode)
+    end()
+end(98)
+'''
+
+
+class BrowserPoolInstaller(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="browser-pool-install-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.home = self.root / "home & | \\ <fixture>"
+        self.home.mkdir()
+        self.repo = self.root / "repo"
+        (self.repo / "ops/browser-pool").mkdir(parents=True)
+        (self.repo / "deploy").mkdir()
+        (self.repo / "ops/browser-pool/pool_service.py").write_text("# fixture service v1\n")
+        self.script = self.repo / "ops" / SOURCE.name
+        self.script.write_text(SOURCE.read_text().replace(
+            "$HOME", "$OCEAN_POOL_FIXTURE_HOME").replace(
+            'LAUNCH_PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"',
+            f'LAUNCH_PATH="{self.root}/homebrew/bin"').replace(
+            "/Applications/Tailscale.app", str(self.root / "Tailscale.app")).replace(
+            "/opt/homebrew/bin", str(self.root / "homebrew/bin")).replace(
+            "/usr/local/bin", str(self.root / "local/bin")))
+        shutil.copyfile(SOURCE.parent.parent / "deploy" / f"{LABEL}.plist",
+                        self.repo / "deploy" / f"{LABEL}.plist")
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        mock = self.bin / "mock"
+        mock.write_text(f"#!{sys.executable}\n" + MOCK)
+        mock.chmod(0o755)
+        for name in ("uname", "brew", "openssl", "tailscale", "colima", "docker",
+                     "launchctl", "lsof", "curl", "sleep", "plutil"):
+            (self.bin / name).symlink_to(mock)
+        launch_docker = self.root / "homebrew/bin/docker"
+        launch_docker.parent.mkdir(parents=True)
+        launch_docker.symlink_to(mock)
+        self.env = {k: v for k, v in os.environ.items() if k != "COLIMA_HOME"}
+        self.env.update(PATH=f"{self.bin}:/usr/bin:/bin:/usr/sbin:/sbin",
+                        POOL_FIXTURE_ROOT=str(self.root),
+                        OCEAN_POOL_FIXTURE_HOME=str(self.home),
+                        OCEAN_BROWSER_POOL_HEALTH_ATTEMPTS="3")
+        real_plutil = shutil.which("plutil")
+        if real_plutil:
+            self.env["POOL_REAL_PLUTIL"] = real_plutil
+        self.state_file = self.root / "state.json"
+        self.state_file.write_text(json.dumps({"calls": [], "loaded": False, "vm": None}))
+        self.plist = self.home / f"Library/LaunchAgents/{LABEL}.plist"
+        self.pool = self.home / ".local/share/ocean/browser-pool"
+        self.service = self.pool / "pool_service.py"
+        self.token_file = self.home / ".config/ocean-rs/browser-pool.env"
+
+    def configure(self, **values):
+        state = self.state()
+        state.update(values)
+        self.state_file.write_text(json.dumps(state))
+
+    def state(self):
+        return json.loads(self.state_file.read_text())
+
+    def run_script(self, *args, ok=True, env=None):
+        result = subprocess.run(["bash", str(self.script), *args], env=env or self.env,
+                                capture_output=True, text=True)
+        if ok:
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        else:
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result
+
+    def calls(self, name, action=None):
+        return [c[1:] for c in self.state()["calls"]
+                if c[0] == name and (action is None or c[1] == action)]
+
+    def rendered(self):
+        return plistlib.loads(self.plist.read_bytes())
+
+    def file_token(self):
+        return self.token_file.read_text().removeprefix("OCEAN_BROWSER_POOL_TOKEN=").strip()
+
+    def assert_no_staging(self):
+        self.assertEqual(list(self.home.rglob(".ocean-browser-pool.*")), [])
+        self.assertEqual(list(self.home.rglob(".pool_service.*")), [])
+        self.assertEqual(list(self.home.rglob(".browser-pool.env.*")), [])
+        self.assertFalse((self.home / ".local/share/ocean/.browser-pool-install-lock").exists())
+
+    def test_help_and_argument_errors_have_no_side_effects(self):
+        self.assertIn("Usage:", self.run_script("--help").stdout)
+        cases = [("--unknown",), ("--bind",), ("--port",), ("--purge",),
+                 ("--bind", "--port", "8765"), ("--bind", "localhost"),
+                 ("--bind", "256.1.1.1"), ("--bind", "01.2.3.4"), ("--bind", "1.2.3"),
+                 ("--bind", "::1")]
+        cases += [("--port", p) for p in ("0", "65536", "abc", "-1", "1.2", "")]
+        for args in cases:
+            with self.subTest(args=args):
+                self.assertEqual(self.run_script(*args, ok=False).returncode, 64)
+        self.assertEqual(self.state()["calls"], [])
+
+    def test_install_creates_capped_vm_builds_image_and_renders_owner_only_plist(self):
+        result = self.run_script()
+        self.assertEqual(self.calls("colima", "start"), [VM_START])
+        self.assertEqual(self.calls("docker"), [["--context", "colima-ocean-browsers", "build",
+                                                 "--tag", "ocean-browser:latest",
+                                                 str(self.repo / "ops/browser-pool")]])
+        plist = self.rendered()
+        self.assertEqual(plist["Label"], LABEL)
+        self.assertEqual(plist["ProgramArguments"], [
+            shutil.which("python3", path=self.env["PATH"]), str(self.service),
+            "--host", TAILNET, "--port", "8765", "--advertise-host", TAILNET,
+            "--docker", "docker --context colima-ocean-browsers",
+            "--image", "ocean-browser:latest", "--seed-root", str(self.pool / "seeds")])
+        self.assertEqual(plist["WorkingDirectory"], str(self.pool))
+        self.assertTrue(plist["KeepAlive"])
+        self.assertTrue(plist["RunAtLoad"])
+        for key, filename in (("StandardOutPath", "stdout.log"),
+                              ("StandardErrorPath", "stderr.log")):
+            self.assertEqual(plist[key], str(self.home / "Library/Logs/ocean-browser-pool" / filename))
+        self.assertEqual(self.service.read_text(), "# fixture service v1\n")
+        for path in (self.plist, self.token_file, self.service):
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600, path)
+        self.assertEqual(stat.S_IMODE((self.pool / "seeds").stat().st_mode), 0o700)
+        self.assertIn(f"pool_url to http://{TAILNET}:8765", result.stdout)
+        self.assertIn(str(self.token_file), result.stdout)
+        self.assertEqual(self.state()["health_url"], f"http://{TAILNET}:8765/health")
+        self.assert_no_staging()
+
+    def test_token_is_generated_once_plumbed_by_env_and_never_printed_or_in_argv(self):
+        result = self.run_script()
+        token = "ab" * 32
+        self.assertEqual(self.token_file.read_text(), f"OCEAN_BROWSER_POOL_TOKEN={token}\n")
+        self.assertEqual(self.rendered()["EnvironmentVariables"], {
+            "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            "OCEAN_BROWSER_POOL_TOKEN": token})
+        self.assertNotIn(token, " ".join(self.rendered()["ProgramArguments"]))
+        self.assertNotIn(token, result.stdout + result.stderr)
+        for call in self.state()["calls"]:
+            self.assertNotIn(token, " ".join(call), call)
+        self.assertEqual(self.state()["health_config"],
+                         f'header = "Authorization: Bearer {token}"\n')
+
+    def test_existing_token_is_reused_and_its_mode_tightened(self):
+        self.token_file.parent.mkdir(parents=True)
+        self.token_file.write_text(f"# pool\nOCEAN_BROWSER_POOL_TOKEN={TOKEN}\n")
+        self.token_file.chmod(0o644)
+        self.run_script()
+        self.assertEqual(self.calls("openssl"), [])
+        self.assertEqual(self.rendered()["EnvironmentVariables"]["OCEAN_BROWSER_POOL_TOKEN"], TOKEN)
+        self.assertEqual(stat.S_IMODE(self.token_file.stat().st_mode), 0o600)
+
+    def test_malformed_token_file_fails_without_overwrite(self):
+        self.token_file.parent.mkdir(parents=True)
+        for content in ("OCEAN_BROWSER_POOL_TOKEN=short\n", "OTHER=x\n"):
+            with self.subTest(content=content):
+                self.token_file.write_text(content)
+                result = self.run_script(ok=False)
+                self.assertIn("no valid OCEAN_BROWSER_POOL_TOKEN", result.stderr)
+                self.assertEqual(self.token_file.read_text(), content)
+        self.assertEqual(self.calls("colima", "start"), [])
+        self.assertFalse(self.plist.exists())
+
+    def test_internal_disk_guard_refuses_volumes_paths_and_symlinks(self):
+        lima_home = self.root / "colima-internal"
+        lima_home.mkdir()
+        (lima_home / "_lima").symlink_to("/Volumes/ocean-fixture-absent/lima")
+        link = self.root / "colima-link"
+        link.symlink_to("/Volumes/ocean-fixture-absent/colima")
+        for colima_home in ("/Volumes/ocean-fixture-absent/colima", str(link), str(lima_home)):
+            with self.subTest(colima_home=colima_home):
+                result = self.run_script(ok=False, env=dict(self.env, COLIMA_HOME=colima_home))
+                self.assertIn("under /Volumes", result.stderr)
+        result = self.run_script(ok=False, env=dict(self.env, COLIMA_HOME="relative/colima"))
+        self.assertIn("absolute path", result.stderr)
+        self.assertEqual([c[0] for c in self.state()["calls"]], ["uname"] * 4)
+        self.assertFalse(self.token_file.exists())
+        self.assert_no_staging()
+
+    def test_internal_colima_home_override_is_accepted(self):
+        colima_home = self.root / "colima-internal"
+        self.run_script(env=dict(self.env, COLIMA_HOME=str(colima_home)))
+        self.assertEqual(self.calls("colima", "start"), [VM_START])
+
+    def test_bind_guard(self):
+        for state, message in (({"tailscale_status": 1}, "pass --bind"),
+                               ({"tailscale_ip": "0.0.0.0"}, "pass --bind"),
+                               ({"tailscale_ip": "not-an-ip"}, "pass --bind")):
+            with self.subTest(state=state):
+                self.configure(**state)
+                self.assertIn(message, self.run_script(ok=False).stderr)
+                self.configure(tailscale_status=0, tailscale_ip=TAILNET)
+        self.assertEqual(self.calls("colima"), [])
+        self.assertFalse(self.plist.exists())
+
+    def test_explicit_bind_skips_tailscale(self):
+        self.configure(tailscale_status=1)
+        self.run_script("--bind", "127.0.0.1", "--port", "08766")
+        argv = self.rendered()["ProgramArguments"]
+        self.assertEqual(argv[argv.index("--host") + 1], "127.0.0.1")
+        self.assertEqual(argv[argv.index("--port") + 1], "8766")
+        self.assertEqual(argv[argv.index("--advertise-host") + 1], "127.0.0.1")
+        self.assertEqual(self.calls("tailscale"), [])
+
+    def test_every_interface_only_when_explicit_and_advertises_tailnet(self):
+        result = self.run_script("--bind", "0.0.0.0")
+        self.assertIn("every interface", result.stderr)
+        argv = self.rendered()["ProgramArguments"]
+        self.assertEqual(argv[argv.index("--host") + 1], "0.0.0.0")
+        self.assertEqual(argv[argv.index("--advertise-host") + 1], TAILNET)
+        self.configure(tailscale_status=1)
+        self.assertIn("needs a Tailscale", self.run_script("--bind", "0.0.0.0", ok=False).stderr)
+
+    def test_second_install_converges_without_duplicates(self):
+        self.run_script()
+        first_plist = self.plist.read_bytes()
+        first_token = self.token_file.read_text()
+        self.run_script()
+        self.assertEqual(self.calls("colima", "start"), [VM_START])
+        self.assertEqual(self.calls("openssl"), [["rand", "-hex", "32"]])
+        self.assertEqual(self.token_file.read_text(), first_token)
+        self.assertEqual(self.plist.read_bytes(), first_plist)
+        self.assertEqual(len(self.calls("docker")), 2)
+        self.assertEqual(len(self.calls("launchctl", "bootout")), 1)
+        self.assertEqual(self.state()["bootstraps"], 2)
+        self.assertTrue(self.state()["loaded"])
+        self.assertEqual(sorted(p.name for p in self.plist.parent.iterdir()), [self.plist.name])
+        self.assert_no_staging()
+
+    def test_running_vm_with_wrong_shape_is_restarted_with_caps(self):
+        self.configure(vm={"status": "Running", "cpus": 4, "memory": 8 << 30, "runtime": "docker"})
+        self.run_script()
+        self.assertEqual([c for c in self.calls("colima") if c[0] in ("stop", "start")],
+                         [["stop", "--profile", "ocean-browsers"], VM_START])
+
+    def test_stopped_vm_is_started_with_caps(self):
+        self.configure(vm={"status": "Stopped", "cpus": 4, "memory": 8 << 30, "runtime": "docker"})
+        self.run_script()
+        self.assertEqual(self.calls("colima", "start"), [VM_START])
+        self.assertEqual(self.calls("colima", "stop"), [])
+
+    def test_vm_or_build_failure_stops_before_supervision(self):
+        for state in ({"start_failure": True}, {"build_failure": True}):
+            with self.subTest(state=state):
+                self.configure(**state)
+                self.run_script(ok=False)
+                self.configure(start_failure=False, build_failure=False)
+        self.assertEqual(self.calls("launchctl", "bootstrap"), [])
+        self.assertFalse(self.plist.exists())
+        self.assert_no_staging()
+
+    def test_failed_health_on_first_install_removes_supervision(self):
+        self.configure(health_status=503)
+        result = self.run_script(ok=False)
+        self.assertIn("did not answer HTTP 200", result.stderr)
+        self.assertFalse(self.plist.exists())
+        self.assertFalse(self.service.exists())
+        self.assertFalse(self.state()["loaded"])
+        self.assert_no_staging()
+
+    def test_failed_health_on_upgrade_restores_previous_plist_and_service(self):
+        self.run_script()
+        previous = self.plist.read_bytes()
+        (self.repo / "ops/browser-pool/pool_service.py").write_text("# fixture service v2\n")
+        self.configure(health_status=503)
+        self.run_script("--port", "8799", ok=False)
+        self.assertEqual(self.plist.read_bytes(), previous)
+        self.assertEqual(self.service.read_text(), "# fixture service v1\n")
+        self.assertTrue(self.state()["loaded"])
+        self.assertEqual(self.state()["active_port"], "8765")
+        self.assert_no_staging()
+
+    def test_uninstall_unloads_agent_and_stops_vm_but_keeps_token(self):
+        self.run_script()
+        result = self.run_script("--uninstall")
+        self.assertIn("Stopped the ocean-browsers VM", result.stdout)
+        self.assertFalse(self.plist.exists())
+        self.assertFalse(self.state()["loaded"])
+        self.assertEqual(self.calls("colima", "stop"), [["stop", "--profile", "ocean-browsers"]])
+        self.assertEqual(self.calls("colima", "delete"), [])
+        self.assertTrue(self.token_file.exists())
+        self.assertTrue(self.service.exists())
+        self.assert_no_staging()
+
+    def test_uninstall_purge_deletes_vm_pool_files_and_token(self):
+        self.run_script()
+        (self.home / ".colima/ocean-browsers").mkdir(parents=True)
+        self.run_script("--uninstall", "--purge")
+        self.assertEqual(self.calls("colima", "delete"),
+                         [["delete", "--force", "--data", "--profile", "ocean-browsers"]])
+        for path in (self.plist, self.pool, self.token_file):
+            self.assertFalse(path.exists(), path)
+
+    def test_uninstall_without_vm_or_agent_is_a_no_op(self):
+        self.run_script("--uninstall")
+        self.assertEqual(self.calls("colima", "stop"), [])
+        self.assertEqual(self.calls("launchctl", "bootout"), [])
+
+    def test_live_lock_and_non_macos_are_refused(self):
+        lock = self.home / ".local/share/ocean/.browser-pool-install-lock"
+        lock.mkdir(parents=True)
+        self.assertIn("owns", self.run_script(ok=False).stderr)
+        self.assertTrue(lock.exists())
+        lock.rmdir()
+        self.configure(platform="Linux")
+        self.assertIn("requires macOS", self.run_script(ok=False).stderr)
+        self.assertEqual(self.calls("colima"), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
