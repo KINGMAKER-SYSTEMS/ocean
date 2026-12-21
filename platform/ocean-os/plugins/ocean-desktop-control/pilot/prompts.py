@@ -20,7 +20,7 @@ open "TextEdit"      open an app by name, a file path or a URL
 goto "Reports"       in a Save or Open panel, or in Finder: jump to that folder, by its name
 menu "Edit > Select All"  run a menu-bar command by name, from the app's Menus
 find "export as pdf"  list this app's menu commands like that, with shortcuts; touches nothing
-search "quarterly report"  list the files that have those words in their name or in their text, in the folder in front and below it; touches nothing
+search "quarterly report"  list the files that have those words in their name or in their text (in a PDF: on which page), in the folder in front and below it; touches nothing
 select "exact text"  select that text in the document or field in front (then format it, type over it, or key delete); when the words are there more than once, a number after them says which: select "exact text" 2
 activate "Finder"    bring a running app to the front
 wait 500             wait that many milliseconds

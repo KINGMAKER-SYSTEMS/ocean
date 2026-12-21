@@ -5,11 +5,14 @@ that index is off or stale they find nothing by content, and a planner that
 trusts them concludes the files are not there. This module is the same
 question answered from the disk: it reads file names and the text of plain
 documents under the folders it is given, and says what it could not read
-rather than calling it a miss. Read-only, local, Python standard library only.
+rather than calling it a miss. Read-only, local, Python standard library only;
+PDFs are read by the PDF reader macOS has (pdf_pages), page by page.
 Nothing here leaves the process but the answer the planner is shown."""
 
+import json
 import os
 import re
+import subprocess
 import time
 import zipfile
 from typing import Dict, Iterable, List, Optional, Tuple
@@ -72,10 +75,67 @@ def read_text(path: str, max_bytes: int = 2000000) -> Optional[str]:
     return s
 
 
+# Reads files and prints text; sends nothing to any app, so macOS has nothing to ask about.
+_PDF_JS = """ObjC.import('Quartz'); ObjC.import('Foundation');
+function run(argv) {
+  var most = Number(argv[0]), end = Date.now() + Number(argv[1]), out = [];
+  for (var a = 2; a < argv.length && Date.now() < end; a++) {
+    var d = $.PDFDocument.alloc.initWithURL($.NSURL.fileURLWithPath(argv[a])), pages = [];
+    if (d.isNil() || d.isLocked) { out.push(null); continue; }
+    var n = Number(d.pageCount);
+    for (var i = 0; i < n && i < most && Date.now() < end; i++) {
+      var s = d.pageAtIndex(i).string;
+      pages.push(s.isNil() ? '' : s.js);
+    }
+    out.push({n: n, pages: pages});
+  }
+  return JSON.stringify(out);
+}"""
+PDF_FILES, PDF_PAGES, PDF_BYTES = 40, 200, 40000000
+
+
+def pdf_pages(paths: List[str], budget_ms: float = 1500.0) -> Dict[str, Tuple[int, List[str]]]:
+    """{path: (page count, the text of each page read)} for the PDFs macOS could open in time.
+    One that is locked, broken, or was not reached is left out."""
+    paths = list(paths)[:PDF_FILES]
+    if not paths:
+        return {}
+    try:
+        p = subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", "-e", _PDF_JS, str(PDF_PAGES),
+                            str(int(budget_ms))] + paths, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           stdin=subprocess.DEVNULL, timeout=budget_ms / 1000.0 + 1.0)
+        got = json.loads(p.stdout.decode("utf-8", "ignore")) if p.returncode == 0 else []
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+    return {path: (int(d["n"]), d["pages"]) for path, d in zip(paths, got) if d}
+
+
+def _search_pdfs(res: "Result", paths: List[str], want: str, limit: int, budget_ms: float) -> None:
+    got = pdf_pages(paths, budget_ms)
+    for path in paths:
+        n, pages = got.get(path) or (0, [])
+        flat = [fold(t) for t in pages]
+        if not any(flat):
+            res.unread["pdf"] = res.unread.get("pdf", 0) + 1      # locked, a scan, or not reached
+            continue
+        res.read += 1
+        on = [i for i, t in enumerate(flat) if want in t]
+        if on and len(res.hits) < limit:
+            where = "page %s of %d" % (", ".join(str(i + 1) for i in on[:6]) + (" and more" if len(on) > 6 else ""), n)
+            res.hits.append((path, "text", "%s: %s" % (where, _snippet(flat[on[0]], flat[on[0]].find(want), len(want)))))
+
+
 def _snippet(text: str, at: int, n: int, width: int = 70) -> str:
     a, b = max(0, at - width // 2), min(len(text), at + n + width // 2)
     s = re.sub(r"\s+", " ", text[a:b]).strip()
     return ("…" if a > 0 else "") + s + ("…" if b < len(text) else "")
+
+
+def _size(path: str) -> int:
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 1 << 60
 
 
 class Result(object):
@@ -112,6 +172,7 @@ def search(query: str, roots: Iterable[str], contents: bool = True, budget_ms: f
             seen.add(r); stack.append(r); res.roots.append(r)
     t_end = t0 + budget_ms / 1000.0
     n = 0
+    pdfs = []  # type: List[str]
     while stack:
         d = stack.pop(0)
         subs, files = [], []
@@ -143,7 +204,9 @@ def search(query: str, roots: Iterable[str], contents: bool = True, budget_ms: f
             if contents and hit is None:
                 text = read_text(path, max_bytes)
                 if text is None:
-                    if ext in OPAQUE_EXT:
+                    if ext == "pdf" and len(pdfs) < PDF_FILES and _size(path) <= PDF_BYTES:
+                        pdfs.append(path)       # read together, once the walk is done
+                    elif ext in OPAQUE_EXT:
                         res.unread[ext] = res.unread.get(ext, 0) + 1
                 else:
                     res.read += 1
@@ -160,6 +223,8 @@ def search(query: str, roots: Iterable[str], contents: bool = True, budget_ms: f
             rp = os.path.realpath(p)
             if rp not in seen:
                 seen.add(rp); stack.append(p)
+    if pdfs:
+        _search_pdfs(res, pdfs, want, limit, min(budget_ms, 1500.0))
     res.ms = (time.monotonic() - t0) * 1000
     return res
 

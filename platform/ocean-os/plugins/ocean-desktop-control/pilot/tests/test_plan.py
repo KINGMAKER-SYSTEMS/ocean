@@ -6,7 +6,7 @@ import shutil
 import tempfile
 import unittest
 
-from pilot import prompts
+from pilot import loop, prompts
 from pilot.loop import Task
 from pilot.observe import Candidate, Observation
 from pilot.tests.helpers import Harness, chunks, goal_text, last_user_text
@@ -117,6 +117,74 @@ class EmptyDone(unittest.TestCase):
         self.assertEqual(len(h.model.requests), 3)                       # the empty done did not end the task
         self.assertIn(prompts.DONE_CHECK, last_user_text(h.model.requests[2]["body"]))
         self.assertEqual(done["summary"], "all selected")
+
+    def test_silent_twice_is_not_reported_as_done(self):
+        """Live: "Done." was what the person heard about a book that still had its blank page."""
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            return chunks(["key cmd+a", "I still need to find the blank page.\ndone"][min(n, 2) - 1])
+        self.h = h = Harness(rule)
+        h.fake("_fake.front", {"app": "Editor"})
+        done = h.wait_done(h.pilot.say("tidy this up")["task_id"], timeout=20)
+        self.assertFalse(done["ok"], done)
+        self.assertIn("without being sure", done["summary"])
+        self.assertIn("find the blank page", done["summary"])
+
+
+def write_pdf(path, pages):
+    """A small PDF with one line of text to a page ("" for an empty page)."""
+    objs = ["<< /Type /Catalog /Pages 2 0 R >>", "", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    kids = []
+    for t in pages:
+        stream = "BT /F1 18 Tf 72 700 Td (%s) Tj ET" % t if t else ""
+        kids.append("%d 0 R" % (len(objs) + 1))
+        objs.append("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents %d 0 R "
+                    "/Resources << /Font << /F1 3 0 R >> >> >>" % (len(objs) + 2))
+        objs.append("<< /Length %d >>\nstream\n%s\nendstream" % (len(stream), stream))
+    objs[1] = "<< /Type /Pages /Kids [%s] /Count %d >>" % (" ".join(kids), len(pages))
+    out, at = "%PDF-1.4\n", []
+    for i, o in enumerate(objs):
+        at.append(len(out))
+        out += "%d 0 obj\n%s\nendobj\n" % (i + 1, o)
+    xref = len(out)
+    out += "xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1) + "".join("%010d 00000 n \n" % x for x in at)
+    out += "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, xref)
+    with open(path, "wb") as f:
+        f.write(out.encode("latin-1"))
+
+
+class PdfSearch(unittest.TestCase):
+    """PDFs are read page by page, so a page can be found by what it says."""
+    def setUp(self):
+        self.dir = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir)
+
+    def path(self, name):
+        return os.path.join(self.dir, name)
+
+    def test_words_in_a_pdf_are_found_with_their_page(self):
+        write_pdf(self.path("Minutes.pdf"), ["Agenda", "Budget agreed", "Any other business"])
+        write_pdf(self.path("Other one.pdf"), ["Nothing here"])
+        res = loop.file_search.search("budget  AGREED", [self.dir])
+        self.assertEqual([(os.path.basename(p), k) for p, k, _ in res.hits], [("Minutes.pdf", "text")])
+        self.assertIn("page 2 of 3", loop.file_search.render(res, "budget agreed"))
+        self.assertEqual((res.read, res.unread), (2, {}))
+
+    def test_what_cannot_be_read_is_said(self):
+        write_pdf(self.path("Scan.pdf"), ["", ""])
+        with open(self.path("Broken.pdf"), "wb") as f:
+            f.write(b"not a pdf")
+        res = loop.file_search.search("budget", [self.dir])
+        self.assertEqual((res.hits, res.unread), ([], {"pdf": 2}))
+        self.assertIn("2 .pdf", loop.file_search.render(res, "budget"))
+
+    def test_nothing_is_started_when_there_is_no_pdf(self):
+        with open(self.path("a.txt"), "w") as f:
+            f.write("budget")
+        real = loop.file_search.subprocess.run
+        loop.file_search.subprocess.run = lambda *a, **k: self.fail("started a program")
+        self.addCleanup(setattr, loop.file_search.subprocess, "run", real)
+        self.assertEqual(len(loop.file_search.search("budget", [self.dir]).hits), 1)
 
 
 class FinderSearchSeen(unittest.TestCase):

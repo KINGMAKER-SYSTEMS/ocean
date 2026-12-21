@@ -32,7 +32,7 @@ from .deskd_client import (BadRequest, DeskdError, DeskdGone, DeskdTimeout, NotF
 from .instant import installed_apps, instant_command
 from .journal import Journal
 from .model import ModelCall, ModelCancelled, ModelClient, ModelError, ModelTimeout, ModelUnavailable
-from .observe import (DIALOG_SUBROLES, READABLE_ROLES, ROW_ROLES, Candidate, Frame, Observation, NOTHING_CHANGED, changes_between, find_named, items_of,
+from .observe import (DIALOG_SUBROLES, READABLE_ROLES, ROW_ROLES, WINDOW_BUTTON_SUBROLES, Candidate, Frame, Observation, NOTHING_CHANGED, changes_between, find_named, items_of,
                       match_candidate, observe, short_role,
                       one_line, same_element)
 from .places import FILE_PANEL_BUTTONS, PlaceIndex, file_panel, resolve_place
@@ -142,6 +142,16 @@ def _window_moved(wc, ob: Observation) -> Optional[str]:
     return ("Your drag moved the window itself (%+d across, %+d down) and changed nothing inside it: the place you "
             "dragged from is not a control. Do not drag there again. Places from earlier looks moved with the window: "
             "look again before using one." % (round(dx), round(dy)))
+
+
+def _only_picks(ob: Observation, raw: Dict[str, Any]) -> bool:
+    """Whether a press or click only picks something out or works the window itself: a row, a page
+    in a list of pages, a line of text, the close button. None of these changes the file."""
+    if raw.get("do") not in ("press", "click", "double_click") or not isinstance(raw.get("target"), int):
+        return False
+    c = ob.by_idx.get(raw["target"])
+    return c is not None and (c.role in ROW_ROLES or c.role in ("AXCell", "AXStaticText")
+                              or c.subrole in WINDOW_BUTTON_SUBROLES)
 
 
 def _front_file(ob: Observation) -> Optional[str]:
@@ -1627,7 +1637,7 @@ class Pilot(object):
         if "duplicate" in names or (do == "key" and str(raw.get("combo")).lower() in ("cmd+shift+s", "shift+cmd+s")):
             k["done"] = True            # the planner is making one itself
             return None
-        if do not in CHANGES_A_FILE or names[:1] == ["file"]:
+        if do not in CHANGES_A_FILE or names[:1] == ["file"] or _only_picks(ob, raw):
             return None
         k["ready"].wait(self.cfg.keep_wait_s)
         if k["word"] != "copy":
@@ -2825,7 +2835,13 @@ class Pilot(object):
                 return "stop"
             if task.plan:
                 self._overlay("overlay.plan", steps=[{"text": p, "state": "done"} for p in task.plan])
-            self._finish(task, True, a.summary or "Done.", "done")
+            if task.done_checked and not (a.summary or "").strip():
+                # Asked to match its work to the goal, it ended without a word. Live, that was told to
+                # the person as "Done." while its own last sentence was that a part was still missing.
+                self._finish(task, False, "I stopped without being sure this is finished.%s"
+                             % (" The last thing I was on: %s" % task.said[-1] if task.said else ""), "done")
+            else:
+                self._finish(task, True, a.summary or "Done.", "done")
             return "end"
         if a.do == "ask":
             self._ask(task, a.question)

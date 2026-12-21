@@ -501,6 +501,21 @@ class KeepTheOriginal(unittest.TestCase):
         self.assertIn("two", h.world()["editor_text"])
         self.assertNotIn("one", h.world()["editor_text"])         # meant for the other window: asked for again
 
+    def test_picking_something_out_makes_no_copy(self):
+        fd, self.path = tempfile.mkstemp()
+        os.close(fd)
+        from pilot.observe import Candidate, Observation
+        ob = Observation()
+        ob.candidates = [Candidate(1, {"id": "a", "role": "AXRow", "title": "Page 2", "frame": [0, 0, 9, 9]}),
+                         Candidate(2, {"id": "b", "role": "AXButton", "subrole": "AXCloseButton", "frame": [0, 0, 9, 9]}),
+                         Candidate(3, {"id": "c", "role": "AXButton", "title": "Rotate", "frame": [0, 0, 9, 9]}),
+                         Candidate(4, {"id": "d", "role": "AXTextArea", "frame": [0, 0, 9, 9]})]
+        ob.by_idx = {c.idx: c for c in ob.candidates}
+        from pilot.loop import _only_picks
+        got = [_only_picks(ob, {"do": d, "target": t}) for d, t in
+               (("press", 1), ("click", 2), ("press", 3), ("click", 4), ("drag", 1), ("press", 99))]
+        self.assertEqual(got, [True, True, False, False, False, False])
+
     def test_a_file_the_request_changes_or_reads_is_not_copied(self):
         for word in ("change", "read", "I think it depends"):
             h, done = self._run(word, ['click "document body" ; type "one"', 'done "ok"'])
