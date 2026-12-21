@@ -393,6 +393,15 @@ pub struct SessionSummary {
     /// Updated-at epoch ms — used by clients to render relative time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_ms: Option<i64>,
+    /// Client surface that created/drove the session, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_type: Option<String>,
+    /// Working directory the session ran in, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Count of real user messages in the transcript, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_messages: Option<usize>,
 }
 
 /// Client surfaces that count as human-facing (`ocean_agent::system_prompt`'s
@@ -430,6 +439,108 @@ pub fn is_interactive_session(client_type: Option<&str>, user_messages: usize, c
         Some(client) => INTERACTIVE_CLIENT_TYPES.contains(&client),
         None => user_messages >= 2,
     }
+}
+
+/// Display-only session category used to group session lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionKind {
+    /// Human-facing sessions: exactly `is_interactive_session`.
+    Chat,
+    /// The operator's chat with the factory console.
+    Foreman,
+    /// Factory agent worker sessions.
+    Factory,
+    /// Everything else non-interactive.
+    Headless,
+}
+
+impl SessionKind {
+    pub const ALL: [SessionKind; 4] = [
+        SessionKind::Chat,
+        SessionKind::Foreman,
+        SessionKind::Factory,
+        SessionKind::Headless,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SessionKind::Chat => "chat",
+            SessionKind::Foreman => "foreman",
+            SessionKind::Factory => "factory",
+            SessionKind::Headless => "headless",
+        }
+    }
+
+    pub fn plural_label(self) -> &'static str {
+        match self {
+            SessionKind::Chat => "Chats",
+            SessionKind::Foreman => "Foreman",
+            SessionKind::Factory => "Factory",
+            SessionKind::Headless => "Headless",
+        }
+    }
+}
+
+/// Where a session lands in a grouped list: its kind plus, for factory
+/// sessions under `factory/worktrees/<owner>/<repo>/...`, the `owner/repo`
+/// sub-group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionGrouping {
+    pub kind: SessionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_group: Option<String>,
+}
+
+/// Classify a session for grouped display. Never moves or rewrites sessions.
+///
+/// - `Chat` iff `is_interactive_session` (same arguments);
+/// - otherwise `factory-console` clients are `Foreman`;
+/// - otherwise `factory` clients or cwds under `factory/worktrees` are
+///   `Factory`, sub-grouped by `owner/repo` when the cwd names them;
+/// - everything else is `Headless`.
+pub fn classify_session(
+    client_type: Option<&str>,
+    user_messages: usize,
+    cwd: &str,
+) -> SessionGrouping {
+    let plain = |kind| SessionGrouping {
+        kind,
+        sub_group: None,
+    };
+    if is_interactive_session(client_type, user_messages, cwd) {
+        return plain(SessionKind::Chat);
+    }
+    if client_type == Some("factory-console") {
+        return plain(SessionKind::Foreman);
+    }
+    let sub_group = factory_owner_repo(cwd);
+    if client_type == Some("factory") || path_under_factory_worktrees(cwd) {
+        return SessionGrouping {
+            kind: SessionKind::Factory,
+            sub_group,
+        };
+    }
+    plain(SessionKind::Headless)
+}
+
+/// `owner/repo` from the two components after `factory/worktrees` in `cwd`.
+fn factory_owner_repo(cwd: &str) -> Option<String> {
+    let mut components = Path::new(cwd)
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned());
+    while let Some(component) = components.next() {
+        if component == "factory" {
+            if let Some(next) = components.next() {
+                if next == "worktrees" {
+                    let owner = components.next()?;
+                    let repo = components.next()?;
+                    return Some(format!("{owner}/{repo}"));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// True when `cwd` sits inside a `factory/worktrees` subtree: its path
@@ -3745,5 +3856,94 @@ mod tests {
             2,
             "/Users/ada/factoryx/worktrees/ocean"
         ));
+    }
+
+    #[test]
+    fn classify_session_covers_each_kind_and_owner_repo_subgroup() {
+        let wt = "/Users/ada/factory/worktrees/ACME/ocean/12-fix";
+        let g = classify_session(Some("tui"), 0, "/tmp/project");
+        assert_eq!((g.kind, g.sub_group), (SessionKind::Chat, None));
+        let g = classify_session(None, 2, "/tmp/project");
+        assert_eq!(g.kind, SessionKind::Chat);
+        let g = classify_session(Some("factory-console"), 5, "/tmp/project");
+        assert_eq!((g.kind, g.sub_group), (SessionKind::Foreman, None));
+        let g = classify_session(Some("factory"), 1, wt);
+        assert_eq!(g.kind, SessionKind::Factory);
+        assert_eq!(g.sub_group.as_deref(), Some("ACME/ocean"));
+        // Worktree cwd wins over an interactive client type.
+        let g = classify_session(Some("tui"), 3, wt);
+        assert_eq!(g.kind, SessionKind::Factory);
+        assert_eq!(g.sub_group.as_deref(), Some("ACME/ocean"));
+        // Factory client outside a worktree, or a worktree root without owner/repo.
+        assert_eq!(
+            classify_session(Some("factory"), 0, "/tmp/x").sub_group,
+            None
+        );
+        let g = classify_session(None, 0, "/Users/ada/factory/worktrees/ACME");
+        assert_eq!((g.kind, g.sub_group), (SessionKind::Factory, None));
+        for (client, cwd) in [
+            (None, "/tmp/project"),
+            (Some("ocean-subagent"), "/tmp/project"),
+            (Some(""), "/tmp/project"),
+        ] {
+            let g = classify_session(client, 1, cwd);
+            assert_eq!((g.kind, g.sub_group), (SessionKind::Headless, None));
+        }
+    }
+
+    #[test]
+    fn session_kind_labels() {
+        let names: Vec<_> = SessionKind::ALL.iter().map(|k| k.as_str()).collect();
+        assert_eq!(names, ["chat", "foreman", "factory", "headless"]);
+        let labels: Vec<_> = SessionKind::ALL.iter().map(|k| k.plural_label()).collect();
+        assert_eq!(labels, ["Chats", "Foreman", "Factory", "Headless"]);
+    }
+
+    #[test]
+    fn classify_session_chat_matches_is_interactive_session_over_fixture() {
+        let clients: Vec<Option<&str>> = std::iter::once(None)
+            .chain(INTERACTIVE_CLIENT_TYPES.iter().map(|c| Some(*c)))
+            .chain(
+                [
+                    "factory",
+                    "factory-console",
+                    "agentsworld/worker",
+                    "unknown",
+                    "",
+                ]
+                .into_iter()
+                .map(Some),
+            )
+            .collect();
+        let cwds = [
+            "/tmp/project",
+            "",
+            "/Users/ada/factory/worktrees/ACME/ocean/1",
+            "/Users/ada/myfactory/worktrees/ocean",
+        ];
+        for client in &clients {
+            for count in [0usize, 1, 2, 5] {
+                for cwd in cwds {
+                    assert_eq!(
+                        classify_session(*client, count, cwd).kind == SessionKind::Chat,
+                        is_interactive_session(*client, count, cwd),
+                        "{client:?} {count} {cwd}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn session_summary_new_fields_default_and_skip_when_none() {
+        let s: SessionSummary = serde_json::from_str(
+            r#"{"id":"00000000-0000-0000-0000-000000000001","model":"m","turns":1,"title":"t"}"#,
+        )
+        .unwrap();
+        assert!(s.client_type.is_none() && s.cwd.is_none() && s.user_messages.is_none());
+        let v = serde_json::to_value(&s).unwrap();
+        for k in ["client_type", "cwd", "user_messages"] {
+            assert!(v.get(k).is_none(), "{k}");
+        }
     }
 }

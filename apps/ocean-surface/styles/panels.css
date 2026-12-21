@@ -521,6 +521,12 @@
   padding: 8px 0;
 }
 
+.sessions-panel__hidden {
+  padding: 0 16px 8px;
+  color: var(--fg-3);
+  font-size: 12px;
+}
+
 /* Project grouping: collapsible sections, with a small Ocean monogram for fast scanning. */
 .sessions-group + .sessions-group {
   margin-top: 12px;
