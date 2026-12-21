@@ -62,7 +62,8 @@ if name == "df":
         f"/dev/fixture 999999999 1 {state.get('free_kib', 500 << 20)} 1% /")
 if name == "du":
     assert args[0] == "-sk" and len(args) == 2, args
-    end(0, f"{state.get('allocated_kib', 0)}\t{args[1]}")
+    relative = os.path.relpath(args[1], os.environ["COLIMA_HOME"])
+    end(0, f"{state.get('allocated_kib', {}).get(relative, 0)}\t{args[1]}")
 if name == "colima":
     vm = state.get("vm")
     if args == ["start", "--help"]:
@@ -80,6 +81,15 @@ if name == "colima":
             end(1)
         state["vm"] = {"status": "Running", "cpus": int(flag("--cpu")),
                        "memory": int(flag("--memory")) << 30, "runtime": flag("--runtime")}
+        # Colima 0.10 layout: root disk + rendered lima.yaml, and a separate data disk.
+        lima = pathlib.Path(os.environ["COLIMA_HOME"]) / "_lima"
+        (lima / "colima-ocean-browsers").mkdir(parents=True, exist_ok=True)
+        (lima / "_disks/colima-ocean-browsers").mkdir(parents=True, exist_ok=True)
+        (lima / "_disks/colima-ocean-browsers/datadisk").touch()
+        mounts = (state.get("start_mounts") or
+                  ('mounts: []' if flag("--mount") == "none" else 'mounts:\n    - location: "~"\n      writable: true'))
+        (lima / "colima-ocean-browsers/lima.yaml").write_text(
+            f"vmType: vz\n{mounts}\nmountType: virtiofs\nprovision:\n    - mode: system\n")
         end()
     if args[0] == "stop":
         if vm:
@@ -105,7 +115,7 @@ if name == "launchctl":
             end(0, f"{args[1]} = {{\n\tstate = running\n\tpid = {state['job_pid']}\n}}")
         end(113)
     if action == "bootout":
-        state["pending"] = 2
+        state["pending"] = state.get("unload_polls", 2)
         end()
     if action == "bootstrap":
         if state.get("loaded"):
@@ -339,13 +349,17 @@ class BrowserPoolInstaller(unittest.TestCase):
         (lima_home / "_lima").symlink_to("/Volumes/ocean-fixture-absent/lima")
         link = self.root / "colima-link"
         link.symlink_to("/Volumes/ocean-fixture-absent/colima")
-        for colima_home in ("/Volumes/ocean-fixture-absent/colima", str(link), str(lima_home)):
+        disks_home = self.root / "colima-disks-external"
+        (disks_home / "_lima").mkdir(parents=True)
+        (disks_home / "_lima/_disks").symlink_to("/Volumes/ocean-fixture-absent/disks")
+        for colima_home in ("/Volumes/ocean-fixture-absent/colima", "/volumes/ocean-fixture-absent/colima",
+                            str(link), str(lima_home), str(disks_home)):
             with self.subTest(colima_home=colima_home):
                 result = self.run_script(ok=False, env=dict(self.env, COLIMA_HOME=colima_home))
                 self.assertIn("under /Volumes", result.stderr)
         result = self.run_script(ok=False, env=dict(self.env, COLIMA_HOME="relative/colima"))
         self.assertIn("absolute path", result.stderr)
-        self.assertEqual([c[0] for c in self.state()["calls"]], ["uname"] * 4)
+        self.assertEqual([c[0] for c in self.state()["calls"]], ["uname"] * 6)
         self.assertFalse(self.token_file.exists())
         self.assert_no_staging()
 
@@ -370,12 +384,22 @@ class BrowserPoolInstaller(unittest.TestCase):
         self.run_script()
         self.assertEqual(self.calls("colima", "start"), [VM_START])
 
-    def test_free_space_preflight_credits_space_an_existing_vm_already_holds(self):
-        (self.home / ".colima/_lima/colima-ocean-browsers").mkdir(parents=True)
-        self.configure(free_kib=10 * GIB_KIB, allocated_kib=50 * GIB_KIB)
+    def test_free_space_preflight_credits_root_and_data_disks_an_existing_vm_holds(self):
+        # Real Colima 0.10 layout: the data disk lives apart from the instance dir.
+        lima = self.home / ".colima/_lima"
+        (lima / "colima-ocean-browsers").mkdir(parents=True)
+        (lima / "_disks/colima-ocean-browsers").mkdir(parents=True)
+        (lima / "_disks/colima-ocean-browsers/datadisk").touch()
+        held = {"_lima/colima-ocean-browsers": 5 * GIB_KIB,
+                "_lima/_disks/colima-ocean-browsers": 45 * GIB_KIB}
+        self.configure(free_kib=10 * GIB_KIB, allocated_kib=held)
         self.run_script()
-        self.configure(allocated_kib=50 * GIB_KIB - 1)
-        self.run_script(ok=False)
+        self.assertEqual(sorted(c[1] for c in self.calls("du")),
+                         sorted(str(lima / d) for d in ("colima-ocean-browsers",
+                                                         "_disks/colima-ocean-browsers")))
+        held["_lima/_disks/colima-ocean-browsers"] -= 1
+        self.configure(allocated_kib=held)
+        self.assertIn("needs", self.run_script(ok=False).stderr)
 
     def test_internal_colima_home_override_is_accepted(self):
         colima_home = self.root / "colima-internal"
@@ -507,6 +531,30 @@ class BrowserPoolInstaller(unittest.TestCase):
                 self.assert_no_staging()
         self.assertEqual(self.state()["bootstraps"], 3)  # first install + one recovery per case
 
+    def test_plist_lets_a_full_pool_drain_and_installer_waits_for_it(self):
+        self.run_script()
+        self.assertEqual(self.rendered()["ExitTimeOut"], 180)
+        # A drain longer than 60 s (but inside ExitTimeOut) must not be called stuck.
+        self.configure(unload_polls=70)
+        self.run_script("--uninstall")
+        self.assertFalse(self.state()["loaded"])
+
+    def test_running_vm_that_mounts_host_directories_is_restarted_without_mounts(self):
+        self.run_script()
+        lima_yaml = self.home / ".colima/_lima/colima-ocean-browsers/lima.yaml"
+        lima_yaml.write_text('mounts:\n    - location: "~"\n      writable: true\n')
+        self.run_script()
+        self.assertEqual([c[0] for c in self.calls("colima") if c[0] in ("stop", "start")],
+                         ["start", "stop", "start"])
+        self.assertIn("mounts: []", lima_yaml.read_text())
+
+    def test_vm_that_still_mounts_after_start_is_refused(self):
+        self.configure(start_mounts='mounts:\n    - location: "~"')
+        result = self.run_script(ok=False)
+        self.assertIn("still mounts host directories", result.stderr)
+        self.assertEqual(self.calls("docker"), [])
+        self.assertFalse(self.plist.exists())
+
     def test_uninstall_unloads_agent_and_stops_vm_but_keeps_token(self):
         self.run_script()
         result = self.run_script("--uninstall")
@@ -522,7 +570,10 @@ class BrowserPoolInstaller(unittest.TestCase):
     def test_uninstall_purge_deletes_vm_pool_files_and_token(self):
         self.run_script()
         (self.home / ".colima/ocean-browsers").mkdir(parents=True)
+        kept = self.plist.parent / ".ocean-browser-pool.backup.KEPT01"
+        kept.write_text("token-bearing backup")
         self.run_script("--uninstall", "--purge")
+        self.assertFalse(kept.exists())
         self.assertEqual(self.calls("colima", "delete"),
                          [["delete", "--force", "--data", "--profile", "ocean-browsers"]])
         for path in (self.plist, self.pool, self.token_file):

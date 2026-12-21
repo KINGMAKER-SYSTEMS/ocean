@@ -133,15 +133,18 @@ job_absent() {
   esac
 }
 
+# The plist's ExitTimeOut (180 s) lets the pool drain its boxes on SIGTERM;
+# wait past it so a slow drain is not mistaken for a stuck job.
+UNLOAD_SECONDS=200
 wait_unloaded() {
   local label="$1" attempt
-  for ((attempt=0; attempt<=60; attempt++)); do
+  for ((attempt=0; attempt<=UNLOAD_SECONDS; attempt++)); do
     if job_absent "$label"; then return 0; else
       [[ "$?" == 1 ]] || return 1
     fi
-    [[ "$attempt" == 60 ]] || sleep 1
+    [[ "$attempt" == "$UNLOAD_SECONDS" ]] || sleep 1
   done
-  echo "FATAL: $label did not unload within 60 seconds." >&2
+  echo "FATAL: $label did not unload within $UNLOAD_SECONDS seconds." >&2
   return 1
 }
 
@@ -189,6 +192,8 @@ if [[ "$UNINSTALL" == 1 ]]; then
   if [[ "$PURGE" == 1 ]]; then
     rm -rf "$POOL_DIR" "$LOG_DIR"
     rm -f "$TOKEN_FILE"
+    # A backup kept after unproven recovery holds the token too.
+    rm -f "$(dirname "$PLIST_DST")"/.ocean-browser-pool.backup.*
     echo "Deleted the pool files and token."
   fi
   exit 0
@@ -196,13 +201,17 @@ fi
 
 # Every path the VM disk, image layers, or pool state live in must resolve to
 # the internal disk; a symlink into /Volumes counts as external.
+# Colima 0.10 keeps the root disk under _lima/colima-<profile> and the --disk
+# data disk under _lima/_disks/colima-<profile>/datadisk.
+VM_DIRS=("$COLIMA_HOME/_lima/$CONTEXT" "$COLIMA_HOME/_lima/_disks/$CONTEXT")
 for path in "$COLIMA_HOME" "$COLIMA_HOME/$PROFILE" "$COLIMA_HOME/_lima" \
-            "$COLIMA_HOME/_lima/$CONTEXT" "$POOL_DIR"; do
+            "$COLIMA_HOME/_lima/_disks" "${VM_DIRS[@]}" "$POOL_DIR"; do
   [[ "$path" == /* ]] || fail "COLIMA_HOME must be an absolute path."
   resolved="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$path")" || \
     fail "Cannot resolve $path."
-  case "$resolved/" in
-    /Volumes/*) fail "$path resolves to $resolved, under /Volumes; the browser pool must stay on the internal disk." ;;
+  # APFS is case-insensitive by default, so /volumes is /Volumes.
+  case "$(printf '%s' "$resolved/" | tr '[:upper:]' '[:lower:]')" in
+    /volumes/*) fail "$path resolves to $resolved, under /Volumes; the browser pool must stay on the internal disk." ;;
   esac
 done
 
@@ -257,12 +266,13 @@ existing_parent() {
   while [[ ! -e "$path" ]]; do path="$(dirname "$path")"; done
   printf '%s\n' "$path"
 }
-VM_DIR="$COLIMA_HOME/_lima/$CONTEXT"
 ALLOCATED_KIB=0
-if [[ -e "$VM_DIR" ]]; then
-  ALLOCATED_KIB="$(du -sk "$VM_DIR" | awk 'NR == 1 { print $1 }')" || fail "Cannot measure $VM_DIR."
-  [[ "$ALLOCATED_KIB" =~ ^[0-9]+$ ]] || fail "Cannot measure $VM_DIR."
-fi
+for dir in "${VM_DIRS[@]}"; do
+  [[ -e "$dir" ]] || continue
+  kib="$(du -sk "$dir" | awk 'NR == 1 { print $1 }')" || fail "Cannot measure $dir."
+  [[ "$kib" =~ ^[0-9]+$ ]] || fail "Cannot measure $dir."
+  ALLOCATED_KIB=$((ALLOCATED_KIB + kib))
+done
 FREE_KIB="$(df -Pk "$(existing_parent "$COLIMA_HOME")" | awk 'NR == 2 { print $4 }')" || \
   fail "Cannot read free space for $COLIMA_HOME."
 [[ "$FREE_KIB" =~ ^[0-9]+$ ]] || fail "Cannot read free space for $COLIMA_HOME."
@@ -313,9 +323,30 @@ for line in sys.stdin:
 sys.exit(2)
 ' "$PROFILE" "$VM_CPUS" "$VM_MEMORY_GIB"
 }
+# Lima's rendered lima.yaml is what the VM actually mounts; colima.yaml's
+# `mounts: []` means "mount home", so it cannot be trusted for this.
+vm_mounts_host() {
+  python3 -c '
+import sys
+try:
+    lines = open(sys.argv[1]).read().splitlines()
+except OSError:
+    sys.exit(2)
+for i, line in enumerate(lines):
+    if line.split("#")[0].rstrip() in ("mounts:", "mounts: []", "mounts: null"):
+        if line.rstrip().endswith(":"):
+            rest = [l for l in lines[i + 1:] if l.strip()]
+            sys.exit(0 if rest and rest[0].lstrip().startswith("-") else 1)
+        sys.exit(1)
+sys.exit(1)
+' "$COLIMA_HOME/_lima/$CONTEXT/lima.yaml"
+}
 if colima status --profile "$PROFILE" >/dev/null 2>&1; then
   vm_status=0
   vm_matches || vm_status=$?
+  if [[ "$vm_status" == 0 ]]; then
+    vm_mounts_host && vm_status=1
+  fi
   case "$vm_status" in
     0) ;;
     1) echo "The $PROFILE VM does not match its caps; restarting it."
@@ -328,6 +359,13 @@ if ! colima status --profile "$PROFILE" >/dev/null 2>&1; then
     --disk "$VM_DISK_GIB" --root-disk "$VM_ROOT_DISK_GIB" --mount none --activate=false || \
     fail "Cannot start the $PROFILE VM."
 fi
+mount_status=0
+vm_mounts_host || mount_status=$?
+case "$mount_status" in
+  1) ;;
+  0) fail "The $PROFILE VM still mounts host directories despite --mount none; run --uninstall and check colima." ;;
+  *) fail "Cannot read $COLIMA_HOME/_lima/$CONTEXT/lima.yaml to prove the VM has no host mounts." ;;
+esac
 docker --context "$CONTEXT" build --tag "$IMAGE" "$REPO/ops/browser-pool" || \
   fail "Cannot build $IMAGE in the $CONTEXT docker context."
 
