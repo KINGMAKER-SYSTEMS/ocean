@@ -97,7 +97,7 @@ The workspace currently contains 32 Rust packages.
 | `ocean-hashline` | File-hash-anchored surgical edits, byte-bounded snapshots (64 MiB text per store) and stale recovery with non-evicting transient preflight forks | General AST summarization or session persistence | `ocean-hashline/src/lib.rs`, `patcher.rs`, `snapshot.rs` | — | `cargo test -p ocean-hashline` and `cargo clippy --locked -p ocean-hashline --lib -- -D warnings` |
 | `ocean-heartbeat` | Scheduled/routine CLI that requests session-scoped replay when waiting for wake completion and preflights explicit wake models against the daemon catalog; wake ACK deadline defaults to 300 seconds and accepts a positive OCEAN_HEARTBEAT_TIMEOUT_SECS override | In-daemon scheduling authority | `ocean-heartbeat/src/main.rs` | — | `cargo test -p ocean-heartbeat` |
 | `ocean-hooks` | Plugin-agnostic subprocess lifecycle hooks, TOML config validation, event-key/count helpers, and defaults; one per-hook deadline covers stdin writes and concurrent output collection, with explicit child kill and reap before returning a timeout warning | Plugin/MCP tool protocols | `ocean-hooks/src/lib.rs` | — | `cargo test -p ocean-hooks` |
-| `ocean-longhouse` | Correlation-aware sequential evidence, pure review planning, legacy net-weight quorum, council/convene (explicit nonempty model selection; no provider defaults), titles, escrow, recall/revocation, deterministic exact-token and inspectable skills/workflow preparation, advisory spec assembly | Daemon execution authority; extension-owned subagent dispatch/orchestration | `ocean-longhouse/src/lib.rs`, `evidence.rs`, `quorum.rs`, `planner.rs`, `convene.rs`, `prepare.rs`, `escrow.rs` | — | `cargo test -p ocean-longhouse --lib evidence` for evidence helpers, answer normalization and council tests via `cargo test -p ocean-longhouse convene::`, tuning table formatting via `cargo test --locked -p ocean-longhouse --bin lh-tune` |
+| `ocean-longhouse` | Correlation-aware sequential evidence, pure review planning, legacy net-weight quorum, council/convene (explicit nonempty model selection; no provider defaults), titles, escrow, recall/revocation, deterministic exact-token and inspectable skills/workflow preparation, advisory spec assembly | Daemon execution authority; extension-owned subagent dispatch/orchestration | `ocean-longhouse/src/lib.rs`, `evidence.rs`, `quorum.rs`, `planner.rs`, `convene.rs`, `prepare.rs`, `escrow.rs` | — | `cargo test -p ocean-longhouse --lib evidence` for evidence helpers, leader ties and reviewer accessors, answer normalization and council tests via `cargo test -p ocean-longhouse convene::`, tuning table formatting via `cargo test --locked -p ocean-longhouse --bin lh-tune` |
 | `ocean-lsp` | Language-server clients with drop/reload cleanup, discovery, diagnostics ledger, `lsp` tool | General AST parsing or editor UI | `ocean-lsp/src/lib.rs`, `tool.rs` | `ocean-lsp/AGENTS.md` | `cargo test -p ocean-lsp` |
 | `ocean-mcp` | External MCP client adapters and local-daemon stdio server | Daemon execution/identity authority; subprocess plugins | `ocean-mcp/src/lib.rs`, `provider.rs`, `ocean-mcp/src/bin/ocean_mcp.rs` | `ocean-mcp/AGENTS.md` | `cargo test -p ocean-mcp` |
 | `ocean-memory` | Typed provenance-bearing SQLite operator/project/Room memory, scoped fact lifecycle, reversible offline rollback and ingest | Session transcripts; shared Bedrock storage; daemon admission | `ocean-memory/src/lib.rs`, `ocean-memory/src/lifecycle.rs`, `ocean-memory/src/bin/ocean-memory-rollback.rs` | `ocean-memory/AGENTS.md` | `cargo test -p ocean-memory` |
@@ -177,12 +177,13 @@ The workspace currently contains 32 Rust packages.
 - `ocean-heartbeat` subscribes with `replay=1` after admission so fast terminal events are not lost; it still filters replayed history by turn id and ignores running statuses. Its unit tests pin character-counted model suggestions, home expansion, config round trips, and use a local HTTP fixture to verify completed/failed wake exit codes without provider access. Generated launchd plists XML-escape every interpolated string value.
 - Prefer small, explicit package boundaries.
 - Hashline overlap validation runs when each pending operation is flushed and reports the offending hunk source line. Insertions remain exempt. Validate with `cargo test --locked -p ocean-hashline`.
-- Handoff store helper tests cover fence sizing, claims-block parsing, and safe file names. Verify with `cargo test -p ocean-context store`.
+- Handoff store helper tests cover fence sizing, claims-block parsing, safe file names, and the default `<repo_root>/.ocean/handoffs` location contract. Verify with `cargo test -p ocean-context store`.
 - Hashline header and range scanner tests cover tag syntax, separators, and the inclusive span limit. Validate with `cargo test -p ocean-hashline tokenizer::tests`.
 - Hashline stale-edit recovery helper tests cover exact matching, anchor shifts, line remapping, and the two recovery strategies called directly (`apply_to_snapshot` transplant plus no-op/absent-context/ambiguous refusals, `replay_session_chain` replay plus line-count/row/EOF gates). Validate with `cargo test -p ocean-hashline recovery::`.
 - Hashline patcher tests cover phantom lines, boundary insertions, edit ordering, and `apply_ops` EOF bound rejection before lowering (plus its happy path). Validate with `cargo test -p ocean-hashline patcher::tests`.
 - Run the narrowest relevant package check first, then the targeted root checks for the actual change.
 - Longhouse turn preparation and inspection require a strict majority of non-stopword name words (at least two characters, parenthesized aliases excluded) plus a scored name hit. Description hits only order eligible candidates; explicit role/objective assembly uses `SkillIndex::rank_for_role`, which retains description ranking and returns no workflows or SOPs. Verify with `cargo test --locked -p ocean-longhouse`; `relevance_v2.json` pins exact skill/workflow scores and terms.
+- Longhouse quorum trajectory accessor coverage, including latest-wins captured stances, runs with `cargo test -p ocean-longhouse quorum::`.
 - Session/history changes usually cross `ocean-agent`, `ocean-core`, and `ocean-daemon`; coordinate explicitly.
 - ACP conversion tests in `ocean-acp/src/convert.rs` pin Markdown table escaping, cell formatting, and fenced JSON output. Run `cargo test -p ocean-acp convert`.
 - ACP daemon HTTP client fixtures live in `ocean-acp/src/daemon.rs`: loopback-only tests cover base URL normalization, optional session query filters, session creation, model selection, and cancellation/rejections. Validate with `cargo test -p ocean-acp`.
@@ -200,6 +201,7 @@ The workspace currently contains 32 Rust packages.
 
 ## Verification
 
+- `cargo test -p ocean-longhouse config::` covers mode parsing, default and per-mode enablement, timeout conversion, and optional URL handling without environment access.
 - `cargo test -p ocean-agent-sdk --test ids_and_scoping` covers context usage floors, UUID conversions and display, and Longhouse session scope.
 
 - Index parity: compare this table with `cargo metadata --no-deps --format-version=1`.
@@ -246,4 +248,5 @@ The workspace currently contains 32 Rust packages.
   camel-case `inputSchema` key of the JSON-RPC `tools/list` payload and deserializes an
   absent `inputSchema` to `Value::Null` (serde's `Default` for `Value`); the documented
   `{}` empty-object schema is applied at the manifest seam by `ToolDecl::into_plugin_tool`.
-  Verify: `cargo test --locked -p ocean-plugin --lib plugin::tests`.
+  Verify: `cargo test --locked -p ocean-plugin --lib manifest::` and
+  `cargo test --locked -p ocean-plugin --lib plugin::tests`.
