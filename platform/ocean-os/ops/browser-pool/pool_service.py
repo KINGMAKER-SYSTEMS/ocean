@@ -114,6 +114,10 @@ class Lease:
     headful: bool = False
     vnc_password: str = field(default="", repr=False)
     view_password: str = field(default="", repr=False)
+    # Session gateway capabilities (gateway.py): one for CDP, one for noVNC, so
+    # a view-only link never carries the key to the unauthenticated CDP.
+    cdp_cap: str = field(default="", repr=False)
+    vnc_cap: str = field(default="", repr=False)
 
 
 def volume_for(session_id):
@@ -166,20 +170,32 @@ def _url_host(host):
     return f"[{host}]" if ":" in host and not host.startswith("[") else host
 
 
-def session_document(lease, advertise_host):
+def session_document(lease, advertise_host, gateway_port=None):
     """The document POST /sessions (201) and POST /sessions/{id}/renew (200) return.
 
-    ``advertise_host`` is where clients reach the published loopback ports.
-    The noVNC links carry their password in the URL fragment, which browsers
-    never send to a server, so it stays out of access logs; noVNC reads
-    ``password``, ``autoconnect`` and ``view_only`` from the fragment first.
-    ``view_only`` is explicit in both links because noVNC stores it per origin.
+    Without ``gateway_port`` the links point straight at the published
+    loopback ports, which only works on the pool host itself. With it they go
+    through the session gateway on ``advertise_host:gateway_port`` under
+    ``/b/<session>/<capability>/{cdp,vnc}/``; noVNC then needs ``path`` (no
+    leading slash: noVNC 1.3.0 builds ``'/' + path``) to find websockify
+    behind that prefix. The noVNC passwords sit in the URL fragment, which
+    browsers never send to a server, so they stay out of access logs; noVNC
+    reads ``password``, ``autoconnect``, ``path`` and ``view_only`` from the
+    fragment first. ``view_only`` and ``path`` are explicit because noVNC
+    stores settings per origin, and with a gateway every session shares one.
     """
     container = lease.container
     host = _url_host(require_advertise_host(advertise_host))
-    novnc = f"http://{host}:{container.vnc_port}/vnc.html#autoconnect=1"
+    if gateway_port is None:
+        cdp = f"ws://{host}:{container.cdp_port}{container.cdp_path}"
+        novnc = f"http://{host}:{container.vnc_port}/vnc.html#autoconnect=1"
+    else:
+        base = f"b/{lease.session_id}"
+        cdp = f"ws://{host}:{gateway_port}/{base}/{lease.cdp_cap}/cdp{container.cdp_path}"
+        vnc_prefix = f"{base}/{lease.vnc_cap}/vnc"
+        novnc = f"http://{host}:{gateway_port}/{vnc_prefix}/vnc.html#autoconnect=1&path={vnc_prefix}/websockify"
     return {
-        "cdp_ws_url": f"ws://{host}:{container.cdp_port}{container.cdp_path}",
+        "cdp_ws_url": cdp,
         "vnc_url": f"{novnc}&view_only=0&password={lease.vnc_password}",
         "vnc_view_url": f"{novnc}&view_only=1&password={lease.view_password}",
         "expires_at": format_utc(lease.expires_at),
@@ -486,6 +502,7 @@ class PoolService:
         self._lock = threading.RLock()
         self._leases = {}
         self._draining = False
+        self.gateway_port = None  # set by gateway.start_gateway; documents then route through it
 
     # Access and seeds -------------------------------------------------------
 
@@ -524,6 +541,10 @@ class PoolService:
         with self._lock:
             return list(self._leases.values())
 
+    def session_document(self, lease, advertise_host):
+        """``session_document`` for ``lease``, through the session gateway when one is running."""
+        return session_document(lease, advertise_host, self.gateway_port)
+
     def list_sessions(self, advertise_host):
         """The GET /sessions document: every launched lease, oldest first, with its noVNC links.
 
@@ -534,7 +555,7 @@ class PoolService:
                             key=lambda l: (l.created_at, l.session_id))
             sessions = []
             for lease in leases:
-                document = session_document(lease, advertise_host)
+                document = self.session_document(lease, advertise_host)
                 sessions.append({
                     "session_id": lease.session_id,
                     "vnc_url": document["vnc_url"],
@@ -581,6 +602,7 @@ class PoolService:
             if lease is not None:
                 lease.container = container
                 lease.vnc_password, lease.view_password = vnc_passwords
+                lease.cdp_cap, lease.vnc_cap = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
                 lease.created_at = self._clock()
                 lease.expires_at = lease.created_at + self.ttl_seconds
                 return lease
