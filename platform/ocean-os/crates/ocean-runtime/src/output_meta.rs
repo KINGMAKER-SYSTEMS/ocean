@@ -772,7 +772,7 @@ mod tests {
     fn footer_fits_the_transcript_cap_for_every_shape() {
         let long_id = format!("a{}-{}", "f".repeat(32), u64::MAX);
         for meta in [
-            OutputMeta::capture_failed(&"r".repeat(96)),
+            OutputMeta::capture_failed("r".repeat(96)),
             OutputMeta::truncated(Truncation::head(
                 usize::MAX,
                 usize::MAX,
