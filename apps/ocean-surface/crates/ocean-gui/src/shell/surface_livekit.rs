@@ -612,6 +612,67 @@ mod tests {
         assert!(state.credentials().is_none());
     }
 
+    fn ready_state_with_roster() -> SurfaceLiveKitState {
+        let mut state = SurfaceLiveKitState::default();
+        state
+            .apply_token_response(LiveKitTokenResponse {
+                ok: true,
+                url: "wss://livekit.example.test".to_string(),
+                room: "project:surface-alpha".to_string(),
+                token: "secret-jwt".to_string(),
+                expires_at: "2026-06-03T22:00:00Z".to_string(),
+                error: None,
+            })
+            .expect("token response should apply");
+        state.set_roster(vec![SurfaceLiveKitParticipant {
+            identity: "human:local".to_string(),
+            name: "Operator".to_string(),
+            local: true,
+            ..SurfaceLiveKitParticipant::default()
+        }]);
+        state
+    }
+
+    #[test]
+    fn mark_failed_from_token_ready_clears_credentials_and_roster() {
+        let mut state = ready_state_with_roster();
+        assert_eq!(state.join_state(), SurfaceLiveKitJoinState::TokenReady);
+        assert!(state.credentials().is_some());
+        assert_eq!(state.roster().len(), 1);
+
+        state.mark_failed("boom");
+
+        assert_eq!(state.join_state(), SurfaceLiveKitJoinState::Failed);
+        assert!(state.credentials().is_none());
+        assert!(state.roster().is_empty());
+        assert_eq!(state.last_error.as_deref(), Some("boom"));
+        assert_eq!(state.status_label(), "failed boom");
+    }
+
+    #[test]
+    fn mark_failed_from_joined_wipes_state_and_mark_joining_clears_error() {
+        let mut state = ready_state_with_roster();
+        state.mark_joining();
+        state.mark_joined();
+        assert_eq!(state.join_state(), SurfaceLiveKitJoinState::Joined);
+        assert!(state.credentials().is_some());
+        assert_eq!(state.roster().len(), 1);
+
+        state.mark_failed(String::from("boom"));
+
+        assert_eq!(state.join_state(), SurfaceLiveKitJoinState::Failed);
+        assert!(state.credentials().is_none());
+        assert!(state.roster().is_empty());
+        assert_eq!(state.last_error.as_deref(), Some("boom"));
+        assert_eq!(state.status_label(), "failed boom");
+        let serialized = serde_json::to_string(&state).expect("state should serialize");
+        assert!(!serialized.contains("secret-jwt"));
+
+        state.mark_joining();
+        assert_eq!(state.join_state(), SurfaceLiveKitJoinState::Joining);
+        assert_eq!(state.last_error, None);
+    }
+
     #[test]
     fn room_metadata_is_session_rooted_and_lists_all_canvas_summaries() {
         let mut surface = SurfaceState::default();

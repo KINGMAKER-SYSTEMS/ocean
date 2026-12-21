@@ -7,7 +7,7 @@
 //! multi-line input (⌃J newline), and wheel/PageUp scrollback.
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -47,8 +47,38 @@ const DRAWER_BODY_ROWS: usize = 40;
 /// Kill-ring depth (⌃U / ⌃K push, ⌃Y yanks the newest).
 const KILL_RING_CAP: usize = 10;
 
-/// Footer hint shown while an agent turn is running.
-const BUSY_FOOTER_HINT: &str = "enter steer · alt+enter queue · esc interrupt";
+/// Footer hint shown while an agent turn is running and the composer is blank
+/// (`Esc` only stops; `Ctrl+Enter` is inert until there is text).
+const BUSY_FOOTER_HINT: &str =
+    "enter steer · alt+enter queue · ctrl+enter interrupt & send · esc stop";
+
+/// Same hint when the composer holds a draft: `Esc` then interrupts and sends
+/// the draft once the turn settles instead of only stopping.
+const BUSY_FOOTER_HINT_DRAFT: &str =
+    "enter steer · alt+enter queue · ctrl+enter/esc interrupt & send";
+
+/// Pick the fullest busy hint whose complete labels fit `width` cells, falling
+/// back to the interrupt shortcuts alone, then to a symbol form, so narrow
+/// panes never clip a shortcut mid-label.
+fn busy_footer_hint(draft: bool, width: usize) -> &'static str {
+    let tiers: [&'static str; 3] = if draft {
+        [
+            BUSY_FOOTER_HINT_DRAFT,
+            "ctrl+enter/esc interrupt & send",
+            "^↵/esc interrupt & send",
+        ]
+    } else {
+        [
+            BUSY_FOOTER_HINT,
+            "ctrl+enter interrupt & send · esc stop",
+            "^↵ interrupt & send · esc stop",
+        ]
+    };
+    tiers
+        .into_iter()
+        .find(|hint| UnicodeWidthStr::width(*hint) <= width)
+        .unwrap_or(tiers[2])
+}
 
 /// How a submit key (`Enter`, `Alt+Enter`, or `Tab`) routes while a turn is
 /// running: plain Enter steers the active turn, while Alt+Enter and Tab append
@@ -166,8 +196,9 @@ enum Turn {
         id: String,
         kind: String,
         props: serde_json::Value,
-        /// For `confirm` components: None while waiting, Some(true/false) after
-        /// the operator answers. Non-confirm components leave this None.
+        /// For `confirm` components: None while waiting, including while the
+        /// answer's POST is in flight; Some(true/false) once the daemon accepts
+        /// the answer. Non-confirm components leave this None.
         resolved: Option<bool>,
     },
 }
@@ -573,6 +604,16 @@ pub struct ChatComponent {
     /// Operator-controlled visibility. `/pinned hide` preserves the artifact so
     /// `/pinned show` can restore it without asking the agent to re-render.
     pinned_visible: bool,
+    /// Confirm mount identity across inline turns and the pinned slot:
+    /// component id -> sequence stamped by its latest `confirm` render. A
+    /// replaced card gets a new sequence, so an answer submitted for the
+    /// previous mount cannot settle it.
+    confirm_mounts: HashMap<String, u64>,
+    /// Monotonic source for `confirm_mounts` sequences.
+    confirm_seq: u64,
+    /// Confirm answers whose `/v1/component/event` POST is in flight:
+    /// component id -> the mount sequence that submitted it.
+    confirm_in_flight: HashMap<String, u64>,
     /// Transient microphone UI. The draft and byte cursor remain untouched
     /// behind the meter until generation-tagged text chunks arrive.
     dictation: DictationUi,
@@ -2013,6 +2054,7 @@ impl ChatComponent {
         self.clear_tool_ui_state();
         self.pinned = None;
         self.pinned_visible = true;
+        self.clear_confirm_tracking();
         self.pending_submission_id = None;
         self.accepted_submission_id = None;
         self.accepted_turn_id = None;
@@ -3114,6 +3156,7 @@ impl ChatComponent {
                     self.queued_prompts.clear();
                     self.clear_queue_pause();
                 }
+                self.prune_confirm_tracking();
                 self.md.clear();
                 self.clear_tool_ui_state();
                 self.last_wrapped_rows = None;
@@ -3161,6 +3204,13 @@ impl ChatComponent {
                     self.clear_for_new_session();
                 }
                 Some(Action::RequestNewSession { cwd: None })
+            }
+            "/rename" => {
+                if args.is_empty() {
+                    Some(Action::Status("usage: /rename <title>".into()))
+                } else {
+                    Some(Action::SetSessionTitle(args.to_string()))
+                }
             }
             "/model" => {
                 if args.is_empty() {
@@ -3258,6 +3308,77 @@ impl ChatComponent {
         self.clear_queue_pause();
     }
 
+    /// Stamp the next mount sequence on a confirm id.
+    fn stamp_confirm(&mut self, component_id: &str) -> u64 {
+        self.confirm_seq += 1;
+        self.confirm_mounts
+            .insert(component_id.to_string(), self.confirm_seq);
+        self.confirm_seq
+    }
+
+    fn forget_confirm(&mut self, component_id: &str) {
+        self.confirm_mounts.remove(component_id);
+        self.confirm_in_flight.remove(component_id);
+    }
+
+    fn clear_confirm_tracking(&mut self) {
+        self.confirm_mounts.clear();
+        self.confirm_in_flight.clear();
+    }
+
+    /// Drop confirm tracking for ids no longer shown inline or pinned.
+    fn prune_confirm_tracking(&mut self) {
+        let live: HashSet<String> = self
+            .turns
+            .iter()
+            .chain(self.pinned.iter())
+            .filter_map(|turn| match turn {
+                Turn::Component { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        self.confirm_mounts.retain(|id, _| live.contains(id));
+        self.confirm_in_flight.retain(|id, _| live.contains(id));
+    }
+
+    /// The newest unresolved confirm across the transcript and the pinned
+    /// slot: highest mount sequence first; an unstamped card falls back to its
+    /// transcript index, with the pinned slot after every turn.
+    fn newest_pending_confirm(&self) -> Option<String> {
+        let pinned_pos = self.turns.len();
+        self.turns
+            .iter()
+            .enumerate()
+            .chain(self.pinned.iter().map(|turn| (pinned_pos, turn)))
+            .filter_map(|(pos, turn)| match turn {
+                Turn::Component {
+                    id,
+                    kind,
+                    resolved: None,
+                    ..
+                } if kind == "confirm" => Some(((self.confirm_mounts.get(id).copied(), pos), id)),
+                _ => None,
+            })
+            .max_by_key(|(key, _)| *key)
+            .map(|(_, id)| id.clone())
+    }
+
+    /// Settle the newest unresolved confirm with this id, pinned first.
+    fn settle_confirm(&mut self, component_id: &str, confirmed: bool) -> bool {
+        for turn in self.pinned.iter_mut().chain(self.turns.iter_mut().rev()) {
+            if let Turn::Component {
+                id, kind, resolved, ..
+            } = turn
+            {
+                if id == component_id && kind == "confirm" && resolved.is_none() {
+                    *resolved = Some(confirmed);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn clear_for_new_session(&mut self) {
         self.reset_session_usage();
         self.reset_session_steer_state();
@@ -3266,6 +3387,7 @@ impl ChatComponent {
         self.clear_tool_ui_state();
         self.pinned = None;
         self.pinned_visible = true;
+        self.clear_confirm_tracking();
         self.queued_prompts.clear();
         self.clear_queue_pause();
         self.last_wrapped_rows = None;
@@ -3741,25 +3863,31 @@ impl Component for ChatComponent {
         if self.search.is_some() {
             return self.handle_search_key(key);
         }
-        // Confirm component resolution: a pending confirm in the transcript
-        // intercepts Y/N before they reach the composer. Find the most-recent
-        // unresolved confirm and resolve it.
-        if let Some(code) = match key.code {
+        // Confirm answers: unmodified (or Shift) Y/N on the newest unresolved
+        // confirm, inline or pinned, ask App to post the choice. The card
+        // settles only when `ComponentConfirmResult` reports the daemon
+        // accepted it; a repeat answer while the POST is in flight is dropped.
+        if let Some(confirmed) = match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') => Some(true),
             KeyCode::Char('n') | KeyCode::Char('N') => Some(false),
             _ => None,
         } {
-            // Without modifiers: don't hijack Ctrl-Y (permission) or Ctrl-N.
+            // Ctrl-Y/Ctrl-N stay on the permission and yank path; Alt is not
+            // a confirm answer.
             if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT {
-                for turn in self.turns.iter_mut().rev() {
-                    if let Turn::Component { kind, resolved, .. } = turn {
-                        if kind == "confirm" && resolved.is_none() {
-                            *resolved = Some(code);
-                            self.scroll_back = 0;
-                            // In a future phase, POST to /v1/component/event here.
-                            return None;
-                        }
+                if let Some(component_id) = self.newest_pending_confirm() {
+                    if self.confirm_in_flight.contains_key(&component_id) {
+                        return None;
                     }
+                    let seq = match self.confirm_mounts.get(&component_id) {
+                        Some(seq) => *seq,
+                        None => self.stamp_confirm(&component_id),
+                    };
+                    self.confirm_in_flight.insert(component_id.clone(), seq);
+                    return Some(Action::ComponentConfirm {
+                        component_id,
+                        confirmed,
+                    });
                 }
             }
         }
@@ -4250,6 +4378,24 @@ impl Component for ChatComponent {
                 self.push_beam(url);
                 return None;
             }
+            Action::ComponentConfirmResult {
+                component_id,
+                confirmed,
+                result,
+            } => {
+                let submitted = self.confirm_in_flight.remove(component_id);
+                // Only the mount that submitted the answer may settle; a
+                // replacement card stays answerable. Errors leave the card
+                // unresolved so the operator can answer again.
+                if result.is_ok()
+                    && submitted.is_some()
+                    && submitted == self.confirm_mounts.get(component_id).copied()
+                    && self.settle_confirm(component_id, *confirmed)
+                {
+                    self.scroll_back = 0;
+                }
+                return None;
+            }
             Action::ComposerInsert(text) => {
                 self.insert_at_cursor(text);
                 self.reset_history_nav();
@@ -4736,6 +4882,14 @@ impl Component for ChatComponent {
                             resolved: None,
                         });
                     }
+                    if kind == "confirm" {
+                        // A new mount must not be settled by the previous
+                        // mount's answer.
+                        self.confirm_in_flight.remove(component_id);
+                        self.stamp_confirm(component_id);
+                    } else {
+                        self.forget_confirm(component_id);
+                    }
                 }
                 AgentTurnEvent::ComponentUnmount { component_id, .. } => {
                     if self.pinned.as_ref().is_some_and(
@@ -4746,6 +4900,7 @@ impl Component for ChatComponent {
                     self.turns.retain(
                         |turn| !matches!(turn, Turn::Component { id, .. } if id == component_id),
                     );
+                    self.forget_confirm(component_id);
                 }
                 AgentTurnEvent::TurnFinished {
                     turn_id,
@@ -5149,7 +5304,7 @@ impl Component for ChatComponent {
                             Span::styled(
                                 format!(
                                     "{mark} {} — {}",
-                                    if confirmed { "confirmed" } else { "cancelled" },
+                                    if confirmed { "Confirmed" } else { "Declined" },
                                     sanitize_line(text)
                                 ),
                                 Style::default().fg(color),
@@ -5604,9 +5759,19 @@ impl Component for ChatComponent {
             body.width.saturating_sub(2),
         );
         frame.render_widget(para.scroll((scroll, 0)), body);
-        // Idle footer stays blank; while a turn is running, surface the busy
-        // steer/queue/interrupt key hint.
-        let footer = if self.busy { BUSY_FOOTER_HINT } else { "" };
+        // Idle and idle-scrolled footers stay blank; only while a turn is
+        // running does the footer carry the plain steer/queue/interrupt-and-send
+        // key hint (no counters or activity copy; that is the status row's job).
+        // The hint is withheld while an overlay or dictation owns the keys, since
+        // `Ctrl+Enter` / `Esc` then act on that control instead.
+        let footer = if self.busy && !self.overlay_active() && !self.dictation_blocks_input() {
+            busy_footer_hint(
+                !self.input.trim().is_empty(),
+                usize::from(transcript_area.width.saturating_sub(2)),
+            )
+        } else {
+            ""
+        };
         panel::footer(frame, transcript_area, footer);
 
         if self.dictation.replaces_composer() {
@@ -6604,6 +6769,18 @@ mod tests {
         assert!(
             chat.queued_prompts.is_empty(),
             "old follow-ups cannot run after /new"
+        );
+    }
+
+    #[test]
+    fn slash_rename_requires_title_and_preserves_spaces() {
+        let mut chat = ChatComponent::default();
+        assert!(matches!(
+            chat.run_slash("/rename", ""),
+            Some(Action::Status(_))
+        ));
+        assert!(
+            matches!(chat.run_slash("/rename", "  New project title  "), Some(Action::SetSessionTitle(title)) if title == "New project title")
         );
     }
 
@@ -7775,9 +7952,14 @@ mod tests {
         chat.busy = true;
         let busy = render_chat_to_string(&mut chat, 80, 12);
         assert!(
-            !busy.contains("streaming"),
+            busy.contains("ctrl+enter interrupt & send"),
+            "busy footer shows the interrupt-and-send hint, got: {busy:?}"
+        );
+        assert!(
+            !busy.contains("streaming") && !busy.contains("lines back"),
             "activity belongs to the bottom status row, not the chat footer"
         );
+        chat.busy = false;
         // Detached from the live tail: still blank — no scroll counter either.
         for i in 0..30 {
             chat.turns.push(Turn::User(format!("turn {i}")));
@@ -9378,9 +9560,78 @@ mod tests {
         chat.busy = true;
         let busy = render_chat_to_string(&mut chat, 80, 12);
         assert!(
-            busy.contains("enter steer · alt+enter queue · esc interrupt"),
+            busy.contains(BUSY_FOOTER_HINT),
             "busy footer must show exact hint, got: {busy:?}"
         );
+        assert!(
+            busy.contains("ctrl+enter interrupt & send · esc stop"),
+            "busy footer lists the interrupt-and-send shortcut, got: {busy:?}"
+        );
+        chat.busy = false;
+        let cleared = render_chat_to_string(&mut chat, 80, 12);
+        assert!(
+            !cleared.contains("interrupt & send"),
+            "footer returns to blank when busy clears, got: {cleared:?}"
+        );
+    }
+
+    #[test]
+    fn busy_footer_hint_hidden_while_overlay_or_dictation_owns_keys() {
+        let mut chat = ChatComponent::default();
+        chat.turns.push(Turn::User("hi".into()));
+        chat.busy = true;
+
+        chat.input = "/".into();
+        assert!(chat.overlay_active(), "bare `/` opens the command palette");
+        let palette = render_chat_to_string(&mut chat, 80, 20);
+        assert!(
+            !palette.contains("interrupt & send"),
+            "palette owns Ctrl+Enter/Esc, got: {palette:?}"
+        );
+
+        chat.input.clear();
+        chat.dictation.phase = DictationPhase::Recording;
+        let dictating = render_chat_to_string(&mut chat, 80, 20);
+        assert!(
+            !dictating.contains("interrupt & send"),
+            "dictation owns Esc, got: {dictating:?}"
+        );
+
+        chat.dictation.phase = DictationPhase::Idle;
+        let normal = render_chat_to_string(&mut chat, 80, 20);
+        assert!(normal.contains("interrupt & send"), "got: {normal:?}");
+    }
+
+    #[test]
+    fn busy_footer_distinguishes_esc_stop_from_send_and_fits_narrow_panes() {
+        let mut chat = ChatComponent::default();
+        chat.turns.push(Turn::User("hi".into()));
+        chat.busy = true;
+
+        let blank = render_chat_to_string(&mut chat, 80, 12);
+        assert!(
+            blank.contains("esc stop"),
+            "blank composer stops: {blank:?}"
+        );
+
+        chat.input = "draft".into();
+        let draft = render_chat_to_string(&mut chat, 80, 12);
+        assert!(
+            draft.contains(BUSY_FOOTER_HINT_DRAFT) && !draft.contains("esc stop"),
+            "draft composer: esc sends, got: {draft:?}"
+        );
+
+        for (input, full) in [
+            ("", "ctrl+enter interrupt & send · esc stop"),
+            ("draft", "ctrl+enter/esc interrupt & send"),
+        ] {
+            chat.input = input.into();
+            let narrow = render_chat_to_string(&mut chat, 60, 12);
+            assert!(
+                narrow.contains(full),
+                "60-col pane keeps whole shortcut labels, got: {narrow:?}"
+            );
+        }
     }
 
     #[test]
@@ -10614,5 +10865,164 @@ mod tests {
             .expect("marker row");
         assert!(marker.contains(g("…", "...")), "{marker:?}");
         assert!(rendered.lines().all(|l| l.chars().count() <= 40));
+    }
+
+    // ── confirm answers (#1745) ─────────────────────────────────────────────
+
+    fn confirm_render(id: &str, body: &str, pinned: bool) -> Action {
+        Action::AgentEvent(Box::new(AgentTurnEvent::ComponentRender {
+            session_id: AgentSessionId(Uuid::from_u128(0x1745)),
+            component_id: id.into(),
+            kind: "confirm".into(),
+            props: json!({ "body": body, "pinned": pinned }),
+            replace: true,
+        }))
+    }
+
+    fn confirm_result(id: &str, confirmed: bool, result: Result<(), String>) -> Action {
+        Action::ComponentConfirmResult {
+            component_id: id.into(),
+            confirmed,
+            result,
+        }
+    }
+
+    fn confirm_state(chat: &ChatComponent, id: &str) -> Option<bool> {
+        chat.turns
+            .iter()
+            .chain(chat.pinned.iter())
+            .find_map(|turn| match turn {
+                Turn::Component {
+                    id: cid, resolved, ..
+                } if cid == id => Some(*resolved),
+                _ => None,
+            })
+            .expect("confirm mounted")
+    }
+
+    fn is_confirm(action: &Option<Action>, id: &str, want: bool) -> bool {
+        matches!(
+            action,
+            Some(Action::ComponentConfirm { component_id, confirmed })
+                if component_id == id && *confirmed == want
+        )
+    }
+
+    #[test]
+    fn confirm_answer_y_emits_once_and_ignores_repeats_while_in_flight() {
+        let mut chat = ChatComponent::default();
+        chat.update(&confirm_render("c1", "ship it", false));
+
+        let first = chat.handle_key(key(KeyCode::Char('y')));
+        assert!(is_confirm(&first, "c1", true), "{first:?}");
+        assert_eq!(confirm_state(&chat, "c1"), None);
+
+        assert!(chat.handle_key(key(KeyCode::Char('y'))).is_none());
+        assert!(chat.handle_key(key(KeyCode::Char('n'))).is_none());
+        assert_eq!(confirm_state(&chat, "c1"), None);
+        assert!(chat.input.is_empty(), "{:?}", chat.input);
+    }
+
+    #[test]
+    fn confirm_answer_shift_y_confirms_and_n_declines() {
+        let mut chat = ChatComponent::default();
+        chat.update(&confirm_render("c1", "ship it", false));
+        let shift_y = chat.handle_key(KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT));
+        assert!(is_confirm(&shift_y, "c1", true), "{shift_y:?}");
+
+        let mut chat = ChatComponent::default();
+        chat.update(&confirm_render("c2", "drop it", false));
+        let n = chat.handle_key(key(KeyCode::Char('n')));
+        assert!(is_confirm(&n, "c2", false), "{n:?}");
+        assert_eq!(confirm_state(&chat, "c2"), None);
+    }
+
+    #[test]
+    fn confirm_answer_ignores_ctrl_y_and_alt_y() {
+        let mut chat = ChatComponent::default();
+        chat.update(&confirm_render("c1", "ship it", false));
+        let ctrl_y = chat.handle_key(ctrl('y'));
+        assert!(
+            !matches!(ctrl_y, Some(Action::ComponentConfirm { .. })),
+            "{ctrl_y:?}"
+        );
+        let alt_y = chat.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT));
+        assert!(
+            !matches!(alt_y, Some(Action::ComponentConfirm { .. })),
+            "{alt_y:?}"
+        );
+        assert_eq!(confirm_state(&chat, "c1"), None);
+        // Neither key put the card in flight: a plain Y still answers it.
+        let y = chat.handle_key(key(KeyCode::Char('y')));
+        assert!(is_confirm(&y, "c1", true), "{y:?}");
+    }
+
+    #[test]
+    fn confirm_answer_ok_settles_card_and_releases_y_to_composer() {
+        for (confirmed, answer, label) in [
+            (true, 'y', format!("{} Confirmed", g("✓", "+"))),
+            (false, 'n', format!("{} Declined", g("✗", "x"))),
+        ] {
+            let mut chat = ChatComponent::default();
+            chat.update(&confirm_render("c1", "ship it", false));
+            let action = chat.handle_key(key(KeyCode::Char(answer)));
+            assert!(is_confirm(&action, "c1", confirmed), "{action:?}");
+            chat.scroll_back = 5;
+
+            chat.update(&confirm_result("c1", confirmed, Ok(())));
+            assert_eq!(confirm_state(&chat, "c1"), Some(confirmed));
+            assert_eq!(chat.scroll_back, 0);
+            let screen = render_chat_to_string(&mut chat, 80, 20);
+            assert!(screen.contains(&label), "{screen}");
+
+            assert!(chat.handle_key(key(KeyCode::Char('y'))).is_none());
+            assert_eq!(chat.input, "y");
+        }
+    }
+
+    #[test]
+    fn confirm_answer_err_leaves_card_answerable() {
+        let mut chat = ChatComponent::default();
+        chat.update(&confirm_render("c1", "ship it", false));
+        let first = chat.handle_key(key(KeyCode::Char('y')));
+        assert!(is_confirm(&first, "c1", true), "{first:?}");
+        chat.scroll_back = 3;
+
+        chat.update(&confirm_result("c1", true, Err("HTTP 500".into())));
+        assert_eq!(confirm_state(&chat, "c1"), None);
+        assert_eq!(chat.scroll_back, 3);
+
+        let retry = chat.handle_key(key(KeyCode::Char('n')));
+        assert!(is_confirm(&retry, "c1", false), "{retry:?}");
+    }
+
+    #[test]
+    fn confirm_answer_targets_newer_pinned_then_older_inline() {
+        let mut chat = ChatComponent::default();
+        chat.update(&confirm_render("inline", "older", false));
+        chat.update(&confirm_render("pin", "newer", true));
+
+        let first = chat.handle_key(key(KeyCode::Char('y')));
+        assert!(is_confirm(&first, "pin", true), "{first:?}");
+        chat.update(&confirm_result("pin", true, Ok(())));
+        assert_eq!(confirm_state(&chat, "pin"), Some(true));
+
+        let second = chat.handle_key(key(KeyCode::Char('n')));
+        assert!(is_confirm(&second, "inline", false), "{second:?}");
+    }
+
+    #[test]
+    fn confirm_answer_for_replaced_mount_does_not_settle_replacement() {
+        let mut chat = ChatComponent::default();
+        chat.update(&confirm_render("c1", "first", false));
+        let first = chat.handle_key(key(KeyCode::Char('y')));
+        assert!(is_confirm(&first, "c1", true), "{first:?}");
+
+        chat.update(&confirm_render("c1", "second", false));
+        chat.update(&confirm_result("c1", true, Ok(())));
+        assert_eq!(confirm_state(&chat, "c1"), None);
+
+        let retry = chat.handle_key(key(KeyCode::Char('n')));
+        assert!(is_confirm(&retry, "c1", false), "{retry:?}");
     }
 }

@@ -779,6 +779,52 @@ mod tests {
         daemon.request(Method::POST, &format!("/v1/requests/{request_id}/cancel"));
     }
 
+    #[tokio::test]
+    async fn session_cwd_returns_cwd_from_session_detail() {
+        let session_id = "33333333-3333-4333-8333-333333333333";
+        let mut daemon =
+            FakeDaemon::start(StatusCode::OK, json!({"session": {"cwd": "/work"}})).await;
+        let cwd = daemon.client.session_cwd(session_id).await.unwrap();
+        assert_eq!(cwd.as_deref(), Some("/work"));
+        let (_, body) = daemon.request(Method::GET, &format!("/v1/agent/sessions/{session_id}"));
+        assert!(body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn session_cwd_treats_not_found_as_none() {
+        let session_id = "33333333-3333-4333-8333-333333333333";
+        let mut daemon = FakeDaemon::start(StatusCode::NOT_FOUND, json!({"ok": false})).await;
+        assert_eq!(daemon.client.session_cwd(session_id).await.unwrap(), None);
+        daemon.request(Method::GET, &format!("/v1/agent/sessions/{session_id}"));
+    }
+
+    #[tokio::test]
+    async fn session_cwd_filters_blank_cwd() {
+        let daemon = FakeDaemon::start(StatusCode::OK, json!({"session": {"cwd": "  "}})).await;
+        let cwd = daemon.client.session_cwd("any-session").await.unwrap();
+        assert_eq!(cwd, None);
+    }
+
+    #[tokio::test]
+    async fn session_cwd_returns_none_without_session() {
+        let daemon = FakeDaemon::start(StatusCode::OK, json!({})).await;
+        let cwd = daemon.client.session_cwd("any-session").await.unwrap();
+        assert_eq!(cwd, None);
+    }
+
+    #[tokio::test]
+    async fn session_cwd_rejects_server_error() {
+        let mut daemon =
+            FakeDaemon::start(StatusCode::INTERNAL_SERVER_ERROR, json!({"ok": false})).await;
+        let error = daemon.client.session_cwd("any-session").await.unwrap_err();
+        assert_eq!(error.to_string(), "daemon rejected session detail read");
+        assert_eq!(
+            error.downcast_ref::<reqwest::Error>().unwrap().status(),
+            Some(StatusCode::INTERNAL_SERVER_ERROR)
+        );
+        daemon.request(Method::GET, "/v1/agent/sessions/any-session");
+    }
+
     #[test]
     fn parse_session_id_accepts_uuid_and_rejects_garbage() {
         // ACP session ids ARE daemon UUIDs; a parse failure must say so in the

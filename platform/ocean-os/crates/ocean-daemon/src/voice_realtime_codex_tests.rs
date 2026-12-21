@@ -27,6 +27,20 @@ impl TempScript {
         }
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::rename(&tmp, &final_path).unwrap();
+        // A concurrently forked child can briefly inherit the write fd, making
+        // exec fail with ETXTBSY; probe until the script is executable.
+        for _ in 0..200 {
+            match std::process::Command::new(&final_path)
+                .arg("--version")
+                .stdin(std::process::Stdio::null())
+                .output()
+            {
+                Err(e) if e.raw_os_error() == Some(26) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                _ => break,
+            }
+        }
         Self(final_path)
     }
 

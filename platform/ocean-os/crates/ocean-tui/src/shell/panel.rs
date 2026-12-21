@@ -125,6 +125,57 @@ pub fn pad_to(s: &str, w: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn pad_to_pads_short_text() {
+        assert_eq!(pad_to("ab", 5), "ab   ");
+    }
+
+    #[test]
+    fn pad_to_truncates_long_text() {
+        let padded = pad_to("abcdef", 3);
+        assert_eq!(padded, "abc");
+        assert_eq!(padded.width(), 3);
+    }
+
+    #[test]
+    fn pad_to_counts_wide_graphemes_in_display_cells() {
+        for (input, expected) in [("界界", "界 "), ("👩‍💻👩‍💻", "👩‍💻 ")] {
+            let padded = pad_to(input, 3);
+            assert_eq!(padded, expected);
+            assert_eq!(padded.width(), 3);
+        }
+    }
+
+    #[test]
+    fn pad_to_returns_empty_at_zero_width() {
+        assert!(pad_to("ab", 0).is_empty());
+    }
+
+    #[test]
+    fn footer_leaves_small_areas_unchanged() {
+        for (width, height) in [(5, 10), (20, 3)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let before = terminal.backend().buffer().clone();
+            terminal
+                .draw(|frame| footer(frame, Rect::new(0, 0, width, height), "Footer"))
+                .unwrap();
+            assert_eq!(terminal.backend().buffer(), &before, "{width}x{height}");
+        }
+    }
+
+    #[test]
+    fn footer_writes_on_bottom_inner_row() {
+        let mut terminal = Terminal::new(TestBackend::new(20, 5)).unwrap();
+        terminal
+            .draw(|frame| footer(frame, Rect::new(0, 0, 20, 5), "Footer"))
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let text: String = (1..7).map(|x| buffer[(x, 4)].symbol()).collect();
+        assert_eq!(text, "Footer");
+    }
 
     #[test]
     fn fit_cells_keeps_contextual_emoji_whole() {

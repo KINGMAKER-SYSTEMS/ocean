@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Static contract checks for the browser-pool container image.
+
+The image itself is verified with `docker build` and a labelled test container;
+these cases pin the properties that must not regress without a rebuild.
+"""
+import subprocess
+from pathlib import Path
+import unittest
+
+POOL = Path(__file__).resolve().parent / "browser-pool"
+
+
+class BrowserPoolImageContract(unittest.TestCase):
+    def setUp(self):
+        self.dockerfile = (POOL / "Dockerfile").read_text(encoding="utf-8")
+        self.entrypoint = (POOL / "entrypoint.sh").read_text(encoding="utf-8")
+
+    def test_base_image_is_pinned_multi_arch_debian(self):
+        self.assertIn("FROM debian:bookworm-slim\n", self.dockerfile)
+
+    def test_exposes_cdp_and_novnc_ports_only(self):
+        self.assertIn("EXPOSE 9222 6080", self.dockerfile)
+
+    def test_apt_cache_is_removed_in_the_install_layer(self):
+        self.assertIn("rm -rf /var/lib/apt/lists/*", self.dockerfile)
+        self.assertEqual(self.dockerfile.count("apt-get install"), 1)
+
+    def test_runs_as_non_root_user_without_baked_secrets(self):
+        self.assertIn("USER browser", self.dockerfile)
+        for marker in ("VOLUME", "ADD http", "COPY .env", "PASSWORD=", "TOKEN="):
+            self.assertNotIn(marker, self.dockerfile)
+
+    def test_chromium_exposes_cdp_on_requested_port_and_profile_is_temporary(self):
+        self.assertIn("--remote-debugging-address=0.0.0.0", self.entrypoint)
+        self.assertIn("--remote-debugging-port=\"${CDP_PORT}\"", self.entrypoint)
+        self.assertIn("CDP_PORT=9222", self.entrypoint)
+        self.assertIn("--user-data-dir=\"${PROFILE_DIR}\"", self.entrypoint)
+        self.assertIn("rm -rf \"${RUNTIME_DIR}\"", self.entrypoint)
+
+    def test_vnc_stays_on_loopback_and_novnc_listens_on_6080(self):
+        self.assertIn("-localhost -rfbport \"${VNC_PORT}\"", self.entrypoint)
+        self.assertIn("\"0.0.0.0:${NOVNC_PORT}\"", self.entrypoint)
+
+    def test_refuses_to_start_without_tmpfs_tmp(self):
+        self.assertIn("/proc/mounts", self.entrypoint)
+        self.assertIn('$3 == "tmpfs"', self.entrypoint)
+        self.assertLess(
+            self.entrypoint.index("/proc/mounts"),
+            self.entrypoint.index("mktemp -d /tmp/browser-pool"),
+        )
+
+    def test_ready_message_follows_cdp_vnc_and_novnc_readiness_checks(self):
+        ready = self.entrypoint.index("echo \"browser-pool: ready")
+        self.assertLess(self.entrypoint.index("wait_for_http \"http://${CDP_BIND_ADDR}"), ready)
+        self.assertLess(self.entrypoint.index("wait_for_rfb \"${VNC_PORT}\""), ready)
+        self.assertLess(self.entrypoint.index("wait_for_http \"http://127.0.0.1:${NOVNC_PORT}"), ready)
+        self.assertLess(self.entrypoint.index("require_children_running"), ready)
+        self.assertIn("never became ready", self.entrypoint)
+
+    def test_vnc_backend_is_checked_with_rfb_banner_not_only_http(self):
+        self.assertIn("startswith(b\"RFB \")", self.entrypoint)
+        self.assertIn("socket.create_connection((\"127.0.0.1\"", self.entrypoint)
+
+    def test_container_local_probes_ignore_environment_proxies(self):
+        self.assertIn("urllib.request.ProxyHandler({})", self.entrypoint)
+        self.assertNotIn("urllib.request.urlopen(", self.entrypoint)
+
+    def test_signals_exit_and_cleanup_runs_from_exit_trap_only(self):
+        self.assertIn("trap cleanup EXIT", self.entrypoint)
+        self.assertIn("trap on_signal INT TERM", self.entrypoint)
+        self.assertNotIn("trap cleanup EXIT INT TERM", self.entrypoint)
+
+    def test_readme_documents_per_session_network_isolation(self):
+        readme = (POOL.parent / "README.md").read_text(encoding="utf-8")
+        self.assertIn("--network ocean-browser-pool-session-1", readme)
+        self.assertIn("never the default bridge", readme)
+
+    def test_entrypoint_is_valid_bash(self):
+        result = subprocess.run(
+            ["bash", "-n", str(POOL / "entrypoint.sh")],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

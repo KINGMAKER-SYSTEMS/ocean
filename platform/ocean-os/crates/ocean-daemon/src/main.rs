@@ -169,6 +169,8 @@ mod observatory_adapter;
 /// First Ocean Buddy attachment-event ingress and watch result-card response.
 mod ocean_buddy;
 
+/// Operator watch and take-over of leased browser computers.
+mod browser_boxes;
 /// Scoped observer authentication extractor and startup state.
 mod observatory_auth;
 /// Durable persistent-room HTTP lifecycle, paging, and auto-convene adapter.
@@ -220,9 +222,12 @@ mod turn_continuation;
 mod voice_realtime;
 /// Experimental Codex app-server realtime client.
 mod voice_realtime_codex;
-/// xAI STT + TTS endpoints (voice phase 4) — the daemon holds the xAI key
-/// so the surface proxy never needs it.
+/// xAI STT + TTS endpoints with OpenAI STT fallback — the daemon holds
+/// provider credentials so the surface proxy never needs them.
 mod voice_speech;
+#[cfg(test)]
+#[path = "../tests/voice_speech/stt_fallback.rs"]
+mod voice_stt_fallback_tests;
 #[cfg(windows)]
 mod windows_skill_file;
 /// Pure ordinary agent-turn and session-read cwd/workspace policy.
@@ -902,6 +907,13 @@ fn app_router(
         .route("/v1/fs/file", get(fs_file))
         .route("/v1/browser/screencast", get(browser_screencast))
         .route("/v1/browser/input", post(browser_input))
+        // Operator watch + take-over of leased browser computers. The two
+        // takeover methods are operator-gated inside the handlers.
+        .route("/v1/browser/boxes", get(browser_boxes::list))
+        .route(
+            "/v1/browser/boxes/{session_id}/takeover",
+            post(browser_boxes::takeover).delete(browser_boxes::release),
+        )
         .route("/v1/model", get(model_get).post(model_set))
         .route("/v1/models/load", post(model_load::model_load))
         .route("/v1/models", get(models_list))
@@ -1595,7 +1607,13 @@ async fn main() -> anyhow::Result<()> {
     // being ignored. `supervised_drain` enforces both; on the happy path it just
     // awaits `drain_request_tasks` and returns.
     supervised_drain(&drain_requests, shutdown_grace(), shutdown_hard_ceiling()).await;
-    plugin_shutdown.shutdown_plugins().await?;
+    // Plugin children are reaped first so that step always fits the service
+    // manager's exit window. Then close every per-session browser and give
+    // leased browser computers back to the pool (bounded; see
+    // `shutdown_browsers`), so nothing outlives the daemon.
+    let plugins = plugin_shutdown.shutdown_plugins().await;
+    plugin_shutdown.shutdown_browsers().await;
+    plugins?;
     Ok(())
 }
 
@@ -1991,6 +2009,9 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/fs/file",
         "GET /v1/browser/screencast",
         "POST /v1/browser/input",
+        "GET /v1/browser/boxes",
+        "POST /v1/browser/boxes/{session_id}/takeover",
+        "DELETE /v1/browser/boxes/{session_id}/takeover",
         "GET /v1/model",
         "POST /v1/model",
         "POST /v1/models/load",
@@ -2165,6 +2186,9 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/fs/file",
             "GET /v1/browser/screencast",
             "POST /v1/browser/input",
+            "GET /v1/browser/boxes",
+            "POST /v1/browser/boxes/{session_id}/takeover",
+            "DELETE /v1/browser/boxes/{session_id}/takeover",
             "GET /v1/model",
             "POST /v1/model",
             "POST /v1/models/load",
@@ -2257,13 +2281,13 @@ struct HealthEnvelope {
 }
 
 /// The additive `stt` object of `GET /health` (issue #1717). `provider` is
-/// `"deepgram"`, `"xai"`, or `"none"`; `reason` appears only when `ready` is
+/// `"deepgram"`, `"xai"`, `"openai"`, or `"none"`; `reason` appears only when `ready` is
 /// false and names the missing credential, which the TUI surfaces verbatim.
-/// `ready` is dictation readiness: it tracks the xAI batch lane that
-/// `POST /v1/voice/stt` — the transcription seam every first-party surface
-/// uses — actually requires. A Deepgram key alone means the live-call
-/// streaming loop can run, but `ready` stays false while no xAI credential
-/// resolves, so the TUI never gets a false-positive dictation preflight.
+/// `ready` is dictation readiness: it tracks the xAI batch lane or the
+/// dedicated OpenAI voice fallback that `POST /v1/voice/stt` — the
+/// transcription seam every first-party surface uses — actually requires. A
+/// Deepgram key alone means the live-call streaming loop can run, but `ready`
+/// stays false while neither credential resolves, so the TUI never gets a false-positive dictation preflight.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct SttHealth {
     provider: String,
@@ -8848,15 +8872,95 @@ async fn agent_session_config_get(
     }
 }
 
-/// Body for `PATCH /v1/agent/sessions/{id}/config`. v1 accepts `model` and
-/// an optional `title`; permission_mode / skills / mcp are daemon-global
-/// state today and their per-session versions are v2 scope.
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Body for `PATCH /v1/agent/sessions/{id}/config`. v1 accepts a JSON object
+/// with `model` and/or `title` (at least one must be provided); permission_mode
+/// / skills / mcp are daemon-global state today and their per-session versions
+/// are v2 scope.
+#[derive(Debug)]
 struct AgentSessionConfigPatchRequest {
-    model: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
     title: Option<String>,
+}
+
+impl<'de> serde::Deserialize<'de> for AgentSessionConfigPatchRequest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PatchVisitor;
+        impl<'de> serde::de::Visitor<'de> for PatchVisitor {
+            type Value = AgentSessionConfigPatchRequest;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object with `model` and/or `title`")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let (mut model, mut title) = (None, None);
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "model" if model.is_none() => model = Some(map.next_value()?),
+                        "title" if title.is_none() => title = Some(map.next_value()?),
+                        "model" => return Err(serde::de::Error::duplicate_field("model")),
+                        "title" => return Err(serde::de::Error::duplicate_field("title")),
+                        _ => {
+                            return Err(serde::de::Error::unknown_field(&key, &["model", "title"]));
+                        }
+                    }
+                }
+                Ok(AgentSessionConfigPatchRequest {
+                    model: model.flatten(),
+                    title: title.flatten(),
+                })
+            }
+        }
+        deserializer.deserialize_map(PatchVisitor)
+    }
+}
+
+fn persist_session_title_with_lease(
+    state: &AppState,
+    session_id: AgentSessionId,
+    session_lease: &ocean_agent::SessionOperationLease,
+    title: &str,
+) -> Result<ocean_agent::SessionModelConfig, (StatusCode, Json<serde_json::Value>)> {
+    let err = |code, msg: &str| (code, Json(json!({ "ok": false, "error": msg })));
+    if title.trim().is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "title must not be empty"));
+    }
+    let persisted = state
+        .runtime
+        .set_session_title_with_lease(session_lease, title)
+        .map_err(|error| {
+            tracing::warn!(%session_id, %error, "agent_session_config_patch: title persist failed");
+            err(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+        })?;
+    if !persisted {
+        return Err(err(StatusCode::NOT_FOUND, "session not found"));
+    }
+    let reloaded = state
+        .runtime
+        .session_model_config_optional(core_sid(session_id))
+        .map_err(|error| {
+            tracing::warn!(%session_id, %error, "agent_session_config_patch: title reload failed");
+            err(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+        })?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "session not found"))?;
+    // Publish a session-scoped title notification while the lease is held,
+    // without advancing `config_revision` or triggering transcript `/sync`.
+    emit_agent(
+        &state.events,
+        &state.agent_events,
+        session_id,
+        AgentTurnEvent::Extension {
+            extension: "ocean.session_title_changed".into(),
+            payload: json!({
+                "session_id": session_id,
+                "title": &reloaded.title,
+                "title_source": reloaded.title_source,
+            }),
+            scope: Some(session_id),
+        },
+    );
+    Ok(reloaded)
 }
 
 /// `PATCH /v1/agent/sessions/{id}/config` — session-config RPC v1 (write).
@@ -8878,7 +8982,30 @@ async fn agent_session_config_patch(
             Json(json!({ "ok": false, "error": "invalid_request" })),
         );
     };
-    let requested = req.model.trim();
+    let Some(raw_model) = req.model.as_deref() else {
+        let Some(title) = req.title.as_deref() else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "invalid_request" })),
+            );
+        };
+        let Ok(session_lease) = state.runtime.try_session_operation(core_sid(session_id)) else {
+            return (
+                StatusCode::CONFLICT,
+                Json(
+                    json!({ "ok": false, "error": "session has an active operation; try again shortly" }),
+                ),
+            );
+        };
+        return match persist_session_title_with_lease(&state, session_id, &session_lease, title) {
+            Ok(config) => (
+                StatusCode::OK,
+                Json(session_config_json(&state, session_id, &config)),
+            ),
+            Err(resp) => resp,
+        };
+    };
+    let requested = raw_model.trim();
     let known = match resolve_session_model(requested).await {
         Ok(known) => known,
         Err(rejection) => {
@@ -8939,30 +9066,10 @@ async fn agent_session_config_patch(
     // lost if the model write fails mid-way. `title_source: "user"` keeps
     // automatic titling from ever replacing it, and `set_user_title` trims.
     if let Some(title) = req.title.as_deref() {
-        if title.trim().is_empty() {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "ok": false, "error": "title must not be empty" })),
-            );
-        }
-        match state
-            .runtime
-            .set_session_title_with_lease(&session_lease, title)
+        if let Err(resp) =
+            persist_session_title_with_lease(&state, session_id, &session_lease, title)
         {
-            Ok(true) => {}
-            Ok(false) => {
-                return (
-                    StatusCode::NOT_FOUND,
-                    Json(json!({ "ok": false, "error": "session not found" })),
-                );
-            }
-            Err(error) => {
-                tracing::warn!(%session_id, %error, "agent_session_config_patch: title persist failed");
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "ok": false, "error": "internal server error" })),
-                );
-            }
+            return resp;
         }
     }
     // Model changes have their own scoped `SessionConfigChanged` event below.
@@ -9566,25 +9673,84 @@ where
     ))
 }
 
-/// Transcribe raw audio bytes via xAI STT (voice phase 4). The daemon holds
-/// the xAI key; the surface proxy forwards `/api/stt` here so the browser
-/// never touches the provider credential.
+/// Transcribe raw audio bytes via xAI STT with OpenAI transcription fallback
+/// (voice phase 4). The daemon holds the provider keys; the surface proxy
+/// forwards `/api/stt` here so the browser never touches the provider
+/// credential. Fallback order: xAI, then OpenAI (`resolve_openai_realtime_api_key`)
+/// when xAI is unconfigured or returns a transport/timeout/5xx error, then 503
+/// naming both.
 async fn voice_stt(
     State(_state): State<AppState>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> (StatusCode, Json<Value>) {
-    let key = match ocean_providers::resolve_xai_api_key() {
-        Some(k) => k,
-        None => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({
-                    "error": "no xAI credential configured (XAI_API_KEY / auth.json xai block)"
-                })),
-            );
-        }
-    };
+    let attempt_timeout =
+        voice_speech::stt_timeout_for_clip_len(body.len()).min(voice_speech::STT_ATTEMPT_TIMEOUT);
+    voice_stt_inner(
+        &headers,
+        &body,
+        (voice_speech::STT_TOTAL_TIMEOUT, attempt_timeout),
+        startup::resolve_xai_stt_key_bounded,
+        startup::resolve_openai_stt_key_bounded,
+        |key, audio, format, timeout| async move {
+            voice_speech::transcribe(&key, audio, format, voice_speech::XAI_STT_URL, timeout).await
+        },
+        |key, audio, format| async move {
+            voice_speech::transcribe_openai(&key, audio, format).await
+        },
+    )
+    .await
+}
+
+async fn run_stt_attempt<E, F, Fut>(
+    deadline: tokio::time::Instant,
+    attempt_timeout: std::time::Duration,
+    timeout_err: impl FnOnce(&'static str) -> E,
+    run: F,
+) -> Result<String, E>
+where
+    F: FnOnce(std::time::Duration) -> Fut,
+    Fut: std::future::Future<Output = Result<String, E>>,
+{
+    let budget = deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .min(attempt_timeout);
+    if budget.is_zero() {
+        return Err(timeout_err("stt request deadline exhausted"));
+    }
+    tokio::time::timeout(budget, run(budget))
+        .await
+        .unwrap_or_else(|_| Err(timeout_err("stt upstream request timed out")))
+}
+
+async fn voice_stt_inner<'a, FXK, FXKF, FOK, FOKF, FX, FXF, FO, FOF>(
+    headers: &HeaderMap,
+    body: &'a [u8],
+    timeouts: (std::time::Duration, std::time::Duration),
+    resolve_xai_key: FXK,
+    resolve_openai_key: FOK,
+    call_xai: FX,
+    call_openai: FO,
+) -> (StatusCode, Json<Value>)
+where
+    FXK: FnOnce() -> FXKF,
+    FXKF: std::future::Future<Output = Option<String>>,
+    FOK: FnOnce() -> FOKF,
+    FOKF: std::future::Future<Output = Option<String>>,
+    FX: FnOnce(String, &'a [u8], voice_speech::SttAudioFormat, std::time::Duration) -> FXF,
+    FXF: std::future::Future<Output = Result<String, voice_speech::SttUpstreamError>>,
+    FO: FnOnce(String, &'a [u8], voice_speech::SttAudioFormat) -> FOF,
+    FOF: std::future::Future<Output = Result<String, voice_speech::SttError>>,
+{
+    let (total_timeout, attempt_timeout) = timeouts;
+    let deadline = tokio::time::Instant::now() + total_timeout;
+
+    let xai_key = resolve_xai_key().await;
+    let openai_key = resolve_openai_key().await;
+    if xai_key.is_none() && openai_key.is_none() {
+        let (status, body) = voice_speech::stt_response(voice_speech::SttOutcome::NoCredential);
+        return (status, Json(body));
+    }
 
     if body.is_empty() {
         return (
@@ -9598,16 +9764,32 @@ async fn voice_stt(
             .get(header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok()),
     );
-    match voice_speech::transcribe(&key, &body, audio_format).await {
-        Ok(text) => (StatusCode::OK, Json(json!({ "text": text }))),
-        Err(err) => {
-            tracing::warn!(error = %err, "stt upstream failed");
-            (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({ "error": err.to_string() })),
+    let outcome = voice_speech::transcribe_with_fallback(
+        xai_key,
+        openai_key,
+        |key| async move {
+            run_stt_attempt(
+                deadline,
+                attempt_timeout,
+                |_| voice_speech::SttUpstreamError::Timeout,
+                |budget| call_xai(key, body, audio_format, budget),
             )
-        }
-    }
+            .await
+            .map_err(voice_speech::SttError::from_xai)
+        },
+        |key| async move {
+            run_stt_attempt(
+                deadline,
+                attempt_timeout,
+                |msg| voice_speech::SttError::Transport(msg.into()),
+                |_| call_openai(key, body, audio_format),
+            )
+            .await
+        },
+    )
+    .await;
+    let (status, body) = voice_speech::stt_response(outcome);
+    (status, Json(body))
 }
 
 /// Synthesize text to speech via xAI TTS (voice phase 4). The daemon holds
@@ -16958,7 +17140,7 @@ mod tests {
 
     /// Build a minimal AppState carrying real `requests`/`permissions`/`events`
     /// registries for direct handler-level tests. No runtime turn is run.
-    fn permission_test_state() -> AppState {
+    pub(super) fn permission_test_state() -> AppState {
         let tmp = tempfile::tempdir().expect("tempdir");
         std::env::set_var("OCEAN_MODEL", "fake-ok");
         // Inject this helper's on-disk root directly. Mutating the process-wide
@@ -21437,18 +21619,55 @@ esac
         assert_eq!(refused.title.as_deref(), Some("handpicked label"));
         assert_eq!(refused.title_source, Some(ocean_agent::TitleSource::User));
 
-        // A title-only PATCH (same model) still records the user title.
+        // A title-only PATCH (without `model`) persists the user title,
+        // publishes a session-scoped title-change event, and leaves the
+        // session's model, config_revision, and transcript sync untouched.
+        let revision_before = model_only["config_revision"].as_u64();
+        let events_before = state.agent_events.history.lock().unwrap().len();
         let (status, raw) = session_config_http_request(
             app.clone(),
             Method::PATCH,
             uri.clone(),
-            Some(json!({ "model": known.id, "title": "renamed once more" })),
+            Some(json!({ "title": "  renamed   once   more  " })),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
         let renamed = session_config_response_json(&raw);
         assert_eq!(renamed["title"], "renamed once more");
         assert_eq!(renamed["title_source"], "user");
+        assert_eq!(renamed["model"], other.id);
+        assert_eq!(renamed["config_revision"].as_u64(), revision_before);
+        let history = state.agent_events.history.lock().unwrap();
+        let new_events: Vec<_> = history.iter().skip(events_before).collect();
+        assert_eq!(new_events.len(), 1);
+        assert!(matches!(
+            &new_events[0].event,
+            AgentTurnEvent::Extension { extension, payload, scope }
+                if extension == "ocean.session_title_changed"
+                    && *scope == Some(AgentSessionId(core_id))
+                    && payload["title"] == "renamed once more"
+                    && payload["title_source"] == "user"
+        ));
+        drop(history);
+
+        // Positional arrays (e.g. `[null, "Renamed"]`) and empty `{}` bodies
+        // must be rejected as invalid_request without mutating the session.
+        for bad in [json!([null, "Positional rename"]), json!({})] {
+            let (status, raw) =
+                session_config_http_request(app.clone(), Method::PATCH, uri.clone(), Some(bad))
+                    .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                session_config_response_json(&raw),
+                json!({ "ok": false, "error": "invalid_request" })
+            );
+        }
+        let unchanged = state
+            .runtime
+            .session_model_config_optional(core_id)
+            .unwrap()
+            .expect("persisted session config");
+        assert_eq!(unchanged.title.as_deref(), Some("renamed once more"));
 
         // The extra-key rule still holds for keys other than model/title.
         let (status, raw) = session_config_http_request(
@@ -31136,11 +31355,15 @@ esac
         let _g = process_env_guard_async().await;
         let _restore = crate::tests::TestEnvRestore::capture(&[
             "XAI_API_KEY",
+            "OCEAN_OPENAI_REALTIME_API_KEY",
+            "OPENAI_REALTIME_API_KEY",
             "DEEPGRAM_API_KEY",
             "OCEAN_AUTH_FILE",
             "OCEAN_MODEL",
         ]);
         std::env::remove_var("XAI_API_KEY");
+        std::env::remove_var("OCEAN_OPENAI_REALTIME_API_KEY");
+        std::env::remove_var("OPENAI_REALTIME_API_KEY");
         std::env::remove_var("DEEPGRAM_API_KEY");
         let auth = tempfile::tempdir().expect("auth dir");
         let auth_file = auth.path().join("auth.json");
@@ -31182,11 +31405,15 @@ esac
         let _g = process_env_guard_async().await;
         let _restore = crate::tests::TestEnvRestore::capture(&[
             "XAI_API_KEY",
+            "OCEAN_OPENAI_REALTIME_API_KEY",
+            "OPENAI_REALTIME_API_KEY",
             "DEEPGRAM_API_KEY",
             "OCEAN_AUTH_FILE",
             "OCEAN_MODEL",
         ]);
         std::env::remove_var("XAI_API_KEY");
+        std::env::remove_var("OCEAN_OPENAI_REALTIME_API_KEY");
+        std::env::remove_var("OPENAI_REALTIME_API_KEY");
         std::env::remove_var("DEEPGRAM_API_KEY");
         std::env::set_var("OCEAN_AUTH_FILE", "/nonexistent/ocean-auth.json");
 
@@ -32295,10 +32522,11 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 158 includes local background Ollama preloading (#1026).
+        // 161 = 158 (through local background Ollama preloading, #1026) plus
+        // the three browser-box watch and take-over routes.
         assert_eq!(
             banner.len(),
-            158,
+            161,
             "route baseline changed; review the manifest"
         );
 
@@ -33108,6 +33336,60 @@ esac
              rule (per-reader room state, a roster-asserted identity, the daemon-held room \
              bearer, the invite code, the publish token or loopback trust)"
         );
+    }
+
+    /// The browser-box routes are mounted on the production router: the
+    /// listing reads like the session listing, both takeover methods refuse a
+    /// request without the operator header, and an operator asking about a
+    /// session with no leased browser gets the documented 404.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn router_contract_browser_boxes_listing_is_open_and_takeover_is_operator_gated() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = route_contract_state(&tmp).await;
+        let app =
+            app_router(BrowserOrigins::default(), AllowedHosts::default(), true).with_state(state);
+        let call = |method: &'static str, uri: &'static str, operator: Option<&'static str>| {
+            let app = app.clone();
+            async move {
+                let mut request = Request::builder().method(method).uri(uri);
+                if let Some(key) = operator {
+                    request = request.header("x-ocean-operator", key);
+                }
+                let response = app
+                    .oneshot(request.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body: serde_json::Value = serde_json::from_slice(
+                    &axum::body::to_bytes(response.into_body(), usize::MAX)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap_or(serde_json::Value::Null);
+                (status, body)
+            }
+        };
+
+        let (status, body) = call("GET", "/v1/browser/boxes", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({ "boxes": [] }));
+
+        for method in ["POST", "DELETE"] {
+            let uri = "/v1/browser/boxes/session-1/takeover";
+            let (status, body) = call(method, uri, None).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{method}");
+            assert_eq!(body["error"], "operator_credential_missing", "{method}");
+
+            let (status, _) = call(method, uri, Some("wrong-key")).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method}");
+
+            let (status, body) = call(method, uri, Some("test-room-operator")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method}");
+            assert_eq!(body["error"], "browser_box_not_found", "{method}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

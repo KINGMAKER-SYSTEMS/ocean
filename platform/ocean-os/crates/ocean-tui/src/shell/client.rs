@@ -636,6 +636,93 @@ impl DaemonClient {
         }
     }
 
+    pub async fn resume_sessions(
+        &self,
+        workspace: &str,
+        include_all: bool,
+    ) -> Result<Vec<crate::shell::sessions::Session>, String> {
+        let interactive = !include_all;
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = std::collections::HashSet::new();
+        let mut sessions = Vec::new();
+        loop {
+            let mut request = self
+                .http
+                .get(format!("{}/v1/sessions", self.base))
+                .timeout(Duration::from_secs(5))
+                .query(&[("all", "true")]);
+            if interactive {
+                request = request.query(&[("interactive", "true")]);
+            }
+            if let Some(ref after) = cursor {
+                request = request.query(&[("cursor", after)]);
+            }
+            let response = request
+                .send()
+                .await
+                .map_err(|_| "daemon session list unavailable".to_string())?;
+            let value = response
+                .error_for_status()
+                .map_err(|_| "daemon session list unavailable".to_string())?
+                .json::<serde_json::Value>()
+                .await
+                .map_err(|_| "invalid daemon session list".to_string())?;
+            let summaries = value
+                .get("sessions")
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| "invalid daemon session list".to_string())?;
+            for item in summaries {
+                let Some(id) = item.get("id").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                let cwd = item
+                    .get("workspace_root")
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| item.get("cwd").and_then(serde_json::Value::as_str))
+                    .map(PathBuf::from)
+                    .unwrap_or_default();
+                let title = item
+                    .get("title")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("Ocean session")
+                    .to_string();
+                let mtime = item
+                    .get("updated_ms")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or_default()
+                    .max(0) as u64
+                    / 1000;
+                sessions.push(crate::shell::sessions::Session {
+                    worktree: cwd
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "main".into()),
+                    cwd,
+                    id: id.to_string(),
+                    title,
+                    mtime,
+                    branch: None,
+                    client_type: None,
+                    user_messages: 0,
+                    path: crate::shell::sessions::find_session_path(id),
+                });
+            }
+            cursor = value
+                .get("next_cursor")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            if cursor
+                .as_ref()
+                .is_none_or(|next| !seen_cursors.insert(next.clone()))
+            {
+                break;
+            }
+        }
+        sessions.sort_by_key(|session| std::cmp::Reverse(session.mtime));
+        Ok(sessions)
+    }
+
+    /// Reload a synchronized
     /// Reload a synchronized, identity-checked session baseline. This is the
     /// only recovery path after a compact outcome or replay anchor is uncertain.
     pub async fn refresh_compacted_session(
@@ -1417,6 +1504,13 @@ pub struct SessionConfigResponse {
     pub config_revision: u64,
 }
 
+/// Authoritative title returned by the daemon after `PATCH /v1/agent/sessions/{id}/config`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct SessionTitleResponse {
+    pub session_id: AgentSessionId,
+    pub title: String,
+}
+
 /// The daemon's stated reason in a rejected request's JSON body (`error`),
 /// bounded so a long "valid ids" listing cannot flood the transcript notice.
 fn rejection_reason(body: &str) -> Option<String> {
@@ -1504,6 +1598,11 @@ impl<'de> serde::Deserialize<'de> for SessionConfigResponse {
 #[derive(serde::Serialize)]
 struct SessionModelPatch<'a> {
     model: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct SessionTitlePatch<'a> {
+    title: &'a str,
 }
 
 const HOST_PATH: &str = "/v1/host";
@@ -1752,6 +1851,67 @@ impl DaemonClient {
             .json::<SessionConfigResponse>()
             .await
             .map_err(|error| error.to_string())
+    }
+
+    /// Persist a title on the daemon-owned session and return the authoritative
+    /// persisted title (normalized/truncated by the daemon).
+    pub async fn set_session_title(
+        &self,
+        session_id: AgentSessionId,
+        title: &str,
+    ) -> Result<SessionTitleResponse, String> {
+        let response = self
+            .http
+            .patch(format!(
+                "{}/v1/agent/sessions/{session_id}/config",
+                self.base
+            ))
+            .json(&SessionTitlePatch { title })
+            .send()
+            .await
+            .map_err(|_| "could not reach daemon".to_string())?;
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .map_err(|_| "invalid session title response".to_string())?;
+        if !status.is_success() {
+            return Err(
+                rejection_reason(&body).unwrap_or_else(|| "daemon rejected session title".into())
+            );
+        }
+        let decoded: SessionTitleResponse = serde_json::from_str(&body)
+            .map_err(|_| "invalid session title response".to_string())?;
+        if decoded.session_id != session_id {
+            return Err("daemon returned mismatched session id".into());
+        }
+        if decoded.title.trim().is_empty() {
+            return Err("daemon returned empty session title".into());
+        }
+        Ok(decoded)
+    }
+
+    /// Persist a title once the daemon's session operation lease is idle,
+    /// retrying 409 active-operation conflicts so a rename is not lost.
+    pub async fn set_session_title_when_idle(
+        &self,
+        session_id: AgentSessionId,
+        title: &str,
+        mut on_wait: impl FnMut(),
+    ) -> Result<SessionTitleResponse, String> {
+        let mut announced_wait = false;
+        loop {
+            match self.set_session_title(session_id, title).await {
+                Err(error) if error == SESSION_ACTIVE_OPERATION => {
+                    if !announced_wait {
+                        announced_wait = true;
+                        on_wait();
+                    }
+                    tokio::time::sleep(SESSION_MODEL_RETRY_DELAY).await;
+                }
+                result => return result,
+            }
+        }
     }
 
     /// Persist a model selection on the daemon-owned session and return the
@@ -2309,7 +2469,7 @@ fn parse_sse_frame(frame: &str) -> Option<AgentTurnEvent> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -3395,7 +3555,9 @@ mod tests {
         );
     }
 
-    async fn read_http_request(socket: &mut tokio::net::TcpStream) -> (String, serde_json::Value) {
+    pub(crate) async fn read_http_request(
+        socket: &mut tokio::net::TcpStream,
+    ) -> (String, serde_json::Value) {
         use tokio::io::AsyncReadExt;
 
         let mut buf = Vec::new();
