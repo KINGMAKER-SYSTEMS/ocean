@@ -9,6 +9,11 @@
 //! (2xx + audio content type) before any bytes reach the element, so a
 //! missing-credential JSON error or an HTML fallback is never decoded as audio.
 //!
+//! If the cloud request fails (no key, network, non-audio reply), the same text
+//! is spoken by the device's own `speechSynthesis` engine instead, behind the
+//! "on-device voice fallback" setting (default on). Where the API is missing,
+//! the failure stays silent and is only logged, as before.
+//!
 //! Mobile autoplay: iOS Safari blocks `audio.play()` from async callbacks.
 //! We get around this by calling `prime()` from a user-gesture handler
 //! (VoiceOrb pointer-down) — the browser remembers the element is trusted
@@ -34,6 +39,86 @@ thread_local! {
     static TTS_AUDIO: std::cell::OnceCell<HtmlAudioElement> = const { std::cell::OnceCell::new() };
     // The previous blob URL, revoked when the next one is set.
     static PREV_URL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// localStorage key for the "on-device voice fallback" setting.
+const DEVICE_FALLBACK_KEY: &str = "ocean-tts-device-fallback";
+
+/// Decode the stored on-device fallback setting. Defaults ON: only an explicit
+/// "off" disables it.
+fn device_fallback_enabled_from(stored: Option<&str>) -> bool {
+    stored != Some("off")
+}
+
+/// Is the on-device voice fallback enabled on this device?
+pub fn device_fallback_enabled() -> bool {
+    let stored = web_sys::window()
+        .and_then(|w| w.local_storage().ok().flatten())
+        .and_then(|s| s.get_item(DEVICE_FALLBACK_KEY).ok().flatten());
+    device_fallback_enabled_from(stored.as_deref())
+}
+
+/// Persist the on-device voice fallback setting.
+pub fn set_device_fallback_enabled(enabled: bool) {
+    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+        let _ = storage.set_item(DEVICE_FALLBACK_KEY, if enabled { "on" } else { "off" });
+    }
+}
+
+/// What to do after cloud TTS failed for a reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloudTtsFailure {
+    /// Speak the same text with the device's own speech engine.
+    SpeakOnDevice,
+    /// Stay silent (the failure is only logged), as before.
+    StaySilent,
+}
+
+/// Decide the fallback after a cloud TTS failure. Without the setting, or on a
+/// WebView with no `speechSynthesis`, behaviour is unchanged: silence + a log.
+fn on_cloud_tts_failure(fallback_enabled: bool, device_speech_available: bool) -> CloudTtsFailure {
+    if fallback_enabled && device_speech_available {
+        CloudTtsFailure::SpeakOnDevice
+    } else {
+        CloudTtsFailure::StaySilent
+    }
+}
+
+/// The device's own speech engine (Web Speech `speechSynthesis`), if this
+/// browser or WebView exposes one. Checked by property, not by `instanceof`,
+/// so a WebView that lacks the API entirely yields `None` instead of throwing.
+fn device_speech() -> Option<web_sys::SpeechSynthesis> {
+    let window = web_sys::window()?;
+    let synth =
+        js_sys::Reflect::get(&window, &wasm_bindgen::JsValue::from_str("speechSynthesis")).ok()?;
+    if synth.is_undefined() || synth.is_null() {
+        return None;
+    }
+    Some(synth.unchecked_into())
+}
+
+/// Cloud TTS failed for `text`: speak it on-device when the setting and the
+/// platform allow, otherwise keep today's silence. Re-checks `muted`, since the
+/// user may have muted while the cloud request was in flight.
+fn fall_back(text: &str, muted: RwSignal<bool>) {
+    if muted.get_untracked() {
+        return;
+    }
+    let synth = device_speech();
+    match on_cloud_tts_failure(device_fallback_enabled(), synth.is_some()) {
+        CloudTtsFailure::SpeakOnDevice => {
+            let Some(synth) = synth else { return };
+            match web_sys::SpeechSynthesisUtterance::new_with_text(text) {
+                Ok(utterance) => {
+                    // Drop anything still queued so replies never pile up.
+                    synth.cancel();
+                    synth.speak(&utterance);
+                }
+                Err(_) => log::warn!("tts: on-device speech unavailable"),
+            }
+        }
+        CloudTtsFailure::StaySilent => {}
+    }
 }
 
 /// Must be called from a user-gesture handler (e.g., VoiceOrb pointer-down).
@@ -82,6 +167,7 @@ pub fn speak(text: String, muted: RwSignal<bool>) {
             Ok(r) => r.send().await,
             Err(err) => {
                 log::warn!("tts encode error: {err}");
+                fall_back(&text, muted);
                 return;
             }
         };
@@ -89,6 +175,7 @@ pub fn speak(text: String, muted: RwSignal<bool>) {
             Ok(r) => r,
             Err(err) => {
                 log::warn!("tts request failed: {err}");
+                fall_back(&text, muted);
                 return;
             }
         };
@@ -102,12 +189,14 @@ pub fn speak(text: String, muted: RwSignal<bool>) {
                 resp.status(),
                 content_type
             );
+            fall_back(&text, muted);
             return;
         }
         let bytes = match resp.binary().await {
             Ok(b) => b,
             Err(err) => {
                 log::warn!("tts body read failed: {err}");
+                fall_back(&text, muted);
                 return;
             }
         };
@@ -184,17 +273,22 @@ fn play_mp3(bytes: Vec<u8>) {
 /// actively playing (primed, not paused, not finished). Used by the hands-free
 /// modes to decide whether an incoming utterance should barge in.
 pub fn is_playing() -> bool {
-    TTS_AUDIO.with(|cell| {
+    let cloud = TTS_AUDIO.with(|cell| {
         cell.get()
             .map(|audio| !audio.paused() && !audio.ended() && audio.current_time() > 0.0)
             .unwrap_or(false)
-    })
+    });
+    cloud || device_speech().is_some_and(|synth| synth.speaking())
 }
 
 /// Stop playback immediately (barge-in). Pauses the persistent element, rewinds
 /// it, and revokes the in-flight blob URL. Safe to call when nothing is
 /// playing — it simply no-ops.
 pub fn stop() {
+    // Barge-in also silences the on-device fallback voice.
+    if let Some(synth) = device_speech() {
+        synth.cancel();
+    }
     TTS_AUDIO.with(|cell| {
         if let Some(audio) = cell.get() {
             let _ = audio.pause();
@@ -223,5 +317,39 @@ mod tests {
         let obj = json.as_object().expect("tts body is an object");
         assert_eq!(obj.len(), 1);
         assert!(obj.contains_key("text"));
+    }
+
+    #[test]
+    fn on_device_fallback_setting_defaults_on() {
+        // Never set, or any value other than an explicit "off": on.
+        assert!(device_fallback_enabled_from(None));
+        assert!(device_fallback_enabled_from(Some("on")));
+        assert!(device_fallback_enabled_from(Some("garbage")));
+        assert!(!device_fallback_enabled_from(Some("off")));
+        assert_eq!(DEVICE_FALLBACK_KEY, "ocean-tts-device-fallback");
+    }
+
+    #[test]
+    fn cloud_tts_failure_falls_back_to_device_speech_when_enabled_and_available() {
+        assert_eq!(
+            on_cloud_tts_failure(true, true),
+            CloudTtsFailure::SpeakOnDevice
+        );
+    }
+
+    #[test]
+    fn cloud_tts_failure_keeps_todays_silence_when_fallback_is_off_or_unavailable() {
+        assert_eq!(
+            on_cloud_tts_failure(false, true),
+            CloudTtsFailure::StaySilent
+        );
+        assert_eq!(
+            on_cloud_tts_failure(true, false),
+            CloudTtsFailure::StaySilent
+        );
+        assert_eq!(
+            on_cloud_tts_failure(false, false),
+            CloudTtsFailure::StaySilent
+        );
     }
 }
