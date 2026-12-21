@@ -1835,19 +1835,20 @@ pub const ENV_LOCAL_FALLBACK: &str = "OCEAN_LOCAL_FALLBACK";
 
 /// True when `base_url` names this machine: `localhost`, `127.0.0.0/8` or `::1`.
 fn loopback_url(base_url: &str) -> bool {
-    let Some((_, rest)) = base_url.split_once("://") else {
+    // Parse as the gate does (`ocean-protocol`), so both agree on every
+    // spelling the URL standard normalises (`127.1`, `0x7f.0.0.1`, `[::1]`).
+    let Ok(url) = reqwest::Url::parse(base_url) else {
         return false;
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host_port = authority.rsplit('@').next().unwrap_or_default();
-    let host = match host_port.strip_prefix('[') {
-        Some(v6) => v6.split(']').next().unwrap_or_default(),
-        None => host_port.split(':').next().unwrap_or_default(),
-    };
-    host.eq_ignore_ascii_case("localhost")
-        || host
+    match url.host_str() {
+        Some(host) if host.eq_ignore_ascii_case("localhost") => true,
+        Some(host) => host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
             .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
+            .is_ok_and(|ip| ip.is_loopback()),
+        None => false,
+    }
 }
 
 fn is_local_provider(provider: &ProviderId) -> bool {
@@ -6094,6 +6095,25 @@ mod tests {
             "the hub branch is only taken when not ready"
         );
         assert!(turn_fallback_candidates(&hosted, &failed, |_| true).is_empty());
+    }
+
+    /// The fallback check and the gate (`ocean-protocol` `loopback_url`) must
+    /// agree on every spelling, or a route could be gated as local and yet
+    /// fail over as hosted. Same table in both crates; keep them in step.
+    #[test]
+    fn loopback_check_matches_the_gate_on_normalised_spellings() {
+        for (url, local) in [
+            ("http://127.1/v1", true),
+            ("http://2130706433/v1", true),
+            ("http://0x7f.0.0.1:11434/v1", true),
+            ("http://[::ffff:127.0.0.1]/v1", false),
+            ("http://[0:0:0:0:0:0:0:1]:8080/v1", true),
+            ("http://LocalHost/v1", true),
+            ("http://localhost./v1", false),
+            ("http://127.0.0.1.nip.io/v1", false),
+        ] {
+            assert_eq!(loopback_url(url), local, "{url}");
+        }
     }
 
     #[test]

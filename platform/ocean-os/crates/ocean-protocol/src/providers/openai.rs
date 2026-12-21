@@ -4121,6 +4121,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Same table as `ocean-providers`' fallback check: the two must agree on
+    /// every spelling, or a route could be gated as local and yet fail over
+    /// as hosted. Keep them in step.
+    #[test]
+    fn loopback_check_matches_the_fallback_on_normalised_spellings() {
+        for (url, local) in [
+            ("http://127.1/v1", true),
+            ("http://2130706433/v1", true),
+            ("http://0x7f.0.0.1:11434/v1", true),
+            ("http://[::ffff:127.0.0.1]/v1", false),
+            ("http://[0:0:0:0:0:0:0:1]:8080/v1", true),
+            ("http://LocalHost/v1", true),
+            ("http://localhost./v1", false),
+            ("http://127.0.0.1.nip.io/v1", false),
+        ] {
+            assert_eq!(loopback_url(url), local, "{url}");
+        }
+    }
+
     /// Line order is arrival order; ties at the same instant break by
     /// process id and counter as numbers, not as text ("9" before "10").
     #[cfg(unix)]
