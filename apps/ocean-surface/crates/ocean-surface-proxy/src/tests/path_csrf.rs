@@ -41,6 +41,7 @@ struct Seen {
     /// Path and query exactly as the upstream's HTTP server received them.
     target: String,
     operator: Option<String>,
+    body: String,
 }
 
 type Log = Arc<Mutex<Vec<Seen>>>;
@@ -50,18 +51,21 @@ async fn spawn_recorder() -> (String, Log, tokio::task::JoinHandle<()>) {
         axum::extract::State(log): axum::extract::State<Log>,
         req: Request<Body>,
     ) -> Json<Value> {
+        let (parts, body) = req.into_parts();
+        let body = to_bytes(body, usize::MAX).await.unwrap_or_default();
         log.lock().unwrap().push(Seen {
-            method: req.method().to_string(),
-            target: req
-                .uri()
+            method: parts.method.to_string(),
+            target: parts
+                .uri
                 .path_and_query()
                 .map(|pq| pq.as_str().to_string())
                 .unwrap_or_default(),
-            operator: req
-                .headers()
+            operator: parts
+                .headers
                 .get("x-ocean-operator")
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned),
+            body: String::from_utf8_lossy(&body).into_owned(),
         });
         Json(json!({ "ok": true }))
     }
@@ -601,6 +605,54 @@ async fn takeover_carries_the_operator_key_only_when_it_can_and_fails_closed() {
     let log_now = seen(&log);
     assert_eq!(log_now.len(), 3);
     assert!(log_now.iter().all(|s| s.operator.is_none()), "{log_now:?}");
+    upstream.abort();
+}
+
+/// The refresh-only heartbeat reaches the daemon as the fixed body; no other
+/// page body crosses, and a refused body never reads the key or reaches
+/// upstream.
+#[tokio::test]
+async fn takeover_forwards_only_the_fixed_refresh_body() {
+    let (daemon_url, log, upstream) = spawn_recorder().await;
+    let credential_dir = tempfile::tempdir().expect("credential tempdir");
+    let key_path = write_operator_key(credential_dir.path());
+    let (app, _dist) = app_for(state_at(&daemon_url, true, key_path));
+    let with_body = |method: &str, body: &'static str| {
+        Request::builder()
+            .method(method)
+            .uri("/v1/browser/boxes/s1/takeover")
+            .header(header::COOKIE, format!("{SESSION_COOKIE}={SESSION}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body))
+            .expect("request")
+    };
+    for body in [
+        r#"{"refresh":false}"#,
+        r#"{"refresh":true,"x":1}"#,
+        r#"{"vnc_url":"http://evil"}"#,
+        "not json",
+    ] {
+        let (status, reply) = send(&app, with_body("POST", body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(reply, "invalid takeover body");
+    }
+    let (status, _) = send(&app, with_body("DELETE", r#"{"refresh":true}"#)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(seen(&log).is_empty(), "{:?}", seen(&log));
+
+    for (method, body, forwarded) in [
+        ("POST", "{ \"refresh\" : true }", r#"{"refresh":true}"#),
+        ("POST", "", ""),
+        ("POST", "{}", ""),
+        ("DELETE", "", ""),
+    ] {
+        let (status, _) = send(&app, with_body(method, body)).await;
+        assert_eq!(status, StatusCode::OK, "{method} {body}");
+        let got = seen(&log).pop().expect("forwarded");
+        assert_eq!(got.method, method);
+        assert_eq!(got.body, forwarded, "{method} {body}");
+        assert_eq!(got.operator.as_deref(), Some(OPERATOR_KEY));
+    }
     upstream.abort();
 }
 

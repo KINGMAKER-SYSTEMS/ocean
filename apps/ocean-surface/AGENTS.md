@@ -765,8 +765,26 @@ ships today and are updated slice by slice.
   exactly `PUT /v1/me`, `POST .../runs/{run_id}/permission` and
   `PUT .../agents/{agent_id}/settings`; every other operator-gated route is
   unchanged, and a client-supplied operator header is never forwarded.
-  Browser-pool takeover (`POST`/`DELETE /v1/browser/boxes/{session_id}/takeover`,
-  ocean-vm) was added later on the same terms, with no request body.
+  Decision 2026-12-21 (ocean-vm build lead, under Eric Cromartie's
+  delegation; for maintainer confirmation in the PR): browser-pool takeover
+  joins these on the same custody terms: `POST
+  /v1/browser/boxes/{session_id}/takeover` (take over, or refresh with the
+  fixed body `{"refresh":true}`) and `DELETE` on the same path (hand back).
+  It changes the threat model in two ways. (1) The relayed takeover reply
+  carries a capability, the noVNC control link (`vnc_url`), to the page;
+  before, owner-mutation replies carried no secrets. (2) The page can pause
+  any session's agent. Mitigations: fixed kinds and fixed method/path (one
+  encoded segment, no room id); the page never supplies a body (the proxy
+  forwards only empty or the fixed refresh object, the shell builds its own);
+  main window only on Tauri; the proxy checks path and body before reading the
+  key and answers 503 without forwarding when the key is unreadable, and
+  attaches nothing with login off; the box list never carries the key or the
+  control link; the page shows the link only while it holds the box, never
+  logs it, and drops it on hand back, leave, close or failure; noVNC frames
+  are sandboxed without top navigation or popups and send no referrer; a
+  takeover lapses at the daemon 120s after its last POST, refreshes never
+  start a new one, and the page hands back on leave, close, unmount, a grant
+  that answers after the operator left, and a grant without a usable link.
   - Web: the proxy attaches the daemon's mode-0600 `operator.key`
     (`OCEAN_OPERATOR_KEY_FILE` overrides the path), read just before
     forwarding, to exactly those routes, and only when its operator login is
@@ -775,7 +793,8 @@ ships today and are updated slice by slice.
     nothing, so the daemon keeps refusing.
   - Tauri desktop: the page calls the `room_owner_mutation` command (main
     window only) with a fixed `kind` (`rename_owner`, `run_permission`,
-    `agent_settings`, `browser_takeover`, `browser_hand_back`) and the ids (`rooms.rs` `OwnerRoute` →
+    `agent_settings`, `browser_takeover`, `browser_takeover_refresh`,
+    `browser_hand_back`) and the ids (`rooms.rs` `OwnerRoute` →
     `host::room_owner_mutation`). The shell
     (`crates/ocean-tauri/src/owner_mutation.rs`) builds the fixed method and
     path itself and sends it through the shared native transport
@@ -1591,11 +1610,21 @@ commit an organization-owned browser key or restore a compiled-in default.
   failure. Control granted without a usable link is handed back at once. A
   failed call keeps the view and shows the error. Grid tiles always use the
   view-only URL.
-- While holding a box the view re-POSTs takeover every 45s (the daemon
-  releases 120s after the last POST). Leaving the box, closing the view or
-  unmounting sends DELETE at once, best effort. A failed heartbeat shows the
-  error and falls back to the view-only frame. A page unload sends nothing;
-  the daemon's expiry covers it.
+- While holding a box the view refreshes every 45s with the refresh-only POST
+  `{"refresh":true}`; a 409 (`takeover_lapsed`: lapsed, or handed back from
+  another view) drops the hold quietly. The daemon releases 120s after the
+  last POST; with no confirmed refresh for 105s the view drops the hold itself
+  instead of POSTing. Leaving the box, closing the view or unmounting sends
+  DELETE at once, best effort; a Take over that answers after the operator
+  left the box, or after unmount, is handed straight back. A failed heartbeat
+  shows the error and falls back to the view-only frame. A page unload sends
+  nothing; the daemon's expiry covers it.
+- Both frames carry `sandbox="allow-scripts allow-same-origin
+  allow-pointer-lock allow-forms"` and `referrerpolicy="no-referrer"`.
+- Pool frames are plain `http://<host>:<port>`. When Surface itself is served
+  over https (a public tunnel, a phone), browsers block them as mixed content
+  and the tiles stay empty; the view works over the default http LAN/tailnet
+  bind and on loopback.
 - Frame URLs from the wire are accepted only with an http(s) scheme. Both URLs
   carry their secret in the fragment; never log them.
 - The proxy carries the three routes exactly (takeover id via

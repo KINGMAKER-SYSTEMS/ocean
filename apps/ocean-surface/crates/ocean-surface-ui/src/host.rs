@@ -819,7 +819,8 @@ pub struct OwnerMutationReply {
 
 /// Send one of the owner mutations (`kind`: `rename_owner`,
 /// `run_permission`, `agent_settings`, `browser_takeover`,
-/// `browser_hand_back`) through the native shell, which reads
+/// `browser_takeover_refresh`, `browser_hand_back`) through the native shell,
+/// which reads
 /// the daemon's operator key on the Rust side and attaches it (operator
 /// decision 2026-10-08). The page never sees the key and never picks the
 /// method, path or headers. `None` off Tauri; `Some(Err)` when the shell
