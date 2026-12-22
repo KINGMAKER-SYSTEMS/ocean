@@ -655,6 +655,35 @@ pub struct DurableSessionTurn {
     pub agent_strict: bool,
 }
 
+/// Whether a [`SessionGoal`] still steers the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionGoalStatus {
+    Active,
+    Done,
+}
+
+/// The user's goal for one session, in their own words. Stored on the session
+/// record and reported by the session-config API; the runtime presents an
+/// active goal to the model on every turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionGoal {
+    pub text: String,
+    pub status: SessionGoalStatus,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+}
+
+/// The `goal` value of a session-config `PATCH`: `{"action":"set","text":…}`,
+/// `{"action":"complete"}` or `{"action":"clear"}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
+pub enum SessionGoalUpdate {
+    Set { text: String },
+    Complete,
+    Clear,
+}
+
 /// [`DurableSessionTurn::origin`] of a Room agent work card.
 pub const TURN_ORIGIN_ROOM: &str = "room";
 /// [`DurableSessionTurn::origin`] of a daemon-submitted restart continuation.

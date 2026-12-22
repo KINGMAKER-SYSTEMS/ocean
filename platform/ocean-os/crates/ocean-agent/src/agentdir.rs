@@ -645,7 +645,7 @@ pub fn validate(def: &AgentDef) -> Vec<Diagnostic> {
                 def.root.join("agent.toml"),
                 format!(
                     "tool {:?} is not a known builtin; known builtins: {}. \
-                     If this is a sideloaded tool (subprocess:/wasm:) it may be intentional.",
+                     The turn is refused if the tool is not available (e.g. from a plugin or MCP server).",
                     tool,
                     names.join(", ")
                 ),

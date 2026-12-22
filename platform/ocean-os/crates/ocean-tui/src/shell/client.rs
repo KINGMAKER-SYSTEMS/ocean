@@ -21,7 +21,7 @@ use ocean_agent_sdk::{
 use ocean_core::{
     CompactResponse, EventEnvelope, HealthResponse, PermissionDecision, PermissionDecisionRequest,
     PermissionId, PermissionMode, PermissionSettingsRequest, PermissionSettingsResponse,
-    PermissionsResponse, RequestId, SessionSyncResponse,
+    PermissionsResponse, RequestId, SessionGoal, SessionGoalUpdate, SessionSyncResponse,
 };
 use ocean_observatory::{
     observer_token_for_child, observer_token_from_file, EventEnvelope as ObservatoryEventEnvelope,
@@ -1856,6 +1856,49 @@ impl DaemonClient {
             .map_err(|error| error.to_string())
     }
 
+    /// Read the session goal, or change it, and return it as the daemon now has
+    /// it. A change while a turn runs is refused by the daemon, not retried.
+    pub async fn session_goal(
+        &self,
+        session_id: AgentSessionId,
+        update: Option<&SessionGoalUpdate>,
+    ) -> Result<Option<SessionGoal>, String> {
+        const TOO_OLD: &str = "this daemon does not support /goal yet; update and restart it";
+        let url = format!("{}/v1/agent/sessions/{session_id}/config", self.base);
+        let request = match update {
+            Some(update) => self
+                .http
+                .patch(url)
+                .json(&serde_json::json!({ "goal": update })),
+            None => self.http.get(url),
+        };
+        let response = request
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            .map_err(|_| "could not reach daemon".to_string())?;
+        let accepted = response.status().is_success();
+        let body = response
+            .text()
+            .await
+            .map_err(|_| "could not read the daemon's answer".to_string())?;
+        if !accepted {
+            return Err(match rejection_reason(&body) {
+                Some(reason) if reason == "invalid_request" => TOO_OLD.into(),
+                Some(reason) if reason == SESSION_ACTIVE_OPERATION => {
+                    "the session is busy; try again when the turn ends".into()
+                }
+                Some(reason) => reason,
+                None => "daemon rejected the goal".into(),
+            });
+        }
+        // A daemon without goals answers the read without a `goal` key.
+        let config: serde_json::Value =
+            serde_json::from_str(&body).map_err(|_| "invalid session goal response".to_string())?;
+        let goal = config.get("goal").ok_or(TOO_OLD)?;
+        serde_json::from_value(goal.clone()).map_err(|_| "invalid session goal response".into())
+    }
+
     /// Persist a title on the daemon-owned session and return the authoritative
     /// persisted title (normalized/truncated by the daemon).
     pub async fn set_session_title(
@@ -3595,9 +3638,10 @@ pub(crate) mod tests {
             buf.extend_from_slice(&chunk[..n]);
         }
         let request_line = headers.lines().next().unwrap_or_default().to_string();
-        let body: serde_json::Value =
-            serde_json::from_slice(&buf[header_end..header_end + content_length])
-                .expect("valid JSON request body");
+        let body = match &buf[header_end..header_end + content_length] {
+            [] => serde_json::Value::Null,
+            body => serde_json::from_slice(body).expect("valid JSON request body"),
+        };
         (request_line, body)
     }
 
