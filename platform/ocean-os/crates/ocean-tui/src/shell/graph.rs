@@ -678,6 +678,82 @@ mod tests {
         layout(&mut small, &[]);
         assert_unit_sphere(&small);
     }
+
+    fn graph_with(
+        nodes: Vec<GraphNode>,
+        edges: Vec<(usize, usize)>,
+        selected: usize,
+    ) -> ProjectGraph {
+        ProjectGraph {
+            nodes,
+            edges,
+            selected,
+            camera: Camera::new(),
+        }
+    }
+
+    fn place(node: &mut GraphNode, x: f32, y: f32, z: f32) {
+        node.x = x;
+        node.y = y;
+        node.z = z;
+    }
+
+    #[test]
+    fn bounds3d_is_none_for_empty_graph() {
+        assert_eq!(graph_with(vec![], vec![], 0).bounds3d(), None);
+    }
+
+    #[test]
+    fn bounds3d_single_node_has_min_equal_to_max() {
+        let mut nodes = make_nodes(1);
+        place(&mut nodes[0], 0.25, -0.5, 1.0);
+        let b = graph_with(nodes, vec![], 0)
+            .bounds3d()
+            .expect("one node has bounds");
+        assert_eq!(b.min, [0.25, -0.5, 1.0]);
+        assert_eq!(b.max, b.min);
+    }
+
+    #[test]
+    fn bounds3d_takes_per_axis_extremes_for_mixed_signs() {
+        let mut nodes = make_nodes(4);
+        place(&mut nodes[0], -1.0, 0.5, 0.0);
+        place(&mut nodes[1], 0.75, -2.0, 0.25);
+        place(&mut nodes[2], 0.0, 1.5, -0.75);
+        place(&mut nodes[3], -0.5, 0.0, 2.0);
+        let b = graph_with(nodes, vec![], 0)
+            .bounds3d()
+            .expect("four nodes have bounds");
+        assert_eq!(b.min, [-1.0, -2.0, -0.75]);
+        assert_eq!(b.max, [0.75, 1.5, 2.0]);
+    }
+
+    #[test]
+    fn neighbors_empty_when_selected_has_no_edges() {
+        let g = graph_with(make_nodes(3), vec![(1, 2)], 0);
+        assert!(g.neighbors_of_selected().is_empty());
+    }
+
+    #[test]
+    fn neighbors_include_target_of_outgoing_edge() {
+        // selected = 0, edge (0, 1) leaves selected.
+        let g = graph_with(make_nodes(2), vec![(0, 1)], 0);
+        assert_eq!(g.neighbors_of_selected(), HashSet::from([1]));
+    }
+
+    #[test]
+    fn neighbors_include_source_of_incoming_edge() {
+        // selected = 0, edge (2, 0) enters selected.
+        let g = graph_with(make_nodes(3), vec![(2, 0)], 0);
+        assert_eq!(g.neighbors_of_selected(), HashSet::from([2]));
+    }
+
+    #[test]
+    fn neighbors_ignore_edges_not_touching_selected() {
+        // selected = 0; only (0, 3) touches it, so (1, 2) and (2, 3) are skipped.
+        let g = graph_with(make_nodes(4), vec![(1, 2), (0, 3), (2, 3)], 0);
+        assert_eq!(g.neighbors_of_selected(), HashSet::from([3]));
+    }
 }
 
 #[cfg(test)]
