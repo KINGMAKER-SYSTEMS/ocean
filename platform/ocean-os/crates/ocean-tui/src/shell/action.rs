@@ -435,7 +435,7 @@ pub enum Action {
     /// Explicit toggle fallback for terminals that cannot report key releases.
     DictationToggle,
     /// Local capture/transcription lifecycle. Generation ids make late device,
-    /// HTTP, and word-animation completions harmless.
+    /// HTTP, and transcript-insert completions harmless.
     DictationStart {
         id: u64,
         toggle: bool,
@@ -460,11 +460,9 @@ pub enum Action {
         id: u64,
         transcript: Result<String, String>,
     },
-    DictationTextChunk {
+    DictationInsert {
         id: u64,
         text: String,
-        first: bool,
-        last: bool,
     },
     DictationCancel {
         id: u64,
