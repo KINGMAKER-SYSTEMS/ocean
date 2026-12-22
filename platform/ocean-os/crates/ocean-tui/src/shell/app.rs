@@ -28,7 +28,10 @@ use crossterm::event::{
     Event as CrosstermEvent, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use ocean_agent_sdk::{AgentSessionId, AgentTurnEvent, AgentTurnRequest, ThinkingLevel};
-use ocean_core::{PermissionId, PermissionMode, PermissionSettingsResponse, RequestId};
+use ocean_core::{
+    PermissionId, PermissionMode, PermissionSettingsResponse, RequestId, SessionGoal,
+    SessionGoalUpdate,
+};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
@@ -487,6 +490,23 @@ fn unix_epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Status line for a finished `/goal` request. `result` is what the daemon now
+/// stores, so finishing a goal that was never set says so.
+fn goal_notice(
+    update: Option<&SessionGoalUpdate>,
+    result: &Result<Option<SessionGoal>, String>,
+) -> String {
+    match (update, result) {
+        (_, Err(error)) => format!("/goal failed · {error}"),
+        (Some(SessionGoalUpdate::Set { .. }), Ok(_)) => {
+            "goal set · it steers every turn from your next message".into()
+        }
+        (Some(SessionGoalUpdate::Complete), Ok(Some(_))) => "goal marked done".into(),
+        (Some(SessionGoalUpdate::Clear), Ok(_)) => "goal cleared".into(),
+        (_, Ok(_)) => "no goal set · /goal <text> sets one".into(),
+    }
+}
+
 /// The session-addressed URL a `/web` or `/desk` handoff opens. Both shapes
 /// resolve to the exact same chat on the sibling surface: the desktop app
 /// parses `ocean://session/<id>` (its Tauri shell registers the scheme and
@@ -656,6 +676,8 @@ pub struct App {
     /// reconciling in-flight discovery scans started before that confirmation.
     session_title_epoch: u64,
     confirmed_session_titles: HashMap<String, (u64, String)>,
+    /// One `/goal` request at a time, so two changes cannot land out of order.
+    goal_in_flight: bool,
     rail_dirty: bool,
     rail_loading: bool,
     rail_refresh_generation: u64,
@@ -997,6 +1019,7 @@ impl App {
             session_title_saves: HashMap::new(),
             session_title_epoch: 0,
             confirmed_session_titles: HashMap::new(),
+            goal_in_flight: false,
             rail_dirty: false,
             rail_loading: false,
             rail_refresh_generation: 0,
@@ -3116,6 +3139,39 @@ impl App {
                         *binding_generation,
                         "session event history changed · synchronizing authoritative context…",
                     );
+                }
+            }
+            Action::Goal(update) => match self.session_id {
+                None => self.set_notice("no session yet — send a message first".into()),
+                Some(_) if self.goal_in_flight => {
+                    self.set_notice("the last /goal is still in progress".into());
+                }
+                Some(session_id) => {
+                    self.goal_in_flight = true;
+                    let client = self.client.clone();
+                    let tx = self.actions_tx.clone();
+                    let update = update.clone();
+                    tokio::spawn(async move {
+                        let result = client.session_goal(session_id, update.as_ref()).await;
+                        let _ = tx.send(Action::GoalFinished {
+                            session_id,
+                            update,
+                            result,
+                        });
+                    });
+                }
+            },
+            Action::GoalFinished {
+                session_id,
+                update,
+                result,
+            } => {
+                self.goal_in_flight = false;
+                if self.session_id == Some(*session_id) {
+                    match (update, result) {
+                        (None, Ok(Some(goal))) => self.chat.push_goal(goal),
+                        _ => self.set_notice(goal_notice(update.as_ref(), result)),
+                    }
                 }
             }
             Action::CompactSession => {
@@ -10835,6 +10891,7 @@ mod tests {
         ));
     }
 
+    mod goal;
     mod model_pull;
     mod rename;
 

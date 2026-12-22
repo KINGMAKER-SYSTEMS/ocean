@@ -934,4 +934,28 @@ mod tests {
         // Cursors are assigned monotonically by the store on append.
         assert_eq!(events[2].cursor, Cursor::new(3));
     }
+
+    #[test]
+    fn turn_topology_pins_every_field() {
+        let t = turn_topology("t1".to_owned(), "s1".to_owned());
+        assert_eq!(t.execution_id, "t1");
+        assert_eq!(t.root_execution_id, "s1");
+        assert_eq!(t.parent_execution_id.as_deref(), Some("s1"));
+        assert_eq!(t.edge_id.as_deref(), Some("edge:s1:t1"));
+        assert_eq!(t.session_id, "s1");
+        assert_eq!(t.turn_id, "t1");
+        assert_eq!(t.request_id, "");
+    }
+
+    #[test]
+    fn daemon_topology_is_unparented_and_unscoped() {
+        let t = daemon_topology("d1");
+        assert_eq!(t.execution_id, "d1");
+        assert_eq!(t.root_execution_id, "d1");
+        assert_eq!(t.parent_execution_id, None);
+        assert_eq!(t.edge_id, None);
+        assert_eq!(t.session_id, "");
+        assert_eq!(t.turn_id, "");
+        assert_eq!(t.request_id, "");
+    }
 }
