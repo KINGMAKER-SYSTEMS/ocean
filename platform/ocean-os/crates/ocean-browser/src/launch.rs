@@ -56,6 +56,28 @@ impl LaunchConfig {
 /// A launched Chrome plus its CDP handler task. Dropping this kills Chrome.
 pub struct LaunchedChrome {
     pub browser: Browser,
+    /// Private per-session profile owned by this Chrome (isolated launches
+    /// only). Declared after `browser` so the process is dropped before its
+    /// profile directory is removed.
+    pub(crate) temp_profile: Option<TempProfileDir>,
+}
+
+impl LaunchedChrome {
+    /// The private profile directory of an isolated launch, while it exists.
+    pub fn profile_dir(&self) -> Option<&Path> {
+        self.temp_profile.as_ref().map(TempProfileDir::path)
+    }
+
+    /// Kill the owned Chrome process (if this handle launched one) and delete
+    /// its private profile. A browser reached through [`connect`] owns no
+    /// process, so only its websocket goes away when the handle drops.
+    pub async fn close(&mut self) {
+        if let Some(Err(error)) = self.browser.kill().await {
+            tracing::warn!(error = %error.kind(), "could not kill browser process");
+        }
+        let _ = self.browser.wait().await;
+        self.temp_profile = None;
+    }
 }
 
 /// Spawn the CDP handler-polling task that keeps a Browser making progress.
@@ -126,7 +148,10 @@ pub async fn launch(cfg: &LaunchConfig) -> Result<LaunchedChrome, BrowserError> 
             Ok((browser, handler)) => {
                 spawn_handler(handler);
                 tracing::info!(%endpoint, "attached to already-running Chrome");
-                return Ok(LaunchedChrome { browser });
+                return Ok(LaunchedChrome {
+                    browser,
+                    temp_profile: None,
+                });
             }
             Err(e) => {
                 tracing::warn!(error = %e, "attach to running Chrome failed; launching fresh");
@@ -179,7 +204,48 @@ async fn launch_fresh(cfg: &LaunchConfig) -> Result<LaunchedChrome, BrowserError
         .await
         .map_err(|e| BrowserError::Launch(e.to_string()))?;
     spawn_handler(handler);
-    Ok(LaunchedChrome { browser })
+    Ok(LaunchedChrome {
+        browser,
+        temp_profile: None,
+    })
+}
+
+/// Launch a brand-new Chrome on a private, freshly created profile directory
+/// (see [`prepare_isolated_profile`]). Never attaches to a running Chrome, so
+/// two sessions can never share tabs or cookies. `cfg.profile_dir` is ignored;
+/// a headless launch never loads an extension. The returned handle owns the
+/// profile: closing or dropping it kills Chrome and removes the directory.
+pub async fn launch_isolated(
+    cfg: &LaunchConfig,
+    temp_root: Option<&Path>,
+    seed_profile: Option<&Path>,
+) -> Result<LaunchedChrome, BrowserError> {
+    let temp_profile = prepare_isolated_profile(temp_root, seed_profile)?;
+    let mut cfg = cfg.clone();
+    cfg.profile_dir = temp_profile.path().to_path_buf();
+    if cfg.headless {
+        cfg.extension_dir = None;
+    }
+    let mut chrome = launch_fresh(&cfg).await?;
+    chrome.temp_profile = Some(temp_profile);
+    Ok(chrome)
+}
+
+/// Connect to a Chrome that is already running somewhere else (for example a
+/// leased browser-pool container) through its DevTools websocket URL. Owns no
+/// process: dropping the handle closes only the websocket.
+pub async fn connect(cdp_ws_url: &str) -> Result<LaunchedChrome, BrowserError> {
+    let (mut browser, handler) = Browser::connect(cdp_ws_url)
+        .await
+        .map_err(|e| BrowserError::Launch(e.to_string()))?;
+    spawn_handler(handler);
+    // Learn the tabs that already exist so the first action drives the tab an
+    // operator is watching instead of opening a second one. Best effort.
+    let _ = browser.fetch_targets().await;
+    Ok(LaunchedChrome {
+        browser,
+        temp_profile: None,
+    })
 }
 
 /// Owns a private session directory and removes it recursively on drop.
@@ -334,6 +400,22 @@ mod tests {
         drop(dir);
         assert!(!path.exists());
         std::fs::remove_dir(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_isolated_launch_leaves_no_profile_behind() {
+        let root = scratch_root("isolated-fail");
+        let cfg = LaunchConfig {
+            profile_dir: PathBuf::new(),
+            profile_directory: None,
+            extension_dir: None,
+            chrome_executable: Some(root.join("no-such-browser")),
+            headless: true,
+            port: 0,
+        };
+        assert!(launch_isolated(&cfg, Some(&root), None).await.is_err());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[cfg(unix)]
