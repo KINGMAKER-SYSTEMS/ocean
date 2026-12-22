@@ -93,10 +93,10 @@ release under `~/.local/libexec/ocean-daemon` with the installer lock held.
 On Linux it first stops the named unit, proves it inactive, and clears only its
 failure/start-limit counters; it never enables a disabled daemon service.
 If the new revision fails its health check, or its delete guard does not work,
-it restores the previous selection. Scheduled runs do not try a revision again
-after its delete guard failed; `ocean-update` run by hand does. If the shared
-helper is unavailable, the package install still finishes and reports that the
-daemon could not be restarted.
+it restores the previous selection. After its delete guard failed, scheduled
+runs try a revision again only once a day; `ocean-update` run by hand does so at
+once. If the shared helper is unavailable, the package install still finishes
+and reports that the daemon could not be restarted.
 
 ## Publishing a release (maintainers)
 

@@ -194,14 +194,22 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   mode and nothing may switch it off per turn. `delete_guard::install` sets one
   guard for the process and every `BashTool` reads it; with none installed, as
   in library tests, bash behaves as before. Rules:
-  - `delete_guard/rules.rs` is the pure decision: it reads metadata, changes
-    nothing, and never sees command text. Its table is documented in
-    `../../docs/OPERATIONS.md`, "Delete guard"; change both together.
+  - `delete_guard/rules.rs` is the pure decision: it reads metadata and the
+    system's list of mounted disks, changes nothing, and never sees command
+    text. Its table is documented in `../../docs/OPERATIONS.md`, "Delete
+    guard"; change both together.
   - `delete_guard/program.rs` runs inside a command. It must refuse when it is
-    unsure, and must never store command text.
+    unsure, and must never store command text. As root in another user's guard
+    folder, which `sudo` causes, it must not create a file there. Links to it
+    must work like the program, so find the guard folder through `own_program`.
+    It must not start the same wrapper again and again. On macOS rsync starts
+    `rsync --server` for a local destination, without naming the sources; it
+    counts as checked only below a command checked for the same destination.
   - `delete_guard/host.rs` owns the guard folder, the environment of each call,
     the record and the self-test. When the guard does not work, bash refuses
-    every command. Each new way to start a shell must apply `Launch`. The
+    every command. Each new way to start a shell must apply `Launch`. Commands
+    get the folder's fixed path, `delete-guard/bin`, because build tools save
+    it; only a second daemon with the same state folder uses its own. The
     generated shell file should change scripts as little as possible: it keeps
     existing functions, passes a failure on to the caller's ERR trap, stays out
     of `bash -x` traces, and leaves `find` and `rsync` to the search path.
@@ -209,7 +217,7 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
     daemon would turn into a second tool call for clients.
   - Tests that run a delete live in `crates/ocean-daemon/tests/delete_guard.rs`
     with a new temporary `HOME`. Ask `decide` about `/`, the parents of a home
-    folder and the real home; never name them in a command.
+    folder, the real home and mounted disks; never name them in a command.
   Validate with `cargo test --locked -p ocean-runtime --lib tools::` and
   `cargo test --locked -p ocean-daemon --test delete_guard`.
 - On Unix, `BashTool` owns a fresh process group and Halt/timeout must kill the complete ordinary descendant tree before dropping the direct child handle. Disarm group cleanup only after `child.wait()` completes; deliberately re-sessioned descendants and non-Unix tree termination are outside this contract.
@@ -272,6 +280,9 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   The exact offered set gates calls before the normal permission check.
   Each search returns up to eight matches and shares the schema budgets below.
   A search requires one more tool-use round before final synthesis.
+  When `query` is missing or blank, search the newest user message instead,
+  with the tools it names first; the result says so in `note` and never copies
+  the message. Only already permitted tools can match.
 - Exact `kimi`/`kimi-k3` turns use bounded dynamic tool discovery: expose only
   the synthetic permission-free `search_tools` globally and return at most eight
   deterministic matches per search. Durable search results persist names only;

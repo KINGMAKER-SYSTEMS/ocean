@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 PACKAGE = Path(__file__).resolve().parents[1] / "packaging/npm"
@@ -203,7 +204,7 @@ class PackageUpdater(unittest.TestCase):
             command = mocks / name
             command.write_text(f"#!{sys.executable}\n" + MOCK)
             command.chmod(0o755)
-        for name in ("awk", "bash", "cmp", "dirname", "grep", "id", "install", "ln",
+        for name in ("awk", "bash", "cmp", "dirname", "find", "grep", "id", "install", "ln",
                      "mkdir", "mktemp", "ps", "python3", "rm", "rmdir", "sleep", "sort"):
             (mocks / name).symlink_to(shutil.which(name))
         timeout = mocks / "timeout"
@@ -235,6 +236,15 @@ class PackageUpdater(unittest.TestCase):
         return [call[1:] for call in map(json.loads, (self.home / "calls").read_text().splitlines())
                 if call[0] == tool]
 
+    def start_in_an_ocean_shell(self):
+        """Put a delete guard first on the search path, and return the path without it."""
+        guard = self.home / "guard/bin"
+        guard.mkdir(parents=True)
+        (guard / "ocean-delete-guard").touch()
+        clean_path = self.env["PATH"]
+        self.env["PATH"] = f"{guard}:{clean_path}"
+        return clean_path
+
     def supervise(self):
         libexec = self.home / ".local/libexec/ocean-daemon"
         libexec.mkdir(parents=True)
@@ -250,6 +260,7 @@ class PackageUpdater(unittest.TestCase):
 
     def test_launchagent_install_replace_and_remove(self):
         self.running.write_text(NEW)
+        clean_path = self.start_in_an_ocean_shell()
         plist = self.home / "Library/LaunchAgents" / f"{UPDATE_LABEL}.plist"
         result = self.update()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -262,7 +273,7 @@ class PackageUpdater(unittest.TestCase):
             self.assertEqual(job["StartInterval"], 1800)
             self.assertIs(job["RunAtLoad"], True)
             self.assertEqual(job["ProgramArguments"], [str(self.script), "--auto"])
-            self.assertEqual(job["EnvironmentVariables"]["PATH"], self.env["PATH"])
+            self.assertEqual(job["EnvironmentVariables"]["PATH"], clean_path)
             self.assertEqual(list(plist.parent.iterdir()), [plist])
         domain = f"gui/{os.getuid()}"
         self.assertEqual([c for c in self.calls("launchctl") if c[0] == "bootstrap"],
@@ -279,6 +290,7 @@ class PackageUpdater(unittest.TestCase):
 
     def test_systemd_timer_install_replace_and_remove(self):
         self.running.write_text(NEW)
+        clean_path = self.start_in_an_ocean_shell()
         self.env["XDG_CONFIG_HOME"] = str(self.home / "xdg config")
         directory = self.home / "xdg config/systemd/user"
         timer = directory / "ocean-update.timer"
@@ -290,7 +302,7 @@ class PackageUpdater(unittest.TestCase):
             self.assertIn("OnCalendar=*-*-* *:00,30:00", timer.read_text())
             self.assertIn("WantedBy=timers.target", timer.read_text())
             self.assertIn(f'ExecStart=:"{self.script}" --auto', service.read_text())
-            self.assertIn(f'Environment="PATH={self.env["PATH"]}"', service.read_text())
+            self.assertIn(f'Environment="PATH={clean_path}"', service.read_text())
         self.assertEqual([call for call in self.calls("systemctl") if "is-active" not in call], [
             ["--user", "daemon-reload"], ["--user", "enable", "--now", "ocean-update.timer"],
         ] * 2)
@@ -448,6 +460,19 @@ class PackageUpdater(unittest.TestCase):
         result = self.update("--auto", latest="0.2.4", guard=["active"])
         self.assertEqual(result.returncode, 0)
         self.assertEqual(self.running.read_text(), newer)
+
+    def test_scheduled_runs_try_a_rejected_revision_again_after_a_day(self):
+        self.supervise()
+        # A busy computer can make a good guard look like a broken one.
+        self.assertEqual(self.update("--auto", manager="launchd", guard=["starting"]).returncode, 1)
+        mark = self.home / ".local/state/ocean/update-guard-rejected"
+        for hours, running in ((23, OLD), (25, NEW)):
+            with self.subTest(hours=hours):
+                made = time.time() - hours * 3600
+                os.utime(mark, (made, made))
+                result = self.update("--auto", guard=["active"])
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(self.running.read_text(), running)
 
     def test_starting_delete_guard_is_waited_for(self):
         current = self.supervise()

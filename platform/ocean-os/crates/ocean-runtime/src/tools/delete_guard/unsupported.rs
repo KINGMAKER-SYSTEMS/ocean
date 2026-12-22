@@ -46,6 +46,10 @@ impl Launch {
         match *self {}
     }
 
+    pub(in crate::tools) fn started(&self, _group: Option<u32>) {
+        match *self {}
+    }
+
     pub(in crate::tools) fn search_path(&self, _path: &str) -> String {
         match *self {}
     }
