@@ -148,6 +148,55 @@ class Look(unittest.TestCase):
         row = [x for x in h.pilot.journal.history(done["task_id"]) if x.get("kind") == "look"][0]
         self.assertTrue(row["cut"] and not row["error"], row)
 
+    def _two_eyes(self, main_delay, spare_url=None):
+        """The main eyes answer after `main_delay` seconds; backup eyes, on this server unless
+        `spare_url` says otherwise, answer at once."""
+        from pilot.model import ModelClient
+        self.sight_bodies = bodies = []
+
+        def rule(body, idx, srv):
+            if has_image(body):
+                bodies.append(body)
+                if body.get("model") == "screen-model":
+                    return {"delay": main_delay, "chunks": chunks('[{"label": "logo seen slowly", "bbox_2d": [10, 10, 110, 60]}]')}
+                return chunks('[{"label": "logo seen quickly", "bbox_2d": [12, 12, 112, 62]}]')
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            return chunks(['look "the company logo"', 'done "ok"'][min(n, 2) - 1])
+        self.h = h = Harness(rule)
+        h.fake("_fake.front", {"app": "Files"})
+        h.pilot.cfg.sight_family, h.pilot.cfg.look_closer, h.pilot.cfg.backup_after_s = "qwen", False, 0.3
+        h.pilot.sight = ModelClient(h.pilot.planner.url, "screen-model", None, 10.0, 15.0, 96)
+        h.pilot.backup_sight = ModelClient(spare_url or h.pilot.planner.url, "spare-model", None, 10.0, 15.0, 96)
+        t0 = time.monotonic()
+        done = h.wait_done(h.pilot.say(GOAL)["task_id"], timeout=20)
+        row = [x for x in h.pilot.journal.history(done["task_id"]) if x.get("kind") == "look"][0]
+        return h, done, row, time.monotonic() - t0
+
+    def test_a_look_the_main_eyes_are_slow_to_answer_is_answered_by_the_backup(self):
+        """On a busy shared server the planner's own looks took up to 42 s."""
+        h, done, row, took = self._two_eyes(4.0)
+        self.assertTrue(done["ok"], done)
+        self.assertEqual((row["model"], row["error"]), ("spare-model", None))
+        self.assertIn("logo seen quickly", self._planner_texts(h)[1])
+        self.assertNotIn("logo seen slowly", self._planner_texts(h)[1])
+        self.assertLess(took, 3.5)
+
+    def test_a_look_the_main_eyes_answer_in_time_never_reaches_the_backup(self):
+        h, done, row, took = self._two_eyes(0.0)
+        self.assertEqual(row["model"], "screen-model")
+        self.assertEqual([b.get("model") for b in self.sight_bodies], ["screen-model"])
+        self.assertIn("logo seen slowly", self._planner_texts(h)[1])
+
+    def test_backup_eyes_that_cannot_be_reached_leave_the_main_answer(self):
+        import socket
+        sk = socket.socket()
+        sk.bind(("127.0.0.1", 0))
+        port = sk.getsockname()[1]
+        sk.close()       # nothing listens there
+        h, done, row, took = self._two_eyes(1.0, "http://127.0.0.1:%d/v1" % port)
+        self.assertEqual((row["model"], row["error"]), ("screen-model", None))
+        self.assertIn("logo seen slowly", self._planner_texts(h)[1])
+
     def test_the_question_has_no_blank_to_copy(self):
         for words in (grounders.LOOK_FIND, ):
             self.assertNotIn("<", words)

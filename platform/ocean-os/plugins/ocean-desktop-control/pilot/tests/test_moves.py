@@ -372,6 +372,15 @@ class Stuck(unittest.TestCase):
         self.assertTrue(done["ok"], done)
         self.assertIn("cmd+c", [x["params"].get("combo") for x in h.input_log() if x["method"] == "key"])
 
+    def test_one_reply_that_asks_for_a_move_several_times_chose_it_once(self):
+        """Live: one reply pressing Previous to step back through the matches of a search on a page
+        was ended as "trying the same thing" partway through."""
+        h, r = self._editor(["key down ; key down ; key down ; key down ; key down ; key down", 'done "Read."'])
+        done = h.wait_done(r["task_id"], timeout=20)
+        self.assertTrue(done["ok"], done)
+        self.assertEqual([x["params"].get("combo") for x in h.input_log() if x["method"] == "key"].count("down"), 6)
+        self.assertNotIn("not getting you there", last_user_text(h.model.requests[1]["body"]))
+
     def test_the_same_step_alone_three_times_is(self):
         h, r = self._editor(["key cmd+left"])
         h.wait_event(lambda e: e.get("event") == "caption" and "I'm stuck: key cmd+left" in (e.get("text") or ""), timeout=20)

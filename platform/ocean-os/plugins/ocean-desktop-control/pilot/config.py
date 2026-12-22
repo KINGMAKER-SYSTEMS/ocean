@@ -97,6 +97,7 @@ class Config:
     capture_max_width: int = 1280
     earlier_steps: int = 36             # lines of this task's own earlier steps shown with every look (0: only the last six)
     look_max_width: int = 800
+    backup_after_s: float = 4.0         # with backup eyes: a look the main eyes have not begun to answer by then is asked of them too
     # Two captures go to the screen model when it is asked what a step changed. Measured on frames from a live
     # run (Qwen 3.5 9B, an M4): 800 px 5 s, 560 px 2.7 s, 448 px 2 s; at 448 it misread a word, at 560 it did not.
     look_closer: bool = True            # a small thing a look finds, or one looked for twice, is looked at again close up

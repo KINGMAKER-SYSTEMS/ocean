@@ -11,6 +11,7 @@ import collections
 import hashlib
 import json
 import os
+import queue
 import re
 import threading
 import time
@@ -337,6 +338,7 @@ class Pilot(object):
         self.planner = planner
         self.vision = vision
         self.sight = None    # type: Optional[ModelClient]  # points at things the element list cannot show
+        self.backup_sight = None    # type: Optional[ModelClient]  # answers a look when the main eyes are slow
         self.journal = journal or Journal(cfg.state_dir)
         self.session_id = uuid.uuid4().hex[:12]
         self._lock = threading.RLock()
@@ -2122,6 +2124,67 @@ class Pilot(object):
                           "have moved; look again before you click or drag by place." % (said if said[-1:] in ".!?" else said + "."))
         task.recent.append("(the picture changed: %s)" % one_line(said, 90))
 
+    def _sight_stream(self, messages: List[Dict[str, Any]], call: ModelCall, max_tokens: int,
+                      extra: Optional[Dict[str, Any]] = None) -> Tuple[str, str]:
+        """One request to the eyes, as (the model that answered, its text). With backup eyes, a request
+        the main eyes have not begun to answer within cfg.backup_after_s, or that they failed, is asked
+        of the backup as well, and the first whole answer is kept; the other request is closed. On a busy
+        shared server the planner's own looks took up to 42 s; a small model on this Mac answered the same
+        looks in 2 to 7 s, in the same place a little more than half the time. `call` is the handle a stop
+        cancels, and a stop ends both requests."""
+        spare_client = self.backup_sight
+        if spare_client is None:
+            for _ in self.sight.stream(messages, call, max_tokens, extra):
+                pass
+            return self.sight.model, call.text
+        done = queue.Queue()  # type: queue.Queue
+
+        def run(client: ModelClient, c: ModelCall) -> None:
+            try:
+                for _ in client.stream(messages, c, max_tokens, extra):
+                    pass
+                done.put((c, None))
+            except Exception as e:      # handed to the waiting thread
+                done.put((c, e))
+
+        threading.Thread(target=run, args=(self.sight, call), name="eyes", daemon=True).start()
+        try:
+            got = done.get(timeout=max(0.0, self.cfg.backup_after_s))
+        except queue.Empty:
+            got = done.get() if call.text else None     # already answering: theirs is the better answer
+        main_err = None  # type: Optional[Exception]
+        if got is not None:
+            if got[1] is None:
+                return self.sight.model, call.text
+            if call.cancelled or isinstance(got[1], ModelCancelled):
+                raise got[1]
+            main_err = got[1]
+        spare = ModelCall()
+        threading.Thread(target=run, args=(spare_client, spare), name="backup-eyes", daemon=True).start()
+        pending = 1 if got is not None else 2
+        spare_err = None  # type: Optional[Exception]
+        while pending:
+            try:
+                c, e = done.get(timeout=0.25)
+            except queue.Empty:
+                c, e = None, None
+            if call.cancelled:          # a stop: nothing of either is wanted
+                spare.cancel()
+                raise ModelCancelled("cancelled")
+            if c is None:
+                continue
+            pending -= 1
+            if c is spare and e is None and not spare.text.strip():
+                e = ModelError("the backup eyes gave an empty answer")
+            if e is None:
+                (spare if c is call else call).cancel()
+                return (self.sight.model, call.text) if c is call else (spare_client.model, spare.text)
+            if c is call:
+                main_err = e
+            else:
+                spare_err = e
+        raise main_err or spare_err or ModelError("no answer")
+
     def _look(self, task: Task, cur: Observation, raw: Dict[str, Any], epoch_box: List[int]) -> Optional[str]:
         """`look`, `look "a thing"`, `look "a question?"`: what the front window's picture,
         page or canvas shows, from the local screen model, as a note for the planner's next
@@ -2143,6 +2206,7 @@ class Pilot(object):
         prev = None
         boxes, answer, err, frame, digest, cached = [], "", None, None, "", None
         shown = cut = False
+        eyes = self.sight.model if self.sight is not None else ""     # the model that answered this look
         inner, closer_ms = None, None   # what a close-up of the one thing found shows inside it, as screen points
         try:
             b64, frame, digest = self._window_shot(cur)
@@ -2161,17 +2225,18 @@ class Pilot(object):
                         return "abandon"
                     prev, self._call = self._call, call
                 self._caption("Looking at the picture.", "status", 6000)
+                said = ""
                 try:
-                    for _ in self.sight.stream(grounders.look_messages(kind, q, b64), call,
-                                               {"ask": 160, "find": 1100}.get(kind, 500), {"reasoning_effort": "none"}):
-                        pass
+                    eyes, said = self._sight_stream(grounders.look_messages(kind, q, b64), call,
+                                                    {"ask": 160, "find": 1100}.get(kind, 500), {"reasoning_effort": "none"})
                 except ModelTimeout:
                     # On a busy machine a list of 13 pictures ran out of time twice, everything it had
                     # named was thrown away, and the planner went on by guessing: keep what is there.
-                    cut = kind != "ask" and bool(grounders.parse_boxes(call.text or ""))
+                    said = call.text or ""
+                    cut = kind != "ask" and bool(grounders.parse_boxes(said))
                     if not cut:
                         raise
-                text = grounders.strip_thinking(call.text or "")
+                text = grounders.strip_thinking(said or "")
                 if kind == "ask":
                     answer = one_line(text, 400)
                 else:
@@ -2197,12 +2262,12 @@ class Pilot(object):
                                 call = ModelCall()
                                 self._call = call
                             self._caption("Looking closer.", "status", 6000)
-                            for _ in self.sight.stream(grounders.look_messages("close", boxes[0][0] or q, cap["b64"]),
-                                                       call, 400, {"reasoning_effort": "none"}):
-                                pass
+                            _, close_said = self._sight_stream(
+                                grounders.look_messages("close", boxes[0][0] or q, cap["b64"]), call, 400,
+                                {"reasoning_effort": "none"})
                             cf = Frame.from_capture(cap)
                             inner = []
-                            for label, x1, y1, x2, y2 in grounders.parse_boxes(grounders.strip_thinking(call.text or ""), 8):
+                            for label, x1, y1, x2, y2 in grounders.parse_boxes(grounders.strip_thinking(close_said or ""), 8):
                                 if (x2 - x1) * (y2 - y1) >= 850000:
                                     continue      # the thing itself, not something inside it
                                 inner.append((label,) + cf.to_screen(x1, y1) + cf.to_screen(x2, y2))
@@ -2230,7 +2295,7 @@ class Pilot(object):
         for label, sx1, sy1, sx2, sy2 in (inner or []):
             inside.append((one_line(label, 60).replace(";", ",") or "(no name)",) + to_norm.to_norm(sx1, sy1)
                           + to_norm.to_norm(sx2, sy2))
-        row = {"mode": kind, "query": q, "ms": ms, "model": self.sight.model, "error": err,
+        row = {"mode": kind, "query": q, "ms": ms, "model": eyes, "error": err,
                "things": [list(p) for p in places], "answer": answer or None, "image": digest,
                "cached": cached is not None}
         if cut:
@@ -3164,8 +3229,12 @@ class Pilot(object):
                 self.journal.write(task.id, "by_hand", {"action": desc})
         # The same move over and over is a loop even when the screen keeps
         # changing (scrolling a list for something that is not there).
-        task.keys.append(key)
-        again = task.keys[-6:].count(key)
+        # One reply that asks for a move several times (Previous, Previous, Previous through the
+        # matches of a search) chose it once. Live, such a reply was ended as stuck partway through.
+        again = 0
+        if not (batch > 0 and task.keys and task.keys[-1] == key):
+            task.keys.append(key)
+            again = task.keys[-6:].count(key)
         if again >= 5:
             self._ask(task, "I keep trying the same thing (%s) without getting anywhere. "
                             "What should I do?" % desc)
