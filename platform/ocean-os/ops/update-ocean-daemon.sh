@@ -38,6 +38,7 @@ SOURCE_URL="${OCEAN_UPDATE_ORIGIN:-https://github.com/KINGMAKER-SYSTEMS/ocean.gi
 BIND="${OCEAN_UPDATE_BIND:-127.0.0.1:4780}"
 IDLE_MAX_WAIT="${OCEAN_UPDATE_IDLE_MAX_WAIT:-900}"    # seconds to wait for idle: the floor drains a host 15 min at most
 HEALTH_TIMEOUT="${OCEAN_UPDATE_HEALTH_TIMEOUT:-60}"    # seconds to come up healthy
+GUARD_TIMEOUT="${OCEAN_UPDATE_GUARD_TIMEOUT:-150}"     # longer than the delete guard's own self-test limit
 UNLOAD_TIMEOUT="${OCEAN_UPDATE_UNLOAD_TIMEOUT:-60}"    # allow graceful daemon drain
 BOOTSTRAP_TIMEOUT="${OCEAN_UPDATE_BOOTSTRAP_TIMEOUT:-10}"
 KEEP="${OCEAN_UPDATE_KEEP:-4}"                        # artifacts retained per install
@@ -468,6 +469,8 @@ if ! restart_selected "$DEST_BIN"; then
   FAILURE="restart-failed"
 elif ! wait_healthy "$TARGET_REV" "$HEALTH_TIMEOUT"; then
   FAILURE="health-check-failed"
+elif [[ "$TARGET" != "$PREVIOUS" ]] && ! wait_guard "$GUARD_TIMEOUT"; then
+  FAILURE="delete-guard-not-working"
 fi
 if [[ -n "$FAILURE" ]]; then
   log "ERROR: $TARGET_REV $FAILURE, rolling back"

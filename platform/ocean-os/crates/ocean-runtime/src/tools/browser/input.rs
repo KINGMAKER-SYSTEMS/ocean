@@ -108,7 +108,8 @@ impl AgentTool for BrowserKeyTool {
         "browser_key"
     }
     fn description(&self) -> &str {
-        "Press a key, e.g. 'Enter', 'Tab', 'Backspace', 'ArrowDown'."
+        "Press a key or combo: 'Enter', 'Tab', 'Escape', 'ArrowDown', 'Ctrl+A', 'Cmd+Shift+T'. \
+         Names are not case-sensitive. To type text use browser_type."
     }
     fn parameters(&self) -> Value {
         json!({ "type": "object", "properties": { "key": { "type": "string" } }, "required": ["key"] })

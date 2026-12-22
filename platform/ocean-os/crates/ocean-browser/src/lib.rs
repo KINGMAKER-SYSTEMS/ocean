@@ -2,13 +2,14 @@
 //!
 //! **Quarantine:** this crate is the legacy Chromium backend and is scheduled
 //! for replacement by the OceanWebKit browser host. Apart from the pure page
-//! scripts and checks in [`perception`], it compiles to an inert stub unless the default-off `legacy-chromium` feature is enabled (via
+//! scripts and checks in [`perception`] and the key names in [`keys`], it compiles to an inert stub unless the default-off `legacy-chromium` feature is enabled (via
 //! `ocean-daemon --features legacy-chromium`); without it, no chromiumoxide
 //! enters the build graph.
 
 #[cfg(feature = "legacy-chromium")]
 pub mod downloads;
 pub mod error;
+pub mod keys;
 #[cfg(feature = "legacy-chromium")]
 pub mod launch;
 #[cfg(feature = "legacy-chromium")]
@@ -35,6 +36,10 @@ pub type Result<T> = std::result::Result<T, BrowserError>;
 #[cfg(feature = "legacy-chromium")]
 use std::sync::Arc;
 
+#[cfg(feature = "legacy-chromium")]
+use chromiumoxide::cdp::browser_protocol::input::{
+    DispatchKeyEventParams as KeyEvent, DispatchKeyEventType as KeyEventType,
+};
 #[cfg(feature = "legacy-chromium")]
 use chromiumoxide::page::Page;
 #[cfg(feature = "legacy-chromium")]
@@ -314,15 +319,18 @@ impl BrowserHandle {
     pub async fn type_text(&self, text: &str) -> Result<()> {
         let page = self.active_page().await?;
         for ch in text.split("").filter(|s| !s.is_empty()) {
-            dispatch_key(&page, ch).await?;
+            dispatch_char(&page, ch).await?;
         }
         Ok(())
     }
 
-    /// Press a single key, e.g. "Enter", "Tab", "Backspace".
+    /// Press a key or a combo, e.g. "Enter" or "Ctrl+A" (see [`keys`]). An
+    /// unknown name is an error; nothing is typed into the page.
     pub async fn press_key(&self, key: &str) -> Result<()> {
+        let chord = keys::parse_key(key).map_err(BrowserError::InvalidKey)?;
+        let events = chord_events(&chord)?;
         let page = self.active_page().await?;
-        dispatch_key(&page, key).await
+        send_keys(&page, events).await
     }
 
     /// Scroll the page by a delta via window.scrollBy.
@@ -432,19 +440,80 @@ impl BrowserHandle {
     }
 }
 
-/// Dispatch a single key as a keyDown/keyUp pair via raw CDP. Mirrors
-/// chromiumoxide's internal `press_key` (which isn't exposed on the public
-/// `Page`). Looks up the US-layout key definition; for printable single chars
-/// the `text` field drives the inserted character.
+/// CDP's bit for each modifier, in the order they are pressed.
 #[cfg(feature = "legacy-chromium")]
-async fn dispatch_key(page: &Page, key: &str) -> Result<()> {
-    use chromiumoxide::cdp::browser_protocol::input::{
-        DispatchKeyEventParams, DispatchKeyEventType,
-    };
-    use chromiumoxide::keys::get_key_definition;
+const MODIFIERS: [(&str, i64); 4] = [("Control", 2), ("Alt", 1), ("Shift", 8), ("Meta", 4)];
 
-    let def = match get_key_definition(key) {
-        Some(def) => def,
+/// The keyDown/keyUp pair for one key. Mirrors chromiumoxide's internal
+/// `press_key` (which isn't exposed on the public `Page`): for printable single
+/// chars the `text` field drives the inserted character. With a modifier other
+/// than Shift held, no text goes along, so `Ctrl+A` never types an "a".
+#[cfg(feature = "legacy-chromium")]
+fn key_pair(
+    def: &chromiumoxide::keys::KeyDefinition,
+    modifiers: i64,
+    command: Option<&str>,
+) -> Result<[KeyEvent; 2]> {
+    let mut cmd = KeyEvent::builder()
+        .key(def.key)
+        .code(def.code)
+        .windows_virtual_key_code(def.key_code)
+        .native_virtual_key_code(def.key_code);
+    if modifiers != 0 {
+        cmd = cmd.modifiers(modifiers);
+    }
+    let text = def.text.or((def.key.len() == 1).then_some(def.key));
+    let down_type = match text {
+        Some(text) if modifiers & !8 == 0 => {
+            cmd = cmd.text(text);
+            KeyEventType::KeyDown
+        }
+        _ => KeyEventType::RawKeyDown,
+    };
+    let mut down = cmd.clone().r#type(down_type);
+    if let Some(command) = command {
+        down = down.command(command);
+    }
+    Ok([
+        down.build().map_err(BrowserError::Cdp)?,
+        cmd.r#type(KeyEventType::KeyUp)
+            .build()
+            .map_err(BrowserError::Cdp)?,
+    ])
+}
+
+/// Every event for a key press: modifiers down, the key, modifiers up in
+/// reverse order.
+#[cfg(feature = "legacy-chromium")]
+fn chord_events(chord: &keys::KeyChord) -> Result<Vec<KeyEvent>> {
+    // A key the parser knows but the table does not is an error, never text.
+    let find = |key: &str| {
+        chromiumoxide::keys::get_key_definition(key)
+            .ok_or_else(|| BrowserError::InvalidKey(format!("the browser has no key {key:?}")))
+    };
+    let held = [chord.ctrl, chord.alt, chord.shift, chord.meta];
+    let (mut downs, mut ups, mut mask) = (Vec::new(), Vec::new(), 0);
+    for ((name, bit), _) in MODIFIERS.iter().zip(held).filter(|(_, held)| *held) {
+        let [_, up] = key_pair(find(name)?, mask, None)?;
+        mask |= bit;
+        let [down, _] = key_pair(find(name)?, mask, None)?;
+        downs.push(down);
+        ups.insert(0, up);
+    }
+    downs.extend(key_pair(
+        find(&chord.key)?,
+        mask,
+        keys::edit_command(chord),
+    )?);
+    downs.extend(ups);
+    Ok(downs)
+}
+
+/// Type one character. This is the only path that may insert raw text.
+#[cfg(feature = "legacy-chromium")]
+async fn dispatch_char(page: &Page, key: &str) -> Result<()> {
+    let events = match chromiumoxide::keys::get_key_definition(key) {
+        Some(def) => key_pair(def, 0, None)?,
         None => {
             // No US-layout key definition — an accented char (café), a smart
             // quote / em-dash, emoji, or a non-Latin script. Don't fail the whole
@@ -452,57 +521,96 @@ async fn dispatch_key(page: &Page, key: &str) -> Result<()> {
             // keyDown carrying `text` inserts that character regardless of
             // keyboard layout (what an IME or paste does), where a layout lookup
             // can't. Without this, one accented char in a name aborts the typing.
-            let down = DispatchKeyEventParams::builder()
-                .r#type(DispatchKeyEventType::KeyDown)
-                .text(key)
-                .build()
-                .map_err(BrowserError::Cdp)?;
-            let up = DispatchKeyEventParams::builder()
-                .r#type(DispatchKeyEventType::KeyUp)
-                .text(key)
-                .build()
-                .map_err(BrowserError::Cdp)?;
-            page.execute(down)
-                .await
-                .map_err(|e| BrowserError::Cdp(e.to_string()))?;
-            page.execute(up)
-                .await
-                .map_err(|e| BrowserError::Cdp(e.to_string()))?;
-            return Ok(());
+            let event = |kind| {
+                let event = KeyEvent::builder().r#type(kind).text(key).build();
+                event.map_err(BrowserError::Cdp)
+            };
+            [event(KeyEventType::KeyDown)?, event(KeyEventType::KeyUp)?]
         }
     };
+    send_keys(page, events).await
+}
 
-    let mut cmd = DispatchKeyEventParams::builder();
-    let down_type = if let Some(txt) = def.text {
-        cmd = cmd.text(txt);
-        DispatchKeyEventType::KeyDown
-    } else if def.key.len() == 1 {
-        cmd = cmd.text(def.key);
-        DispatchKeyEventType::KeyDown
-    } else {
-        DispatchKeyEventType::RawKeyDown
-    };
+/// Send key events in order. After a failure nothing more is pressed, but keys
+/// already down are still let go.
+#[cfg(feature = "legacy-chromium")]
+async fn send_keys(page: &Page, events: impl IntoIterator<Item = KeyEvent>) -> Result<()> {
+    let mut result = Ok(());
+    for event in events {
+        if result.is_err() && event.r#type != KeyEventType::KeyUp {
+            continue;
+        }
+        if let Err(error) = page.execute(event).await {
+            result = result.and(Err(BrowserError::Cdp(error.to_string())));
+        }
+    }
+    result
+}
 
-    cmd = cmd
-        .key(def.key)
-        .code(def.code)
-        .windows_virtual_key_code(def.key_code)
-        .native_virtual_key_code(def.key_code);
+#[cfg(all(test, feature = "legacy-chromium"))]
+mod key_tests {
+    use super::*;
 
-    let down = cmd
-        .clone()
-        .r#type(down_type)
-        .build()
-        .map_err(BrowserError::Cdp)?;
-    let up = cmd
-        .r#type(DispatchKeyEventType::KeyUp)
-        .build()
-        .map_err(BrowserError::Cdp)?;
-    page.execute(down)
-        .await
-        .map_err(|e| BrowserError::Cdp(e.to_string()))?;
-    page.execute(up)
-        .await
-        .map_err(|e| BrowserError::Cdp(e.to_string()))?;
-    Ok(())
+    /// Each event as `type key modifiers text command`.
+    fn events(input: &str) -> Vec<String> {
+        let chord = keys::parse_key(input).unwrap();
+        let events = chord_events(&chord).unwrap();
+        let line = |event: KeyEvent| {
+            format!(
+                "{} {} {} {:?} {}",
+                event.r#type.as_ref(),
+                event.key.unwrap(),
+                event.modifiers.unwrap_or_default(),
+                event.text.unwrap_or_default(),
+                event.commands.unwrap_or_default().join(",")
+            )
+        };
+        events.into_iter().map(line).collect()
+    }
+
+    #[test]
+    fn a_plain_key_is_one_press() {
+        assert_eq!(
+            events("enter"),
+            ["keyDown Enter 0 \"\\r\" ", "keyUp Enter 0 \"\\r\" "]
+        );
+        assert_eq!(events("a"), ["keyDown a 0 \"a\" ", "keyUp a 0 \"a\" "]);
+    }
+
+    #[test]
+    fn a_shortcut_holds_its_modifiers_and_types_nothing() {
+        assert_eq!(
+            events("Ctrl+A"),
+            [
+                "rawKeyDown Control 2 \"\" ",
+                "rawKeyDown a 2 \"\" selectAll",
+                "keyUp a 2 \"\" ",
+                "keyUp Control 0 \"\" ",
+            ]
+        );
+        assert_eq!(
+            events("Cmd+Shift+T"),
+            [
+                "rawKeyDown Shift 8 \"\" ",
+                "rawKeyDown Meta 12 \"\" ",
+                "rawKeyDown T 12 \"\" ",
+                "keyUp T 12 \"\" ",
+                "keyUp Meta 8 \"\" ",
+                "keyUp Shift 0 \"\" ",
+            ]
+        );
+        // Shift alone still types.
+        assert_eq!(events("Shift+a")[1], "keyDown A 8 \"A\" ");
+    }
+
+    #[test]
+    fn the_browser_knows_every_key_the_parser_does() {
+        for key in keys::names().chain((' '..='~').map(String::from)) {
+            let chord = keys::KeyChord {
+                key,
+                ..Default::default()
+            };
+            chord_events(&chord).unwrap();
+        }
+    }
 }

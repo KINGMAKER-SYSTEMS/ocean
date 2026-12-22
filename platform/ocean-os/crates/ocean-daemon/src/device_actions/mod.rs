@@ -5,5 +5,5 @@ mod execution;
 mod registry;
 mod ssh;
 
-pub(super) use execution::admitted_device_tool;
+pub(super) use execution::{admitted_device_tool, state_dir};
 pub(super) use registry::{split_grant, DeviceRegistry};

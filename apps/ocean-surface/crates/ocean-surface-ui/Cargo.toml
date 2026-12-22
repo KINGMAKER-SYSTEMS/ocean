@@ -96,6 +96,7 @@ web-sys = { version = "0.3", features = [
   # Realtime voice chat (voice phases 2/3): WebRTC peer connection to
   # OpenAI's Realtime API + data-channel tool calls (voice/realtime.rs).
   "RtcPeerConnection",
+  "RtcPeerConnectionState",
   "RtcSessionDescription",
   "RtcSessionDescriptionInit",
   "RtcSdpType",

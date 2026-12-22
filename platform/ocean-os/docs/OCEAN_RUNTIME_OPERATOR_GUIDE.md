@@ -67,6 +67,8 @@ starts. In the TUI, run `/permissions` and choose:
 - **Automatically approve** (`automatic`, the default) — run safe/read-only
   tools and pause for tools the runtime classifies as mutating or side-effecting.
 - **Skip all approvals** (`skip_all`) — never pause, even for unsafe actions.
+  The [delete guard](OPERATIONS.md#delete-guard) still refuses to delete
+  protected folders, in every mode.
 
 A mode is captured when a turn starts. If the TUI is already waiting on a
 permission and the daemon confirms `skip_all`, the TUI authorizes only the
@@ -674,6 +676,24 @@ local-only or enable a local-provider fallback chain.
 See [Ops: Local Whisper transcription server](../ops/README.md#local-whisper-transcription-server-macos)
 for prerequisites, model selection, idempotent re-runs, logs, offline verification,
 and uninstall/purge commands.
+
+### Local reply voice
+
+Ocean can read replies aloud with a speech server you run, instead of xAI. Any
+server that answers the OpenAI-style `POST /v1/audio/speech` works, such as
+Kokoro-FastAPI, speaches or a Piper wrapper. Add this to `ocean.toml` and restart
+the daemon:
+
+```toml
+[voice.tts]
+local_url = "http://127.0.0.1:8880"
+local_voice = "af_heart"   # optional; default "alloy"
+local_model = "kokoro"     # optional; default "tts-1"
+```
+
+If that server is down, the reply is sent to xAI instead. To keep reply text on
+your own machines, add `providers = ["local"]`. `GET /health` shows the order under
+`tts`. Phone calls still speak through xAI.
 
 ## HTTP API quick reference
 
