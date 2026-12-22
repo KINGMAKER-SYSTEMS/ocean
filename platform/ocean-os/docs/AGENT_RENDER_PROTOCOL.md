@@ -310,6 +310,22 @@ A copy-able code block. Display only.
 Emits `confirm_response` with `{ "confirmed": true|false }`. Pair with `component_wait`
 for a yes/no before a destructive action.
 
+#### `choice`
+
+```json
+{ "id": "ch1", "kind": "choice",
+  "props": { "question": "Which deploy target?",
+             "options": [ { "id": "staging", "label": "Staging", "description": "safe" },
+                          { "id": "prod", "label": "Production" } ],
+             "multi": false, "allow_other": true } }
+```
+
+A multiple-choice question. `options` holds 1–20 entries with unique non-empty
+`id`s and `label`s; `component_render` rejects malformed props. `multi` lets
+several options be picked; `allow_other` adds a free-text answer. Emits
+`choice_response` with `{ "selected": ["<option id>", ...], "other"?: "..." }`. Pair
+with `component_wait` instead of listing numbered options in prose.
+
 #### `map`
 
 ```json
@@ -380,6 +396,7 @@ tool: component_render
     kind: string     # kanban | form | table | progress | markdown | dashboard
                      # | chart | interactive_plot | timeline | stat | file_tree
                      # | diff | code | callout | gallery | confirm | map | video
+                     # | deck | choice
     props: object    # component-specific props (see "Built-in component kinds")
     replace: bool    # default false (true overwrites a component with the same id)
 
@@ -419,7 +436,7 @@ The result includes the interaction event. This lets the agent do:
 
 - Projects supported render/unmount events into bounded terminal cells and maintains shell-owned component state.
 - The current session component tray derives todo projections from correlated tool events and is separate from the file tree.
-- Posting `/v1/component/event` from TUI interactions remains a future phase. The current TUI does not enter a general component-interaction mode.
+- `confirm` and `choice` cards are answered from the keyboard and posted to `/v1/component/event`; a card settles only once the daemon accepts the answer. Other kinds are display-only in the TUI.
 
 ### CLI
 

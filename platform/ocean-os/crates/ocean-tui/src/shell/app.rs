@@ -4754,39 +4754,41 @@ impl App {
                     }
                 });
             }
-            Action::ComponentConfirm {
+            Action::ComponentAnswer {
                 component_id,
-                confirmed,
+                answer,
             } => {
                 let component_id = component_id.clone();
-                let confirmed = *confirmed;
+                let answer = answer.clone();
                 if let Some(session_id) = self.session_id {
                     let client = self.client.clone();
                     let tx = self.actions_tx.clone();
                     tokio::spawn(async move {
                         let result = client
-                            .post_confirm_event(session_id, &component_id, confirmed)
+                            .post_component_answer(session_id, &component_id, &answer)
                             .await;
-                        let _ = tx.send(Action::ComponentConfirmResult {
+                        let _ = tx.send(Action::ComponentAnswerResult {
                             component_id,
-                            confirmed,
+                            answer,
                             result,
                         });
                     });
                 } else {
                     let err = "no bound session";
-                    self.set_notice(errfmt::humanize(&format!("confirm: {err}")));
-                    let _ = self.actions_tx.send(Action::ComponentConfirmResult {
+                    self.set_notice(errfmt::humanize(&format!("{}: {err}", answer.kind())));
+                    let _ = self.actions_tx.send(Action::ComponentAnswerResult {
                         component_id,
-                        confirmed,
+                        answer,
                         result: Err(err.to_string()),
                     });
                 }
             }
-            Action::ComponentConfirmResult {
-                result: Err(err), ..
+            Action::ComponentAnswerResult {
+                answer,
+                result: Err(err),
+                ..
             } => {
-                self.set_notice(errfmt::humanize(&format!("confirm: {err}")));
+                self.set_notice(errfmt::humanize(&format!("{}: {err}", answer.kind())));
             }
             _ => {}
         }
@@ -9481,6 +9483,7 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shell::action::ComponentAnswer;
     use tokio::sync::mpsc::error::TryRecvError;
 
     #[test]
@@ -16286,7 +16289,7 @@ mod tests {
     async fn recv_confirm(app: &mut App) -> Action {
         tokio::time::timeout(Duration::from_secs(2), app.actions_rx.recv())
             .await
-            .expect("timed out waiting for ComponentConfirmResult")
+            .expect("timed out waiting for ComponentAnswerResult")
             .expect("actions channel open")
     }
 
@@ -16316,33 +16319,33 @@ mod tests {
         let mut app = offline_app();
         app.session_id = Some(session_id);
         app.client = DaemonClient::new(&format!("http://{address}")).expect("client");
-        app.dispatch(Action::ComponentConfirm {
+        app.dispatch(Action::ComponentAnswer {
             component_id: component_id.clone(),
-            confirmed,
+            answer: ComponentAnswer::Confirm(confirmed),
         });
 
         let (request_line, body) = server.await.expect("confirm server finished");
         assert_eq!(request_line, "POST /v1/component/event HTTP/1.1");
         assert_eq!(
             body,
-            crate::shell::client::confirm_component_event_body(
+            crate::shell::client::component_answer_event_body(
                 session_id,
                 &component_id,
-                confirmed
+                &ComponentAnswer::Confirm(confirmed)
             )
         );
 
         match recv_confirm(&mut app).await {
-            Action::ComponentConfirmResult {
+            Action::ComponentAnswerResult {
                 component_id: id,
-                confirmed: got,
+                answer,
                 result,
             } => {
                 assert_eq!(id, component_id);
-                assert_eq!(got, confirmed);
+                assert_eq!(answer, ComponentAnswer::Confirm(confirmed));
                 assert_eq!(result, Ok(()));
             }
-            other => panic!("expected ComponentConfirmResult, got {other:?}"),
+            other => panic!("expected ComponentAnswerResult, got {other:?}"),
         }
     }
 
@@ -16369,20 +16372,20 @@ mod tests {
         let mut app = offline_app();
         app.session_id = Some(session_id);
         app.client = DaemonClient::new(&format!("http://{address}")).expect("client");
-        app.dispatch(Action::ComponentConfirm {
+        app.dispatch(Action::ComponentAnswer {
             component_id: "cmp-confirm-500".into(),
-            confirmed: false,
+            answer: ComponentAnswer::Confirm(false),
         });
         server.await.expect("confirm error server finished");
 
         let action = recv_confirm(&mut app).await;
         match &action {
-            Action::ComponentConfirmResult {
+            Action::ComponentAnswerResult {
                 result: Err(err), ..
             } => {
                 assert!(err.contains("500"), "{err}");
             }
-            other => panic!("expected Err ComponentConfirmResult, got {other:?}"),
+            other => panic!("expected Err ComponentAnswerResult, got {other:?}"),
         }
         app.dispatch(action);
         assert!(
@@ -16439,7 +16442,7 @@ mod tests {
             ))
             .expect("Y answers the confirm");
         assert!(
-            matches!(&action, Action::ComponentConfirm { component_id: id, confirmed: true } if *id == component_id),
+            matches!(&action, Action::ComponentAnswer { component_id: id, answer: ComponentAnswer::Confirm(true) } if *id == component_id),
             "{action:?}"
         );
         app.dispatch(action);
@@ -16448,14 +16451,18 @@ mod tests {
         assert_eq!(request_line, "POST /v1/component/event HTTP/1.1");
         assert_eq!(
             body,
-            crate::shell::client::confirm_component_event_body(session_id, &component_id, true)
+            crate::shell::client::component_answer_event_body(
+                session_id,
+                &component_id,
+                &ComponentAnswer::Confirm(true)
+            )
         );
 
         let result = recv_confirm(&mut app).await;
         assert!(
             matches!(
                 &result,
-                Action::ComponentConfirmResult { result: Ok(()), .. }
+                Action::ComponentAnswerResult { result: Ok(()), .. }
             ),
             "{result:?}"
         );
@@ -16469,18 +16476,91 @@ mod tests {
             crossterm::event::KeyModifiers::NONE,
         ));
         assert!(
-            !matches!(next, Some(Action::ComponentConfirm { .. })),
+            !matches!(next, Some(Action::ComponentAnswer { .. })),
             "{next:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn choice_digit_posts_selected_ids_and_settles_card() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind choice server");
+        let address = listener.local_addr().expect("choice server address");
+        let session_id = AgentSessionId(uuid::Uuid::from_u128(0x1702));
+        let component_id = "cmp-choice".to_string();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept choice");
+            let captured = read_json_request(&mut socket).await;
+            socket
+                .write_all(http_json("200 OK", r#"{"status":"delivered"}"#).as_bytes())
+                .await
+                .expect("write 200");
+            captured
+        });
+
+        let mut app = offline_app();
+        app.session_id = Some(session_id);
+        app.client = DaemonClient::new(&format!("http://{address}")).expect("client");
+        app.dispatch(Action::AgentEvent(Box::new(
+            AgentTurnEvent::ComponentRender {
+                session_id,
+                component_id: component_id.clone(),
+                kind: "choice".into(),
+                props: serde_json::json!({
+                    "question": "Deploy where?",
+                    "options": [
+                        { "id": "staging", "label": "Staging" },
+                        { "id": "prod", "label": "Production" }
+                    ]
+                }),
+                replace: true,
+            },
+        )));
+
+        let action = app
+            .chat
+            .handle_key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('2'),
+                crossterm::event::KeyModifiers::NONE,
+            ))
+            .expect("2 answers the choice");
+        app.dispatch(action);
+
+        let (request_line, body) = server.await.expect("choice server finished");
+        assert_eq!(request_line, "POST /v1/component/event HTTP/1.1");
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "session_id": session_id.to_string(),
+                "component_id": component_id,
+                "event": { "type": "choice_response", "payload": { "selected": ["prod"] } }
+            })
+        );
+
+        let result = recv_confirm(&mut app).await;
+        assert!(
+            matches!(
+                &result,
+                Action::ComponentAnswerResult { result: Ok(()), .. }
+            ),
+            "{result:?}"
+        );
+        app.dispatch(result);
+        let screen = render_app_to_string(&mut app, 120, 40);
+        assert!(screen.contains("→ Production"), "{screen}");
     }
 
     #[tokio::test]
     async fn confirm_dispatch_without_session_reports_no_bound_session() {
         let mut app = offline_app();
         assert!(app.session_id.is_none());
-        app.dispatch(Action::ComponentConfirm {
+        app.dispatch(Action::ComponentAnswer {
             component_id: "cmp-unbound".into(),
-            confirmed: true,
+            answer: ComponentAnswer::Confirm(true),
         });
         assert!(
             app.status.contains("confirm: no bound session"),
@@ -16488,7 +16568,7 @@ mod tests {
             app.status
         );
         match app.actions_rx.try_recv() {
-            Ok(Action::ComponentConfirmResult {
+            Ok(Action::ComponentAnswerResult {
                 result: Err(err), ..
             }) => {
                 assert!(err.contains("no bound session"), "{err}");

@@ -623,8 +623,8 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 - Confirm cards answer through the daemon. Unmodified `Y`/`N` (Shift allowed;
   Ctrl stays on the permission/yank path, Alt is not an answer) marks the
   newest unresolved confirm, inline or pinned, in flight and emits
-  `Action::ComponentConfirm`; App posts `/v1/component/event`. The card settles
-  as Confirmed or Declined only on `ComponentConfirmResult` `Ok` for the same
+  `Action::ComponentAnswer`; App posts `/v1/component/event`. The card settles
+  as Confirmed or Declined only on `ComponentAnswerResult` `Ok` for the same
   mount (a re-rendered confirm gets a new mount sequence). A duplicate `Y`/`N`
   during the POST is ignored. A failed post or no bound session surfaces
   `confirm: …` and leaves the card answerable. With an idle, empty composer
@@ -633,6 +633,15 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   choice through the same in-flight path; the focused button renders reversed
   inline and pinned. Once answered or while in flight these keys keep their
   normal meaning. Verify: `cargo test --locked -p ocean-tui confirm_`.
+- Choice cards share that answer path (mount sequence, in-flight dedupe,
+  settle on `Ok`). When the newest unresolved answerable card is a `choice`
+  not in flight and the composer is empty (no dictation), `1`-`9` pick (toggle
+  when `multi`), `↑`/`↓` move the highlight, Space toggles when `multi`, `o`
+  moves to the free-text row when `allow_other`, and `Enter` submits. On that
+  row the composer holds the free text and `Enter` sends it; a failed post
+  restores it to an empty composer. The event is `choice_response`
+  `{ selected: [ids], other? }`; a settled card collapses to `→ <label>`.
+  Verify: `cargo test --locked -p ocean-tui choice_`.
 
 - Normal launch (2026-07-13, owner-directed) opens a centered OCEAN chooser
   over a clean chat-only workspace: `+ new in <cwd>`, `resume session`, blank

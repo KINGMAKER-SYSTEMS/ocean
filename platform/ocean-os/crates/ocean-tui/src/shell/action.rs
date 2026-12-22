@@ -17,6 +17,45 @@ pub enum Nav {
     Terminal,
 }
 
+/// An operator answer to an answerable component card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ComponentAnswer {
+    /// `confirm`: `true` confirms, `false` declines.
+    Confirm(bool),
+    /// `choice`: picked option ids, plus free text when `allow_other`.
+    Choice {
+        selected: Vec<String>,
+        other: Option<String>,
+    },
+}
+
+impl ComponentAnswer {
+    /// The component kind this answer settles.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Confirm(_) => "confirm",
+            Self::Choice { .. } => "choice",
+        }
+    }
+
+    /// The `event` object posted to `/v1/component/event`.
+    pub fn event(&self) -> serde_json::Value {
+        match self {
+            Self::Confirm(confirmed) => serde_json::json!({
+                "type": "confirm_response",
+                "payload": { "confirmed": confirmed },
+            }),
+            Self::Choice { selected, other } => {
+                let mut payload = serde_json::json!({ "selected": selected });
+                if let Some(other) = other {
+                    payload["other"] = other.clone().into();
+                }
+                serde_json::json!({ "type": "choice_response", "payload": payload })
+            }
+        }
+    }
+}
+
 /// Provider login target for `/login`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoginTarget {
@@ -480,17 +519,17 @@ pub enum Action {
         permission_id: ocean_core::PermissionId,
         allow: bool,
     },
-    /// The operator answered a confirm. App posts `/v1/component/event` and
-    /// reports [`Action::ComponentConfirmResult`].
-    ComponentConfirm {
+    /// The operator answered a `confirm` or `choice` card. App posts
+    /// `/v1/component/event` and reports [`Action::ComponentAnswerResult`].
+    ComponentAnswer {
         component_id: String,
-        confirmed: bool,
+        answer: ComponentAnswer,
     },
-    /// `Ok` means the daemon accepted the confirm event. `Err` carries the
+    /// `Ok` means the daemon accepted the answer event. `Err` carries the
     /// failure string.
-    ComponentConfirmResult {
+    ComponentAnswerResult {
         component_id: String,
-        confirmed: bool,
+        answer: ComponentAnswer,
         result: Result<(), String>,
     },
     /// `/board <room-key>` — open a persistent room's Kanban board projection
