@@ -227,6 +227,7 @@ impl ObservatoryAdapter {
             // outcome already tells that story. Deliberately dropped, not
             // forgotten.
             AgentTurnEvent::ProviderRetrying { .. }
+            | AgentTurnEvent::ProviderWaiting { .. }
             // Account switches have no Observatory schema yet; the turn event
             // stream and daemon log carry them.
             | AgentTurnEvent::AccountSwitched { .. }
