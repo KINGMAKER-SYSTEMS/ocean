@@ -247,6 +247,9 @@ pub struct SessionContext {
     /// Live events, checkpoints, and saved session history always keep the raw
     /// tool text.
     pub command_output_minimization: bool,
+    /// The model's context window in tokens, when known. Tools with elastic
+    /// output (browser page reads) size it to this.
+    pub context_window: Option<u32>,
     /// Deferred consumer of committed code-tool writes (IDE01). When set, the
     /// built-in `write`, `edit` and `hashline_edit` report each committed file
     /// to it; `None` (the default) leaves their results unchanged.
@@ -268,6 +271,7 @@ impl std::fmt::Debug for SessionContext {
                 "command_output_minimization",
                 &self.command_output_minimization,
             )
+            .field("context_window", &self.context_window)
             .field("mutation_sink", &self.mutation_sink.is_some())
             .finish()
     }
@@ -298,6 +302,7 @@ impl Default for SessionContext {
             artifacts: false,
             structural_edits: false,
             command_output_minimization: false,
+            context_window: None,
             mutation_sink: None,
         }
     }
@@ -1045,6 +1050,7 @@ mod tests {
             code_intelligence: true,
             structural_edits: false,
             command_output_minimization: false,
+            context_window: None,
             mutation_sink: None,
         }
     }
@@ -1445,6 +1451,7 @@ mod tests {
             code_intelligence: true,
             structural_edits: false,
             command_output_minimization: false,
+            context_window: None,
             mutation_sink: None,
         };
         let got = provider.tools(&no_sess).await;
@@ -1508,6 +1515,7 @@ mod tests {
             code_intelligence: true,
             structural_edits: false,
             command_output_minimization: false,
+            context_window: None,
             mutation_sink: None,
         };
         let got = provider.tools(&no_sess).await;

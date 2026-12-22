@@ -2342,7 +2342,7 @@ const MAX_TOOL_RESULT_BYTES: usize = 32 * 1024;
 /// still bounding the worst case. Oversized images are dropped from the
 /// transcript and replaced with a text marker; the full image still reaches the
 /// UI via the `ToolExecutionEnd` event.
-const MAX_TOOL_RESULT_IMAGE_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_TOOL_RESULT_IMAGE_BYTES: usize = 256 * 1024;
 
 /// Cap each block of a tool result so a single tool can't blow the context /
 /// memory budget:

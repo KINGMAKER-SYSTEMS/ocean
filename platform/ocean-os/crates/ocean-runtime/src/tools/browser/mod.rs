@@ -21,6 +21,8 @@
 //!   - `browser_captured_requests` (reads the netcap snapshot)
 //!   - `browser_downloads` (reads the download-tracking snapshot)
 
+#[cfg(any(test, feature = "legacy-chromium"))]
+mod delta;
 pub mod downloads;
 pub mod input;
 pub mod inspect;
@@ -776,6 +778,8 @@ async fn launch_local(cfg: &BrowserProviderConfig) -> Result<BrowserHandle, Stri
 #[derive(Clone)]
 pub struct BrowserToolCtx {
     pub lazy: LazyBrowser,
+    /// The model's context window in tokens; sizes page reads.
+    pub context_window: Option<u32>,
 }
 
 /// Stub context for builds without a browser engine: the tools keep their
@@ -1087,6 +1091,7 @@ impl CapabilityProvider for BrowserProvider {
                 inner: self.inner.clone(),
                 session_id,
             },
+            context_window: ctx.context_window,
         })
     }
 
@@ -2232,7 +2237,7 @@ mod remote_pool_tests {
         h.pool.take_over("a", false).unwrap();
         drop(held);
 
-        let blocked = caller.await.unwrap().err().expect("must not act");
+        let blocked = caller.await.unwrap().expect_err("must not act");
         assert_eq!(blocked, BROWSER_OPERATOR_CONTROL);
     }
 
