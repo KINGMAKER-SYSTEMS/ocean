@@ -389,7 +389,8 @@ transcripts by session id.
   Leptos component contract; do not add parallel desktop prompt families.
 - Persisted history search reads only display-projected user/assistant transcript text; it must never inspect tool payloads/raw provider messages or invoke providers/embeddings. Preflight cumulative raw session-file size against the 64 MiB request budget, then enforce the same cumulative bound while reading so concurrent replacement/growth cannot bypass it.
 - `PromptControl::without_tools()` is the fail-closed no-capabilities boundary.
-  Legacy `with_tool_allowlist` remains fail-open for empty/unmatched lists.
+  Legacy `with_tool_allowlist` ignores an empty list and never widens; an
+  unknown name in either allowlist refuses the turn.
   `with_strict_tool_allowlist` instead captures an exact-name ceiling applied
   after ambient, extra and admitted Room tools; empty/zero-match fails before
   inference with a fixed error ineligible for provider fallback. The ceiling
