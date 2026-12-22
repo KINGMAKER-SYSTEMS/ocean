@@ -204,7 +204,9 @@ impl RefusalProjection {
         // Match the protocol model ids used by the observer.
         let claude;
         let wire_model = match selection.provider {
-            ProviderId::KimiCoding => "k3",
+            // Kimi Coding sends the selected id verbatim (see
+            // `Model::kimi_coding_k3` in ocean-agent); the resolver has already
+            // turned aliases such as `kimi-coding` into the wire id.
             ProviderId::Mesh => mesh_wire_model(model),
             ProviderId::ClaudeCode => {
                 claude = model.replacen("claude-code-", "claude-", 1);
@@ -492,6 +494,35 @@ mod tests {
                 Some("abc")
             ))
             .is_none());
+    }
+
+    #[test]
+    fn a_kimi_coding_refusal_matches_the_selected_model_verbatim() {
+        // The Kimi Coding observer records the selected id (for example
+        // `k3.1-pro-highspeed`); a lookup must not translate it to a retired
+        // wire id such as `k3`.
+        let (_dir, store, _fixture) = new_store();
+        let account = account_key(&ProviderId::KimiCoding, Some(&credential("abc")));
+        write(
+            &store,
+            &account,
+            Some("k3.1-pro-highspeed"),
+            refused(UnreadyReason::QuotaExhausted, Some(NOW + 100)),
+        );
+
+        let details = store.projection_at(NOW).for_config(&provider_config(
+            ProviderId::KimiCoding,
+            "k3.1-pro-highspeed",
+            Some("abc"),
+        ));
+
+        assert_eq!(
+            details,
+            Some(UnreadyDetails {
+                unready_reason: Some(UnreadyReason::QuotaExhausted),
+                ready_again_at: Some(NOW + 100),
+            })
+        );
     }
 
     #[test]
