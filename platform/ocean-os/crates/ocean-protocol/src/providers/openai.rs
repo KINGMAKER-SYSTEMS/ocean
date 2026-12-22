@@ -4556,7 +4556,7 @@ mod tests {
     async fn a_named_alias_waits_for_the_holder_on_the_other_url() {
         let dir = std::env::temp_dir().join(format!("ocean-gate-alias-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let (direct, relay) = ("http://127.0.0.1:8110/v1", "http://100.113.218.15:8001/v1");
+        let (direct, relay) = ("http://127.0.0.1:8110/v1", "http://100.64.0.10:8001/v1");
         for (spec, shared) in [
             (format!("{direct}=ds41u,{relay}=ds41u"), true),
             (String::new(), false),
@@ -4580,9 +4580,9 @@ mod tests {
     /// named keeps its own queue, as before.
     #[test]
     fn urls_named_as_one_server_share_a_gate() {
-        let spec = "http://127.0.0.1:8110/v1=ds41u, http://100.113.218.15:8001/v1/=ds41u";
+        let spec = "http://127.0.0.1:8110/v1=ds41u, http://100.64.0.10:8001/v1/=ds41u";
         let direct = host_gate_key(spec, "http://127.0.0.1:8110/v1", "m");
-        let relay = host_gate_key(spec, "http://100.113.218.15:8001/v1", "m");
+        let relay = host_gate_key(spec, "http://100.64.0.10:8001/v1", "m");
         assert_eq!(direct, relay);
         assert_ne!(
             direct,
