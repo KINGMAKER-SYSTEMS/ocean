@@ -121,7 +121,10 @@ answering when one engine is stuck, list other local routes in
 that fails before producing any output (connection refused, dropped, or silent
 past `OCEAN_PROVIDER_STALL_SECS`) moves once to the first ready entry that is
 not the route that failed. Entries that resolve to anything but Ollama,
-llama.cpp or a mesh peer are ignored.
+llama.cpp, a mesh peer or an `openai-compatible` server on a loopback URL are
+ignored. A loopback `openai-compatible` route counts as local: it never falls
+back to a hosted model (even with a login hub), only to `OCEAN_LOCAL_FALLBACK`
+entries, and such a server can itself be listed there.
 
 A mesh peer gets one request per model at a time, so a second turn on the same
 model waits on this daemon until the first request ends. A batching server
@@ -139,6 +142,11 @@ exits gives up its place. Cloud providers are not gated. By default one request
 per model runs at once. `OCEAN_LOCAL_PARALLEL` raises it for a batching server,
 as comma-separated `url=n` entries by base URL or `*` for every server, for
 example `OCEAN_LOCAL_PARALLEL=http://127.0.0.1:8080/v1=4`.
+`OCEAN_LOCAL_GATE_WAIT_SECS` caps how long a turn waits in that line; a turn
+still waiting after that many seconds fails as a busy local model (message
+starting `local model unavailable:`) and moves on to `OCEAN_LOCAL_FALLBACK`
+instead of queueing, never to a hosted model. A cancelled wait is not counted
+as busy. Unset or `0` waits without limit.
 `OCEAN_LOCAL_GATE_DIR` moves the lock directory (default `ocean-model-gate`
 under the system temporary directory); every process that shares a server must
 use the same one. The gate is Unix only. If the directory cannot be used for
