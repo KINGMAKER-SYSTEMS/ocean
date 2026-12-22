@@ -709,7 +709,14 @@ target.
   is read-only and `permission_mode.env_override` is a boolean
   presence flag. Only
   absent sessions map to 404; corrupt/internal reads and writes return sanitized
-  500s. `model_source` comes from ocean-agent's persisted `config_revision`
+  500s. The same route reads and changes the session goal: `goal` is always in
+  the response (`null` when there is none) and must be the only key of its
+  PATCH. It takes the session lease like every other write (409 while a turn
+  runs), leaves the model and `config_revision` alone, answers 403 for a Room
+  session, and announces a real change as the scoped extension event
+  `ocean.session_goal_changed` with the status, never the text. Verify
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon session_config_goal`.
+  `model_source` comes from ocean-agent's persisted `config_revision`
   authority; model/global comparison is used only for revision-zero inherited
   or legacy records. Turn selection is explicit model > resolved role > named-agent model >
   session pin > global; an explicitly named unresolved role stops at global,

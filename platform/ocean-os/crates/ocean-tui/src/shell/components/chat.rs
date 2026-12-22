@@ -14,7 +14,9 @@ use std::{
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ocean_agent_sdk::{AgentTurnEvent, AgentTurnId, AgentTurnStatus, ThinkingLevel, ToolCallId};
-use ocean_core::{OceanEvent, PermissionId, RequestId};
+use ocean_core::{
+    OceanEvent, PermissionId, RequestId, SessionGoal, SessionGoalStatus, SessionGoalUpdate,
+};
 use ratatui::{
     buffer::Buffer,
     layout::{Constraint, Direction, Layout, Rect},
@@ -3351,6 +3353,15 @@ impl ChatComponent {
             "/cd" => Some(Action::SwitchProject(args.trim().to_string())),
             "/providers" => Some(Action::OpenProviders),
             "/compact" => Some(Action::CompactSession),
+            "/goal" => {
+                let args = args.trim();
+                Some(Action::Goal(match args.to_ascii_lowercase().as_str() {
+                    "" => None,
+                    "done" => Some(SessionGoalUpdate::Complete),
+                    "clear" => Some(SessionGoalUpdate::Clear),
+                    _ => Some(SessionGoalUpdate::Set { text: args.into() }),
+                }))
+            }
             "/copy" => match self.last_reply() {
                 Some(text) => Some(Action::CopyToClipboard(text)),
                 None => Some(Action::Status("nothing to copy yet".into())),
@@ -3579,6 +3590,20 @@ impl ChatComponent {
             body.push_str(&format!("- `{}` — {}\n", c.name, c.desc));
         }
         self.turns.push(Turn::Notice(body));
+    }
+
+    /// Show the session goal in the transcript, where a long one stays readable.
+    pub(crate) fn push_goal(&mut self, goal: &SessionGoal) {
+        let state = match goal.status {
+            SessionGoalStatus::Active => "active",
+            SessionGoalStatus::Done => "done",
+        };
+        let text: Vec<String> = goal.text.lines().map(sanitize_line).collect();
+        self.turns.push(Turn::Notice(format!(
+            "# session goal · {state}\n\n{}",
+            text.join("\n")
+        )));
+        self.scroll_back = 0;
     }
 
     /// Push the `/beam` handoff into the transcript: a scannable QR (inside a
@@ -7349,6 +7374,40 @@ mod tests {
         assert!(
             matches!(&act, Some(Action::SubmitPrompt { .. })),
             "expected a prompt, got {act:?}"
+        );
+    }
+
+    #[test]
+    fn goal_command_parses_every_form() {
+        let mut chat = ChatComponent::default();
+        let set = |text: &str| Some(SessionGoalUpdate::Set { text: text.into() });
+        for (args, expected) in [
+            ("", None),
+            ("  ", None),
+            ("done", Some(SessionGoalUpdate::Complete)),
+            (" Clear ", Some(SessionGoalUpdate::Clear)),
+            (" Ship  it\ntoday ", set("Ship  it\ntoday")),
+            ("done with the parser", set("done with the parser")),
+        ] {
+            let action = chat.run_slash("/goal", args);
+            assert!(
+                matches!(&action, Some(Action::Goal(update)) if *update == expected),
+                "{args:?}: {action:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_shown_goal_lands_in_the_transcript() {
+        let mut chat = ChatComponent::default();
+        chat.push_goal(&SessionGoal {
+            text: "ship\x1b[31m it\nthen rest".into(),
+            status: SessionGoalStatus::Done,
+            created_ms: 1,
+            updated_ms: 1,
+        });
+        assert!(
+            matches!(&chat.turns[0], Turn::Notice(text) if text == "# session goal · done\n\nship[31m it\nthen rest")
         );
     }
 

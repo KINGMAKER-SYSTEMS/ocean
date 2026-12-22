@@ -246,6 +246,13 @@ transcripts by session id.
   `NotFound` means absence; following directory symlinks and loose legacy files
   remain supported. Duplicate discovery after a successful atomic save is
   best-effort: warn on failure without failing the completed save.
+- The session goal (`session/goal.rs`) reaches the model only as a framed block
+  after the surface flag in each new user message. Keep it out of the system
+  prompt and tool list, and never rewrite an accepted message: a goal change
+  must not cost the provider's cached prefix. The text stays one quoted JSON
+  string, `strip_goal_block` hides the block from people, the turn after a goal
+  ends retracts it once, and Room sessions neither accept nor show one. Verify
+  `cargo test --locked -p ocean-agent --lib goal`.
 - Session model-pin provenance uses the existing monotonic `config_revision`:
   a positive revision proves an explicit config mutation, while revision zero
   (new inherited or legacy) retains the former model-difference fallback. The

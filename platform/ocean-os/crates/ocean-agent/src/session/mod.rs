@@ -1,6 +1,9 @@
 use super::*;
-use ocean_core::SessionId;
+use ocean_core::{SessionGoal, SessionId};
 use std::io::{Read, Write};
+
+mod goal;
+pub use goal::{SessionGoalError, SESSION_GOAL_MAX_BYTES};
 
 /// Provenance of [`Session::title`].
 ///
@@ -104,6 +107,15 @@ pub struct Session {
     /// is admitted or when the daemon declines to continue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pending_continuation: Option<ocean_core::PendingContinuation>,
+    /// The user's goal for this session (`/goal`). Daemons that predate it
+    /// ignore the key and keep the rest of the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) goal: Option<SessionGoal>,
+    /// The latest goal block sent to the model called a goal active. Lets the
+    /// first turn after `/goal done` or `/goal clear` retract it once, even
+    /// when compaction has folded that block into a summary.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) goal_in_context: bool,
 }
 
 /// Wire mirror of [`Session`] used for `#[serde(from = "SessionWire")]` so
@@ -156,6 +168,10 @@ struct SessionWire {
     durable_turn: Option<ocean_core::DurableSessionTurn>,
     #[serde(default)]
     pending_continuation: Option<ocean_core::PendingContinuation>,
+    #[serde(default)]
+    goal: Option<SessionGoal>,
+    #[serde(default)]
+    goal_in_context: bool,
 }
 
 impl From<SessionWire> for Session {
@@ -193,6 +209,8 @@ impl From<SessionWire> for Session {
             last_turn_model_rounds: raw.last_turn_model_rounds,
             durable_turn: raw.durable_turn,
             pending_continuation: raw.pending_continuation,
+            goal: raw.goal,
+            goal_in_context: raw.goal_in_context,
         }
     }
 }
@@ -252,6 +270,8 @@ impl Session {
             last_turn_model_rounds: None,
             durable_turn: None,
             pending_continuation: None,
+            goal: None,
+            goal_in_context: false,
         }
     }
 
@@ -1567,10 +1587,11 @@ fn strip_surface_switch_notice(text: &str) -> &str {
 /// the daemon prepended plus the user's words — but a product transcript must
 /// render the user's own words, not the injected preamble. Reuses the same
 /// marker-anchored primitives the session-label derivation uses
-/// ([`strip_surface_flag`], [`strip_browser_context_block`],
+/// ([`strip_surface_flag`], [`goal::strip_goal_block`],
+/// [`strip_browser_context_block`],
 /// [`strip_longhouse_block`], [`strip_folder_agent_block`],
 /// [`strip_operator_guidance_block`]) so each marker has a single source of
-/// truth. The daemon STACKS layers (`[FLAG] {browser}\n\n{longhouse}\n\n
+/// truth. The daemon STACKS layers (`[FLAG] {goal}{browser}\n\n{longhouse}\n\n
 /// {folder-agent}\n\n{guidance}\n\n{prompt}`), so this peels in a loop: each pass
 /// removes at most one leading layer and repeats until the front no longer
 /// matches a known marker. The loop is order-tolerant — every optional layer may
@@ -1595,10 +1616,11 @@ fn strip_injected_turn_prep(text: &str) -> &str {
         // the daemon's front-to-back stack order for a single-pass peel (the
         // surface-switch notice leads, ahead of the flag); the outer loop keeps it
         // order-tolerant when layers are absent or reordered.
-        let peeled =
-            strip_operator_guidance_block(strip_folder_agent_block(strip_longhouse_block(
-                strip_browser_context_block(strip_surface_flag(strip_surface_switch_notice(cur))),
-            )));
+        let peeled = strip_operator_guidance_block(strip_folder_agent_block(
+            strip_longhouse_block(strip_browser_context_block(goal::strip_goal_block(
+                strip_surface_flag(strip_surface_switch_notice(cur)),
+            ))),
+        ));
         if peeled.len() == cur.len() {
             return peeled;
         }
@@ -2175,6 +2197,8 @@ mod history_search_tests {
             last_turn_model_rounds: None,
             durable_turn: None,
             pending_continuation: None,
+            goal: None,
+            goal_in_context: false,
         }
     }
 

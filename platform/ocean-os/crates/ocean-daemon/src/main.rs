@@ -8855,7 +8855,8 @@ async fn agent_session(
 /// (`"global"`). `config_revision` is the persisted monotonic model-authority
 /// fence shared with scoped config events and synchronized snapshots.
 /// `title`/`title_source` carry the persisted session label and its
-/// provenance (`auto`/`user`, `null` while untitled).
+/// provenance (`auto`/`user`, `null` while untitled). `goal` is the session
+/// goal, active or done, and `null` when there is none.
 fn session_config_json(
     state: &AppState,
     session_id: AgentSessionId,
@@ -8876,6 +8877,7 @@ fn session_config_json(
         "client_type": config.client_type.as_deref(),
         "title": &config.title,
         "title_source": config.title_source,
+        "goal": &config.goal,
         "permission_mode": {
             "persisted": ocean_agent::load_permission_mode(&config_dir),
             "effective": effective_permission_mode(),
@@ -8914,13 +8916,14 @@ async fn agent_session_config_get(
 }
 
 /// Body for `PATCH /v1/agent/sessions/{id}/config`. v1 accepts a JSON object
-/// with `model` and/or `title` (at least one must be provided); permission_mode
-/// / skills / mcp are daemon-global state today and their per-session versions
-/// are v2 scope.
+/// with `model` and/or `title`, or with `goal` alone (at least one must be
+/// provided); permission_mode / skills / mcp are daemon-global state today and
+/// their per-session versions are v2 scope.
 #[derive(Debug)]
 struct AgentSessionConfigPatchRequest {
     model: Option<String>,
     title: Option<String>,
+    goal: Option<ocean_core::SessionGoalUpdate>,
 }
 
 impl<'de> serde::Deserialize<'de> for AgentSessionConfigPatchRequest {
@@ -8929,27 +8932,33 @@ impl<'de> serde::Deserialize<'de> for AgentSessionConfigPatchRequest {
         impl<'de> serde::de::Visitor<'de> for PatchVisitor {
             type Value = AgentSessionConfigPatchRequest;
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a JSON object with `model` and/or `title`")
+                f.write_str("a JSON object with `model` and/or `title`, or with `goal`")
             }
             fn visit_map<A: serde::de::MapAccess<'de>>(
                 self,
                 mut map: A,
             ) -> Result<Self::Value, A::Error> {
-                let (mut model, mut title) = (None, None);
+                let (mut model, mut title, mut goal) = (None, None, None);
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "model" if model.is_none() => model = Some(map.next_value()?),
                         "title" if title.is_none() => title = Some(map.next_value()?),
+                        "goal" if goal.is_none() => goal = Some(map.next_value()?),
                         "model" => return Err(serde::de::Error::duplicate_field("model")),
                         "title" => return Err(serde::de::Error::duplicate_field("title")),
+                        "goal" => return Err(serde::de::Error::duplicate_field("goal")),
                         _ => {
-                            return Err(serde::de::Error::unknown_field(&key, &["model", "title"]));
+                            return Err(serde::de::Error::unknown_field(
+                                &key,
+                                &["model", "title", "goal"],
+                            ));
                         }
                     }
                 }
                 Ok(AgentSessionConfigPatchRequest {
                     model: model.flatten(),
                     title: title.flatten(),
+                    goal: goal.flatten(),
                 })
             }
         }
@@ -9004,6 +9013,59 @@ fn persist_session_title_with_lease(
     Ok(reloaded)
 }
 
+/// The `goal` half of the config PATCH. Announces a real change on the
+/// session's stream without the text, `config_revision` or a transcript sync.
+fn patch_session_goal(
+    state: &AppState,
+    session_id: AgentSessionId,
+    update: ocean_core::SessionGoalUpdate,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let err = |code, msg: &str| (code, Json(json!({ "ok": false, "error": msg })));
+    let Ok(session_lease) = state.runtime.try_session_operation(core_sid(session_id)) else {
+        return err(
+            StatusCode::CONFLICT,
+            "session has an active operation; try again shortly",
+        );
+    };
+    match state
+        .runtime
+        .update_session_goal_with_lease(&session_lease, update)
+    {
+        Ok(Some((config, changed))) => {
+            if changed {
+                emit_agent(
+                    &state.events,
+                    &state.agent_events,
+                    session_id,
+                    AgentTurnEvent::Extension {
+                        extension: "ocean.session_goal_changed".into(),
+                        payload: json!({
+                            "session_id": session_id,
+                            "status": config.goal.as_ref().map(|goal| goal.status),
+                        }),
+                        scope: Some(session_id),
+                    },
+                );
+            }
+            (
+                StatusCode::OK,
+                Json(session_config_json(state, session_id, &config)),
+            )
+        }
+        Ok(None) => err(StatusCode::NOT_FOUND, "session not found"),
+        Err(error) => match error.downcast_ref::<ocean_agent::SessionGoalError>() {
+            Some(refused @ ocean_agent::SessionGoalError::RoomSession) => {
+                err(StatusCode::FORBIDDEN, &refused.to_string())
+            }
+            Some(refused) => err(StatusCode::BAD_REQUEST, &refused.to_string()),
+            None => {
+                tracing::warn!(%session_id, %error, "agent_session_config_patch: goal persist failed");
+                err(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+            }
+        },
+    }
+}
+
 /// `PATCH /v1/agent/sessions/{id}/config` — session-config RPC v1 (write).
 /// Rejects malformed or extra-key JSON as sanitized `400 invalid_request`,
 /// resolves `model` against the model catalog, then as a bare id that already
@@ -9023,6 +9085,15 @@ async fn agent_session_config_patch(
             Json(json!({ "ok": false, "error": "invalid_request" })),
         );
     };
+    if let Some(update) = req.goal {
+        if req.model.is_some() || req.title.is_some() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "invalid_request" })),
+            );
+        }
+        return patch_session_goal(&state, session_id, update);
+    }
     let Some(raw_model) = req.model.as_deref() else {
         let Some(title) = req.title.as_deref() else {
             return (
@@ -9125,14 +9196,14 @@ async fn agent_session_config_patch(
         Ok(Some(detail)) => {
             let config_revision = detail.config_revision;
             // Re-read the persisted session so the projection reports the
-            // stored title (this PATCH's or a previous one's), not a
+            // stored title (this PATCH's or a previous one's) and goal, not a
             // pre-patch snapshot.
-            let (title, title_source) = match state
+            let (title, title_source, goal) = match state
                 .runtime
                 .session_model_config_optional(core_sid(session_id))
             {
-                Ok(Some(fresh)) => (fresh.title, fresh.title_source),
-                _ => (None, None),
+                Ok(Some(fresh)) => (fresh.title, fresh.title_source, fresh.goal),
+                _ => (None, None, None),
             };
             let config = ocean_agent::SessionModelConfig {
                 model: detail.model,
@@ -9141,6 +9212,7 @@ async fn agent_session_config_patch(
                 client_type: detail.client_type,
                 title,
                 title_source,
+                goal,
             };
             emit_agent(
                 &state.events,
@@ -22270,6 +22342,129 @@ esac
         assert_eq!(
             session_config_response_json(&raw),
             json!({ "ok": false, "error": "invalid_request" })
+        );
+    }
+
+    #[tokio::test]
+    async fn session_config_goal_is_saved_without_touching_the_model() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _env = TestEnvRestore::capture(&[
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_MODEL",
+            "OCEAN_YOLO",
+            "OCEAN_LONGHOUSE_PREPARE",
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let state = fake_convene_state(&tmp);
+        let create = |client: &str| {
+            let (id, _, _) = state
+                .runtime
+                .create_session(tmp.path().to_str().unwrap(), Some(client.to_string()))
+                .unwrap();
+            id
+        };
+        let id = create("tui");
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), true)
+            .with_state(state.clone());
+        let config = |id, method, body| {
+            let uri = format!("/v1/agent/sessions/{}/config", sdk_sid(id));
+            let request = session_config_http_request(app.clone(), method, uri, body);
+            async move {
+                let (status, raw) = request.await;
+                (status, session_config_response_json(&raw))
+            }
+        };
+        let patch =
+            |id, goal: serde_json::Value| config(id, Method::PATCH, Some(json!({ "goal": goal })));
+
+        let (_, initial) = config(id, Method::GET, None).await;
+        assert_eq!(initial["goal"], serde_json::Value::Null);
+
+        let (status, set) = patch(id, json!({"action": "set", "text": " ship it "})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(set["goal"]["text"], "ship it");
+        assert_eq!(set["goal"]["status"], "active");
+        let (_, read) = config(id, Method::GET, None).await;
+        assert_eq!(read, set);
+        for key in ["model", "provider", "config_revision", "model_source"] {
+            assert_eq!(set[key], initial[key], "{key}");
+        }
+
+        // Refused updates leave the goal as it was.
+        for (bad, error) in [
+            (
+                json!({"action": "set", "text": " "}),
+                "goal must not be empty",
+            ),
+            (
+                json!({"action": "set", "text": "x".repeat(4001)}),
+                "goal is longer than 4000 bytes",
+            ),
+            (json!({"action": "set"}), "invalid_request"),
+            (json!({"action": "pause"}), "invalid_request"),
+            (json!("ship it"), "invalid_request"),
+            (serde_json::Value::Null, "invalid_request"),
+        ] {
+            let (status, body) = patch(id, bad.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+            assert_eq!(body, json!({ "ok": false, "error": error }), "{bad}");
+        }
+        let mixed = json!({"title": "t", "goal": {"action": "clear"}});
+        let (status, _) = config(id, Method::PATCH, Some(mixed)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // A running turn holds the lease, so the change is refused, not queued.
+        let running_turn = state.runtime.try_session_operation(id).unwrap();
+        let (status, body) = patch(id, json!({"action": "clear"})).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            body["error"],
+            "session has an active operation; try again shortly"
+        );
+        drop(running_turn);
+
+        // A model change keeps the goal and reports it.
+        let model = ocean_agent::known_models().remove(0).id;
+        let (status, pinned) = config(id, Method::PATCH, Some(json!({ "model": model }))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(pinned["goal"], set["goal"]);
+
+        let (_, done) = patch(id, json!({"action": "complete"})).await;
+        assert_eq!(done["goal"]["status"], "done");
+        let (_, cleared) = patch(id, json!({"action": "clear"})).await;
+        assert_eq!(cleared["goal"], serde_json::Value::Null);
+        assert_eq!(cleared["config_revision"], pinned["config_revision"]);
+        // Nothing left to clear: accepted, and not announced again.
+        let (status, _) = patch(id, json!({"action": "clear"})).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let missing = ocean_core::SessionId::new_v4();
+        let (status, _) = patch(missing, json!({"action": "clear"})).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, body) = patch(create("room"), json!({"action": "set", "text": "mine"})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"], "a room session cannot have a goal");
+
+        let history = state.agent_events.history.lock().unwrap();
+        let announced: Vec<_> = history
+            .iter()
+            .filter_map(|envelope| match &envelope.event {
+                AgentTurnEvent::Extension {
+                    extension,
+                    payload,
+                    scope,
+                } => {
+                    assert_eq!(extension, "ocean.session_goal_changed");
+                    assert_eq!(*scope, Some(sdk_sid(id)));
+                    assert!(!payload.to_string().contains("ship it"));
+                    Some(payload["status"].clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            announced,
+            [json!("active"), json!("done"), serde_json::Value::Null]
         );
     }
 
