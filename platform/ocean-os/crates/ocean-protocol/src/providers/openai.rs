@@ -1230,10 +1230,68 @@ fn gate_key(base_url: &str, model: &str) -> u64 {
     hash
 }
 
+/// Longest a turn waits in a local model's line, in seconds:
+/// `OCEAN_LOCAL_GATE_WAIT_SECS`. Past it the turn fails with
+/// [`crate::error::LOCAL_UNAVAILABLE`] so it can fail over to another local
+/// route. Unset, zero or unparsable means wait as long as it takes.
+pub const LOCAL_GATE_WAIT_ENV: &str = "OCEAN_LOCAL_GATE_WAIT_SECS";
+
+/// The configured wait limit, if any.
+fn gate_wait_limit() -> Option<std::time::Duration> {
+    gate_wait_limit_from(std::env::var(LOCAL_GATE_WAIT_ENV).ok().as_deref())
+}
+
+fn gate_wait_limit_from(raw: Option<&str>) -> Option<std::time::Duration> {
+    raw.and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .map(std::time::Duration::from_secs)
+}
+
+/// Run `wait` (a line for `model`) for at most `limit`. A wait that runs out
+/// reports a busy model; a cancelled wait is passed through as cancelled, since
+/// the operator stopped it and the model was not shown to be busy. Dropping the
+/// timed-out wait gives up its place in line.
+async fn within_gate_wait<T>(
+    limit: Option<std::time::Duration>,
+    model: &str,
+    wait: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let Some(limit) = limit else {
+        return wait.await;
+    };
+    match tokio::time::timeout(limit, wait).await {
+        Ok(result) => result,
+        Err(_) => Err(Error::ProviderError {
+            status: 503,
+            body: format!(
+                "{}{model} is busy: waited {}s in line",
+                crate::error::LOCAL_UNAVAILABLE,
+                limit.as_secs()
+            ),
+        }),
+    }
+}
+
+/// Admit one request to `model` at `base_url`, waiting at most
+/// `OCEAN_LOCAL_GATE_WAIT_SECS` ([`acquire_gate_unbounded`] otherwise).
+async fn acquire_gate(
+    provider: &str,
+    base_url: &str,
+    model: &str,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<GatePermit> {
+    within_gate_wait(
+        gate_wait_limit(),
+        model,
+        acquire_gate_unbounded(provider, base_url, model, cancel),
+    )
+    .await
+}
+
 /// Admit one request to `model` at `base_url`: first this process's gate, then
 /// a host-wide slot, so daemons in separate processes sharing one local server
 /// also wait their turn instead of queueing silently at the server.
-async fn acquire_gate(
+async fn acquire_gate_unbounded(
     provider: &str,
     base_url: &str,
     model: &str,
@@ -4299,6 +4357,63 @@ mod tests {
             .collect();
         assert!(left.is_empty(), "{left:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_gate_wait_limit_reports_a_busy_model_instead_of_waiting() {
+        let limit = Some(std::time::Duration::from_millis(30));
+        let started = std::time::Instant::now();
+        let err = within_gate_wait(limit, "busy-model", std::future::pending::<Result<()>>())
+            .await
+            .unwrap_err();
+        match &err {
+            Error::ProviderError { status: 503, body } => {
+                assert!(body.starts_with(crate::error::LOCAL_UNAVAILABLE), "{body}");
+                assert!(body.contains("busy-model"), "{body}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(err.is_local_unavailable());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        // A wait that ends inside the limit, or has no limit, is unchanged.
+        assert_eq!(
+            within_gate_wait(limit, "m", async { Ok(7) }).await.unwrap(),
+            7
+        );
+        assert_eq!(
+            within_gate_wait(None, "m", async { Ok(8) }).await.unwrap(),
+            8
+        );
+    }
+
+    #[tokio::test]
+    async fn a_busy_model_can_fail_over_and_a_cancelled_wait_cannot() {
+        let limit = Some(std::time::Duration::from_secs(5));
+        let cancelled = within_gate_wait(limit, "m", async { Err::<(), _>(Error::Cancelled) })
+            .await
+            .unwrap_err();
+        assert!(matches!(cancelled, Error::Cancelled), "{cancelled:?}");
+        assert!(!cancelled.is_local_unavailable());
+        let busy = within_gate_wait(
+            Some(std::time::Duration::from_millis(10)),
+            "m",
+            std::future::pending::<Result<()>>(),
+        )
+        .await
+        .unwrap_err();
+        assert!(busy.is_local_unavailable());
+    }
+
+    #[test]
+    fn the_gate_wait_limit_is_parsed_from_seconds() {
+        assert_eq!(gate_wait_limit_from(None), None);
+        for (raw, want) in [("30", Some(30)), (" 5 ", Some(5)), ("0", None), ("x", None)] {
+            assert_eq!(
+                gate_wait_limit_from(Some(raw)).map(|d| d.as_secs()),
+                want,
+                "{raw}"
+            );
+        }
     }
 
     /// Hosts that spell loopback unusually are still this machine; hosts that

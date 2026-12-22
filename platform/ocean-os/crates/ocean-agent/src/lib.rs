@@ -4518,6 +4518,9 @@ fn failover_eligible(err: &anyhow::Error) -> bool {
 fn reroute_reason_for(err: &anyhow::Error) -> &'static str {
     fn classify(e: &ocean_protocol::Error) -> &'static str {
         match e {
+            ocean_protocol::Error::ProviderError { .. } if e.is_local_unavailable() => {
+                "local model busy"
+            }
             ocean_protocol::Error::ProviderError { status, .. } => {
                 if *status == 429 {
                     "rate limited"
@@ -9058,7 +9061,20 @@ mod tests {
         use std::os::unix::fs::symlink;
         let fixture = tempfile::tempdir().unwrap();
         let config_dir = fixture.path().to_path_buf();
-        let rt = AgentRuntime::with_config_dir(config_dir.clone()).unwrap();
+        // Hermetic stand-in for `AgentRuntime::with_config_dir`: that constructor
+        // resolves model/credentials from the real process env (and the auth files
+        // under the real home). Build with an empty injected env instead, then run
+        // the same boot migration the constructor runs before recovery.
+        let boot_runtime = || {
+            let rt = runtime_with_env(
+                config_dir.clone(),
+                provider_config(ProviderId::Fake, "fake-ok", false),
+                Some(provider_env(&[])),
+            );
+            rt.migrate_legacy_sessions();
+            rt
+        };
+        let rt = boot_runtime();
         let root = session::sessions_dir(&config_dir);
         let mut fixtures = Vec::new();
         for status in ["running", "completed", "legacy"] {
@@ -9141,7 +9157,7 @@ mod tests {
             std::fs::write(&stale, original).unwrap();
             std::fs::write(&latest, &bytes).unwrap();
             // Seed conflicts BEFORE the production constructor runs migration.
-            let boot = AgentRuntime::with_config_dir(config_dir.clone()).unwrap();
+            let boot = boot_runtime();
             assert!(boot.interrupt_unfinished_turns().is_empty());
             assert_eq!(std::fs::read(&latest).unwrap(), bytes);
             assert_eq!(std::fs::read(&stale).unwrap(), *original);
@@ -9165,6 +9181,71 @@ mod tests {
         assert_eq!(after.last_turn_status.as_deref(), Some("interrupted"));
         std::fs::remove_file(broken).unwrap();
         assert!(rt.interrupt_unfinished_turns().is_empty());
+    }
+
+    /// Child half of [`production_constructor_migrates_before_recovery`]. It
+    /// does nothing unless the parent spawned it with a scrubbed env, because
+    /// the production constructor reads the process env and home.
+    #[test]
+    fn production_constructor_migrates_before_recovery_child() {
+        let Some(config_dir) = std::env::var_os("OCEAN_AGENT_CONSTRUCTOR_PROBE_DIR") else {
+            return;
+        };
+        let config_dir = PathBuf::from(config_dir);
+        let mut stored =
+            session::Session::new_with_route(SessionId::new_v4(), "fake-ok".into(), "fake".into());
+        AgentRuntime::mark_turn_started(
+            &mut stored,
+            RequestId::new_v4(),
+            "prompt",
+            None,
+            None,
+            false,
+            None,
+        );
+        // A loose pre-bucket file: recovery only sees it once migration moves it.
+        let root = session::sessions_dir(&config_dir);
+        std::fs::create_dir_all(&root).unwrap();
+        let loose = root.join(format!("{}.json", stored.id));
+        std::fs::write(&loose, serde_json::to_vec(&stored).unwrap()).unwrap();
+        let rt = AgentRuntime::with_config_dir(config_dir.clone()).unwrap();
+        assert!(!loose.exists(), "the constructor migrates loose sessions");
+        assert!(rt.interrupt_unfinished_turns().is_empty());
+        let after = session::load(&config_dir, stored.id).unwrap();
+        assert_eq!(after.last_turn_status.as_deref(), Some("interrupted"));
+    }
+
+    /// The production constructor runs legacy migration before boot recovery.
+    /// It runs in a child process with a cleared env and a temp HOME, so the
+    /// constructor never reads real credentials or the real home.
+    #[cfg(unix)]
+    #[test]
+    fn production_constructor_migrates_before_recovery() {
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path().join("home");
+        let config_dir = fixture.path().join("config");
+        std::fs::create_dir_all(&home).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::production_constructor_migrates_before_recovery_child",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &home)
+            .env("TMPDIR", fixture.path())
+            .env("OCEAN_MODEL", "fake-ok")
+            .env("OCEAN_AGENT_CONSTRUCTOR_PROBE_DIR", &config_dir)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "child failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0, "temp HOME untouched");
     }
 
     #[test]
@@ -11016,9 +11097,11 @@ done
                         .registry,
                 )
             } else {
-                AgentRuntime::with_config_dir(state.path().to_path_buf())
-                    .unwrap()
-                    .capabilities
+                // The production constructor's registry, built without its
+                // process-env model/credential read (`build_state_from_env`).
+                Arc::new(CapabilityRegistry::new(vec![Arc::new(
+                    BuiltinProvider::with_artifact_state(state.path()),
+                )]))
             };
             let read = registry
                 .tools_for_session(&ctx)
@@ -11654,7 +11737,7 @@ done
     }
 
     fn runtime(config_dir: PathBuf, provider_config: ProviderConfig) -> AgentRuntime {
-        runtime_with_env(config_dir, provider_config, None)
+        runtime_with_env(config_dir, provider_config, Some(provider_env(&[])))
     }
 
     /// Like [`runtime`] but injects a deterministic [`ProviderEnv`] used by the
@@ -13801,7 +13884,7 @@ done
         let runtime2 = runtime_with_env(
             config_dir.clone(),
             provider_config(ProviderId::Fake, "fake-ok", false),
-            None,
+            Some(provider_env(&[])),
         );
         let res2 = runtime2
             .prompt(
@@ -13835,7 +13918,7 @@ done
         let runtime = runtime_with_env(
             config_dir.clone(),
             provider_config(ProviderId::Fake, "deepseek-v4-pro", false),
-            None,
+            Some(provider_env(&[])),
         );
         let (session_id, _, _) = runtime
             .create_session_with_model(
@@ -13959,7 +14042,7 @@ done
         let mut runtime2 = runtime_with_env(
             config_dir.clone(),
             provider_config(ProviderId::Fake, "fake-ok", false),
-            None,
+            Some(provider_env(&[("OCEAN_DEEPSEEK_API_KEY", "test-secret")])),
         );
         let completion = scripted_assistant("done");
         runtime2.test_turn_provider = Some(TestCompactProvider(Arc::new(ScriptedTurnProvider {
@@ -15267,6 +15350,36 @@ done
         assert!(
             !failover_eligible(&err),
             "a turn that already streamed must never fail over"
+        );
+    }
+
+    // A reroute caused by a busy or silent local model reads "local model busy";
+    // any other 503 keeps "server error".
+    #[test]
+    fn reroute_reason_names_a_busy_local_model() {
+        let failure = |status: u16, body: &str| -> anyhow::Error {
+            TurnFailure {
+                stdout: String::new(),
+                stderr: String::new(),
+                streamed_output: false,
+                usage: TokenUsage::default(),
+                model_rounds: 0,
+                error: anyhow::Error::new(AgentError::Provider(
+                    ocean_protocol::Error::ProviderError {
+                        status,
+                        body: body.into(),
+                    },
+                )),
+            }
+            .into()
+        };
+        assert_eq!(
+            reroute_reason_for(&failure(503, "local model unavailable: qwen is busy")),
+            "local model busy"
+        );
+        assert_eq!(
+            reroute_reason_for(&failure(503, "upstream overloaded")),
+            "server error"
         );
     }
 
