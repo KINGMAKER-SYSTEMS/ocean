@@ -60,6 +60,17 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   broaden checks to all known tools, automatic follows each tool's conservative
   `requires_permission` classification, and only explicit skip-all may suppress
   checks.
+- `src/tool_hints.rs` builds advisory feedback only. Phase 1 of the agent loop
+  refuses a call missing a `required` property of the tool's own schema before
+  any preview or permission check; nothing is filled in. An unknown tool name
+  keeps the plain `unknown tool: <name>` result (no rename, no execution, no
+  permission check) and may add one advisory line naming up to three close
+  offered tools (one edit away for names under four characters). Because the
+  check reads each tool's own schema, a schema's `required` list must match
+  what `execute` really needs; MCP and plugin schemas are enforced as
+  advertised (top-level `required` only). Regressions: `--lib tool_hints`,
+  `--lib tools::component` and `--test agent_loop_e2e unknown_tool_hint
+  missing_required component_render`.
 - `src/tools/citation.rs` owns the shared source link type for tool output.
   It bounds HTTP(S) URLs, preserves document anchors, and removes URL
   credentials, query parameters and credential-bearing fragments.

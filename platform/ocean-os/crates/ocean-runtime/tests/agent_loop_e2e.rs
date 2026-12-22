@@ -2945,3 +2945,210 @@ async fn repaired_arguments_reach_the_normal_permission_check_with_values_unchan
             if tool_call_id == "call-fixed" && *args == expected
     )));
 }
+
+// ===========================================================================
+// Advisory hints never change what runs.
+// An unknown tool name is answered with the plain unknown-tool error plus an
+// advisory line; the suggested tool is NOT run and the permission policy is NOT
+// asked. A call missing a schema-required argument is refused before the
+// permission check and nothing is filled in; a complete call keeps the normal
+// permission path.
+// ===========================================================================
+
+/// A permission-requiring tool whose schema requires `path`.
+struct RequiresPathTool {
+    ran: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl AgentTool for RequiresPathTool {
+    fn name(&self) -> &str {
+        "needs_path"
+    }
+    fn description(&self) -> &str {
+        "requires a path"
+    }
+    fn parameters(&self) -> Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": { "path": { "type": "string" }, "mode": { "type": "string" } },
+            "required": ["path"]
+        })
+    }
+    fn requires_permission(&self) -> bool {
+        true
+    }
+    async fn execute(&self, _id: &str, args: Value) -> Result<AgentToolResult, String> {
+        self.ran.fetch_add(1, Ordering::SeqCst);
+        Ok(AgentToolResult::text(format!("ran with {args}")))
+    }
+}
+
+fn tool_result<'a>(messages: &'a [Message], id: &str) -> (bool, Vec<&'a str>) {
+    messages
+        .iter()
+        .find_map(|m| match m {
+            Message::ToolResult(tr) if tr.tool_call_id == id => Some((
+                tr.is_error,
+                tr.content.iter().filter_map(|c| c.as_text()).collect(),
+            )),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{id} must have a paired tool_result"))
+}
+
+#[tokio::test]
+async fn unknown_tool_hint_is_advisory_and_never_runs_the_suggestion() {
+    let ran = Arc::new(AtomicUsize::new(0));
+    let (policy, checks) = ScriptedPolicy::always_check(PermissionDecision::Allow);
+    let provider = Arc::new(MockProvider::new(vec![
+        vec![done(
+            vec![
+                tool_call("call-typo", "gatd", serde_json::json!({ "x": 1 })),
+                tool_call("call-far", "deploy_everything", serde_json::json!({})),
+            ],
+            StopReason::ToolUse,
+        )],
+        vec![done(vec![Content::text("done")], StopReason::Stop)],
+    ]));
+    let cfg = base_config(provider)
+        .with_tools(vec![Arc::new(GatedTool { ran: ran.clone() })])
+        .with_permission(policy);
+
+    let run = ocean_runtime::run_agent(&cfg, user("go"), None)
+        .await
+        .expect("unknown tools do not error the run");
+
+    assert_eq!(
+        ran.load(Ordering::SeqCst),
+        0,
+        "the suggested tool must not run"
+    );
+    assert_eq!(
+        checks.load(Ordering::SeqCst),
+        0,
+        "no permission asked for an unknown name"
+    );
+    assert_no_orphan_tool_use(&run.messages);
+
+    let (is_error, texts) = tool_result(&run.messages, "call-typo");
+    assert!(is_error);
+    assert_eq!(
+        texts[0], "unknown tool: gatd",
+        "the plain error is unchanged"
+    );
+    assert_eq!(
+        texts[1],
+        "Nothing was run. Did you mean `gated`? Call again using one exact tool name that was offered."
+    );
+    let (is_error, texts) = tool_result(&run.messages, "call-far");
+    assert!(is_error);
+    assert_eq!(
+        texts,
+        vec!["unknown tool: deploy_everything"],
+        "no hint when nothing is close"
+    );
+}
+
+#[tokio::test]
+async fn missing_required_argument_is_refused_before_permission_and_complete_calls_pass() {
+    let ran = Arc::new(AtomicUsize::new(0));
+    let (policy, checks) = ScriptedPolicy::always_check(PermissionDecision::Allow);
+    let provider = Arc::new(MockProvider::new(vec![
+        vec![done(
+            vec![
+                tool_call(
+                    "call-missing",
+                    "needs_path",
+                    serde_json::json!({ "mode": "w" }),
+                ),
+                tool_call(
+                    "call-complete",
+                    "needs_path",
+                    serde_json::json!({ "path": "a.txt" }),
+                ),
+            ],
+            StopReason::ToolUse,
+        )],
+        vec![done(vec![Content::text("done")], StopReason::Stop)],
+    ]));
+    let cfg = base_config(provider)
+        .with_tools(vec![Arc::new(RequiresPathTool { ran: ran.clone() })])
+        .with_permission(policy);
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let run = ocean_runtime::run_agent(&cfg, user("go"), Some(tx))
+        .await
+        .expect("a refused call does not error the run");
+
+    assert_eq!(
+        checks.load(Ordering::SeqCst),
+        1,
+        "only the complete call is permission-checked"
+    );
+    assert_eq!(ran.load(Ordering::SeqCst), 1, "only the complete call runs");
+    assert_no_orphan_tool_use(&run.messages);
+
+    let (is_error, texts) = tool_result(&run.messages, "call-missing");
+    assert!(is_error);
+    assert_eq!(
+        texts,
+        vec!["tool not run: `needs_path` is missing required argument(s) `path`. Nothing was filled in; call again with every required argument."]
+    );
+    let (is_error, texts) = tool_result(&run.messages, "call-complete");
+    assert!(!is_error);
+    assert_eq!(
+        texts,
+        vec![r#"ran with {"path":"a.txt"}"#],
+        "arguments reach the tool unchanged"
+    );
+
+    let events = collect_events(&mut rx);
+    assert!(
+        !events.iter().any(|e| matches!(
+            e,
+            AgentEvent::ToolExecutionStart { tool_call_id, .. } if tool_call_id == "call-missing"
+        )),
+        "a refused call never starts executing"
+    );
+}
+
+// A built-in whose code defaults an optional key must not be refused by the
+// required-argument check: `component_render` without `props` still runs.
+#[tokio::test]
+async fn component_render_without_props_runs_through_the_loop() {
+    let provider = Arc::new(MockProvider::new(vec![
+        vec![done(
+            vec![tool_call(
+                "call-render",
+                "component_render",
+                serde_json::json!({ "id": "c1", "kind": "table" }),
+            )],
+            StopReason::ToolUse,
+        )],
+        vec![done(vec![Content::text("shown")], StopReason::Stop)],
+    ]));
+    let cfg = base_config(provider.clone()).with_tools(vec![Arc::new(
+        ocean_runtime::tools::component::ComponentRenderTool,
+    )]);
+
+    let run = ocean_runtime::run_agent(&cfg, user("render"), None)
+        .await
+        .expect("turn completes");
+
+    let result = run
+        .messages
+        .iter()
+        .find_map(|m| match m {
+            Message::ToolResult(r) if r.tool_call_id == "call-render" => Some(r.clone()),
+            _ => None,
+        })
+        .expect("a result for the render call");
+    assert!(!result.is_error, "not refused: {:?}", result.content);
+    let text = result
+        .content
+        .iter()
+        .filter_map(|c| c.as_text())
+        .collect::<String>();
+    assert!(!text.contains("missing required"), "{text}");
+}

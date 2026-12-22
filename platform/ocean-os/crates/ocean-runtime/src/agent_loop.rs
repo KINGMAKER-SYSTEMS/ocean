@@ -1343,6 +1343,20 @@ pub async fn run_agent_with_history(
                 continue;
             }
             let tool_obj = tool_index.get(&name).cloned();
+            // Fail closed on a call missing a required argument named by the
+            // tool's own schema: refuse before any permission check or preview,
+            // and never fill anything in. Complete calls continue unchanged.
+            if let Some(missing) = tool_obj.as_ref().and_then(|tool| {
+                crate::tool_hints::missing_required_arguments(&tool.parameters(), &args)
+            }) {
+                gated.push(Gated::ReadyResult {
+                    content: crate::tool_hints::missing_required_message(&name, &missing),
+                    id,
+                    name,
+                    is_error: true,
+                });
+                continue;
+            }
             let explicit_preview = match tool_obj.as_ref() {
                 Some(tool) => tool.explicit_permission_preview(&args),
                 None => Ok(None),
@@ -1525,13 +1539,38 @@ pub async fn run_agent_with_history(
                         args: args.clone(),
                     },
                 );
-                futs.push(run_one(
+                // Unknown name: still the plain unknown-tool error (nothing runs,
+                // the name is never rewritten); add an advisory line naming close
+                // offered tools when there are any.
+                let hint = if tool.is_none() {
+                    if discovery {
+                        crate::tool_hints::unknown_tool_hint(
+                            name,
+                            offered_this_round.iter().map(String::as_str),
+                        )
+                    } else {
+                        crate::tool_hints::unknown_tool_hint(
+                            name,
+                            tool_index.keys().map(String::as_str),
+                        )
+                    }
+                } else {
+                    None
+                };
+                let run = run_one(
                     tool.clone(),
                     id.clone(),
                     name.clone(),
                     args.clone(),
                     &round_span,
-                ));
+                );
+                futs.push(async move {
+                    let mut outcome = run.await;
+                    if let Some(hint) = hint {
+                        outcome.content.push(Content::text(hint));
+                    }
+                    outcome
+                });
             }
             // Run the segment with LIVE completion events: each member's End
             // (and its side-effect events) is emitted the moment that member
