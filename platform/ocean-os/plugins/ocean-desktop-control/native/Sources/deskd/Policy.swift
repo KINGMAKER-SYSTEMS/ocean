@@ -288,6 +288,20 @@ enum SystemPromptPolicy {
     }
 }
 
+// MARK: - What a web page has scrolled out of view
+
+enum ScrollPolicy {
+    /// A browser reports what is scrolled out of view as a line at most 1 point high on the page's top or
+    /// bottom edge. "above" or "below" for such a frame, nil for anything drawn. Read as if they were there,
+    /// they filled the list with the top of the page however far it was scrolled.
+    static func hidden(_ f: CGRect, in page: CGRect) -> String? {
+        guard f.height <= 1, page.height > 40 else { return nil }
+        if abs(f.minY - page.minY) <= 1.5 { return "above" }
+        if abs(f.maxY - page.maxY) <= 1.5 || abs(f.minY - page.maxY) <= 1.5 { return "below" }
+        return nil
+    }
+}
+
 // MARK: - Which window to read
 
 enum WindowPolicy {

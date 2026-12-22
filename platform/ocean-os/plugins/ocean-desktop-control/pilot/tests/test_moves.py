@@ -422,6 +422,21 @@ class Stuck(unittest.TestCase):
         self.assertIn('no app called "Numberz"', said)
         self.assertIn("one of the apps it has", said)
 
+    def test_click_a_box_then_type_is_typing_into_that_box(self):
+        """Live, in a PDF form: four boxes were clicked and typed into, and every second one stayed empty."""
+        def rule(body, idx, srv):
+            n = srv.state["n"] = srv.state.get("n", 0) + 1
+            return chunks(['click "To" ; type "a@example.com" ; click "Subject" ; type "Hello"', 'done "Filled in."'][min(n, 2) - 1])
+        self.h = h = Harness(rule)
+        h.fake("_fake.front", {"app": "Mail"})
+        done = h.wait_done(h.pilot.say("write to a")["task_id"], timeout=20)
+        self.assertTrue(done["ok"], done)
+        steps = [e for e in h.events if e["event"] == "step" and (e["action"] or {}).get("do") == "type"]
+        self.assertEqual(len(steps), 2)
+        self.assertTrue(all(isinstance(e["action"].get("target"), int) for e in steps), steps)
+        mail = h.world()["mail"]
+        self.assertEqual((mail["to"], mail["subject"]), ("a@example.com", "Hello"))
+
     def test_the_same_step_alone_three_times_is(self):
         h, r = self._editor(["key cmd+left"])
         h.wait_event(lambda e: e.get("event") == "caption" and "I'm stuck: key cmd+left" in (e.get("text") or ""), timeout=20)

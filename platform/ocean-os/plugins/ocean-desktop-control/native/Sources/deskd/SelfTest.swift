@@ -323,6 +323,11 @@ enum SelfTest {
         check(FolderPolicy.commonParent(["/Users/sam/Bench/sub/../a.txt", "/Users/sam/Bench//b.txt"]) == "/Users/sam/Bench", "paths are standardised first")
         // which window to read: a sheet in front is the thing to read, Finder's desktop is not
         check(!WindowPolicy.passOver(focusedRole: "AXWindow", hasFocused: true), "a focused window is read")
+        let page = CGRect(x: 340, y: 154, width: 1420, height: 813)
+        check(ScrollPolicy.hidden(CGRect(x: 348, y: 154, width: 1409, height: 1), in: page) == "above", "a line on the page's top edge is scrolled out above")
+        check(ScrollPolicy.hidden(CGRect(x: 348, y: 966, width: 1409, height: 1), in: page) == "below", "a line on its bottom edge is below")
+        check(ScrollPolicy.hidden(CGRect(x: 348, y: 154, width: 1409, height: 18), in: page) == nil, "a heading partly in view is read")
+        check(ScrollPolicy.hidden(CGRect(x: 348, y: 500, width: 1409, height: 1), in: page) == nil, "a rule drawn in the middle is read")
         check(!WindowPolicy.passOver(focusedRole: "AXSheet", hasFocused: true), "a Save sheet in front is read, not the window behind it")
         check(!WindowPolicy.passOver(focusedRole: "AXSystemDialog", hasFocused: true), "a system dialog in front is read")
         check(WindowPolicy.passOver(focusedRole: "AXScrollArea", hasFocused: true), "Finder's desktop is passed over for a real window")

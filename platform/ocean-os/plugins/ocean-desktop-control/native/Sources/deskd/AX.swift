@@ -132,6 +132,7 @@ enum AX {
         let el: AXUIElement
         let parentId: String?
         let depth: Int
+        var page: CGRect? = nil      // the web page it is part of
     }
 
     struct Raw {
@@ -411,7 +412,14 @@ enum AX {
         var error: WireError?
         var abandoned = false
         var unresponsive = false
+        var hidden: [String: Int] = [:]      // items of a web page scrolled out of view, by side
         var lastPhase = "start"
+        /// The window's frame, once read.
+        var windowFrame: CGRect? {
+            lock.lock(); defer { lock.unlock() }
+            guard let f = windowInfo["frame"] as? [CGFloat], f.count == 4 else { return nil }
+            return CGRect(x: f[0], y: f[1], width: f[2], height: f[3])
+        }
         func isAbandoned() -> Bool { lock.lock(); defer { lock.unlock() }; return abandoned }
     }
 
@@ -520,11 +528,13 @@ enum AX {
         let truncated = w.truncated || !finished
         let phase = w.lastPhase
         let unresponsive = w.unresponsive
+        let hidden = w.hidden
         w.lock.unlock()
         if let e = err, elements.isEmpty { throw e }
         res["window"] = windowInfo.isEmpty ? NSNull() : windowInfo
         res["elements"] = elements
         res["truncated"] = truncated
+        if !hidden.isEmpty { res["scrolled_out"] = hidden }
         res["ms"] = round1(monoMs() - t0)
         if unresponsive {
             res["timed_out"] = true
@@ -670,6 +680,11 @@ enum AX {
             let zeroOrNone = r.frame.map { $0.width < 1 || $0.height < 1 } ?? true
             let offscreen = r.frame.map { f in !screens.contains { $0.intersects(f) } } ?? false
             if offscreen && !zeroOrNone { skipChildren = true }
+            if let page = n.page, let f = r.frame, r.focused != true, let side = ScrollPolicy.hidden(f, in: page) {
+                w.lock.lock(); w.hidden[side, default: 0] += 1; w.lock.unlock()
+                continue
+            }
+            let page = r.role == "AXWebArea" ? r.frame.map { f in w.windowFrame.map { f.intersection($0) } ?? f } : n.page
             let isRoot = n.depth == 0
             if (!zeroOrNone && !offscreen) || isRoot {
                 phase("actions of node \(visited)")
@@ -694,7 +709,7 @@ enum AX {
             }
             if !skipChildren && n.depth + 1 <= maxDepth {
                 let pid = emitId ?? n.parentId
-                for c in r.children { queue.append(Node(el: c, parentId: pid, depth: n.depth + 1)) }
+                for c in r.children { queue.append(Node(el: c, parentId: pid, depth: n.depth + 1, page: page)) }
             } else if !skipChildren && !r.children.isEmpty {
                 truncated = true
             }

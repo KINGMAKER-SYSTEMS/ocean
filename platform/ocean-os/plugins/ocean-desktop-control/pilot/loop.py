@@ -405,6 +405,7 @@ class Pilot(object):
         self._batch_moved = False
         self._batch_typed_into = None   # type: Optional[Candidate]
         self._batch_prev = None         # type: Optional[str]
+        self._batch_clicked = None      # type: Optional[Candidate]
         self._all_selected = False
         self.overhead_ms = collections.deque(maxlen=OVERHEAD_KEEP)  # type: Deque[float]
 
@@ -1268,6 +1269,7 @@ class Pilot(object):
         self._batch_moved = False
         self._batch_typed_into = None   # the field the last action of this reply typed into
         self._batch_prev = None         # the kind of the last action of this reply that ran
+        self._batch_clicked = None      # the empty one-line field the last action of this reply clicked
         t_last = t_plan0
         retried = False
         owl_call = self._owl_call and not instant
@@ -3019,6 +3021,14 @@ class Pilot(object):
             if isinstance(out, str):
                 return out
             raw, ob = out
+        field = self._batch_clicked
+        if batch > 0 and field is not None and raw.get("do") == "type" and raw.get("target") is None \
+                and not raw.get("point") and "x" not in raw and "\n" not in str(raw.get("text") or "") \
+                and field.idx in ob.by_idx and ob.by_idx[field.idx].role == field.role:
+            # "click 3 ; type ..." is typing into 3, which makes sure the field has the keyboard first. As two
+            # blind steps, every second box of a PDF form stayed empty: in Preview the click only ended the
+            # edit in the box before it.
+            raw = dict(raw, target=field.idx)
         try:
             a = validate(raw, ob)
         except InvalidAction as e:
@@ -3468,6 +3478,9 @@ class Pilot(object):
         if err is None:
             task.acted.append((a.key(), ob.signature or ""))
             self._batch_prev = a.do
+            self._batch_clicked = g.cand if (a.do in ("click", "press") and not a.mods and g.cand is not None and
+                                             g.cand.role in ("AXTextField", "AXComboBox") and not g.cand.value
+                                             and not g.cand.secure) else None
             self._batch_typed_into = g.cand if (a.do == "type" and g.cand is not None and g.cand.is_text) else None
         if err is not None or not raw.get("_of"):
             # the keys the pilot wrote for a goto are one line of history (the

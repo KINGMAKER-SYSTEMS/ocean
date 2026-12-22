@@ -231,6 +231,19 @@ class Config(unittest.TestCase):
         self.assertEqual(os.stat(p).st_mtime, before)
 
 
+class ScrolledPage(unittest.TestCase):
+    def test_the_list_says_which_way_a_page_goes_on(self):
+        from pilot.observe import observe
+
+        class Client(object):
+            def call(self, method, params=None, timeout=None):
+                return {"app": {"name": "Browser", "pid": 1}, "window": {"title": "Guide", "frame": [0, 0, 900, 700]},
+                        "elements": [{"id": "h", "role": "AXHeading", "title": "Section 7", "frame": [10, 80, 500, 20]}],
+                        "scrolled_out": {"above": 5, "below": 0}} if method == "ax_snapshot" else {}
+        text = observe(Client(), "ax", 120, 0, False, False, None, None).to_text([], show_apps=False)
+        self.assertIn("The page goes on above: scroll", text)
+
+
 class WaitingConnection(unittest.TestCase):
     def test_one_the_server_has_dropped_is_replaced_and_the_request_still_answered(self):
         import http.client

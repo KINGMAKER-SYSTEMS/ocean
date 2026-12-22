@@ -539,6 +539,7 @@ class Observation(object):
         self.mode_used = "ax"
         self.ms = 0.0
         self.truncated = False
+        self.scrolled_out = {}   # type: Dict[str, int]  # items of a web page above and below what is in view
         self.labelled = 0
         self.no_window = False
         self.behind = None       # the app in front, when the look is of a panel that has the keyboard over it
@@ -680,6 +681,9 @@ class Observation(object):
                          else "  (no accessible elements)")
         if self.truncated:
             lines.append("(list truncated)")
+        if self.scrolled_out:
+            lines.append("(Only what is in view is listed. The page goes on %s: scroll, or key cmd+f to find words in it.)"
+                         % " and ".join(k for k in ("above", "below") if self.scrolled_out.get(k)))
         return "\n".join(lines)
 
 
@@ -1023,6 +1027,8 @@ def observe(client, mode: str, cap: int, sparse_threshold: int, want_image: bool
         ob.behind = clean_app(snap.get("behind"))
     ob.window = clean_window(snap.get("window"))
     ob.truncated = bool(snap.get("truncated"))
+    out = snap.get("scrolled_out")
+    ob.scrolled_out = {k: int(v) for k, v in out.items() if k in ("above", "below")} if isinstance(out, dict) else {}
     ob.extra = []
     ob.candidates = build_candidates(snap, cap, ob.extra)
     ob.dialog = dialog_from_snapshot(snap)

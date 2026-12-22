@@ -669,3 +669,11 @@ The shared Studio stopped answering, and the owner chose a hosted model over sta
 - The other two models there: gpt-oss-120b takes no pictures; inkling-2-small answered five of nine with a sentence and no command.
 
 Hard tier, counted by `bench/tally.py`: 95 passes in 309 runs, 17 of 33 tasks passed at least once, 17 run; without the 32 runs the model server never answered, 95 in 277. These mix planners. No Skydive baseline has been run.
+
+- **Batch 61** (all 14 once, thinking on, longer memory): **8 of 14** in 11 minutes; fontbook-sample-pdf joined the seven of batch 60. Two of the six failures were ours:
+  - A browser reports everything scrolled out of view as a line one point high on the page's edge. All of it was listed as if it were on screen, so the list showed the top of a page however far it was scrolled, and a scroll was called "nothing changed". The helper now leaves those out and counts them, and the list says which way the page goes on. Checked in Chrome on a page of 60 sections.
+  - `click 3 ; type "..."` was two blind steps. In a PDF form every second box stayed empty and the form was reported filled. Typing right after a click on an empty one-line field in the same reply is now typing into that field, which checks that it has the keyboard.
+  - Both tasks (preview-fill-form, safari-find-reset-code) then passed 2 of 2; with this planner they had failed 2 of 2.
+- Still failing: collect-by-content copied the files where the check wants them moved ("gather" in the goal could be read either way), merge-chapters put a page out of order, crop and trim ran out of ideas.
+
+Hard tier, counted by `bench/tally.py`: 107 passes in 327 runs, 17 of 33 tasks passed at least once, 17 run; without the 32 runs the model server never answered, 107 in 295. These mix planners. No Skydive baseline has been run.
