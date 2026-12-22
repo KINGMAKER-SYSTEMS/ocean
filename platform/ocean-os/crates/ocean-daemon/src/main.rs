@@ -18635,7 +18635,7 @@ esac
             assert_eq!(entry.as_object().unwrap().len(), 7);
             assert_eq!(
                 entry["local"],
-                json!({"loaded": null, "size_bytes": null, "context_window": null, "expires_at": null, "endpoint": "local"})
+                json!({"loaded": null, "size_bytes": null, "context_window": null, "expires_at": null, "endpoint": "local", "vision": entry["id"] == "qwen3.8:27b-nvfp4"})
             );
         }
         let routes = body["routes"].as_array().expect("routes array");

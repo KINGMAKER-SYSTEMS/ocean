@@ -2020,6 +2020,19 @@ pub(super) mod tests {
         ("mimo-v2.6:9b-nvfp4", &["completion", "tools", "thinking"]),
     ];
 
+    /// What [`OLLAMA_CAPABILITIES`] says about images for the two listed models.
+    fn sight_of_the_tool_models() -> BTreeMap<String, LocalModelState> {
+        [("qwen3.8:27b-nvfp4", true), ("mimo-v2.6:9b-nvfp4", false)]
+            .map(|(model, sees)| {
+                let state = LocalModelState {
+                    vision: Some(sees),
+                    ..Default::default()
+                };
+                (model.to_owned(), state)
+            })
+            .into()
+    }
+
     pub(crate) const STUDIO_TAGS: [(&str, &str); 11] = [
         ("hf.co/mradermacher/UI-TARS-1.5-7B-GGUF:Q8_0", "ui-tars"),
         ("ui-tars-1.5:7b-q8", "ui-tars"),
@@ -2202,6 +2215,7 @@ pub(super) mod tests {
                 size_bytes: Some(36_000_000_000),
                 context_window: Some(32768),
                 expires_at: Some("2026-12-12T12:00:00Z".into()),
+                vision: Some(false),
                 ..Default::default()
             }
         );
@@ -3101,7 +3115,7 @@ pub(super) mod tests {
                 models: vec!["qwen3.8:27b-nvfp4".into(), "mimo-v2.6:9b-nvfp4".into()],
                 ollama_tags: BTreeMap::new(),
                 served_quants: BTreeMap::new(),
-                local: BTreeMap::new(),
+                local: sight_of_the_tool_models(),
                 configured_contexts: BTreeMap::new(),
                 unverified: Vec::new(),
                 reachable: true,
@@ -3165,7 +3179,7 @@ pub(super) mod tests {
                 models: vec!["qwen3.8:27b-nvfp4".into(), "mimo-v2.6:9b-nvfp4".into()],
                 ollama_tags: BTreeMap::new(),
                 served_quants: BTreeMap::new(),
-                local: BTreeMap::new(),
+                local: sight_of_the_tool_models(),
                 configured_contexts: BTreeMap::new(),
                 unverified: Vec::new(),
                 reachable: true,
