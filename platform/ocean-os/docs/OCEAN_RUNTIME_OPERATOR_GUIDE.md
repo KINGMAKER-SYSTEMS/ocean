@@ -67,6 +67,8 @@ starts. In the TUI, run `/permissions` and choose:
 - **Automatically approve** (`automatic`, the default) — run safe/read-only
   tools and pause for tools the runtime classifies as mutating or side-effecting.
 - **Skip all approvals** (`skip_all`) — never pause, even for unsafe actions.
+  The [delete guard](OPERATIONS.md#delete-guard) still refuses to delete
+  protected folders, in every mode.
 
 A mode is captured when a turn starts. If the TUI is already waiting on a
 permission and the daemon confirms `skip_all`, the TUI authorizes only the
@@ -265,13 +267,13 @@ Within the HTTP request helper (`with_retry_observed`), transient HTTP `429`, HT
 - `OCEAN_RETRY_*` only governs retries inside the HTTP request helper (`RetryScope::Request`). Independently, `crates/ocean-runtime/src/agent_loop.rs` can replay a failed model round (`RetryScope::Round`, up to `MAX_ROUND_ATTEMPTS = 3`, `500` ms base backoff doubling per attempt) after an idle stall, dropped stream, per-attempt timeout ceiling, or transient stream error when replay preconditions hold.
 - Note: the supervised LaunchAgent template (`deploy/dev.risingtides.ocean-daemon.plist`) sets `8` / `400` / `8000` for degraded residential links, which overrides the binary defaults when running under launchd.
 
-#### Quota-exhausted responses skip HTTP request-helper retries
+#### Spent accounts are not retried
 
-In the HTTP request helper (`classify_response` in `crates/ocean-protocol/src/retry.rs` and `quota_exhausted_body` in `crates/ocean-protocol/src/error.rs`), a `429` whose response body indicates a spent plan or account allowance is treated as fatal for that request instead of retrying in place. Recognized body markers are `usage_limit_reached`, `insufficient_quota`, `insufficient_balance`, and `"code":"1310"` / `"code":1310`. Skipping request-level retry avoids burning the `OCEAN_RETRY_*` budget on a spent account and lets `ocean-agent`'s account pool switch to another configured account for the same provider.
+`crates/ocean-protocol/src/failure.rs` holds one table of what a provider refusal means. A response that names a spent quota (for example `usage_limit_reached`, `insufficient_quota`, Z.AI `1310`, or a Google `google.rpc.QuotaFailure` with a per-day `Generate…` quota id), an empty balance (any HTTP `402`, `insufficient_balance`, Z.AI `1113`), or a model outside the plan is final for that account. Neither the HTTP request helper (`classify_response`) nor the replay of an ordinary round in `crates/ocean-runtime/src/agent_loop.rs` (`is_transient_stream_error`) sends it again. `ocean-agent`'s account pool switches to another configured account for the same provider; when none can take the request, a turn that has shown no output moves to another provider.
 
-For Google/Gemini (`crates/ocean-protocol/src/providers/google.rs`), structured `429` `RESOURCE_EXHAUSTED` responses carrying a daily free-tier `google.rpc.QuotaFailure` (`GenerateRequestsPerDayPerProjectPerModel-FreeTier` or `GenerateContentInputTokensPerModelPerDay-FreeTier`) also skip HTTP request-helper retry.
+A `429` that spends the account is remembered until its stated reset, or for 30 minutes when the provider stated none, so automatic fallback skips the provider meanwhile. An explicit request still goes out and clears the record when it succeeds.
 
-This exemption applies only to the HTTP request helper: if no alternate account is available and the `429` surfaces to `crates/ocean-runtime/src/agent_loop.rs`, `is_transient_stream_error` still treats any HTTP `429` `ProviderError` as transient and can replay the round (up to `MAX_ROUND_ATTEMPTS = 3`) when no nonblank output was emitted.
+A request loop that has used all its `OCEAN_RETRY_*` attempts is final as well: an ordinary round does not start another one.
 
 #### Per-attempt round timeout ceiling (`[provider_round_timeout_secs]`)
 
@@ -293,7 +295,7 @@ glm = 1800
 "glm/glm-5.4" = 2400
 ```
 
-Separate streaming transport deadlines live in `crates/ocean-protocol/src/http.rs`: `OCEAN_PROVIDER_CONNECT_SECS` (default `10`s) bounds TCP/TLS connection establishment, and `OCEAN_PROVIDER_STALL_SECS` (default `120`s) sets the idle-stall limit (`provider_round_idle_timeout`), independent of the per-attempt round ceiling (`provider_round_timeout`). For HTTP providers, `OCEAN_PROVIDER_STALL_SECS` is enforced as the transport's byte-level read timeout (including SSE keepalives and incomplete frames). For non-HTTP / delegated `native-cli` providers (`crates/ocean-runtime/src/agent_loop.rs`), it drives an event-idle timer that is disabled while a real native command (any open `NativeToolStart` ID other than the synthetic `"native-cli"` delegation marker) is running — silent open native commands can exceed `OCEAN_PROVIDER_STALL_SECS` without triggering an idle timeout and remain bounded only by the per-attempt wall-clock ceiling (`provider_round_timeout`).
+Separate streaming transport deadlines live in `crates/ocean-protocol/src/http.rs`: `OCEAN_PROVIDER_CONNECT_SECS` (default `10`s) bounds TCP/TLS connection establishment, and `OCEAN_PROVIDER_STALL_SECS` (default `120`s) sets the idle-stall limit (`provider_round_idle_timeout`), independent of the per-attempt round ceiling (`provider_round_timeout`). For HTTP providers, `OCEAN_PROVIDER_STALL_SECS` is enforced as the transport's byte-level read timeout (including SSE keepalives and incomplete frames). For non-HTTP / delegated `native-cli` providers (`crates/ocean-runtime/src/agent_loop.rs`), it drives an event-idle timer that is disabled while a real native command (any open `NativeToolStart` ID other than the synthetic `"native-cli"` delegation marker) is running — silent open native commands can exceed `OCEAN_PROVIDER_STALL_SECS` without triggering an idle timeout and remain bounded only by the per-attempt wall-clock ceiling (`provider_round_timeout`). A `native-cli` turn uses an idle limit of at least `600`s (`NATIVE_QUIET_SECS`), because a CLI can print nothing while it waits for its model: a longer `OCEAN_PROVIDER_STALL_SECS` raises that limit, a shorter one does not lower it.
 
 ### Browser backend
 
@@ -449,6 +451,8 @@ The binary command name is `ocean-rs` and supports:
 ocean-rs health
 ocean-rs prompt [--yolo] [--max-turns N] <prompt...>
 ocean-rs sessions
+ocean-rs extension list [--project-id UUID]
+ocean-rs extension status ID
 ```
 
 When running from Cargo, include the Cargo separator before CLI args:
@@ -504,6 +508,7 @@ the `health` and `ready` route handlers in `crates/ocean-daemon/src/main.rs`.
   state.
 - Body: `{"ok":true,"service":"ocean-daemon","version":"<v>","backend":"<name>","persist_failures_total":<n>}`.
   `persist_failures_total` mirrors `ocean_persist_failures_total` in `GET /metrics` — it is the count of dropped call-transcript writes since daemon start. `0` is healthy; a non-zero value means the SQLite room store is silently losing writes.
+- `session_messages` is the level of `message_id` support (`1`: a repeated turn request returns the first turn). `message_writes_pending` counts turn outcomes that could not be saved to their message row yet; the daemon retries them, and `0` is healthy.
 - Says nothing about whether a provider/credential is configured. A daemon with
   no API key still answers `/health` with 200.
 
@@ -675,6 +680,24 @@ See [Ops: Local Whisper transcription server](../ops/README.md#local-whisper-tra
 for prerequisites, model selection, idempotent re-runs, logs, offline verification,
 and uninstall/purge commands.
 
+### Local reply voice
+
+Ocean can read replies aloud with a speech server you run, instead of xAI. Any
+server that answers the OpenAI-style `POST /v1/audio/speech` works, such as
+Kokoro-FastAPI, speaches or a Piper wrapper. Add this to `ocean.toml` and restart
+the daemon:
+
+```toml
+[voice.tts]
+local_url = "http://127.0.0.1:8880"
+local_voice = "af_heart"   # optional; default "alloy"
+local_model = "kokoro"     # optional; default "tts-1"
+```
+
+If that server is down, the reply is sent to xAI instead. To keep reply text on
+your own machines, add `providers = ["local"]`. `GET /health` shows the order under
+`tts`. Phone calls still speak through xAI.
+
 ## HTTP API quick reference
 
 Full daemon route table, read from `crates/ocean-daemon/src/main.rs` (the
@@ -697,7 +720,7 @@ GET    /ready                             readiness (model/credentials wired)
 GET    /metrics                           Prometheus text (v0.0.4); Content-Type: text/plain; version=0.0.4
 
 # Agent product API (session-scoped — first-party surfaces)
-POST   /v1/agent/turns                    submit a turn { prompt, cwd, session_id, ... }
+POST   /v1/agent/turns                    submit a turn { prompt, cwd, session_id, message_id, ... }; a repeated message_id returns the first turn
 POST   /v1/agent/voice                    submit a voice turn (transcribed prompt; voice surface)
 GET    /v1/agent/events                   SSE stream; ?session_id=<id> scopes to one session
 POST   /v1/agent/canvas/fulfill           Slack canvas bridge posts a fulfilled read/list/create result {session_id, op, result}
@@ -757,9 +780,11 @@ GET    /v1/observatory/snapshot           consistent projection at a watermark c
 GET    /v1/observatory/events             SSE live tail with durable resume (Last-Event-ID or ?after=), reset/gap frames, 3s keepalive
 GET    /v1/observatory/replay             ascending bounded JSON event pages (?after=<cursor>&through=&limit=&filter=), 410 on retention-crossed ranges
 
-# Extensions (read-only Phase 1 state; never executes package code)
-GET    /v1/extensions/{id}/inspect        installed/trusted/enabled projection (?project_id=<registered-uuid>)
-GET    /v1/extensions/{id}/doctor         static state/digest/manifest/trust diagnostics (?project_id=<registered-uuid>)
+# Extensions (read-only; never executes package code; `runtime` and `services` are the supervisor's cached status)
+GET    /v1/extensions                     every extension with registry state {state_revision, extensions:[{extension, runtime}]} (?project_id=<registered-uuid>); 503 extension_state_busy with retryable:true while a writer holds the registry
+GET    /v1/extensions/{id}/inspect        installed/trusted/enabled projection plus runtime (?project_id=<registered-uuid>)
+GET    /v1/extensions/{id}/doctor         static state/digest/manifest/trust diagnostics plus runtime (?project_id=<registered-uuid>)
+GET    /v1/extensions/{id}/status         cached runtime status only {id, probe_run:false, services}; starts and probes nothing; empty services when nothing is cached
 GET    /v1/requests                       list async requests
 POST   /v1/requests                       enqueue an async request
 POST   /v1/requests/{id}/cancel           cancel an in-flight request

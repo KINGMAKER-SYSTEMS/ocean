@@ -513,7 +513,8 @@ impl CapabilityProvider for BuiltinProvider {
                         ));
                     }
                     "bash" => {
-                        let mut bash = crate::tools::bash::BashTool::for_cwd(ctx.cwd.clone());
+                        let mut bash = crate::tools::bash::BashTool::for_cwd(ctx.cwd.clone())
+                            .with_session(session_id.clone());
                         if ctx.artifacts {
                             bash = bash.with_artifacts(self.artifacts_for(session_id));
                         }

@@ -76,6 +76,10 @@ const MAX_DYNAMIC_SEARCH_TEXT_CHARS: usize = 4_096;
 const MAX_DYNAMIC_SEARCH_CATALOG_TOOLS: usize = 4_096;
 const MAX_DYNAMIC_TOOL_SCHEMA_BYTES: usize = 128 * 1024;
 const MAX_DYNAMIC_DECLARATION_BYTES: usize = 512 * 1024;
+/// Shortest quiet limit for a delegated native CLI. An HTTP stream sends
+/// keep-alive bytes while a model thinks; a CLI can print nothing until its
+/// model answers, so the HTTP stall limit would stop healthy runs.
+const NATIVE_QUIET_SECS: u64 = 600;
 
 /// What failed in a provider round, in a fixed vocabulary safe to log.
 fn failure_kind(error: &AgentError) -> &'static str {
@@ -170,15 +174,12 @@ impl<'a> SearchableTool<'a> {
         }
     }
 
-    fn score(&self, query: &str, terms: &HashSet<&str>) -> u32 {
-        let phrase_score = if self.name == query {
-            1_000
-        } else if self.name.starts_with(query) {
-            500
-        } else if self.name.contains(query) {
-            250
-        } else {
-            0
+    fn score(&self, query: Option<&str>, terms: &HashSet<&str>) -> u32 {
+        let phrase_score = match query {
+            Some(query) if self.name == query => 1_000,
+            Some(query) if self.name.starts_with(query) => 500,
+            Some(query) if self.name.contains(query) => 250,
+            _ => 0,
         };
         phrase_score
             + terms
@@ -416,17 +417,39 @@ fn dynamic_declarations_for_messages(
     declarations
 }
 
+/// Text of the newest user message that has any, steering included.
+fn latest_user_text(messages: &[Message]) -> String {
+    messages
+        .iter()
+        .rev()
+        .find_map(|message| {
+            let Message::User { content, .. } = message else {
+                return None;
+            };
+            let text: Vec<_> = content.iter().filter_map(Content::as_text).collect();
+            let text = text.join(" ");
+            (!text.trim().is_empty()).then_some(text)
+        })
+        .unwrap_or_default()
+}
+
 fn search_dynamic_tools(
     catalog: &[SearchableTool<'_>],
     loaded: &mut LoadedDynamicTools,
     args: &Value,
+    request: &str,
 ) -> std::result::Result<String, String> {
-    let query = args
-        .get("query")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|query| !query.is_empty())
-        .ok_or_else(|| "search_tools requires a non-empty string `query`".to_string())?;
+    const NEEDS_QUERY: &str =
+        r#"search_tools requires a non-empty string `query`, for example {"query":"browser"}"#;
+    let query = match args.get("query") {
+        None | Some(Value::Null) => "",
+        Some(Value::String(query)) => query.trim(),
+        Some(_) => return Err(NEEDS_QUERY.into()),
+    };
+    // A local model's server can lose `query` call after call, whatever the
+    // error says. Search for what the user asked instead of failing the turn:
+    // the catalog holds only tools this turn may already use.
+    let blank = query.is_empty();
 
     if query.chars().count() > MAX_DYNAMIC_SEARCH_QUERY_CHARS {
         return Err(format!(
@@ -434,16 +457,42 @@ fn search_dynamic_tools(
         ));
     }
 
-    let normalized = query.to_ascii_lowercase();
+    let normalized = if blank {
+        // Keep the end: goals and room history are put before the user's words.
+        let skip = request
+            .chars()
+            .count()
+            .saturating_sub(MAX_DYNAMIC_SEARCH_TEXT_CHARS);
+        request
+            .chars()
+            .skip(skip)
+            .collect::<String>()
+            .to_ascii_lowercase()
+    } else {
+        query.to_ascii_lowercase()
+    };
+    // Prose is full of short words that match any description; a query is not.
+    let shortest_term = if blank { 4 } else { 1 };
     let terms = normalized
         .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|term| !term.is_empty())
+        .filter(|term| term.len() >= shortest_term)
         .collect();
+    let named: HashSet<&str> = if blank {
+        normalized
+            .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let mut ranked: Vec<_> = catalog
         .iter()
         .filter_map(|tool| {
-            let score = tool.score(&normalized, &terms);
-            (score > 0).then_some((score, tool.definition))
+            // A tool the request names outranks any number of word matches.
+            let score = (
+                named.contains(tool.name.as_str()),
+                tool.score((!blank).then_some(normalized.as_str()), &terms),
+            );
+            (score.1 > 0 || score.0).then_some((score, tool.definition))
         })
         .collect();
     ranked.sort_by(|(left_score, left), (right_score, right)| {
@@ -452,6 +501,9 @@ fn search_dynamic_tools(
             .then_with(|| left.name.cmp(&right.name))
     });
     ranked.truncate(MAX_DYNAMIC_SEARCH_RESULTS);
+    if blank && ranked.is_empty() {
+        return Err(NEEDS_QUERY.into());
+    }
 
     let mut matches = Vec::with_capacity(ranked.len());
     let mut excluded_count = 0usize;
@@ -477,14 +529,18 @@ fn search_dynamic_tools(
             "already_loaded": was_loaded
         }));
     }
-    serde_json::to_string(&serde_json::json!({
+    let mut result = serde_json::json!({
         "query": query,
         "matches": matches,
         "loaded_count": loaded.names.len(),
         "loaded_limit": MAX_DYNAMIC_TOOLS,
         "excluded_count": excluded_count
-    }))
-    .map_err(|error| format!("failed to encode search result: {error}"))
+    });
+    if blank {
+        result["note"] = "`query` was missing, so the user's latest message was searched. Call a loaded tool in the next round.".into();
+    }
+    serde_json::to_string(&result)
+        .map_err(|error| format!("failed to encode search result: {error}"))
 }
 
 const TURN_LIMIT_NOTE: &str = "I reached the step limit for this turn.";
@@ -771,6 +827,7 @@ pub async fn run_agent_with_history(
             &system_prompt,
             trim_window,
             trim_reply,
+            |message| local_trim.trim_estimate(message),
         );
         // Preserve the most recent real user instruction when a long tool
         // loop outlasts it, on every provider: the trim keeps the newest
@@ -794,7 +851,7 @@ pub async fn run_agent_with_history(
         // the model both the goal and the task. The quarter-window bound keeps
         // the whole message from crowding out the tool output.
         if let Some(index) = latest_operator_input.filter(|index| !kept.contains(index)) {
-            let cost = estimate_tokens_json(&provider_history[index]);
+            let cost = local_trim.trim_estimate(&provider_history[index]);
             let goal = ocean_protocol::session_goal::newest(&provider_history[index..=index])
                 .map_or(0, |(_, block)| estimate_tokens_json(&block));
             let window = trim_window as usize;
@@ -804,6 +861,7 @@ pub async fn run_agent_with_history(
                     &system_prompt,
                     trim_window,
                     trim_reply.saturating_add(u32::try_from(cost).unwrap_or(u32::MAX)),
+                    |message| local_trim.trim_estimate(message),
                 );
                 if !kept.contains(&index) {
                     kept.insert(0, index);
@@ -893,7 +951,12 @@ pub async fn run_agent_with_history(
         let mut streamed_text = String::new();
 
         let timeout_secs = config.turn_timeout_secs();
-        let idle = ocean_protocol::http::StreamingTimeouts::from_env().stall;
+        let stall = ocean_protocol::http::StreamingTimeouts::from_env().stall;
+        let idle = if config.model.api == "native-cli" {
+            stall.max(std::time::Duration::from_secs(NATIVE_QUIET_SECS))
+        } else {
+            stall
+        };
         // HTTP uses the transport's byte-level read timeout, including SSE
         // keepalives and incomplete frames. Other providers expose only events.
         let event_idle = config
@@ -1393,7 +1456,12 @@ pub async fn run_agent_with_history(
                     let catalog = search_catalog.get_or_insert_with(|| {
                         SearchableTool::catalog(&tool_defs, top_level_discovery)
                     });
-                    search_dynamic_tools(catalog, &mut loaded_state, &args)
+                    search_dynamic_tools(
+                        catalog,
+                        &mut loaded_state,
+                        &args,
+                        &latest_user_text(&messages),
+                    )
                 } else {
                     Err("search_tools needs another tool-use round to activate matches".into())
                 };
@@ -1944,14 +2012,18 @@ async fn approve_native_relaunch(config: &AgentConfig, turn: u32) -> Result<()> 
     }
 }
 
+/// A rate limit or an overloaded provider. An exhausted request loop is final:
+/// it already sent the request as often as allowed.
 fn is_transient_stream_error(err: &AgentError) -> bool {
-    matches!(
-        err,
-        AgentError::Provider(ocean_protocol::Error::ProviderError {
-            status: 429 | 500..=599,
-            ..
-        })
-    )
+    use ocean_protocol::{Error, FailureClass};
+    match err {
+        AgentError::Provider(Error::RetryExhausted { .. }) => false,
+        AgentError::Provider(error) => matches!(
+            error.failure().class,
+            FailureClass::RateLimited | FailureClass::Overloaded
+        ),
+        _ => false,
+    }
 }
 
 /// A tool call after the permission gate: either cleared to run or denied.
@@ -2461,6 +2533,8 @@ struct LocalTrim {
     /// Real prompt tokens per estimated token: the highest trusted sample this
     /// run, >= 1.
     density: f64,
+    /// The model is sent images, not the note that replaces them.
+    sends_images: bool,
 }
 
 impl LocalTrim {
@@ -2475,6 +2549,18 @@ impl LocalTrim {
         Self {
             enabled: matches!(model.provider.as_str(), "ollama" | "llama-cpp" | "mesh"),
             density: 1.0,
+            sends_images: model.supports_images,
+        }
+    }
+
+    /// What `message` costs in the history trim. A local route counts an image
+    /// at its [`image_tokens`]: by its base64 length one screenshot looks
+    /// larger than a small window, and everything before it would be dropped.
+    fn trim_estimate(&self, message: &Message) -> usize {
+        if self.enabled {
+            estimate_with_images(message, self.sends_images, true)
+        } else {
+            estimate_tokens_json(message)
         }
     }
 
@@ -2517,7 +2603,10 @@ impl LocalTrim {
         // image base64 the server never saw would dilute the ratio.
         estimate_tokens_json(&system_prompt)
             + tools_estimate
-            + messages.iter().map(sent_estimate).sum::<usize>()
+            + messages
+                .iter()
+                .map(|message| sent_estimate(message, self.sends_images))
+                .sum::<usize>()
     }
 
     /// Cuts the request's tool-result text, on a local route, when the trim
@@ -2543,7 +2632,7 @@ impl LocalTrim {
             .saturating_sub(reply as usize)
             .saturating_sub(estimate_tokens_json(&system_prompt))
             .saturating_sub(window as usize / 20);
-        fit_tool_results(messages, budget);
+        fit_tool_results(messages, budget, self.sends_images);
     }
 
     /// Records the server's count for a request estimated at `estimated`.
@@ -2560,28 +2649,61 @@ impl LocalTrim {
     }
 }
 
-/// What an image costs in [`fit_tool_results`]'s count, in place of its base64
-/// length. No local route takes image input, so the encoder sends a one-line
-/// note of under 100 bytes in place of each image.
-const SENT_IMAGE_TOKENS: usize = 24;
+/// The least an image costs on a local route whose model takes images. Vision
+/// encoders commonly spend about one token per 32x32 pixels, so a 1280x800
+/// screenshot is about 1,000; this leaves some room, and
+/// [`LocalTrim::observe`] corrects for a model that spends more.
+const SENT_IMAGE_TOKENS: usize = 1_500;
+
+/// The most one image counts for. An encoder scales a large photo down, so its
+/// cost stops growing while its bytes do not.
+const MAX_IMAGE_TOKENS: usize = 4_096;
+
+/// What an image costs on a local route whose model takes none: the encoder
+/// sends a note of about 200 bytes in its place.
+const OMITTED_IMAGE_TOKENS: usize = 64;
+
+/// What an image of `base64_len` costs on a local route. One that is sent
+/// grows with its bytes, so a tall full-page capture counts for more: a
+/// screenshot JPEG spends well over 64 base64 bytes on 32x32 pixels.
+fn image_tokens(base64_len: usize, sent: bool) -> usize {
+    if sent {
+        (base64_len / 64).clamp(SENT_IMAGE_TOKENS, MAX_IMAGE_TOKENS)
+    } else {
+        OMITTED_IMAGE_TOKENS
+    }
+}
 
 /// The plain estimate of `message` as a local route sends it. Local routes do
-/// not replay assistant thinking, and an image counts as
-/// [`SENT_IMAGE_TOKENS`] rather than its base64 length, which would otherwise
-/// make one screenshot look larger than a whole window.
-fn sent_estimate(message: &Message) -> usize {
+/// not replay assistant thinking, and an image counts as [`image_tokens`] rather
+/// than its base64 length, which would otherwise make one screenshot look
+/// larger than a whole window.
+fn sent_estimate(message: &Message, sends_images: bool) -> usize {
+    estimate_with_images(message, sends_images, false)
+}
+
+/// The plain estimate of `message` with each image counted by [`image_tokens`],
+/// and assistant thinking counted only when `thinking` says so.
+fn estimate_with_images(message: &Message, sends_images: bool, thinking: bool) -> usize {
     let mut message = message.clone();
     let content = match &mut message {
         Message::User { content, .. } => content,
         Message::Assistant(assistant) => &mut assistant.content,
         Message::ToolResult(result) => &mut result.content,
     };
-    let images = content
+    let images: usize = content
         .iter()
-        .filter(|part| matches!(part, Content::Image { .. }))
-        .count();
-    content.retain(|part| !matches!(part, Content::Image { .. } | Content::Thinking { .. }));
-    estimate_tokens_json(&message) + images * SENT_IMAGE_TOKENS
+        .map(|part| match part {
+            Content::Image { data, .. } => image_tokens(data.len(), sends_images),
+            _ => 0,
+        })
+        .sum();
+    content.retain(|part| match part {
+        Content::Image { .. } => false,
+        Content::Thinking { .. } => thinking,
+        _ => true,
+    });
+    estimate_tokens_json(&message) + images
 }
 
 /// Cuts the text of tool results so `messages` fits `budget` estimated tokens,
@@ -2596,8 +2718,13 @@ fn sent_estimate(message: &Message) -> usize {
 /// instruction and every call/result pair stay. When even the most cut
 /// results would not fit, the request is left alone: the overage is not in the
 /// results, and cutting them would lose them for nothing.
-fn fit_tool_results(messages: &mut [Message], budget: usize) -> Option<usize> {
-    let size = |messages: &[Message]| messages.iter().map(sent_estimate).sum::<usize>();
+fn fit_tool_results(messages: &mut [Message], budget: usize, sends_images: bool) -> Option<usize> {
+    let size = |messages: &[Message]| {
+        messages
+            .iter()
+            .map(|message| sent_estimate(message, sends_images))
+            .sum::<usize>()
+    };
     let before = size(messages);
     if before <= budget {
         return None;
@@ -2713,20 +2840,27 @@ pub fn trim_to_context_window(
     context_window: u32,
     max_tokens: u32,
 ) -> Vec<Message> {
-    trim_indices_to_context_window(messages, system_prompt, context_window, max_tokens)
-        .into_iter()
-        .map(|index| messages[index].clone())
-        .collect()
+    trim_indices_to_context_window(
+        messages,
+        system_prompt,
+        context_window,
+        max_tokens,
+        estimate_tokens_json,
+    )
+    .into_iter()
+    .map(|index| messages[index].clone())
+    .collect()
 }
 
 /// [`trim_to_context_window`] expressed as the ordered indices of the kept
 /// messages, so request-only projections stay aligned to exact transcript
-/// ordinals through every trim.
+/// ordinals through every trim. `cost` estimates one message's tokens.
 fn trim_indices_to_context_window(
     messages: &[Message],
     system_prompt: &str,
     context_window: u32,
     max_tokens: u32,
+    cost: impl Fn(&Message) -> usize,
 ) -> Vec<usize> {
     if messages.is_empty() {
         return Vec::new();
@@ -2750,7 +2884,7 @@ fn trim_indices_to_context_window(
     let mut used = 0usize;
     let mut keep_from = messages.len();
     for (idx, msg) in messages.iter().enumerate().rev() {
-        let cost = estimate_tokens_json(msg);
+        let cost = cost(msg);
         let is_last = idx == messages.len() - 1;
         if !is_last && used + cost > budget {
             break;
@@ -3211,10 +3345,15 @@ mod tests {
             tool_result("big", &format!("{}{footer}", "a".repeat(40_000))),
             tool_result("small", &"b".repeat(400)),
         ];
-        let size = |messages: &[Message]| messages.iter().map(sent_estimate).sum::<usize>();
+        let size = |messages: &[Message]| {
+            messages
+                .iter()
+                .map(|message| sent_estimate(message, false))
+                .sum::<usize>()
+        };
         assert!(size(&messages) > 5_000);
 
-        let cap = fit_tool_results(&mut messages, 5_000).expect("over budget, so cut");
+        let cap = fit_tool_results(&mut messages, 5_000, false).expect("over budget, so cut");
         assert!(size(&messages) <= 5_000, "{}", size(&messages));
         assert!((400..40_000).contains(&cap), "{cap}");
         let texts = texts(&messages);
@@ -3232,7 +3371,7 @@ mod tests {
     fn fitting_leaves_alone_what_fits_and_what_cutting_cannot_fit() {
         let mut fits = vec![user("hi"), call_with(&["one"]), tool_result("one", "ok")];
         let before = texts(&fits);
-        assert_eq!(fit_tool_results(&mut fits, 1_000), None);
+        assert_eq!(fit_tool_results(&mut fits, 1_000, false), None);
         assert_eq!(texts(&fits), before);
 
         // The overage is in the instruction, not the result: cutting the
@@ -3243,7 +3382,7 @@ mod tests {
             tool_result("one", &"é".repeat(5_000)),
         ];
         let before = texts(&hopeless);
-        assert_eq!(fit_tool_results(&mut hopeless, 1_000), None);
+        assert_eq!(fit_tool_results(&mut hopeless, 1_000, false), None);
         assert_eq!(texts(&hopeless), before);
     }
 
@@ -3348,9 +3487,57 @@ mod tests {
             tool_result("read", &"r".repeat(8_000)),
         ];
         let before = texts(&messages);
-        assert_eq!(fit_tool_results(&mut messages, 6_000), None);
+        assert_eq!(fit_tool_results(&mut messages, 6_000, false), None);
         assert_eq!(texts(&messages), before);
         assert!(messages.iter().map(estimate_tokens_json).sum::<usize>() > 6_000);
+    }
+
+    #[test]
+    fn a_local_route_counts_an_image_at_what_it_sends() {
+        let mut shot = tool_result("shot", "the screen");
+        if let Message::ToolResult(result) = &mut shot {
+            result.content.push(Content::Image {
+                data: "i".repeat(100 * 1024),
+                mime_type: "image/jpeg".into(),
+            });
+        }
+        let messages = vec![
+            user("find the button"),
+            call_with(&["read"]),
+            tool_result("read", &"r".repeat(8_000)),
+            call_with(&["shot"]),
+            shot,
+            call_with(&["next"]),
+            tool_result("next", "clicked"),
+        ];
+        let mut model = Model::openai_compat("ollama", "local-model", "", 16_384, 2_048);
+        let kept = |model: &Model| {
+            let trim = LocalTrim::for_model(model);
+            trim_indices_to_context_window(&messages, "", 16_384, 2_048, |message| {
+                trim.trim_estimate(message)
+            })
+            .len()
+        };
+        let sent = |model: &Model| LocalTrim::for_model(model).request_estimate("", 0, &messages);
+
+        // The note in place of the image, then the image itself: either way
+        // the 100 KB of base64 does not push out the history before it.
+        assert_eq!(kept(&model), messages.len());
+        let omitted = sent(&model);
+        model.supports_images = true;
+        assert_eq!(kept(&model), messages.len());
+        assert_eq!(
+            sent(&model) - omitted,
+            image_tokens(100 * 1024, true) - OMITTED_IMAGE_TOKENS
+        );
+        // A full-page capture costs more than an ordinary one.
+        assert_eq!(image_tokens(200 * 1024, true), 3_200);
+        // A multi-megabyte photo stops at the ceiling.
+        assert_eq!(image_tokens(4 * 1024 * 1024, true), MAX_IMAGE_TOKENS);
+        assert_eq!(image_tokens(256 * 1024, false), OMITTED_IMAGE_TOKENS);
+        // Other providers keep the plain estimate.
+        model.provider = "glm".into();
+        assert!(kept(&model) < messages.len());
     }
 
     #[test]
@@ -3406,6 +3593,71 @@ mod tests {
     }
 
     #[test]
+    fn a_blank_tool_search_uses_the_users_words() {
+        let tool = |name: &str, description: &str| ocean_protocol::Tool {
+            name: name.into(),
+            description: description.into(),
+            parameters: serde_json::json!({"type": "object"}),
+        };
+        let mut tools = vec![
+            tool("send_email", "Send an email with this text to that person"),
+            tool("desktop_screenshot", "Capture the whole screen"),
+            tool("zz_plain", "Nothing alike"),
+            tool("mcp__gh-x__run", "Go"),
+        ];
+        // Decoys that match two words of the request by name.
+        tools.extend((0..12).map(|i| tool(&format!("browser_page_{i:02}"), "Web")));
+        let catalog = SearchableTool::catalog(&tools, false);
+        let search = |args: Value, request: &str| {
+            let mut loaded = LoadedDynamicTools::default();
+            search_dynamic_tools(&catalog, &mut loaded, &args, request).map(|text| {
+                let json: Value = serde_json::from_str(&text).unwrap();
+                (loaded.names, json)
+            })
+        };
+        let request = "Open the browser page, use zz_plain, then call desktop_screenshot once.";
+        for args in [
+            serde_json::json!({}),
+            Value::Null,
+            serde_json::json!({"query": null}),
+            serde_json::json!({"query": "  "}),
+        ] {
+            let (names, json) = search(args, request).expect("falls back to the request");
+            // Tools the request names come first, over the decoys.
+            assert_eq!(&names[..2], ["desktop_screenshot", "zz_plain"]);
+            assert_eq!(names.len(), MAX_DYNAMIC_SEARCH_RESULTS);
+            assert!(json["note"].as_str().unwrap().contains("was missing"));
+            // The user's words are not copied into the durable result.
+            assert_eq!(json["query"], "");
+        }
+        // Text Ocean puts before a long message does not hide the user's words.
+        let framed = format!("{} {request}", "browser goal ".repeat(1_000));
+        let (names, _) = search(serde_json::json!({}), &framed).unwrap();
+        assert_eq!(&names[..2], ["desktop_screenshot", "zz_plain"]);
+        // A name with a hyphen, as MCP servers may have.
+        let (names, _) = search(serde_json::json!({}), "run mcp__gh-x__run now").unwrap();
+        assert_eq!(names, ["mcp__gh-x__run"]);
+        // Short words do not match every description.
+        let (names, _) = search(serde_json::json!({}), "to an it: capture").unwrap();
+        assert_eq!(names, ["desktop_screenshot"]);
+
+        // A real query ignores the request and carries no note.
+        let (names, json) = search(serde_json::json!({"query": "email"}), request).unwrap();
+        assert_eq!(names, ["send_email"]);
+        assert!(json.get("note").is_none());
+
+        // Nothing to go on, or a wrong type: an error that shows the shape.
+        for (args, request) in [
+            (serde_json::json!({}), "b"),
+            (serde_json::json!({}), ""),
+            (serde_json::json!({"query": 5}), request),
+        ] {
+            let error = search(args, request).unwrap_err();
+            assert!(error.contains(r#"{"query":"browser"}"#), "{error}");
+        }
+    }
+
+    #[test]
     fn dynamic_tool_search_is_deterministic_and_enforces_both_caps() {
         let tools: Vec<ocean_protocol::Tool> = (0..20)
             .map(|index| ocean_protocol::Tool {
@@ -3416,9 +3668,13 @@ mod tests {
             .collect();
         let mut loaded = LoadedDynamicTools::default();
         let catalog = SearchableTool::catalog(&tools, false);
-        let result =
-            search_dynamic_tools(&catalog, &mut loaded, &serde_json::json!({"query": "tool"}))
-                .expect("search succeeds");
+        let result = search_dynamic_tools(
+            &catalog,
+            &mut loaded,
+            &serde_json::json!({"query": "tool"}),
+            "",
+        )
+        .expect("search succeeds");
         let json: Value = serde_json::from_str(&result).expect("JSON result");
         let matches = json["matches"].as_array().expect("matches");
         let names: Vec<&str> = matches
@@ -3442,6 +3698,7 @@ mod tests {
                 &catalog,
                 &mut loaded,
                 &serde_json::json!({"query": format!("tool{index:02}")}),
+                "",
             )
             .expect("exact-name search succeeds");
         }
@@ -3461,6 +3718,7 @@ mod tests {
             &catalog,
             &mut loaded,
             &serde_json::json!({"query": "tool19"}),
+            "",
         )
         .expect("post-cap search succeeds");
         let json: Value = serde_json::from_str(&result).expect("JSON result");
@@ -3495,6 +3753,7 @@ mod tests {
             &catalog,
             &mut loaded,
             &serde_json::json!({"query": "oversized"}),
+            "",
         )
         .expect("search succeeds");
         let json: Value = serde_json::from_str(&result).expect("JSON result");
@@ -3524,6 +3783,7 @@ mod tests {
             &catalog,
             &mut loaded,
             &serde_json::json!({"query": "large"}),
+            "",
         )
         .expect("bounded search succeeds");
         let bytes = tools
@@ -3543,6 +3803,7 @@ mod tests {
             &catalog,
             &mut loaded,
             &serde_json::json!({"query": "large"}),
+            "",
         )
         .expect("post-budget search succeeds");
         let json: Value = serde_json::from_str(&result).expect("JSON result");
@@ -3930,6 +4191,27 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn native_quiet_model_request_between_steps_finishes() {
+        let started = tokio::time::Instant::now();
+        timed_native(
+            vec![
+                (0, native_start("native-cli")),
+                (0, native_start("first")),
+                (0, native_end("first")),
+                (300, native_start("second")),
+                (0, native_end("second")),
+                (0, native_done()),
+            ],
+            None,
+            true,
+        )
+        .await
+        .0
+        .expect("a CLI that is quiet for five minutes between steps must finish");
+        assert_eq!(started.elapsed().as_secs(), 300);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn native_silence_without_open_command_still_stalls() {
         for steps in [
             vec![(0, native_start("native-cli"))],
@@ -3940,10 +4222,10 @@ mod tests {
             ],
         ] {
             let started = tokio::time::Instant::now();
-            let duration = if steps.len() == 1 { 120 } else { 420 };
+            let duration = if steps.len() == 1 { 600 } else { 900 };
             assert!(matches!(
                 timed_native(steps, None, true).await.0,
-                Err(AgentError::IdleTimeout { secs: 120 })
+                Err(AgentError::IdleTimeout { secs: 600 })
             ));
             assert_eq!(started.elapsed().as_secs(), duration);
         }
@@ -4594,7 +4876,8 @@ mod tests {
         }
         messages.push(user("again"));
         let legacy = trim_to_context_window(&messages, "sys", 8_000, 1_000);
-        let kept = trim_indices_to_context_window(&messages, "sys", 8_000, 1_000);
+        let kept =
+            trim_indices_to_context_window(&messages, "sys", 8_000, 1_000, estimate_tokens_json);
         let sent = ProviderOverrides::default().provider_messages(&messages, &kept);
         assert!(sent.len() < messages.len(), "the window really trimmed");
         assert_eq!(

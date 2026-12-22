@@ -356,6 +356,16 @@ pub struct AgentTurnRequest {
     /// Requires a supporting daemon: older servers may ignore this additive field.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_named_agent: bool,
+    /// Run this turn on the requested model or fail: never on another provider,
+    /// whatever failover the daemon or the named agent allows. The failure is
+    /// the provider's own error. Another login of the same provider may still
+    /// serve the turn. A blank `model_id`, an unknown `role` or, without either,
+    /// an `agent` that does not resolve is refused. The rule also holds when the
+    /// daemon continues the turn after a restart. Omission keeps normal
+    /// failover. `GET /v1/models` reports `exact_model: true` on a daemon that
+    /// honors it; older ones ignore it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exact_model: bool,
     /// Per-turn reasoning effort override. When set, the daemon applies this
     /// `ThinkingLevel` to *this turn only* — it does not mutate the runtime's
     /// global `thinking_level`. `None` leaves the global default in force.
@@ -375,8 +385,9 @@ pub struct AgentTurnRequest {
     /// purely a lookup in front of `model_id`: when `role` is set AND `model_id`
     /// is `None`, the daemon resolves `role → alias` and drives the turn with
     /// that alias. An explicit `model_id` always wins over `role`; an unknown or
-    /// unconfigured role falls back to the global runtime model (never a hard
-    /// fail). `None` (every existing client) is 100% backward compatible.
+    /// unconfigured role falls back to the global runtime model, and fails only
+    /// an `exact_model` turn. `None` (every existing client) is 100% backward
+    /// compatible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     /// Optional images attached to the turn (OCEAN-115). When present, the daemon
@@ -420,6 +431,14 @@ pub struct AgentTurnRequest {
     /// reviewer per session without editing `ocean.toml` + restarting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advisor: Option<AdvisorControl>,
+    /// Caller-chosen id for this turn (a random UUID), used as its `turn_id`.
+    /// Sending the same request with the same id again returns the first
+    /// answer and never starts the work twice; the same id with a different
+    /// request is refused as `message_id_conflict`. `None` leaves the turn
+    /// without that protection. Send it only when `GET /health` reports
+    /// `session_messages` of 1 or more: older daemons ignore the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<AgentTurnId>,
 }
 
 /// Per-turn control for the post-turn advisor observer (the fresh-context
@@ -473,6 +492,14 @@ pub struct AgentTurnResponse {
     /// [`ContextUsage::source`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_usage: Option<ContextUsage>,
+    /// Echo of [`AgentTurnRequest::message_id`]. Absent when the request had
+    /// none, or when the daemon does not support it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<AgentTurnId>,
+    /// True when an earlier request with the same `message_id` was already
+    /// answered: this is that turn, and nothing new was started.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repeated: bool,
 }
 
 /// Request payload for `POST /v1/agent/sessions`.
@@ -1727,9 +1754,11 @@ mod tests {
             decision_token: None,
             agent: None,
             require_named_agent: false,
+            exact_model: false,
             client_context: None,
             max_turns: Some(3),
             advisor: None,
+            message_id: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains("\"prompt\""));
@@ -1795,6 +1824,24 @@ mod tests {
     }
 
     #[test]
+    fn agent_turn_request_exact_model_round_trip_and_legacy_wire() {
+        let wire = serde_json::json!({
+            "prompt": "inspect", "cwd": "/tmp", "model_id": "deepseek-v4-pro"
+        });
+        let mut req: AgentTurnRequest = serde_json::from_value(wire.clone()).unwrap();
+        assert!(!req.exact_model);
+        assert_eq!(serde_json::to_value(&req).unwrap(), wire);
+        req.exact_model = true;
+        let encoded = serde_json::to_value(&req).unwrap();
+        assert_eq!(encoded["exact_model"], true);
+        assert!(
+            serde_json::from_value::<AgentTurnRequest>(encoded)
+                .unwrap()
+                .exact_model
+        );
+    }
+
+    #[test]
     fn agent_turn_request_thinking_level_omitted_when_none() {
         // The per-turn override is optional; when unset the field must not
         // appear on the wire, so existing clients are unaffected.
@@ -1813,9 +1860,11 @@ mod tests {
             decision_token: None,
             agent: None,
             require_named_agent: false,
+            exact_model: false,
             client_context: None,
             max_turns: None,
             advisor: None,
+            message_id: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(!json.contains("thinking_level"));
@@ -1849,6 +1898,37 @@ mod tests {
     }
 
     #[test]
+    fn message_id_fields_are_absent_unless_set() {
+        let id = Uuid::new_v4();
+        let turn = serde_json::json!({ "prompt": "hi", "cwd": "/tmp" });
+        let answer = serde_json::json!({
+            "ok": true,
+            "turn_id": id,
+            "session_id": id,
+            "status": "running",
+            "event_id_prefix": "",
+        });
+        let mut request: AgentTurnRequest = serde_json::from_value(turn.clone()).unwrap();
+        let mut response: AgentTurnResponse = serde_json::from_value(answer.clone()).unwrap();
+        assert_eq!((request.message_id, response.message_id), (None, None));
+        assert!(!response.repeated);
+        let request_json = serde_json::to_value(&request).unwrap();
+        let response_json = serde_json::to_value(&response).unwrap();
+        assert!(request_json.get("message_id").is_none());
+        assert!(response_json.get("message_id").is_none());
+        assert!(response_json.get("repeated").is_none());
+
+        request.message_id = Some(AgentTurnId(id));
+        response.message_id = Some(AgentTurnId(id));
+        response.repeated = true;
+        let request_json = serde_json::to_value(&request).unwrap();
+        let response_json = serde_json::to_value(&response).unwrap();
+        assert_eq!(request_json["message_id"], id.to_string());
+        assert_eq!(response_json["message_id"], id.to_string());
+        assert_eq!(response_json["repeated"], true);
+    }
+
+    #[test]
     fn agent_turn_request_with_browser_context_round_trips() {
         // OCEAN-40: a Phase-2 extension turn carrying active-tab browser context
         // must survive a serialize → deserialize round-trip with every field
@@ -1868,6 +1948,7 @@ mod tests {
             decision_token: None,
             agent: None,
             require_named_agent: false,
+            exact_model: false,
             client_context: Some(ClientContext {
                 client_type: "surface-extension".into(),
                 structural_edit_previews: false,
@@ -1890,6 +1971,7 @@ mod tests {
             }),
             max_turns: None,
             advisor: None,
+            message_id: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains("\"client_context\""));

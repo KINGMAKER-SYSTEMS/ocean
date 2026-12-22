@@ -20,8 +20,13 @@ transcripts by session id.
 ## Local Contracts
 
 - `src/config.rs` owns daemon TOML configuration, including the optional typed
-  `[voice.stt]` surface; validate configuration before runtime consumption.
+  `[voice.stt]` and `[voice.tts]` surfaces; validate configuration before runtime consumption.
   Verify focused changes with `cargo test -p ocean-agent config::tests`.
+- `DeleteGuardSection::load` reads `[delete_guard]` from `ocean.toml` on its
+  own, because a mistake elsewhere in that file must not drop protection. It
+  keeps valid entries and describes the rest in `problems` without their
+  values, which `/health` shows. Verify with
+  `cargo test --locked -p ocean-agent --lib delete_guard`.
 
 - Real inference, one-shot summary, and compaction calls attach the canonical
   provider identity and credential-scoped readiness observer.
@@ -147,8 +152,10 @@ transcripts by session id.
   `OCEAN_PROVIDER_ROUND_TIMEOUT_SECS`, then its `OCEAN_TURN_TIMEOUT_SECS` alias.
   Defaults are 1,800 seconds for HTTP rounds and 7,200 seconds for a delegated
   `native-cli` turn; the same overrides apply to both. The idle timeout remains
-  controlled by `OCEAN_PROVIDER_STALL_SECS` (120 seconds by default). Native
-  heartbeat lines reset it and open native commands suspend it (not the ceiling).
+  controlled by `OCEAN_PROVIDER_STALL_SECS` (120 seconds by default); a
+  `native-cli` turn waits at least 600 seconds, and only a longer setting
+  changes that. Native heartbeat lines reset it and open native commands
+  suspend it (not the ceiling).
   Native failures retain the latest CLI-reported usage snapshot without saving
   a partial assistant transcript. Unreported usage cannot be reconstructed.
   Durable errors classify idle stalls as `provider_round_idle_timeout` and
@@ -333,6 +340,11 @@ transcripts by session id.
   local account pool applies only to direct routes. Verify with
   `cargo test -p ocean-agent hub_route`.
 - Pre-stream provider failover must pin one session id and hold one per-session turn lock across the complete primary/fallback transaction, reusing the primary attempt's durable accepted-user row; never allow an intervening turn, append the operator prompt twice, or orphan an acceptance-only session.
+- Failover reads `ocean_protocol`'s failure table (`Error::failure`). Besides
+  rate limits, server errors and transport failures, a spent quota, an empty
+  balance (HTTP 402) and a model outside the plan move a turn that has shown no
+  output to another provider. A rejected login or request does not, and a native
+  CLI stays on its provider once it was launched.
 - Automatic failover skips native CLI candidates that would reject the turn's
   controls. A mesh turn uses the local API routes in `OCEAN_LOCAL_FALLBACK`.
   With the default policy, a mesh attempt that fails before output and has no
@@ -348,6 +360,14 @@ transcripts by session id.
   normal precedence. An unresolvable package model fails the turn when the
   package declares a fallback policy. Verify the package policy with
   `cargo test --locked -p ocean-agent --lib -- fallback`.
+- `AgentTurnRequest::exact_model` runs one turn on the requested model or fails,
+  whatever the daemon or the package policy allows. It never uses another
+  provider and never replaces an unresolvable agent model, and it reports the
+  bare provider or credential error. Another login of the same provider may
+  still serve the turn. The turn marker stores the model
+  (`DurableSessionTurn::exact_model`), so a restart continuation runs on it or
+  fails too. The TUI and web apps do not set it. Verify with
+  `cargo test --locked -p ocean-agent --lib -- exact_model`.
 - Selection-time and pre-stream failover reroutes persist additive optional
   session fields `requested_model` and `reroute_reason` on both `Session` and
   `SessionDetail` (serde default + skip-if-none; legacy files deserialize them
@@ -361,8 +381,9 @@ transcripts by session id.
   being PRESENT, not by `requested_model != model`: when a rerouted turn
   CREATES the session, the pin is the requested route
   (`Session::new_with_route`), so `requested_model` EQUALS `model`.
-  `reroute_reason` is a fixed typed class (`rate limited`, `server error`,
-  `connection failed`, `timed out`, `missing credential`, …), never a raw
+  `reroute_reason` is a fixed typed class (`rate limited`, `usage limit
+  reached`, `no balance`, `model unavailable`, `server error`, `connection
+  failed`, `timed out`, `missing credential`, …), never a raw
   provider error body; the operator's ORIGINAL requested model is preserved
   across a second-stage (pre-stream) reroute. A failover substitution must
   never become a durable selection change: the next turn re-selects the
@@ -531,12 +552,14 @@ transcripts by session id.
 
 - `src/account_pool.rs` wraps a turn's HTTP provider route when
   `ocean_providers::provider_accounts` returns more than one login. A request
-  refused before streaming with HTTP 429 or a rejected credential moves to
-  the next login with the same model and context. Rate-limited logins rest in
-  daemon-wide memory until a bounded reset. Rejected credentials are skipped
-  for the daemon's lifetime and appear as rejected in login status. A fresh
-  token under the same label is eligible again. Each turn starts in priority
-  order by default.
+  refused before streaming with a rate limit, a spent quota or balance (HTTP
+  402 included), a model outside the login's plan, or a rejected credential
+  moves to the next login with the same model and context. Limited logins rest
+  in daemon-wide memory until a bounded reset. A login that lacks the model does
+  not rest; the turn only stops asking it for that model. Rejected credentials
+  are skipped for the daemon's lifetime and appear as rejected in login status.
+  A fresh token under the same label is eligible again. Each turn starts in
+  priority order by default.
   `OCEAN_ACCOUNT_SPREAD=1` instead rotates each new turn's fixed start across
   ready logins, daemon-wide per provider; later rounds retain that start unless
   it is refused. Every switch emits `AgentEvent::AccountSwitched` (labels only) and a

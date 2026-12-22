@@ -1844,6 +1844,42 @@ async fn tool_discovery_reduces_context_and_preserves_active_tools_across_retry(
 }
 
 #[tokio::test]
+async fn a_blank_tool_search_activates_the_tool_the_user_named() {
+    let mut tools = ocean_runtime::CapabilityRegistry::builtin_only()
+        .tools_for_session(&ocean_runtime::SessionContext::default())
+        .await;
+    let ran = Arc::new(AtomicUsize::new(0));
+    tools.push(Arc::new(EchoTool { ran: ran.clone() }));
+    let provider = Arc::new(MockProvider::new(vec![
+        vec![done(
+            vec![tool_call("blank", "search_tools", serde_json::json!({}))],
+            StopReason::ToolUse,
+        )],
+        vec![done(
+            vec![tool_call("use", "echo", Value::Null)],
+            StopReason::ToolUse,
+        )],
+        vec![done(vec![Content::text("done")], StopReason::Stop)],
+    ]));
+    let config = base_config(provider.clone())
+        .with_tools(tools)
+        .with_tool_discovery(true)
+        .with_max_turns(4);
+    ocean_runtime::run_agent(&config, user("Call echo and report back"), None)
+        .await
+        .unwrap();
+    let offered = |round: usize| {
+        provider.contexts()[round]
+            .tools
+            .iter()
+            .any(|tool| tool.name == "echo")
+    };
+    assert!(!offered(0));
+    assert!(offered(1));
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn tool_discovery_rebuilds_schema_metadata_on_same_session_after_upgrade() {
     struct VersionedTool(AtomicUsize);
     #[async_trait]
@@ -2788,6 +2824,59 @@ async fn a_local_route_cuts_an_oversized_batch_to_fit_its_window() {
                 "{text}"
             );
         }
+    }
+}
+
+/// An attached image costs a local window about what the model spends on it,
+/// not its base64 length, so it and its question stay through the tool loop.
+#[tokio::test]
+async fn a_local_route_keeps_an_attached_image_through_a_tool_loop() {
+    // A screenshot on a small window, then a 3 MB photo on a larger one.
+    keeps_an_attached_image(100 * 1024, 16_384).await;
+    keeps_an_attached_image(4 * 1024 * 1024, 32_768).await;
+}
+
+async fn keeps_an_attached_image(base64_len: usize, window: u32) {
+    let provider = Arc::new(MockProvider::new(vec![
+        bulk_call("bulk-1"),
+        bulk_call("bulk-2"),
+        vec![done(vec![Content::text("done")], StopReason::Stop)],
+    ]));
+    let mut model = Model::openai_compat(
+        "mesh",
+        "local-model",
+        "http://peer.invalid/v1",
+        window,
+        DENSE_REPLY,
+    );
+    model.supports_images = true;
+    let cfg = AgentConfig::new(model, "test system")
+        .with_session_id("e2e")
+        .with_provider(provider.clone())
+        .with_tools(vec![Arc::new(BulkTool { bytes: 400 })]);
+    let question = Message::User {
+        content: vec![
+            Content::text(DENSE_PROMPT),
+            Content::Image {
+                data: "i".repeat(base64_len),
+                mime_type: "image/jpeg".into(),
+            },
+        ],
+        timestamp: 0,
+    };
+
+    ocean_runtime::run_agent(&cfg, question, None)
+        .await
+        .expect("agent run succeeds");
+    let contexts = provider.contexts();
+    assert_eq!(contexts.len(), 3);
+    for (round, context) in contexts.iter().enumerate() {
+        assert_eq!(tool_results(context), round);
+        assert!(
+            matches!(&context.messages[0], Message::User { content, .. }
+                if matches!(content[1], Content::Image { .. })),
+            "round {round} lost the {base64_len}-byte image"
+        );
     }
 }
 

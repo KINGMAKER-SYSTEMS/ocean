@@ -57,12 +57,18 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 #[cfg(any(test, not(feature = "registry-portability-check")))]
-use super::AppState;
+use super::{extension_service::RuntimeStatus, AppState};
 
 /// Internal Stage A3a authority; shares this reader's schema and descriptor rules.
-/// Routes, startup and live supervisor composition belong to later slices.
+/// Startup only recovers it; routes and live supervisor composition belong to
+/// later slices.
 #[cfg(all(unix, any(test, not(feature = "registry-portability-check"))))]
 pub(crate) mod transaction;
+
+#[cfg(all(test, unix))]
+mod startup_tests;
+#[cfg(all(test, unix))]
+mod test_fixture;
 
 const STATE_SCHEMA_VERSION: u32 = 1;
 const PUBLICATION_MARKER: &str = "stage-a-publication.json";
@@ -2485,13 +2491,12 @@ enum LoadError {
     Join,
 }
 
+/// Validate the optional `project_id` against the registered projects.
 #[cfg(any(test, not(feature = "registry-portability-check")))]
-async fn load_inspection(
-    state: AppState,
-    id: String,
-    query: ExtensionStateQuery,
-) -> Result<Option<ExtensionInspection>, LoadError> {
-    validate_extension_id(&id).map_err(|_| LoadError::BadExtensionId)?;
+fn resolve_project_query(
+    state: &AppState,
+    query: &ExtensionStateQuery,
+) -> Result<(Option<Uuid>, HashSet<Uuid>), LoadError> {
     let project_id = query
         .project_id
         .as_deref()
@@ -2506,6 +2511,36 @@ async fn load_inspection(
     if project_id.is_some_and(|id| !registered.contains(&id)) {
         return Err(LoadError::ProjectNotFound);
     }
+    Ok((project_id, registered))
+}
+
+/// The supervisor's cached statuses. Memory only: this starts, probes and
+/// opens nothing.
+#[cfg(any(test, not(feature = "registry-portability-check")))]
+fn cached_statuses(state: &AppState) -> Vec<RuntimeStatus> {
+    state
+        .extension_supervisor
+        .as_ref()
+        .map(|supervisor| supervisor.status_cache().snapshot())
+        .unwrap_or_default()
+}
+
+#[cfg(any(test, not(feature = "registry-portability-check")))]
+fn package_statuses<'a>(statuses: &'a [RuntimeStatus], id: &str) -> Vec<&'a RuntimeStatus> {
+    statuses
+        .iter()
+        .filter(|status| status.package_id() == id)
+        .collect()
+}
+
+#[cfg(any(test, not(feature = "registry-portability-check")))]
+async fn load_inspection(
+    state: &AppState,
+    id: String,
+    query: ExtensionStateQuery,
+) -> Result<Option<ExtensionInspection>, LoadError> {
+    validate_extension_id(&id).map_err(|_| LoadError::BadExtensionId)?;
+    let (project_id, registered) = resolve_project_query(state, &query)?;
     let permit = inspection_limiter()
         .try_acquire_owned()
         .map_err(|_| LoadError::Capacity)?;
@@ -2522,6 +2557,41 @@ async fn load_inspection(
             &registered,
             &host_version,
         ))
+    })
+    .await
+    .map_err(|_| LoadError::Join)?
+}
+
+/// Every extension id with any registry state, all read from one coherent
+/// generation, with that generation's revision.
+#[cfg(any(test, not(feature = "registry-portability-check")))]
+async fn load_listing(
+    state: &AppState,
+    query: ExtensionStateQuery,
+) -> Result<(u64, Vec<ExtensionInspection>), LoadError> {
+    let (project_id, registered) = resolve_project_query(state, &query)?;
+    let permit = inspection_limiter()
+        .try_acquire_owned()
+        .map_err(|_| LoadError::Capacity)?;
+    let config_dir = state.runtime.config_dir().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let locked = read_locked_state(&config_dir).map_err(LoadError::State)?;
+        let host_version = Version::parse(env!("CARGO_PKG_VERSION"))
+            .expect("daemon package version is valid SemVer");
+        let snapshot = &locked.snapshot;
+        let ids: BTreeSet<&str> = snapshot
+            .installs
+            .iter()
+            .map(|install| install.id.as_str())
+            .chain(snapshot.grants.iter().map(|grant| grant.id.as_str()))
+            .chain(snapshot.enablement.iter().map(|entry| entry.id.as_str()))
+            .collect();
+        let inspections = ids
+            .into_iter()
+            .filter_map(|id| inspect_extension(&locked, id, project_id, &registered, &host_version))
+            .collect();
+        Ok((snapshot.revision, inspections))
     })
     .await
     .map_err(|_| LoadError::Join)?
@@ -2577,6 +2647,58 @@ fn load_error_response(error: LoadError, doctor: bool) -> (StatusCode, Json<Valu
     }
 }
 
+/// List every extension with registry state. Executes and probes nothing.
+/// Unlike inspect and doctor, a registry held by a writer is a retryable 503.
+#[cfg(any(test, not(feature = "registry-portability-check")))]
+pub(super) async fn list(
+    State(state): State<AppState>,
+    Query(query): Query<ExtensionStateQuery>,
+) -> (StatusCode, Json<Value>) {
+    match load_listing(&state, query).await {
+        Ok((state_revision, inspections)) => {
+            let statuses = cached_statuses(&state);
+            let extensions: Vec<Value> = inspections
+                .into_iter()
+                .map(|inspection| {
+                    let runtime = package_statuses(&statuses, &inspection.id);
+                    json!({"extension": inspection, "runtime": runtime})
+                })
+                .collect();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "state_revision": state_revision,
+                    "extensions": extensions
+                })),
+            )
+        }
+        Err(LoadError::State(error @ StateError::LockBusy)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ok": false, "error": error.code(), "retryable": true})),
+        ),
+        Err(error) => load_error_response(error, false),
+    }
+}
+
+/// Read one extension's cached runtime status. It reads no package, starts
+/// nothing and probes nothing; an id with no cached service is an empty list.
+#[cfg(any(test, not(feature = "registry-portability-check")))]
+pub(super) async fn status(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> (StatusCode, Json<Value>) {
+    if validate_extension_id(&id).is_err() {
+        return load_error_response(LoadError::BadExtensionId, false);
+    }
+    let statuses = cached_statuses(&state);
+    let services = package_statuses(&statuses, &id);
+    (
+        StatusCode::OK,
+        Json(json!({"ok": true, "id": id, "probe_run": false, "services": services})),
+    )
+}
+
 /// Read one extension's separately persisted install/trust/enablement state.
 #[cfg(any(test, not(feature = "registry-portability-check")))]
 pub(super) async fn inspect(
@@ -2584,11 +2706,15 @@ pub(super) async fn inspect(
     Path(id): Path<String>,
     Query(query): Query<ExtensionStateQuery>,
 ) -> (StatusCode, Json<Value>) {
-    match load_inspection(state, id, query).await {
-        Ok(Some(inspection)) => (
-            StatusCode::OK,
-            Json(json!({"ok": true, "extension": inspection})),
-        ),
+    match load_inspection(&state, id, query).await {
+        Ok(Some(inspection)) => {
+            let statuses = cached_statuses(&state);
+            let runtime = package_statuses(&statuses, &inspection.id);
+            (
+                StatusCode::OK,
+                Json(json!({"ok": true, "extension": inspection, "runtime": runtime})),
+            )
+        }
         Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(json!({"ok": false, "error": "extension_not_found"})),
@@ -2605,8 +2731,10 @@ pub(super) async fn doctor(
     Path(id): Path<String>,
     Query(query): Query<ExtensionStateQuery>,
 ) -> (StatusCode, Json<Value>) {
-    match load_inspection(state, id, query).await {
+    match load_inspection(&state, id, query).await {
         Ok(Some(inspection)) => {
+            let statuses = cached_statuses(&state);
+            let runtime = package_statuses(&statuses, &inspection.id);
             let healthy = !inspection
                 .diagnostics
                 .iter()
@@ -2626,7 +2754,8 @@ pub(super) async fn doctor(
                     "ok": healthy,
                     "extension": inspection,
                     "checks": checks,
-                    "diagnostics": diagnostics
+                    "diagnostics": diagnostics,
+                    "runtime": runtime
                 })),
             )
         }
@@ -2638,15 +2767,67 @@ pub(super) async fn doctor(
     }
 }
 
+/// Finish or undo a registry change that a dead process left halfway, before
+/// anything reads the registry. Fail-soft for the daemon: a failure is logged
+/// by its fixed code and a mixed generation stays unreadable, so no extension
+/// starts from it.
+#[cfg(any(test, not(feature = "registry-portability-check")))]
+pub(crate) async fn recover_at_startup(config_dir: PathBuf) {
+    #[cfg(unix)]
+    {
+        let recovery = tokio::task::spawn_blocking(move || {
+            if !transaction::recovery_needed(&config_dir) {
+                return Ok(transaction::RecoveryReport::default());
+            }
+            transaction::RegistryWriter::new(config_dir).recover()
+        })
+        .await;
+        match recovery {
+            Ok(Ok(report)) => {
+                if report != transaction::RecoveryReport::default() {
+                    tracing::info!(
+                        rolled_back = report.rolled_back,
+                        rolled_forward = report.rolled_forward,
+                        cleanup_pending = report.cleanup_pending,
+                        orphans_removed = report.orphans_removed,
+                        "extension registry startup recovery completed"
+                    );
+                }
+            }
+            Ok(Err(error)) => tracing::warn!(
+                reason = error.code,
+                "extension registry startup recovery failed"
+            ),
+            Err(_) => tracing::warn!(
+                reason = "registry_recovery_join_failed",
+                "extension registry startup recovery failed"
+            ),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = config_dir;
+    }
+}
+
 // The daemon binary is still type-checked when Cargo enables every feature.
 // These inert handlers exist only in the source-inclusion mode; that mode is
 // not a runnable daemon configuration and the isolated harness never mounts a
 // router.
 #[cfg(all(feature = "registry-portability-check", not(test)))]
+pub(super) async fn list() {}
+
+#[cfg(all(feature = "registry-portability-check", not(test)))]
+pub(super) async fn status() {}
+
+#[cfg(all(feature = "registry-portability-check", not(test)))]
 pub(super) async fn inspect() {}
 
 #[cfg(all(feature = "registry-portability-check", not(test)))]
 pub(super) async fn doctor() {}
+
+#[cfg(all(feature = "registry-portability-check", not(test)))]
+pub(crate) async fn recover_at_startup(_config_dir: PathBuf) {}
 
 #[cfg(test)]
 mod tests {
@@ -4360,6 +4541,260 @@ env = ["EXAMPLE_ENV"]
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(body["error"], "project_not_found");
+    }
+
+    /// Trusted, enabled packages with one runnable native service each. Every
+    /// executable is a canary that writes `marker`. With `needs_secret` the
+    /// service needs a variable that is never set, so a started supervisor
+    /// caches a status for it without launching it.
+    fn service_packages(ids: &[&str], needs_secret: bool) -> (tempfile::TempDir, PathBuf) {
+        let config = fixture_tempdir();
+        let root = config.path().join("extensions");
+        let marker = config.path().join("PACKAGE_CODE_RAN");
+        let (env, secrets, bindings) = if needs_secret {
+            (
+                vec!["EXAMPLE_ENV"],
+                vec!["env:OCEAN_TEST_NEVER_SET_SECRET"],
+                json!([{"target_env": "EXAMPLE_ENV", "reference": "env:OCEAN_TEST_NEVER_SET_SECRET"}]),
+            )
+        } else {
+            (Vec::new(), Vec::new(), json!([]))
+        };
+        let (mut installs, mut grants, mut enabled, mut service_grants) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for id in ids {
+            let id_root = root.join("store").join(id);
+            let staging = id_root.join("staging");
+            create_package(&staging, &marker);
+            let manifest = package_manifest()
+                .replace(ID, id)
+                .replace("network = [\"api.example.com\"]\n", "")
+                .replace("env = [\"EXAMPLE_ENV\"]", &format!("env = {env:?}"))
+                + &format!("secrets = {secrets:?}\n");
+            fs::write(staging.join("ocean-extension.toml"), manifest).unwrap();
+            let digest = snapshot_package(&File::open(&staging).unwrap())
+                .unwrap()
+                .digest;
+            fs::rename(&staging, id_root.join(digest_hex(&digest).unwrap())).unwrap();
+            installs.push(json!({
+                "id": id, "version": VERSION, "digest": digest,
+                "source": {"kind": "local-path", "locator": "/tmp/example"}
+            }));
+            grants.push(json!({
+                "id": id, "digest": digest,
+                "capabilities": {"env": env, "secrets": secrets}
+            }));
+            enabled.push(json!({"id": id, "global": true, "projects": []}));
+            service_grants.push(json!({
+                "id": id, "digest": digest, "service_id": "bridge",
+                "native_process_ack": true, "secret_bindings": bindings
+            }));
+        }
+        fs::write(root.join(".state.lock"), "").unwrap();
+        for (file, field, rows) in [
+            ("installs.json", "installs", installs),
+            ("trust.json", "grants", grants),
+            ("enabled.json", "extensions", enabled),
+            ("service-grants.json", "service_grants", service_grants),
+        ] {
+            let mut document = json!({"schema_version": 1, "state_revision": 7});
+            document[field] = Value::Array(rows);
+            write_json(&root.join(file), &document);
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        assert_eq!(
+            read_service_activations(config.path(), &HashSet::new())
+                .unwrap()
+                .len(),
+            ids.len(),
+            "every service must be allowed to run"
+        );
+        (config, marker)
+    }
+
+    /// The daemon's own router, so these tests also cover the route mounting.
+    fn daemon_router(state: AppState) -> axum::Router {
+        crate::app_router(Default::default(), Default::default(), true).with_state(state)
+    }
+
+    #[tokio::test]
+    async fn list_reports_every_package_from_one_revision() {
+        use super::super::tests::{fake_convene_state, TestEnvRestore, AUTO_CONVENE_ENV_LOCK};
+
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _restore = TestEnvRestore::capture(&["OCEAN_CONFIG_DIR", "OCEAN_MODEL", "OCEAN_YOLO"]);
+        let (config, marker) = service_packages(&["example.a", "example.b"], false);
+        let app = daemon_router(fake_convene_state(&config));
+
+        let (status, body) = route_json(app.clone(), "/v1/extensions").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["state_revision"], 7);
+        let listed = body["extensions"].as_array().unwrap();
+        assert_eq!(listed.len(), 2);
+        for (row, id) in listed.iter().zip(["example.a", "example.b"]) {
+            let (_, inspected) =
+                route_json(app.clone(), &format!("/v1/extensions/{id}/inspect")).await;
+            assert_eq!(row["extension"], inspected["extension"]);
+            assert_eq!(row["extension"]["id"], id);
+            assert_eq!(row["extension"]["source"]["kind"], "local-path");
+            assert_eq!(row["extension"]["trusted"], true);
+            assert_eq!(row["extension"]["enabled"], true);
+            assert!(row["extension"]["digest"].is_string());
+            assert_eq!(row["runtime"], json!([]));
+        }
+
+        let (status, body) = route_json(app.clone(), "/v1/extensions?project_id=nope").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "invalid_project_id");
+        let uri = format!("/v1/extensions?project_id={}", Uuid::new_v4());
+        let (status, body) = route_json(app, &uri).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"], "project_not_found");
+        assert!(!marker.exists());
+
+        let empty = tempfile::tempdir().unwrap();
+        let (status, body) =
+            route_json(daemon_router(fake_convene_state(&empty)), "/v1/extensions").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            json!({"ok": true, "state_revision": 0, "extensions": []})
+        );
+        assert!(!empty.path().join("extensions").exists());
+    }
+
+    #[tokio::test]
+    async fn busy_registry_is_retryable_for_list_only() {
+        use super::super::tests::{fake_convene_state, TestEnvRestore, AUTO_CONVENE_ENV_LOCK};
+
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _restore = TestEnvRestore::capture(&["OCEAN_CONFIG_DIR", "OCEAN_MODEL", "OCEAN_YOLO"]);
+        let fixture = fixture(true, true);
+        let app = daemon_router(fake_convene_state(&fixture.config));
+        let lock = File::open(fixture.config.path().join("extensions/.state.lock")).unwrap();
+        fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+
+        // Inspect and doctor keep the answers they had before the list route.
+        let (status, body) =
+            route_json(app.clone(), "/v1/extensions/example.phase-one/inspect").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            body,
+            json!({"ok": false, "error": "extension_state_unavailable"})
+        );
+        let (status, body) =
+            route_json(app.clone(), "/v1/extensions/example.phase-one/doctor").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            json!({
+                "ok": false,
+                "extension": null,
+                "checks": {
+                    "coherent_state": false,
+                    "artifact_digest": false,
+                    "manifest": false,
+                    "trust_binding": false,
+                    "enablement": false,
+                    "package_code_executed": false
+                },
+                "diagnostics": [{
+                    "severity": "error",
+                    "code": "extension_state_busy",
+                    "message": "daemon-owned extension state is unavailable or incoherent"
+                }]
+            })
+        );
+
+        let (status, body) = route_json(app.clone(), "/v1/extensions").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            body,
+            json!({"ok": false, "error": "extension_state_busy", "retryable": true})
+        );
+
+        fs2::FileExt::unlock(&lock).unwrap();
+        let (status, body) = route_json(app, "/v1/extensions").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    #[tokio::test]
+    async fn status_without_a_cached_service_is_empty_and_starts_nothing() {
+        use super::super::tests::{fake_convene_state, TestEnvRestore, AUTO_CONVENE_ENV_LOCK};
+
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _restore = TestEnvRestore::capture(&["OCEAN_CONFIG_DIR", "OCEAN_MODEL", "OCEAN_YOLO"]);
+        // The package may run, and its supervisor exists but was never started.
+        let (config, marker) = service_packages(&["example.a"], false);
+        let mut state = fake_convene_state(&config);
+        state.extension_supervisor = Some(
+            crate::extension_service::ExtensionSupervisor::new_with_lifecycle(Arc::clone(
+                &state.extension_lifecycle,
+            )),
+        );
+        let app = daemon_router(state);
+
+        for id in ["example.unknown", "example.a"] {
+            let (status, body) =
+                route_json(app.clone(), &format!("/v1/extensions/{id}/status")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(
+                body,
+                json!({"ok": true, "id": id, "probe_run": false, "services": []})
+            );
+        }
+        let (status, body) = route_json(app, "/v1/extensions/not-valid/status").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "invalid_extension_id");
+        assert!(!marker.exists());
+        assert!(!config.path().join("extensions/state").exists());
+    }
+
+    #[tokio::test]
+    async fn runtime_status_never_includes_another_package() {
+        use super::super::tests::{fake_convene_state, TestEnvRestore, AUTO_CONVENE_ENV_LOCK};
+
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _restore = TestEnvRestore::capture(&["OCEAN_CONFIG_DIR", "OCEAN_MODEL", "OCEAN_YOLO"]);
+        let (config, marker) = service_packages(&["example.a", "example.b"], true);
+        let mut state = fake_convene_state(&config);
+        let supervisor = crate::extension_service::ExtensionSupervisor::new_with_lifecycle(
+            Arc::clone(&state.extension_lifecycle),
+        );
+        supervisor
+            .start(config.path().to_path_buf(), HashSet::new())
+            .await;
+        state.extension_supervisor = Some(Arc::clone(&supervisor));
+        let settled = tokio::time::timeout(Duration::from_secs(20), async {
+            while supervisor.status_cache().snapshot().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(settled.is_ok(), "both packages must reach the status cache");
+        let app = daemon_router(state);
+
+        let packages = |runtime: &Value| -> Vec<Value> {
+            let rows = runtime.as_array().unwrap();
+            rows.iter().map(|row| row["package_id"].clone()).collect()
+        };
+
+        let (_, listed) = route_json(app.clone(), "/v1/extensions").await;
+        for (index, id) in ["example.a", "example.b"].into_iter().enumerate() {
+            let (status, body) =
+                route_json(app.clone(), &format!("/v1/extensions/{id}/status")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(packages(&body["services"]), [id]);
+            assert_eq!(packages(&listed["extensions"][index]["runtime"]), [id]);
+            for action in ["inspect", "doctor"] {
+                let (_, read) =
+                    route_json(app.clone(), &format!("/v1/extensions/{id}/{action}")).await;
+                assert_eq!(packages(&read["runtime"]), [id], "{action}");
+            }
+        }
+        assert!(!marker.exists());
+        supervisor.shutdown().await;
     }
 
     #[test]

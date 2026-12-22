@@ -1,5 +1,7 @@
 use thiserror::Error;
 
+use crate::failure::{self, FailureClass};
+
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("missing API key for provider {0}")]
@@ -139,97 +141,82 @@ impl Error {
     /// Whether this error is an **availability / transient** failure — the only
     /// class for which routing to a fallback provider is appropriate (OCEAN-275).
     ///
-    /// Returns `true` for:
+    /// Read from [`Error::failure`]. Returns `true` for:
     /// - missing credentials ([`Error::MissingApiKey`]) — the provider can't
     ///   authenticate, so an alternate that *can* should serve the turn;
-    /// - transport failures ([`Error::Http`]) — connect/timeout/DNS, i.e. the
-    ///   primary endpoint is unreachable;
-    /// - HTTP `429` (rate-limited) and `5xx` (server error) from
-    ///   [`Error::ProviderError`] — the upstream is degraded;
-    /// - [`Error::RetryExhausted`], which wraps the *last* underlying error after
-    ///   the retry budget ran out — classified by recursing into its source so an
-    ///   exhausted transient failure is still treated as availability.
+    /// - transport failures and dropped streams — the primary endpoint is
+    ///   unreachable;
+    /// - a rate limit or an overloaded upstream;
+    /// - a spent quota, an empty balance (HTTP `402`) or a model outside the
+    ///   plan — another provider has its own account;
+    /// - [`Error::RetryExhausted`] around one of these.
     ///
     /// Returns `false` for everything that is a **caller/content** problem and so
-    /// would fail identically on any provider — `4xx` other than `429` (bad
-    /// request, auth rejected, content filter, context-length), invalid/empty
-    /// responses, JSON/IO errors, an unsupported provider, and cancellation.
-    /// Failing those over would only duplicate the failure (and any cost) against
-    /// a second provider for no benefit.
+    /// would fail identically on any provider — other `4xx` (bad request, auth
+    /// rejected, content filter, context-length), invalid/empty responses,
+    /// JSON/IO errors, an unsupported provider, and cancellation. Failing those
+    /// over would only duplicate the failure (and any cost) against a second
+    /// provider for no benefit.
     pub fn is_retryable_availability(&self) -> bool {
-        match self {
-            // No usable credential for the primary — an alternate may have one.
-            Self::MissingApiKey(_) => true,
-            // Transport-level failure: connect refused, DNS, TLS, timeout, etc.
-            Self::Http(_) | Self::StreamDropped(_) => true,
-            // Upstream said it's overloaded (429) or broke (5xx). A 4xx other than
-            // 429 is the caller's request being rejected — not an availability
-            // problem — and must NOT fail over.
-            Self::ProviderError { status, .. } => *status == 429 || (500..=599).contains(status),
-            // The retry helper already exhausted its budget; classify by the
-            // wrapped cause so an exhausted transient stays "availability".
-            Self::RetryExhausted { source, .. } => source.is_retryable_availability(),
-            // Caller/content problems or control-flow — identical on any provider.
-            Self::UnsupportedProvider(_)
-            | Self::InvalidResponse(_)
-            | Self::Cancelled
-            | Self::Json(_)
-            | Self::Io(_)
-            | Self::Other(_) => false,
-        }
+        matches!(self.root(), Self::MissingApiKey(_))
+            || matches!(
+                self.failure().class,
+                FailureClass::RateLimited
+                    | FailureClass::Overloaded
+                    | FailureClass::QuotaSpent
+                    | FailureClass::NoBalance
+                    | FailureClass::ModelUnavailable
+                    | FailureClass::Interrupted
+                    | FailureClass::Unreachable
+            )
     }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// One provider account hit its limit (HTTP 429). Another login for the same
-/// provider has its own limits, so this is the signal to switch accounts.
+/// One provider account hit its limit. Another login for the same provider has
+/// its own limits, so this is the signal to switch accounts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AccountLimit {
-    /// The plan's usage allowance is spent (not a short burst limit).
+    /// The plan's usage allowance or balance is spent (not a short burst limit).
     pub quota_exhausted: bool,
     /// Seconds until the provider said the allowance resets, when it said.
     pub resets_in_secs: Option<u64>,
 }
 
 impl Error {
-    /// `Some` when the provider refused this account with HTTP 429, including
-    /// after the retry helper gave up on it.
+    /// `Some` when the provider refused this account for its rate limit, quota
+    /// or balance, including after the retry helper gave up on it.
     pub fn account_limit(&self) -> Option<AccountLimit> {
-        match self {
-            Self::ProviderError { status: 429, body } => Some(AccountLimit {
-                quota_exhausted: quota_exhausted_body(body),
-                resets_in_secs: quota_reset_secs(body),
-            }),
-            Self::RetryExhausted { source, .. } => source.account_limit(),
-            _ => None,
-        }
+        let failure = self.failure();
+        let quota_exhausted = match failure.class {
+            FailureClass::RateLimited => false,
+            FailureClass::QuotaSpent | FailureClass::NoBalance => true,
+            _ => return None,
+        };
+        Some(AccountLimit {
+            quota_exhausted,
+            resets_in_secs: failure.resets_in.map(|wait| wait.as_secs()),
+        })
     }
 }
 
-/// Whether a 429 body says the plan's allowance is spent. Retrying such a
-/// request on the same account only burns the retry budget.
+/// Whether a 429 body says the plan's allowance or balance is spent. Retrying
+/// such a request on the same account only burns the retry budget.
 pub fn quota_exhausted_body(body: &str) -> bool {
-    let compact: String = body
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect::<String>()
-        .to_ascii_lowercase();
-    [
-        "usage_limit_reached",
-        "insufficient_quota",
-        "insufficient_balance",
-        "\"code\":\"1310\"",
-        "\"code\":1310,",
-        "\"code\":1310}",
-    ]
-    .iter()
-    .any(|marker| compact.contains(marker))
+    matches!(
+        failure::classify(429, body).class,
+        FailureClass::QuotaSpent | FailureClass::NoBalance
+    )
 }
 
 /// Seconds until reset from a limit body: `resets_in_seconds`, or a
 /// `resets_at` / `reset_at` Unix time (seconds or milliseconds).
 pub fn quota_reset_secs(body: &str) -> Option<u64> {
+    reset_secs(&serde_json::from_str(body).ok()?)
+}
+
+pub(crate) fn reset_secs(json: &serde_json::Value) -> Option<u64> {
     fn find(value: &serde_json::Value, key: &str) -> Option<i64> {
         match value {
             serde_json::Value::Object(map) => map
@@ -240,11 +227,10 @@ pub fn quota_reset_secs(body: &str) -> Option<u64> {
             _ => None,
         }
     }
-    let json: serde_json::Value = serde_json::from_str(body).ok()?;
-    if let Some(secs) = find(&json, "resets_in_seconds").filter(|s| *s > 0) {
+    if let Some(secs) = find(json, "resets_in_seconds").filter(|s| *s > 0) {
         return Some(secs as u64);
     }
-    let at = find(&json, "resets_at").or_else(|| find(&json, "reset_at"))?;
+    let at = find(json, "resets_at").or_else(|| find(json, "reset_at"))?;
     let at = if at >= 1_000_000_000_000 {
         at / 1_000
     } else {
@@ -428,6 +414,12 @@ mod tests {
         assert!(!Error::ProviderError {
             status: 401,
             body: "unauthorized".into()
+        }
+        .is_retryable_availability());
+        // 402 is an empty balance: another provider has its own account.
+        assert!(Error::ProviderError {
+            status: 402,
+            body: "payment required".into()
         }
         .is_retryable_availability());
         // Content filter / unprocessable — deterministic across providers.

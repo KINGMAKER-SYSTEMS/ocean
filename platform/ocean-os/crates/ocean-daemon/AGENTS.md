@@ -204,13 +204,15 @@ target.
   queues on `turn_limiter` and holds the session operation lease from the
   interrupted-marker and owed-record recheck through durable admission.
   Admission uses the marker cwd and the current model, permission and named-agent
-  policy. An unavailable named agent or model refuses admission. Admission
-  stamps `TURN_ORIGIN_CONTINUATION` so an interrupted continuation is settled
-  without scheduling another. Room work cards are excluded. The continuation
-  quotes the original request as fenced context. Refusals clear the matching
-  owed record. Only admitted continuations emit session-scoped
-  `ocean.turn_continued`. Verify with the daemon binary's `turn_continuation`
-  and `interrupted_turn` test filters.
+  policy. An `exact_model` turn is continued on the model its marker stores, and
+  again as an exact-model turn. An unavailable named agent or model refuses
+  admission. Admission stamps `TURN_ORIGIN_CONTINUATION` so an interrupted
+  continuation is settled without scheduling another. Room work cards are
+  excluded. The continuation quotes the original request as fenced context.
+  Refusals clear the matching owed record. Only admitted continuations emit
+  session-scoped `ocean.turn_continued`. Verify with the daemon binary's
+  `turn_continuation`, `interrupted_turn` and `interrupted_exact_model_turn` test
+  filters.
 - Startup holds the primary listener before runtime/store initialization or any
   restart sweep. Exclusive file custody inside the resolved session store lasts
   until process exit (including runtime teardown), so distinct config roots or
@@ -224,7 +226,7 @@ target.
 
 - `/v1/models` includes Grok Build, Cursor and Antigravity CLI models/routes plus additive `native_cli_status` metadata (`signed in`, `not signed in`, `out of credit`, `CLI unavailable`) and `native_cli_sandbox` (`{"grok": "enabled"}`; a provider absent there runs unrestricted, and AgentsWorld starts `grok/*` factory turns only when it says `enabled`). The isolated HTTP test `model_catalog_reports_grok_out_of_credit` covers an exhausted Grok Build balance. Safe bounded CLI status probes run on the existing blocking catalog worker. Antigravity readiness may run only the bounded `agy login --status` probe, and no provider auth files are imported. For signed-in Antigravity discovery the blocking catalog worker may run only bounded, cached `agy models`. Discovered qualified IDs appear in the picker and in valid-ID errors. Native Cursor/Antigravity turns require skip-all; sandboxed Grok asks one `native_cli` decision per launch; all native turns reject Room contexts. Isolated smoke validation must use a fresh HOME/config/database, neutral cwd and a non-4780 port; never restart the operated daemon.
 
-- `/v1/models` also carries `agent_fallback: true`: this daemon enforces an agent package's `fallback` allowlist (#952). AgentsWorld runs Foreman only through a daemon that reports it, since an older build ignores the key and could run a turn on a model the package forbids.
+- `/v1/models` also carries `agent_fallback: true`: this daemon enforces an agent package's `fallback` allowlist (#952). AgentsWorld runs Foreman only through a daemon that reports it, since an older build ignores the key and could run a turn on a model the package forbids. `exact_model: true` beside it says that this daemon honors `AgentTurnRequest::exact_model`; admission refuses such a turn when its `role` is unknown (`unknown_model_role`), its `model_id` is blank (`model_unavailable`) or, with neither, its `agent` does not resolve (`named_agent_unavailable`).
 
 - Structural edits are offered on token-bound Surface turns that advertise
   preview support. The shared Surface
@@ -245,6 +247,24 @@ target.
   Existing Room/agent completion adapters retain their separate contracts.
 - A positive OCEAN_PROMPT_TIMEOUT_SECS bounds the legacy synchronous prompt execution and returns HTTP 408, reporting and persisting the request's completed checkpointed `model_rounds` rather than zero; cancelled persistent Room turns read and persist the same checkpointed delta under their session lease. Unset or invalid values retain the existing unbounded handler behavior.
 - Agent turn intake reserves concurrency capacity before moving admission to a daemon-owned task. A disconnected caller can lose the ACK while the admitted turn continues.
+- `session_messages.rs` lets that caller send the turn again. With a
+  `message_id`, `agent_turn` looks the id up before it needs a turn slot and
+  holds a per-id lock through admission, so a repeat gets the first answer. The
+  id is the turn id. The row is written under the session lease before
+  `DurableTurnGuard` records the turn, and settled under the same lease through
+  `DurableTurnGuard::finish_message` or its abandoned path. A refusal before
+  the session file recorded the turn deletes the row; `lifecycle_unavailable`
+  comes after it and is repeated. Failed writes stay in memory, are retried
+  after 1 to 60 seconds and count as `message_writes_pending` in `/health`.
+  A row whose admission unwound is settled as failed when `RunningMessage` is
+  dropped. `message_not_saved` promises that nothing ran; an id that cannot be
+  looked up answers `message_lookup_failed` instead.
+  `SessionMessages::open` settles rows a dead daemon left `running` from the
+  session file, before intake. A restart may still continue the interrupted
+  turn (`turn_continuation.rs`) under a new turn id; the row does not follow it.
+  Turns without a `message_id` use none of this. Verify with
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon session_messages` and
+  `cargo test --locked -p ocean-daemon --test soak_faults message_id`.
 - `startup.rs` validates the optional login hub URL and bearer key alongside
   mesh peers. Startup diagnostics redact malformed hub settings. The
   supervised launcher loads both hub keys from `~/.config/ocean-rs/mesh.env`
@@ -277,6 +297,18 @@ target.
 - Project listing owns every running and queued git-enrichment task until response completion; dropping the request aborts the batch. Preserve page order and a maximum of four concurrent enrichments. Status, worktree and common-directory git calls each have a 1.5-second deadline and kill their direct child on cancellation; stdout caps are 256 KiB for status/worktrees and 64 KiB for common directories, with stderr discarded. Failed status lookups retain null dirty state; failed worktree discovery retains an empty worktree list. Verify `project_registry::enrichment_tests::` and `projects_list` filters in the daemon test binary.
 - Startup resolves `OCEAN_BIND` once to a parsed socket address before runtime/database/service construction: trim surrounding whitespace, default unset/empty values to `127.0.0.1:4780`, and reject malformed nonempty input. `main` consumes that returned address without re-reading or re-parsing the environment. Verify `cargo test --locked -p ocean-daemon --bin ocean-daemon startup::tests:: -- --test-threads=1`.
 - Daemon health is `GET /health`, not `/v1/health`.
+- `main` first calls `ocean_runtime::tools::delete_guard::run_if_guard()`: the
+  delete guard's programs are this executable under the names `rm`, `unlink`,
+  `mv`, `find` and `rsync`. Nothing may run before that call, and a process
+  started under one of those names or from a guard folder, also through a link,
+  must never become a daemon.
+  `startup::install_delete_guard` installs the guard before
+  `AgentRuntime::from_env`; `/health` reports `delete_guard` without paths.
+  Verify with `cargo test --locked -p ocean-daemon --test delete_guard`, on
+  macOS with both `/bin/bash` and Homebrew bash. Every test there that runs a
+  command uses a new temporary `HOME` and first checks that it is not the
+  account's home. Never name `/`, a parent of the home folder, the real home or
+  a mounted disk in a command; test those through `rules::decide`.
 - `room_connection.rs` owns operator-only `GET/PUT /v1/rooms/connection`.
   First setup accepts one bounded, canonical service origin through the existing
   federation URL validator; strict object bodies reject duplicate/unknown fields.
@@ -544,6 +576,10 @@ target.
   `cargo test --locked -p ocean-daemon call_session_ -- --test-threads=1` and the
   same command with `--features livekit-tap` before the test filter. Run `call_runner_` and
   `router_contract_` separately. Check both livekit-tap and deepgram-stt builds.
+- Spoken turns (`leo-voice`, `call-voice`) that pick no model use `[roles] voice`,
+  then the global model. A request `model_id`, role, named agent or session pin
+  wins. The voice model is fail-soft: one that can't resolve runs the global model.
+  Verify with `cargo test --locked -p ocean-daemon voice_role`.
 - `call-voice` turns are always `HarnessProfile::Voice`, `yolo: false`, and
   `PromptControl::without_tools()`, regardless of global or persisted YOLO.
   Verify with `cargo test --locked -p ocean-daemon call_runner_`.
@@ -581,6 +617,14 @@ target.
   `stt` recognize both xAI (`xai-batch`/`xai`) and OpenAI Realtime
   (`openai-batch`/`openai`) while keeping Deepgram-only not ready. Verify with
   `cargo test --locked -p ocean-daemon --bin ocean-daemon voice` and `stt_readiness`.
+- `POST /v1/voice/tts` walks the `[voice.tts]` providers via
+  `voice_speech::speak`: `local` (any server answering the OpenAI-style
+  `POST /v1/audio/speech`) and/or `xai`; no table means xAI alone. It moves on
+  after a transport error, timeout, 5xx or a local reply that is not audio, and
+  stops at a 4xx. The caller's `voice` is an xAI name and never goes to the local
+  server. `x-ocean-tts-provider` and `/health` `tts` name the provider; `/health`
+  does not call the local server. The call lane still speaks through xAI only.
+  Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon voice_tts`.
 - `POST /v1/voice/realtime/client-secret` resolves only the dedicated Realtime
   voice credential (`OCEAN_OPENAI_REALTIME_API_KEY`,
   `OPENAI_REALTIME_API_KEY`, or auth-file `openai-realtime.api_key`). It must
@@ -621,7 +665,14 @@ target.
   carry it into Agent for direct turns and admitted persistent Room turns.
 - Session behavior lives in `ocean-agent`; route changes must not create a separate session model.
 - `extension_lifecycle.rs` is the metadata-only Stage A lifecycle authority: it owns deterministic source adaptation, synchronous registered-project classification, globally ordered non-blocking publication, bounded correlation, request-scoped exactly-once terminal authority, cleanup, and boot-local count/byte retention. `main.rs` wires only the nine ratified authoritative producers; `session_stopped` remains schema-only. This boundary must not gain process launch, transport, registry mutation, routes, persistence, Observatory coupling, or content-bearing fields.
-- `extension_registry.rs` and its private `src/extension_registry/` child are the sole coherent extension registry authority. Shared-lock reads preserve the three A0 schema shapes, strict fourth-file service authority, descriptor/reparse-safe artifacts, digests and inspect/doctor behavior. The internal A3a writer owns local acquisition, mutations, journaled four-file publication/recovery, retention and exact grant confirmation; it is not bound into AppState, startup, routes, CLI or live supervision. Strict `stage-a-publication.json` is created only by complete journaled or atomic absent-root publication; marked missing companions fail incomplete, unmarked A0 absence remains the sole empty upgrade form. The `registry-portability-check` feature removes only daemon route coupling and excludes the Unix-only writer for the actual-source Windows reader; it never weakens reader or platform validation. The child contract owns transaction details and narrow fixtures. Independent A3a acceptance and later A3b/A4/A5 authority remain separate.
+- `extension_registry.rs` and its private `src/extension_registry/` child are the sole coherent extension registry authority. Shared-lock reads preserve the three A0 schema shapes, strict fourth-file service authority, descriptor/reparse-safe artifacts, digests and inspect/doctor behavior. The internal A3a writer owns local acquisition, mutations, journaled four-file publication/recovery, retention and exact grant confirmation; it is not bound into AppState, routes, CLI or live supervision. `main` awaits `start_extension_host`, which runs `recover_at_startup` before it creates and starts the supervisor, so an interrupted change is finished or undone before anything reads the registry. A failed recovery logs one fixed code and never stops the daemon, and a config folder without extensions gains no files. Strict `stage-a-publication.json` is created only by complete journaled or atomic absent-root publication; marked missing companions fail incomplete, unmarked A0 absence remains the sole empty upgrade form. The `registry-portability-check` feature removes only daemon route coupling and excludes the Unix-only writer for the actual-source Windows reader; it never weakens reader or platform validation. The child contract owns transaction details and narrow fixtures. Independent A3a acceptance and later A3b/A4/A5 authority remain separate.
+- `GET /v1/extensions` and `GET /v1/extensions/{id}/status` are credential-free
+  reads that start and probe nothing. List reads one coherent generation and
+  names its `state_revision`; status reads only the supervisor's in-memory
+  cache. List, inspect and doctor add that cached status as `runtime`, filtered
+  by package. Only list answers a registry held by a writer with 503
+  `extension_state_busy` and `retryable: true`; inspect and doctor keep their
+  accepted error answers.
 - Recursive package hashing keeps its 64 KiB read buffer on the heap. Preserve
   the frozen digest encoding, descriptor traversal, and byte/count/depth limits.
   The Unix small-stack regression isolates its worker in a bounded subprocess:
@@ -1364,6 +1415,7 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
 - `cargo test -p ocean-daemon registry_entry_ --locked -- --test-threads=1`
 - `cargo test -p ocean-daemon extension_service:: --locked -- --nocapture --test-threads=1`
 - `cargo test -p ocean-daemon --locked --no-run`
+- `cargo test --locked -p ocean-daemon --bin ocean-daemon extension_registry::startup_tests` and `cargo test --locked -p ocean-daemon --test extension_startup`
 - `cargo zigbuild --manifest-path crates/ocean-daemon/tests/windows-portability/Cargo.toml --features registry-portability-check --target x86_64-pc-windows-gnu`
 - `cargo test -p ocean-daemon fs_ -- --nocapture`
 - `cargo test -p ocean-daemon metrics::tests:: -- --nocapture`

@@ -45,7 +45,9 @@ pub struct DaemonConfig {
     ///
     /// A turn carrying `role = "fast"` (and no explicit `model_id`) is driven
     /// with the mapped alias. The special `advisor` role, when present, also
-    /// activates the post-turn advisor observer. Absent/empty `[roles]` →
+    /// activates the post-turn advisor observer. The special `voice` role is the
+    /// default for spoken turns and call answers that pick no model themselves.
+    /// Absent/empty `[roles]` →
     /// behavior is 100% unchanged and the advisor is off (zero cost).
     #[serde(default)]
     pub roles: HashMap<String, String>,
@@ -73,6 +75,101 @@ pub struct DaemonConfig {
     pub project_compatibility: Vec<ProjectCompatibility>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_mcp: Vec<ProjectMcpApproval>,
+    /// More folders for the bash tool's delete guard to protect.
+    #[serde(default, skip_serializing_if = "DeleteGuardSection::is_default")]
+    pub delete_guard: DeleteGuardSection,
+}
+
+/// The `[delete_guard]` table. Both lists can only add protection.
+///
+/// ```toml
+/// [delete_guard]
+/// protect = ["~/important"]      # nothing inside can be deleted
+/// keep_children = ["~/projects"] # each item directly inside is kept
+/// ```
+///
+/// Reading it never fails. A mistake here must not switch off the rest of the
+/// guard or of `ocean.toml`, so invalid entries are left out and described in
+/// `problems`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(from = "toml::Value")]
+pub struct DeleteGuardSection {
+    /// Absolute paths, or paths that start with `~/`.
+    pub protect: Vec<String>,
+    pub keep_children: Vec<String>,
+    /// What was wrong, without paths: `GET /health` shows it.
+    #[serde(skip)]
+    pub problems: Vec<String>,
+}
+
+impl From<toml::Value> for DeleteGuardSection {
+    fn from(value: toml::Value) -> Self {
+        let mut section = Self::default();
+        let toml::Value::Table(table) = value else {
+            section.problems.push("delete_guard is not a table".into());
+            return section;
+        };
+        for (key, value) in table {
+            let paths = match key.as_str() {
+                "protect" => &mut section.protect,
+                "keep_children" => &mut section.keep_children,
+                _ => {
+                    let problem = "delete_guard has a setting other than protect and keep_children";
+                    section.problems.push(problem.into());
+                    continue;
+                }
+            };
+            let toml::Value::Array(entries) = value else {
+                section
+                    .problems
+                    .push(format!("delete_guard.{key} is not a list"));
+                continue;
+            };
+            for (index, entry) in entries.into_iter().enumerate() {
+                match entry {
+                    toml::Value::String(path)
+                        if Path::new(&path).is_absolute() || path.starts_with("~/") =>
+                    {
+                        paths.push(path);
+                    }
+                    _ => section.problems.push(format!(
+                        "delete_guard.{key} entry {} is not an absolute or ~/ path",
+                        index + 1
+                    )),
+                }
+            }
+        }
+        section
+    }
+}
+
+impl DeleteGuardSection {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Read only this table from `<config_dir>/ocean.toml`, so a mistake in
+    /// another section cannot take these folders' protection away.
+    pub fn load(config_dir: &Path) -> Self {
+        let table = match std::fs::read_to_string(config_dir.join("ocean.toml")) {
+            Ok(text) => text.parse::<toml::Table>().ok(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(_) => None,
+        };
+        match table {
+            Some(mut table) => table
+                .remove("delete_guard")
+                .map(Self::from)
+                .unwrap_or_default(),
+            None => Self {
+                problems: vec![
+                    "ocean.toml could not be read, so only the built-in folders are protected"
+                        .into(),
+                ],
+                ..Self::default()
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -80,6 +177,59 @@ pub struct DaemonConfig {
 pub struct VoiceSection {
     #[serde(default)]
     pub stt: Option<VoiceSttConfig>,
+    /// Who speaks `POST /v1/voice/tts` replies. Absent → xAI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tts: Option<VoiceTtsConfig>,
+}
+
+/// The `[voice.tts]` table: the ordered providers that read replies aloud.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VoiceTtsConfig {
+    /// `local` and/or `xai`, tried in order. Omitted → `local` then `xai` when
+    /// `local_url` is set, else `xai`. Use `["local"]` to keep reply text on
+    /// your own machines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub providers: Option<Vec<String>>,
+    /// Base URL of a server that answers the OpenAI-style
+    /// `POST /v1/audio/speech` (Kokoro-FastAPI, speaches, Piper wrappers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_voice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_model: Option<String>,
+}
+
+impl VoiceTtsConfig {
+    pub fn effective_providers(&self) -> Vec<&str> {
+        match (&self.providers, &self.local_url) {
+            (Some(providers), _) => providers.iter().map(String::as_str).collect(),
+            (None, Some(_)) => vec!["local", "xai"],
+            (None, None) => vec!["xai"],
+        }
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let providers = self.effective_providers();
+        anyhow::ensure!(
+            !providers.is_empty(),
+            "[voice.tts] providers must not be empty"
+        );
+        for p in &providers {
+            anyhow::ensure!(
+                ["local", "xai"].contains(p),
+                "unknown [voice.tts] provider `{p}`"
+            );
+        }
+        if providers.contains(&"local") {
+            anyhow::ensure!(
+                self.local_url.as_deref().is_some_and(is_http_base_url),
+                "[voice.tts] local_url must be an absolute HTTP(S) URL with a host"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -649,6 +799,9 @@ impl DaemonConfig {
             if let Some(stt) = &voice.stt {
                 stt.validate()?;
             }
+            if let Some(tts) = &voice.tts {
+                tts.validate()?;
+            }
         }
         self.hooks.validate()?;
         Ok(())
@@ -662,6 +815,35 @@ pub(crate) fn valid_search_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_tts_config_picks_its_chain_and_refuses_bad_values() {
+        let parse = |body: &str| {
+            let cfg: DaemonConfig = toml::from_str(&format!("[voice.tts]\n{body}")).unwrap();
+            cfg.voice.unwrap().tts.unwrap()
+        };
+        for (body, chain) in [
+            ("", vec!["xai"]),
+            ("local_url='http://127.0.0.1:8880'", vec!["local", "xai"]),
+            (
+                "providers=['local']\nlocal_url='http://127.0.0.1:8880'\nlocal_voice='v'\nlocal_model='m'",
+                vec!["local"],
+            ),
+        ] {
+            let tts = parse(body);
+            assert_eq!(tts.effective_providers(), chain, "{body}");
+            tts.validate().unwrap();
+        }
+        for body in [
+            "providers=[]",
+            "providers=['openai']",
+            "providers=['local']",
+            "local_url='127.0.0.1:8880'",
+        ] {
+            assert!(parse(body).validate().is_err(), "{body}");
+        }
+        assert!(toml::from_str::<DaemonConfig>("[voice.tts]\nlocal_kind='x'").is_err());
+    }
 
     #[test]
     fn voice_stt_config_distinguishes_omitted_and_empty_providers() {
@@ -919,10 +1101,97 @@ mod tests {
     }
 
     #[test]
+    fn a_hands_role_can_name_either_local_engine_with_the_other_as_backup() {
+        let ollama = ("ollama/qwen4:35b", "http://127.0.0.1:11434/v1");
+        let llama_cpp = ("llama-cpp/deepseek-flash", "http://127.0.0.1:8110/v1");
+        for (first, backup) in [(ollama, llama_cpp), (llama_cpp, ollama)] {
+            let cfg: DaemonConfig =
+                toml::from_str(&format!("[roles]\nhands = \"{}\"\n", first.0)).unwrap();
+            let env = ocean_providers::ProviderEnv {
+                vars: [
+                    ("OCEAN_MODEL", cfg.role_model("hands").unwrap()),
+                    ("OCEAN_OLLAMA_BASE_URL", ollama.1),
+                    ("OCEAN_LLAMA_CPP_BASE_URL", llama_cpp.1),
+                    // The hosted entry is there to be refused.
+                    (
+                        ocean_providers::ENV_LOCAL_FALLBACK,
+                        &format!("anthropic/claude-sonnet-4, {}", backup.0),
+                    ),
+                    ("ANTHROPIC_API_KEY", "test-key"),
+                ]
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .into(),
+                ..Default::default()
+            };
+            let route = |s: &ocean_providers::ModelSelection| {
+                (
+                    format!("{}/{}", s.provider.as_str(), s.model),
+                    s.base_url.clone(),
+                )
+            };
+            let picked = ocean_providers::resolve_provider_config(&env).unwrap();
+            assert_eq!(route(&picked.selection), (first.0.into(), first.1.into()));
+            let next: Vec<_> = ocean_providers::fallback_candidates_for(&env, &picked.selection)
+                .iter()
+                .map(|c| route(&c.selection))
+                .collect();
+            assert_eq!(next, vec![(backup.0.into(), backup.1.into())]);
+        }
+    }
+
+    #[test]
     fn no_roles_table_means_no_advisor() {
         let cfg = DaemonConfig::default();
         assert_eq!(cfg.role_model("fast"), None);
         assert_eq!(cfg.advisor_model(), None);
+    }
+
+    #[test]
+    fn delete_guard_section_keeps_valid_entries_and_describes_the_rest() {
+        let body = r#"
+            [delete_guard]
+            protect = ["~/important", "/srv/data", "relative/path", 3]
+            keep_children = "~/projects"
+            protected = ["~/typo"]
+        "#;
+        let section = load_toml(body).unwrap().delete_guard;
+        assert_eq!(section.protect, ["~/important", "/srv/data"]);
+        assert!(section.keep_children.is_empty());
+        let mut problems = section.problems.clone();
+        problems.sort();
+        assert_eq!(
+            problems,
+            [
+                "delete_guard has a setting other than protect and keep_children",
+                "delete_guard.keep_children is not a list",
+                "delete_guard.protect entry 3 is not an absolute or ~/ path",
+                "delete_guard.protect entry 4 is not an absolute or ~/ path",
+            ]
+        );
+        assert!(load_toml("").unwrap().delete_guard.is_default());
+        assert!(!load_toml("delete_guard = 1")
+            .unwrap()
+            .delete_guard
+            .problems
+            .is_empty());
+    }
+
+    #[test]
+    fn delete_guard_section_survives_mistakes_elsewhere_in_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = |body: &str| {
+            std::fs::write(dir.path().join("ocean.toml"), body).unwrap();
+            DeleteGuardSection::load(dir.path())
+        };
+        assert!(DeleteGuardSection::load(dir.path()).is_default());
+        let section = load("roles = 5\n[delete_guard]\nprotect = ['/srv/data']");
+        assert_eq!(section.protect, ["/srv/data"]);
+        assert!(section.problems.is_empty());
+        assert!(DaemonConfig::load(dir.path()).is_err());
+
+        let section = load("not toml");
+        assert!(section.protect.is_empty());
+        assert_eq!(section.problems.len(), 1);
     }
 
     fn load_toml(body: &str) -> anyhow::Result<DaemonConfig> {

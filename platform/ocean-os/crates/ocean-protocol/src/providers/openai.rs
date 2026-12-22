@@ -682,7 +682,14 @@ fn convert_messages(
                     if !text.is_empty() {
                         text.push('\n');
                     }
-                    text.push_str("[screenshot omitted: this model has no image input]");
+                    // It must also say a retry is pointless: a model told only that
+                    // the image was omitted asked again until its step limit.
+                    text.push_str(
+                        "[screenshot omitted: this model is not taking images. Do not take \
+                         another screenshot; it will be omitted too. Use a tool that returns \
+                         text (browser_read_page for a web page), or say you cannot see the \
+                         screen.]",
+                    );
                 }
                 out.push(json!({
                     "role": "tool",
@@ -809,6 +816,7 @@ fn glm_reasoning_effort(level: ThinkingLevel) -> Option<&'static str> {
 ///   - Z.AI GLM             → top-level `reasoning_effort` (low|medium|high);
 ///     Off → `thinking: {"type": "disabled"}` (see `glm_reasoning_effort`)
 ///   - xAI Grok             → top-level `reasoning_effort` (model-specific levels)
+///   - Ollama               → Off → top-level `reasoning_effort: "none"`
 ///   - other openai-compatible backends → left untouched (no agreed param)
 ///
 /// DeepSeek's shape (verified live against api.deepseek.com 2026-07-12):
@@ -881,11 +889,49 @@ fn apply_reasoning(body: &mut Value, model: &Model, level: ThinkingLevel) {
                 body["thinking"] = json!({"type": "disabled"});
             }
         },
+        // Ollama thinks by default with a thinking model. Its `/v1` endpoint
+        // reads "none" as off, also for a model that never thinks; the other
+        // levels are not passed on, since not every model takes them.
+        "ollama" if level == ThinkingLevel::Off => {
+            body["reasoning_effort"] = json!("none");
+        }
         // MiniMax, Kimi, OpenRouter passthrough, and arbitrary `openai_compat`
         // backends have no common reasoning-effort param — sending one risks a
         // 400. They already stream reasoning by default, so we leave the body
         // alone rather than guess a param.
         _ => {}
+    }
+}
+
+/// The one way of writing a tool call that Ollama reads from MiMo V2.
+///
+/// Ollama's prompt for this model never names a format, so the model also
+/// writes its arguments as JSON inside the function tag. Ollama's parser drops
+/// those without an error and the call arrives as `{}`. Measured on Ollama
+/// 0.40.24 with mimo-v2.6, 20 replies each over text, list and object
+/// arguments: 10 were right without this text and 20 with it.
+const MIMO_TOOL_CALL_FORMAT: &str = "Write every tool call exactly like this, with one <parameter> \
+tag per argument and never a JSON object in place of the tags. Write a list or object value as JSON \
+inside its tag:\n<tool_call><function=NAME><parameter=ARG>value</parameter></function></tool_call>";
+
+/// Adds [`MIMO_TOOL_CALL_FORMAT`] to the system message of a request that needs it.
+/// A mesh peer is usually another machine's Ollama; the tags are MiMo's own, so
+/// they are right for a peer on another server too.
+fn name_tool_call_format(messages: &mut Vec<Value>, model: &Model, has_tools: bool) {
+    let name = model.id.rsplit('/').next().unwrap_or_default();
+    let ollama = matches!(model.provider.as_str(), "ollama" | "mesh");
+    if !ollama || !has_tools || !name.starts_with("mimo-v2") {
+        return;
+    }
+    match messages.first_mut() {
+        Some(first) if first["role"] == "system" && first["content"].is_string() => {
+            let text = first["content"].as_str().unwrap_or_default();
+            first["content"] = json!(format!("{text}\n\n{MIMO_TOOL_CALL_FORMAT}"));
+        }
+        _ => messages.insert(
+            0,
+            json!({"role": "system", "content": MIMO_TOOL_CALL_FORMAT}),
+        ),
     }
 }
 
@@ -936,6 +982,7 @@ fn build_body(model: &Model, context: &Context, options: &StreamOptions) -> Resu
     if model.provider == "glm" {
         normalize_glm_messages(&mut messages);
     }
+    name_tool_call_format(&mut messages, model, !context.tools.is_empty());
     let mut body = json!({
         "model": model.id,
         "messages": messages,
@@ -3179,6 +3226,10 @@ mod tests {
             "omission note missing: {text}"
         );
         assert!(
+            text.contains("Do not take another screenshot") && text.contains("browser_read_page"),
+            "the note must stop a retry and name another way: {text}"
+        );
+        assert!(
             !serde_json::to_string(&out).unwrap().contains("image_url"),
             "image_url leaked into a no-vision payload: {out:?}"
         );
@@ -4192,6 +4243,43 @@ mod tests {
         assert_eq!(body["messages"][0]["content"][0]["type"], "image_url");
     }
 
+    /// Pictures reach a local model that takes them, both one the person
+    /// attached and one a tool returned; a text-only model gets a note.
+    #[test]
+    fn local_routes_send_pictures_only_to_models_that_take_them() {
+        let image = || Content::Image {
+            data: "AA==".into(),
+            mime_type: "image/png".into(),
+        };
+        for provider in ["ollama", "llama-cpp", "mesh", "openai-compatible"] {
+            for vision in [true, false] {
+                let mut model =
+                    Model::openai_compat(provider, "m", "http://localhost/v1", 32_768, 2_048);
+                model.supports_images = vision;
+                let context = Context {
+                    messages: vec![
+                        Message::User {
+                            content: vec![Content::text("look"), image()],
+                            timestamp: now_ms(),
+                        },
+                        Message::ToolResult(crate::ToolResultMessage {
+                            tool_call_id: "shot".into(),
+                            tool_name: "screenshot".into(),
+                            content: vec![image()],
+                            is_error: false,
+                            timestamp: 0,
+                        }),
+                    ],
+                    ..Default::default()
+                };
+                let body = test_body(&model, &context, &StreamOptions::default()).to_string();
+                let pictures = body.matches("data:image/png;base64,AA==").count();
+                assert_eq!(pictures, if vision { 2 } else { 0 }, "{provider} {vision}");
+                assert_eq!(body.contains("omitted"), !vision, "{provider} {vision}");
+            }
+        }
+    }
+
     // GLM takes a TOP-LEVEL reasoning_effort. The nested DeepSeek shape was
     // accepted with HTTP 200 but changed nothing (Z.AI ignores unknown fields),
     // so a regression back to it would fail open, silently.
@@ -4218,6 +4306,79 @@ mod tests {
                 body.get("thinking").is_none(),
                 "GLM effort must not be nested in a thinking object: {body}"
             );
+        }
+    }
+
+    #[test]
+    fn thinking_off_is_passed_on_to_ollama_only_when_asked_for() {
+        let body = |provider: &str, reasoning| {
+            let mut model = glm_model();
+            model.provider = provider.into();
+            let opts = StreamOptions {
+                reasoning,
+                ..Default::default()
+            };
+            test_body(&model, &Context::default(), &opts)
+        };
+        let off = Some(ThinkingLevel::Off);
+        assert_eq!(body("ollama", off)["reasoning_effort"], "none");
+        for (provider, level) in [
+            ("ollama", None),
+            ("ollama", Some(ThinkingLevel::High)),
+            ("llama-cpp", off),
+            ("mesh", off),
+        ] {
+            let body = body(provider, level);
+            assert!(body.get("reasoning_effort").is_none(), "{provider}: {body}");
+        }
+    }
+
+    #[test]
+    fn mimo_on_ollama_is_told_which_tool_call_format_is_read() {
+        let system = |provider: &str, id: &str, prompt: Option<&str>, tools: bool| {
+            let mut model = glm_model();
+            model.provider = provider.into();
+            model.id = id.into();
+            let tool = crate::types::Tool {
+                name: "open".into(),
+                description: "Open a page".into(),
+                parameters: json!({"type": "object", "properties": {}}),
+            };
+            let context = Context {
+                system_prompt: prompt.map(Into::into),
+                messages: vec![Message::user_text("hi")],
+                tools: if tools { vec![tool] } else { Vec::new() },
+                ..Default::default()
+            };
+            let body = test_body(&model, &context, &StreamOptions::default());
+            let messages = body["messages"].as_array().unwrap().clone();
+            assert_eq!(messages.last().unwrap()["role"], "user");
+            let system: Vec<_> = messages.iter().filter(|m| m["role"] == "system").collect();
+            assert!(system.len() <= 1, "{messages:?}");
+            system
+                .first()
+                .map(|m| m["content"].as_str().unwrap().to_string())
+        };
+        let mimo = "mimo-v2.6:9b-nvfp4";
+        let told = system("ollama", mimo, Some("Be kind."), true).unwrap();
+        assert!(told.starts_with("Be kind.\n\n"), "{told}");
+        assert!(told.contains("<parameter=ARG>value</parameter>"), "{told}");
+        // Without a system prompt the format still goes first.
+        let alone = system("ollama", mimo, None, true).unwrap();
+        assert_eq!(alone, MIMO_TOOL_CALL_FORMAT);
+        // A namespaced id and a mesh peer are the same model.
+        for (provider, id) in [("ollama", "someone/mimo-v2.6:9b"), ("mesh", mimo)] {
+            let same = system(provider, id, Some("Be kind."), true).unwrap();
+            assert_eq!(same, told, "{provider} {id}");
+        }
+        // No tools, another model or another server: nothing is added.
+        for (provider, id, tools) in [
+            ("ollama", mimo, false),
+            ("ollama", "qwen3.8:27b-nvfp4", true),
+            ("llama-cpp", mimo, true),
+        ] {
+            let kept = system(provider, id, Some("Be kind."), tools);
+            assert_eq!(kept.as_deref(), Some("Be kind."), "{provider} {id}");
         }
     }
 

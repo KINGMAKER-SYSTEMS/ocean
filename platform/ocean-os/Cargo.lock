@@ -3702,6 +3702,7 @@ name = "ocean-memory"
 version = "0.1.0"
 dependencies = [
  "ocean-context",
+ "ocean-core",
  "regex",
  "rusqlite",
  "serde",
@@ -3829,6 +3830,7 @@ dependencies = [
  "ocean-hashline",
  "ocean-minimizer",
  "ocean-protocol",
+ "ocean-search",
  "proptest",
  "regex",
  "reqwest 0.12.28",

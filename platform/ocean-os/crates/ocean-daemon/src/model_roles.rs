@@ -77,10 +77,24 @@ pub(super) fn resolve_effective_model_id(
     }
 }
 
+/// The model for a spoken turn that chose none itself: `voice` in the `[roles]`
+/// table. It sits just above the global model, so a request, role, named agent or
+/// session pin still wins. Typed turns, and a missing or blank entry, get `None`.
+pub(super) fn voice_default_model<'a>(
+    client_type: Option<&str>,
+    roles: &'a HashMap<String, String>,
+) -> Option<&'a str> {
+    matches!(client_type, Some("leo-voice" | "call-voice"))
+        .then(|| roles.get("voice"))
+        .flatten()
+        .map(String::as_str)
+        .filter(|model| !model.trim().is_empty())
+}
+
 /// Complete daemon-side model selection for an ordinary agent turn.
 ///
 /// Precedence is explicit model > resolved role > named-agent model > session
-/// pin > global. A role that was actually named but did not resolve is a
+/// pin (or, for a spoken turn without one, [`voice_default_model`]) > global. A role that was actually named but did not resolve is a
 /// deliberate global fallback: lower-priority agent/session values must not
 /// silently replace it. `model_id` is the hard per-turn override passed to the
 /// runtime; `agent_model` retains the runtime's fail-soft folder-agent path.
@@ -304,5 +318,22 @@ mod tests {
             resolve_turn_model(None, None, &roles(), None, None, "global"),
             global()
         );
+    }
+
+    #[test]
+    fn only_spoken_turns_get_the_voice_model() {
+        let voice = HashMap::from([("voice".to_string(), "small-local".to_string())]);
+        for spoken in ["leo-voice", "call-voice"] {
+            assert_eq!(
+                voice_default_model(Some(spoken), &voice),
+                Some("small-local")
+            );
+            assert_eq!(voice_default_model(Some(spoken), &HashMap::new()), None);
+        }
+        for typed in [Some("surface-web"), Some("cli"), None] {
+            assert_eq!(voice_default_model(typed, &voice), None);
+        }
+        let blank = HashMap::from([("voice".to_string(), "  ".to_string())]);
+        assert_eq!(voice_default_model(Some("leo-voice"), &blank), None);
     }
 }

@@ -14,6 +14,8 @@ pub enum BrowserError {
     Navigation(String),
     #[error("cdp call failed: {0}")]
     Cdp(String),
+    #[error("{0}")]
+    InvalidKey(String),
     #[error("element not found: {0}")]
     ElementNotFound(String),
     #[error("page changed since it was read; call browser_read_page again and use the new ref")]
