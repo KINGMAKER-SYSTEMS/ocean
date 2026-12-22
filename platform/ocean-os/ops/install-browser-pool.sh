@@ -205,11 +205,32 @@ foreign_profiles() {
   done
 }
 
+# The pool service starts the VM itself, in a process that outlives it. Acting
+# on a VM that is still booting would collide with that start. While this script
+# holds its lock the service begins no new one.
+wait_for_vm_start() {
+  local attempt status
+  for ((attempt=0; attempt<=600; attempt++)); do
+    status=0
+    pgrep -f "^([^ ]*/)?colima start --profile $PROFILE( |\$)" >/dev/null || status=$?
+    case "$status" in
+      0) ;;
+      1) return 0 ;;
+      *) fail "Cannot tell whether the $PROFILE VM is still starting." ;;
+    esac
+    [[ "$attempt" != 0 ]] || echo "Waiting for the $PROFILE VM to finish starting."
+    sleep 1
+  done
+  fail "The $PROFILE VM has been starting for 10 minutes; end that colima start, then run this again."
+}
+
 if [[ "$UNINSTALL" == 1 ]]; then
   unload_if_loaded
+  wait_for_vm_start
   rm -f "$PLIST_DST"
   echo "Removed $LABEL supervision."
-  # Without its COLIMA_HOME there is no VM, and colima would act in ~/.colima.
+  # Without its COLIMA_HOME colima would act in ~/.colima.
+  [[ -d "$COLIMA_HOME" ]] || echo "No VM was looked for: $COLIMA_HOME does not exist. If you installed with another COLIMA_HOME, set it and run this again."
   if [[ -d "$COLIMA_HOME" ]] && command -v colima >/dev/null; then
     if colima status --profile "$PROFILE" >/dev/null 2>&1; then
       # A graceful stop runs commands in the guest; if the guest is not provably
@@ -295,6 +316,11 @@ fi
 LAUNCH_PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 PATH="$LAUNCH_PATH" command -v docker >/dev/null || \
   fail "The docker CLI is required on the LaunchAgent PATH; run brew install docker."
+# It starts the VM after a reboot from the same PATH.
+for tool in colima limactl; do
+  PATH="$LAUNCH_PATH" command -v "$tool" >/dev/null || \
+    fail "$tool is required on the LaunchAgent PATH; run brew install colima."
+done
 for file in "${POOL_FILES[@]}" ocean-pool-egress; do
   [[ -f "$REPO/ops/browser-pool/$file" ]] || fail "Missing $REPO/ops/browser-pool/$file."
 done
@@ -393,6 +419,7 @@ for i, line in enumerate(lines):
 sys.exit(1)
 ' "$COLIMA_HOME/_lima/$CONTEXT/lima.yaml"
 }
+wait_for_vm_start
 if colima status --profile "$PROFILE" >/dev/null 2>&1; then
   vm_status=0
   vm_matches || vm_status=$?

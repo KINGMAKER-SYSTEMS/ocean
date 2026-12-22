@@ -90,6 +90,10 @@ EGRESS_FIX_TIMEOUT_SECONDS = 60
 # A cold VM boot takes about a minute; the limit only stops a hung start from blocking the pool forever.
 RUNTIME_START_TIMEOUT_SECONDS = 600
 RUNTIME_FAILURES_BEFORE_START = 3  # sweeps in a row the runtime did not answer
+FORCE_STOP_SECONDS = 3600
+# The installer's lock: it sits next to the installed pool directory. An older one was left by a crash.
+INSTALL_LOCK = Path(__file__).resolve().parent.parent / ".browser-pool-install-lock"
+INSTALL_LOCK_STALE_SECONDS = 3600
 EGRESS_CHECK_TARGET = "example.com:443"  # a public name a working box must resolve and reach
 EGRESS_DNS_SECONDS = 8
 # argv: <egress host:port> <target>...; prints "OPEN <target>" per reachable target, then one
@@ -338,7 +342,8 @@ class DockerRuntime:
     """
 
     def __init__(self, command=("docker",), image=DEFAULT_IMAGE, job=DEFAULT_JOB, timeout=120.0,
-                 ready_seconds=DEFAULT_READY_SECONDS, egress_fix_command=None, start_command=None):
+                 ready_seconds=DEFAULT_READY_SECONDS, egress_fix_command=None, start_command=None,
+                 stop_command=None):
         self.command = tuple(command)
         self.image = image
         self.job = job
@@ -348,6 +353,9 @@ class DockerRuntime:
         self.egress_fix_command = tuple(egress_fix_command) if egress_fix_command else None
         # argv that starts the VM Docker runs in, e.g. after a host reboot; None = cannot self-start.
         self.start_command = tuple(start_command) if start_command else None
+        # argv that stops that VM by force when starting it did not bring Docker back.
+        self.stop_command = tuple(stop_command) if stop_command else None
+        self._force_stopped = None  # monotonic time of the last forced stop
         self._disk_cache = None  # (monotonic time, free GiB) of the last successful measurement
 
     def run(self, *args, check=True, input=None):
@@ -522,25 +530,60 @@ class DockerRuntime:
             return False
         return result.returncode == 0
 
-    def start_engine(self):
-        """Run the configured VM start command; True when it exited 0, False when none is set or it failed.
+    def answers(self):
+        """True when Docker lists this pool's containers."""
+        try:
+            self.list_containers()
+        except PoolError:
+            return False
+        return True
 
-        Colima ignores a COLIMA_HOME that does not exist and would create the
-        VM beside the operator's own, so a missing one is refused. The command
-        gets its own session: the VM must outlive this service.
+    def start_engine(self):
+        """Start the VM Docker runs in; True once Docker answers, None when no start command is set.
+
+        A start command can exit 0 while Docker stays down (Colima does nothing
+        when the VM is already running). The VM is then forced to stop and
+        started once more, at most once per FORCE_STOP_SECONDS, because that
+        ends every box. Nothing is run while the installer is at work or an
+        earlier start is still running, nor without COLIMA_HOME: Colima ignores
+        a missing one and would create the VM beside the operator's own.
         """
         if self.start_command is None:
-            return False
+            return None
         home = os.environ.get("COLIMA_HOME")
         if home and not os.path.isdir(home):
             _log("not starting the runtime: COLIMA_HOME does not exist; run the installer again")
             return False
-        try:
-            result = subprocess.run(self.start_command, stdin=subprocess.DEVNULL, start_new_session=True,
-                                    timeout=RUNTIME_START_TIMEOUT_SECONDS)
-        except (OSError, subprocess.TimeoutExpired):
+        if _install_running():
+            _log("not starting the runtime: the installer is running")
             return False
-        return result.returncode == 0
+        if _command_running(self.start_command):
+            _log("not starting the runtime: an earlier start is still running")
+            return False
+        self._run_engine_command(self.start_command)
+        if self.answers():
+            return True
+        now = time.monotonic()
+        if self.stop_command is None or (
+                self._force_stopped is not None and now - self._force_stopped < FORCE_STOP_SECONDS):
+            return False
+        self._force_stopped = now
+        _log("the runtime still does not answer; forcing it to stop and starting it again")
+        self._run_engine_command(self.stop_command)
+        self._run_engine_command(self.start_command)
+        return self.answers()
+
+    @staticmethod
+    def _run_engine_command(command):
+        """Run a VM start or stop command to its end, in its own session: the VM must outlive this service."""
+        try:
+            code = subprocess.run(command, stdin=subprocess.DEVNULL, start_new_session=True,
+                                  timeout=RUNTIME_START_TIMEOUT_SECONDS).returncode
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            _log(f"{command[0]} did not run to the end: {type(exc).__name__}")
+        else:
+            if code != 0:
+                _log(f"{command[0]} exited {code}")
 
     def _deliver_vnc_secrets(self, container_id, vnc_passwords):
         """Write the x11vnc password file into the container's tmpfs over stdin, atomically.
@@ -915,8 +958,15 @@ class PoolService:
             if isinstance(exc, PoolError):
                 raise
             raise RuntimeUnavailable("browser launch failed") from exc
+        unproven = None
         with self._lock:
-            if self._leases.get(session_id) is reservation and not reservation.ended:
+            if self._isolation is not None and not self._isolation["ok"]:
+                # Isolation was lost during the launch: this box must not be handed out.
+                unproven = PoolError(503, self._isolation["code"], self._isolation["detail"])
+                if self._leases.get(session_id) is reservation:
+                    del self._leases[session_id]
+                reservation.ended = True
+            elif self._leases.get(session_id) is reservation and not reservation.ended:
                 reservation.container = container
                 reservation.vnc_password, reservation.view_password = vnc_passwords
                 reservation.cdp_cap, reservation.vnc_cap = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
@@ -925,11 +975,11 @@ class PoolService:
                 self._busy.discard(session_id)
                 return reservation
         try:
-            self._remove(container)  # released mid-launch: the session stays busy until this is gone
+            self._remove(container)  # not handed out: the session stays busy until this is gone
         finally:
             with self._lock:
                 self._busy.discard(session_id)
-        raise PoolError(503, "launch_aborted", "session was released during launch")
+        raise unproven or PoolError(503, "launch_aborted", "session was released during launch")
 
     def renew(self, session_id):
         """Extend the session's lease by the TTL from now; 404 once it has lapsed."""
@@ -1158,8 +1208,8 @@ class PoolService:
     def recover_runtime(self):
         """Start the runtime once it has failed to answer RUNTIME_FAILURES_BEFORE_START sweeps in a row.
 
-        True when it was started. Leases then wait for a fresh isolation
-        proof, because the VM's firewall was rebuilt with it.
+        True when it answers again. After any failure leases wait for a fresh
+        isolation proof: whoever brings the VM back, its firewall is rebuilt.
         """
         try:
             self._runtime.list_containers()
@@ -1167,18 +1217,18 @@ class PoolService:
             self._runtime_failures += 1
         else:
             self._runtime_failures = 0
-        if self._runtime_failures < RUNTIME_FAILURES_BEFORE_START:
             return False
-        self._runtime_failures = 0
         with self._lock:
-            if self._draining:
-                return False
             if self._isolation_targets is not None:
-                self._isolation = {"ok": False, "code": "isolation_failed", "detail": "the runtime is restarting"}
+                self._isolation = {"ok": False, "code": "isolation_failed", "detail": "the runtime did not answer"}
                 self._isolation_checked = None
+            if self._draining or self._runtime_failures < RUNTIME_FAILURES_BEFORE_START:
+                return False
+        self._runtime_failures = 0
         started = self._runtime.start_engine()
-        _log("runtime was down: " + ("started it" if started else "could not start it, will try again"))
-        return started
+        if started is not None:
+            _log("runtime was down: " + ("it answers again" if started else "it still does not answer, will try again"))
+        return bool(started)
 
     def health(self):
         """Capacity and runtime summary; never raises."""
@@ -1709,14 +1759,31 @@ def serve(server, sweep_seconds=60, gateway=None):
     return status
 
 
+def _install_running():
+    """True while the installer holds its lock; a lock older than INSTALL_LOCK_STALE_SECONDS does not count."""
+    try:
+        return time.time() - INSTALL_LOCK.stat().st_mtime < INSTALL_LOCK_STALE_SECONDS
+    except OSError:
+        return False
+
+
+def _command_running(command):
+    """True when a process with exactly this command line runs (the service's own line only contains it)."""
+    pattern = "^([^ ]*/)?" + re.sub(r"([][.*^$()+?{}|\\])", r"\\\1", " ".join(command)) + "$"
+    try:
+        return subprocess.run(["pgrep", "-f", pattern], capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def reconcile_or_start(service, runtime):
-    """``service.reconcile()``, starting the runtime once if it does not answer (the host may have just booted)."""
+    """``service.reconcile()``, starting the runtime if it does not answer (the host may have just booted)."""
     try:
         return service.reconcile()
-    except PoolError as exc:
-        _log(f"runtime unreachable: {exc.message}; starting it")
-        if not runtime.start_engine():
+    except PoolError:
+        if runtime.answers() or not runtime.start_engine():
             raise
+    _log("runtime was down: it answers again")
     return service.reconcile()
 
 
@@ -1806,6 +1873,8 @@ def main(argv=None):
                         help="command that (re)applies the VM egress firewall when the isolation probe finds a leak")
     parser.add_argument("--runtime-start-command", default=env.get("OCEAN_BROWSER_POOL_RUNTIME_START"),
                         help="command that starts the VM Docker runs in when the runtime does not answer")
+    parser.add_argument("--runtime-stop-command", default=env.get("OCEAN_BROWSER_POOL_RUNTIME_STOP"),
+                        help="command that stops that VM by force when starting it did not bring Docker back")
     parser.add_argument("--no-isolation-check", action="store_true",
                         help="lease without proving that boxes cannot reach the pool host (development only)")
     parser.add_argument("--phone-docker", default=env.get("OCEAN_PHONE_POOL_DOCKER"),
@@ -1831,7 +1900,8 @@ def main(argv=None):
 
     runtime = DockerRuntime(docker, image=args.image, job=args.job_label,
                             egress_fix_command=shlex.split(args.egress_fix_command or ""),
-                            start_command=shlex.split(args.runtime_start_command or ""))
+                            start_command=shlex.split(args.runtime_start_command or ""),
+                            stop_command=shlex.split(args.runtime_stop_command or ""))
     service = PoolService(runtime, token, args.seed_root, max_sessions=args.max_sessions,
                           ttl_seconds=args.ttl_seconds, min_free_gb=args.min_free_gb)
     phones = None

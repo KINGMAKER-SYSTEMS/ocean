@@ -6,13 +6,19 @@
 - agent: Claude Code (claude-opus-5-6)
 - type: fix
 - area: platform/ocean-os/ops browser-pool, install-browser-pool.sh; deploy plist
-- validation: browser-pool unit tests (185), phone-pool (97), `ops/test_install_browser_pool.py` (55), `bash -n`, `shellcheck`, `plutil -lint`
+- validation: browser-pool unit tests (191), phone-pool (97), `ops/test_install_browser_pool.py` (58), `bash -n`, `shellcheck`, `plutil -lint`
 
 - Nothing started the `ocean-browsers` VM after a host reboot. launchd restarted
   the pool service every 10 seconds and it exited each time, until someone
   started the VM by hand.
 - The service now runs the installer's own start command when Docker does not
-  answer: once at start-up, and after three failed sweeps while running. It
-  refuses leases until isolation is proven again.
+  answer: at start-up, and after three failed sweeps while running. If Docker
+  is still silent, it forces the VM to stop and starts it once more. A running
+  service does that at most once an hour, because it ends every box.
+- One failed sweep now withdraws the isolation proof, whoever brings the VM
+  back. A box whose launch overlaps the loss is removed, not leased.
 - The command is rendered by the installer, so `--mount none` and the caps match.
-  It is refused when `COLIMA_HOME` is missing.
+  It is not run when `COLIMA_HOME` is missing, while the installer holds its
+  lock, or while an earlier start is still running. Install and uninstall wait
+  for such a start to finish.
+- The installer requires `colima` and `limactl` on the LaunchAgent PATH.

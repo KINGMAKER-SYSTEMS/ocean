@@ -88,6 +88,9 @@ class FakeRuntime:
             raise self.probe_error
         return [t for t in targets if t in self.leaks], self.egress_error
 
+    def answers(self):
+        return not self.down
+
     def start_engine(self):
         self.starts += 1
         self.down = self.down and not self.start_works
@@ -661,6 +664,36 @@ class IsolationCheckTests(PoolServiceTests):
         self.assertTrue(self.pool.check_isolation_if_due()["ok"])
         self.pool.acquire("s1")
 
+    def test_an_outage_someone_else_ends_still_needs_a_new_isolation_proof(self):
+        self.pool.configure_isolation(self.TARGETS)
+        self.assertTrue(self.pool.check_isolation()["ok"])
+        self.runtime.down = True
+        self.pool.recover_runtime()
+        self.runtime.down, self.runtime.leaks = False, set(self.TARGETS)  # back, without its firewall
+        self.pool.recover_runtime()
+        self.assertPoolError(503, "isolation_failed", lambda: self.pool.acquire("s1"))
+        self.pool.check_isolation_if_due()
+        self.assertPoolError(503, "isolation_failed", lambda: self.pool.acquire("s1"))
+        self.assertEqual(self.runtime.starts, 0)
+
+    def test_a_box_launched_while_isolation_is_lost_is_removed_not_leased(self):
+        self.pool.configure_isolation(self.TARGETS)
+        self.pool.check_isolation()
+        create = self.runtime.create
+
+        def create_during_outage(*args, **kwargs):
+            box = create(*args, **kwargs)
+            self.runtime.down = True
+            self.pool.recover_runtime()
+            self.runtime.down = False
+            return box
+
+        with patch.object(self.runtime, "create", side_effect=create_during_outage):
+            self.assertPoolError(503, "isolation_failed", lambda: self.pool.acquire("s1"))
+        self.assertIn("s1", self.runtime.removed)
+        self.pool.check_isolation_if_due()
+        self.pool.acquire("s1")  # the session is free again
+
     def test_a_runtime_that_cannot_start_is_tried_again_and_never_while_draining(self):
         self.runtime.down, self.runtime.start_works = True, False
         with patch.object(pool, "_log"):
@@ -1126,20 +1159,54 @@ class DockerRuntimeContractTests(unittest.TestCase):
         self.assertEqual(list(self.calls[-1]), ["colima", "ssh", "--", "sudo", "fix"])
         self.assertEqual(self.kwargs[-1][1]["timeout"], pool.EGRESS_FIX_TIMEOUT_SECONDS)
 
-    def test_start_engine_runs_the_configured_command_only_in_an_existing_colima_home(self):
-        self.assertFalse(pool.DockerRuntime().start_engine())
-        self.assertEqual(self.calls, [])
-        runtime = pool.DockerRuntime(start_command=["colima", "start", "--mount", "none"])
-        with patch.dict(os.environ, {"COLIMA_HOME": "/nonexistent/colima"}), patch.object(pool, "_log"):
-            self.assertFalse(runtime.start_engine())  # colima would fall back to ~/.colima
-        self.assertEqual(self.calls, [])
-        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"COLIMA_HOME": home}):
-            for reply, expected in ((("", "", 0), True), (("", "", 1), False), (FileNotFoundError("colima"), False),
-                                    (subprocess.TimeoutExpired("colima", 600), False)):
-                self.answers[("start", "--mount")] = reply
-                self.assertIs(runtime.start_engine(), expected)
-        self.assertEqual(list(self.calls[-1]), ["colima", "start", "--mount", "none"])
-        self.assertTrue(self.kwargs[-1][1]["start_new_session"])  # the VM outlives the service
+    START, STOP = ["colima", "start", "--profile", "p"], ["colima", "stop", "--force"]
+
+    def start_runtime(self, docker, start=0, running=1, home=None):
+        """start_engine with scripted ``docker ps`` exit codes; returns (result, the colima verbs run)."""
+        runtime = pool.DockerRuntime(start_command=self.START, stop_command=self.STOP)
+        return runtime, self.start_again(runtime, docker, start, running, home)
+
+    def start_again(self, runtime, docker, start=0, running=1, home=None):
+        docker, verbs = iter(docker), []
+
+        def run(command, **kwargs):
+            if command[0] == "pgrep":
+                return subprocess.CompletedProcess(command, running, "", "")
+            if command[0] == "colima":
+                self.assertTrue(kwargs["start_new_session"])  # the VM outlives the service
+                verbs.append(command[1])
+                if isinstance(start, Exception):
+                    raise start
+                return subprocess.CompletedProcess(command, start)
+            return subprocess.CompletedProcess(command, next(docker), "", "")
+
+        with tempfile.TemporaryDirectory() as real, patch.dict(os.environ, {"COLIMA_HOME": home or real}), \
+                patch.object(pool.subprocess, "run", side_effect=run), patch.object(pool, "_log"):
+            return runtime.start_engine(), verbs
+
+    def test_start_engine_is_true_only_once_docker_answers(self):
+        self.assertIsNone(pool.DockerRuntime().start_engine())
+        self.assertEqual(self.start_runtime([0])[1], (True, ["start"]))
+
+    def test_a_wedged_vm_is_forced_to_stop_and_started_again_once_an_hour(self):
+        runtime, outcome = self.start_runtime([1, 0])  # colima exits 0 for a running VM whose Docker is dead
+        self.assertEqual(outcome, (True, ["start", "stop", "start"]))
+        self.assertEqual(self.start_again(runtime, [1]), (False, ["start"]))
+        runtime._force_stopped -= pool.FORCE_STOP_SECONDS
+        self.assertEqual(self.start_again(runtime, [1, 1]), (False, ["start", "stop", "start"]))
+
+    def test_a_start_that_fails_or_hangs_is_reported_not_raised(self):
+        for start in (1, FileNotFoundError("colima"), subprocess.TimeoutExpired("colima", 600)):
+            self.assertEqual(self.start_runtime([1, 1], start=start)[1], (False, ["start", "stop", "start"]))
+
+    def test_start_engine_runs_nothing_during_another_start_an_install_or_without_colima_home(self):
+        self.assertEqual(self.start_runtime([], running=0)[1], (False, []))
+        self.assertEqual(self.start_runtime([], home="/nonexistent/colima")[1], (False, []))
+        with tempfile.TemporaryDirectory() as lock, patch.object(pool, "INSTALL_LOCK", Path(lock)):
+            self.assertEqual(self.start_runtime([])[1], (False, []))
+            old = time.time() - pool.INSTALL_LOCK_STALE_SECONDS - 1
+            os.utime(lock, (old, old))  # left by a crash or power cut
+            self.assertEqual(self.start_runtime([0])[1], (True, ["start"]))
 
     def test_failed_network_create_leaks_nothing(self):
         runtime = pool.DockerRuntime()
@@ -1603,8 +1670,13 @@ class EntryPointTests(PoolServiceTests):
             def check_isolation_if_due(self):
                 checks.append(1)
 
+            def recover_runtime(self):
+                recoveries.append(len(calls))  # before this sweep's expire_idle
+
+        recoveries = []
         with patch.object(pool, "_log"):
             pool._sweep(Service(), stop, 0.001)
+        self.assertEqual(recoveries, [0, 1, 2])
         self.assertEqual(len(calls), 3)
         self.assertEqual(len(reconciles), 3)
         self.assertEqual(len(checks), 3)
@@ -1718,7 +1790,7 @@ class EntryPointTests(PoolServiceTests):
         self.assertEqual(bound, [[True]], "the socket must be bound before Docker is touched")
         self.assertEqual(self.runtime.removed, ["orphan"])
         runtime_cls.assert_called_once_with(["docker", "--context", "colima"], image="img:1", job="job-7",
-                                            egress_fix_command=[], start_command=[])
+                                            egress_fix_command=[], start_command=[], stop_command=[])
         self.assertEqual((server.service.max_sessions, server.advertise_host), (3, "127.0.0.1"))
         self.assertEqual(server.server_address[0], "127.0.0.1")
         gateway = self.captured_gateway
@@ -1819,10 +1891,17 @@ class EntryPointTests(PoolServiceTests):
 
     def test_main_starts_a_stopped_runtime_and_serves(self):
         self.runtime.down = True
-        status, server, runtime_cls = self.run_main(["--port", "0", "--runtime-start-command", "colima start --mount none"])
+        status, server, runtime_cls = self.run_main(["--port", "0", "--runtime-start-command", "colima start --mount none",
+                                                    "--runtime-stop-command", "colima stop --force"])
         self.assertEqual((status, self.runtime.starts), (0, 1))
         self.assertIsNotNone(server)
         self.assertEqual(runtime_cls.call_args.kwargs["start_command"], ["colima", "start", "--mount", "none"])
+        self.assertEqual(runtime_cls.call_args.kwargs["stop_command"], ["colima", "stop", "--force"])
+
+    def test_main_does_not_start_a_runtime_that_answers_when_a_removal_fails(self):
+        with patch.object(pool.PoolService, "reconcile", side_effect=pool.RuntimeUnavailable("stuck volume")):
+            self.assertEqual(self.run_main(["--port", "0"])[:2], (1, None))
+        self.assertEqual(self.runtime.starts, 0)
 
     def test_main_exits_1_when_the_runtime_cannot_be_started(self):
         self.runtime.down, self.runtime.start_works = True, False
