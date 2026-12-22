@@ -809,6 +809,7 @@ fn glm_reasoning_effort(level: ThinkingLevel) -> Option<&'static str> {
 ///   - Z.AI GLM             → top-level `reasoning_effort` (low|medium|high);
 ///     Off → `thinking: {"type": "disabled"}` (see `glm_reasoning_effort`)
 ///   - xAI Grok             → top-level `reasoning_effort` (model-specific levels)
+///   - Ollama               → Off → top-level `reasoning_effort: "none"`
 ///   - other openai-compatible backends → left untouched (no agreed param)
 ///
 /// DeepSeek's shape (verified live against api.deepseek.com 2026-07-12):
@@ -881,6 +882,14 @@ fn apply_reasoning(body: &mut Value, model: &Model, level: ThinkingLevel) {
                 body["thinking"] = json!({"type": "disabled"});
             }
         },
+        // Ollama thinks by default with a thinking model. Its `/v1` endpoint
+        // reads "none" as off, also for a model that never thinks; the other
+        // levels are not passed on, since not every model takes them.
+        "ollama" => {
+            if level == ThinkingLevel::Off {
+                body["reasoning_effort"] = json!("none");
+            }
+        }
         // MiniMax, Kimi, OpenRouter passthrough, and arbitrary `openai_compat`
         // backends have no common reasoning-effort param — sending one risks a
         // 400. They already stream reasoning by default, so we leave the body
@@ -4255,6 +4264,30 @@ mod tests {
                 body.get("thinking").is_none(),
                 "GLM effort must not be nested in a thinking object: {body}"
             );
+        }
+    }
+
+    #[test]
+    fn thinking_off_is_passed_on_to_ollama_only_when_asked_for() {
+        let body = |provider: &str, reasoning| {
+            let mut model = glm_model();
+            model.provider = provider.into();
+            let opts = StreamOptions {
+                reasoning,
+                ..Default::default()
+            };
+            test_body(&model, &Context::default(), &opts)
+        };
+        let off = Some(ThinkingLevel::Off);
+        assert_eq!(body("ollama", off)["reasoning_effort"], "none");
+        for (provider, level) in [
+            ("ollama", None),
+            ("ollama", Some(ThinkingLevel::High)),
+            ("llama-cpp", off),
+            ("mesh", off),
+        ] {
+            let body = body(provider, level);
+            assert!(body.get("reasoning_effort").is_none(), "{provider}: {body}");
         }
     }
 
