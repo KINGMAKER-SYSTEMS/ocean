@@ -1643,9 +1643,8 @@ pub fn App(daemon: Daemon) -> impl IntoView {
     let browser_last_action = daemon.browser_last_action;
     let permission_view = daemon.permission_view;
     // Canvas patch stream (OCEAN-178): patches the agent applied this session,
-    // streamed over the daemon's `surface_patch` SSE event. The GPUI native
-    // shell renders these on a full canvas; the web surface renders a basic
-    // representation so the data is no longer dropped at the transport layer.
+    // streamed over the daemon's `surface_patch` SSE event and drawn by
+    // `crate::canvas::CanvasRender` below.
     let canvas_patches = daemon.canvas_patches;
     // Per-turn overrides (OCEAN-79): reasoning effort + model. Both ride on the
     // next turn's request; `None` leaves the daemon defaults untouched.
@@ -2908,8 +2907,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                         // Agent canvas (OCEAN-178 → OCEAN-248). Folds the
                         // daemon's `surface_patch` stream into a client-side
                         // ledger and renders it spatially — positioned cards +
-                        // SVG edges — instead of a text changelog. The GPUI
-                        // native shell renders the full interactive canvas.
+                        // SVG edges — instead of a text changelog.
                         <crate::canvas::CanvasRender canvas_patches=canvas_patches />
 
                         // Voice Planner is pre-session and mounts directly above
