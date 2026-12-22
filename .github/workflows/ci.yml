@@ -49,34 +49,36 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.97.0
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: platform/ocean-os -> target
+          workspaces: |
+            platform/ocean-os -> target
+            apps/ocean-surface -> target
       - run: cargo build --locked -p ocean-daemon -p ocean-tui -p ocean-cli -p ocean-acp -p ocean-mcp
-      # A green build alone never proves a change: run the daemon and TUI
-      # test suites in the same job, so they reuse its compiled dependencies.
+      # A green build alone never proves a change: run the test suites in the
+      # same job, so they reuse its compiled dependencies.
       - name: Test TUI
         run: cargo test --locked -p ocean-tui
-      # The skipped daemon tests already fail on main (issue #687). Remove a
-      # name from this list when its test is fixed; never add one to make a
-      # pull request pass.
+      # The skipped daemon tests failed on this runner (issue #687). They have
+      # since been fixed, but have no recorded Linux pass: remove a name once
+      # its test passes there, and never add one to make a pull request pass.
       - name: Test daemon
         run: |
           cargo test --locked -p ocean-daemon -- --exact \
             --skip device_actions::ssh::tests::exact_arguments_exclusive_identity_and_json_output \
             --skip persistent_rooms::tests::every_store_audit_writer_has_a_render_rule \
-            --skip room_agent_authority::tests::daemon_issued_memory_callback_refuses_retain_and_recall_without_other_gates \
-            --skip room_agent_authority::tests::skills_layer_loads_per_agent_from_the_digest_snapshot_and_composes \
-            --skip room_agent_authority::tests::skills_layer_refuses_oversized_and_non_utf8_skills \
-            --skip room_tools::tests::file_issue_posts_to_agentsworld_and_is_logged_when_granted \
-            --skip room_tools::tests::outbound_tools_refuse_when_not_granted \
-            --skip room_tools::tests::outbound_url_and_argument_policy \
-            --skip room_tools::tests::room_post_lands_in_a_member_room_and_is_logged_when_granted \
-            --skip room_tools::tests::web_fetch_returns_page_text_and_is_logged_when_granted \
-            --skip tests::local_room_agent_bootstrap_is_authenticated_previewable_and_non_authorizing \
-            --skip tests::longhouse_turn_preparation_call_sites_and_order_are_exact \
-            --skip tests::session_config_http_keeps_a_hosted_bare_id_selectable_beside_a_local_pin \
             --skip tests::skills_fetch_returns_full_body_for_a_queried_id \
             --skip tests::skills_query_honors_top_n_cap \
             --skip tests::workflows_prepare_returns_matching_workflows_from_cwd
+      # One command for the four crates, so the dependencies they share compile
+      # for one feature set instead of once per crate.
+      - name: Test agent, runtime, protocol and providers
+        run: cargo test --locked -p ocean-agent -p ocean-runtime -p ocean-protocol -p ocean-providers
+      # Surface's native tests read the daemon's source (event names, browser
+      # keys, room fixtures), so a daemon change can break them. Running them
+      # here on Linux spares daemon pull requests the macOS build; Surface
+      # changes run them in Build Surface.
+      - name: Test Surface against the daemon
+        working-directory: apps/ocean-surface
+        run: cargo test --locked -p ocean-surface-ui
 
   ocean-surface:
     name: Build Surface
@@ -106,6 +108,8 @@ jobs:
         run: env -u NO_COLOR trunk build --locked
       - name: Build proxy
         run: cargo build -p ocean-surface-proxy --locked
+      - name: Test Surface
+        run: cargo test --locked -p ocean-surface-ui -p ocean-surface-proxy
       - name: Build native shell with the web bundle
         working-directory: apps/ocean-surface/crates/ocean-tauri
         run: cargo build --locked

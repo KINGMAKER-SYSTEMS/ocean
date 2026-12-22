@@ -11323,12 +11323,18 @@ done
     async fn runtime_wires_the_browser_from_ocean_toml_and_exposes_lifecycle_hooks() {
         let dir = std::env::temp_dir().join(format!("ocean-browser-rt-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
+        // Hermetic stand-in for `AgentRuntime::with_config_dir`, which resolves
+        // the model from the real process env and refuses to start without one.
+        let boot_runtime = || {
+            runtime_with_env(
+                dir.clone(),
+                provider_config(ProviderId::Fake, "fake-ok", false),
+                Some(provider_env(&[])),
+            )
+        };
 
         // No ocean.toml: built-in defaults, and the hooks work with no sessions.
-        let runtime = AgentRuntime::with_config_dir(dir.clone())
-            .unwrap()
-            .with_extensions(None)
-            .await;
+        let runtime = boot_runtime().with_extensions(None).await;
         assert!(runtime.browser().is_some());
         assert_eq!(runtime.browser_idle_secs(), 900);
         assert!(!runtime.close_browser_session("none").await);
@@ -11343,19 +11349,13 @@ done
             "[browser]\nlocal_mode = \"per_session\"\nmax_sessions = 2\nidle_secs = 60\n",
         )
         .unwrap();
-        let runtime = AgentRuntime::with_config_dir(dir.clone())
-            .unwrap()
-            .with_extensions(None)
-            .await;
+        let runtime = boot_runtime().with_extensions(None).await;
         assert_eq!(runtime.browser_idle_secs(), 60);
         assert!(!runtime.browser().expect("browser provider").is_shared());
 
         // A malformed ocean.toml falls back to the default section.
         std::fs::write(dir.join("ocean.toml"), "[browser]\nmax_sessions = 0\n").unwrap();
-        let runtime = AgentRuntime::with_config_dir(dir.clone())
-            .unwrap()
-            .with_extensions(None)
-            .await;
+        let runtime = boot_runtime().with_extensions(None).await;
         assert_eq!(runtime.browser_idle_secs(), 900);
         assert!(runtime.browser().is_some());
 
