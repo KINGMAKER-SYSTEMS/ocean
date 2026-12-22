@@ -1741,20 +1741,19 @@ fn fallback_order(env: &ProviderEnv) -> Vec<String> {
 
 /// Whether a failed primary may use a Claude subscription fallback, even if
 /// its renewable login is currently expired. Shares the normal fallback policy.
-pub fn has_claude_fallback(env: &ProviderEnv, primary: &ProviderId) -> bool {
+pub fn has_claude_fallback(env: &ProviderEnv, primary: &ModelSelection) -> bool {
     has_claude_fallback_matching(env, primary, |_| true)
 }
 
-/// Check for a renewable Claude fallback that the turn permits.
+/// Check for a renewable Claude fallback that the turn permits. A Claude
+/// primary and any local route (named local engines, mesh, or an
+/// `openai-compatible` loopback server) never has one.
 pub fn has_claude_fallback_matching(
     env: &ProviderEnv,
-    primary: &ProviderId,
+    primary: &ModelSelection,
     permits: impl Fn(&ModelSelection) -> bool,
 ) -> bool {
-    if matches!(
-        primary,
-        ProviderId::ClaudeCode | ProviderId::Ollama | ProviderId::LlamaCpp | ProviderId::Mesh
-    ) {
+    if primary.provider == ProviderId::ClaudeCode || is_local_selection(primary) {
         return false;
     }
     fallback_order(env).iter().any(|alias| {
