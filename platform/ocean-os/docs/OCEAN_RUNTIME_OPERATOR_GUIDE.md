@@ -451,6 +451,8 @@ The binary command name is `ocean-rs` and supports:
 ocean-rs health
 ocean-rs prompt [--yolo] [--max-turns N] <prompt...>
 ocean-rs sessions
+ocean-rs extension list [--project-id UUID]
+ocean-rs extension status ID
 ```
 
 When running from Cargo, include the Cargo separator before CLI args:
@@ -778,9 +780,11 @@ GET    /v1/observatory/snapshot           consistent projection at a watermark c
 GET    /v1/observatory/events             SSE live tail with durable resume (Last-Event-ID or ?after=), reset/gap frames, 3s keepalive
 GET    /v1/observatory/replay             ascending bounded JSON event pages (?after=<cursor>&through=&limit=&filter=), 410 on retention-crossed ranges
 
-# Extensions (read-only Phase 1 state; never executes package code)
-GET    /v1/extensions/{id}/inspect        installed/trusted/enabled projection (?project_id=<registered-uuid>)
-GET    /v1/extensions/{id}/doctor         static state/digest/manifest/trust diagnostics (?project_id=<registered-uuid>)
+# Extensions (read-only; never executes package code; `runtime` and `services` are the supervisor's cached status)
+GET    /v1/extensions                     every extension with registry state {state_revision, extensions:[{extension, runtime}]} (?project_id=<registered-uuid>); 503 extension_state_busy with retryable:true while a writer holds the registry
+GET    /v1/extensions/{id}/inspect        installed/trusted/enabled projection plus runtime (?project_id=<registered-uuid>)
+GET    /v1/extensions/{id}/doctor         static state/digest/manifest/trust diagnostics plus runtime (?project_id=<registered-uuid>)
+GET    /v1/extensions/{id}/status         cached runtime status only {id, probe_run:false, services}; starts and probes nothing; empty services when nothing is cached
 GET    /v1/requests                       list async requests
 POST   /v1/requests                       enqueue an async request
 POST   /v1/requests/{id}/cancel           cancel an in-flight request
