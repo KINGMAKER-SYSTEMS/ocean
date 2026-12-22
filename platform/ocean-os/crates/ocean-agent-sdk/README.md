@@ -166,6 +166,7 @@ async fn main() -> anyhow::Result<()> {
         client_type: Some("my-integration".into()),
         agent: None,
         require_named_agent: false,
+        exact_model: false,
         thinking_level: None,
         model_id: None,
         role: None,

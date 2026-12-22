@@ -67,6 +67,8 @@ starts. In the TUI, run `/permissions` and choose:
 - **Automatically approve** (`automatic`, the default) — run safe/read-only
   tools and pause for tools the runtime classifies as mutating or side-effecting.
 - **Skip all approvals** (`skip_all`) — never pause, even for unsafe actions.
+  The [delete guard](OPERATIONS.md#delete-guard) still refuses to delete
+  protected folders, in every mode.
 
 A mode is captured when a turn starts. If the TUI is already waiting on a
 permission and the daemon confirms `skip_all`, the TUI authorizes only the
@@ -293,7 +295,7 @@ glm = 1800
 "glm/glm-5.4" = 2400
 ```
 
-Separate streaming transport deadlines live in `crates/ocean-protocol/src/http.rs`: `OCEAN_PROVIDER_CONNECT_SECS` (default `10`s) bounds TCP/TLS connection establishment, and `OCEAN_PROVIDER_STALL_SECS` (default `120`s) sets the idle-stall limit (`provider_round_idle_timeout`), independent of the per-attempt round ceiling (`provider_round_timeout`). For HTTP providers, `OCEAN_PROVIDER_STALL_SECS` is enforced as the transport's byte-level read timeout (including SSE keepalives and incomplete frames). For non-HTTP / delegated `native-cli` providers (`crates/ocean-runtime/src/agent_loop.rs`), it drives an event-idle timer that is disabled while a real native command (any open `NativeToolStart` ID other than the synthetic `"native-cli"` delegation marker) is running — silent open native commands can exceed `OCEAN_PROVIDER_STALL_SECS` without triggering an idle timeout and remain bounded only by the per-attempt wall-clock ceiling (`provider_round_timeout`).
+Separate streaming transport deadlines live in `crates/ocean-protocol/src/http.rs`: `OCEAN_PROVIDER_CONNECT_SECS` (default `10`s) bounds TCP/TLS connection establishment, and `OCEAN_PROVIDER_STALL_SECS` (default `120`s) sets the idle-stall limit (`provider_round_idle_timeout`), independent of the per-attempt round ceiling (`provider_round_timeout`). For HTTP providers, `OCEAN_PROVIDER_STALL_SECS` is enforced as the transport's byte-level read timeout (including SSE keepalives and incomplete frames). For non-HTTP / delegated `native-cli` providers (`crates/ocean-runtime/src/agent_loop.rs`), it drives an event-idle timer that is disabled while a real native command (any open `NativeToolStart` ID other than the synthetic `"native-cli"` delegation marker) is running — silent open native commands can exceed `OCEAN_PROVIDER_STALL_SECS` without triggering an idle timeout and remain bounded only by the per-attempt wall-clock ceiling (`provider_round_timeout`). A `native-cli` turn uses an idle limit of at least `600`s (`NATIVE_QUIET_SECS`), because a CLI can print nothing while it waits for its model: a longer `OCEAN_PROVIDER_STALL_SECS` raises that limit, a shorter one does not lower it.
 
 ### Browser backend
 
@@ -675,6 +677,24 @@ local-only or enable a local-provider fallback chain.
 See [Ops: Local Whisper transcription server](../ops/README.md#local-whisper-transcription-server-macos)
 for prerequisites, model selection, idempotent re-runs, logs, offline verification,
 and uninstall/purge commands.
+
+### Local reply voice
+
+Ocean can read replies aloud with a speech server you run, instead of xAI. Any
+server that answers the OpenAI-style `POST /v1/audio/speech` works, such as
+Kokoro-FastAPI, speaches or a Piper wrapper. Add this to `ocean.toml` and restart
+the daemon:
+
+```toml
+[voice.tts]
+local_url = "http://127.0.0.1:8880"
+local_voice = "af_heart"   # optional; default "alloy"
+local_model = "kokoro"     # optional; default "tts-1"
+```
+
+If that server is down, the reply is sent to xAI instead. To keep reply text on
+your own machines, add `providers = ["local"]`. `GET /health` shows the order under
+`tts`. Phone calls still speak through xAI.
 
 ## HTTP API quick reference
 

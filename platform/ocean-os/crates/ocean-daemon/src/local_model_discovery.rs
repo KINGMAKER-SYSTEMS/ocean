@@ -27,8 +27,8 @@
 
 use ocean_protocol::local_context::{
     canonical_ollama_name, configured_ollama_context, listed_context, llama_cpp_context,
-    llama_cpp_props, metadata, ollama_runner_context, ollama_runner_matches, ollama_running_models,
-    served_ollama_quantization, token_count,
+    llama_cpp_props, llama_cpp_vision, metadata, ollama_runner_context, ollama_runner_matches,
+    ollama_running_models, served_ollama_quantization, token_count,
 };
 use ocean_providers::{
     DiscoveredLocalModels, LocalModelSource, LocalModelState, MeshPeer, ProviderId,
@@ -207,6 +207,9 @@ impl Listing {
                 listing.configured_contexts.insert(id.clone(), context);
                 listing.local.entry(id.clone()).or_default().context_window = Some(context);
             }
+            if model.vision.is_some() {
+                listing.local.entry(id.clone()).or_default().vision = model.vision;
+            }
             if let Some(size) = model.size {
                 listing.local.entry(id.clone()).or_default().size_bytes = Some(size);
             }
@@ -335,6 +338,9 @@ impl Listing {
             if let Some(context) = model.context {
                 self.configured_contexts.insert(id.clone(), context);
                 self.local.entry(id.clone()).or_default().context_window = Some(context);
+            }
+            if model.vision.is_some() {
+                self.local.entry(id.clone()).or_default().vision = model.vision;
             }
             if let Some(size) = model.size {
                 self.local.entry(id.clone()).or_default().size_bytes = Some(size);
@@ -468,6 +474,8 @@ struct ServedModel {
     /// Its quantization and context, when its lookup completed.
     quantization: Option<String>,
     context: Option<u32>,
+    /// Whether it takes images, when its lookup completed.
+    vision: Option<bool>,
     /// Its size on disk, when `/api/tags` reported it.
     size: Option<u64>,
     /// Its lookup said there is no capability information for it: listed
@@ -506,6 +514,12 @@ impl ShowMetadata {
         self.capabilities
             .iter()
             .any(|capability| capability == "tools")
+    }
+
+    fn sees_images(&self) -> bool {
+        self.capabilities
+            .iter()
+            .any(|capability| capability == "vision")
     }
 }
 
@@ -1158,6 +1172,7 @@ async fn fetch_tool_capable_models(
                     tools: None,
                     quantization: None,
                     context: None,
+                    vision: None,
                     size: tag.size,
                     no_information: false,
                 };
@@ -1185,6 +1200,7 @@ async fn fetch_tool_capable_models(
                 tools: known.as_ref().map(ShowMetadata::calls_tools),
                 quantization: known.as_ref().and_then(|known| known.quantization.clone()),
                 context: known.as_ref().and_then(|known| known.context),
+                vision: known.as_ref().map(ShowMetadata::sees_images),
                 size: tags
                     .iter()
                     .find(|tag| tag.name == *id)
@@ -1393,6 +1409,7 @@ async fn fetch_tool_capable_models(
             continue;
         };
         let calls_tools = known.calls_tools();
+        listing.local.entry(id.clone()).or_default().vision = Some(known.sees_images());
         if let Some(quantization) = known.quantization {
             listing.served_quants.insert(id.clone(), quantization);
         }
@@ -1485,6 +1502,7 @@ fn listed_model_state(info: &Value, provider: &ProviderId) -> Option<LocalModelS
         expires_at: (loaded == Some(true))
             .then(|| info["expires_at"].as_str().map(str::to_owned))
             .flatten(),
+        vision: None,
     };
     (state != LocalModelState::default()).then_some(state)
 }
@@ -1557,6 +1575,7 @@ async fn enrich_llama_cpp(
                     state.loaded = Some(!sleeping);
                 }
                 state.context_window = llama_cpp_context(&props).or(state.context_window);
+                state.vision = Some(llama_cpp_vision(&props));
             }
         }
     }
@@ -2001,6 +2020,20 @@ pub(super) mod tests {
         ("mimo-v2.6:9b-nvfp4", &["completion", "tools", "thinking"]),
     ];
 
+    /// What [`OLLAMA_CAPABILITIES`] says about images. Models without tools are
+    /// not listed, but what was learned of them is kept.
+    fn sight_of_the_stub_models() -> BTreeMap<String, LocalModelState> {
+        OLLAMA_CAPABILITIES
+            .map(|(model, capabilities)| {
+                let state = LocalModelState {
+                    vision: Some(capabilities.contains(&"vision")),
+                    ..Default::default()
+                };
+                (model.to_owned(), state)
+            })
+            .into()
+    }
+
     pub(crate) const STUDIO_TAGS: [(&str, &str); 11] = [
         ("hf.co/mradermacher/UI-TARS-1.5-7B-GGUF:Q8_0", "ui-tars"),
         ("ui-tars-1.5:7b-q8", "ui-tars"),
@@ -2183,6 +2216,7 @@ pub(super) mod tests {
                 size_bytes: Some(36_000_000_000),
                 context_window: Some(32768),
                 expires_at: Some("2026-12-12T12:00:00Z".into()),
+                vision: Some(false),
                 ..Default::default()
             }
         );
@@ -2240,6 +2274,35 @@ pub(super) mod tests {
         assert_eq!(listing.local["gemma"].context_window, None);
         assert_eq!(listing.local["gemma"].size_bytes, Some(123));
         assert_eq!(listing.local["cold"].loaded, None);
+    }
+
+    #[tokio::test]
+    async fn listings_say_which_models_take_images() {
+        let shown: &[(&str, &[&str])] = &[("sees", &["tools", "vision"]), ("reads", &["tools"])];
+        let stub = stub_endpoint(&["sees", "reads"], Some(shown)).await;
+        for provider in [ProviderId::Ollama, ProviderId::Mesh] {
+            let sources = [source(provider, &stub.base_url)];
+            let found = cache(Duration::from_secs(60)).discovered(&sources).await;
+            assert_eq!(found[0].local["sees"].vision, Some(true));
+            assert_eq!(found[0].local["reads"].vision, Some(false));
+        }
+
+        let app = Router::new()
+            .route(
+                "/v1/models",
+                get(|| async { Json(json!({"data": [{"id": "m"}]})) }),
+            )
+            .route(
+                "/props",
+                get(|| async { Json(json!({"modalities": {"vision": true}})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let sources = [source(ProviderId::LlamaCpp, &base)];
+        let found = cache(Duration::from_secs(60)).discovered(&sources).await;
+        assert_eq!(found[0].local["m"].vision, Some(true));
+        server.abort();
     }
 
     /// A relay that only serves `/v1/models` still reports context: the
@@ -2642,6 +2705,7 @@ pub(super) mod tests {
             tools,
             quantization: None,
             context: None,
+            vision: None,
             size: None,
             no_information: false,
         };
@@ -3052,7 +3116,7 @@ pub(super) mod tests {
                 models: vec!["qwen3.8:27b-nvfp4".into(), "mimo-v2.6:9b-nvfp4".into()],
                 ollama_tags: BTreeMap::new(),
                 served_quants: BTreeMap::new(),
-                local: BTreeMap::new(),
+                local: sight_of_the_stub_models(),
                 configured_contexts: BTreeMap::new(),
                 unverified: Vec::new(),
                 reachable: true,
@@ -3116,7 +3180,7 @@ pub(super) mod tests {
                 models: vec!["qwen3.8:27b-nvfp4".into(), "mimo-v2.6:9b-nvfp4".into()],
                 ollama_tags: BTreeMap::new(),
                 served_quants: BTreeMap::new(),
-                local: BTreeMap::new(),
+                local: sight_of_the_stub_models(),
                 configured_contexts: BTreeMap::new(),
                 unverified: Vec::new(),
                 reachable: true,
@@ -3237,6 +3301,7 @@ pub(super) mod tests {
             tools,
             quantization: quantization.map(str::to_string),
             context: quantization.map(|_| 32768),
+            vision: quantization.map(|_| true),
             size,
             no_information: false,
         };
@@ -3267,6 +3332,7 @@ pub(super) mod tests {
         let state = &listing.local["qwen"];
         assert_eq!(state.size_bytes, Some(2), "the new weights' size");
         assert_eq!(state.context_window, Some(32768));
+        assert_eq!(state.vision, Some(true));
         assert_eq!(state.loaded, None, "the old weights' runner says nothing");
         assert_eq!(state.expires_at, None);
         assert_eq!(listing.ollama_tags["qwen:latest"], "new");
@@ -3320,6 +3386,7 @@ pub(super) mod tests {
             tools,
             quantization: None,
             context: Some(8192),
+            vision: None,
             size: None,
             no_information: false,
         };
@@ -3397,6 +3464,7 @@ pub(super) mod tests {
                         tools: None,
                         quantization: None,
                         context: None,
+                        vision: None,
                         size: None,
                         no_information: false,
                     };

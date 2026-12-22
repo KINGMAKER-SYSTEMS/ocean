@@ -46,7 +46,9 @@ This crate owns shared protocol types used across Ocean clients, daemon, runtime
   credential.
 - `SessionDetail.durable_turn` records the latest admitted request identity,
   timestamps, prompt and accepted-user row boundary. Absent on legacy sessions;
-  status and error remain in the existing outcome fields.
+  status and error remain in the existing outcome fields. Its optional
+  `exact_model`, absent for an ordinary turn, is the only model that may run or
+  continue the turn.
 - `SessionDetail.steering` (terminal `SteeringOutcome` records, oldest first)
   and `SessionDetail.finished_requests` (terminal request ids, most-recent
   first) are additive, legacy-default empty (#148). They carry identity, not

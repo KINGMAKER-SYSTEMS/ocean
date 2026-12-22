@@ -538,6 +538,15 @@ servers, which have no standard context metadata field. Use the actual serving
 window for each model. A valid explicit override takes precedence over
 discovery.
 
+A local model gets pictures and screenshots only when its server says it takes
+them: `vision` in the capabilities Ollama's `/api/show` lists, or
+`modalities.vision` in llama.cpp's `/props`. Other models get a short note in
+place of each picture. Servers with no such report (MLX, vLLM, LM Studio and
+other OpenAI-compatible ones) count as text only. Set `OCEAN_LOCAL_VISION` to a
+JSON object of `true` or `false` for exact routes to decide it yourself; it wins
+over the server's report. A model that cannot see may refuse or ignore the
+pictures you turn on for it.
+
 | Provider | Picker model list | Base URL override | Default base URL |
 |---|---|---|---|
 | Ollama | `OCEAN_OLLAMA_MODELS` | `OCEAN_OLLAMA_BASE_URL` | `http://127.0.0.1:11434/v1` |
@@ -551,6 +560,7 @@ export OCEAN_OLLAMA_MODELS=model:tag
 export OCEAN_LLAMA_CPP_MODELS=local-model
 export OCEAN_LLAMA_CPP_BASE_URL=http://127.0.0.1:8080/v1
 export OCEAN_LOCAL_CONTEXT_WINDOWS='{"ollama/model:tag":262144,"llama-cpp/local-model":32768}'
+export OCEAN_LOCAL_VISION='{"openai-compatible/my-model":true}'
 ```
 
 ### Discovered models
@@ -616,8 +626,8 @@ mv "$f.new" "$f"; chmod 600 "$f"
   A peer this daemon has never reached lists nothing. Neither makes the picker
   fail.
 - A mesh session never fails over to a hosted model.
-- `OCEAN_LOCAL_CONTEXT_WINDOWS` keys for mesh routes look like
-  `"mesh/<model>@<peer>"`.
+- `OCEAN_LOCAL_CONTEXT_WINDOWS` and `OCEAN_LOCAL_VISION` keys for mesh routes
+  look like `"mesh/<model>@<peer>"`.
 - A malformed entry stops the daemon at boot and names the entry.
 
 ### Login hub
@@ -910,6 +920,14 @@ change the selection and bootstrap the installed LaunchAgent plist.
 `OCEAN_UPDATE_BOOTSTRAP_TIMEOUT` defaults to 10 seconds; each attempt requires
 a fresh absence observation, and a failed bootstrap that nevertheless loads
 the job stops retries. RunAtLoad starts the daemon without forced kickstart.
+After a new version passes its health check, the updater waits up to
+`OCEAN_UPDATE_GUARD_TIMEOUT` (default 150 seconds) for `delete_guard.state` in
+`/health` to leave `starting`. `broken` is a failed promotion with reason
+`delete-guard-not-working`, because bash would refuse every command. A version
+without that field passes. The check runs only after a new version starts, so a
+guard that breaks later never causes a restart. The npm package's updater does
+the same, and its scheduled runs do not try a revision again after its guard
+failed.
 A failed promotion rejects the candidate and restores the prior selection
 even if the restart fails. Recovery is verified only after successful
 supervision restart and both `/health` and `/ready` confirm the prior revision;

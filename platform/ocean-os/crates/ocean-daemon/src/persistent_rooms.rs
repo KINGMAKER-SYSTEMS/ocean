@@ -4259,6 +4259,7 @@ pub(super) async fn spawn_room_agent_turn(
                 Some(ocean_core::TURN_ORIGIN_ROOM.to_string()),
                 None,
                 false,
+                None,
             ) {
                 Ok(guard) => {
                     durable = Some(guard);

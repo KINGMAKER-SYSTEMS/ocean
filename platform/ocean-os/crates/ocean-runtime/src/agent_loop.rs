@@ -76,6 +76,10 @@ const MAX_DYNAMIC_SEARCH_TEXT_CHARS: usize = 4_096;
 const MAX_DYNAMIC_SEARCH_CATALOG_TOOLS: usize = 4_096;
 const MAX_DYNAMIC_TOOL_SCHEMA_BYTES: usize = 128 * 1024;
 const MAX_DYNAMIC_DECLARATION_BYTES: usize = 512 * 1024;
+/// Shortest quiet limit for a delegated native CLI. An HTTP stream sends
+/// keep-alive bytes while a model thinks; a CLI can print nothing until its
+/// model answers, so the HTTP stall limit would stop healthy runs.
+const NATIVE_QUIET_SECS: u64 = 600;
 
 /// What failed in a provider round, in a fixed vocabulary safe to log.
 fn failure_kind(error: &AgentError) -> &'static str {
@@ -771,6 +775,7 @@ pub async fn run_agent_with_history(
             &system_prompt,
             trim_window,
             trim_reply,
+            |message| local_trim.trim_estimate(message),
         );
         // Preserve the most recent real user instruction when a long tool
         // loop outlasts it, on every provider: the trim keeps the newest
@@ -794,7 +799,7 @@ pub async fn run_agent_with_history(
         // the model both the goal and the task. The quarter-window bound keeps
         // the whole message from crowding out the tool output.
         if let Some(index) = latest_operator_input.filter(|index| !kept.contains(index)) {
-            let cost = estimate_tokens_json(&provider_history[index]);
+            let cost = local_trim.trim_estimate(&provider_history[index]);
             let goal = ocean_protocol::session_goal::newest(&provider_history[index..=index])
                 .map_or(0, |(_, block)| estimate_tokens_json(&block));
             let window = trim_window as usize;
@@ -804,6 +809,7 @@ pub async fn run_agent_with_history(
                     &system_prompt,
                     trim_window,
                     trim_reply.saturating_add(u32::try_from(cost).unwrap_or(u32::MAX)),
+                    |message| local_trim.trim_estimate(message),
                 );
                 if !kept.contains(&index) {
                     kept.insert(0, index);
@@ -893,7 +899,12 @@ pub async fn run_agent_with_history(
         let mut streamed_text = String::new();
 
         let timeout_secs = config.turn_timeout_secs();
-        let idle = ocean_protocol::http::StreamingTimeouts::from_env().stall;
+        let stall = ocean_protocol::http::StreamingTimeouts::from_env().stall;
+        let idle = if config.model.api == "native-cli" {
+            stall.max(std::time::Duration::from_secs(NATIVE_QUIET_SECS))
+        } else {
+            stall
+        };
         // HTTP uses the transport's byte-level read timeout, including SSE
         // keepalives and incomplete frames. Other providers expose only events.
         let event_idle = config
@@ -2461,6 +2472,8 @@ struct LocalTrim {
     /// Real prompt tokens per estimated token: the highest trusted sample this
     /// run, >= 1.
     density: f64,
+    /// The model is sent images, not the note that replaces them.
+    sends_images: bool,
 }
 
 impl LocalTrim {
@@ -2475,6 +2488,18 @@ impl LocalTrim {
         Self {
             enabled: matches!(model.provider.as_str(), "ollama" | "llama-cpp" | "mesh"),
             density: 1.0,
+            sends_images: model.supports_images,
+        }
+    }
+
+    /// What `message` costs in the history trim. A local route counts an image
+    /// at its [`image_tokens`]: by its base64 length one screenshot looks
+    /// larger than a small window, and everything before it would be dropped.
+    fn trim_estimate(&self, message: &Message) -> usize {
+        if self.enabled {
+            estimate_with_images(message, self.sends_images, true)
+        } else {
+            estimate_tokens_json(message)
         }
     }
 
@@ -2517,7 +2542,10 @@ impl LocalTrim {
         // image base64 the server never saw would dilute the ratio.
         estimate_tokens_json(&system_prompt)
             + tools_estimate
-            + messages.iter().map(sent_estimate).sum::<usize>()
+            + messages
+                .iter()
+                .map(|message| sent_estimate(message, self.sends_images))
+                .sum::<usize>()
     }
 
     /// Cuts the request's tool-result text, on a local route, when the trim
@@ -2543,7 +2571,7 @@ impl LocalTrim {
             .saturating_sub(reply as usize)
             .saturating_sub(estimate_tokens_json(&system_prompt))
             .saturating_sub(window as usize / 20);
-        fit_tool_results(messages, budget);
+        fit_tool_results(messages, budget, self.sends_images);
     }
 
     /// Records the server's count for a request estimated at `estimated`.
@@ -2560,28 +2588,61 @@ impl LocalTrim {
     }
 }
 
-/// What an image costs in [`fit_tool_results`]'s count, in place of its base64
-/// length. No local route takes image input, so the encoder sends a one-line
-/// note of under 100 bytes in place of each image.
-const SENT_IMAGE_TOKENS: usize = 24;
+/// The least an image costs on a local route whose model takes images. Vision
+/// encoders commonly spend about one token per 32x32 pixels, so a 1280x800
+/// screenshot is about 1,000; this leaves some room, and
+/// [`LocalTrim::observe`] corrects for a model that spends more.
+const SENT_IMAGE_TOKENS: usize = 1_500;
+
+/// The most one image counts for. An encoder scales a large photo down, so its
+/// cost stops growing while its bytes do not.
+const MAX_IMAGE_TOKENS: usize = 4_096;
+
+/// What an image costs on a local route whose model takes none: the encoder
+/// sends a note of about 200 bytes in its place.
+const OMITTED_IMAGE_TOKENS: usize = 64;
+
+/// What an image of `base64_len` costs on a local route. One that is sent
+/// grows with its bytes, so a tall full-page capture counts for more: a
+/// screenshot JPEG spends well over 64 base64 bytes on 32x32 pixels.
+fn image_tokens(base64_len: usize, sent: bool) -> usize {
+    if sent {
+        (base64_len / 64).clamp(SENT_IMAGE_TOKENS, MAX_IMAGE_TOKENS)
+    } else {
+        OMITTED_IMAGE_TOKENS
+    }
+}
 
 /// The plain estimate of `message` as a local route sends it. Local routes do
-/// not replay assistant thinking, and an image counts as
-/// [`SENT_IMAGE_TOKENS`] rather than its base64 length, which would otherwise
-/// make one screenshot look larger than a whole window.
-fn sent_estimate(message: &Message) -> usize {
+/// not replay assistant thinking, and an image counts as [`image_tokens`] rather
+/// than its base64 length, which would otherwise make one screenshot look
+/// larger than a whole window.
+fn sent_estimate(message: &Message, sends_images: bool) -> usize {
+    estimate_with_images(message, sends_images, false)
+}
+
+/// The plain estimate of `message` with each image counted by [`image_tokens`],
+/// and assistant thinking counted only when `thinking` says so.
+fn estimate_with_images(message: &Message, sends_images: bool, thinking: bool) -> usize {
     let mut message = message.clone();
     let content = match &mut message {
         Message::User { content, .. } => content,
         Message::Assistant(assistant) => &mut assistant.content,
         Message::ToolResult(result) => &mut result.content,
     };
-    let images = content
+    let images: usize = content
         .iter()
-        .filter(|part| matches!(part, Content::Image { .. }))
-        .count();
-    content.retain(|part| !matches!(part, Content::Image { .. } | Content::Thinking { .. }));
-    estimate_tokens_json(&message) + images * SENT_IMAGE_TOKENS
+        .map(|part| match part {
+            Content::Image { data, .. } => image_tokens(data.len(), sends_images),
+            _ => 0,
+        })
+        .sum();
+    content.retain(|part| match part {
+        Content::Image { .. } => false,
+        Content::Thinking { .. } => thinking,
+        _ => true,
+    });
+    estimate_tokens_json(&message) + images
 }
 
 /// Cuts the text of tool results so `messages` fits `budget` estimated tokens,
@@ -2596,8 +2657,13 @@ fn sent_estimate(message: &Message) -> usize {
 /// instruction and every call/result pair stay. When even the most cut
 /// results would not fit, the request is left alone: the overage is not in the
 /// results, and cutting them would lose them for nothing.
-fn fit_tool_results(messages: &mut [Message], budget: usize) -> Option<usize> {
-    let size = |messages: &[Message]| messages.iter().map(sent_estimate).sum::<usize>();
+fn fit_tool_results(messages: &mut [Message], budget: usize, sends_images: bool) -> Option<usize> {
+    let size = |messages: &[Message]| {
+        messages
+            .iter()
+            .map(|message| sent_estimate(message, sends_images))
+            .sum::<usize>()
+    };
     let before = size(messages);
     if before <= budget {
         return None;
@@ -2713,20 +2779,27 @@ pub fn trim_to_context_window(
     context_window: u32,
     max_tokens: u32,
 ) -> Vec<Message> {
-    trim_indices_to_context_window(messages, system_prompt, context_window, max_tokens)
-        .into_iter()
-        .map(|index| messages[index].clone())
-        .collect()
+    trim_indices_to_context_window(
+        messages,
+        system_prompt,
+        context_window,
+        max_tokens,
+        estimate_tokens_json,
+    )
+    .into_iter()
+    .map(|index| messages[index].clone())
+    .collect()
 }
 
 /// [`trim_to_context_window`] expressed as the ordered indices of the kept
 /// messages, so request-only projections stay aligned to exact transcript
-/// ordinals through every trim.
+/// ordinals through every trim. `cost` estimates one message's tokens.
 fn trim_indices_to_context_window(
     messages: &[Message],
     system_prompt: &str,
     context_window: u32,
     max_tokens: u32,
+    cost: impl Fn(&Message) -> usize,
 ) -> Vec<usize> {
     if messages.is_empty() {
         return Vec::new();
@@ -2750,7 +2823,7 @@ fn trim_indices_to_context_window(
     let mut used = 0usize;
     let mut keep_from = messages.len();
     for (idx, msg) in messages.iter().enumerate().rev() {
-        let cost = estimate_tokens_json(msg);
+        let cost = cost(msg);
         let is_last = idx == messages.len() - 1;
         if !is_last && used + cost > budget {
             break;
@@ -3211,10 +3284,15 @@ mod tests {
             tool_result("big", &format!("{}{footer}", "a".repeat(40_000))),
             tool_result("small", &"b".repeat(400)),
         ];
-        let size = |messages: &[Message]| messages.iter().map(sent_estimate).sum::<usize>();
+        let size = |messages: &[Message]| {
+            messages
+                .iter()
+                .map(|message| sent_estimate(message, false))
+                .sum::<usize>()
+        };
         assert!(size(&messages) > 5_000);
 
-        let cap = fit_tool_results(&mut messages, 5_000).expect("over budget, so cut");
+        let cap = fit_tool_results(&mut messages, 5_000, false).expect("over budget, so cut");
         assert!(size(&messages) <= 5_000, "{}", size(&messages));
         assert!((400..40_000).contains(&cap), "{cap}");
         let texts = texts(&messages);
@@ -3232,7 +3310,7 @@ mod tests {
     fn fitting_leaves_alone_what_fits_and_what_cutting_cannot_fit() {
         let mut fits = vec![user("hi"), call_with(&["one"]), tool_result("one", "ok")];
         let before = texts(&fits);
-        assert_eq!(fit_tool_results(&mut fits, 1_000), None);
+        assert_eq!(fit_tool_results(&mut fits, 1_000, false), None);
         assert_eq!(texts(&fits), before);
 
         // The overage is in the instruction, not the result: cutting the
@@ -3243,7 +3321,7 @@ mod tests {
             tool_result("one", &"é".repeat(5_000)),
         ];
         let before = texts(&hopeless);
-        assert_eq!(fit_tool_results(&mut hopeless, 1_000), None);
+        assert_eq!(fit_tool_results(&mut hopeless, 1_000, false), None);
         assert_eq!(texts(&hopeless), before);
     }
 
@@ -3348,9 +3426,57 @@ mod tests {
             tool_result("read", &"r".repeat(8_000)),
         ];
         let before = texts(&messages);
-        assert_eq!(fit_tool_results(&mut messages, 6_000), None);
+        assert_eq!(fit_tool_results(&mut messages, 6_000, false), None);
         assert_eq!(texts(&messages), before);
         assert!(messages.iter().map(estimate_tokens_json).sum::<usize>() > 6_000);
+    }
+
+    #[test]
+    fn a_local_route_counts_an_image_at_what_it_sends() {
+        let mut shot = tool_result("shot", "the screen");
+        if let Message::ToolResult(result) = &mut shot {
+            result.content.push(Content::Image {
+                data: "i".repeat(100 * 1024),
+                mime_type: "image/jpeg".into(),
+            });
+        }
+        let messages = vec![
+            user("find the button"),
+            call_with(&["read"]),
+            tool_result("read", &"r".repeat(8_000)),
+            call_with(&["shot"]),
+            shot,
+            call_with(&["next"]),
+            tool_result("next", "clicked"),
+        ];
+        let mut model = Model::openai_compat("ollama", "local-model", "", 16_384, 2_048);
+        let kept = |model: &Model| {
+            let trim = LocalTrim::for_model(model);
+            trim_indices_to_context_window(&messages, "", 16_384, 2_048, |message| {
+                trim.trim_estimate(message)
+            })
+            .len()
+        };
+        let sent = |model: &Model| LocalTrim::for_model(model).request_estimate("", 0, &messages);
+
+        // The note in place of the image, then the image itself: either way
+        // the 100 KB of base64 does not push out the history before it.
+        assert_eq!(kept(&model), messages.len());
+        let omitted = sent(&model);
+        model.supports_images = true;
+        assert_eq!(kept(&model), messages.len());
+        assert_eq!(
+            sent(&model) - omitted,
+            image_tokens(100 * 1024, true) - OMITTED_IMAGE_TOKENS
+        );
+        // A full-page capture costs more than an ordinary one.
+        assert_eq!(image_tokens(200 * 1024, true), 3_200);
+        // A multi-megabyte photo stops at the ceiling.
+        assert_eq!(image_tokens(4 * 1024 * 1024, true), MAX_IMAGE_TOKENS);
+        assert_eq!(image_tokens(256 * 1024, false), OMITTED_IMAGE_TOKENS);
+        // Other providers keep the plain estimate.
+        model.provider = "glm".into();
+        assert!(kept(&model) < messages.len());
     }
 
     #[test]
@@ -3930,6 +4056,27 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn native_quiet_model_request_between_steps_finishes() {
+        let started = tokio::time::Instant::now();
+        timed_native(
+            vec![
+                (0, native_start("native-cli")),
+                (0, native_start("first")),
+                (0, native_end("first")),
+                (300, native_start("second")),
+                (0, native_end("second")),
+                (0, native_done()),
+            ],
+            None,
+            true,
+        )
+        .await
+        .0
+        .expect("a CLI that is quiet for five minutes between steps must finish");
+        assert_eq!(started.elapsed().as_secs(), 300);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn native_silence_without_open_command_still_stalls() {
         for steps in [
             vec![(0, native_start("native-cli"))],
@@ -3940,10 +4087,10 @@ mod tests {
             ],
         ] {
             let started = tokio::time::Instant::now();
-            let duration = if steps.len() == 1 { 120 } else { 420 };
+            let duration = if steps.len() == 1 { 600 } else { 900 };
             assert!(matches!(
                 timed_native(steps, None, true).await.0,
-                Err(AgentError::IdleTimeout { secs: 120 })
+                Err(AgentError::IdleTimeout { secs: 600 })
             ));
             assert_eq!(started.elapsed().as_secs(), duration);
         }
@@ -4594,7 +4741,8 @@ mod tests {
         }
         messages.push(user("again"));
         let legacy = trim_to_context_window(&messages, "sys", 8_000, 1_000);
-        let kept = trim_indices_to_context_window(&messages, "sys", 8_000, 1_000);
+        let kept =
+            trim_indices_to_context_window(&messages, "sys", 8_000, 1_000, estimate_tokens_json);
         let sent = ProviderOverrides::default().provider_messages(&messages, &kept);
         assert!(sent.len() < messages.len(), "the window really trimmed");
         assert_eq!(

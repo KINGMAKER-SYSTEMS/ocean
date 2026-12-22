@@ -230,6 +230,9 @@ mod voice_speech;
 #[cfg(test)]
 #[path = "../tests/voice_speech/stt_fallback.rs"]
 mod voice_stt_fallback_tests;
+#[cfg(test)]
+#[path = "../tests/voice_speech/tts_chain.rs"]
+mod voice_tts_chain_tests;
 #[cfg(windows)]
 mod windows_skill_file;
 /// Pure ordinary agent-turn and session-read cwd/workspace policy.
@@ -275,7 +278,9 @@ use ocean_longhouse::LonghouseMode;
 use model_catalog::{model_get, model_set, models_list};
 #[cfg(test)]
 use model_roles::resolve_effective_model_id;
-use model_roles::{load_model_roles, resolve_advisor_alias, resolve_turn_model};
+use model_roles::{
+    load_model_roles, resolve_advisor_alias, resolve_turn_model, voice_default_model,
+};
 #[cfg(test)]
 use persistent_rooms::room_post_message;
 use persistent_rooms::{
@@ -522,6 +527,8 @@ struct AppState {
     /// Empty (the default — no `[roles]` table) ⇒ role indirection and the
     /// advisor are both no-ops, so behavior is 100% unchanged at zero cost.
     roles: Arc<std::collections::HashMap<String, String>>,
+    /// `[voice.tts]` from `ocean.toml`, read once at startup.
+    voice_tts: Arc<ocean_agent::VoiceTtsConfig>,
 }
 
 type LonghouseRegistryHandle = Arc<Mutex<ocean_longhouse::LonghouseRegistry>>;
@@ -980,6 +987,10 @@ fn app_router(
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // The delete guard's programs are this executable under names like `rm`.
+    // Started that way it checks one command, and never becomes a daemon.
+    ocean_runtime::tools::delete_guard::run_if_guard();
+
     // `--version` prints the build revision and exits before any startup work
     // (no logging, config, stores or listener), so the updater can prove which
     // sha a freshly built artifact came from without booting it.
@@ -1146,6 +1157,9 @@ async fn main() -> anyhow::Result<()> {
     // other, and neither re-reads the environment.
     let longhouse_enabled = startup_config.longhouse_mode != LonghouseMode::Disabled;
 
+    // Before anything can run a shell command.
+    startup::install_delete_guard(&session_config_dir, short_revision());
+
     // Built-ins first, then connect any configured MCP servers (non-fatally)
     // and fold their tools into the capability registry before sharing it.
     let runtime = Arc::new(
@@ -1204,6 +1218,13 @@ async fn main() -> anyhow::Result<()> {
     let config_dir = ocean_agent::config_dir_from_env();
     let room_operator = Arc::new(room_operator::OperatorIdentity::load(&config_dir));
     let roles = load_model_roles(&config_dir);
+    // The runtime already refused an invalid file, so a failure here means it
+    // changed since; keep the default voice rather than block startup.
+    let voice_tts = ocean_agent::DaemonConfig::load(&config_dir)
+        .map_err(|err| tracing::warn!(error = %err, "failed to load [voice.tts]; using xAI"))
+        .ok()
+        .and_then(|cfg| cfg.voice?.tts)
+        .unwrap_or_default();
 
     // The lifecycle dispatcher exists before reconciliation so daemon_started is
     // sequence 1 and a late/restarted service can receive the retained boot fact.
@@ -1345,6 +1366,7 @@ async fn main() -> anyhow::Result<()> {
     let state = AppState {
         runtime,
         roles: Arc::new(roles),
+        voice_tts: Arc::new(voice_tts),
         events: EventBus::new(1024),
         call_sessions: Default::default(),
         extension_lifecycle: Arc::clone(&extension_lifecycle),
@@ -2316,6 +2338,44 @@ struct HealthEnvelope {
     /// "voice unavailable: <reason>" before the user speaks instead of
     /// failing at first use.
     stt: SttHealth,
+    /// Who reads replies aloud (`POST /v1/voice/tts`), additive like `stt`.
+    tts: TtsHealth,
+    /// Whether the bash tool's delete guard works, and what it refused.
+    /// Additive, and free of paths because this route needs no credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delete_guard: Option<ocean_runtime::tools::delete_guard::GuardStatus>,
+}
+
+/// The additive `tts` object of `GET /health`. `provider` is the first usable
+/// entry of `chain`, or `"none"`. A local server counts as ready when it is
+/// configured; `/health` does not call it.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct TtsHealth {
+    provider: String,
+    ready: bool,
+    chain: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+async fn tts_health(cfg: &ocean_agent::VoiceTtsConfig) -> TtsHealth {
+    let chain = cfg.effective_providers();
+    let mut provider = "none";
+    for name in &chain {
+        if *name == "local" || startup::resolve_xai_stt_key_bounded().await.is_some() {
+            provider = name;
+            break;
+        }
+    }
+    let ready = provider != "none";
+    TtsHealth {
+        provider: provider.to_string(),
+        ready,
+        chain: chain.iter().map(|name| name.to_string()).collect(),
+        reason: (!ready).then(|| {
+            "no XAI_API_KEY in env or Ocean auth file, and no [voice.tts] local_url".into()
+        }),
+    }
 }
 
 /// The additive `stt` object of `GET /health` (issue #1717). `provider` is
@@ -2380,6 +2440,8 @@ async fn health(State(state): State<AppState>) -> Json<HealthEnvelope> {
                 reason: stt.reason.map(str::to_owned),
             }
         },
+        tts: tts_health(&state.voice_tts).await,
+        delete_guard: Some(ocean_runtime::tools::delete_guard::status()),
     })
 }
 
@@ -6143,7 +6205,7 @@ impl DurableTurnGuard {
         lease: &SessionOperationLease,
         req: &PromptRequest,
     ) -> Result<Self, &'static str> {
-        Self::admit_with_provenance(runtime, lease, req, None, None, false)
+        Self::admit_with_provenance(runtime, lease, req, None, None, false, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6154,6 +6216,7 @@ impl DurableTurnGuard {
         origin: Option<String>,
         agent_name: Option<String>,
         agent_strict: bool,
+        exact_model: Option<String>,
     ) -> Result<Self, &'static str> {
         let request_id = req
             .request_id
@@ -6169,6 +6232,7 @@ impl DurableTurnGuard {
                         cwd,
                         agent_name,
                         agent_strict,
+                        exact_model,
                         origin,
                     )
                 } else {
@@ -6178,6 +6242,7 @@ impl DurableTurnGuard {
                         &req.prompt,
                         &req.cwd,
                         req.client_type.clone(),
+                        exact_model,
                         origin,
                     )
                 }
@@ -6190,6 +6255,7 @@ impl DurableTurnGuard {
                 cwd,
                 agent_name,
                 agent_strict,
+                exact_model,
                 origin,
             )
         };
@@ -6465,6 +6531,10 @@ struct AgentVoiceRequest {
     /// [`agent_voice`].
     #[serde(default)]
     decision_token: Option<String>,
+    /// Model for this turn only. Unset, the session's pin, then `[roles] voice`,
+    /// then the global model decide.
+    #[serde(default)]
+    model_id: Option<String>,
 }
 
 /// Whether a voice turn would dead-end on a permission prompt no voice caller can
@@ -6554,10 +6624,11 @@ async fn agent_voice(
         project_id: req.project_id,
         // Canonical voice client_type (see AgentTurnRequest::client_type docs).
         client_type: Some("leo-voice".to_string()),
-        // Voice turns defer to the runtime's global reasoning/model selection.
+        // Voice turns defer to the runtime's global reasoning selection.
         thinking_level: None,
-        model_id: None,
-        // Voice turns defer to the global model; no named role indirection.
+        // Blank means unset, so it can't hide the session pin or `[roles] voice`.
+        model_id: req.model_id.filter(|model| !model.trim().is_empty()),
+        // `agent_turn` applies `[roles] voice` itself; no per-request role here.
         role: None,
         // Voice turns carry no images.
         images: None,
@@ -6575,6 +6646,7 @@ async fn agent_voice(
         agent: None,
         require_named_agent: false,
         message_id: None,
+        exact_model: false,
     };
     agent_turn(State(state), turn.into()).await
 }
@@ -6759,6 +6831,7 @@ pub(crate) async fn agent_turn_admission(
         decision_token,
         agent,
         require_named_agent,
+        exact_model,
         client_context,
         max_turns,
         advisor: advisor_ctl,
@@ -6906,7 +6979,7 @@ pub(crate) async fn agent_turn_admission(
     // Capture the global and persisted-session candidates now; the final
     // selection and truthful `TurnStarted` announcement happen after the named
     // agent has resolved, when every precedence input is available.
-    let (_provider, global_model) = state.runtime.current_model();
+    let (global_provider, global_model) = state.runtime.current_model();
     // Session-config RPC v1: a positive config revision proves an explicit pin,
     // so a pin remains authoritative even when it equals the global model.
     // Revision-zero records preserve the prior model-difference fallback.
@@ -6939,9 +7012,14 @@ pub(crate) async fn agent_turn_admission(
     // instructions/model/tool policy remains fixed for the admitted turn even
     // if the on-disk profile is removed or edited while execution is queued.
     let is_continuation = continuation_lease.is_some();
+    // Without an explicit model an exact-model turn runs on its agent's.
+    let agent_names_model = exact_model
+        && model_id.is_none()
+        && role.is_none()
+        && agent.as_deref().is_some_and(|name| !name.trim().is_empty());
     let agent_resolution =
         resolve_turn_agent(agent.as_deref(), require_named_agent).and_then(|resolved| {
-            if is_continuation && agent.is_some() && resolved.is_none() {
+            if (agent_names_model || is_continuation && agent.is_some()) && resolved.is_none() {
                 return Err("named_agent_unavailable");
             }
             Ok(resolved)
@@ -6993,6 +7071,15 @@ pub(crate) async fn agent_turn_admission(
     // but unknown role is a terminal fallback to the global model: it must not
     // silently fall through to a lower-priority session pin (the prior bug
     // logged and announced global while executing the pin).
+    //
+    // A spoken turn that nothing else picks a model for uses `[roles] voice`. It
+    // travels as an agent model, so one that can't run falls back to the global
+    // model instead of leaving the speaker with an error.
+    let agent_model = agent_model.or_else(|| {
+        voice_default_model(client_type.as_deref(), &state.roles)
+            .filter(|_| session_model.is_none())
+            .map(str::to_string)
+    });
     let model_resolution = resolve_turn_model(
         model_id.as_deref(),
         role.as_deref(),
@@ -7043,7 +7130,21 @@ pub(crate) async fn agent_turn_admission(
     let admission_state = state.clone();
     let workspace = cwd.clone();
     let continuation_model = is_continuation.then(|| model_resolution.announced_model.clone());
+    // An unknown role or a blank model would run on the global model instead.
+    let model_named = model_id.is_some() || role.is_some() || agent_model.is_some();
+    let model_resolved =
+        model_resolution.model_id.is_some() || model_resolution.agent_model.is_some();
+    let exact_refusal = (exact_model && model_named && !model_resolved).then_some(
+        if model_resolution.role_unresolved {
+            "unknown_model_role"
+        } else {
+            "model_unavailable"
+        },
+    );
     let lifecycle_project_id = tokio::task::spawn_blocking(move || {
+        if let Some(reason) = exact_refusal {
+            return Err(reason.into());
+        }
         if continuation_model
             .is_some_and(|model| !admission_state.runtime.model_is_routable(&model))
         {
@@ -7084,6 +7185,16 @@ pub(crate) async fn agent_turn_admission(
         Some(request_id),
         None,
     );
+    // Kept with the turn, so that a restart continuation runs on it or fails. A
+    // turn that named no model holds on to the global route.
+    let exact_route = exact_model.then(|| {
+        let route = format!("{global_provider}/{global_model}");
+        if !model_resolved && ocean_providers::catalog_model(&route).is_some() {
+            route
+        } else {
+            model_resolution.announced_model.clone()
+        }
+    });
     // Stamp guarded admissions so recovery never continues an interrupted continuation.
     let turn_origin = is_continuation.then(|| ocean_core::TURN_ORIGIN_CONTINUATION.to_string());
     let mut prompt_req = PromptRequest {
@@ -7144,6 +7255,7 @@ pub(crate) async fn agent_turn_admission(
         turn_origin,
         agent.clone(),
         require_named_agent,
+        exact_route,
     ) {
         Ok(durable) => durable,
         Err(reason) => {
@@ -7801,7 +7913,8 @@ pub(crate) async fn agent_turn_admission(
     };
     let control = control
         .with_agent_model(model_resolution.agent_model)
-        .with_agent_fallback(agent_fallback);
+        .with_agent_fallback(agent_fallback)
+        .with_exact_model(exact_model);
     // Folder-as-agent rules as system-level context (see `agent_instructions`
     // above). No-op for every non-agent turn.
     let control = control.with_agent_instructions(agent_instructions);
@@ -10423,52 +10536,50 @@ where
     (status, Json(body))
 }
 
-/// Synthesize text to speech via xAI TTS (voice phase 4). The daemon holds
-/// the xAI key; the surface proxy forwards `/api/tts` here so the browser
-/// never touches the provider credential.
+/// Read a reply aloud with the `[voice.tts]` providers (xAI when unset). The
+/// daemon holds the keys; the surface proxy forwards `/api/tts` here so the
+/// browser never touches one. `x-ocean-tts-provider` names who spoke.
 async fn voice_tts(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     Json(req): Json<voice_speech::TtsRequest>,
-) -> impl IntoResponse {
-    let key = match ocean_providers::resolve_xai_api_key() {
-        Some(k) => k,
-        None => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({
-                    "error": "no xAI credential configured (XAI_API_KEY / auth.json xai block)"
-                })),
-            )
-                .into_response();
-        }
+) -> axum::response::Response {
+    let cfg = &state.voice_tts;
+    let xai_key = if cfg.effective_providers().contains(&"xai") {
+        ocean_providers::resolve_xai_api_key()
+    } else {
+        None
     };
+    voice_tts_inner(cfg, voice_speech::XAI_TTS_URL, xai_key, req).await
+}
 
+async fn voice_tts_inner(
+    cfg: &ocean_agent::VoiceTtsConfig,
+    xai_url: &str,
+    xai_key: Option<String>,
+    req: voice_speech::TtsRequest,
+) -> axum::response::Response {
+    if req.text.chars().count() > voice_speech::MAX_TTS_TEXT_CHARS {
+        let error = "text is too long to read aloud";
+        let body = Json(json!({ "error": error }));
+        return (StatusCode::PAYLOAD_TOO_LARGE, body).into_response();
+    }
     let voice = req
         .voice
         .as_deref()
         .filter(|v| !v.trim().is_empty())
         .unwrap_or(voice_speech::DEFAULT_VOICE);
-    let text = req.text.trim().to_string();
-
-    if text.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "text required" })),
-        )
-            .into_response();
-    }
-
-    match voice_speech::synthesize(&key, &text, voice).await {
-        Ok((audio, content_type)) => (
+    let text = ocean_core::speech::speakable(&req.text);
+    match voice_speech::speak(cfg, xai_url, xai_key, &text, voice).await {
+        Ok(speech) => (
             StatusCode::OK,
-            [(axum::http::header::CONTENT_TYPE, content_type.as_str())],
-            audio,
+            [
+                (header::CONTENT_TYPE.as_str(), speech.content_type.as_str()),
+                ("x-ocean-tts-provider", speech.provider),
+            ],
+            speech.audio,
         )
             .into_response(),
-        Err(err) => {
-            tracing::warn!(error = %err, "tts upstream failed");
-            (StatusCode::BAD_GATEWAY, Json(json!({ "error": err }))).into_response()
-        }
+        Err((status, error)) => (status, Json(json!({ "error": error }))).into_response(),
     }
 }
 
@@ -14681,6 +14792,7 @@ mod tests {
             cwd: None,
             agent: None,
             agent_strict: false,
+            exact_model: None,
         });
         detail
     }
@@ -14934,6 +15046,7 @@ mod tests {
                 Some(marker_cwd.to_string()),
                 agent.map(|(name, _)| name.to_string()),
                 agent.is_some_and(|(_, strict)| strict),
+                None,
                 origin.map(str::to_string),
             )
             .unwrap();
@@ -15211,6 +15324,65 @@ mod tests {
         assert!(restart(&tmp).1.is_empty(), "refusals are never retried");
     }
 
+    /// An exact-model turn is continued on the model it asked for or not at
+    /// all, although its session is on another one that could serve it.
+    #[tokio::test]
+    async fn interrupted_exact_model_turn_never_continues_on_another_model() {
+        let _guard = process_env_guard_async().await;
+        let _env = TestEnvRestore::capture(RESTART_ENV);
+        let _provider_env =
+            TestEnvRestore::capture(&["DEEPSEEK_API_KEY", "OCEAN_PROVIDER_FALLBACK"]);
+        std::env::remove_var("DEEPSEEK_API_KEY");
+        std::env::set_var("OCEAN_PROVIDER_FALLBACK", "fake-ok");
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = canonical_test_workspace(tmp.path());
+        let first = restart_fixture_state(&tmp);
+        let seed = |model: &str| {
+            let (id, _, _) = first.runtime.create_session(&cwd, None).unwrap();
+            let lease = first.runtime.try_session_operation(id).unwrap();
+            first
+                .runtime
+                .record_strict_provenanced_turn_started_with_lease(
+                    &lease,
+                    RequestId::new_v4(),
+                    "exact work",
+                    Some(cwd.clone()),
+                    None,
+                    false,
+                    Some(model.to_string()),
+                    None,
+                )
+                .unwrap();
+            id
+        };
+        let limited = seed("deepseek/deepseek-v4-pro");
+        let gone = seed("missing-provider/unknown-model");
+        drop(first);
+
+        let (state, owed) = restart(&tmp);
+        assert_eq!(owed.len(), 2);
+        let outcomes = turn_continuation::continue_after_restart(state.clone(), owed).await;
+        let outcome = |sid| outcomes.iter().find(|(s, _)| *s == sid).unwrap().1.clone();
+        assert!(matches!(
+            outcome(limited),
+            turn_continuation::ContinuationOutcome::Continued(_)
+        ));
+        assert_eq!(
+            outcome(gone),
+            turn_continuation::ContinuationOutcome::Refused("model_unavailable".into())
+        );
+        let detail = settled_detail(&state, limited).await;
+        assert_eq!(
+            detail.last_turn_error.as_deref(),
+            Some("provider_unavailable")
+        );
+        assert_eq!(detail.reroute_reason, None);
+        assert_eq!(
+            detail.durable_turn.unwrap().exact_model.as_deref(),
+            Some("deepseek/deepseek-v4-pro")
+        );
+    }
+
     #[tokio::test]
     async fn interrupted_turn_lease_recheck_refuses_moved_on_sessions() {
         let _guard = process_env_guard_async().await;
@@ -15283,6 +15455,7 @@ mod tests {
                 Some(tmp.path().to_string_lossy().into_owned()),
                 None,
                 false,
+                None,
                 Some(ocean_core::TURN_ORIGIN_ROOM.to_string()),
             )
             .unwrap();
@@ -17822,6 +17995,7 @@ mod tests {
         AppState {
             runtime,
             roles: Arc::new(std::collections::HashMap::new()),
+            voice_tts: Arc::default(),
             events: EventBus::new(64),
             call_sessions: Default::default(),
             extension_lifecycle: test_lifecycle_dispatcher(),
@@ -17907,11 +18081,12 @@ mod tests {
             .expect("model list response must be an object");
         assert_eq!(
             top.len(),
-            10,
-            "legacy keys plus auth routes, picker, pull peers, account status, native status, native sandbox and agent fallback"
+            11,
+            "legacy keys plus auth routes, picker, pull peers, account status, native status, native sandbox, agent fallback and exact model"
         );
         assert_eq!(top["pull_peers"], serde_json::Value::Null);
         assert_eq!(top["agent_fallback"], json!(true));
+        assert_eq!(top["exact_model"], json!(true));
         assert_eq!(top["native_cli_sandbox"], json!({"grok": "enabled"}));
         let native = top["native_cli_status"]
             .as_object()
@@ -18721,6 +18896,7 @@ esac
             [
                 "agent_fallback",
                 "current",
+                "exact_model",
                 "models",
                 "native_cli_sandbox",
                 "native_cli_status",
@@ -18745,7 +18921,7 @@ esac
             assert_eq!(entry.as_object().unwrap().len(), 7);
             assert_eq!(
                 entry["local"],
-                json!({"loaded": null, "size_bytes": null, "context_window": null, "expires_at": null, "endpoint": "local"})
+                json!({"loaded": null, "size_bytes": null, "context_window": null, "expires_at": null, "endpoint": "local", "vision": entry["id"] == "qwen3.8:27b-nvfp4"})
             );
         }
         let routes = body["routes"].as_array().expect("routes array");
@@ -19316,6 +19492,7 @@ esac
             decision_token: None,
             agent: None,
             require_named_agent: false,
+            exact_model: false,
             client_context: None,
             max_turns: None,
             advisor: None,
@@ -19469,6 +19646,84 @@ esac
         let detail = state.runtime.session_detail(core_sid(session_id)).unwrap();
         assert_eq!(detail.last_turn_status.as_deref(), Some("completed"));
         assert_eq!(detail.last_turn_error, None);
+    }
+
+    #[tokio::test]
+    async fn exact_model_turn_fails_instead_of_using_another_provider() {
+        let _guard = process_env_guard_async().await;
+        let _env = TestEnvRestore::capture(&[
+            "DEEPSEEK_API_KEY",
+            "OCEAN_AGENTS_DIR",
+            "OCEAN_AUTH_FILE",
+            "OCEAN_CODEX_AUTH_FILE",
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_LONGHOUSE_PREPARE",
+            "OCEAN_MODEL",
+            "OCEAN_PROVIDER_FALLBACK",
+            "OCEAN_YOLO",
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let state = isolated_room_fixture_state(&tmp);
+        std::env::set_var("OCEAN_AGENTS_DIR", tmp.path().join("agents"));
+        std::env::set_var("OCEAN_LONGHOUSE_PREPARE", "0");
+        std::env::set_var("OCEAN_PROVIDER_FALLBACK", "fake-ok");
+        std::env::remove_var("DEEPSEEK_API_KEY");
+        let mut turn = sample_agent_turn();
+        turn.cwd = canonical_test_workspace(tmp.path());
+        turn.exact_model = true;
+
+        // Each of these would otherwise run on the global model.
+        for (role, agent, model_id, refusal) in [
+            (Some("unlisted"), None, None, "unknown_model_role"),
+            (None, Some("vanished"), None, "named_agent_unavailable"),
+            (None, None, Some("  "), "model_unavailable"),
+        ] {
+            let mut turn = turn.clone();
+            turn.role = role.map(Into::into);
+            turn.agent = agent.map(Into::into);
+            turn.model_id = model_id.map(Into::into);
+            let (status, body) = agent_turn(State(state.clone()), turn.into()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(body.error.as_deref(), Some(refusal));
+        }
+        assert!(state.runtime.list_sessions(None).unwrap().is_empty());
+
+        // The first two turns each open a session; the last one resumes it.
+        for exact in [false, true, true] {
+            turn.exact_model = exact;
+            turn.model_id = Some("deepseek/deepseek-v4-pro".into());
+            let (status, ack) = agent_turn(State(state.clone()), turn.clone().into()).await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+            let detail = settled_detail(&state, core_sid(ack.session_id)).await;
+            assert_eq!(
+                detail.last_turn_error.as_deref(),
+                exact.then_some("provider_unavailable")
+            );
+            assert_eq!(detail.reroute_reason.is_some(), !exact);
+            assert_eq!(
+                detail.durable_turn.unwrap().exact_model,
+                exact.then(|| "deepseek/deepseek-v4-pro".to_string())
+            );
+            turn.session_id = exact.then_some(ack.session_id);
+        }
+
+        // A turn that names no model is held to the global one, also once it ran.
+        turn.model_id = None;
+        for (global, error) in [
+            ("deepseek/deepseek-v4-pro", Some("provider_unavailable")),
+            ("fake-ok", None),
+        ] {
+            state.runtime.set_model(global).unwrap();
+            turn.session_id = None;
+            let (status, ack) = agent_turn(State(state.clone()), turn.clone().into()).await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+            let detail = settled_detail(&state, core_sid(ack.session_id)).await;
+            assert_eq!(detail.last_turn_error.as_deref(), error);
+            assert_eq!(
+                detail.durable_turn.unwrap().exact_model.as_deref(),
+                Some(global)
+            );
+        }
     }
 
     #[tokio::test]
@@ -21185,6 +21440,7 @@ esac
             project_id: None,
             // The dead-end input: no token to approve a gate with.
             decision_token: None,
+            model_id: None,
         };
 
         let (status, resp) = agent_voice(State(state), Json(req)).await;
@@ -21663,6 +21919,7 @@ esac
         AppState {
             runtime,
             roles: Arc::new(std::collections::HashMap::new()),
+            voice_tts: Arc::default(),
             events: EventBus::new(1024),
             call_sessions: Default::default(),
             extension_lifecycle: test_lifecycle_dispatcher(),
@@ -22782,6 +23039,154 @@ esac
         assert_eq!(announced, Some("fake-ok"));
     }
 
+    fn voice_role(model: &str) -> Arc<HashMap<String, String>> {
+        Arc::new(HashMap::from([("voice".into(), model.into())]))
+    }
+
+    /// Runs one accepted turn to its first reply. Returns the model announced in
+    /// `TurnStarted` and the model that wrote the reply.
+    async fn announced_and_used_model(
+        state: &AppState,
+        (status, ack): (StatusCode, Json<AgentTurnResponse>),
+    ) -> (Option<String>, String) {
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let used = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Ok(detail) = state.runtime.session_detail(core_sid(ack.session_id)) {
+                    if let Some(reply) = detail.messages.iter().find(|m| m["role"] == "assistant") {
+                        break reply["model"].as_str().unwrap().to_string();
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("fake turn must reply");
+        let history = state.agent_events.history.lock().unwrap();
+        let announced = history.iter().find_map(|envelope| match &envelope.event {
+            AgentTurnEvent::TurnStarted { turn_id, model, .. } if *turn_id == ack.turn_id => {
+                model.clone()
+            }
+            _ => None,
+        });
+        (announced, used)
+    }
+
+    #[tokio::test]
+    async fn spoken_turns_use_the_voice_role_unless_something_else_chose() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _env = TestEnvRestore::capture(&[
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_MODEL",
+            "OCEAN_YOLO",
+            "OCEAN_LONGHOUSE_PREPARE",
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = fake_convene_state(&tmp);
+        std::env::set_var("OCEAN_LONGHOUSE_PREPARE", "0");
+        let cwd = tmp.path().to_string_lossy().into_owned();
+        let speak = |session_id: Option<SessionId>, model_id: Option<&str>| AgentVoiceRequest {
+            session_id: session_id.map(sdk_sid),
+            transcript: "ping".into(),
+            cwd: cwd.clone(),
+            project_id: None,
+            decision_token: None,
+            model_id: model_id.map(str::to_string),
+        };
+        let (pinned, _, _) = state.runtime.create_session(&cwd, None).unwrap();
+        state
+            .runtime
+            .set_session_model(pinned, "fake-ok".into(), "fake".into())
+            .await
+            .unwrap()
+            .expect("session exists");
+        let global = (Some("fake-ok".to_string()), "fake-ok".to_string());
+        // The scripted fake provider signs every reply with its own name.
+        let voice = (
+            Some("fake-surface".to_string()),
+            ocean_runtime::FAKE_TOOL_MODEL.to_string(),
+        );
+
+        // No `[roles] voice`: exactly the global model, as before.
+        let turn = agent_voice(State(state.clone()), Json(speak(None, None))).await;
+        assert_eq!(announced_and_used_model(&state, turn).await, global);
+
+        state.roles = voice_role("fake-surface");
+        for (session, model_id, expected) in [
+            (None, None, &voice),
+            (None, Some("  "), &voice),
+            (None, Some("fake-ok"), &global),
+            (Some(pinned), None, &global),
+        ] {
+            let turn = agent_voice(State(state.clone()), Json(speak(session, model_id))).await;
+            assert_eq!(
+                &announced_and_used_model(&state, turn).await,
+                expected,
+                "session {session:?}, model_id {model_id:?}"
+            );
+        }
+
+        // The app's own voice comes in as an ordinary turn tagged `leo-voice`.
+        for (client_type, expected) in [("leo-voice", &voice), ("surface-web", &global)] {
+            let mut turn = sample_agent_turn();
+            turn.cwd = cwd.clone();
+            turn.client_type = Some(client_type.into());
+            let turn = agent_turn(State(state.clone()), turn.into()).await;
+            assert_eq!(
+                &announced_and_used_model(&state, turn).await,
+                expected,
+                "{client_type}"
+            );
+        }
+
+        // A voice model that doesn't exist still gets the speaker an answer.
+        state.roles = voice_role("missing-provider/unknown-model");
+        let turn = agent_voice(State(state.clone()), Json(speak(None, None))).await;
+        assert_eq!(announced_and_used_model(&state, turn).await.1, "fake-ok");
+    }
+
+    #[tokio::test]
+    async fn call_runner_answers_with_the_voice_role_and_still_has_no_tools() {
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let _env = TestEnvRestore::capture(&[
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_MODEL",
+            "OCEAN_YOLO",
+            "OCEAN_CALL_CWD",
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = fake_convene_state(&tmp);
+        std::env::set_var("OCEAN_CALL_CWD", tmp.path());
+        let target = std::path::Path::new(ocean_runtime::FAKE_TOOL_TARGET_PATH);
+        let _ = std::fs::remove_file(target);
+
+        for (voice, used) in [
+            (None, "fake-ok"),
+            (
+                Some(ocean_runtime::FAKE_TOOL_MODEL),
+                ocean_runtime::FAKE_TOOL_MODEL,
+            ),
+            (Some("missing-provider/unknown-model"), "fake-ok"),
+        ] {
+            state.roles = voice.map(voice_role).unwrap_or_default();
+            let mut runner = DaemonTurnRunner::new(state.clone(), "voice-model-call".into());
+            ocean_call::TurnRunner::run(&mut runner, "try the write")
+                .await
+                .expect("call turn must complete");
+            let detail = state
+                .runtime
+                .session_detail(runner.session_id.unwrap())
+                .unwrap();
+            let reply = detail
+                .messages
+                .iter()
+                .find(|message| message["role"] == "assistant")
+                .expect("call answer persisted");
+            assert_eq!(reply["model"], used, "voice role {voice:?}");
+            assert!(!target.exists(), "calls never get the write tool");
+        }
+    }
+
     /// Build a file-backed `AppState` so tests can induce real rusqlite errors.
     pub(super) fn fake_convene_file_state(
         tmp: &tempfile::TempDir,
@@ -22807,6 +23212,7 @@ esac
         let state = AppState {
             runtime,
             roles: Arc::new(std::collections::HashMap::new()),
+            voice_tts: Arc::default(),
             events: EventBus::new(1024),
             call_sessions: Default::default(),
             extension_lifecycle: test_lifecycle_dispatcher(),
@@ -25080,6 +25486,7 @@ esac
         AppState {
             runtime,
             roles: Arc::new(std::collections::HashMap::new()),
+            voice_tts: Arc::default(),
             events: EventBus::new(64),
             call_sessions: Default::default(),
             extension_lifecycle: test_lifecycle_dispatcher(),
