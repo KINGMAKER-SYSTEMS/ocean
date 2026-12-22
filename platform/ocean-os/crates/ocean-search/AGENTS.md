@@ -24,6 +24,11 @@ engine over `ocean-walker`.
 - Search candidates with cache disabled and `FollowLinks::Never`; fresh-open
   each candidate once, validate the opened handle, and read fixed chunks up to
   the hard validated cap plus one classifier byte. Oversized files are skipped.
+- `search_path` and `visit_path_matches` share one window loop. Only
+  `visit_path_matches` opens a file again: one that passes its row or text limit
+  loses its stored rows, and everything reported about it comes from the second
+  read, which holds one match at a time. Never deliver rows from both reads, and
+  never end a visit at a result limit.
 - Centralize NUL classification before all modes and bound result allocation
   before worker staging as well as through validated finite maxima and ordered commit.
 - Treat the supplied root as explicit: descendant hidden/ignore/pruning policy
@@ -61,6 +66,8 @@ PCRE2, regex repair, auto-multiline, oversized-prefix search, or runtime policy.
 - For the line rule, root resolution, `node_modules` and skip counters, run
   `cargo test -p ocean-search --test grep_rules`. `--test root_read_error` sets
   the open-file limit of its process, so keep it the only test in its file.
+- For `visit_path_matches` and `max_candidates`, run
+  `cargo test -p ocean-search --test visit_matches`.
 - `cargo test -p ocean-search`
 - `cargo test -p ocean-runtime --test search_parity`
 - `cargo clippy -p ocean-search --all-targets -- -D warnings`
