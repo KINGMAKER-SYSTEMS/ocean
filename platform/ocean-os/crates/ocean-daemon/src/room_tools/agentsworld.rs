@@ -440,4 +440,32 @@ mod tests {
         assert!(take_slot(&mut calls, "agent", now + HOUR));
         assert_eq!(calls["agent"].len(), 1);
     }
+
+    #[test]
+    fn short_text_rejects_blank_strings() {
+        for text in ["", "   ", "\t\n "] {
+            assert!(!short_text(&json!(text), 500), "{text:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn short_text_rejects_non_string_values() {
+        for value in [json!(42), json!(null), json!({"a": "b"}), json!(["a"])] {
+            assert!(!short_text(&value, 500), "{value} must be rejected");
+        }
+    }
+
+    #[test]
+    fn short_text_accepts_exactly_max_chars_and_rejects_one_more() {
+        assert!(short_text(&json!("a".repeat(500)), 500));
+        assert!(!short_text(&json!("a".repeat(501)), 500));
+    }
+
+    #[test]
+    fn short_text_counts_chars_not_bytes() {
+        let text = "é".repeat(500);
+        assert!(text.len() > 500);
+        assert!(short_text(&json!(text), 500));
+        assert!(!short_text(&json!("é".repeat(501)), 500));
+    }
 }
