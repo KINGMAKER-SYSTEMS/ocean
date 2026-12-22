@@ -47,3 +47,6 @@ fake screen, and the four agent tools for that. Web pages stay with `ocean-brows
 - `cargo test --locked -p ocean-hands` (four test files replay
   answers recorded from Freefall in `tests/fixtures/`)
 - `cargo clippy --locked -p ocean-hands --all-targets -- -D warnings`
+- `cargo bench --locked -p ocean-hands --bench steps` times each part of a step on a
+  pretend app; add `-- --model URL=NAME` to time a model. Measured tables are in
+  `benches/results/`.
