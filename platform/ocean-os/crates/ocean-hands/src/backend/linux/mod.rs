@@ -23,9 +23,7 @@ pub mod display;
 pub mod input;
 pub mod keysyms;
 pub mod monitor;
-pub mod pixels;
 pub mod proc;
-pub mod target;
 pub mod windows;
 
 #[cfg(target_os = "linux")]
@@ -34,7 +32,7 @@ pub mod atspi_dbus;
 pub mod x11;
 
 #[cfg(target_os = "linux")]
-pub use open::{Opened, open};
+pub use open::open;
 
 #[cfg(target_os = "linux")]
 mod open {
@@ -44,30 +42,20 @@ mod open {
     use super::ax::AtspiAx;
     use super::display::{DisplayServer, detect};
     use super::input;
-    use super::monitor::ChannelMonitor;
     use super::proc::{self, ProcProbe};
-    use super::target::{self, Candidate};
     use super::x11::{X11, X11Capture, XTestInput, start_monitor};
-    use crate::core::backend::{Accessibility, AxAction, Backends, Input};
-    use crate::core::privacy::{AxNode, ProcessProbe, TargetBinding};
+    use crate::backend::monitor::ChannelMonitor;
+    use crate::backend::target::{self, Candidate};
+    use crate::backend::{NoControls, Opened};
+    use crate::core::backend::{Accessibility, Backends, Input};
+    use crate::core::privacy::{ProcessProbe, TargetBinding};
     use crate::core::run::UserMonitor;
-    use crate::core::types::{AxElement, Mode};
+    use crate::core::types::Mode;
 
     /// How long an app may take to register on the AT-SPI bus after
     /// `DbusSource::connect` turned accessibility on, and how often to look.
     const REGISTER_WAIT: Duration = Duration::from_secs(5);
     const REGISTER_POLL: Duration = Duration::from_millis(250);
-
-    /// This computer's screen and input, for one `Hands`.
-    pub struct Opened {
-        pub backends: Backends,
-        /// The app instance the name stood for. The caller puts it in
-        /// `CaptureScope::Private`; None means the full screen.
-        pub target: Option<TargetBinding>,
-        /// The user's own input, for `Hands::set_user_monitor`. Always there in
-        /// a mode that acts: without a way to stop it, [`open`] fails.
-        pub monitor: Option<UserMonitor>,
-    }
 
     /// Open the X11 session's screen: all of it, or one running app by name
     /// (or `pid:N`).
@@ -135,17 +123,5 @@ mod open {
                 })
             })
             .collect()
-    }
-
-    /// A full-screen session reads no app's controls.
-    struct NoControls;
-
-    impl Accessibility for NoControls {
-        fn tree(&mut self, _: TargetBinding, _: [f64; 4], _: [u32; 2]) -> Result<Vec<AxNode>, String> {
-            Err("no app is bound, so no controls are read".into())
-        }
-        fn act(&mut self, _: TargetBinding, _: &AxElement, _: &AxAction) -> Result<&'static str, String> {
-            Err("no app is bound, so no control can be used".into())
-        }
     }
 }

@@ -1,4 +1,4 @@
-//! Pixels: X11 ZPixmap (or PipeWire BGRx/RGBx) rows to RGB, a black canvas
+//! Pixels: rows in X11, PipeWire or macOS layout to RGB, a black canvas
 //! that only the target's windows are pasted on (Private mode), downscaling
 //! and JPEG. Pure, so it is tested on any OS.
 
@@ -15,7 +15,8 @@ pub struct PixelFormat {
 }
 
 impl PixelFormat {
-    /// The common X11 TrueColor layout on little-endian machines (BGRX bytes).
+    /// The common X11 TrueColor layout on little-endian machines, and what
+    /// macOS captures (BGRX bytes).
     pub const BGRX: PixelFormat = PixelFormat {
         bits_per_pixel: 32,
         red_mask: 0x00ff_0000,

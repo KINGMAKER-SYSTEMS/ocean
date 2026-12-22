@@ -68,7 +68,7 @@ allow = ["ISC", "OpenSSL"]
 
 [[licenses.exceptions]]
 name = "jpeg-encoder"
-# (MIT OR Apache-2.0) AND IJG; IJG is permissive. Only with ocean-hands' `linux` feature.
+# (MIT OR Apache-2.0) AND IJG; IJG is permissive. Only with ocean-hands' `linux` or `macos` feature.
 allow = ["MIT", "Apache-2.0", "IJG"]
 
 [bans]

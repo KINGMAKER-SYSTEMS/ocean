@@ -21,6 +21,18 @@ manual_pop_if = "allow"
 [features]
 # A real X11 screen, mouse and keyboard (`src/backend/linux/`). Off by default.
 linux = ["dep:jpeg-encoder", "dep:x11rb", "dep:zbus"]
+# A real macOS screen, mouse and keyboard (`src/backend/macos/`). Off by default.
+macos = [
+    "dep:jpeg-encoder",
+    "dep:block2",
+    "dep:libc",
+    "dep:objc2",
+    "dep:objc2-application-services",
+    "dep:objc2-core-foundation",
+    "dep:objc2-core-graphics",
+    "dep:objc2-foundation",
+    "dep:objc2-screen-capture-kit",
+]
 
 [dependencies]
 # The tool seam `src/tools.rs` implements. Ocean's runtime never depends back.
@@ -42,6 +54,17 @@ jpeg-encoder = { version = "=0.6.1", optional = true }
 # Pure Rust: no system library is needed to build either.
 x11rb = { version = "=0.13.2", default-features = false, features = ["composite", "damage", "randr", "xinput", "xtest"], optional = true }
 zbus = { version = "5.13.2", default-features = false, features = ["blocking-api", "async-io"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Bindings only: the system's own frameworks do the work.
+block2 = { version = "0.6.2", optional = true }
+libc = { workspace = true, optional = true }
+objc2 = { version = "0.6.4", optional = true }
+objc2-application-services = { version = "0.3.2", default-features = false, features = ["std", "AXError", "AXUIElement", "AXValue", "HIServices", "libc"], optional = true }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "objc2", "CFArray", "CFBase", "CFCGTypes", "CFData", "CFDate", "CFDictionary", "CFMachPort", "CFNumber", "CFPreferences", "CFRunLoop", "CFString"], optional = true }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "libc", "objc2", "CGDataProvider", "CGDirectDisplay", "CGError", "CGEvent", "CGEventSource", "CGEventTypes", "CGGeometry", "CGImage", "CGRemoteOperation", "CGWindow"], optional = true }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSEnumerator", "NSError", "NSString"], optional = true }
+objc2-screen-capture-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "libc", "objc2-core-foundation", "objc2-core-graphics", "SCScreenshotManager", "SCShareableContent", "SCStream"], optional = true }
 
 [dev-dependencies]
 futures = "0.3"

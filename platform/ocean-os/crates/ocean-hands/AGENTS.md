@@ -5,15 +5,15 @@
 Own the parts Ocean needs to act on a native app: today, the grammar of the
 command lines a model writes, the safety rules for them, short
 commands that need no model, hiding keys in text, running checked lines on a
-fake screen or (feature `linux`) a real X11 one, and the four agent tools for that. Web pages stay with `ocean-browser`.
+fake screen, a real X11 one (feature `linux`) or a real macOS one (feature `macos`), and the four agent tools for that. Web pages stay with `ocean-browser`.
 
 ## Ownership
 
 - **Scope:** `crates/ocean-hands/`
 - **Parent contracts:** `../../AGENTS.md` and `../AGENTS.md`
-- **Does not own:** a real macOS, Windows or Wayland screen, the window that asks a
+- **Does not own:** a Windows or Wayland screen, signing or the macOS permission prompts, the window that asks a
   person, or model calls. None of those exist here yet, and nothing registers
-  `src/tools.rs::HandsProvider` or calls `src/backend/linux/mod.rs::open`;
+  `src/tools.rs::HandsProvider` or calls `open` in `src/backend/linux/mod.rs` or `src/backend/macos/mod.rs`;
   `src/core/backend.rs` and the callbacks in `src/core/run.rs` are where they join.
 
 ## Local Contracts
@@ -32,6 +32,11 @@ fake screen or (feature `linux`) a real X11 one, and the four agent tools for th
   pixels that app drew: the X server fills a new or resized window from the screen, so it
   is blacked out first and counts only once the app has drawn again. Real input goes out only while the bound app's own window would
   get it. A mode that acts does not start without a way for the user to stop it.
+- On macOS `open` refuses when the program lacks Screen Recording or Accessibility, and
+  never prompts for them. Background mode acts through controls only.
+- `src/backend/macos/layout.rs` finds the key for a letter from the user's saved keyboard
+  setting. Do not use the system's "current layout" or a key event's text: both stay at
+  an old layout in a program without an event loop, and cmd+a becomes cmd+q.
 - `src/tools.rs` implements the `ocean-runtime` capability seam; the runtime never
   depends back. A tool cannot change the mode, the app, the consent or who is asked:
   the code that builds `Hands` sets those. Looking and acting need permission,
@@ -54,6 +59,10 @@ fake screen or (feature `linux`) a real X11 one, and the four agent tools for th
 - `scripts/linux-e2e.sh`, on Linux, after any change in `src/backend/linux/`: a virtual
   screen with two GTK windows, real clicks, typing and frames. CI does not run it. Add
   `--features linux` to the test and clippy lines above too.
+- `scripts/macos-e2e.sh`, on macOS, after any change in `src/backend/macos/`: the same
+  with two AppKit windows. It takes over the mouse and keyboard, so it refuses to run
+  outside CI unless `OCEAN_HANDS_E2E_THIS_MAC=1` is set on a Mac nobody is using. CI does
+  not run it. Add `--features macos` to the test and clippy lines above too.
 - `cargo bench --locked -p ocean-hands --bench steps` times each part of a step on a
   pretend app; add `-- --model URL=NAME` to time a model. Measured tables are in
   `benches/results/`.

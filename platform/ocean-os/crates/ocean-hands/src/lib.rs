@@ -8,9 +8,9 @@
 //!
 //! Nothing in Ocean calls this crate yet. As built by default, the only screen
 //! it has is a fake one: it cannot move a real mouse, press a key or see a
-//! window. The `linux` feature adds a real X11 screen in `backend::linux`.
+//! window. The `linux` and `macos` features add real screens in `backend`.
 
-#[cfg(feature = "linux")]
+#[cfg(any(feature = "linux", feature = "macos"))]
 pub mod backend;
 pub mod clock;
 pub mod core;

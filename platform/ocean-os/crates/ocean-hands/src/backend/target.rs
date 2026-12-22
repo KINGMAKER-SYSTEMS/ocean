@@ -1,10 +1,10 @@
-//! An app name to one app instance (pid plus /proc start time).
+//! An app name to one app instance (pid plus the process's start time).
 //!
-//! Candidates are the processes that own a top-level window (X11) or an
-//! AT-SPI application (both sessions). NAME matches the process name
-//! (/proc/PID/comm), its executable's file name, its X11 WM_CLASS or its
-//! AT-SPI application name, case-insensitively; `pid:N` names one process.
-//! More than one instance is refused: the user must pick one.
+//! Candidates are the processes that own a window or, on Linux, an AT-SPI
+//! application. NAME matches any name a candidate answers to (process name,
+//! executable's file name, X11 WM_CLASS, AT-SPI application name, macOS app
+//! name), case-insensitively; `pid:N` names one process. More than one
+//! instance is refused: the user must pick one.
 
 use std::time::{Duration, Instant};
 

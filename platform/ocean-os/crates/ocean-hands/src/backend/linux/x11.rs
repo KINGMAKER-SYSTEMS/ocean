@@ -31,10 +31,10 @@ use x11rb::wrapper::ConnectionExt as _;
 use crate::backend::linux::input::{self, Op};
 use crate::backend::linux::keysyms;
 use crate::backend::linux::monitor;
-use crate::backend::linux::pixels::{self, Canvas, PixelFormat};
 use crate::backend::linux::proc::ProcProbe;
-use crate::backend::linux::target::Candidate;
 use crate::backend::linux::windows::{self, Owned, PaintTracker, X11Window};
+use crate::backend::pixels::{self, Canvas, PixelFormat};
+use crate::backend::target::Candidate;
 
 const SHIFT: u32 = 0xffe1;
 

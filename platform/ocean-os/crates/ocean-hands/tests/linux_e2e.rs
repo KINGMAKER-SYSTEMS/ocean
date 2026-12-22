@@ -12,10 +12,10 @@ use std::time::{Duration, Instant};
 
 use ocean_hands::backend::linux::atspi_dbus::DbusSource;
 use ocean_hands::backend::linux::ax::AtspiAx;
-use ocean_hands::backend::linux::monitor::ChannelMonitor;
 use ocean_hands::backend::linux::open;
 use ocean_hands::backend::linux::proc::ProcProbe;
 use ocean_hands::backend::linux::x11::{X11, X11Capture, XTestInput, start_monitor};
+use ocean_hands::backend::monitor::ChannelMonitor;
 use ocean_hands::core::backend::{Accessibility, AxAction, Capture, Input};
 use ocean_hands::core::consent::Gate;
 use ocean_hands::core::plan::PlannedEvent;

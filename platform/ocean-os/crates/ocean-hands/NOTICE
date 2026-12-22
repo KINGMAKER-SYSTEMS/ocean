@@ -17,6 +17,9 @@
   `tests/linux/gtk_fixture.py` from `clients/linux`, without its Wayland parts and its
   command-line program. `x11.rs` changes how input is sent and when a window counts as
   drawn; the comments there say why.
+- `src/backend/macos/` follows the method, the key names and the refusals of the Swift
+  app in `app/Sources`; the code is new. `src/backend/monitor.rs`, `pixels.rs` and
+  `target.rs` are the parts of `clients/linux` that both screens use.
 
 Copyright (c) 2026 Freefall contributors
 
