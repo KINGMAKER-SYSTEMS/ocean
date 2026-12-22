@@ -46,7 +46,16 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   and optional `--model <id>` for non-`auto` models. Remove `GEMINI_API_KEY`,
   `GOOGLE_API_KEY`, and `OCEAN_GOOGLE_API_KEY` from the child environment.
   Pipe one newline-terminated `{"event":"user","message":{"role":"user","content":"<prompt>"}}`
-  and close stdin. Parse step events until the terminal result, then give the
+  and close stdin. `agy` replaces the tail of a user message with `<truncated N bytes>`
+  near 200,000 characters, which lost the newest turn on long chats, so the prompt
+  stays under `ANTIGRAVITY_PROMPT_LIMIT` (150,000 UTF-8 bytes): the system prompt,
+  the instruction and everything from the newest user message on are never cut; older
+  tool results over 8,000 bytes are shortened to their first 2,000 characters first,
+  then the oldest messages are dropped together with their tool results and a `note`
+  entry marks the removal. A call whose result follows the newest message stays. A
+  prompt that still does not fit is an error, never a cut prompt. Native CLI providers
+  have no user notice path, so trimming is logged (`tracing::warn`). Grok and Cursor
+  prompts are not trimmed. Verify with `cargo test --locked -p ocean-protocol --lib antigravity_prompt`. Parse step events until the terminal result, then give the
   process up to five seconds to exit before process-group cleanup.
   Short standalone quota and sign-in notices yield `antigravity quota exhausted`
   (with `; resets in <interval>` when reported) and
