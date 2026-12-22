@@ -1114,6 +1114,10 @@ impl CapabilityProvider for BrowserProvider {
     async fn health(&self) -> ProviderHealth {
         ProviderHealth::Unavailable
     }
+
+    fn omit_when_unavailable(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(all(test, feature = "legacy-chromium"))]

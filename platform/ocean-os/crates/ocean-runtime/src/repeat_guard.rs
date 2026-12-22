@@ -24,7 +24,8 @@ with the same results several times in a row. Repeating them again will not chan
 Try a different approach, or reply to the user with what you have.]";
 
 /// Closing sentence for a reply cut short by the guard (instead of the
-/// step-limit sentence). The turn's machine stop reason is unchanged.
+/// step-limit sentence). The turn's machine stop reason is
+/// [`crate::agent_loop::STOP_REASON_REPEAT`].
 pub(crate) const LOOP_STOP_NOTE: &str = "I stopped because the same step kept repeating.";
 
 #[derive(Default)]
