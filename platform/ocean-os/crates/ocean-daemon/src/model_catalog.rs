@@ -158,7 +158,7 @@ pub(super) async fn models_list(
     }
     let current_route = format!("{provider}/{model}");
     let config_dir = state.runtime.config_dir().to_owned();
-    let (models, routes, picker, local) = tokio::task::spawn_blocking(move || {
+    let (models, routes, picker, local, env) = tokio::task::spawn_blocking(move || {
         let mut local = catalog_local(&picker_env, &picker_discovered);
         // Apply observations after discovery and OAuth refresh have finalized the rows.
         let picker = catalog_picker(
@@ -170,10 +170,13 @@ pub(super) async fn models_list(
             &mut routes,
             &mut local,
         );
-        (models, routes, picker, local)
+        (models, routes, picker, local, picker_env)
     })
     .await
-    .unwrap_or_else(|_| (Vec::new(), Vec::new(), json!([]), HashMap::new()));
+    .unwrap_or_else(|_| {
+        let env = ocean_providers::ProviderEnv::default();
+        (Vec::new(), Vec::new(), json!([]), HashMap::new(), env)
+    });
     // Sandbox profile per native CLI route; a provider absent here runs
     // unrestricted. AgentsWorld routes grok work through Ocean only when this
     // says grok is sandboxed.
@@ -185,12 +188,21 @@ pub(super) async fn models_list(
         .collect();
     let models: Vec<_> = models
         .iter()
-        .map(|model| with_local(&model.model.provider, &model.model.id, json!(model), &local))
+        .map(|model| {
+            with_local(
+                &env,
+                &model.model.provider,
+                &model.model.id,
+                json!(model),
+                &local,
+            )
+        })
         .collect();
     let routes: Vec<_> = routes
         .iter()
         .map(|route| {
             with_local(
+                &env,
                 &route.provider,
                 &route.model_id,
                 super::model_picker::route_entry(route),
@@ -260,10 +272,12 @@ fn merge_local(
     direct.size_bytes = direct.size_bytes.or(mesh.size_bytes);
     direct.expires_at = direct.expires_at.take().or_else(|| mesh.expires_at.clone());
     direct.endpoint = direct.endpoint.take().or_else(|| mesh.endpoint.clone());
+    direct.vision = direct.vision.or(mesh.vision);
 }
 
 /// All catalog projections use the same provider/model key and endpoint identity.
 fn with_local(
+    env: &ocean_providers::ProviderEnv,
     provider: &str,
     id: &str,
     mut entry: serde_json::Value,
@@ -280,6 +294,7 @@ fn with_local(
         } else {
             state.endpoint.or_else(|| Some("local".to_owned()))
         };
+        state.vision = ocean_providers::configured_local_vision(env, provider, id).or(state.vision);
         entry["local"] = json!(state);
     }
     entry
@@ -347,7 +362,7 @@ fn catalog_picker(
         for entry in group["models"].as_array_mut().into_iter().flatten() {
             let provider = entry["provider"].as_str().unwrap_or_default().to_owned();
             let id = entry["model_id"].as_str().unwrap_or_default().to_owned();
-            *entry = with_local(&provider, &id, entry.take(), local);
+            *entry = with_local(env, &provider, &id, entry.take(), local);
         }
     }
     picker
@@ -923,11 +938,11 @@ mod tests {
         );
         let models: Vec<_> = models
             .iter()
-            .map(|m| with_local(&m.model.provider, &m.model.id, json!(m), &local))
+            .map(|m| with_local(env, &m.model.provider, &m.model.id, json!(m), &local))
             .collect();
         let routes: Vec<_> = routes
             .iter()
-            .map(|r| with_local(&r.provider, &r.model_id, json!(r), &local))
+            .map(|r| with_local(env, &r.provider, &r.model_id, json!(r), &local))
             .collect();
         json!({"models": models, "routes": routes, "picker": picker})
     }
@@ -942,6 +957,7 @@ mod tests {
                 loaded: Some(true),
                 context_window: Some(65536),
                 expires_at: Some("tomorrow".into()),
+                vision: Some(true),
                 ..Default::default()
             },
         );
@@ -957,7 +973,7 @@ mod tests {
         let old = "mesh/orca-alias@desk";
         let catalog = project(&env, &sources, old);
         let expected = json!({"loaded":true,"context_window":65536,"size_bytes":123,
-            "endpoint":"local","expires_at":"tomorrow"});
+            "endpoint":"local","expires_at":"tomorrow","vision":true});
         for rows in [
             &catalog["models"],
             &catalog["routes"],
@@ -986,6 +1002,30 @@ mod tests {
         let (_, routes) = discovered_local_entries(env, sources).await;
         assert!(routes.iter().any(|r| r.id == old));
         assert!(routes.iter().any(|r| r.id == "ollama/orca"));
+    }
+
+    #[test]
+    fn the_image_setting_wins_over_what_the_server_said_in_every_list() {
+        for on in [true, false] {
+            let (mut env, mut sources) = twin_sources(PEER, "orca", Some("abc"));
+            sources[1].local.entry("orca".into()).or_default().vision = Some(!on);
+            assert_eq!(
+                project(&env, &sources, "")["routes"][0]["local"]["vision"],
+                !on
+            );
+            env.vars.insert(
+                "OCEAN_LOCAL_VISION".into(),
+                format!(r#"{{"ollama/orca":{on}}}"#),
+            );
+            let catalog = project(&env, &sources, "");
+            for rows in [
+                &catalog["models"],
+                &catalog["routes"],
+                &catalog["picker"][0]["models"],
+            ] {
+                assert_eq!(rows[0]["local"]["vision"], on);
+            }
+        }
     }
 
     #[test]
@@ -1109,7 +1149,7 @@ mod tests {
             // Every surface carries exactly the same local block.
             assert_eq!(
                 entry["local"],
-                with_local(provider, id, json!({}), &local)["local"]
+                with_local(&ProviderEnv::default(), provider, id, json!({}), &local)["local"]
             );
         }
     }

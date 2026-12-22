@@ -2791,6 +2791,59 @@ async fn a_local_route_cuts_an_oversized_batch_to_fit_its_window() {
     }
 }
 
+/// An attached image costs a local window about what the model spends on it,
+/// not its base64 length, so it and its question stay through the tool loop.
+#[tokio::test]
+async fn a_local_route_keeps_an_attached_image_through_a_tool_loop() {
+    // A screenshot on a small window, then a 3 MB photo on a larger one.
+    keeps_an_attached_image(100 * 1024, 16_384).await;
+    keeps_an_attached_image(4 * 1024 * 1024, 32_768).await;
+}
+
+async fn keeps_an_attached_image(base64_len: usize, window: u32) {
+    let provider = Arc::new(MockProvider::new(vec![
+        bulk_call("bulk-1"),
+        bulk_call("bulk-2"),
+        vec![done(vec![Content::text("done")], StopReason::Stop)],
+    ]));
+    let mut model = Model::openai_compat(
+        "mesh",
+        "local-model",
+        "http://peer.invalid/v1",
+        window,
+        DENSE_REPLY,
+    );
+    model.supports_images = true;
+    let cfg = AgentConfig::new(model, "test system")
+        .with_session_id("e2e")
+        .with_provider(provider.clone())
+        .with_tools(vec![Arc::new(BulkTool { bytes: 400 })]);
+    let question = Message::User {
+        content: vec![
+            Content::text(DENSE_PROMPT),
+            Content::Image {
+                data: "i".repeat(base64_len),
+                mime_type: "image/jpeg".into(),
+            },
+        ],
+        timestamp: 0,
+    };
+
+    ocean_runtime::run_agent(&cfg, question, None)
+        .await
+        .expect("agent run succeeds");
+    let contexts = provider.contexts();
+    assert_eq!(contexts.len(), 3);
+    for (round, context) in contexts.iter().enumerate() {
+        assert_eq!(tool_results(context), round);
+        assert!(
+            matches!(&context.messages[0], Message::User { content, .. }
+                if matches!(content[1], Content::Image { .. })),
+            "round {round} lost the {base64_len}-byte image"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_cloud_route_sends_an_oversized_batch_as_before() {
     let contexts = one_oversized_batch("glm").await;

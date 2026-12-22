@@ -38,7 +38,13 @@ Distribution artifacts for shipping prebuilt Ocean binaries to teammates.
 - The npm updater compares the staged `oceanRevision` with full daemon
   health provenance. It verifies the idle sibling listener or promotes the
   named service under the shared installer lock, restoring the exact previous
-  selection on failed health verification. Release staging changes are handed
+  selection on failed health verification. After a new version starts, and only
+  then, both updaters call `wait_guard`: `delete_guard.state` in `/health` must
+  leave `starting`, `broken` is a failed update, and a missing field passes.
+  Keep it out of the "already current" check, where a broken guard would cause
+  repeated restarts. For the same reason scheduled package updates skip a
+  revision that `wait_guard` rejected, recorded in `update-guard-rejected`
+  beside the update lock. Release staging changes are handed
   off in `patches/1010-release-stage-helper.patch`.
 - The release workflow must consume the exact `rust-toolchain.toml` pin, build
   with the lockfile, and fail closed unless both the runner and built binaries

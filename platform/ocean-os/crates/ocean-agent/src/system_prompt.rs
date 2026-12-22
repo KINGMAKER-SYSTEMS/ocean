@@ -433,7 +433,7 @@ fn cli_surface_prompt(prompt: &str) -> String {
 
 fn voice_surface_prompt(prompt: &str) -> String {
     format!(
-            "{prompt}\n\n## Current client\n\nYou are speaking through **Leo (voice)** — a voice-only interface. Responses should be concise and spoken aloud. Do not use visual components.\n"
+            "{prompt}\n\n## Current client\n\nYou are speaking through **Leo (voice)** — a voice-only interface. Responses should be concise and spoken aloud. Do not use visual components.\n\nUse short, plain sentences and no markdown. Never read out code, file paths or full web addresses; say what they are and offer to put them on screen. Never say a password, key or token. Name at most three items of a list, then offer the rest on screen.\n"
         )
 }
 
@@ -562,7 +562,7 @@ fn append_client_type_from(
             ),
             Some("surface-extension") => extension_surface_prompt(prompt),
             Some("cli") => cli_surface_prompt(prompt),
-            Some("leo-voice") => voice_surface_prompt(prompt),
+            Some("leo-voice" | "call-voice") => voice_surface_prompt(prompt),
             // Slack / Canvas / Mobile are first-class now (ocean-agents R3).
             // These are the daemon-side compiled fallbacks — real, surface-aware
             // profiles, not bare-label stubs. A file-loaded `assistants/<DIR>`
@@ -1846,5 +1846,22 @@ mod tests {
         assert!(voice.contains("**Leo (voice)**"));
         assert!(voice.contains("concise and spoken aloud"));
         assert!(voice.contains("Do not use visual components."));
+    }
+
+    #[test]
+    fn spoken_replies_and_calls_get_the_same_speaking_rules() {
+        let root = empty_assistants_root();
+        for client in ["leo-voice", "call-voice"] {
+            let prompt = build_system_prompt_from(None, Some(client), Some(root.path()), None);
+            assert!(!prompt.contains("unknown client"), "{client}");
+            for rule in [
+                "short, plain sentences",
+                "Never read out code, file paths or full web addresses",
+                "Never say a password, key or token",
+                "at most three items",
+            ] {
+                assert!(prompt.contains(rule), "{client}: {rule}");
+            }
+        }
     }
 }
