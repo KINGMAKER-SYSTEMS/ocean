@@ -463,7 +463,10 @@ fn replace_call_event_source(slot: &CallEventSourceSlot, next: EventSource) {
 
 #[cfg(target_arch = "wasm32")]
 fn close_call_event_source(slot: &CallEventSourceSlot) {
-    let previous = slot.lock().expect("call event source slot poisoned").take();
+    let previous = slot
+        .lock()
+        .expect("call event source slot poisoned")
+        .take();
     if let Some(previous) = previous {
         previous.take().close();
     }
