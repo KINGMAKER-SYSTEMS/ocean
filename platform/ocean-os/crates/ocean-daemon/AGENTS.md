@@ -544,6 +544,10 @@ target.
   `cargo test --locked -p ocean-daemon call_session_ -- --test-threads=1` and the
   same command with `--features livekit-tap` before the test filter. Run `call_runner_` and
   `router_contract_` separately. Check both livekit-tap and deepgram-stt builds.
+- Spoken turns (`leo-voice`, `call-voice`) that pick no model use `[roles] voice`,
+  then the global model. A request `model_id`, role, named agent or session pin
+  wins. The voice model is fail-soft: one that can't resolve runs the global model.
+  Verify with `cargo test --locked -p ocean-daemon voice_role`.
 - `call-voice` turns are always `HarnessProfile::Voice`, `yolo: false`, and
   `PromptControl::without_tools()`, regardless of global or persisted YOLO.
   Verify with `cargo test --locked -p ocean-daemon call_runner_`.
