@@ -536,3 +536,116 @@ fn phase(e: &EventEnvelope) -> String {
         _ => "running".into(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::*;
+
+    fn event(n: usize) -> EventEnvelope {
+        EventEnvelope {
+            schema_version: SCHEMA_VERSION,
+            cursor: Cursor::new(0),
+            event_id: format!("event-{n}"),
+            observatory_id: "obs".into(),
+            daemon_instance_id: "daemon".into(),
+            occurred_at: "2026-07-17T00:00:00.000Z".into(),
+            recorded_at: "2026-07-17T00:00:00.000Z".into(),
+            kind: EventKind::ExecutionAdmitted,
+            truth: TruthProvenance::HostObserved,
+            producer: Producer {
+                kind: ProducerKind::Daemon,
+                id: "ocean-daemon".into(),
+            },
+            topology: Topology {
+                execution_id: "execution".into(),
+                root_execution_id: "execution".into(),
+                parent_execution_id: None,
+                edge_id: None,
+                session_id: "session".into(),
+                turn_id: "turn".into(),
+                request_id: "request".into(),
+            },
+            correlation: Correlation {
+                tool_call_id: None,
+                permission_id: None,
+            },
+            visibility: Visibility::Metadata,
+            payload: EventPayload::ExecutionAdmitted {
+                phase: ExecutionPhase::Admitted,
+                labels: vec![],
+            },
+        }
+    }
+
+    fn open_with_events(dir: &tempfile::TempDir, n: usize) -> ObservatoryStore {
+        let store =
+            ObservatoryStore::open(&dir.path().join("obs.db"), RetentionPolicy::default()).unwrap();
+        for i in 1..=n {
+            store.append_event(event(i)).unwrap();
+        }
+        store
+    }
+
+    fn archive(db: &Connection) -> Vec<(u64, u64, String, usize)> {
+        let mut stmt = db
+            .prepare("SELECT from_cursor,to_cursor,reason,count_events FROM retention_archive ORDER BY id")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap();
+        rows.map(|r| r.unwrap()).collect()
+    }
+
+    fn live(db: &Connection) -> usize {
+        db.query_row("SELECT COUNT(*) FROM observatory_events", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn prune_through_zero_is_a_no_op() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_with_events(&dir, 3);
+        let mut db = store.db.lock();
+        assert_eq!(prune_through(&mut db, 0, "age").unwrap(), 0);
+        assert_eq!(live(&db), 3);
+        assert!(archive(&db).is_empty());
+        drop(db);
+        assert_eq!(store.retention_boundary().unwrap(), None);
+    }
+
+    #[test]
+    fn prune_through_archives_from_previous_boundary_and_advances_watermark() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_with_events(&dir, 6);
+        let mut db = store.db.lock();
+
+        assert_eq!(prune_through(&mut db, 3, "age").unwrap(), 3);
+        assert_eq!(live(&db), 3);
+        assert_eq!(archive(&db), vec![(1, 3, "age".to_string(), 3)]);
+
+        assert_eq!(prune_through(&mut db, 5, "size").unwrap(), 2);
+        assert_eq!(live(&db), 1);
+        assert_eq!(
+            archive(&db),
+            vec![(1, 3, "age".to_string(), 3), (4, 5, "size".to_string(), 2)]
+        );
+        drop(db);
+        assert_eq!(store.retention_boundary().unwrap(), Some(Cursor::new(5)));
+    }
+
+    #[test]
+    fn prune_through_with_no_remaining_rows_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_with_events(&dir, 5);
+        let mut db = store.db.lock();
+        assert_eq!(prune_through(&mut db, 5, "age").unwrap(), 5);
+        assert_eq!(archive(&db).len(), 1);
+
+        assert_eq!(prune_through(&mut db, 5, "age").unwrap(), 0);
+        assert_eq!(prune_through(&mut db, 4, "size").unwrap(), 0);
+        assert_eq!(archive(&db), vec![(1, 5, "age".to_string(), 5)]);
+        drop(db);
+        assert_eq!(store.retention_boundary().unwrap(), Some(Cursor::new(5)));
+    }
+}
