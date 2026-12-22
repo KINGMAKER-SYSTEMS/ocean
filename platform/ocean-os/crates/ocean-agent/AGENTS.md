@@ -107,7 +107,8 @@ transcripts by session id.
   `cargo test --locked -p ocean-agent --lib durable_turn_boot_recovery`.
 - Persist the latest terminal turn outcome under the same session operation
   lease. Use `last_turn_status: "max_turns"` when the runtime exhausts its round
-  budget. Store the failure classification (including the terminal HTTP status,
+  budget, and `"repeat"` when it ends a turn that kept repeating the same step
+  (handled the same way). Store the failure classification (including the terminal HTTP status,
   even when wrapped by exhausted provider retries) without retaining raw provider
   error text. Verify with
   `cargo test --locked -p ocean-agent --lib turn_limit_reports_the_outcome_and_persists_the_reply`.

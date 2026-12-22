@@ -176,7 +176,12 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   picker is discarded. Rows are sanitized `title`, `short_cwd`, and age,
   title first. The overlay title adds `all` and/or `recent` when show-all
   or a global fallback is active, and an empty fallback does not claim
-  a session. `latest_interactive` classifies through
+  a session. The default view also appends hidden counts from the disk scan
+  (`13 foreman threads, 2,187 factory runs hidden`; `HiddenCounts` in
+  `ResumeDiscovery`, empty for the daemon list, which cannot count them).
+  Show-all orders rows chats, foreman, factory (by `owner/repo`), headless via
+  `ocean_core::classify_session` (`group_sessions`) and tags each row
+  (`[factory owner/repo]`). Display only. `latest_interactive` classifies through
   `ocean_core::is_interactive_session` with `Session.user_messages`
   (legacy `None` records need 2+ real user messages; any cwd under
   `*/factory/worktrees/*` is headless regardless of client type).

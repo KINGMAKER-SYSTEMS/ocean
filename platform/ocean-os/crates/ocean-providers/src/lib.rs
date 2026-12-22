@@ -1683,7 +1683,7 @@ pub fn resolve_provider_config(env: &ProviderEnv) -> Result<ProviderConfig, Prov
 // environment, what ready providers could serve this request, in what order?".
 
 /// Env var holding the ordered fallback list (OCEAN-275), comma-separated model
-/// aliases — e.g. `claude-sonnet-5-5,gpt-6-astra,deepseek-v4-pro`. Each alias is
+/// aliases — e.g. `claude-sonnet-5-6,gpt-6-astra,deepseek-v4-pro`. Each alias is
 /// resolved through the same [`resolve_provider_config`] path as a primary
 /// selection, so anything valid for `OCEAN_MODEL` is valid here. Unset ⇒
 /// [`DEFAULT_FALLBACK_ORDER`]. Unparseable/unknown entries are skipped (with a
@@ -1706,7 +1706,7 @@ pub const ENV_PROVIDER_FALLBACK: &str = "OCEAN_PROVIDER_FALLBACK";
 /// (`gpt-5.4` is refused for ChatGPT-account Codex, which is how an Anthropic
 /// rate limit surfaced as "The 'gpt-5.4' model is not supported").
 pub const DEFAULT_FALLBACK_ORDER: &[&str] = &[
-    "claude-sonnet-5-5", // claude-code oauth
+    "claude-sonnet-5-6", // claude-code oauth
     "gpt-6-astra",       // openai-codex
     "deepseek-flash",    // deepseek: the cheap model; pro is opt-in only
     "gemini-4-hydrogen", // google
@@ -1741,20 +1741,19 @@ fn fallback_order(env: &ProviderEnv) -> Vec<String> {
 
 /// Whether a failed primary may use a Claude subscription fallback, even if
 /// its renewable login is currently expired. Shares the normal fallback policy.
-pub fn has_claude_fallback(env: &ProviderEnv, primary: &ProviderId) -> bool {
+pub fn has_claude_fallback(env: &ProviderEnv, primary: &ModelSelection) -> bool {
     has_claude_fallback_matching(env, primary, |_| true)
 }
 
-/// Check for a renewable Claude fallback that the turn permits.
+/// Check for a renewable Claude fallback that the turn permits. A Claude
+/// primary and any local route (named local engines, mesh, or an
+/// `openai-compatible` loopback server) never has one.
 pub fn has_claude_fallback_matching(
     env: &ProviderEnv,
-    primary: &ProviderId,
+    primary: &ModelSelection,
     permits: impl Fn(&ModelSelection) -> bool,
 ) -> bool {
-    if matches!(
-        primary,
-        ProviderId::ClaudeCode | ProviderId::Ollama | ProviderId::LlamaCpp | ProviderId::Mesh
-    ) {
+    if primary.provider == ProviderId::ClaudeCode || is_local_selection(primary) {
         return false;
     }
     fallback_order(env).iter().any(|alias| {
@@ -1851,8 +1850,8 @@ fn fallback_candidates_matching(
 /// comma-separated: e.g. `mesh/qwen4:35b@studio,ollama/qwen4:35b`. A local or
 /// mesh turn never falls back to a hosted model (its history stays on the
 /// operator's machines), so without this a stuck local engine only fails.
-/// Entries that resolve to anything but Ollama, llama.cpp or a mesh peer are
-/// ignored, so a hosted route can never be named here by mistake.
+/// Entries that resolve to anything but Ollama, llama.cpp, a mesh peer or a
+/// loopback `openai-compatible` server are ignored, so a hosted route can never be named here by mistake.
 pub const ENV_LOCAL_FALLBACK: &str = "OCEAN_LOCAL_FALLBACK";
 
 fn is_local_provider(provider: &ProviderId) -> bool {
@@ -1860,6 +1859,33 @@ fn is_local_provider(provider: &ProviderId) -> bool {
         provider,
         ProviderId::Ollama | ProviderId::LlamaCpp | ProviderId::Mesh
     )
+}
+
+/// True when `base_url` points at this machine. Same rule as the model gate in
+/// `ocean-protocol` (parsed host, so `127.1`, `0x7f.0.0.1` and `[::1]` count
+/// and `localhost.` or `127.0.0.1.nip.io` do not), so a route the gate treats
+/// as local is never sent to a hosted model.
+pub fn loopback_url(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    // The parser has already normalised numeric spellings; brackets remain on IPv6.
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => host.eq_ignore_ascii_case("localhost"),
+    }
+}
+
+/// A route that stays on this machine or its mesh: the named local engines,
+/// plus an `openai-compatible` server on a loopback URL. Its history must
+/// never be sent to a hosted model.
+pub fn is_local_selection(selection: &ModelSelection) -> bool {
+    is_local_provider(&selection.provider)
+        || (selection.provider == ProviderId::OpenAiCompatible && loopback_url(&selection.base_url))
 }
 
 /// [`fallback_candidates`] for the route that failed. A local or mesh route
@@ -1876,7 +1902,7 @@ pub fn fallback_candidates_for_matching(
     failed: &ModelSelection,
     permits: impl Fn(&ModelSelection) -> bool,
 ) -> Vec<ProviderConfig> {
-    if !is_local_provider(&failed.provider) {
+    if !is_local_selection(failed) {
         return fallback_candidates_matching(env, &failed.provider, false, permits);
     }
     let Some(raw) = env.get(ENV_LOCAL_FALLBACK) else {
@@ -1893,9 +1919,12 @@ pub fn fallback_candidates_for_matching(
             continue;
         };
         let selection = &config.selection;
-        if !is_local_provider(&selection.provider)
+        if !is_local_selection(selection)
             || !permits(selection)
-            || (selection.provider == failed.provider && selection.model == failed.model)
+            || (selection.provider == failed.provider
+                && selection.model == failed.model
+                && (selection.provider != ProviderId::OpenAiCompatible
+                    || selection.base_url == failed.base_url))
             || !config.readiness().ok
             || out.iter().any(|c| c.selection == *selection)
         {
@@ -1913,7 +1942,8 @@ pub fn turn_fallback_candidates(
     failed: &ProviderConfig,
     permits: impl Fn(&ModelSelection) -> bool,
 ) -> Vec<ProviderConfig> {
-    if failed.hub.is_some() && !failed.readiness().ok {
+    // A local route never widens to hosted logins, whatever hub it has.
+    if failed.hub.is_some() && !failed.readiness().ok && !is_local_selection(&failed.selection) {
         fallback_candidates_matching(env, &failed.selection.provider, true, permits)
     } else {
         fallback_candidates_for_matching(env, &failed.selection, permits)
@@ -2339,6 +2369,11 @@ pub fn known_models() -> Vec<KnownModel> {
         // 4.5 left the menu and stays routable for pinned sessions.
         m("claude-fable-5-2", "claude-code", "Claude Fable 5.2"),
         m("claude-fable-5-1", "claude-code", "Claude Fable 5.1"),
+        // 2026-12-21 refresh (verified live against GET /v1/models and a real
+        // turn on subscription OAuth): Opus 5.6 and Sonnet 5.6 joined, 1M/128K,
+        // adaptive thinking only. The bare aliases now track 5.6.
+        m("claude-opus-5-6", "claude-code", "Claude Opus 5.6"),
+        m("claude-sonnet-5-6", "claude-code", "Claude Sonnet 5.6"),
         m("claude-opus-5-5", "claude-code", "Claude Opus 5.5"),
         m("claude-sonnet-5-5", "claude-code", "Claude Sonnet 5.5"),
         m("claude-haiku-5-5", "claude-code", "Claude Haiku 5.5"),
@@ -2696,6 +2731,8 @@ pub fn model_effort_levels(id: &str) -> &'static [&'static str] {
             | "gpt-6.1-sol"
             | "claude-fable-5-2"
             | "claude-fable-5-1"
+            | "claude-opus-5-6"
+            | "claude-sonnet-5-6"
             | "claude-opus-5-5"
     ) {
         &["low", "medium", "high", "xhigh", "max"]
@@ -2845,7 +2882,7 @@ impl ModelRoute {
             | ("openai" | "openai-chatgpt", "gpt-6.1-sol" | "gpt-6.1-terra")
             | (
                 "claude-code" | "anthropic",
-                "claude-fable-5-2" | "claude-opus-5-5" | "claude-sonnet-5-5",
+                "claude-fable-5-2" | "claude-opus-5-6" | "claude-sonnet-5-6",
             )
             | ("google", "gemini-4-neon" | "gemini-4-hydrogen")
             | ("glm", "glm-5.4")
@@ -3303,12 +3340,19 @@ fn resolve_model_selection_inner(env: &ProviderEnv) -> Result<ModelSelection, Pr
         // x-api-key). The convenience aliases ("sonnet", "opus", "haiku") track
         // the newest ids. Explicit OCEAN_PROVIDER=anthropic selects API-key
         // auth; bare ids retain the Claude Code subscription route.
-        "claude-sonnet-5-5"
-        | "claude-code-sonnet-5-5"
+        "claude-sonnet-5-6"
+        | "claude-code-sonnet-5-6"
         | "claude-sonnet"
         | "sonnet"
         | "claude-code-sonnet"
         | "cc-sonnet" => Ok(model_selection(
+            ProviderId::ClaudeCode,
+            "claude-sonnet-5-6",
+            ANTHROPIC_BASE_URL,
+            1_000_000,
+            128_000,
+        )),
+        "claude-sonnet-5-5" | "claude-code-sonnet-5-5" => Ok(model_selection(
             ProviderId::ClaudeCode,
             "claude-sonnet-5-5",
             ANTHROPIC_BASE_URL,
@@ -3322,12 +3366,19 @@ fn resolve_model_selection_inner(env: &ProviderEnv) -> Result<ModelSelection, Pr
             200_000,
             16_384,
         )),
-        "claude-opus-5-5"
-        | "claude-code-opus-5-5"
+        "claude-opus-5-6"
+        | "claude-code-opus-5-6"
         | "claude-opus"
         | "opus"
         | "claude-code-opus"
         | "cc-opus" => Ok(model_selection(
+            ProviderId::ClaudeCode,
+            "claude-opus-5-6",
+            ANTHROPIC_BASE_URL,
+            1_000_000,
+            128_000,
+        )),
+        "claude-opus-5-5" | "claude-code-opus-5-5" => Ok(model_selection(
             ProviderId::ClaudeCode,
             "claude-opus-5-5",
             ANTHROPIC_BASE_URL,
@@ -3843,7 +3894,8 @@ fn explicit_claude_limits(model: &str) -> (u32, u32) {
         .strip_prefix("claude-code-")
         .unwrap_or(model.strip_prefix("claude-").unwrap_or(model))
     {
-        "fable-5-2" | "fable-5-1" | "opus-5-5" | "sonnet-5-5" | "haiku-5-5" => (1_000_000, 128_000),
+        "fable-5-2" | "fable-5-1" | "opus-5-6" | "sonnet-5-6" | "opus-5-5" | "sonnet-5-5"
+        | "haiku-5-5" => (1_000_000, 128_000),
         _ => (200_000, 16_384),
     }
 }
@@ -4681,7 +4733,9 @@ mod tests {
             ("openai/gpt-6.1-sol", Featured),
             ("openai-chatgpt/gpt-6.1-sol", Featured),
             ("anthropic/claude-fable-5-2", Featured),
-            ("claude-code/claude-sonnet-5-5", Featured),
+            ("claude-code/claude-sonnet-5-6", Featured),
+            ("claude-code/claude-opus-5-6", Featured),
+            ("claude-code/claude-sonnet-5-5", Standard),
             ("google/gemini-4-neon", Featured),
             ("glm/glm-5.4", Featured),
             ("kimi/kimi-k3.1-pro", Featured),
@@ -5018,16 +5072,30 @@ mod tests {
     }
 
     #[test]
-    fn opus_aliases_track_5_5_and_pinned_ids_stay_routable() {
+    fn opus_aliases_track_5_6_and_pinned_ids_stay_routable() {
         // The convenience aliases follow the newest Opus generation.
-        for alias in ["opus", "claude-opus", "claude-opus-5-5"] {
+        for alias in [
+            "opus",
+            "claude-opus",
+            "claude-opus-5-6",
+            "claude-code-opus-5-6",
+        ] {
             let s = resolve_model_selection(&env(&[("OCEAN_MODEL", alias)])).unwrap();
             assert_eq!(s.provider, ProviderId::ClaudeCode, "{alias}");
-            assert_eq!(s.model, "claude-opus-5-5", "{alias}");
+            assert_eq!(s.model, "claude-opus-5-6", "{alias}");
+            assert_eq!(
+                (s.context_window, s.max_output_tokens),
+                (1_000_000, 128_000)
+            );
         }
         for alias in ["claude-code-opus", "cc-opus"] {
             let s = resolve_model_selection(&env(&[("OCEAN_MODEL", alias)])).unwrap();
-            assert_eq!(s.model, "claude-opus-5-5", "{alias}");
+            assert_eq!(s.model, "claude-opus-5-6", "{alias}");
+        }
+        // Opus 5.5 stays selectable by its exact id.
+        for id in ["claude-opus-5-5", "claude-code-opus-5-5"] {
+            let s = resolve_model_selection(&env(&[("OCEAN_MODEL", id)])).unwrap();
+            assert_eq!(s.model, "claude-opus-5-5", "{id}");
         }
         // Pinned sessions on the retired ids keep resolving (off the menu).
         let legacy = resolve_model_selection(&env(&[("OCEAN_MODEL", "claude-opus-4-8")])).unwrap();
@@ -5039,18 +5107,22 @@ mod tests {
     }
 
     #[test]
-    fn sonnet_aliases_track_5_5_and_pinned_ids_stay_routable() {
+    fn sonnet_aliases_track_5_6_and_pinned_ids_stay_routable() {
+        for id in ["claude-sonnet-5-5", "claude-code-sonnet-5-5"] {
+            let selection = resolve_model_selection(&env(&[("OCEAN_MODEL", id)])).unwrap();
+            assert_eq!(selection.model, "claude-sonnet-5-5", "{id}");
+        }
         for alias in [
             "sonnet",
             "claude-sonnet",
-            "claude-sonnet-5-5",
+            "claude-sonnet-5-6",
             "cc-sonnet",
             "claude-code-sonnet",
-            "claude-code-sonnet-5-5",
+            "claude-code-sonnet-5-6",
         ] {
             let selection = resolve_model_selection(&env(&[("OCEAN_MODEL", alias)])).unwrap();
             assert_eq!(selection.provider, ProviderId::ClaudeCode, "{alias}");
-            assert_eq!(selection.model, "claude-sonnet-5-5", "{alias}");
+            assert_eq!(selection.model, "claude-sonnet-5-6", "{alias}");
             assert_eq!(selection.context_window, 1_000_000);
             assert_eq!(selection.max_output_tokens, 128_000);
         }
@@ -6003,6 +6075,150 @@ mod tests {
         assert!(fallback_candidates_for(&unset, &failed).is_empty());
     }
 
+    const LOOPBACK_GATEWAY: &str = "http://127.0.0.1:8110/v1";
+
+    fn loopback_env(extra: &[(&str, &str)]) -> ProviderEnv {
+        let mut vars = vec![
+            ("OCEAN_PROVIDER", "openai-compatible"),
+            ("OCEAN_MODEL", "qwen4"),
+            ("OCEAN_OPENAI_BASE_URL", LOOPBACK_GATEWAY),
+            ("OCEAN_OPENAI_API_KEY", "local"),
+            ("DEEPSEEK_API_KEY", "sk-test"),
+            (ENV_PROVIDER_FALLBACK, "deepseek-v4-pro"),
+        ];
+        vars.extend_from_slice(extra);
+        env(&vars)
+    }
+
+    #[test]
+    fn a_loopback_openai_compatible_route_never_falls_back_to_a_hosted_model() {
+        let env = loopback_env(&[]);
+        let failed = resolve_provider_config(&env).unwrap().selection;
+        assert_eq!(failed.provider, ProviderId::OpenAiCompatible);
+        assert!(is_local_selection(&failed));
+        assert!(fallback_candidates_for(&env, &failed).is_empty());
+        // A remote openai-compatible route is hosted and keeps hosted failover.
+        let remote = ModelSelection {
+            base_url: "https://api.example.com/v1".into(),
+            ..failed
+        };
+        assert!(!is_local_selection(&remote));
+        assert!(!fallback_candidates_for(&env, &remote).is_empty());
+    }
+
+    #[test]
+    fn a_loopback_openai_compatible_server_can_be_a_local_fallback_target() {
+        let env = env(&[
+            ("OCEAN_OPENAI_BASE_URL", LOOPBACK_GATEWAY),
+            ("OCEAN_OPENAI_API_KEY", "local"),
+            ("DEEPSEEK_API_KEY", "sk-test"),
+            (
+                ENV_LOCAL_FALLBACK,
+                "deepseek-v4-pro, openai-compatible/qwen4, openai-compatible/qwen4",
+            ),
+        ]);
+        let failed = ModelSelection {
+            provider: ProviderId::Ollama,
+            model: "z".into(),
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            context_window: 16_384,
+            max_output_tokens: 2_048,
+        };
+        let routes: Vec<_> = fallback_candidates_for(&env, &failed)
+            .into_iter()
+            .map(|c| {
+                (
+                    c.selection.provider,
+                    c.selection.model,
+                    c.selection.base_url,
+                )
+            })
+            .collect();
+        assert_eq!(
+            routes,
+            vec![(
+                ProviderId::OpenAiCompatible,
+                "qwen4".to_string(),
+                LOOPBACK_GATEWAY.to_string()
+            )]
+        );
+        // The failed loopback route itself is never its own fallback.
+        let same = resolve_provider_config(&loopback_env(&[(
+            ENV_LOCAL_FALLBACK,
+            "openai-compatible/qwen4",
+        )]))
+        .unwrap();
+        assert!(fallback_candidates_for(
+            &loopback_env(&[(ENV_LOCAL_FALLBACK, "openai-compatible/qwen4")]),
+            &same.selection
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn a_local_route_with_a_login_hub_never_widens_to_hosted_logins() {
+        let env = loopback_env(&[
+            (LOGIN_HUB_URL_ENV, "http://127.0.0.1:9"),
+            (LOGIN_HUB_KEY_ENV, "operator-test-key"),
+            ("XAI_API_KEY", "local-xai-key"),
+        ]);
+        let failed = resolve_provider_config(&env).unwrap();
+        assert!(turn_fallback_candidates(&env, &failed, |_| true).is_empty());
+        let listed = loopback_env(&[
+            (LOGIN_HUB_URL_ENV, "http://127.0.0.1:9"),
+            (LOGIN_HUB_KEY_ENV, "operator-test-key"),
+            ("XAI_API_KEY", "local-xai-key"),
+            (ENV_LOCAL_FALLBACK, "ollama/z, xai/grok-4"),
+        ]);
+        let routes: Vec<_> = turn_fallback_candidates(&listed, &failed, |_| true)
+            .into_iter()
+            .map(|c| c.selection.provider)
+            .collect();
+        assert!(
+            routes.iter().all(|p| *p == ProviderId::Ollama),
+            "{routes:?}"
+        );
+    }
+
+    #[test]
+    fn loopback_hosts_are_recognised() {
+        for url in [
+            "http://127.0.0.1:8110/v1",
+            "http://localhost:11434/v1",
+            "http://LocalHost/v1",
+            "http://[::1]:8080/v1",
+            "http://127.1/v1",
+        ] {
+            assert!(loopback_url(url), "{url}");
+        }
+        for url in [
+            "https://api.openai.com/v1",
+            "http://100.64.0.7:11434/v1",
+            "http://0.0.0.0:8080/v1",
+            "not a url",
+            "",
+        ] {
+            assert!(!loopback_url(url), "{url}");
+        }
+    }
+
+    /// Mirrors `ocean-protocol`'s gate test: the same spellings, the same answers.
+    #[test]
+    fn loopback_check_matches_the_gate_on_normalised_spellings() {
+        for (url, local) in [
+            ("http://127.1/v1", true),
+            ("http://2130706433/v1", true),
+            ("http://0x7f.0.0.1:11434/v1", true),
+            ("http://[::ffff:127.0.0.1]/v1", false),
+            ("http://[0:0:0:0:0:0:0:1]:8080/v1", true),
+            ("http://LocalHost/v1", true),
+            ("http://localhost./v1", false),
+            ("http://127.0.0.1.nip.io/v1", false),
+        ] {
+            assert_eq!(loopback_url(url), local, "{url}");
+        }
+    }
+
     #[test]
     fn mesh_routes_take_operator_context_windows() {
         let env = mesh_env(&[
@@ -6815,6 +7031,8 @@ mod tests {
             // absent here too.
             "claude-fable-5-2",
             "claude-fable-5-1",
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
             "claude-opus-5-5",
             "claude-sonnet-5-5",
             "claude-haiku-5-5",

@@ -792,4 +792,99 @@ mod tests {
         assert_eq!(display_worktree("/trailing/"), "");
         assert_eq!(display_worktree(""), "");
     }
+
+    fn titles(rail: &SessionRailComponent) -> Vec<(String, String)> {
+        rail.groups
+            .iter()
+            .flat_map(|d| d.branches.iter())
+            .flat_map(|b| b.sessions.iter())
+            .map(|s| (s.id.clone(), s.title.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn set_session_title_retitles_known_id_and_ignores_unknown() {
+        let mut rail = component(vec![
+            sess("a", Some("feat/x"), "main", "/repo", 300),
+            sess("b", Some("main"), "main", "/repo", 200),
+            sess("c", Some("feat/y"), "wt/old", "/repo/wt/old", 100),
+        ]);
+        let before = titles(&rail);
+
+        assert!(rail.set_session_title("c", "renamed"));
+        let mut expected = before.clone();
+        for (id, title) in &mut expected {
+            if id == "c" {
+                *title = "renamed".to_string();
+            }
+        }
+        let mut after = titles(&rail);
+        after.sort();
+        expected.sort();
+        assert_eq!(after, expected);
+
+        let before_unknown = titles(&rail);
+        assert!(!rail.set_session_title("nope", "ignored"));
+        assert_eq!(titles(&rail), before_unknown);
+    }
+
+    #[test]
+    fn replace_sessions_preserves_expansion_and_collapses_new_groups() {
+        let initial = vec![
+            sess("a", Some("feat/x"), "main", "/repo", 300),
+            sess("b", Some("main"), "main", "/repo", 200),
+            sess("c", Some("feat/y"), "wt/old", "/repo/wt/old", 100),
+        ];
+        let mut rail = component(initial.clone());
+        // Defaults open only the newest dir/branch; also open wt/old + feat/y,
+        // and close the default-open main dir's feat/x branch.
+        let old = rail.groups.iter_mut().find(|d| d.key == "wt/old").unwrap();
+        old.expanded = true;
+        old.branches[0].expanded = true;
+        let main = rail.groups.iter_mut().find(|d| d.key == "main").unwrap();
+        main.branches
+            .iter_mut()
+            .find(|b| b.key == "feat/x")
+            .unwrap()
+            .expanded = false;
+
+        // Rescan keeps those groups and adds a newer one that would otherwise
+        // get the default-open treatment.
+        let mut next = initial;
+        next.push(sess("d", Some("feat/z"), "wt/new", "/repo/wt/new", 400));
+        rail.replace_sessions(next);
+
+        let find = |rail: &SessionRailComponent, key: &str| {
+            rail.groups.iter().position(|d| d.key == key).unwrap()
+        };
+        assert_eq!(rail.groups[0].key, "wt/new"); // newest sorts first
+        let (main, old, new) = (
+            &rail.groups[find(&rail, "main")],
+            &rail.groups[find(&rail, "wt/old")],
+            &rail.groups[find(&rail, "wt/new")],
+        );
+        assert!(main.expanded);
+        assert!(main.branches.iter().all(|b| !b.expanded)); // feat/x stays closed
+        assert!(old.expanded);
+        assert!(old.branches[0].expanded);
+        assert!(!new.expanded);
+        assert!(new.branches.iter().all(|b| !b.expanded));
+    }
+
+    #[test]
+    fn replace_sessions_on_empty_rail_keeps_default_expansion() {
+        let mut rail = component(Vec::new());
+        assert!(rail.groups.is_empty());
+        rail.replace_sessions(vec![
+            sess("a", Some("feat/x"), "main", "/repo", 300),
+            sess("b", Some("main"), "main", "/repo", 200),
+            sess("c", Some("feat/y"), "wt/old", "/repo/wt/old", 100),
+        ]);
+        assert_eq!(rail.groups.len(), 2);
+        assert!(rail.groups[0].expanded);
+        assert!(rail.groups[0].branches[0].expanded);
+        assert!(!rail.groups[0].branches[1].expanded);
+        assert!(!rail.groups[1].expanded);
+        assert!(rail.groups[1].branches.iter().all(|b| !b.expanded));
+    }
 }

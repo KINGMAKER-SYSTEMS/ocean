@@ -47,6 +47,7 @@ async fn hashline_read_then_edit_roundtrip() {
         code_intelligence: true,
         structural_edits: false,
         command_output_minimization: false,
+        context_window: None,
         mutation_sink: None,
     };
 
@@ -121,6 +122,7 @@ async fn stale_tag_rejection_hint_reflects_store_recognition() {
         code_intelligence: true,
         structural_edits: false,
         command_output_minimization: false,
+        context_window: None,
         mutation_sink: None,
     };
 
@@ -206,6 +208,7 @@ async fn repeated_noop_hashline_edit_trips_the_loop_guard() {
         code_intelligence: true,
         structural_edits: false,
         command_output_minimization: false,
+        context_window: None,
         mutation_sink: None,
     };
 
@@ -285,6 +288,7 @@ async fn non_hashline_profile_is_untagged_and_has_no_edit_tool() {
         code_intelligence: true,
         structural_edits: false,
         command_output_minimization: false,
+        context_window: None,
         mutation_sink: None,
     };
 
@@ -769,7 +773,7 @@ async fn hashline_commit_failure_still_reports_the_files_it_wrote() {
     );
     assert_eq!(
         sink.seen.lock().unwrap().as_slice(),
-        [dir.join("first.txt")],
+        [dir.canonicalize().unwrap().join("first.txt")],
         "the file committed before the failure reaches the mutation sink; the \
          failing file and the never-attempted one do not"
     );

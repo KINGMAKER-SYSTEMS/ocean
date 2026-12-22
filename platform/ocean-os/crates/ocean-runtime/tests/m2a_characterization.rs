@@ -74,8 +74,6 @@ async fn bash_envelope_is_frozen_for_every_stream_shape() {
         ("true", "\n[exit 0]"),
         // signal death has no exit code and renders as -1
         ("kill -9 $$", "\n[exit -1]"),
-        // invalid UTF-8 is decoded lossily
-        ("printf '\\377'", "\u{FFFD}\n[exit 0]"),
     ];
     for (command, expected) in cases {
         let result = bash(command).await;
@@ -84,6 +82,32 @@ async fn bash_envelope_is_frozen_for_every_stream_shape() {
         assert!(!result.terminate);
         assert!(result.side_effects.is_empty());
     }
+}
+
+// The next two were re-frozen after #520 (exact byte capture). The change was
+// intended: output that is not plain text, or too big to keep, is shown as a
+// bounded preview with byte ranges instead of being decoded lossily or dumped.
+// They pin a bash with no artifact store; `artifact_spill_wiring` pins the bound
+// one, where the full stream stays readable.
+
+#[tokio::test]
+async fn bash_invalid_utf8_uses_the_exact_byte_envelope() {
+    let result = bash("printf '\\377'").await;
+    assert_eq!(
+        text_of(&result),
+        "[stdout]\n\n[stderr]\n\n\n\
+         [stdout: bytes 0..0 of 1; full stream unavailable (store_unavailable)]\n\
+         [stderr: bytes 0..0 of 0; full stream unavailable (store_unavailable)]\n\
+         [exit 0]"
+    );
+    let unavailable = json!({ "status": "unavailable", "reason": "store_unavailable" });
+    for (stream, total_bytes) in [("stdout", 1), ("stderr", 0)] {
+        let details = &result.details["streams"][stream];
+        assert_eq!(details["total_bytes"], json!(total_bytes), "{stream}");
+        assert_eq!(details["capture_complete"], json!(true), "{stream}");
+        assert_eq!(details["recovery"], unavailable, "{stream}");
+    }
+    assert_eq!(result.details["exit_code"], json!(0));
 }
 
 #[tokio::test]
@@ -99,15 +123,25 @@ async fn bash_capture_cap_markers_are_frozen() {
         .await
         .expect("flood completes");
     let text = text_of(&result);
-    let stdout_marker = "\n[stdout capped at 2MiB; the command ran to completion]";
-    let stderr_marker = "\n[stderr capped at 2MiB; the command ran to completion]";
+    let record = |stream: &str| {
+        format!("[{stream}: bytes 0..10000 of 2097160; full stream unavailable (capture_failed)]")
+    };
     let expected = format!(
-        "{}{stdout_marker}\n[stderr]\n{}{stderr_marker}\n[exit 0]",
-        "x".repeat(2 * 1024 * 1024),
-        "y".repeat(2 * 1024 * 1024),
+        "[stdout]\n{}\n[stderr]\n{}\n\n{}\n{}\n[exit 0]",
+        "x".repeat(10_000),
+        "y".repeat(10_000),
+        record("stdout"),
+        record("stderr"),
     );
-    assert_eq!(text.len(), expected.len());
+    assert_eq!(text.len(), 20_185);
     assert!(text == expected, "capped envelope drifted");
+    for stream in ["stdout", "stderr"] {
+        assert_eq!(
+            result.details["streams"][stream]["capture_failure"],
+            json!("capture_quota"),
+            "{stream}"
+        );
+    }
 }
 
 #[tokio::test]

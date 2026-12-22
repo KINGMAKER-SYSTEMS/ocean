@@ -454,6 +454,9 @@ pub enum Action {
         include_all: bool,
         title_epoch: u64,
         fell_back_global: bool,
+        /// Non-interactive sessions the default view omits; empty when the
+        /// source cannot count them (daemon list) or show-all is on.
+        hidden: crate::shell::sessions::HiddenCounts,
         sessions: Vec<crate::shell::sessions::Session>,
     },
     /// Blocking session discovery for the left session rail completed.

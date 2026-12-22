@@ -323,8 +323,8 @@ impl Model {
         max_tokens: u32,
     ) -> Self {
         Self {
-            id: "k3".into(),
-            name: "Kimi K3 (coding plan)".into(),
+            id: "k3.1-pro".into(),
+            name: "Kimi K3.1 Pro (coding plan)".into(),
             api: "anthropic-messages".into(),
             provider: "kimi-coding".into(),
             base_url: base_url.into(),
@@ -346,6 +346,26 @@ impl Model {
             supports_images: true,
             context_window: 200_000,
             max_tokens: 16_384,
+        }
+    }
+
+    pub fn anthropic_claude_opus_5_6() -> Self {
+        Self {
+            id: "claude-opus-5-6".into(),
+            name: "Claude Opus 5.6".into(),
+            context_window: 1_000_000,
+            max_tokens: 128_000,
+            ..Self::anthropic_claude_opus_5()
+        }
+    }
+
+    pub fn anthropic_claude_sonnet_5_6() -> Self {
+        Self {
+            id: "claude-sonnet-5-6".into(),
+            name: "Claude Sonnet 5.6".into(),
+            context_window: 1_000_000,
+            max_tokens: 128_000,
+            ..Self::anthropic_claude_sonnet_5()
         }
     }
 
@@ -887,7 +907,7 @@ mod tests {
                 kimi_coding.max_tokens,
             ),
             (
-                "k3",
+                "k3.1-pro",
                 "kimi-coding",
                 "anthropic-messages",
                 "https://example.com/coding",
