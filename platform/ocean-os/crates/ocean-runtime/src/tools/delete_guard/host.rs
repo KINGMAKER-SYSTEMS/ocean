@@ -27,6 +27,8 @@ use crate::types::AgentToolResult;
 
 const BASH_ENV_FILE: &str = "bash-env";
 const LOCK_FILE: &str = "lock";
+/// A link beside the guard folders to the one in use.
+const FIXED_NAME: &str = "bin";
 /// The longest a bash call waits for the self-test.
 const WAIT_LIMIT: Duration = Duration::from_secs(30);
 /// The longest a self-test may take. macOS scans a program file before its
@@ -208,7 +210,8 @@ impl DeleteGuard {
         }
         .map_err(|reason| paused(&reason))?;
         let call = uuid::Uuid::new_v4().to_string();
-        lock(&self.record).open_calls.insert(call.clone(), vec![]);
+        let open = OpenCall::default();
+        lock(&self.record).open_calls.insert(call.clone(), open);
         let working_folder = match folder {
             Some(folder) => Some(absolute(folder)),
             None => std::env::current_dir().ok(),
@@ -233,7 +236,7 @@ impl DeleteGuard {
         };
         let intact = folder.as_ref().is_some_and(|f| f.is_intact(self));
         if let (true, Phase::Active, Some(folder)) = (intact, &*lock(&self.phase), &*folder) {
-            return Ok(folder.path.clone());
+            return Ok(folder.public.clone());
         }
         let fresh = last_failure.as_ref().is_some_and(|f| f.rebuild);
         if last_failure.is_none() && !intact {
@@ -248,7 +251,7 @@ impl DeleteGuard {
                 .as_ref()
                 .ok_or_else(|| Failure::new("its folder is missing"))?;
             lock(&self.record).guard = folder.name();
-            let path = folder.path.clone();
+            let path = folder.public.clone();
             self.self_test(&path).await?;
             Ok(path)
         }
@@ -307,7 +310,7 @@ impl DeleteGuard {
         command.env(program::VAR_SELF_TEST, "1");
         let limit = SELF_TEST_LIMIT.as_millis() as u64;
         let output = BashTool::for_cwd(folder.to_path_buf())
-            .run_captured(command, limit, limit)
+            .run_captured(command, None, limit, limit)
             .await
             .map_err(|error| Failure {
                 reason: format!("its self-test did not finish ({error})"),
@@ -406,6 +409,7 @@ impl Launch {
             program::VAR_SESSION,
             program::VAR_TOOL_CALL,
             program::VAR_SELF_TEST,
+            program::VAR_BEHIND,
         ] {
             launch.set(name, None);
         }
@@ -427,6 +431,14 @@ impl Launch {
         }
         let path = std::env::var_os("PATH").unwrap_or_else(|| DEFAULT_PATH.into());
         command.env("PATH", self.with_guard_first(path.as_bytes()));
+    }
+
+    /// The call's command now runs, in a process group of its own.
+    pub(in crate::tools) fn started(&self, group: Option<u32>) {
+        let Some(guard) = &self.guard else { return };
+        if let Some(call) = lock(&guard.record).open_calls.get_mut(&self.call) {
+            call.group = group.and_then(|id| id.try_into().ok());
+        }
     }
 
     /// `path` with the guard folder in front.
@@ -460,7 +472,8 @@ impl Launch {
         let refusals = {
             let mut record = lock(&guard.record);
             record.read_new();
-            record.open_calls.remove(&self.call).unwrap_or_default()
+            let call = record.open_calls.remove(&self.call);
+            call.unwrap_or_default().refusals
         };
         if refusals.is_empty() {
             return result;
@@ -521,14 +534,21 @@ fn started_now() -> String {
 
 // --- The record ----------------------------------------------------------
 
+/// A bash call that has not finished.
+#[derive(Default)]
+struct OpenCall {
+    /// The process group of its command.
+    group: Option<i32>,
+    refusals: Vec<String>,
+}
+
 /// Reads back what the guard programs of this daemon wrote.
 struct Record {
     path: PathBuf,
     /// The name of this daemon's guard folder.
     guard: String,
     offset: u64,
-    /// Refusals of the calls that have not finished.
-    open_calls: HashMap<String, Vec<String>>,
+    open_calls: HashMap<String, OpenCall>,
     refusals: u64,
     last_refusal: Option<String>,
 }
@@ -572,9 +592,16 @@ impl Record {
             );
             self.refusals += 1;
             self.last_refusal = Some(line.time);
-            let call = line.call_id.and_then(|call| self.open_calls.get_mut(&call));
-            if let Some(refusals) = call {
-                refusals.push(message(&line.program, &line.reason));
+            let call = match line.call_id {
+                Some(id) => self.open_calls.get_mut(&id),
+                // The command cleaned its environment, as `sudo` does.
+                None => self
+                    .open_calls
+                    .values_mut()
+                    .find(|call| call.group.is_some() && call.group == line.process_group),
+            };
+            if let Some(call) = call {
+                call.refusals.push(message(&line.program, &line.reason));
             }
         }
     }
@@ -625,6 +652,9 @@ impl Print {
 
 struct GuardFolder {
     path: PathBuf,
+    /// The path that commands get. It stays the same when the daemon restarts,
+    /// because build tools save the paths of the programs they find.
+    public: PathBuf,
     /// Held while this daemon runs, so another one does not clean up.
     lock: File,
     programs: Vec<(Program, Print)>,
@@ -640,12 +670,13 @@ impl GuardFolder {
             _ => false,
         };
         same_lock
+            && same_file(&self.public, &self.path)
             && self.path.join(TEST_FOLDER).is_dir()
             && self
                 .programs
                 .iter()
                 .all(|(program, print)| self.print(*program).as_ref() == Some(print))
-            && text_files(guard, &self.path)
+            && text_files(guard, &self.public)
                 .iter()
                 .all(|(name, text)| std::fs::read(self.path.join(name)).is_ok_and(|t| t == *text))
     }
@@ -679,13 +710,21 @@ impl GuardFolder {
         if !lock_path.exists() {
             folder.lock = take_lock(&lock_path)?.ok_or(ErrorKind::WouldBlock)?;
         }
-        for (name, text) in text_files(guard, &folder.path) {
-            let path = folder.path.join(name);
+        folder.write_texts(guard, fresh)?;
+        folder.build_programs(&guard.config.program, fresh)?;
+        // Only now, because a script of an earlier daemon may be using it.
+        folder.public = fixed_path(&guards, &folder.path);
+        folder.write_texts(guard, false)
+    }
+
+    fn write_texts(&self, guard: &DeleteGuard, fresh: bool) -> io::Result<()> {
+        for (name, text) in text_files(guard, &self.public) {
+            let path = self.path.join(name);
             if fresh || !std::fs::read(&path).is_ok_and(|current| current == text) {
                 replace(&path, |new| write_private(new, &text))?;
             }
         }
-        folder.build_programs(&guard.config.program, fresh)
+        Ok(())
     }
 
     /// A folder name no running daemon uses.
@@ -705,6 +744,7 @@ impl GuardFolder {
             private_folder(&path)?;
             if let Some(lock) = take_lock(&path.join(LOCK_FILE))? {
                 return Ok(Self {
+                    public: path.clone(),
                     path,
                     lock,
                     programs: Vec::new(),
@@ -735,7 +775,7 @@ impl GuardFolder {
         }
         let has_rsync = [std::env::var_os("PATH"), Some(EXTRA_PATH.into())]
             .into_iter()
-            .any(|path| find_real(OsStr::new("rsync"), path).is_some());
+            .any(|path| find_real(OsStr::new("rsync"), path, |_| false).is_some());
         let first = self.path.join(Program::ALL[0].name());
         let mut programs = Vec::new();
         for program in Program::ALL {
@@ -842,6 +882,26 @@ fn take_lock(path: &Path) -> io::Result<Option<File>> {
     match io::Error::last_os_error() {
         error if error.kind() == ErrorKind::WouldBlock => Ok(None),
         error => Err(error),
+    }
+}
+
+/// Let the fixed name lead to this daemon's folder `own`, and return the path
+/// to use. Another running daemon with the same state folder keeps the name.
+fn fixed_path(guards: &Path, own: &Path) -> PathBuf {
+    let fixed = guards.join(FIXED_NAME);
+    if same_file(&fixed, own) {
+        return fixed;
+    }
+    if let Ok(None) = take_lock(&fixed.join(LOCK_FILE)) {
+        return own.to_path_buf();
+    }
+    let name = own.file_name().unwrap_or_default();
+    match replace(&fixed, |new| std::os::unix::fs::symlink(name, new)) {
+        Ok(()) => fixed,
+        Err(error) => {
+            tracing::warn!(%error, "delete guard folder has no fixed name");
+            own.to_path_buf()
+        }
     }
 }
 

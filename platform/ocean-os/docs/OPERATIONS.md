@@ -339,7 +339,8 @@ So a folder that was unpacked or copied with older dates, for example with
   variants running `rm`, `unlink` or `mv`. A kept folder needs a filter that
   picks out what to delete, such as a name, an age or a size, before every
   action that deletes. A test after `!` and `-prune` only leave something out,
-  so they are no filter. For old files, use `-mtime +30`, not `! -mtime -30`.
+  so they are no filter. An age is a filter in both forms, so
+  `! -newermt 2026-11-01` counts.
 - `rsync` is checked with a `--delete` option or `--remove-source-files`, as a
   `find` without a filter. Remote paths are not checked.
 
@@ -350,7 +351,10 @@ ocean: refused: this rm would delete /home/me/.config/gh, which Ocean protects. 
 ```
 
 The refused program exits with 1. The bash result starts with the refusals and
-is a tool error, even when the last command of the call succeeded.
+is a tool error, even when the last command of the call succeeded. A command
+that clears its environment and also runs in a process group of its own, as
+`sudo` can do, is refused as well, but only the program's error output, the
+record, `/health` and the daemon log show it.
 
 There is no approval that an agent can ask for. To delete a protected item, run
 the command in your own terminal: the guard applies only to commands that Ocean
@@ -393,10 +397,11 @@ curl -s http://127.0.0.1:4780/health | jq .delete_guard
 Every refusal, and every file allowed as the one of its call, is a line in
 `delete-guard.jsonl` in Ocean's state folder, `$XDG_STATE_HOME/ocean` or
 `~/.local/state/ocean`. A line has the time, the result, the program, up to 20
-paths, the reason, the working folder, and the session and tool call ids. It
-never has the command text. The daemon also logs refusals as warnings. It
-creates the file when it starts. When `sudo` runs a guard program as root, the
-program only adds lines to that file and creates nothing in the state folder.
+paths, the reason, the working folder, the process group, and the session and
+tool call ids. It never has the command text. The daemon also logs refusals as
+warnings. It creates the file when it starts. When `sudo` runs a guard program
+as root, the program only adds lines to that file and creates nothing in the
+state folder.
 
 #### When it is `broken`
 
@@ -428,9 +433,18 @@ the system checks the new program files.
   of the guard program.
 - After `rm ... &`, `kill $!` stops the shell that waits for `rm`, not `rm`
   itself. The same is true for `unlink` and `mv`.
-- The daemon keeps its own guard folder and the one before it. A background
-  script that is still running after the daemon has restarted twice gets
-  `No such file or directory` for these commands. Start the script again.
+- `command -v rm` prints `rm` instead of a path, so `[ -x "$(command -v rm)" ]`
+  fails. Use `type -P rm` to get a path. The same is true for `unlink` and `mv`.
+- When one of these three fails, `$BASH_COMMAND` in an ERR trap is `return $?`.
+- A wrapper of yours that runs the next `rm` on the search path works. The guard
+  checks the command, runs the wrapper, checks what the wrapper runs, and then
+  skips the wrapper. A wrapper for `find` or `rsync` can run up to eight times
+  first.
+- Tools such as CMake and Autoconf save the paths of the programs they find. In
+  an Ocean shell that is a path in `delete-guard/bin` in Ocean's state folder,
+  which stays the same when the daemon restarts or is updated. The guard then
+  also checks these commands when you run the build in your own terminal. To
+  save the system's paths, configure the build outside Ocean.
 
 #### What it does not do
 

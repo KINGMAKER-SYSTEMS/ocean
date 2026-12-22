@@ -43,9 +43,9 @@ Distribution artifacts for shipping prebuilt Ocean binaries to teammates.
   leave `starting`, `broken` is a failed update, and a missing field passes.
   Keep it out of the "already current" check, where a broken guard would cause
   repeated restarts. For the same reason scheduled package updates skip a
-  revision that `wait_guard` rejected, recorded in `update-guard-rejected`
-  beside the update lock. Release staging changes are handed
-  off in `patches/1010-release-stage-helper.patch`.
+  revision for a day after `wait_guard` rejected it, recorded in
+  `update-guard-rejected` beside the update lock. Release staging changes are
+  handed off in `patches/1010-release-stage-helper.patch`.
 - The release workflow must consume the exact `rust-toolchain.toml` pin, build
   with the lockfile, and fail closed unless both the runner and built binaries
   are macOS arm64.

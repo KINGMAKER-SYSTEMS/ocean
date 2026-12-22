@@ -36,6 +36,8 @@ pub(super) const VAR_TOOL_CALL: &str = "OCEAN_GUARD_TOOL_CALL";
 pub(super) const VAR_HOME: &str = "OCEAN_GUARD_HOME";
 pub(super) const VAR_CONFIG: &str = "OCEAN_GUARD_CONFIG";
 pub(super) const VAR_SELF_TEST: &str = "OCEAN_GUARD_SELF_TEST";
+/// The files of the programs that this command has already gone through.
+pub(super) const VAR_BEHIND: &str = "OCEAN_GUARD_BEHIND";
 
 /// Most paths kept in one record line.
 const MAX_PATHS: usize = 20;
@@ -60,6 +62,8 @@ pub(super) struct RecordLine {
     pub session_id: Option<String>,
     pub tool_call_id: Option<String>,
     pub call_id: Option<String>,
+    /// Finds the call of a command that cleaned its environment.
+    pub process_group: Option<i32>,
     pub revision: String,
     /// The guard folder's name, which tells two running daemons apart.
     pub guard: String,
@@ -116,8 +120,8 @@ pub fn run_if_guard() {
     if let Some(program) = first.as_deref().and_then(program_at) {
         std::process::exit(run(program));
     }
-    // `exec -a name rm` and `exec -l rm` pass another name.
-    let own = std::env::current_exe().unwrap_or_default();
+    // `exec -a name rm`, `exec -l rm` and a link to it pass another name.
+    let own = own_program();
     let Some(folder) = own.parent().filter(|folder| folder.join(MARKER).exists()) else {
         return;
     };
@@ -129,6 +133,13 @@ pub fn run_if_guard() {
     }
     say("ocean: a delete guard program was started under another name, so it did nothing");
     std::process::exit(126);
+}
+
+/// The file of this process. macOS names it as it was started, and that can be
+/// a link outside the guard folder.
+fn own_program() -> PathBuf {
+    let own = std::env::current_exe().unwrap_or_default();
+    std::fs::canonicalize(&own).unwrap_or(own)
 }
 
 /// The guard program that a path names.
@@ -185,10 +196,10 @@ struct Guard {
 
 impl Guard {
     fn from_process() -> Self {
-        let folder = std::env::current_exe()
-            .ok()
-            .and_then(|program| Some(program.parent()?.to_path_buf()))
-            .filter(|folder| folder.join(MARKER).exists());
+        let folder = own_program()
+            .parent()
+            .filter(|folder| folder.join(MARKER).exists())
+            .map(Path::to_path_buf);
         let settings = folder
             .as_deref()
             .and_then(|folder| std::fs::read(folder.join(SETTINGS)).ok())
@@ -316,6 +327,8 @@ impl Guard {
             session_id: std::env::var(VAR_SESSION).ok(),
             tool_call_id: std::env::var(VAR_TOOL_CALL).ok(),
             call_id: self.call.as_ref().map(|call| call.id.clone()),
+            // SAFETY: this only reads the id of the process group.
+            process_group: Some(unsafe { libc::getpgrp() }),
             revision: self.settings.revision.clone(),
             guard: guard.map_or_else(String::new, |name| name.to_string_lossy().into_owned()),
         };
@@ -388,44 +401,63 @@ fn call_from_env() -> Option<Call> {
 /// Replace this process with the real program.
 fn run_real(program: Program, args: &[OsString]) -> i32 {
     let name = program.name();
-    let Some(real) = find_real(OsStr::new(name), std::env::var_os("PATH")) else {
+    let mut behind = std::env::var(VAR_BEHIND).unwrap_or_default();
+    // Only a wrapper starts `rm` below `rm`. A real `find` or `rsync` can do
+    // that too, but not many times over.
+    let rounds = match program {
+        Program::Rm | Program::Unlink | Program::Mv => 1,
+        Program::Find | Program::Rsync => 8,
+    };
+    let passed = |file: &str| behind.split(' ').filter(|other| *other == file).count() >= rounds;
+    let path = std::env::var_os("PATH");
+    let Some(real) = find_real(OsStr::new(name), path, passed) else {
         say(&format!("ocean: {name}: command not found"));
         return 127;
     };
+    behind.push(' ');
+    behind.push_str(&file_id(&real).unwrap_or_default());
     // Some systems ship one program that acts by its name, so pass the plain
     // name rather than the path.
     let error = std::process::Command::new(real)
         .arg0(name)
         .args(args)
+        .env(VAR_BEHIND, behind.trim_start())
         .exec();
     say(&format!("ocean: {name}: {error}"));
     126
 }
 
+/// What tells a file from any other, whatever name it is started by.
+fn file_id(file: &Path) -> Option<String> {
+    let meta = std::fs::metadata(file).ok()?;
+    Some(format!("{}:{}", meta.dev(), meta.ino()))
+}
+
 /// The next program called `name` on `PATH`, then in `/bin` and `/usr/bin`.
 /// Every guard folder is skipped, so two guards never call each other.
-pub(super) fn find_real(name: &OsStr, path: Option<OsString>) -> Option<PathBuf> {
-    let own = std::env::current_exe()
-        .ok()
-        .and_then(|program| std::fs::metadata(program).ok())
-        .map(|meta| (meta.dev(), meta.ino()));
+/// `passed` says which files to skip on `PATH`: a wrapper that itself runs the
+/// next `rm` finds the guard, which must not start the wrapper again.
+pub(super) fn find_real(
+    name: &OsStr,
+    path: Option<OsString>,
+    passed: impl Fn(&str) -> bool,
+) -> Option<PathBuf> {
+    let own = file_id(&own_program());
+    let usable = |folder: &Path| {
+        let file = folder.join(name);
+        let runs = std::fs::metadata(&file)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0);
+        (runs && !folder.join(MARKER).exists() && file_id(&file) != own).then_some(file)
+    };
     let path = path.map(OsString::into_vec).unwrap_or_default();
-    let mut candidates = path
-        .split(|byte| *byte == b':')
-        .map(|folder| match folder {
-            b"" => Path::new("."),
-            folder => Path::new(OsStr::from_bytes(folder)),
+    path.split(|byte| *byte == b':')
+        .filter_map(|folder| match folder {
+            b"" => usable(Path::new(".")),
+            folder => usable(Path::new(OsStr::from_bytes(folder))),
         })
-        .chain([Path::new("/bin"), Path::new("/usr/bin")])
-        .filter(|folder| !folder.join(MARKER).exists())
-        .map(|folder| folder.join(name));
-    candidates.find(|candidate| {
-        std::fs::metadata(candidate).is_ok_and(|meta| {
-            meta.is_file()
-                && meta.permissions().mode() & 0o111 != 0
-                && Some((meta.dev(), meta.ino())) != own
-        })
-    })
+        .find(|file| !file_id(file).is_some_and(|id| passed(&id)))
+        .or_else(|| usable(Path::new("/bin")))
+        .or_else(|| usable(Path::new("/usr/bin")))
 }
 
 #[cfg(test)]

@@ -193,10 +193,14 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
     guard"; change both together.
   - `delete_guard/program.rs` runs inside a command. It must refuse when it is
     unsure, and must never store command text. As root in another user's guard
-    folder, which `sudo` causes, it must not create a file there.
+    folder, which `sudo` causes, it must not create a file there. Links to it
+    must work like the program, so find the guard folder through `own_program`.
+    It must not start the same wrapper again and again.
   - `delete_guard/host.rs` owns the guard folder, the environment of each call,
     the record and the self-test. When the guard does not work, bash refuses
-    every command. Each new way to start a shell must apply `Launch`. The
+    every command. Each new way to start a shell must apply `Launch`. Commands
+    get the folder's fixed path, `delete-guard/bin`, because build tools save
+    it; only a second daemon with the same state folder uses its own. The
     generated shell file should change scripts as little as possible: it keeps
     existing functions, passes a failure on to the caller's ERR trap, stays out
     of `bash -x` traces, and leaves `find` and `rsync` to the search path.

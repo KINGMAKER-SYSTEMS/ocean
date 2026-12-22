@@ -338,9 +338,11 @@ if [[ "$PREVIOUS" == "$TARGET" ]]; then
   exit 0
 fi
 
-# Each try stops the daemon twice, so scheduled runs wait for a newer version.
+# Each try stops the daemon twice, so scheduled runs wait for a newer version or
+# a day. A full disk or a busy computer can stop a good guard for a while.
 GUARD_REJECTED="$state_dir/update-guard-rejected"
-if "$AUTO" && [[ -r "$GUARD_REJECTED" && "$(<"$GUARD_REJECTED")" == "$TARGET" ]]; then
+if "$AUTO" && [[ -n "$(find "$GUARD_REJECTED" -mtime -1 2>/dev/null)" &&
+     "$(<"$GUARD_REJECTED")" == "$TARGET" ]]; then
   echo "daemon stays on $OLD_VERSION; the delete guard of $NEW_VERSION did not work"
   exit 0
 fi

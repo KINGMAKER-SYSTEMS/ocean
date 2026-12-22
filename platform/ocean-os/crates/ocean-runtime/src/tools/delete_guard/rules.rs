@@ -1124,13 +1124,15 @@ impl FindArgs {
         self.filtered = true;
         let mut group = FindGroup::default();
         let mut outer = Vec::new();
-        // A test after `!` only leaves something out, so it is no filter.
+        // A test after `!` only leaves something out, so it is no filter. An
+        // age picks out files on either side of a date.
         let mut negated = false;
         let mut index = 0;
         while let Some(test) = tests.get(index) {
             index += 1;
             let test = test.to_string_lossy();
             let mut filter = false;
+            let mut age = false;
             match &*test {
                 "!" | "-not" => {
                     negated = true;
@@ -1192,14 +1194,13 @@ impl FindArgs {
                     });
                     index += 1;
                 }
-                "-empty" | "-size" | "-used" | "-mtime" | "-atime" | "-ctime" | "-mmin"
-                | "-amin" | "-cmin" | "-Btime" | "-Bmin" | "-anewer" | "-cnewer" | "-Bnewer" => {
-                    filter = true;
-                }
-                other if other.starts_with("-newer") => filter = true,
+                "-empty" | "-size" | "-used" => filter = true,
+                "-mtime" | "-atime" | "-ctime" | "-mmin" | "-amin" | "-cmin" | "-Btime"
+                | "-Bmin" | "-anewer" | "-cnewer" | "-Bnewer" => age = true,
+                other if other.starts_with("-newer") => age = true,
                 _ => {}
             }
-            group.filtered |= filter && !negated;
+            group.filtered |= age || (filter && !negated);
             negated = false;
         }
     }
@@ -1277,6 +1278,88 @@ const RSYNC_VALUES: [&str; 63] = [
     "zt",
 ];
 
+/// rsync options without a value. `--no-` in front of a name has none either.
+const RSYNC_FLAGS: [&str; 78] = [
+    "8-bit-output",
+    "acls",
+    "append",
+    "append-verify",
+    "archive",
+    "atimes",
+    "backup",
+    "blocking-io",
+    "cache",
+    "checksum",
+    "compress",
+    "copy-devices",
+    "copy-dirlinks",
+    "copy-links",
+    "copy-unsafe-links",
+    "crtimes",
+    "cvs-exclude",
+    "delay-updates",
+    "devices",
+    "dirs",
+    "executability",
+    "existing",
+    "extended-attributes",
+    "fake-super",
+    "force",
+    "from0",
+    "fsync",
+    "fuzzy",
+    "group",
+    "hard-links",
+    "human-readable",
+    "ignore-errors",
+    "ignore-existing",
+    "ignore-missing-args",
+    "ignore-non-existing",
+    "ignore-times",
+    "inc-recursive",
+    "inplace",
+    "ipv4",
+    "ipv6",
+    "itemize-changes",
+    "keep-dirlinks",
+    "links",
+    "mkpath",
+    "munge-links",
+    "new-compress",
+    "numeric-ids",
+    "old-args",
+    "old-compress",
+    "old-dirs",
+    "omit-dir-times",
+    "omit-link-times",
+    "one-file-system",
+    "open-noatime",
+    "owner",
+    "partial",
+    "perms",
+    "preallocate",
+    "progress",
+    "protect-args",
+    "prune-empty-dirs",
+    "quiet",
+    "recursive",
+    "relative",
+    "safe-links",
+    "secluded-args",
+    "size-only",
+    "sparse",
+    "specials",
+    "stats",
+    "super",
+    "times",
+    "trust-sender",
+    "update",
+    "verbose",
+    "whole-file",
+    "write-devices",
+    "xattrs",
+];
+
 #[derive(Default)]
 struct RsyncArgs {
     operands: Vec<OsString>,
@@ -1310,6 +1393,7 @@ impl RsyncArgs {
                     name if RSYNC_VALUES.contains(&name) => {
                         rest.next();
                     }
+                    name if name.starts_with("no-") || RSYNC_FLAGS.contains(&name) => {}
                     name => after_unknown = !name.contains('='),
                 }
             } else if bytes.len() > 1 && bytes[0] == b'-' {

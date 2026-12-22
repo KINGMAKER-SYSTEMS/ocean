@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 PACKAGE = Path(__file__).resolve().parents[1] / "packaging/npm"
@@ -203,7 +204,7 @@ class PackageUpdater(unittest.TestCase):
             command = mocks / name
             command.write_text(f"#!{sys.executable}\n" + MOCK)
             command.chmod(0o755)
-        for name in ("awk", "bash", "cmp", "dirname", "grep", "id", "install", "ln",
+        for name in ("awk", "bash", "cmp", "dirname", "find", "grep", "id", "install", "ln",
                      "mkdir", "mktemp", "ps", "python3", "rm", "rmdir", "sleep", "sort"):
             (mocks / name).symlink_to(shutil.which(name))
         timeout = mocks / "timeout"
@@ -448,6 +449,19 @@ class PackageUpdater(unittest.TestCase):
         result = self.update("--auto", latest="0.2.4", guard=["active"])
         self.assertEqual(result.returncode, 0)
         self.assertEqual(self.running.read_text(), newer)
+
+    def test_scheduled_runs_try_a_rejected_revision_again_after_a_day(self):
+        self.supervise()
+        # A busy computer can make a good guard look like a broken one.
+        self.assertEqual(self.update("--auto", manager="launchd", guard=["starting"]).returncode, 1)
+        mark = self.home / ".local/state/ocean/update-guard-rejected"
+        for hours, running in ((23, OLD), (25, NEW)):
+            with self.subTest(hours=hours):
+                made = time.time() - hours * 3600
+                os.utime(mark, (made, made))
+                result = self.update("--auto", guard=["active"])
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(self.running.read_text(), running)
 
     def test_starting_delete_guard_is_waited_for(self):
         current = self.supervise()
