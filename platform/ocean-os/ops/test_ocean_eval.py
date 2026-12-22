@@ -503,5 +503,79 @@ class ComputerUseScoreTest(unittest.TestCase):
         self.assertTrue(text.startswith("id  result  steps  seconds  class\npassed 0/0  success_rate 0.0%  avg_steps 0.00\n"))
 
 
+class ComputerUseCliTest(unittest.TestCase):
+    def invoke(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = runner.main(["computer-use", *argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_stub_prints_table_and_exits_zero(self):
+        code, out, _err = self.invoke("--agent", "stub")
+        self.assertEqual(code, 0)
+        self.assertEqual(out.splitlines()[0].split(), ["id", "result", "steps", "seconds", "class"])
+        self.assertIn("success_rate", out)
+        self.assertIn("avg_steps", out)
+        for name in runner.FAILURE_CLASSES:
+            self.assertIn(f"\n{name}: ", out)
+        self.assertRegex(out, r"file-create-hello\s+pass")
+
+    def test_stub_only_and_out_directory(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            target = Path(scratch) / "result"
+            code, out, _err = self.invoke("--only", "file-rename", "browse-two-hops", "--out", str(target))
+            self.assertEqual(code, 0)
+            self.assertEqual((target / "table.txt").read_text(), out)
+            summary = runner.read_json(target / "summary.json")
+            self.assertEqual((summary["total"], summary["passed"]), (2, 1))
+            self.assertEqual(
+                sorted(path.name for path in (target / "tasks").iterdir()),
+                ["browse-two-hops.json", "file-rename.json"],
+            )
+            self.assertTrue(runner.read_json(target / "tasks" / "file-rename.json")["passed"])
+
+    def test_unknown_only_id_is_rejected(self):
+        code, out, err = self.invoke("--only", "no-such-task")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("unknown task ID", err)
+
+    def test_daemon_requires_daemon_path(self):
+        code, out, err = self.invoke("--agent", "daemon", "--model", "m")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("--agent daemon requires --daemon", err)
+
+    def test_daemon_requires_model(self):
+        code, _out, err = self.invoke("--agent", "daemon", "--daemon", sys.executable)
+        self.assertEqual(code, 2)
+        self.assertIn("requires --model", err)
+
+    def test_daemon_rejects_bad_endpoint(self):
+        code, _out, err = self.invoke(
+            "--agent", "daemon", "--daemon", sys.executable, "--model", "m", "--endpoint", "file:///x",
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("--endpoint", err)
+
+    def test_parse_trace_and_page_state(self):
+        events = [
+            {"type": "tool_call_started", "call": {"id": "a", "name": "browser_click", "args_json": {"x": 1}}},
+            {"type": "tool_call_finished", "call_id": "a", "result": {"ok": False, "output": "element not found"}},
+            {"type": "tool_call_started", "call": {"id": "b", "name": "browser_click", "args_json": {"x": 1}}},
+            {"type": "tool_call_started", "call": {"id": "c", "name": "browser_eval_js", "args_json": {}}},
+            {"type": "tool_call_finished", "call_id": "c", "result": {
+                "ok": True, "output": 'result: {"url": "file:///p/about.html", "text": "About"}'}},
+        ]
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch) / "trace.jsonl"
+            path.write_text("".join(json.dumps(event) + "\n" for event in events))
+            trace = runner.parse_trace(path)
+        self.assertEqual((trace["steps"], trace["repeated_action_count"]), (3, 2))
+        self.assertEqual(trace["last_tool_error"], "element not found")
+        self.assertEqual(
+            runner.parse_page_state(trace["finished"]), {"url": "file:///p/about.html", "text": "About"},
+        )
+        self.assertIsNone(runner.parse_page_state([]))
+
+
 if __name__ == "__main__":
     unittest.main()
