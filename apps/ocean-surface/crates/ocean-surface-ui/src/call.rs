@@ -26,9 +26,15 @@
 //! are `call_started`, `call_transcript_segment`, `call_summary_updated`,
 //! `call_task_detected`, `call_wake_triggered`, `call_agent_spoke`, `call_ended`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use futures_util::future::abortable;
 use futures_util::StreamExt;
 use gloo_net::eventsource::futures::EventSource;
 use leptos::prelude::*;
+#[cfg(target_arch = "wasm32")]
+use send_wrapper::SendWrapper;
 use serde::Deserialize;
 use wasm_bindgen_futures::spawn_local;
 
@@ -441,13 +447,83 @@ const CALL_EVENT_NAMES: [&str; 7] = [
     "call_ended",
 ];
 
+#[cfg(target_arch = "wasm32")]
+type CallEventSourceSlot = Arc<Mutex<Option<SendWrapper<EventSource>>>>;
+
+#[cfg(target_arch = "wasm32")]
+fn replace_call_event_source(slot: &CallEventSourceSlot, next: EventSource) {
+    let previous = slot
+        .lock()
+        .expect("call event source slot poisoned")
+        .replace(SendWrapper::new(next));
+    if let Some(previous) = previous {
+        previous.take().close();
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn close_call_event_source(slot: &CallEventSourceSlot) {
+    let previous = slot
+        .lock()
+        .expect("call event source slot poisoned")
+        .take();
+    if let Some(previous) = previous {
+        previous.take().close();
+    }
+}
+
+struct CallStreamCancellation {
+    stopped: Arc<AtomicBool>,
+    abort: Arc<Mutex<Option<futures_util::future::AbortHandle>>>,
+}
+
+impl CallStreamCancellation {
+    fn new() -> Self {
+        Self {
+            stopped: Arc::new(AtomicBool::new(false)),
+            abort: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn set_abort(&self, handle: futures_util::future::AbortHandle) {
+        if self.stopped.load(Ordering::SeqCst) {
+            handle.abort();
+            return;
+        }
+        *self.abort.lock().expect("call abort slot poisoned") = Some(handle);
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.abort.lock().expect("call abort slot poisoned").take() {
+            handle.abort();
+        }
+    }
+}
+
 /// Open and hold the `/v1/events` subscription for the seven call frames,
 /// reconnecting on drop. Mirrors `Daemon::connect_permission_stream`: same URL,
-/// same per-name subscription, same 1–2s backoff. Self-contained — reads only
-/// `daemon.url` and pushes into `state`.
+/// same per-name subscription, same 1–2s backoff. Registers an `on_cleanup`
+/// hook that aborts the async task and synchronously closes the `EventSource`
+/// so remounting `<CallPanel>` never leaks HTTP/1.1 connections.
 fn spawn_call_stream(url: RwSignal<String>, state: CallState) {
-    spawn_local(async move {
+    let cancel = Arc::new(CallStreamCancellation::new());
+    #[cfg(target_arch = "wasm32")]
+    let event_source_slot: CallEventSourceSlot = Arc::new(Mutex::new(None));
+
+    let cancel_for_loop = Arc::clone(&cancel);
+    #[cfg(target_arch = "wasm32")]
+    let slot_for_loop = Arc::clone(&event_source_slot);
+
+    let (fut, abort_handle) = abortable(async move {
         loop {
+            if cancel_for_loop.is_stopped() {
+                break;
+            }
             let base = url.get_untracked();
             let events_url = format!("{}/v1/events", base.trim_end_matches('/'));
             let mut es = match EventSource::new(&events_url) {
@@ -457,6 +533,8 @@ fn spawn_call_stream(url: RwSignal<String>, state: CallState) {
                     continue;
                 }
             };
+            #[cfg(target_arch = "wasm32")]
+            replace_call_event_source(&slot_for_loop, es.clone());
 
             let mut subs = Vec::new();
             let mut sub_err = false;
@@ -470,12 +548,17 @@ fn spawn_call_stream(url: RwSignal<String>, state: CallState) {
                 }
             }
             if sub_err {
+                #[cfg(target_arch = "wasm32")]
+                close_call_event_source(&slot_for_loop);
                 gloo_timers::future::TimeoutFuture::new(2_000).await;
                 continue;
             }
 
             let mut stream = futures_util::stream::select_all(subs);
             while let Some(msg) = stream.next().await {
+                if cancel_for_loop.is_stopped() {
+                    break;
+                }
                 let Ok((_event_name, msg)) = msg else {
                     continue;
                 };
@@ -488,9 +571,24 @@ fn spawn_call_stream(url: RwSignal<String>, state: CallState) {
                 }
             }
 
+            #[cfg(target_arch = "wasm32")]
+            close_call_event_source(&slot_for_loop);
+            if cancel_for_loop.is_stopped() {
+                break;
+            }
             // Stream ended (proxy/daemon dropped it): pause, then reconnect.
             gloo_timers::future::TimeoutFuture::new(1_000).await;
         }
+    });
+    cancel.set_abort(abort_handle);
+    spawn_local(async move {
+        let _ = fut.await;
+    });
+
+    on_cleanup(move || {
+        cancel.stop();
+        #[cfg(target_arch = "wasm32")]
+        close_call_event_source(&event_source_slot);
     });
 }
 
@@ -1254,5 +1352,24 @@ mod tests {
             "new call → connecting",
         );
         assert_eq!(state.summary_rev.get_untracked(), 0, "summary rev reset");
+    }
+
+    #[test]
+    fn call_stream_cancellation_aborts_pending_future_and_marks_stopped() {
+        let cancel = CallStreamCancellation::new();
+        assert!(!cancel.is_stopped());
+
+        let (fut, handle) = abortable(async { 42u32 });
+        cancel.set_abort(handle);
+        cancel.stop();
+
+        assert!(cancel.is_stopped());
+        let waker = futures_util::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut pinned = Box::pin(fut);
+        assert!(matches!(
+            std::future::Future::poll(pinned.as_mut(), &mut cx),
+            std::task::Poll::Ready(Err(futures_util::future::Aborted))
+        ));
     }
 }
