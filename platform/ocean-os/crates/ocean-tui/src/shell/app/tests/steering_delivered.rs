@@ -75,14 +75,22 @@ async fn steering_delivered_event_marks_bound_session_steer_and_settles_on_turn_
     ));
     assert_eq!(
         app.chat.steer_pending_flags_for_test(),
-        vec![("st-1".into(), true), ("st-2".into(), true)]
+        vec![
+            ("st-1".into(), true),
+            ("st-2".into(), true),
+            ("st-unknown".into(), false)
+        ]
     );
 
     // Matching steer id flips only that line.
     app.dispatch(steer_delivered_event(bound, active_turn, "st-1", "first"));
     assert_eq!(
         app.chat.steer_pending_flags_for_test(),
-        vec![("st-1".into(), false), ("st-2".into(), true)]
+        vec![
+            ("st-1".into(), false),
+            ("st-2".into(), true),
+            ("st-unknown".into(), false)
+        ]
     );
 
     // Late TurnFinished from an unrelated turn must NOT settle our pending steer.
@@ -93,7 +101,11 @@ async fn steering_delivered_event_marks_bound_session_steer_and_settles_on_turn_
     assert!(app.chat.is_busy());
     assert_eq!(
         app.chat.steer_pending_flags_for_test(),
-        vec![("st-1".into(), false), ("st-2".into(), true)]
+        vec![
+            ("st-1".into(), false),
+            ("st-2".into(), true),
+            ("st-unknown".into(), false)
+        ]
     );
 
     // Authoritative TurnFinished for the active turn settles remaining pending steers.
@@ -101,7 +113,11 @@ async fn steering_delivered_event_marks_bound_session_steer_and_settles_on_turn_
     assert!(!app.chat.is_busy());
     assert_eq!(
         app.chat.steer_pending_flags_for_test(),
-        vec![("st-1".into(), false), ("st-2".into(), false)]
+        vec![
+            ("st-1".into(), false),
+            ("st-2".into(), false),
+            ("st-unknown".into(), false)
+        ]
     );
 }
 
@@ -172,10 +188,15 @@ async fn steering_delivered_early_delivery_and_late_acceptance_follow_session_an
         text: "fresh".into(),
         result: Ok("st-cross".into()),
     });
-    assert_eq!(
-        app.chat.steer_pending_flags_for_test().last(),
-        Some(&("st-cross".into(), true))
-    );
+    // The stale event already added its delivered row; our own response
+    // reconciles with it instead of adding a duplicate.
+    let cross: Vec<_> = app
+        .chat
+        .steer_pending_flags_for_test()
+        .into_iter()
+        .filter(|(id, _)| id == "st-cross")
+        .collect();
+    assert_eq!(cross, vec![("st-cross".to_string(), false)]);
 }
 
 #[tokio::test]
