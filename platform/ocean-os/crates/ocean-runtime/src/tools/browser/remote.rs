@@ -28,6 +28,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+mod devices;
+pub use devices::{BoxKind, DeviceReply};
+
 /// Starting a lease boots a container, so it gets longer than the other calls.
 const LEASE_TIMEOUT: Duration = Duration::from_secs(20);
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -95,6 +98,8 @@ pub struct BrowserLease {
 /// it; `Debug` prints no link at all.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct BrowserBox {
+    /// A session's desktop computer or its phone.
+    pub kind: BoxKind,
     pub session_id: String,
     pub vnc_view_url: String,
     pub expires_at: String,
@@ -126,6 +131,7 @@ impl std::fmt::Debug for BrowserLease {
 impl std::fmt::Debug for BrowserBox {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BrowserBox")
+            .field("kind", &self.kind)
             .field("session_id", &self.session_id)
             .field("expires_at", &self.expires_at)
             .field("operator_control", &self.operator_control)
@@ -190,6 +196,8 @@ pub struct RemoteBrowserPool {
     cfg: RemoteBrowserConfig,
     leases: Mutex<HashMap<String, LeaseState>>,
     clock: PoolClock,
+    /// Phones and desktop-tool use (see the `devices` module).
+    devices: devices::DeviceState,
 }
 
 fn unavailable(reason: impl std::fmt::Display) -> String {
@@ -207,6 +215,7 @@ impl RemoteBrowserPool {
             cfg,
             leases: Mutex::new(HashMap::new()),
             clock: Arc::new(chrono::Utc::now),
+            devices: devices::DeviceState::default(),
         }
     }
 
@@ -224,13 +233,21 @@ impl RemoteBrowserPool {
     /// holds is renewed and reused; one the pool still holds from before a
     /// daemon restart (`409`) is adopted; otherwise a new one is created.
     pub async fn lease(&self, session_id: &str) -> Result<BrowserLease, String> {
+        self.lease_checked(session_id)
+            .await
+            .map_err(|error| unavailable(error.reason))
+    }
+
+    /// [`Self::lease`], keeping the pool's status so a caller can tell "full"
+    /// from "down".
+    async fn lease_checked(&self, session_id: &str) -> Result<BrowserLease, PoolError> {
         if self.has_lease(session_id) {
             match self.renew_call(session_id).await {
                 Ok(lease) => return Ok(self.store(session_id, lease)),
                 Err(error) if error.status == Some(404) => {
                     self.leases().remove(session_id);
                 }
-                Err(error) => return Err(unavailable(error.reason)),
+                Err(error) => return Err(error),
             }
         }
         let mut body = json!({ "session_id": session_id, "headful": true });
@@ -249,8 +266,7 @@ impl RemoteBrowserPool {
             Ok(value) => parse_lease(value),
             Err(error) if error.status == Some(409) => self.renew_call(session_id).await,
             Err(error) => Err(error),
-        }
-        .map_err(|error| unavailable(error.reason))?;
+        }?;
         Ok(self.store(session_id, lease))
     }
 
@@ -299,22 +315,31 @@ impl RemoteBrowserPool {
         true
     }
 
-    /// Give every leased browser back, all at once and within
+    /// Give every leased browser and phone back, all at once and within
     /// [`RELEASE_ALL_TIMEOUT`] in total, so an unreachable pool cannot hold up
     /// daemon shutdown. Every lease is forgotten here either way; the pool
     /// expires any it did not hear about.
     pub async fn release_all(&self) {
         let session_ids = self.session_ids();
-        let releases = session_ids
-            .iter()
-            .map(|session_id| self.release(session_id));
-        if tokio::time::timeout(RELEASE_ALL_TIMEOUT, futures::future::join_all(releases))
+        let phone_ids = self.phone_session_ids();
+        let desktops = futures::future::join_all(
+            session_ids
+                .iter()
+                .map(|session_id| self.release(session_id)),
+        );
+        let phones = futures::future::join_all(
+            phone_ids
+                .iter()
+                .map(|session_id| self.release_phone(session_id)),
+        );
+        if tokio::time::timeout(RELEASE_ALL_TIMEOUT, futures::future::join(desktops, phones))
             .await
             .is_err()
         {
             tracing::warn!("browser pool release timed out; the pool will expire the leases");
             self.leases().clear();
         }
+        self.forget_devices();
     }
 
     /// `GET /health`: the pool's own status document.
@@ -359,6 +384,7 @@ impl RemoteBrowserPool {
             .leases()
             .iter_mut()
             .map(|(session_id, state)| BrowserBox {
+                kind: BoxKind::Desktop,
                 session_id: session_id.clone(),
                 vnc_view_url: state.lease.vnc_view_url.clone(),
                 expires_at: state.lease.expires_at.clone(),
@@ -366,7 +392,8 @@ impl RemoteBrowserPool {
                 operator_control_expires_at: state.takeover_until.map(rfc3339),
             })
             .collect();
-        boxes.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+        boxes.extend(self.phone_boxes(now));
+        boxes.sort_by(|a, b| (&a.session_id, a.kind).cmp(&(&b.session_id, b.kind)));
         boxes
     }
 
@@ -524,14 +551,41 @@ fn pool_code(code: Option<&str>) -> String {
     }
 }
 
+/// True for `host:port` and bare IPv4 text: the pool's isolation report names
+/// the pool host's private addresses, which do not belong in a transcript.
+fn is_address(word: &str) -> bool {
+    let (host, port) = word.rsplit_once(':').unwrap_or((word, ""));
+    let ipv4 = host.split('.').count() == 4
+        && host
+            .split('.')
+            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()));
+    let numbered_port = !port.is_empty() && port.chars().all(|c| c.is_ascii_digit());
+    let named_host = !host.is_empty()
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '[' | ']' | ':'));
+    ipv4 || (numbered_port && named_host)
+}
+
 /// The pool's free-text error message, made safe to show an agent: anything
-/// that looks like a URL is replaced (it could be a capability link or a
-/// private address), whitespace is flattened and the text is cut short.
+/// that looks like a URL or a network address is replaced (it could be a
+/// capability link or a private address), whitespace is flattened and the
+/// text is cut short.
 fn pool_message(message: Option<&str>) -> String {
-    let words: Vec<&str> = message
+    let words: Vec<String> = message
         .unwrap_or_default()
         .split_whitespace()
-        .map(|word| if word.contains("://") { "[url]" } else { word })
+        .map(|word| {
+            let bare = word.trim_end_matches([',', '.', ';', ')']);
+            let tail = &word[bare.len()..];
+            if word.contains("://") {
+                "[url]".to_string()
+            } else if is_address(bare.trim_start_matches('(')) {
+                format!("[address]{tail}")
+            } else {
+                word.to_string()
+            }
+        })
         .collect();
     let text = words.join(" ");
     if text.is_empty() {
@@ -1037,6 +1091,7 @@ mod tests {
             expires_at: "2026-01-01T00:02:00Z".to_string(),
         };
         let listed = BrowserBox {
+            kind: BoxKind::Desktop,
             session_id: "s1".to_string(),
             vnc_view_url: lease.vnc_view_url.clone(),
             expires_at: lease.expires_at.clone(),
