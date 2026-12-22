@@ -722,6 +722,43 @@ fn purge_duplicate_session_files(config_dir: &Path, id: SessionId, keep: &Path) 
     }
 }
 
+/// The one file read behind both the session list and the resume load.
+fn read_session_file(path: &Path) -> std::io::Result<String> {
+    #[cfg(any(test, feature = "test-observe"))]
+    read_observer::record(path);
+    std::fs::read_to_string(path)
+}
+
+/// Test-only counts of [`read_session_file`] calls per resolved path, so a test
+/// can bound the reads a request makes without relying on time.
+#[cfg(any(test, feature = "test-observe"))]
+pub(crate) mod read_observer {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, PoisonError};
+
+    static READS: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
+
+    fn resolved(path: &Path) -> PathBuf {
+        path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    }
+
+    pub(super) fn record(path: &Path) {
+        let mut reads = READS.lock().unwrap_or_else(PoisonError::into_inner);
+        *reads.entry(resolved(path)).or_default() += 1;
+    }
+
+    pub(crate) fn under(dir: &Path) -> BTreeMap<PathBuf, usize> {
+        let dir = resolved(dir);
+        let reads = READS.lock().unwrap_or_else(PoisonError::into_inner);
+        reads
+            .iter()
+            .filter(|(path, _)| path.starts_with(&dir))
+            .map(|(path, count)| (path.clone(), *count))
+            .collect()
+    }
+}
+
 #[cfg(test)]
 pub fn load(config_dir: &Path, id: SessionId) -> anyhow::Result<Session> {
     match load_resumable(config_dir, id)? {
@@ -765,7 +802,7 @@ pub fn load_resumable(config_dir: &Path, id: SessionId) -> anyhow::Result<Option
     let mut parsed: Vec<(PathBuf, Session)> = Vec::new();
     let mut errors: Vec<(PathBuf, anyhow::Error)> = Vec::new();
     for p in &existing {
-        match std::fs::read_to_string(p)
+        match read_session_file(p)
             .with_context(|| format!("read {}", p.display()))
             .and_then(|text| {
                 serde_json::from_str::<Session>(&text)
@@ -1323,7 +1360,7 @@ pub fn list(
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(&path) else {
+            let Ok(text) = read_session_file(&path) else {
                 continue;
             };
             let Ok(session) = serde_json::from_str::<Session>(&text) else {

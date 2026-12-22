@@ -1472,11 +1472,10 @@ async fn main() -> anyhow::Result<()> {
     //
     // Why a predicate (and not a fixed list): the browser PWA can be served from
     // any loopback port (`trunk serve` → :8080, vite → :5173, the proxy → :8790)
-    // and the Chrome side-panel runs from a per-install `chrome-extension://<id>`
-    // origin we can't enumerate ahead of time. `is_trusted_origin` matches those
-    // classes by shape, so we don't have to hardcode every port. The proxy is a
-    // server-side HTTP caller and never sends a browser `Origin`, so CORS does
-    // not gate it.
+    // so `is_trusted_origin` matches loopback by shape instead of hardcoding
+    // ports. The Chrome side-panel has one fixed extension ID
+    // (`cors::OCEAN_EXTENSION_ID`). The proxy is a server-side HTTP caller and
+    // never sends a browser `Origin`, so CORS does not gate it.
     let extra_origins = env::var("OCEAN_ALLOWED_ORIGINS").unwrap_or_default();
     let extra_origins: Vec<String> = parse_allowed_origins(&extra_origins);
     if !extra_origins.is_empty() {
@@ -3639,56 +3638,43 @@ async fn sessions(
     State(state): State<AppState>,
     Query(q): Query<SessionListQuery>,
 ) -> Json<serde_json::Value> {
-    let scope = q.workspace_filter(&state.runtime);
-    // Bounded + paginated (OCEAN-250): a daemon with thousands of historical
-    // sessions no longer pours every one into a multi-MB response per poll. The
-    // `sessions` array shape is unchanged; `next_cursor`/`has_more` are additive.
-    let page = if q.interactive == Some(true) {
-        state
-            .runtime
-            .list_sessions(scope.as_deref())
-            .map(|sessions| {
-                let filtered = sessions
-                    .into_iter()
-                    .filter(|summary| {
-                        state
-                            .runtime
-                            .session_detail_optional(summary.id)
-                            .is_ok_and(|detail| {
-                                detail.is_some_and(|detail| {
-                                    let user_messages = detail
-                                        .messages
-                                        .iter()
-                                        .filter(|message| {
-                                            message.get("role").and_then(Value::as_str)
-                                                == Some("user")
-                                        })
-                                        .count();
-                                    is_interactive_session(
-                                        detail.client_type.as_deref(),
-                                        user_messages,
-                                        detail.cwd.as_deref().unwrap_or_default(),
-                                    )
-                                })
-                            })
-                    })
-                    .collect::<Vec<_>>();
-                paginate_sessions(filtered, q.cursor.as_deref(), q.limit)
+    let runtime = state.runtime.clone();
+    // The listing reads every session file, so it stays off the async workers.
+    let listing = tokio::task::spawn_blocking(move || {
+        let scope = q.workspace_filter(&runtime);
+        // Bounded + paginated (OCEAN-250): a daemon with thousands of historical
+        // sessions no longer pours every one into a multi-MB response per poll. The
+        // `sessions` array shape is unchanged; `next_cursor`/`has_more` are additive.
+        let page = if q.interactive == Some(true) {
+            runtime.list_sessions(scope.as_deref()).map(|mut sessions| {
+                // The summary carries every field the rule needs. Never load the
+                // session again here: that rereads the file and searches every
+                // workspace folder, once per session.
+                sessions.retain(|summary| {
+                    is_interactive_session(
+                        summary.client_type.as_deref(),
+                        summary.user_messages.unwrap_or(0),
+                        summary.cwd.as_deref().unwrap_or_default(),
+                    )
+                });
+                paginate_sessions(sessions, q.cursor.as_deref(), q.limit)
             })
-    } else {
-        state
-            .runtime
-            .list_sessions_page(scope.as_deref(), q.cursor.as_deref(), q.limit)
-    };
-    match page {
-        Ok(page) => Json(json!({
+        } else {
+            runtime.list_sessions_page(scope.as_deref(), q.cursor.as_deref(), q.limit)
+        };
+        page.map(|page| (scope, page))
+    })
+    .await;
+    match listing {
+        Ok(Ok((scope, page))) => Json(json!({
             "ok": true,
             "sessions": page.items,
             "workspace": scope,
             "next_cursor": page.next_cursor,
             "has_more": page.has_more,
         })),
-        Err(e) => Json(json!({"ok": false, "error": e.to_string()})),
+        Ok(Err(e)) => Json(json!({"ok": false, "error": e.to_string()})),
+        Err(_) => Json(json!({"ok": false, "error": "session list task failed"})),
     }
 }
 
@@ -6591,12 +6577,10 @@ pub(crate) fn resolve_turn_agent(
     }
     match resolve_named_agent(name.unwrap_or("")) {
         Ok(resolved) => {
-            if required {
-                if resolved
-                    .tool_allowlist
-                    .as_ref()
-                    .is_none_or(|tools| tools.is_empty())
-                {
+            // An explicit `tools = []` runs with no tools, so nothing below
+            // (including the subprocess rule) applies to it.
+            if required && !resolved.tool_allowlist.as_ref().is_some_and(Vec::is_empty) {
+                if resolved.tool_allowlist.is_none() {
                     return Err("required_named_agent_tools_unavailable");
                 }
                 // The legacy subprocess builder launches before tool filtering.
@@ -7692,12 +7676,18 @@ pub(crate) async fn agent_turn_admission(
     // global model selection untouched.
     .with_model_id(model_resolution.model_id.clone());
     // Folder-as-agent: a named agent's declared tool allowlist narrows this
-    // turn's toolset (fail-safe to the full set if it matches nothing), and its
+    // turn's toolset (an unknown name refuses the turn), and its
     // declared model drives the turn unless the caller or role selects another.
     // The fallback policy limits substitutions for whichever model is selected.
     let control = match agent_tool_allowlist {
+        // `with_tool_allowlist` drops an empty list; `tools = []` disables all.
+        Some(tools) if tools.is_empty() => control.without_tools(),
         Some(tools) if require_named_agent => control.with_strict_tool_allowlist(tools),
         Some(tools) => control.with_tool_allowlist(tools),
+        None => control,
+    };
+    let control = match &agent {
+        Some(name) => control.with_agent_name(name.trim()),
         None => control,
     };
     let control = control
@@ -19313,8 +19303,8 @@ esac
                 "required_named_agent_unavailable",
             ),
             (
-                Some("empty"),
-                Some("tools = []"),
+                Some("unlisted"),
+                Some(""),
                 "required_named_agent_tools_unavailable",
             ),
             (
@@ -19347,7 +19337,7 @@ esac
         let _env = TestEnvRestore::capture(&["OCEAN_AGENTS_DIR"]);
         let root = tempfile::tempdir().unwrap();
         std::env::set_var("OCEAN_AGENTS_DIR", root.path());
-        for replacement in [None, Some("tools = ["), Some("tools = []")] {
+        for replacement in [None, Some("tools = ["), Some("")] {
             write_agent_fixture(root.path(), "reader", "tools = ['read']", Some("read only"));
             // Simulate a client preview; admission must not trust that result.
             assert!(resolve_named_agent("reader").is_ok());
@@ -19380,6 +19370,170 @@ esac
         assert!(resolve_turn_agent(None, false).unwrap().is_none());
         write_agent_fixture(root.path(), "empty", "", None);
         assert!(resolve_turn_agent(Some("empty"), false).unwrap().is_some());
+        write_agent_fixture(
+            root.path(),
+            "none",
+            "tools = []\n[[subprocess_capability]]\ncommand = 'unused'",
+            None,
+        );
+        let none = resolve_turn_agent(Some("none"), true).unwrap().unwrap();
+        assert_eq!(none.tool_allowlist, Some(Vec::new()));
+    }
+
+    /// Test-only provider recording the exact tool names of every request.
+    /// Install with [`capture_sent_tools`]; room-path tests can reuse both.
+    pub(super) struct ToolNameCapture(Arc<std::sync::Mutex<Vec<Vec<String>>>>);
+
+    #[async_trait::async_trait]
+    impl ocean_protocol::Provider for ToolNameCapture {
+        async fn stream(
+            &self,
+            _model: &ocean_protocol::Model,
+            ctx: &ocean_protocol::Context,
+            _options: &ocean_protocol::StreamOptions,
+        ) -> ocean_protocol::Result<ocean_protocol::AssistantMessageEventStream> {
+            use ocean_protocol::{AssistantMessage, AssistantMessageEvent, Content, StopReason};
+            self.0
+                .lock()
+                .unwrap()
+                .push(ctx.tools.iter().map(|tool| tool.name.clone()).collect());
+            let message = AssistantMessage {
+                content: vec![Content::text("done")],
+                api: "fake".into(),
+                provider: "fake".into(),
+                model: "fake-tool".into(),
+                usage: Default::default(),
+                stop_reason: StopReason::Stop,
+                error_message: None,
+                timestamp: 0,
+            };
+            Ok(Box::pin(futures::stream::iter(vec![Ok(
+                AssistantMessageEvent::Done {
+                    reason: StopReason::Stop,
+                    message,
+                },
+            )])))
+        }
+    }
+
+    /// Route `state`'s real-loop (`fake-tool`) turns into a [`ToolNameCapture`].
+    /// Call on a fresh state, before its runtime is shared.
+    pub(super) fn capture_sent_tools(
+        state: &mut AppState,
+    ) -> Arc<std::sync::Mutex<Vec<Vec<String>>>> {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        Arc::get_mut(&mut state.runtime)
+            .expect("runtime not yet shared")
+            .set_test_turn_provider(Arc::new(ToolNameCapture(seen.clone())));
+        seen
+    }
+
+    #[tokio::test]
+    async fn named_agent_empty_tools_sends_no_tools_on_ordinary_and_strict_turns() {
+        let _guard = process_env_guard_async().await;
+        let _env = TestEnvRestore::capture(&["OCEAN_AGENTS_DIR", "OCEAN_MODEL"]);
+        let root = tempfile::tempdir().unwrap();
+        std::env::set_var("OCEAN_AGENTS_DIR", root.path());
+        std::env::set_var("OCEAN_MODEL", ocean_runtime::FAKE_TOOL_MODEL);
+        let mut state = capped_turn_state(1);
+        let seen = capture_sent_tools(&mut state);
+        let launched = root.path().join("launched");
+        write_agent_fixture(root.path(), "unlisted", "", None);
+        write_agent_fixture(
+            root.path(),
+            "none",
+            &format!(
+                "tools = []\n[[subprocess_capability]]\ncommand = '/usr/bin/touch'\nargs = ['{}']",
+                launched.display()
+            ),
+            None,
+        );
+
+        let mut sent = Vec::new();
+        for (agent, strict) in [
+            (None, false),
+            (Some("unlisted"), false),
+            (Some("none"), false),
+            (Some("none"), true),
+        ] {
+            let mut req = sample_agent_turn();
+            req.agent = agent.map(str::to_owned);
+            req.require_named_agent = strict;
+            req.model_id = Some(ocean_runtime::FAKE_TOOL_MODEL.into());
+            let (status, body) = agent_turn(State(state.clone()), Json(req)).await;
+            assert!(body.ok, "{agent:?} {status} {:?}", body.error);
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                // The single turn permit returns once the turn has finished.
+                while state.turn_limiter.available_permits() == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("turn finishes");
+            let mut requests = std::mem::take(&mut *seen.lock().unwrap());
+            assert_eq!(requests.len(), 1, "{agent:?}");
+            sent.push(requests.remove(0));
+        }
+
+        // No `tools` key: exactly the toolset of a turn with no agent at all.
+        assert!(sent[0].iter().any(|name| name == "read"), "{:?}", sent[0]);
+        assert_eq!(sent[1], sent[0]);
+        // `tools = []`: nothing, and the declared capability never launches.
+        assert_eq!(sent[2], Vec::<String>::new());
+        assert_eq!(sent[3], Vec::<String>::new());
+        assert!(!launched.exists());
+    }
+
+    #[tokio::test]
+    async fn named_agent_unknown_tool_refuses_turn_and_valid_list_is_exact() {
+        let _guard = process_env_guard_async().await;
+        let _env = TestEnvRestore::capture(&["OCEAN_AGENTS_DIR", "OCEAN_MODEL"]);
+        let root = tempfile::tempdir().unwrap();
+        std::env::set_var("OCEAN_AGENTS_DIR", root.path());
+        std::env::set_var("OCEAN_MODEL", ocean_runtime::FAKE_TOOL_MODEL);
+        let mut state = capped_turn_state(1);
+        let seen = capture_sent_tools(&mut state);
+        write_agent_fixture(root.path(), "good", "tools = ['read', 'bash']", None);
+        write_agent_fixture(root.path(), "partly", "tools = ['read', 'raed']", None);
+        write_agent_fixture(root.path(), "wrong", "tools = ['raed']", None);
+
+        for strict in [false, true] {
+            for agent in ["good", "partly", "wrong"] {
+                let mut events = state.agent_events.subscribe_with_replay(None).1;
+                let mut req = sample_agent_turn();
+                req.agent = Some(agent.into());
+                req.require_named_agent = strict;
+                req.model_id = Some(ocean_runtime::FAKE_TOOL_MODEL.into());
+                let (_, body) = agent_turn(State(state.clone()), Json(req)).await;
+                tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                    while state.turn_limiter.available_permits() == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("turn finishes");
+                let sent = std::mem::take(&mut *seen.lock().unwrap());
+                if agent == "good" {
+                    assert!(body.ok, "{:?}", body.error);
+                    assert_eq!(sent.len(), 1);
+                    let mut names = sent[0].clone();
+                    names.sort();
+                    assert_eq!(names, ["bash", "read"]);
+                    continue;
+                }
+                assert!(
+                    sent.is_empty(),
+                    "{agent}: no request may reach the provider"
+                );
+                let mut reported = format!("{:?}", body.error);
+                while let Ok(event) = events.try_recv() {
+                    reported.push_str(&format!("{:?}", event.event));
+                }
+                for part in ["unknown_agent_tools", agent, "raed"] {
+                    assert!(reported.contains(part), "{agent}: {reported}");
+                }
+            }
+        }
     }
 
     /// `max_concurrent_turns` honors a valid override, ignores zero/garbage, and
@@ -22115,18 +22269,20 @@ esac
         assert_eq!(renamed["title_source"], "user");
         assert_eq!(renamed["model"], other.id);
         assert_eq!(renamed["config_revision"].as_u64(), revision_before);
-        let history = state.agent_events.history.lock().unwrap();
-        let new_events: Vec<_> = history.iter().skip(events_before).collect();
-        assert_eq!(new_events.len(), 1);
-        assert!(matches!(
-            &new_events[0].event,
-            AgentTurnEvent::Extension { extension, payload, scope }
-                if extension == "ocean.session_title_changed"
-                    && *scope == Some(AgentSessionId(core_id))
-                    && payload["title"] == "renamed once more"
-                    && payload["title_source"] == "user"
-        ));
-        drop(history);
+        {
+            // Scope the std lock so the guard is released before the next `.await`.
+            let history = state.agent_events.history.lock().unwrap();
+            let new_events: Vec<_> = history.iter().skip(events_before).collect();
+            assert_eq!(new_events.len(), 1);
+            assert!(matches!(
+                &new_events[0].event,
+                AgentTurnEvent::Extension { extension, payload, scope }
+                    if extension == "ocean.session_title_changed"
+                        && *scope == Some(AgentSessionId(core_id))
+                        && payload["title"] == "renamed once more"
+                        && payload["title_source"] == "user"
+            ));
+        }
 
         // Positional arrays (e.g. `[null, "Renamed"]`) and empty `{}` bodies
         // must be rejected as invalid_request without mutating the session.
@@ -27677,6 +27833,136 @@ esac
         assert_eq!(filtered["sessions"].as_array().unwrap().len(), 1);
         assert_eq!(filtered["sessions"][0]["id"], json!(expected_tui));
         assert_eq!(filtered["has_more"], json!(false));
+    }
+
+    /// However many workspace folders the store has, one `GET /v1/sessions`
+    /// reads each session file once, filtered or not, and an unreadable file
+    /// only drops out of the list.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sessions_list_reads_each_file_once_per_request() {
+        const SESSIONS: usize = 300;
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let state = fake_convene_state(&tmp);
+        let store = tmp.path().join("sessions");
+        let mut all = Vec::new();
+        let mut interactive = Vec::new();
+        for n in 0..SESSIONS {
+            // One session per folder. The list groups by root path, so the
+            // creation order is also the listed order.
+            let root = format!("/tmp/list-reads/{n:03}");
+            let (client, user_messages, cwd, shown) = match n % 5 {
+                0 => (Some("tui"), 0, root.clone(), true),
+                1 => (Some("factory"), 2, root.clone(), false),
+                2 => (None, 2, root.clone(), true),
+                3 => (None, 1, root.clone(), false),
+                _ => (
+                    Some("tui"),
+                    2,
+                    "/tmp/factory/worktrees/owner/repo".into(),
+                    false,
+                ),
+            };
+            let id = SessionId::new_v4().to_string();
+            let message = json!({
+                "role": "user",
+                "content": [{"type": "text", "text": "a real question"}],
+                "timestamp": 1,
+            });
+            let bucket = store.join(format!("bucket-{n:03}"));
+            std::fs::create_dir_all(&bucket).unwrap();
+            std::fs::write(
+                bucket.join(format!("{id}.json")),
+                json!({
+                    "id": id,
+                    "created_ms": 1,
+                    "updated_ms": 1,
+                    "model": "fake-ok",
+                    "provider": "fake",
+                    "workspace_root": root,
+                    "cwd": cwd,
+                    "client_type": client,
+                    "messages": vec![message; user_messages],
+                })
+                .to_string(),
+            )
+            .unwrap();
+            if shown {
+                interactive.push(id.clone());
+            }
+            all.push(id);
+        }
+        let unreadable = format!("bucket-000/{}.json", SessionId::new_v4());
+        std::fs::write(store.join(unreadable), "not a session").unwrap();
+
+        for (request, (filter, expected)) in [(None, all), (Some(true), interactive)]
+            .into_iter()
+            .enumerate()
+        {
+            let Json(listed) = sessions(
+                State(state.clone()),
+                Query(SessionListQuery {
+                    interactive: filter,
+                    limit: Some(SESSIONS),
+                    ..Default::default()
+                }),
+            )
+            .await;
+            let ids = listed["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|summary| summary["id"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(ids, expected, "interactive={filter:?}");
+            let reads = state.runtime.session_file_reads();
+            assert_eq!(reads.len(), SESSIONS + 1);
+            let most = reads.values().max().unwrap();
+            assert_eq!(
+                *most,
+                request + 1,
+                "interactive={filter:?} read a file twice"
+            );
+        }
+    }
+
+    /// The listing reads the whole store, so it must wait for a blocking
+    /// thread rather than hold the async worker that polls it.
+    #[test]
+    fn sessions_list_runs_on_a_blocking_thread() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+            let tmp = tempfile::tempdir().unwrap();
+            let state = fake_convene_state(&tmp);
+            for interactive in [None, Some(true)] {
+                let (started_tx, started_rx) = std::sync::mpsc::channel();
+                let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+                let blocker = tokio::task::spawn_blocking(move || {
+                    started_tx.send(()).unwrap();
+                    let _ = release_rx.recv();
+                });
+                started_rx.recv().unwrap();
+                let mut listing = Box::pin(sessions(
+                    State(state.clone()),
+                    Query(SessionListQuery {
+                        interactive,
+                        ..Default::default()
+                    }),
+                ));
+                assert!(
+                    futures::poll!(&mut listing).is_pending(),
+                    "interactive={interactive:?} listed on the async worker"
+                );
+                release_tx.send(()).unwrap();
+                assert_eq!(listing.await.0["ok"], json!(true));
+                blocker.await.unwrap();
+            }
+        });
     }
 
     /// `GET /v1/sessions` pages: capped page + cursor, paging covers every

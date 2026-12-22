@@ -193,6 +193,22 @@ fn project_session_cwd(root: &str) -> Option<String> {
     }
 }
 
+/// Resolve the `workspace_root` sent to `POST /v1/agent/sessions`.
+///
+/// A fresh launch or `⌘N` / `/new` leaves `cwd` empty when no project is
+/// selected, whereas the daemon refuses to guess a directory when both `cwd`
+/// and `project_id` are empty. Fall back to [`CHAT_WORKSPACE_ROOT`] (`/tmp`)
+/// for projectless chats while preserving explicit workspace roots and
+/// project-backed sessions verbatim.
+fn effective_session_create_cwd<'a>(cwd: &'a str, project_id: Option<&str>) -> &'a str {
+    let trimmed = cwd.trim();
+    if trimmed.is_empty() && project_id.is_none() {
+        CHAT_WORKSPACE_ROOT
+    } else {
+        trimmed
+    }
+}
+
 /// Default LiveKit room the header "Join room call" entry targets when no
 /// proxy config seeded one (native shell has no proxy in front). Mirrors the
 /// proxy's `DEFAULT_LIVEKIT_ROOM_ID`.
@@ -285,8 +301,7 @@ pub struct ComponentEventRequest {
 // so this WASM crate can deserialize the EXACT JSON the daemon streams on a
 // `surface_patch` SSE frame — without taking a build dependency on the ocean-os
 // workspace (this crate already mirrors every other daemon wire type the same
-// way: `ToolCallSummary`, `ToolResult`, etc.). The GPUI shell carries the same
-// mirror in `ocean-gui/src/shell/canvas/patch.rs`; the wire contract is fixed in
+// way: `ToolCallSummary`, `ToolResult`, etc.). The wire contract is fixed in
 // `ocean-os/crates/ocean-agent-sdk/src/lib.rs`.
 //
 // Wire-contract notes (must match the SDK or patches silently route to `Other`):
@@ -519,7 +534,7 @@ impl SurfacePatch {
 
 // ---------------------------------------------------------------------------
 // Convergent-merge types (OCEAN-270) — mirror of
-// `ocean-agent-sdk::surface_merge`, exactly as the native `ocean-gui` mirror.
+// `ocean-agent-sdk::surface_merge`.
 //
 // The web surface folds the agent patch stream into a `WebCanvasLedger`; this is
 // the per-component LWW that makes two concurrent edits to the same component
@@ -696,10 +711,9 @@ pub struct SurfacePatchEnvelope {
     pub version: Option<ComponentVersion>,
 }
 
-/// One canvas patch the web surface has received and stored for rendering. The
-/// full GPUI-style canvas (a `CanvasLedger` with placement, hit-testing, and a
-/// rendered scene) is not yet ported to the web; this keeps the daemon's patch
-/// stream visible (and inspectable) on the web surface instead of dropping it.
+/// One canvas patch the web surface has received and stored for rendering. This
+/// keeps the daemon's patch stream visible (and inspectable) on the web surface
+/// instead of dropping it; `crate::canvas` folds the entries into a scene.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CanvasPatchEntry {
     /// Canvas this patch targets (e.g. `canvas:main`).
@@ -818,8 +832,7 @@ pub enum AgentEvent {
     /// The agent applied one or more validated patches to a canvas surface
     /// (GPUI Masterbuild Slice 3, daemon side). Each patch is a fully-stamped
     /// [`SurfacePatchEnvelope`] (session/surface/canvas/actor/timestamp). The
-    /// GPUI native shell applies these to its `CanvasLedger`; the web surface
-    /// records them into `canvas_patches` and renders a basic representation.
+    /// surface records them into `canvas_patches` and renders them.
     ///
     /// This mirrors the daemon's `AgentTurnEvent::SurfacePatch` wire shape
     /// exactly (`ocean-os/crates/ocean-agent-sdk/src/lib.rs`, internally tagged
@@ -2480,10 +2493,8 @@ pub struct Daemon {
     /// re-sending on every signal tick.
     queue_retry_pending: RwSignal<bool>,
     /// Canvas patches the agent has applied this session, oldest first
-    /// (OCEAN-178). Populated from the daemon's `surface_patch` SSE event. The
-    /// GPUI native shell renders these on a full `CanvasLedger`; the web surface
-    /// renders a basic representation of the patch stream so the data is no
-    /// longer silently dropped at the transport layer. Reset on session change.
+    /// (OCEAN-178). Populated from the daemon's `surface_patch` SSE event and
+    /// rendered by `crate::canvas`. Reset on session change.
     pub canvas_patches: RwSignal<Vec<CanvasPatchEntry>>,
     /// Pinned widgets docked in the persistent rail (map/player/metrics that
     /// stay visible across turns, outside the chat scroll). A `component_render`
@@ -3120,6 +3131,7 @@ impl Daemon {
                     if restore_session_or_clear(&daemon, id, boot_intent).await
                         != SessionRestore::Missing
                     {
+                        daemon.fetch_sessions();
                         daemon.fetch_models();
                         daemon.fetch_projects();
                         return;
@@ -3128,6 +3140,7 @@ impl Daemon {
                 if daemon.session_id.get_untracked().is_none() {
                     daemon.connect();
                 }
+                daemon.fetch_sessions();
                 daemon.fetch_models();
                 daemon.fetch_projects();
                 return;
@@ -3171,6 +3184,7 @@ impl Daemon {
                         // their own: either way it is connected, and a fresh
                         // `connect()` below would reset its stream.
                         SessionRestore::Restored | SessionRestore::Superseded => {
+                            daemon.fetch_sessions();
                             daemon.fetch_models();
                             daemon.fetch_projects();
                             return;
@@ -3193,6 +3207,7 @@ impl Daemon {
                 if restore_session_or_clear(&daemon, id, boot_intent).await
                     != SessionRestore::Missing
                 {
+                    daemon.fetch_sessions();
                     daemon.fetch_models();
                     daemon.fetch_projects();
                     return;
@@ -3203,12 +3218,12 @@ impl Daemon {
             if daemon.session_id.get_untracked().is_none() {
                 daemon.connect();
             }
-            // Re-fetch the model catalogue now that the daemon URL is resolved.
-            // The eager fetch_models() at startup runs BEFORE bootstrap learns
-            // the real origin, so remotely (phone via tunnel) it hits the wrong
-            // URL and the picker ends up with an empty list (only the current
-            // model, learned later from the turn stream). Fetching here, against
-            // the now-correct origin, populates the full catalogue.
+            // Re-fetch the session list and model catalogue now that the daemon
+            // URL is resolved. The eager fetches at startup run BEFORE bootstrap
+            // learns the real origin, so remotely (phone via tunnel) they hit
+            // the wrong URL and leave the session/model pickers empty. Fetching
+            // here, against the now-correct origin, populates them reliably.
+            daemon.fetch_sessions();
             daemon.fetch_models();
             // Same rule as fetch_models: only after the origin is resolved.
             daemon.fetch_projects();
@@ -4436,9 +4451,10 @@ impl Daemon {
         spawn_local(async move {
             if session_id.is_none() {
                 let title_hint = session_title_hint(&prompt);
+                let workspace_root = effective_session_create_cwd(&cwd, project.as_deref());
                 let body = AgentSessionCreateRequest {
                     title: title_hint.as_deref(),
-                    workspace_root: &cwd,
+                    workspace_root,
                     project_id: project.as_deref(),
                     // A session's `client_type` is the stable surface MEDIUM
                     // (surface-web / surface-extension / surface-tauri), per the AGENTS.md session
@@ -7870,8 +7886,8 @@ fn apply_event(
             // Surface a failed turn instead of silently flipping `streaming`
             // off. The daemon reports `status`/`error` on the finish frame; a
             // turn that errored or was cancelled previously just stopped with no
-            // feedback, leaving the user staring at a dead composer. Mirror the
-            // GPUI shell, which puts the error in its status line (OCEAN-100).
+            // feedback, leaving the user staring at a dead composer. Put the
+            // error in the status line (OCEAN-100).
             // Daemon `AgentTurnStatus` is one of completed/failed/cancelled.
             //
             // The header status line is part of the live-turn projection, so
@@ -8033,12 +8049,9 @@ fn apply_event(
         AgentEvent::SurfacePatch {
             canvas_id, patches, ..
         } => {
-            // The agent applied canvas patches this turn (OCEAN-178). The GPUI
-            // native shell replays each envelope through a full `CanvasLedger`;
-            // the web surface doesn't have that ledger/renderer yet, so we record
-            // each patch into `canvas_patches` and render a basic representation.
-            // The point of this ticket is that these frames are no longer dropped
-            // at the transport layer — the data is now visible on the web surface.
+            // The agent applied canvas patches this turn (OCEAN-178). Record each
+            // patch into `canvas_patches`; `crate::canvas` folds and draws them, so
+            // these frames are not dropped at the transport layer.
             canvas_patches.update(|entries| {
                 for envelope in patches {
                     entries.push(CanvasPatchEntry {
@@ -13386,6 +13399,21 @@ mod tests {
         project.new_session();
         assert_eq!(project.project.get_untracked(), Some("p1".to_string()));
         assert_eq!(project.cwd.get_untracked(), "/srv/p1");
+    }
+
+    #[test]
+    fn effective_session_create_cwd_falls_back_to_tmp_only_for_empty_projectless_chat() {
+        assert_eq!(effective_session_create_cwd("", None), CHAT_WORKSPACE_ROOT);
+        assert_eq!(
+            effective_session_create_cwd("   ", None),
+            CHAT_WORKSPACE_ROOT
+        );
+        assert_eq!(effective_session_create_cwd("/repo/app", None), "/repo/app");
+        assert_eq!(effective_session_create_cwd("", Some("proj-1")), "");
+        assert_eq!(
+            effective_session_create_cwd(" /repo/proj ", Some("proj-1")),
+            "/repo/proj"
+        );
     }
 
     #[test]
