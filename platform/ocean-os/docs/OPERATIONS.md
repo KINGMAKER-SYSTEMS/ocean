@@ -126,6 +126,23 @@ ignored. A loopback `openai-compatible` route counts as local: it never falls
 back to a hosted model (even with a login hub), only to `OCEAN_LOCAL_FALLBACK`
 entries, and such a server can itself be listed there.
 
+To give one kind of work its own local model, name it in `[roles]` and list the
+other engine as its backup. For computer control the role is `hands` (reserved:
+nothing in Ocean reads it yet):
+
+```toml
+[roles]
+hands = "ollama/qwen4:35b"
+```
+
+```sh
+OCEAN_OLLAMA_BASE_URL=http://127.0.0.1:11434/v1
+OCEAN_LLAMA_CPP_BASE_URL=http://127.0.0.1:8110/v1
+OCEAN_LOCAL_FALLBACK=llama-cpp/deepseek-flash
+```
+
+Either engine can come first. Use the model names your own servers report.
+
 A mesh peer gets one request per model at a time, so a second turn on the same
 model waits on this daemon until the first request ends. A batching server
 (oMLX, vLLM) can take more: set `OCEAN_MESH_PARALLEL` to comma-separated
