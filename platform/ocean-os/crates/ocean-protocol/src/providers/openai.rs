@@ -1210,7 +1210,7 @@ async fn acquire_gate(
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<GatePermit> {
     let process = acquire_mesh_gate(provider, base_url, model, cancel).await?;
-    let dir = default_or_env_gate_dir();
+    let dir = local_gate_dir();
     let host = acquire_host_slot(
         &dir,
         gate_capacity(provider, base_url),
@@ -1233,13 +1233,6 @@ async fn acquire_gate(
         _server: server,
         _host: host,
     })
-}
-
-/// The host's gate directory: `OCEAN_LOCAL_GATE_DIR`, else the default.
-fn default_or_env_gate_dir() -> std::path::PathBuf {
-    std::env::var_os(LOCAL_GATE_DIR_ENV)
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(default_gate_dir)
 }
 
 /// The host's shared gate directory when `OCEAN_LOCAL_GATE_DIR` is unset.
@@ -1336,6 +1329,155 @@ fn take_ticket(dir: &std::path::Path, key: u64) -> std::io::Result<Ticket> {
     Ok(Ticket { path, _lock: lock })
 }
 
+/// The host-wide gate directory: `OCEAN_LOCAL_GATE_DIR`, else the default
+/// under the system temporary directory.
+pub fn local_gate_dir() -> std::path::PathBuf {
+    std::env::var_os(LOCAL_GATE_DIR_ENV)
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(default_gate_dir)
+}
+
+/// One host-wide gate queue as found on disk, keyed by its gate key.
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateStatus {
+    pub key: u64,
+    /// Slots held right now.
+    pub live: usize,
+    /// Slot files seen (the largest count any process has used for this key).
+    pub slots: usize,
+    /// Turns waiting in line.
+    pub queued: usize,
+    /// How long the oldest waiting turn has waited.
+    pub oldest: Option<std::time::Duration>,
+    /// Dead tickets (their owner exited) removed while reading.
+    pub healed: usize,
+}
+
+/// A waiter older than this with a slot free means the line is not moving.
+#[cfg(unix)]
+pub const GATE_STUCK_AFTER: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+#[cfg(unix)]
+impl GateStatus {
+    /// Turns wait while a slot is free: the line is not moving.
+    pub fn stuck(&self) -> bool {
+        self.queued > 0
+            && self.live < self.slots
+            && self.oldest.is_some_and(|age| age >= GATE_STUCK_AFTER)
+    }
+}
+
+#[cfg(unix)]
+impl std::fmt::Display for GateStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "model-gate {:016x} live {}/{}, queued {}, oldest pending {}",
+            self.key,
+            self.live,
+            self.slots,
+            self.queued,
+            self.oldest
+                .map_or_else(|| "-".to_string(), |age| format!("{}s", age.as_secs())),
+        )?;
+        if self.healed > 0 {
+            write!(f, ", removed {} dead tickets", self.healed)?;
+        }
+        if self.stuck() {
+            write!(f, ", STUCK")?;
+        }
+        Ok(())
+    }
+}
+
+/// Read every queue in the gate directory. Dead tickets are removed on the
+/// way (the same repair a waiter makes), so a line blocked only by them moves
+/// again; what is left and still stuck is reported as STUCK.
+#[cfg(unix)]
+pub fn gate_status(dir: &std::path::Path) -> std::io::Result<Vec<GateStatus>> {
+    use std::collections::BTreeMap;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut queues: BTreeMap<u64, GateStatus> = BTreeMap::new();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(text) = name.to_str() else { continue };
+        let Some((key, rest)) = text.split_once('-') else {
+            continue;
+        };
+        let Ok(key) = u64::from_str_radix(key, 16) else {
+            continue;
+        };
+        let status = queues.entry(key).or_insert(GateStatus {
+            key,
+            live: 0,
+            slots: 0,
+            queued: 0,
+            oldest: None,
+            healed: 0,
+        });
+        let path = dir.join(&name);
+        if let Some(stamp) = rest.strip_prefix("t-") {
+            match try_lock_file(&path, false) {
+                Ok(Some(_dead)) => {
+                    let _ = std::fs::remove_file(&path);
+                    status.healed += 1;
+                }
+                Ok(None) => {
+                    status.queued += 1;
+                    let born: u128 = stamp.get(..24).and_then(|n| n.parse().ok()).unwrap_or(now);
+                    let age = std::time::Duration::from_nanos(
+                        u64::try_from(now.saturating_sub(born)).unwrap_or(u64::MAX),
+                    );
+                    status.oldest = Some(status.oldest.map_or(age, |old| old.max(age)));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        } else if rest.ends_with(".lock") {
+            status.slots += 1;
+            // Free slots are taken and dropped at once; a waiter that polls in
+            // that instant simply tries again on its next poll.
+            match try_lock_file(&path, false) {
+                Ok(Some(_free)) => {}
+                Ok(None) => status.live += 1,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => status.slots -= 1,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(queues
+        .into_values()
+        .filter(|q| q.slots > 0 || q.queued > 0)
+        .collect())
+}
+
+/// A pending ticket lives only between being created and being moved into
+/// line, a few microseconds. One that is old and unlocked belongs to a process
+/// that died in between: remove it. A young one is left alone, since its owner
+/// may not have locked it yet.
+#[cfg(unix)]
+fn sweep_orphaned_pending(entry: &std::fs::DirEntry) {
+    const ORPHAN_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+    let old = entry
+        .metadata()
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age > ORPHAN_AGE);
+    if old && matches!(try_lock_file(&entry.path(), false), Ok(Some(_))) {
+        let _ = std::fs::remove_file(entry.path());
+    }
+}
+
 /// How many live tickets for `key` are ahead of `mine`. A ticket whose lock
 /// is free belongs to a waiter that died, and is removed.
 #[cfg(unix)]
@@ -1345,12 +1487,17 @@ fn tickets_ahead(
     mine: &std::path::Path,
 ) -> std::io::Result<usize> {
     let prefix = format!("{key:016x}-t-");
+    let pending = format!("{key:016x}-p-");
     let mine = mine.file_name().unwrap_or_default();
     let mut ahead = 0;
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(text) = name.to_str() else { continue };
+        if text.starts_with(&pending) {
+            sweep_orphaned_pending(&entry);
+            continue;
+        }
         if !text.starts_with(&prefix) || name.as_os_str() >= mine {
             continue;
         }
@@ -4150,6 +4297,74 @@ mod tests {
         assert!(ticket_unique(5, 9, 0) < ticket_unique(5, 10, 0));
         assert!(ticket_unique(5, 7, 9) < ticket_unique(5, 7, 10));
         assert!(ticket_unique(5, u32::MAX, u64::MAX) < ticket_unique(6, 0, 0));
+    }
+
+    /// A process that died between creating its private ticket and moving it
+    /// into line leaves a `-p-` file nobody owns; it is swept once it is old,
+    /// while a fresh one (its owner may be about to lock it) is left alone.
+    #[cfg(unix)]
+    #[test]
+    fn an_orphaned_pending_ticket_is_swept_once_old() {
+        let dir = std::env::temp_dir().join(format!("ocean-gate-orphan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = gate_key("http://127.0.0.1:9/v1", "m");
+        let stale = dir.join(format!("{key:016x}-p-{}", ticket_unique(1, 1, 0)));
+        let fresh = dir.join(format!("{key:016x}-p-{}", ticket_unique(2, 1, 1)));
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        std::fs::File::create(&stale)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        std::fs::File::create(&fresh).unwrap();
+        let mine = dir.join(format!("{key:016x}-t-{}", ticket_unique(3, 1, 2)));
+        assert_eq!(tickets_ahead(&dir, key, &mine).unwrap(), 0);
+        assert!(!stale.exists(), "an old orphan is swept");
+        assert!(fresh.exists(), "a fresh pending ticket is left alone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The status line counts a held slot and a waiting turn, removes a dead
+    /// ticket on the way, and calls a line with a free slot and an old waiter
+    /// STUCK.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gate_status_reports_live_queued_and_heals_dead_tickets() {
+        let dir = std::env::temp_dir().join(format!("ocean-gate-status-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            gate_status(&dir).unwrap().is_empty(),
+            "no directory is no queues"
+        );
+        let key = gate_key("http://127.0.0.1:9/v1", "m");
+        let held = acquire_host_slot(&dir, 1, "http://127.0.0.1:9/v1", "m", None)
+            .await
+            .unwrap();
+        let waiting = take_ticket(&dir, key).unwrap();
+        // A dead ticket: on disk, nobody holds its lock.
+        std::fs::write(
+            dir.join(format!("{key:016x}-t-{:024}-{:010}-{:020}", 1, 1, 1)),
+            b"",
+        )
+        .unwrap();
+        let status = gate_status(&dir).unwrap();
+        assert_eq!(status.len(), 1);
+        let line = &status[0];
+        assert_eq!(
+            (line.live, line.slots, line.queued, line.healed),
+            (1, 1, 1, 1)
+        );
+        assert!(!line.stuck());
+        assert!(line.to_string().starts_with(&format!(
+            "model-gate {key:016x} live 1/1, queued 1, oldest pending "
+        )));
+        let stuck = GateStatus {
+            live: 0,
+            oldest: Some(GATE_STUCK_AFTER),
+            ..line.clone()
+        };
+        assert!(stuck.stuck() && stuck.to_string().ends_with(", STUCK"));
+        drop((held, waiting));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A temp cleaner removes slot files by age. Taking a slot marks the file
