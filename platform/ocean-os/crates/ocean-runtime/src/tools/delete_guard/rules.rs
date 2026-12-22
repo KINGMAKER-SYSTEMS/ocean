@@ -2,8 +2,8 @@
 //!
 //! [`decide`] looks at the arguments of one `rm`, `unlink`, `mv`, `find` or
 //! `rsync` and says whether the real program may run. It reads file metadata
-//! and never changes anything, so tests can ask it about `/` or the account's
-//! own home folder without running a command.
+//! and the list of mounted disks and never changes anything, so tests can ask
+//! it about `/` or the account's own home folder without running a command.
 //!
 //! The table it implements is in `docs/OPERATIONS.md`, "Delete guard".
 
@@ -62,16 +62,28 @@ pub struct Protected {
     pub locked: Vec<PathBuf>,
     /// Each item directly inside is kept.
     pub keep_children: Vec<PathBuf>,
+    /// Folders that disks are mounted in. The root folder of a disk is kept.
+    pub disks: Vec<PathBuf>,
 }
 
 impl Protected {
     /// What is protected without any settings: the home folders, their login
-    /// and settings folders, and other settings folders the daemon was given.
+    /// and settings folders, other settings folders the daemon was given, and
+    /// mounted disks.
     pub(super) fn built_in(
         homes: impl IntoIterator<Item = PathBuf>,
         settings_folders: impl IntoIterator<Item = PathBuf>,
     ) -> Self {
-        let mut protected = Self::default();
+        let mac = cfg!(target_os = "macos");
+        let disks: &[&str] = if mac {
+            &["/Volumes"]
+        } else {
+            &["/mnt", "/media", "/run/media"]
+        };
+        let mut protected = Self {
+            disks: disks.iter().map(PathBuf::from).collect(),
+            ..Self::default()
+        };
         for home in homes {
             if protected.homes.contains(&home) {
                 continue;
@@ -80,7 +92,14 @@ impl Protected {
                 .sealed
                 .extend([home.join(".config"), home.join(".local")]);
             protected.locked.push(home.join(".ssh"));
+            if mac {
+                let library = home.join("Library");
+                protected.sealed.push(library.join("Application Support"));
+                protected.locked.push(library.join("Keychains"));
+            }
+            let second_path = on_data_volume(&home);
             protected.homes.push(home);
+            protected.homes.extend(second_path);
         }
         for folder in settings_folders {
             if !protected.sealed.contains(&folder) {
@@ -89,6 +108,17 @@ impl Protected {
         }
         protected
     }
+}
+
+/// Where macOS shows the disk that holds `/Users` a second time.
+const MAC_DATA_VOLUME: &str = "/System/Volumes/Data";
+
+/// The second path of a home folder on macOS. It is the same folder, but the
+/// folders above it are others.
+fn on_data_volume(home: &Path) -> Option<PathBuf> {
+    let path = Path::new(MAC_DATA_VOLUME).join(home.strip_prefix("/").ok()?);
+    let id = |path: &Path| Some(id_of(&std::fs::metadata(path).ok()?));
+    (cfg!(target_os = "macos") && id(home)? == id(&path)?).then_some(path)
 }
 
 /// The bash call a command belongs to.
@@ -315,6 +345,7 @@ struct Rules<'a> {
     sealed: Vec<Zone>,
     locked: Vec<Zone>,
     keep_children: Vec<Zone>,
+    disks: Vec<Zone>,
     call: Option<&'a Call>,
     /// The folder the turn runs in, which can differ from `folder`.
     working: Option<Zone>,
@@ -334,6 +365,7 @@ impl<'a> Rules<'a> {
             sealed: Zone::all(&protected.sealed),
             locked: Zone::all(&protected.locked),
             keep_children: Zone::all(&protected.keep_children),
+            disks: Zone::all(&protected.disks),
             call,
             working: call.and_then(|call| {
                 let real = std::fs::canonicalize(&call.working_folder).ok()?;
@@ -404,13 +436,27 @@ impl<'a> Rules<'a> {
             .map(|z| z.path().to_path_buf())
     }
 
-    /// A `keep_children` folder, or a folder that holds one. Deleting it
-    /// would delete every item that must be kept.
+    /// A `keep_children` folder, the root folder of a disk, or a folder that
+    /// holds one. Deleting it would delete every item that must be kept.
     fn holds_kept_items(&self, item: &Item) -> Option<PathBuf> {
         self.keep_children
             .iter()
             .find(|z| item.level_in(z) == Some(0) || item.contains(z))
             .map(|z| z.path().to_path_buf())
+            .or_else(|| self.disk_in(&item.chain))
+    }
+
+    /// The root folder of a mounted disk that this folder is or holds.
+    fn disk_in(&self, chain: &[Node]) -> Option<PathBuf> {
+        let level = self.disks.iter().find_map(|z| level(chain, z))?;
+        let folder = &chain[0].path;
+        if cfg!(target_os = "macos") {
+            return (level == 1).then(|| folder.clone());
+        }
+        // Elsewhere a disk can be mounted at any depth. The folder itself
+        // comes before the folders in it.
+        let disks = mounted_disks().into_iter();
+        disks.filter(|disk| disk.starts_with(folder)).min()
     }
 
     fn is_protected_folder(&self, item: &Item) -> bool {
@@ -460,8 +506,9 @@ impl<'a> Rules<'a> {
             return true;
         };
         // On macOS `/tmp`, `/var` and `/etc` are links into `/private`.
+        let like_root = ["/private", MAC_DATA_VOLUME].map(Path::new);
         if item.chain.len() == 2
-            || (cfg!(target_os = "macos") && parent.path == Path::new("/private"))
+            || (cfg!(target_os = "macos") && like_root.iter().any(|path| parent.path == *path))
         {
             return true;
         }
@@ -592,12 +639,14 @@ impl<'a> Rules<'a> {
                 .working
                 .as_ref()
                 .is_some_and(|working| working.chain[0].is(&chain[0]));
-            let watched = if is_working {
-                self.sealed_level(chain).is_some()
-            } else {
-                self.homes.iter().any(|home| level(chain, home) == Some(1))
-                    && !std::fs::symlink_metadata(folder).is_ok_and(|meta| self.is_new(&meta))
-            };
+            let is_disk = self.disk_in(chain).is_some_and(|disk| disk == folder);
+            let watched = is_disk
+                || if is_working {
+                    self.sealed_level(chain).is_some()
+                } else {
+                    self.homes.iter().any(|home| level(chain, home) == Some(1))
+                        && !std::fs::symlink_metadata(folder).is_ok_and(|meta| self.is_new(&meta))
+                };
             if watched && empties(folder, &items) {
                 return Err(self.refuse(
                     all,
@@ -771,12 +820,14 @@ impl<'a> Rules<'a> {
     }
 
     fn sweep(&self, items: &[Item], filtered: bool) -> Outcome {
-        self.settle(
-            items,
-            items
-                .iter()
-                .map(|item| (item, self.judge_sweep(item, filtered))),
-        )
+        let rules = items
+            .iter()
+            .map(|item| (item, self.judge_sweep(item, filtered)));
+        let outcome = self.settle(items, rules)?;
+        if !filtered {
+            self.check_emptied(items, &items.iter().collect::<Vec<_>>())?;
+        }
+        Ok(outcome)
     }
 
     fn find(&self, args: &[OsString]) -> Outcome {
@@ -806,22 +857,52 @@ impl<'a> Rules<'a> {
         if last == 0 {
             return Ok(None); // One path only lists it.
         }
-        let sources = &parsed.operands[..last];
-        // The first path is always a source.
-        let targets = &parsed.operands[last.saturating_sub(parsed.uncertain).max(1)..];
-        let local = |paths: &[OsString]| -> Vec<OsString> {
-            let local = paths.iter().filter(|path| !is_remote(path));
-            local.cloned().collect()
-        };
         let mut items = Vec::new();
         if parsed.deletes {
-            // rsync writes through a link to the folder behind it.
-            items.extend(self.items(&local(targets), true)?);
+            // The first path is always a source.
+            for target in last.saturating_sub(parsed.uncertain).max(1)..=last {
+                items.extend(self.mirrored(&parsed, target)?);
+            }
         }
+        let staying = items.len();
         if parsed.removes_sources {
-            items.extend(self.items(&local(sources), false)?);
+            let sources = parsed.operands[..last].iter();
+            let local: Vec<_> = sources.filter(|path| !is_remote(path)).cloned().collect();
+            items.extend(self.items(&local, false)?);
         }
-        self.sweep(&items, false)
+        let rules = items
+            .iter()
+            .map(|item| (item, self.judge_sweep(item, false)));
+        let outcome = self.settle(&items, rules)?;
+        // A folder that rsync copies to stays, so it leaves nothing empty.
+        self.check_emptied(&items, &items[staying..].iter().collect::<Vec<_>>())?;
+        Ok(outcome)
+    }
+
+    /// The folders in which `rsync --delete` deletes when the operand at
+    /// `target` is the destination: `dest/src` for the source `src`, and
+    /// `dest` itself for `src/`.
+    fn mirrored(&self, parsed: &RsyncArgs, target: usize) -> Result<Vec<Item>, Refusal> {
+        let (sources, target) = (&parsed.operands[..target], &parsed.operands[target]);
+        if is_remote(target) {
+            return Ok(Vec::new());
+        }
+        let mut whole = parsed.whole_target;
+        let mut folders = Vec::new();
+        for source in sources {
+            match name_in_target(source) {
+                Some(name) => folders.push(Path::new(target).join(name).into_os_string()),
+                None => whole = true,
+            }
+        }
+        // rsync writes through a link to the folder behind it.
+        let mut items = self.items(&folders, true)?;
+        // A file is only replaced, as it is without `--delete`.
+        items.retain(|item| item.meta.is_dir());
+        if whole {
+            items.extend(self.items(std::slice::from_ref(target), true)?);
+        }
+        Ok(items)
     }
 }
 
@@ -868,6 +949,20 @@ fn empties(folder: &Path, items: &[&Item]) -> bool {
         }
     }
     visible > 0
+}
+
+/// Where Linux has mounted something, from its own list.
+fn mounted_disks() -> Vec<PathBuf> {
+    let mounts = std::fs::read("/proc/self/mounts").unwrap_or_default();
+    String::from_utf8_lossy(&mounts)
+        .lines()
+        .filter_map(|line| line.split(' ').nth(1))
+        .map(|folder| {
+            // The list has some characters as octal numbers.
+            let folder = folder.replace("\\040", " ").replace("\\011", "\t");
+            PathBuf::from(folder.replace("\\012", "\n").replace("\\134", "\\"))
+        })
+        .collect()
 }
 
 /// A system temporary folder, or the link to one.
@@ -1002,8 +1097,22 @@ struct FindArgs {
     starts_from_file: bool,
     follow: bool,
     deletes: bool,
-    /// A real test comes before the first action that deletes.
+    /// Every action that deletes comes after a test that picks out files.
     filtered: bool,
+}
+
+/// What is known of a find expression, or of a `(` group in it, up to the
+/// word being read.
+#[derive(Default)]
+struct FindGroup {
+    /// There is a filter since the last `-o`.
+    filtered: bool,
+    /// Something before the last `-o` has no filter.
+    unfiltered_before: bool,
+    /// A filter in front of the group applies to all of it.
+    filtered_outside: bool,
+    /// The group follows a `!`.
+    negated: bool,
 }
 
 impl FindArgs {
@@ -1056,21 +1165,55 @@ impl FindArgs {
     }
 
     fn read_tests(&mut self, tests: &[OsString]) {
-        let mut filtered = false;
+        self.filtered = true;
+        let mut group = FindGroup::default();
+        let mut outer = Vec::new();
+        // A test after `!` only leaves something out, so it is no filter. An
+        // age picks out files on either side of a date.
+        let mut negated = false;
         let mut index = 0;
         while let Some(test) = tests.get(index) {
             index += 1;
             let test = test.to_string_lossy();
+            let mut filter = false;
+            let mut age = false;
             match &*test {
+                "!" | "-not" => {
+                    negated = true;
+                    continue;
+                }
+                "(" => {
+                    let inner = FindGroup {
+                        filtered_outside: group.filtered || group.filtered_outside,
+                        negated,
+                        ..FindGroup::default()
+                    };
+                    outer.push(std::mem::replace(&mut group, inner));
+                }
+                ")" => {
+                    if let Some(around) = outer.pop() {
+                        let inner = std::mem::replace(&mut group, around);
+                        group.filtered |=
+                            inner.filtered && !inner.unfiltered_before && !inner.negated;
+                    }
+                }
+                "-o" | "-or" => {
+                    group.unfiltered_before |= !group.filtered;
+                    group.filtered = false;
+                }
+                "," => {
+                    group.unfiltered_before = false;
+                    group.filtered = false;
+                }
                 "-files0-from" => self.starts_from_file = true,
-                "-delete" => self.delete_here(filtered),
+                "-delete" => self.delete_here(&group),
                 "-exec" | "-execdir" | "-ok" | "-okdir" => {
                     let program = tests.get(index).map(Path::new).and_then(Path::file_name);
                     if program
                         .and_then(Program::from_name)
                         .is_some_and(|p| matches!(p, Program::Rm | Program::Unlink | Program::Mv))
                     {
-                        self.delete_here(filtered);
+                        self.delete_here(&group);
                     }
                     // Skip the command, so its words are not read as tests.
                     while let Some(word) = tests.get(index) {
@@ -1087,7 +1230,7 @@ impl FindArgs {
                     } else {
                         b"*?/"
                     };
-                    filtered |= tests.get(index).is_some_and(|pattern| {
+                    filter = tests.get(index).is_some_and(|pattern| {
                         !pattern
                             .as_bytes()
                             .iter()
@@ -1095,21 +1238,20 @@ impl FindArgs {
                     });
                     index += 1;
                 }
-                "-empty" | "-size" | "-used" | "-mtime" | "-atime" | "-ctime" | "-mmin"
-                | "-amin" | "-cmin" | "-Btime" | "-Bmin" | "-anewer" | "-cnewer" | "-Bnewer" => {
-                    filtered = true;
-                }
-                other if other.starts_with("-newer") => filtered = true,
+                "-empty" | "-size" | "-used" => filter = true,
+                "-mtime" | "-atime" | "-ctime" | "-mmin" | "-amin" | "-cmin" | "-Btime"
+                | "-Bmin" | "-anewer" | "-cnewer" | "-Bnewer" => age = true,
+                other if other.starts_with("-newer") => age = true,
                 _ => {}
             }
+            group.filtered |= age || (filter && !negated);
+            negated = false;
         }
     }
 
-    fn delete_here(&mut self, filtered: bool) {
-        if !self.deletes {
-            self.deletes = true;
-            self.filtered = filtered;
-        }
+    fn delete_here(&mut self, group: &FindGroup) {
+        self.deletes = true;
+        self.filtered &= group.filtered || group.filtered_outside;
     }
 }
 
@@ -1180,6 +1322,88 @@ const RSYNC_VALUES: [&str; 63] = [
     "zt",
 ];
 
+/// rsync options without a value. `--no-` in front of a name has none either.
+const RSYNC_FLAGS: [&str; 78] = [
+    "8-bit-output",
+    "acls",
+    "append",
+    "append-verify",
+    "archive",
+    "atimes",
+    "backup",
+    "blocking-io",
+    "cache",
+    "checksum",
+    "compress",
+    "copy-devices",
+    "copy-dirlinks",
+    "copy-links",
+    "copy-unsafe-links",
+    "crtimes",
+    "cvs-exclude",
+    "delay-updates",
+    "devices",
+    "dirs",
+    "executability",
+    "existing",
+    "extended-attributes",
+    "fake-super",
+    "force",
+    "from0",
+    "fsync",
+    "fuzzy",
+    "group",
+    "hard-links",
+    "human-readable",
+    "ignore-errors",
+    "ignore-existing",
+    "ignore-missing-args",
+    "ignore-non-existing",
+    "ignore-times",
+    "inc-recursive",
+    "inplace",
+    "ipv4",
+    "ipv6",
+    "itemize-changes",
+    "keep-dirlinks",
+    "links",
+    "mkpath",
+    "munge-links",
+    "new-compress",
+    "numeric-ids",
+    "old-args",
+    "old-compress",
+    "old-dirs",
+    "omit-dir-times",
+    "omit-link-times",
+    "one-file-system",
+    "open-noatime",
+    "owner",
+    "partial",
+    "perms",
+    "preallocate",
+    "progress",
+    "protect-args",
+    "prune-empty-dirs",
+    "quiet",
+    "recursive",
+    "relative",
+    "safe-links",
+    "secluded-args",
+    "size-only",
+    "sparse",
+    "specials",
+    "stats",
+    "super",
+    "times",
+    "trust-sender",
+    "update",
+    "verbose",
+    "whole-file",
+    "write-devices",
+    "xattrs",
+];
+
 #[derive(Default)]
 struct RsyncArgs {
     operands: Vec<OsString>,
@@ -1187,6 +1411,8 @@ struct RsyncArgs {
     /// parser does not know. Then the destination is an earlier one.
     uncertain: usize,
     deletes: bool,
+    /// The names of the sources do not say where in the destination it deletes.
+    whole_target: bool,
     removes_sources: bool,
     dry_run: bool,
 }
@@ -1205,20 +1431,33 @@ impl RsyncArgs {
                 }
             } else if let Some(name) = bytes.strip_prefix(b"--") {
                 let name = String::from_utf8_lossy(name);
-                match &*name {
+                let (name, attached) = match name.split_once('=') {
+                    Some((name, _)) => (name, true),
+                    None => (&*name, false),
+                };
+                parsed.whole_target |=
+                    matches!(name, "relative" | "files-from" | "delete-missing-args");
+                match name {
                     "del" => parsed.deletes = true,
                     "remove-source-files" | "remove-sent-files" => parsed.removes_sources = true,
                     "dry-run" | "list-only" => parsed.dry_run = true,
                     name if name.starts_with("delete") => parsed.deletes = true,
                     name if RSYNC_VALUES.contains(&name) => {
-                        rest.next();
+                        if !attached {
+                            rest.next();
+                        }
                     }
-                    name => after_unknown = !name.contains('='),
+                    name if name.starts_with("no-") || RSYNC_FLAGS.contains(&name) => {}
+                    _ => {
+                        parsed.whole_target = true;
+                        after_unknown = !attached;
+                    }
                 }
             } else if bytes.len() > 1 && bytes[0] == b'-' {
                 for (at, flag) in bytes.iter().enumerate().skip(1) {
                     match flag {
                         b'n' => parsed.dry_run = true,
+                        b'R' => parsed.whole_target = true,
                         b'e' | b'f' | b'T' | b'M' | b'B' | b'@' => {
                             if at + 1 == bytes.len() {
                                 rest.next();
@@ -1239,6 +1478,22 @@ impl RsyncArgs {
         self.operands.push(operand.to_os_string());
         self.uncertain = if may_be_value { self.uncertain + 1 } else { 0 };
     }
+}
+
+/// The local path that an rsync command copies to, if that is certain.
+pub(super) fn rsync_destination(args: &[OsString]) -> Option<OsString> {
+    let mut parsed = RsyncArgs::parse(args);
+    let certain = parsed.uncertain == 0 && parsed.operands.len() > 1;
+    let destination = parsed.operands.pop().filter(|_| certain)?;
+    (!is_remote(&destination)).then_some(destination)
+}
+
+/// The name that a source gets in the destination. `None` when rsync copies
+/// what is in the source, or when another computer decides what it names.
+fn name_in_target(source: &OsStr) -> Option<&OsStr> {
+    let name = source.as_bytes().rsplit(|byte| *byte == b'/').next()?;
+    let itself = !matches!(name, b"" | b"." | b"..") && !is_remote(source);
+    itself.then(|| OsStr::from_bytes(name))
 }
 
 /// `host:path`, `host::module` or `rsync://host/path`.

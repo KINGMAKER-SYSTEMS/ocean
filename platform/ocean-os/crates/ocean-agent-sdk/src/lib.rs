@@ -431,6 +431,14 @@ pub struct AgentTurnRequest {
     /// reviewer per session without editing `ocean.toml` + restarting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advisor: Option<AdvisorControl>,
+    /// Caller-chosen id for this turn (a random UUID), used as its `turn_id`.
+    /// Sending the same request with the same id again returns the first
+    /// answer and never starts the work twice; the same id with a different
+    /// request is refused as `message_id_conflict`. `None` leaves the turn
+    /// without that protection. Send it only when `GET /health` reports
+    /// `session_messages` of 1 or more: older daemons ignore the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<AgentTurnId>,
 }
 
 /// Per-turn control for the post-turn advisor observer (the fresh-context
@@ -484,6 +492,14 @@ pub struct AgentTurnResponse {
     /// [`ContextUsage::source`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_usage: Option<ContextUsage>,
+    /// Echo of [`AgentTurnRequest::message_id`]. Absent when the request had
+    /// none, or when the daemon does not support it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<AgentTurnId>,
+    /// True when an earlier request with the same `message_id` was already
+    /// answered: this is that turn, and nothing new was started.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repeated: bool,
 }
 
 /// Request payload for `POST /v1/agent/sessions`.
@@ -1742,6 +1758,7 @@ mod tests {
             client_context: None,
             max_turns: Some(3),
             advisor: None,
+            message_id: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains("\"prompt\""));
@@ -1847,6 +1864,7 @@ mod tests {
             client_context: None,
             max_turns: None,
             advisor: None,
+            message_id: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(!json.contains("thinking_level"));
@@ -1877,6 +1895,37 @@ mod tests {
             "missing client_context must default to None for back-compat"
         );
         assert_eq!(req.max_turns, None);
+    }
+
+    #[test]
+    fn message_id_fields_are_absent_unless_set() {
+        let id = Uuid::new_v4();
+        let turn = serde_json::json!({ "prompt": "hi", "cwd": "/tmp" });
+        let answer = serde_json::json!({
+            "ok": true,
+            "turn_id": id,
+            "session_id": id,
+            "status": "running",
+            "event_id_prefix": "",
+        });
+        let mut request: AgentTurnRequest = serde_json::from_value(turn.clone()).unwrap();
+        let mut response: AgentTurnResponse = serde_json::from_value(answer.clone()).unwrap();
+        assert_eq!((request.message_id, response.message_id), (None, None));
+        assert!(!response.repeated);
+        let request_json = serde_json::to_value(&request).unwrap();
+        let response_json = serde_json::to_value(&response).unwrap();
+        assert!(request_json.get("message_id").is_none());
+        assert!(response_json.get("message_id").is_none());
+        assert!(response_json.get("repeated").is_none());
+
+        request.message_id = Some(AgentTurnId(id));
+        response.message_id = Some(AgentTurnId(id));
+        response.repeated = true;
+        let request_json = serde_json::to_value(&request).unwrap();
+        let response_json = serde_json::to_value(&response).unwrap();
+        assert_eq!(request_json["message_id"], id.to_string());
+        assert_eq!(response_json["message_id"], id.to_string());
+        assert_eq!(response_json["repeated"], true);
     }
 
     #[test]
@@ -1922,6 +1971,7 @@ mod tests {
             }),
             max_turns: None,
             advisor: None,
+            message_id: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains("\"client_context\""));

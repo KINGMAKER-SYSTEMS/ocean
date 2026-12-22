@@ -247,6 +247,24 @@ target.
   Existing Room/agent completion adapters retain their separate contracts.
 - A positive OCEAN_PROMPT_TIMEOUT_SECS bounds the legacy synchronous prompt execution and returns HTTP 408, reporting and persisting the request's completed checkpointed `model_rounds` rather than zero; cancelled persistent Room turns read and persist the same checkpointed delta under their session lease. Unset or invalid values retain the existing unbounded handler behavior.
 - Agent turn intake reserves concurrency capacity before moving admission to a daemon-owned task. A disconnected caller can lose the ACK while the admitted turn continues.
+- `session_messages.rs` lets that caller send the turn again. With a
+  `message_id`, `agent_turn` looks the id up before it needs a turn slot and
+  holds a per-id lock through admission, so a repeat gets the first answer. The
+  id is the turn id. The row is written under the session lease before
+  `DurableTurnGuard` records the turn, and settled under the same lease through
+  `DurableTurnGuard::finish_message` or its abandoned path. A refusal before
+  the session file recorded the turn deletes the row; `lifecycle_unavailable`
+  comes after it and is repeated. Failed writes stay in memory, are retried
+  after 1 to 60 seconds and count as `message_writes_pending` in `/health`.
+  A row whose admission unwound is settled as failed when `RunningMessage` is
+  dropped. `message_not_saved` promises that nothing ran; an id that cannot be
+  looked up answers `message_lookup_failed` instead.
+  `SessionMessages::open` settles rows a dead daemon left `running` from the
+  session file, before intake. A restart may still continue the interrupted
+  turn (`turn_continuation.rs`) under a new turn id; the row does not follow it.
+  Turns without a `message_id` use none of this. Verify with
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon session_messages` and
+  `cargo test --locked -p ocean-daemon --test soak_faults message_id`.
 - `startup.rs` validates the optional login hub URL and bearer key alongside
   mesh peers. Startup diagnostics redact malformed hub settings. The
   supervised launcher loads both hub keys from `~/.config/ocean-rs/mesh.env`
@@ -282,15 +300,15 @@ target.
 - `main` first calls `ocean_runtime::tools::delete_guard::run_if_guard()`: the
   delete guard's programs are this executable under the names `rm`, `unlink`,
   `mv`, `find` and `rsync`. Nothing may run before that call, and a process
-  started under one of those names or from a guard folder must never become a
-  daemon.
+  started under one of those names or from a guard folder, also through a link,
+  must never become a daemon.
   `startup::install_delete_guard` installs the guard before
   `AgentRuntime::from_env`; `/health` reports `delete_guard` without paths.
   Verify with `cargo test --locked -p ocean-daemon --test delete_guard`, on
   macOS with both `/bin/bash` and Homebrew bash. Every test there that runs a
   command uses a new temporary `HOME` and first checks that it is not the
-  account's home. Never name `/`, a parent of the home folder or the real home
-  in a command; test those through `rules::decide`.
+  account's home. Never name `/`, a parent of the home folder, the real home or
+  a mounted disk in a command; test those through `rules::decide`.
 - `room_connection.rs` owns operator-only `GET/PUT /v1/rooms/connection`.
   First setup accepts one bounded, canonical service origin through the existing
   federation URL validator; strict object bodies reject duplicate/unknown fields.
@@ -647,7 +665,7 @@ target.
   carry it into Agent for direct turns and admitted persistent Room turns.
 - Session behavior lives in `ocean-agent`; route changes must not create a separate session model.
 - `extension_lifecycle.rs` is the metadata-only Stage A lifecycle authority: it owns deterministic source adaptation, synchronous registered-project classification, globally ordered non-blocking publication, bounded correlation, request-scoped exactly-once terminal authority, cleanup, and boot-local count/byte retention. `main.rs` wires only the nine ratified authoritative producers; `session_stopped` remains schema-only. This boundary must not gain process launch, transport, registry mutation, routes, persistence, Observatory coupling, or content-bearing fields.
-- `extension_registry.rs` and its private `src/extension_registry/` child are the sole coherent extension registry authority. Shared-lock reads preserve the three A0 schema shapes, strict fourth-file service authority, descriptor/reparse-safe artifacts, digests and inspect/doctor behavior. The internal A3a writer owns local acquisition, mutations, journaled four-file publication/recovery, retention and exact grant confirmation; it is not bound into AppState, startup, routes, CLI or live supervision. Strict `stage-a-publication.json` is created only by complete journaled or atomic absent-root publication; marked missing companions fail incomplete, unmarked A0 absence remains the sole empty upgrade form. The `registry-portability-check` feature removes only daemon route coupling and excludes the Unix-only writer for the actual-source Windows reader; it never weakens reader or platform validation. The child contract owns transaction details and narrow fixtures. Independent A3a acceptance and later A3b/A4/A5 authority remain separate.
+- `extension_registry.rs` and its private `src/extension_registry/` child are the sole coherent extension registry authority. Shared-lock reads preserve the three A0 schema shapes, strict fourth-file service authority, descriptor/reparse-safe artifacts, digests and inspect/doctor behavior. The internal A3a writer owns local acquisition, mutations, journaled four-file publication/recovery, retention and exact grant confirmation; it is not bound into AppState, routes, CLI or live supervision. `main` awaits `start_extension_host`, which runs `recover_at_startup` before it creates and starts the supervisor, so an interrupted change is finished or undone before anything reads the registry. A failed recovery logs one fixed code and never stops the daemon, and a config folder without extensions gains no files. Strict `stage-a-publication.json` is created only by complete journaled or atomic absent-root publication; marked missing companions fail incomplete, unmarked A0 absence remains the sole empty upgrade form. The `registry-portability-check` feature removes only daemon route coupling and excludes the Unix-only writer for the actual-source Windows reader; it never weakens reader or platform validation. The child contract owns transaction details and narrow fixtures. Independent A3a acceptance and later A3b/A4/A5 authority remain separate.
 - Recursive package hashing keeps its 64 KiB read buffer on the heap. Preserve
   the frozen digest encoding, descriptor traversal, and byte/count/depth limits.
   The Unix small-stack regression isolates its worker in a bounded subprocess:
@@ -1390,6 +1408,7 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
 - `cargo test -p ocean-daemon registry_entry_ --locked -- --test-threads=1`
 - `cargo test -p ocean-daemon extension_service:: --locked -- --nocapture --test-threads=1`
 - `cargo test -p ocean-daemon --locked --no-run`
+- `cargo test --locked -p ocean-daemon --bin ocean-daemon extension_registry::startup_tests` and `cargo test --locked -p ocean-daemon --test extension_startup`
 - `cargo zigbuild --manifest-path crates/ocean-daemon/tests/windows-portability/Cargo.toml --features registry-portability-check --target x86_64-pc-windows-gnu`
 - `cargo test -p ocean-daemon fs_ -- --nocapture`
 - `cargo test -p ocean-daemon metrics::tests:: -- --nocapture`

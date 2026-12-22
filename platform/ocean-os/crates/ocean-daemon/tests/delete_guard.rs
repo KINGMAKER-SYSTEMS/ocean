@@ -36,7 +36,7 @@ const DAEMON: &str = env!("CARGO_BIN_EXE_ocean-daemon");
 /// Set in the process that runs a test's commands.
 const SAMPLE_ROOT: &str = "DELETE_GUARD_SAMPLE_ROOT";
 
-const SAMPLE_FILES: [&str; 26] = [
+const SAMPLE_FILES: [&str; 28] = [
     ".config/gh/hosts.yml",
     ".config/gh/config.yml",
     ".config/settings.json",
@@ -58,6 +58,8 @@ const SAMPLE_FILES: [&str; 26] = [
     ".nvm/versions/node",
     "Documents/one.txt",
     "Documents/two.txt",
+    "Library/Application Support/app/profile/state.db",
+    "Library/Application Support/other/state.db",
     "Library/Caches/app/x",
     "Library/Keychains/login",
     "dev/project/src/main.rs",
@@ -268,6 +270,11 @@ impl Bed {
         self.state().join("delete-guard").join(name)
     }
 
+    /// The path of that folder that commands get.
+    fn guard_path(&self) -> String {
+        self.state().join("delete-guard/bin").display().to_string()
+    }
+
     fn working_in(&mut self, folder: &str) {
         self.working = self.home.join(folder);
     }
@@ -422,8 +429,17 @@ fn protected_folders_survive_rm() {
             bed.refused(command).await;
         }
         if cfg!(target_os = "macos") {
-            bed.refused("rm -rf ~/Library/Keychains").await;
-            bed.refused("rm -rf ~/Library/*").await;
+            for command in [
+                "rm -rf ~/Library/*",
+                "rm -rf ~/Library/Keychains",
+                // Its only item.
+                "rm -rf ~/Library/Keychains/*",
+                "rm -rf ~/Library/Application\\ Support",
+                "rm -rf ~/Library/Application\\ Support/*",
+                "rm -rf \"$HOME/Library/Application Support/app\"",
+            ] {
+                bed.refused(command).await;
+            }
         }
         if bed.exists(".CONFIG") {
             bed.refused("rm -rf ~/.CONFIG/GH").await;
@@ -473,6 +489,10 @@ fn protected_folders_survive_mv_find_and_rsync() {
                 "find ~/.config/gh -name '*.yml' -delete",
                 "find ~/Documents -type f -delete",
                 "find ~/Documents -name '*' -delete",
+                "find ~/Documents -type f ! -name one.txt -delete",
+                "find ~/Documents -name .git -prune -o -type f -delete",
+                "find ~/Documents/* -delete",
+                "find ~/Documents/* -type f -exec rm {} +",
             ] {
                 bed.refused(command).await;
             }
@@ -581,16 +601,19 @@ fn one_file_per_call_can_leave_a_sealed_folder() {
                 folder.count()
             };
             let many = bed.home.join(".local/share/many");
-            for command in [
-                "for f in ~/.local/share/many/*; do rm \"$f\"; done",
-                "printf '%s\\n' ~/.local/share/many/* | xargs -n1 rm",
-                "printf '%s\\n' ~/.local/share/many/* | xargs -n1 -P8 rm",
-            ] {
+            let fill = || async {
                 std::fs::create_dir_all(&many).unwrap();
                 for index in 0..12 {
                     std::fs::write(many.join(index.to_string()), "x").unwrap();
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            for command in [
+                "for f in ~/.local/share/many/*; do rm \"$f\"; done",
+                "printf '%s\\n' ~/.local/share/many/* | xargs -n1 rm",
+                "printf '%s\\n' ~/.local/share/many/* | xargs -n1 -P8 rm",
+            ] {
+                fill().await;
                 let error = bed.bash(command).await.expect_err(command);
                 assert!(
                     error.contains("only one file per command can be removed from this folder"),
@@ -598,19 +621,21 @@ fn one_file_per_call_can_leave_a_sealed_folder() {
                 );
                 assert_eq!(left(), 11, "`{command}`");
             }
+            // The parallel command can have removed any of them.
+            fill().await;
             // A new call may remove another one, and one call may retry it.
             bed.allowed("rm ~/.local/share/many/5").await;
             bed.allowed("rm ~/.local/share/many/6; rm -f ~/.local/share/many/6")
                 .await;
-            assert_eq!(left(), 9);
+            assert_eq!(left(), 10);
 
             // Without the call's variables there is no allowance.
             let error = bed
                 .bash("unset OCEAN_GUARD_CALL; rm ~/.local/share/many/7")
                 .await
-                .unwrap();
+                .unwrap_err();
             assert!(error.contains("ocean: refused: "), "{error}");
-            assert_eq!(left(), 9);
+            assert_eq!(left(), 10);
         },
     );
 }
@@ -718,6 +743,10 @@ fn ordinary_commands_still_work() {
         bed.allowed("find ~/Documents -name .DS_Store -delete")
             .await;
         gone("Documents/.DS_Store");
+        std::fs::create_dir_all(bed.home.join("dev/other/node_modules/x")).unwrap();
+        bed.allowed("find ~/dev/* -name node_modules -prune -exec rm -rf {} +")
+            .await;
+        gone("dev/other/node_modules");
         bed.allowed("rm -f ~/.config/no-such-file").await;
         bed.allowed("cp src/main.rs ~/.config/ && touch x && mv x ~/.local/bin/")
             .await;
@@ -740,6 +769,23 @@ fn rsync_still_works() {
         bed.allowed("mkdir out && touch out/old && rsync -a --delete src/ out/")
             .await;
         assert!(!bed.exists("dev/project/out/old"));
+        // Without the slash it deletes only in the folder of that name.
+        bed.allowed("mkdir -p ~/Documents/src && touch ~/Documents/src/old")
+            .await;
+        bed.allowed("rsync -a --delete src ~/Documents/").await;
+        assert!(bed.exists("Documents/src/main.rs") && bed.exists("Documents/one.txt"));
+        assert!(!bed.exists("Documents/src/old"));
+        bed.refused("rsync -a --delete src/ ~/Documents/").await;
+        // The half of rsync that writes counts as checked only below a command
+        // that was checked for the same folder.
+        bed.refused("rsync --server -r --delete . ~/Documents/")
+            .await;
+        bed.script("local-shell", "#!/bin/sh\nshift\nexec \"$@\"\n");
+        bed.refused(&format!(
+            "rsync -a --delete -e {}/bin/local-shell src/ host:\"$HOME/Documents/\"",
+            bed.root.display()
+        ))
+        .await;
     });
 }
 
@@ -777,7 +823,7 @@ fn argv_mode_is_guarded() {
         let text = run_tool(&tool, json!({ "argv": ["npm", "ls"] }))
             .await
             .unwrap();
-        let guard = format!("path={}:", bed.guard_folder().display());
+        let guard = format!("path={}:", bed.guard_path());
         assert!(text.starts_with(&guard), "{text}");
         let error = run_tool(&tool, json!({ "argv": ["npm", "clean"] }))
             .await
@@ -812,6 +858,13 @@ fn a_refusal_turns_the_result_into_an_error() {
             let error = bed.refused("rm -rf ~/Documents/*").await;
             assert!(error.contains("this would empty "), "{error}");
 
+            // Also with a clean environment, as `sudo` makes one, and only in
+            // the call that ran the command.
+            let clean =
+                "env -i PATH=\"$PATH\" HOME=\"$HOME\" rm -rf ~/.config/gh 2>/dev/null; true";
+            let (_, other) = tokio::join!(bed.refused(clean), bed.bash("sleep 1; echo fine"));
+            assert_eq!(other.unwrap(), "fine\n\n[exit 0]");
+
             // A command that times out still reports its refusal.
             let error = run_tool(
                 &bed.tool(),
@@ -844,6 +897,9 @@ fn refusals_are_recorded_and_counted() {
         assert_eq!(status.reason, None);
         assert_eq!(status.refusals_since_start, 0);
         assert_eq!(status.last_refusal_at, None);
+        // It exists before the first refusal, which `sudo` can make as root.
+        let path = bed.state().join("delete-guard.jsonl");
+        assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
         assert!(bed.record().is_empty(), "the self-test was recorded");
 
         bed.refused("SECRET=hunter2 rm -rf ~/.config/gh").await;
@@ -866,9 +922,7 @@ fn refusals_are_recorded_and_counted() {
         chrono::DateTime::parse_from_rfc3339(record[0]["time"].as_str().unwrap()).unwrap();
         assert_eq!(record[1]["result"], "allowed_one");
         assert!(record[1]["paths"][0].as_str().unwrap().ends_with("old.txt"));
-        let path = bed.state().join("delete-guard.jsonl");
         assert!(!std::fs::read_to_string(&path).unwrap().contains("hunter2"));
-        assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
 
         // Parallel refusals never mix, and long lists are cut.
         bed.refused("for i in $(seq 40); do rm -rf ~/.config/gh & done; wait")
@@ -983,7 +1037,7 @@ fn nested_shells_and_strict_scripts_work() {
         let text = bed
             .allowed(r#"echo "$PATH"; bash -c 'bash -lc "bash -c \"echo \\\$PATH\""'"#)
             .await;
-        let guard = bed.guard_folder().display().to_string();
+        let guard = bed.guard_path();
         let paths: Vec<&str> = text.lines().take(2).collect();
         for path in &paths {
             assert_eq!(path.split(':').next(), Some(&*guard), "{path}");
@@ -1078,7 +1132,7 @@ fn a_trace_shows_only_the_script() {
         let script = bed.script("traced", "#!/bin/bash\necho one\nrm -f nothing\n");
         let text = bed.allowed(&format!("bash -x {}", script.display())).await;
         let trace: Vec<&str> = text.lines().filter(|l| l.starts_with('+')).collect();
-        let guard = format!("+ {}/rm -f nothing", bed.guard_folder().display());
+        let guard = format!("+ {}/rm -f nothing", bed.guard_path());
         assert_eq!(trace, ["+ echo one", "+ rm -f nothing", &guard]);
     });
 }
@@ -1116,6 +1170,158 @@ fn a_guard_program_under_another_name_is_not_a_daemon() {
                 .unwrap();
             assert_eq!(output.status.code(), Some(126), "{output:?}");
             assert_eq!(bed.snapshot(), before);
+        },
+    );
+}
+
+#[test]
+fn a_link_to_a_guard_program_works_like_the_program() {
+    in_sample_home(
+        "a_link_to_a_guard_program_works_like_the_program",
+        |mut bed| async move {
+            bed.guard_with(GuardConfig {
+                protect: vec!["~/dev/other".to_owned()],
+                ..bed.config()
+            })
+            .await;
+            // A daemon could not listen here either.
+            let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = taken.local_addr().unwrap();
+            // Build tools link the programs they find into a folder of their own.
+            bed.allowed("mkdir t && ln -s \"$(type -P rm)\" t/rm && ln -s \"$(type -P rm)\" t/del")
+                .await;
+            for link in ["t/rm", "t/del"] {
+                let run = format!("export OCEAN_BIND={address}; {link}");
+                bed.refused(&format!("{run} -rf ~/dev/other")).await;
+                bed.allowed(&format!("{run} -rf build")).await;
+                assert!(!bed.exists("dev/project/build"), "{link}");
+                bed.refill().await;
+            }
+        },
+    );
+}
+
+#[test]
+fn a_saved_path_of_a_guard_program_survives_restarts() {
+    in_sample_home(
+        "a_saved_path_of_a_guard_program_survives_restarts",
+        |mut bed| async move {
+            let text = bed.allowed("type -P find").await;
+            let saved = text.lines().next().unwrap().to_owned();
+            assert_eq!(saved, format!("{}/find", bed.guard_path()));
+            // A second daemon that shares the state folder leaves it alone.
+            let first = bed.guard.clone();
+            bed.guard_with(GuardConfig {
+                revision: "second".to_owned(),
+                ..bed.config()
+            })
+            .await;
+            let text = bed.allowed("type -P find").await;
+            assert!(text.contains("/second-"), "{text}");
+            bed.refused("rm -rf ~/.config/gh").await;
+            assert_eq!(bed.guard.status().refusals_since_start, 1);
+            assert_eq!(first.status().refusals_since_start, 0);
+            drop(first);
+
+            for revision in ["third", "fourth", "fifth"] {
+                // The daemon stops before the next one starts.
+                bed.guard_with(GuardConfig {
+                    enabled: false,
+                    ..bed.config()
+                })
+                .await;
+                bed.guard_with(GuardConfig {
+                    revision: revision.to_owned(),
+                    ..bed.config()
+                })
+                .await;
+                assert_eq!(bed.guard.status().state, GuardState::Active);
+                let text = bed.allowed("type -P find").await;
+                assert_eq!(text.lines().next(), Some(&*saved), "{revision}");
+                // As a build does that was configured in an Ocean shell.
+                let output = Command::new(&saved)
+                    .args(["build", "-delete"])
+                    .current_dir(&bed.working)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{output:?}");
+                assert!(!bed.exists("dev/project/build"));
+                bed.refill().await;
+            }
+            // It is put back when it is gone.
+            std::fs::remove_file(Path::new(&saved).parent().unwrap()).unwrap();
+            let text = bed.allowed("type -P find").await;
+            assert_eq!(text.lines().next(), Some(&*saved));
+        },
+    );
+}
+
+#[test]
+fn a_wrapper_that_runs_the_next_program_on_the_path_works() {
+    in_sample_home(
+        "a_wrapper_that_runs_the_next_program_on_the_path_works",
+        |mut bed| async move {
+            let folder = bed.root.join("tmp/wrappers");
+            std::fs::create_dir(&folder).unwrap();
+            // It gives up instead of going on for ever.
+            let wrapper = |run: &str| {
+                format!(
+                    "#!/bin/bash\nname=${{0##*/}}\necho >>\"$TMPDIR/rounds\"\n\
+                     [ \"$(grep -c '' \"$TMPDIR/rounds\")\" -lt 100 ] || exit 99\n\
+                     for next in $(type -aP \"$name\"); do\n  \
+                     [ \"$next\" -ef \"$0\" ] || {{ {run} \"$next\" \"$@\"; exit; }}\ndone\n"
+                )
+            };
+            let rounds = || {
+                let file = bed.root.join("tmp/rounds");
+                let text = std::fs::read_to_string(&file).unwrap_or_default();
+                let _ = std::fs::remove_file(file);
+                text.lines().count()
+            };
+            let path = "export PATH=\"$TMPDIR/wrappers:$PATH\"\n";
+            std::fs::write(bed.home.join(".bash_profile"), path).unwrap();
+            for run in ["exec", ""] {
+                write_program(&folder.join("rm"), &wrapper(run));
+                write_program(&folder.join("find"), &wrapper(run));
+                bed.guard = DeleteGuard::new(bed.config());
+                bed.allowed("true").await;
+                rounds();
+                bed.allowed("rm -rf build").await;
+                assert_eq!(rounds(), 1, "`{run}`");
+                assert!(!bed.exists("dev/project/build"));
+                bed.refill().await;
+                bed.allowed("find build -delete").await;
+                assert!(rounds() < 100, "`{run}`");
+                assert!(!bed.exists("dev/project/build"));
+                bed.refill().await;
+                bed.refused("rm -rf ~/.config/gh").await;
+                assert_eq!(rounds(), 0, "`{run}`");
+            }
+            // A `find` below another one is no sign of a wrapper.
+            let real = "#!/bin/sh\necho >>\"$TMPDIR/rounds\"\nexec /usr/bin/find \"$@\"\n";
+            write_program(&folder.join("find"), real);
+            bed.allowed(r"find . -maxdepth 0 -exec sh -c 'find . -maxdepth 0' \;")
+                .await;
+            assert_eq!(rounds(), 2);
+            // Nor are many, in a script that calls itself for each folder.
+            let walk =
+                "#!/bin/sh\nfind \"$1\" -mindepth 1 -maxdepth 1 -type d -exec \"$0\" {} \\;\n";
+            write_program(&bed.root.join("tmp/walk"), walk);
+            bed.allowed("mkdir -p d/2/3/4/5/6/7/8/9/10/11/12 && \"$TMPDIR/walk\" d")
+                .await;
+            assert_eq!(rounds(), 12);
+            // One script under several names, which moves files to a trash
+            // folder as `rm`.
+            let script = "#!/bin/sh\nname=${0##*/}\necho \"$name\" >>\"$TMPDIR/rounds\"\n\
+                 [ \"$name\" = rm ] || exec \"/usr/bin/$name\" \"$@\"\n\
+                 mkdir -p \"$TMPDIR/trash\" && exec /bin/mv \"$@\" \"$TMPDIR/trash\"\n";
+            write_program(&folder.join("rm"), script);
+            std::fs::remove_file(folder.join("find")).unwrap();
+            std::fs::hard_link(folder.join("rm"), folder.join("find")).unwrap();
+            bed.allowed(r"find build -name out -exec rm {} \;").await;
+            assert_eq!(rounds(), 2);
+            assert!(!bed.exists("dev/project/build/out"));
+            assert!(bed.root.join("tmp/trash/out").exists());
         },
     );
 }
@@ -1249,6 +1455,7 @@ fn a_refusal_stands_when_it_cannot_be_recorded() {
             bed.allowed("true").await;
             // A folder in the record's place cannot be written, even by root.
             let record = bed.state().join("delete-guard.jsonl");
+            std::fs::remove_file(&record).unwrap();
             std::fs::create_dir(&record).unwrap();
             let before = bed.snapshot();
             for command in [
@@ -1412,7 +1619,7 @@ fn startup_removes_old_guard_folders() {
             ..bed.config()
         });
         let left = std::fs::read_dir(&guards).unwrap().count();
-        assert_eq!(left, 4, "own, most recent other, not-a-guard and one");
+        assert_eq!(left, 5, "own, most recent other, not-a-guard, one and bin");
     });
 }
 
