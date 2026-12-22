@@ -526,6 +526,9 @@ failover. For each turn and manual compaction, Ocean reads the selected
 Ollama model's configured serving context from `/api/show`, falling back to
 the loaded runner's context from `/api/ps` when sizing is automatic. On older
 Ollama versions, Ocean reads a model-specific `num_ctx` when available.
+The same `/api/show` read decides whether the model is sent images: only when
+its `capabilities` list `vision`. A model whose server does not say, and any
+llama.cpp or generic OpenAI-compatible model, gets a text note instead.
 llama.cpp reports its per-slot context via
 `/props` with model autoload disabled. Ocean reserves up to 2,048 tokens for
 output on these native routes. If serving metadata is unavailable, the native
@@ -536,7 +539,7 @@ Set `OCEAN_LOCAL_CONTEXT_WINDOWS` to a JSON object to override the budget for
 exact provider-qualified routes. This also works for generic OpenAI-compatible
 servers, which have no standard context metadata field. Use the actual serving
 window for each model. A valid explicit override takes precedence over
-discovery.
+discovery; Ollama is then still asked about images.
 
 | Provider | Picker model list | Base URL override | Default base URL |
 |---|---|---|---|

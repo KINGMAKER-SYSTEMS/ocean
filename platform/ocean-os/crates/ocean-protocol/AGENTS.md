@@ -110,6 +110,11 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   ends the probe, so the listing never adds a timeout to such a turn. An
   explicit `OCEAN_LOCAL_CONTEXT_WINDOWS` entry still wins. Verify with
   `cargo test --locked -p ocean-protocol --lib local_context`.
+- The same `/api/show` read says whether an Ollama or mesh model takes images
+  (`BackendServing::vision`): only when its `capabilities` list `vision`, asked
+  every turn even with an `OCEAN_LOCAL_CONTEXT_WINDOWS` entry. llama.cpp,
+  `openai-compatible`, and any backend that does not say stay text-only, and
+  the encoder's note in place of a screenshot tells the model not to retry.
 - `local_context` probes native routes and shares canonical Ollama names, context parsing and
   llama.cpp no-autoload request construction with daemon discovery.
   Direct JSON tests cover listing precedence, token bounds, llama.cpp settings,

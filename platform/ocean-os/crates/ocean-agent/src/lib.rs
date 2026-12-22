@@ -485,7 +485,10 @@ struct RuntimeState {
 }
 
 impl RuntimeState {
-    async fn refresh_local_context(&mut self, env: &ProviderEnv) {
+    /// Take the context window and image support of a local model from its
+    /// backend. The model starts each turn without image support, so a backend
+    /// that does not answer this time leaves it off.
+    async fn refresh_local_model(&mut self, env: &ProviderEnv) {
         let selection = &mut self.provider_config.selection;
         let override_window = ocean_providers::configured_local_context_window(
             env,
@@ -493,11 +496,11 @@ impl RuntimeState {
             &selection.model,
             selection.max_output_tokens,
         );
-        let window = match override_window {
-            Some(window) => Some(window),
-            None => ocean_protocol::local_context::backend_context_window(&self.model).await,
-        };
-        if let Some(window) = window.filter(|window| *window >= 2) {
+        let serving =
+            ocean_protocol::local_context::backend_serving(&self.model, override_window).await;
+        // Only ever turned on here: hosted models set their own.
+        self.model.supports_images |= serving.vision;
+        if let Some(window) = serving.context_window.filter(|window| *window >= 2) {
             if window <= self.model.max_tokens {
                 self.model.max_tokens = window / 2;
                 selection.max_output_tokens = self.model.max_tokens;
@@ -2212,7 +2215,7 @@ impl AgentRuntime {
                 .await
         } else {
             let mut snapshot = snapshot.clone();
-            snapshot.refresh_local_context(&self.turn_env()).await;
+            snapshot.refresh_local_model(&self.turn_env()).await;
             self.run_prompt(req, control, &snapshot, reuse_accepted_user)
                 .await
         }
@@ -3092,7 +3095,7 @@ impl AgentRuntime {
                 Err(error) => return Ok(fail(format!("compact: {error}"), &start)),
             };
         }
-        snapshot.refresh_local_context(&self.turn_env()).await;
+        snapshot.refresh_local_model(&self.turn_env()).await;
         let model = snapshot.model.clone();
 
         // Protected window FIRST: if nothing would be elided (short session),
@@ -10517,6 +10520,68 @@ mod tests {
         (format!("http://{address}/v1"), server)
     }
 
+    /// Each turn asks the backend afresh whether the model takes images: on
+    /// when `/api/show` lists `vision`, off when it does not, and off again
+    /// when the backend no longer answers.
+    #[tokio::test]
+    async fn a_local_turn_sends_images_only_while_the_backend_reports_vision() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for capabilities in [&["tools", "vision"][..], &["tools"], &["vision"]] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let (mut request, mut length) = (String::new(), 0);
+                loop {
+                    let mut line = String::new();
+                    assert!(socket.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    request.push_str(&line);
+                }
+                socket.read_exact(&mut vec![0; length]).await.unwrap();
+                assert!(request.starts_with("POST /api/show "), "{request}");
+                let body = serde_json::json!({
+                    "capabilities": capabilities,
+                    "serving_context_length": 65_536,
+                })
+                .to_string();
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n", body.len());
+                socket
+                    .get_mut()
+                    .write_all(format!("{head}Connection: close\r\n\r\n{body}").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let env = provider_env(&[
+            ("OCEAN_MODEL", "ollama/fixture"),
+            ("OCEAN_OLLAMA_BASE_URL", &base_url),
+        ]);
+        let config = resolve_provider_config(&env).unwrap();
+        let mut rt = runtime_with_env(dir.path().to_path_buf(), config, Some(env));
+        let provider = Arc::new(CapturingCompactProvider::default());
+        rt.test_turn_provider = Some(TestCompactProvider(provider.clone()));
+
+        // The backend is gone by the fourth turn.
+        for expected in [true, false, true, false] {
+            let response = rt
+                .prompt(prompt_req("look", None), PromptControl::yolo(false))
+                .await;
+            assert!(response.ok, "{}", response.stderr);
+            let (model, ..) = provider.request.lock().unwrap().take().unwrap();
+            assert_eq!(model.provider, "ollama");
+            assert_eq!(model.supports_images, expected);
+        }
+        server.await.unwrap();
+    }
+
     #[tokio::test]
     async fn local_context_probe_failure_keeps_old_tool_output_in_resumed_chat() {
         let (base, server) = local_context_fixture(None).await;
@@ -13772,7 +13837,7 @@ done
         for fallback in ["cursor/auto,ollama/fixture", "cursor/auto"] {
             let dir = tempfile::tempdir().unwrap();
             let env = provider_env(&[
-                ("OCEAN_MESH_PEERS", "studio=http://studio.example.test/v1"),
+                ("OCEAN_MESH_PEERS", "studio=http://127.0.0.1:1/v1"),
                 ("OCEAN_LOCAL_FALLBACK", fallback),
                 ("OCEAN_PROVIDER_FALLBACK", "cursor/auto"),
                 (
@@ -13847,6 +13912,8 @@ done
                         "fake-ok,ollama/skipped,ollama/allowed",
                     ),
                     ("OCEAN_LOCAL_CONTEXT_WINDOWS", r#"{"ollama/allowed":32768}"#),
+                    // Closed: the turn asks the backend about images.
+                    ("OCEAN_OLLAMA_BASE_URL", "http://127.0.0.1:1/v1"),
                 ];
                 if primary_ready {
                     vars.push(("DEEPSEEK_API_KEY", "fixture"));
@@ -13964,6 +14031,7 @@ done
             Some(provider_env(&[
                 ("OCEAN_PROVIDER_FALLBACK", "ollama/fixture,fake-ok"),
                 ("OCEAN_LOCAL_CONTEXT_WINDOWS", r#"{"ollama/fixture":32768}"#),
+                ("OCEAN_OLLAMA_BASE_URL", "http://127.0.0.1:1/v1"),
             ])),
         );
         runtime.test_dispatch_status.insert("ollama", 503);
@@ -13992,7 +14060,7 @@ done
             dir.path().to_path_buf(),
             provider_config(ProviderId::Fake, "fake-ok", false),
             Some(provider_env(&[
-                ("OCEAN_MESH_PEERS", "studio=http://studio.example.test/v1"),
+                ("OCEAN_MESH_PEERS", "studio=http://127.0.0.1:1/v1"),
                 ("OCEAN_LOCAL_FALLBACK", "ollama/fixture"),
                 (
                     "OCEAN_LOCAL_CONTEXT_WINDOWS",

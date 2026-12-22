@@ -682,7 +682,14 @@ fn convert_messages(
                     if !text.is_empty() {
                         text.push('\n');
                     }
-                    text.push_str("[screenshot omitted: this model has no image input]");
+                    // It must also say a retry is pointless: a model told only that
+                    // the image was omitted asked again until its step limit.
+                    text.push_str(
+                        "[screenshot omitted: this model is not taking images. Do not take \
+                         another screenshot; it will be omitted too. Use a tool that returns \
+                         text (browser_read_page for a web page), or say you cannot see the \
+                         screen.]",
+                    );
                 }
                 out.push(json!({
                     "role": "tool",
@@ -3177,6 +3184,10 @@ mod tests {
         assert!(
             text.contains("[screenshot omitted"),
             "omission note missing: {text}"
+        );
+        assert!(
+            text.contains("Do not take another screenshot") && text.contains("browser_read_page"),
+            "the note must stop a retry and name another way: {text}"
         );
         assert!(
             !serde_json::to_string(&out).unwrap().contains("image_url"),

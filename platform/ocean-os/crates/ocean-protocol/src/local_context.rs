@@ -8,9 +8,29 @@ use std::{sync::OnceLock, time::Duration};
 const PROBE_TIMEOUT: Duration = Duration::from_millis(750);
 const MAX_METADATA_BYTES: usize = 1024 * 1024;
 
-/// Return the serving context for the selected route when the backend reports
-/// one. Training context metadata alone does not describe the loaded runner.
-pub async fn backend_context_window(model: &Model) -> Option<u32> {
+/// What a native local route's backend reports about the selected model.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct BackendServing {
+    /// The serving context. Training context metadata alone does not describe
+    /// the loaded runner.
+    pub context_window: Option<u32>,
+    /// The backend's `/api/show` lists `vision` for this model. False when it
+    /// does not, or when nothing is known (llama.cpp, an unreachable peer, a
+    /// server too old to report capabilities).
+    pub vision: bool,
+}
+
+/// Read what the selected route's backend reports. An operator's `configured`
+/// context window wins, and only the capability is then asked for.
+pub async fn backend_serving(model: &Model, configured: Option<u32>) -> BackendServing {
+    let mut serving = BackendServing::default();
+    let window = read_backend(model, configured, &mut serving.vision).await;
+    serving.context_window = configured.or(window);
+    serving
+}
+
+/// The context window the backend reports; sets `vision` when it reports that.
+async fn read_backend(model: &Model, configured: Option<u32>, vision: &mut bool) -> Option<u32> {
     // A mesh peer is read like Ollama first, the server most peers run; a
     // server without Ollama's endpoints answers them with an error and is read
     // from its `/v1/models` listing instead.
@@ -45,6 +65,10 @@ pub async fn backend_context_window(model: &Model) -> Option<u32> {
         })
         .as_ref()?;
     if model.provider == "llama-cpp" {
+        // It has no capability report, so a configured window leaves nothing to ask.
+        if configured.is_some() {
+            return None;
+        }
         let props = metadata(llama_cpp_props(client, root.join("props").ok()?, &model.id)).await?;
         return llama_cpp_context(&props);
     }
@@ -56,9 +80,15 @@ pub async fn backend_context_window(model: &Model) -> Option<u32> {
     )
     .await
     {
+        *vision = info["capabilities"]
+            .as_array()
+            .is_some_and(|listed| listed.iter().any(|capability| capability == "vision"));
         if let Some(window) = configured_ollama_context(&info) {
             return Some(window);
         }
+    }
+    if configured.is_some() {
+        return None;
     }
     // A server that does not answer at all (an offline peer) is asked nothing
     // more, so the probe costs such a route no more time than before.
@@ -320,7 +350,13 @@ mod tests {
             16_384,
             2_048,
         );
-        assert_eq!(backend_context_window(&model).await, Some(32_768));
+        assert_eq!(
+            backend_serving(&model, None).await,
+            BackendServing {
+                context_window: Some(32_768),
+                vision: false
+            }
+        );
         server.await.unwrap();
     }
 
@@ -394,7 +430,18 @@ mod tests {
 
         async fn context_window_at(&self, path: &str, provider: &str, id: &str) -> Option<u32> {
             let base = format!("http://{}{path}", self.address);
-            backend_context_window(&Model::openai_compat(provider, id, base, 16_384, 2_048)).await
+            backend_serving(
+                &Model::openai_compat(provider, id, base, 16_384, 2_048),
+                None,
+            )
+            .await
+            .context_window
+        }
+
+        async fn serving(&self, provider: &str, configured: Option<u32>) -> BackendServing {
+            let base = format!("http://{}/v1", self.address);
+            let model = Model::openai_compat(provider, "m", base, 16_384, 2_048);
+            backend_serving(&model, configured).await
         }
 
         fn take_requests(&self) -> Vec<String> {
@@ -554,6 +601,73 @@ mod tests {
             Some(65_536)
         );
         assert_eq!(configured.take_requests(), ["POST /api/show"]);
+    }
+
+    #[tokio::test]
+    async fn vision_is_true_only_when_the_backend_reports_it() {
+        for (show, expected) in [
+            (
+                json!({"capabilities": ["completion", "vision", "tools"]}),
+                true,
+            ),
+            (json!({"capabilities": ["completion", "tools"]}), false),
+            // An older server, or a report of another shape, says nothing.
+            (json!({"model_info": {}}), false),
+            (json!({"capabilities": "vision"}), false),
+        ] {
+            let server = Fixture::serve(vec![("POST /api/show", show.to_string())]).await;
+            for provider in ["ollama", "mesh"] {
+                let serving = server.serving(provider, None).await;
+                assert_eq!(serving.vision, expected, "{provider} {show}");
+            }
+        }
+
+        // No `/api/show` at all, or no answer to it.
+        let without = Fixture::serve(vec![]).await;
+        assert!(!without.serving("ollama", None).await.vision);
+        let silent = Fixture::serve(vec![
+            ("POST /api/show", HANG_UP.into()),
+            ("GET /api/ps", HANG_UP.into()),
+        ])
+        .await;
+        assert_eq!(
+            silent.serving("ollama", None).await,
+            BackendServing::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_configured_window_wins_and_asks_only_for_the_capability() {
+        let show = json!({"capabilities": ["vision"], "serving_context_length": 65_536});
+        let server = Fixture::serve(vec![("POST /api/show", show.to_string())]).await;
+        assert_eq!(
+            server.serving("ollama", Some(8_192)).await,
+            BackendServing {
+                context_window: Some(8_192),
+                vision: true
+            }
+        );
+        assert_eq!(server.take_requests(), ["POST /api/show"]);
+
+        let older = Fixture::serve(vec![("POST /api/show", "{}".into())]).await;
+        assert_eq!(
+            older.serving("mesh", Some(8_192)).await.context_window,
+            Some(8_192)
+        );
+        assert_eq!(older.take_requests(), ["POST /api/show"]);
+
+        // llama.cpp has no capability report, and hosted routes are not probed.
+        for provider in ["llama-cpp", "openai-compatible"] {
+            assert_eq!(
+                server.serving(provider, Some(8_192)).await,
+                BackendServing {
+                    context_window: Some(8_192),
+                    vision: false
+                },
+                "{provider}"
+            );
+        }
+        assert!(server.take_requests().is_empty());
     }
 
     #[test]
