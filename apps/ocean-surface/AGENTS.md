@@ -73,8 +73,10 @@ Verify with `cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui run_
 ## CI ownership
 
 Automatic monorepo checks are `Build Ocean` and `Build Surface`, owned by the
-repository-root `.github/workflows/ci.yml`. Routine CI is build-only, not a
-test/Clippy gate. This component's `.github/workflows/ci.yml` is historical
+repository-root `.github/workflows/ci.yml`. `Build Surface` runs the native
+`ocean-surface-ui` and `ocean-surface-proxy` tests. `Build Ocean` also runs the
+`ocean-surface-ui` tests, because they read the daemon's source. CI does not run
+the `ocean-tauri` or Node tests, or Clippy. This component's `.github/workflows/ci.yml` is historical
 standalone-repository configuration; GitHub does not load nested workflows.
 Run the relevant local checks documented below for the actual change.
 

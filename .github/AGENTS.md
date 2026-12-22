@@ -55,12 +55,13 @@ Root GitHub Actions builds for the public Ocean monorepo.
   All processes and profile markers are fixture-owned. This is installer-process
   evidence, not provider inference, interactive GUI or coworker acceptance.
 - `build-scope.py` selects changed components; `test-build-scope.py` checks scope decisions, including NUL-terminated Git output. Unknown or unavailable diffs build both.
-- `test-ci-contract.py` checks the automatic-build-only contract: the
-  automatic trigger allowlist across `workflows/*.yml`, the scope job plus the
-  two named build jobs, locked single-step builds, no automatic test steps or
-  skip list, the 5/40/60-minute timeouts, read-only permissions and same-ref
-  cancellation. Its `AUTOMATIC_TRIGGERS` table is the single authorization
-  source for automatic triggers.
+- `test-ci-contract.py` checks the automatic CI contract: the automatic
+  trigger allowlist across `workflows/*.yml`, the scope job plus the two named
+  build jobs, locked builds, the exact test commands each job runs, no
+  conditional steps, the 5/60/60-minute timeouts, read-only permissions and
+  same-ref cancellation. Its `AUTOMATIC_TRIGGERS` table is the single
+  authorization source for automatic triggers. No workflow runs this check;
+  run it when changing a workflow or this contract.
 - `test-daemon-startup.py` checks actual candidate startup, revision, isolated
   member identity and state-file creation; Unix also checks private file modes.
   Its optional `--mcp` checks the bundled bridge over real stdio against that
@@ -78,13 +79,23 @@ Root GitHub Actions builds for the public Ocean monorepo.
 
 ## Local Contracts
 
-- Keep root CI simple and build-only: one inexpensive scope job plus the two
+- Keep root CI simple: one inexpensive scope job plus the two
   conditional build jobs `Build Ocean` and `Build Surface`, without separate
-  test, lint, dependency audit, MSRV, feature matrix or aggregate jobs, and
-  without test suites inside the build jobs. Automatic CI is the build-only
-  selection the root contract and the recorded issue #712 decision authorize;
-  `test-ci-contract.py` is the standing guard that fails if any automatic
-  workflow gains non-build jobs or triggers outside that authorization.
+  test, lint, dependency audit, MSRV, feature matrix or aggregate jobs. Each
+  build job runs its component's test suites after its build, reusing that
+  job's compiled dependencies. This replaces the build-only rule recorded on
+  issue #712; that issue's trigger allowlist still applies.
+- Build Ocean (Linux) runs `cargo test --locked -p ocean-tui`,
+  `cargo test --locked -p ocean-daemon`,
+  `cargo test --locked -p ocean-agent -p ocean-runtime -p ocean-protocol -p ocean-providers`
+  and, from `apps/ocean-surface`, `cargo test --locked -p ocean-surface-ui`.
+  Build Surface (macOS) runs
+  `cargo test --locked -p ocean-surface-ui -p ocean-surface-proxy`.
+- Surface's native tests read the daemon's source (event names, browser keys,
+  room fixtures), so both jobs run them: a daemon change checks them on Linux
+  without the macOS build, and a Surface change checks them in Build Surface.
+- No suite filters or skips a test. Fix a failing test; never skip it to make a
+  pull request pass.
 - Build with the repository's Rust pin and locked dependencies from explicit
   component working directories; genuine compilation failures must remain visible.
 - Routine CI uses development profiles and builds Ocean daemon, TUI, CLI, ACP and MCP with their transitive dependencies; release packaging retains its own release profiles.
