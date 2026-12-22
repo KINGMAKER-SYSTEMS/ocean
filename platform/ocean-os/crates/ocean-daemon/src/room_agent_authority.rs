@@ -211,7 +211,10 @@ pub(super) struct ResolvedPackage {
     /// its `skills/` is not what another loads. Read from the same captured
     /// snapshot the digest hashes, so editing a skill is a stale binding.
     pub(super) skills_layer: Vec<(String, String)>,
-    pub(super) tool_allowlist: Vec<String>,
+    /// `None` when the package declares no tools at all (no `tools` key and no
+    /// `tools/` files): the control is left unchanged. `Some(empty)` is an
+    /// explicit `tools = []`, which disables every tool for the turn.
+    pub(super) tool_allowlist: Option<Vec<String>>,
     pub(super) model: Option<String>,
     fallback: Option<ocean_agent::agentdir::ModelFallback>,
     pub(super) root: std::path::PathBuf,
@@ -444,8 +447,10 @@ fn resolve_captured_package(
         ocean_agent::agentdir::resolve_snapshot(&snapshot.root, package_id, &snapshot.files)
             .map_err(map_package_resolve_error)?;
 
-    let mut tools = definition.effective_tools().unwrap_or_default();
-    canonicalize(&mut tools)?;
+    let mut tools = definition.effective_tools();
+    if let Some(tools) = tools.as_mut() {
+        canonicalize(tools)?;
+    }
     let mut declared = definition.config.capabilities.clone();
     canonicalize(&mut declared)?;
     let definition_digest = digest_package_files(&snapshot.files);
@@ -453,7 +458,7 @@ fn resolve_captured_package(
     // Empty legacy allowlists request nothing in a room. Room authority never
     // interprets an omitted declaration as the process-wide registry.
     let mut requested = BTreeSet::new();
-    requested.extend(tools.iter().cloned());
+    requested.extend(tools.iter().flatten().cloned());
     requested.extend(declared);
     requested.extend(
         definition
@@ -2593,9 +2598,14 @@ pub(super) fn apply_admission_to_control(
         })
         .cloned()
         .collect::<Vec<_>>();
-    if !admission.package.tool_allowlist.is_empty() {
-        control = control.with_tool_allowlist(admission.package.tool_allowlist.clone());
-    }
+    // `tools = []` must disable every tool, including declared capabilities,
+    // subprocess capabilities and room-owned tools. An omitted declaration
+    // leaves the control untouched.
+    control = match &admission.package.tool_allowlist {
+        Some(tools) if tools.is_empty() => control.without_tools(),
+        Some(tools) => control.with_tool_allowlist(tools.clone()),
+        None => control,
+    };
     control = control
         .with_agent_fallback(admission.package.fallback.clone())
         .with_agent_model(
@@ -2913,10 +2923,30 @@ mod tests {
             admitted.instructions_layer.as_deref(),
             Some("captured instructions")
         );
-        assert_eq!(admitted.tool_allowlist, vec!["read"]);
+        assert_eq!(admitted.tool_allowlist, Some(vec!["read".to_string()]));
 
         let replacement = capture_package_snapshot(agents.path(), "builder").unwrap();
         assert_ne!(approved_digest, digest_package_files(&replacement.files));
+    }
+
+    #[test]
+    fn explicit_empty_tools_admit_as_some_empty_and_missing_key_as_none() {
+        let agents = tempfile::tempdir().unwrap();
+        let silent = agents.path().join("silent");
+        std::fs::create_dir(&silent).unwrap();
+        std::fs::write(silent.join("agent.toml"), "tools = []\n").unwrap();
+        std::fs::write(silent.join("instructions.md"), "silent\n").unwrap();
+        let snapshot = capture_package_snapshot(agents.path(), "silent").unwrap();
+        let admitted = resolve_captured_package("silent", snapshot).unwrap();
+        assert_eq!(admitted.tool_allowlist, Some(Vec::new()));
+
+        let open = agents.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::write(open.join("agent.toml"), "model = 'open-model'\n").unwrap();
+        std::fs::write(open.join("instructions.md"), "open\n").unwrap();
+        let snapshot = capture_package_snapshot(agents.path(), "open").unwrap();
+        let admitted = resolve_captured_package("open", snapshot).unwrap();
+        assert_eq!(admitted.tool_allowlist, None);
     }
 
     #[cfg(unix)]
@@ -3012,7 +3042,7 @@ mod tests {
             ],
             instructions_layer: None,
             skills_layer: Vec::new(),
-            tool_allowlist: vec!["read".into()],
+            tool_allowlist: Some(vec!["read".into()]),
             model: None,
             fallback: None,
             root: std::path::PathBuf::from("builder"),
@@ -3158,7 +3188,7 @@ argv = ["status", "--requester", "{requester}"]
             requested_capabilities: vec!["device:studio:status".into()],
             instructions_layer: None,
             skills_layer: Vec::new(),
-            tool_allowlist: Vec::new(),
+            tool_allowlist: None,
             model: None,
             fallback: None,
             root: std::path::PathBuf::from("builder"),
