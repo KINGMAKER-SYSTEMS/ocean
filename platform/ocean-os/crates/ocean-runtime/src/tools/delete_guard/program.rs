@@ -179,6 +179,8 @@ struct Guard {
     folder: Option<PathBuf>,
     settings: Settings,
     call: Option<Call>,
+    /// The user this program runs as.
+    user: u32,
 }
 
 impl Guard {
@@ -196,6 +198,8 @@ impl Guard {
             folder,
             settings,
             call: call_from_env(),
+            // SAFETY: this only reads the process's user id.
+            user: unsafe { libc::geteuid() },
         }
     }
 
@@ -238,12 +242,22 @@ impl Guard {
             .map_err(failed)
     }
 
+    /// `sudo` runs the guard as root in a guard folder of the daemon's user.
+    /// Then it creates nothing, because that user could not write to it later.
+    fn may_create(&self) -> bool {
+        let owner = |folder| std::fs::metadata(folder).ok().map(|meta| meta.uid());
+        self.user != 0 || self.folder.as_deref().and_then(owner) == Some(0)
+    }
+
     /// The first path to claim a call has it; that path may claim it again.
     /// Creating the file exclusively settles commands that run in parallel.
     fn claim(&self, path: &Path) -> std::io::Result<bool> {
         let Some(call) = &self.call else {
             return Ok(false);
         };
+        if !self.may_create() {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
         let claims = self.state()?.join(GUARDS).join(CLAIMS);
         std::fs::create_dir_all(&claims)?;
         let claim = claims.join(&call.id);
@@ -307,11 +321,7 @@ impl Guard {
         };
         let mut text = serde_json::to_vec(&line)?;
         text.push(b'\n');
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .mode(0o600)
-            .open(self.state()?.join(RECORD))?;
+        let mut file = open_record(self.state()?, self.may_create())?;
         // One append per line, so parallel refusals never mix.
         if file.write(&text)? == text.len() {
             Ok(())
@@ -319,6 +329,15 @@ impl Guard {
             Err(std::io::Error::new(ErrorKind::WriteZero, "short write"))
         }
     }
+}
+
+/// The record in `state`, to add a line to it.
+pub(super) fn open_record(state: &Path, create: bool) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .append(true)
+        .create(create)
+        .mode(0o600)
+        .open(state.join(RECORD))
 }
 
 /// `<state>/ocean` for a guard folder at `<state>/ocean/delete-guard/<name>`.
@@ -407,4 +426,57 @@ pub(super) fn find_real(name: &OsStr, path: Option<OsString>) -> Option<PathBuf>
                 && Some((meta.dev(), meta.ino())) != own
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `sudo rm` runs the guard as root, in a guard folder of another user.
+    #[test]
+    fn a_guard_that_runs_as_root_leaves_no_file_of_its_own() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("ocean/delete-guard/test-1");
+        std::fs::create_dir_all(&folder).unwrap();
+        // SAFETY: this only reads the process's user id.
+        if unsafe { libc::geteuid() } == 0 {
+            std::os::unix::fs::chown(&folder, Some(1), None).unwrap();
+        }
+        let mut guard = Guard {
+            settings: built_in_settings(Some(&folder)),
+            folder: Some(folder),
+            call: Some(Call {
+                id: "call".to_owned(),
+                working_folder: temp.path().to_path_buf(),
+                started: UNIX_EPOCH,
+            }),
+            user: 0,
+        };
+        let record = temp.path().join("ocean").join(RECORD);
+        let claims = temp.path().join("ocean").join(GUARDS).join(CLAIMS);
+        let refusal = one_file_refusal(Program::Rm, Path::new("/x"));
+
+        guard
+            .record(RecordResult::Refused, Program::Rm, &refusal)
+            .unwrap_err();
+        guard.claim(Path::new("/x")).unwrap_err();
+        assert!(!record.exists() && !claims.exists());
+
+        // The daemon creates the record, so root can add to it.
+        std::fs::write(&record, "").unwrap();
+        guard
+            .record(RecordResult::Refused, Program::Rm, &refusal)
+            .unwrap();
+        let text = std::fs::read_to_string(&record).unwrap();
+        assert_eq!(text.lines().count(), 1);
+
+        // Any other user creates what is missing.
+        std::fs::remove_file(&record).unwrap();
+        guard.user = 1;
+        guard
+            .record(RecordResult::Refused, Program::Rm, &refusal)
+            .unwrap();
+        assert!(guard.claim(Path::new("/x")).unwrap());
+        assert!(record.exists() && claims.join("call").exists());
+    }
 }

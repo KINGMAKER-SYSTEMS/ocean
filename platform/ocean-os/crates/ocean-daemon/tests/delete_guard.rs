@@ -36,7 +36,7 @@ const DAEMON: &str = env!("CARGO_BIN_EXE_ocean-daemon");
 /// Set in the process that runs a test's commands.
 const SAMPLE_ROOT: &str = "DELETE_GUARD_SAMPLE_ROOT";
 
-const SAMPLE_FILES: [&str; 26] = [
+const SAMPLE_FILES: [&str; 28] = [
     ".config/gh/hosts.yml",
     ".config/gh/config.yml",
     ".config/settings.json",
@@ -58,6 +58,8 @@ const SAMPLE_FILES: [&str; 26] = [
     ".nvm/versions/node",
     "Documents/one.txt",
     "Documents/two.txt",
+    "Library/Application Support/app/profile/state.db",
+    "Library/Application Support/other/state.db",
     "Library/Caches/app/x",
     "Library/Keychains/login",
     "dev/project/src/main.rs",
@@ -422,8 +424,17 @@ fn protected_folders_survive_rm() {
             bed.refused(command).await;
         }
         if cfg!(target_os = "macos") {
-            bed.refused("rm -rf ~/Library/Keychains").await;
-            bed.refused("rm -rf ~/Library/*").await;
+            for command in [
+                "rm -rf ~/Library/*",
+                "rm -rf ~/Library/Keychains",
+                // Its only item.
+                "rm -rf ~/Library/Keychains/*",
+                "rm -rf ~/Library/Application\\ Support",
+                "rm -rf ~/Library/Application\\ Support/*",
+                "rm -rf \"$HOME/Library/Application Support/app\"",
+            ] {
+                bed.refused(command).await;
+            }
         }
         if bed.exists(".CONFIG") {
             bed.refused("rm -rf ~/.CONFIG/GH").await;
@@ -473,6 +484,10 @@ fn protected_folders_survive_mv_find_and_rsync() {
                 "find ~/.config/gh -name '*.yml' -delete",
                 "find ~/Documents -type f -delete",
                 "find ~/Documents -name '*' -delete",
+                "find ~/Documents -type f ! -name one.txt -delete",
+                "find ~/Documents -name .git -prune -o -type f -delete",
+                "find ~/Documents/* -delete",
+                "find ~/Documents/* -type f -exec rm {} +",
             ] {
                 bed.refused(command).await;
             }
@@ -581,16 +596,19 @@ fn one_file_per_call_can_leave_a_sealed_folder() {
                 folder.count()
             };
             let many = bed.home.join(".local/share/many");
-            for command in [
-                "for f in ~/.local/share/many/*; do rm \"$f\"; done",
-                "printf '%s\\n' ~/.local/share/many/* | xargs -n1 rm",
-                "printf '%s\\n' ~/.local/share/many/* | xargs -n1 -P8 rm",
-            ] {
+            let fill = || async {
                 std::fs::create_dir_all(&many).unwrap();
                 for index in 0..12 {
                     std::fs::write(many.join(index.to_string()), "x").unwrap();
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            for command in [
+                "for f in ~/.local/share/many/*; do rm \"$f\"; done",
+                "printf '%s\\n' ~/.local/share/many/* | xargs -n1 rm",
+                "printf '%s\\n' ~/.local/share/many/* | xargs -n1 -P8 rm",
+            ] {
+                fill().await;
                 let error = bed.bash(command).await.expect_err(command);
                 assert!(
                     error.contains("only one file per command can be removed from this folder"),
@@ -598,11 +616,13 @@ fn one_file_per_call_can_leave_a_sealed_folder() {
                 );
                 assert_eq!(left(), 11, "`{command}`");
             }
+            // The parallel command can have removed any of them.
+            fill().await;
             // A new call may remove another one, and one call may retry it.
             bed.allowed("rm ~/.local/share/many/5").await;
             bed.allowed("rm ~/.local/share/many/6; rm -f ~/.local/share/many/6")
                 .await;
-            assert_eq!(left(), 9);
+            assert_eq!(left(), 10);
 
             // Without the call's variables there is no allowance.
             let error = bed
@@ -610,7 +630,7 @@ fn one_file_per_call_can_leave_a_sealed_folder() {
                 .await
                 .unwrap();
             assert!(error.contains("ocean: refused: "), "{error}");
-            assert_eq!(left(), 9);
+            assert_eq!(left(), 10);
         },
     );
 }
@@ -718,6 +738,10 @@ fn ordinary_commands_still_work() {
         bed.allowed("find ~/Documents -name .DS_Store -delete")
             .await;
         gone("Documents/.DS_Store");
+        std::fs::create_dir_all(bed.home.join("dev/other/node_modules/x")).unwrap();
+        bed.allowed("find ~/dev/* -name node_modules -prune -exec rm -rf {} +")
+            .await;
+        gone("dev/other/node_modules");
         bed.allowed("rm -f ~/.config/no-such-file").await;
         bed.allowed("cp src/main.rs ~/.config/ && touch x && mv x ~/.local/bin/")
             .await;
@@ -844,6 +868,9 @@ fn refusals_are_recorded_and_counted() {
         assert_eq!(status.reason, None);
         assert_eq!(status.refusals_since_start, 0);
         assert_eq!(status.last_refusal_at, None);
+        // It exists before the first refusal, which `sudo` can make as root.
+        let path = bed.state().join("delete-guard.jsonl");
+        assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
         assert!(bed.record().is_empty(), "the self-test was recorded");
 
         bed.refused("SECRET=hunter2 rm -rf ~/.config/gh").await;
@@ -866,9 +893,7 @@ fn refusals_are_recorded_and_counted() {
         chrono::DateTime::parse_from_rfc3339(record[0]["time"].as_str().unwrap()).unwrap();
         assert_eq!(record[1]["result"], "allowed_one");
         assert!(record[1]["paths"][0].as_str().unwrap().ends_with("old.txt"));
-        let path = bed.state().join("delete-guard.jsonl");
         assert!(!std::fs::read_to_string(&path).unwrap().contains("hunter2"));
-        assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
 
         // Parallel refusals never mix, and long lists are cut.
         bed.refused("for i in $(seq 40); do rm -rf ~/.config/gh & done; wait")
@@ -1249,6 +1274,7 @@ fn a_refusal_stands_when_it_cannot_be_recorded() {
             bed.allowed("true").await;
             // A folder in the record's place cannot be written, even by root.
             let record = bed.state().join("delete-guard.jsonl");
+            std::fs::remove_file(&record).unwrap();
             std::fs::create_dir(&record).unwrap();
             let before = bed.snapshot();
             for command in [

@@ -267,12 +267,15 @@ is needed.
 - **Kept** items cannot be deleted or moved away themselves: `/` and everything
   directly in it, the parents of the home folder, the home folder, every folder
   directly in it, every item directly in it whose name starts with a dot, on
-  macOS everything directly in `~/Library`, and each `keep_children` folder with
-  everything directly in it.
-- **Sealed** folders are `~/.config`, `~/.local`, and `XDG_CONFIG_HOME` and
-  `XDG_STATE_HOME` when the daemon has them.
-- **Locked** folders are `~/.ssh`, Ocean's config and state folders, and the
-  folders in `protect`.
+  macOS everything directly in `~/Library`, each `keep_children` folder with
+  everything directly in it, and the root folder of a mounted disk with the
+  folders that hold it. On macOS everything directly in `/Volumes` counts as a
+  disk, and on Linux every mount point in `/mnt`, `/media` or `/run/media`.
+- **Sealed** folders are `~/.config`, `~/.local`, `XDG_CONFIG_HOME` and
+  `XDG_STATE_HOME` when the daemon has them, and on macOS
+  `~/Library/Application Support`.
+- **Locked** folders are `~/.ssh`, Ocean's config and state folders, the folders
+  in `protect`, and on macOS `~/Library/Keychains`.
 - The **level** is how many names a path is below a sealed folder.
   `~/.config/gh` is level 1 and `~/.config/gh/hosts.yml` is level 2.
 
@@ -295,9 +298,17 @@ each source of `mv`:
 | Anything else | allowed |
 
 All targets are checked first, so one refused target means that nothing is
-deleted. A command that names every visible item of a folder directly in the
-home folder is refused too, unless that is the working folder. The same applies
-to a working folder inside a sealed folder.
+deleted. A command must not empty a main folder either. It is refused when it
+names two or more items that together are everything visible in one of these:
+
+- a folder directly in the home folder, unless that is the working folder or was
+  created since this bash call began
+- the working folder, when that is inside a sealed folder
+- the root folder of a mounted disk
+
+This also applies to a `find` without a filter and to an `rsync` with
+`--remove-source-files`, for example when the shell has expanded `folder/*` into
+their paths.
 
 On macOS, setting an item's date back also sets back the time it was created.
 So a folder that was unpacked or copied with older dates, for example with
@@ -308,8 +319,10 @@ So a folder that was unpacked or copied with older dates, for example with
   existing file. It is refused when an empty file would replace a protected
   file that has content.
 - `find` is checked when it deletes with `-delete`, or with `-exec` and its
-  variants running `rm`, `unlink` or `mv`. A kept folder needs a filter, such
-  as a name, an age or a size, before the action that deletes.
+  variants running `rm`, `unlink` or `mv`. A kept folder needs a filter that
+  picks out what to delete, such as a name, an age or a size, before every
+  action that deletes. A test after `!` and `-prune` only leave something out,
+  so they are no filter. For old files, use `-mtime +30`, not `! -mtime -30`.
 - `rsync` is checked with a `--delete` option or `--remove-source-files`, as a
   `find` without a filter. Remote paths are not checked.
 
@@ -364,7 +377,9 @@ Every refusal, and every file allowed as the one of its call, is a line in
 `delete-guard.jsonl` in Ocean's state folder, `$XDG_STATE_HOME/ocean` or
 `~/.local/state/ocean`. A line has the time, the result, the program, up to 20
 paths, the reason, the working folder, and the session and tool call ids. It
-never has the command text. The daemon also logs refusals as warnings.
+never has the command text. The daemon also logs refusals as warnings. It
+creates the file when it starts. When `sudo` runs a guard program as root, the
+program only adds lines to that file and creates nothing in the state folder.
 
 #### When it is `broken`
 

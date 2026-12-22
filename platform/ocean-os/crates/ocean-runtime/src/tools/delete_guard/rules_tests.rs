@@ -41,6 +41,8 @@ impl Sample {
             "Documents/.hidden",
             "Library/Keychains/login",
             "Library/Caches/app/x",
+            "Library/Application Support/app/profile/state.db",
+            "Library/Application Support/app/a/b/c/deep.txt",
             "dev/project/src/main.rs",
             "dev/project/build/out",
             "dev/other/readme",
@@ -95,9 +97,10 @@ impl Sample {
         self
     }
 
+    /// `~` is the sample home, and `%` is a space in a name.
     fn expand(&self, word: &str) -> PathBuf {
         let home = self.home().to_string_lossy().into_owned();
-        PathBuf::from(word.replace('~', &home))
+        PathBuf::from(word.replace('~', &home).replace('%', " "))
     }
 
     fn link(&self, target: &str, link: &str) {
@@ -120,8 +123,8 @@ impl Sample {
         }
     }
 
-    /// Decide about a command line. Words are split at spaces, `~` is the
-    /// sample home and `*` is expanded as a shell would.
+    /// Decide about a command line. Words are split at spaces and expanded,
+    /// and `folder/*` becomes the visible items, as a shell would do.
     fn decide(&self, line: &str) -> Decision {
         self.decide_with(Some(&self.call()), line)
     }
@@ -365,6 +368,151 @@ fn main_items_of_the_home_folder_are_kept() {
 #[test]
 fn main_items_of_the_library_folder_are_kept() {
     Sample::new().refuses(&["rm -rf ~/Library/Keychains", "rm -rf ~/Library/Caches"]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn keychains_are_locked_and_application_support_is_sealed() {
+    let sample = Sample::new();
+    sample.refuses(&[
+        "rm ~/Library/Keychains/login",
+        "rm -rf ~/Library/Keychains/*",
+        "mv ~/Library/Keychains/login ~/x",
+        "find ~/Library/Keychains -name login -delete",
+        "rm -rf ~/Library/Application%Support",
+        "rm -rf ~/Library/Application%Support/*",
+        "rm -rf ~/Library/Application%Support/app",
+        "rm -rf ~/Library/Application%Support/app/profile",
+        "mv ~/Library/Application%Support/app ~/dev",
+        "find ~/Library/Application%Support -name x -delete",
+        "rsync -a --delete build/ ~/Library/Application%Support/app/",
+    ]);
+    sample.allows_one(
+        "rm ~/Library/Application%Support/app/profile/state.db",
+        "~/Library/Application%Support/app/profile/state.db",
+    );
+    sample.passes(&[
+        "rm -rf ~/Library/Application%Support/app/a/b/c/deep.txt",
+        "rm -rf ~/Library/Caches/app",
+    ]);
+    // An installer may remove what it has just made, as in `~/.config`.
+    Sample::new()
+        .all_new()
+        .passes(&["rm -rf ~/Library/Application%Support/app"]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_root_folder_of_a_disk_is_kept() {
+    let mut sample = Sample::new();
+    for file in ["disk/photos/one", "disk/letters/two", "other/three"] {
+        let path = sample.root.join("Volumes").join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "content").unwrap();
+    }
+    let disk = sample.root.join("Volumes/disk").display().to_string();
+    let elsewhere = sample.root.join("outside").display().to_string();
+    let refused = [
+        format!("rm -rf {disk}"),
+        format!("rm -rf {disk}/"),
+        format!("rm -rf {disk}/*"),
+        format!("rm -rf {disk}/letters {disk}/photos"),
+        format!("mv {disk} {elsewhere}"),
+        format!("mv {disk}/* {elsewhere}"),
+        format!("find {disk} -type f -delete"),
+        format!("find {disk}/letters {disk}/photos -delete"),
+        format!("rsync -a --delete build/ {disk}/"),
+    ];
+    let refused: Vec<&str> = refused.iter().map(String::as_str).collect();
+    sample.passes(&refused);
+    sample.protected.disks.push(sample.root.join("Volumes"));
+    sample.refuses(&refused);
+    sample.passes(&[
+        &format!("rm -rf {disk}/photos"),
+        &format!("rm {disk}/photos/one"),
+        &format!("find {disk} -name .DS_Store -delete"),
+        &format!("find {disk}/photos -delete"),
+        &format!("rsync -a --delete build/ {disk}/photos/"),
+    ]);
+    // Also when a turn runs there.
+    let sample = sample.working_in(&disk);
+    sample.refuses(&["rm -rf ./*", "find . -delete"]);
+    sample.passes(&["rm -rf photos", "rm -rf photos/*"]);
+}
+
+#[test]
+fn every_disk_of_this_system_is_kept() {
+    let protected = Protected::built_in([], []);
+    let disks: Vec<PathBuf> = if cfg!(target_os = "macos") {
+        let disks = std::fs::read_dir("/Volumes").unwrap();
+        disks.map(|disk| disk.unwrap().path()).collect()
+    } else {
+        let usual = |disk: &PathBuf| protected.disks.iter().any(|z| disk.starts_with(z));
+        mounted_disks().into_iter().filter(usual).collect()
+    };
+    for disk in disks {
+        let args = ["-rf".into(), disk.into()];
+        let decision = decide(&protected, None, Program::Rm, &args, Path::new("/"));
+        assert!(matches!(decision, Decision::Refuse(_)), "{decision:?}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_root_folder_of_a_disk_is_kept() {
+    let folders = Protected::built_in([], []).disks;
+    assert_eq!(folders, ["/mnt", "/media", "/run/media"].map(PathBuf::from));
+    // Few systems have a disk there, but all have these two mounts.
+    let decide = |working: &str, line: &str| {
+        let protected = Protected {
+            disks: vec!["/dev".into(), "/sys".into()],
+            ..Protected::default()
+        };
+        let call = Call {
+            id: "call".to_owned(),
+            working_folder: working.into(),
+            started: SystemTime::now() + Duration::from_secs(3600),
+        };
+        let mut words = line.split(' ');
+        let program = Program::from_name(OsStr::new(words.next().unwrap())).unwrap();
+        let mut args: Vec<OsString> = Vec::new();
+        for word in words {
+            match word.strip_suffix("/*") {
+                Some(folder) => args.extend(
+                    std::fs::read_dir(folder)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path().into_os_string()),
+                ),
+                None => args.push(word.into()),
+            }
+        }
+        decide(&protected, Some(&call), program, &args, Path::new(working))
+    };
+    for line in [
+        "rm -rf /dev/shm",
+        "rm -rf /sys/fs/cgroup",
+        "rm -rf /sys/fs/cgroup/*",
+        "mv /sys/fs/cgroup /tmp",
+        "find /sys/fs/cgroup -type f -delete",
+        // It holds the mount above.
+        "rm -rf /sys/fs",
+        "find /sys/fs -type f -delete",
+    ] {
+        for working in ["/", "/sys/fs/cgroup"] {
+            let decision = decide(working, line);
+            assert!(
+                matches!(decision, Decision::Refuse(_)),
+                "{line}: {decision:?}"
+            );
+        }
+    }
+    for line in [
+        "rm -rf /sys/block",
+        "rm /dev/null",
+        "find /sys/fs/cgroup -name x -delete",
+    ] {
+        assert_eq!(decide("/", line), Decision::Pass, "{line}");
+    }
 }
 
 #[test]
@@ -631,6 +779,78 @@ fn find_checks_its_starting_folders() {
     Sample::new()
         .cd("~/.config")
         .refuses(&["find -name x -delete", "find . -delete"]);
+}
+
+#[test]
+fn a_find_filter_picks_out_what_to_delete() {
+    let sample = Sample::new();
+    // Leaving something out still deletes the rest.
+    sample.refuses(&[
+        "find ~/Documents ! -name keep.txt -delete",
+        "find ~/Documents -type f -not -name keep.txt -delete",
+        "find ~/Documents ! ( -name one.txt -o -name two.txt ) -delete",
+        "find ~/Documents ! ( ! -name keep.txt ) -delete",
+        "find ~/Documents -name .git -prune -o -type f -delete",
+        "find ~/Documents -name .git -prune -o -type f -exec rm {} +",
+        "find ~/Documents ( -name .git -prune ) -or -delete",
+        // One of several ways to the delete has no filter.
+        "find ~/Documents ( -name *.tmp -o -type f ) -delete",
+        "find ~/Documents -name *.tmp -o -delete",
+        "find ~/Documents -name *.tmp , -delete",
+        "find ~/Documents -name *.tmp -delete -o -type f -delete",
+    ]);
+    sample.passes(&[
+        "find ~/Documents -name *.tmp ! -name keep.tmp -delete",
+        "find ~/Documents ! -name keep.tmp -name *.tmp -delete",
+        "find ~/Documents ! -type d -name *.tmp -delete",
+        "find ~/Documents ( -name *.tmp -o -name *.log ) -type f -delete",
+        "find ~/Documents ( -name *.tmp -o -name *.log -delete )",
+        "find ~/Documents -name *.tmp -delete -o -name *.log -delete",
+        "find ~/Documents -mtime +30 ( -type f -o -type l ) -delete",
+        "find ~/Documents -name .git -prune -o -name *.tmp -delete",
+        "find ~/dev -name node_modules -prune -exec rm -rf {} +",
+        // No filter is needed here.
+        "find . ! -name keep.txt -delete",
+        "find ~/dev/other ! -name readme -delete",
+    ]);
+    // A working folder inside a sealed folder does need one.
+    let sample = Sample::new().working_in("~/.local/share/work/tree");
+    sample.refuses(&["find . ! -name keep.txt -delete"]);
+}
+
+#[test]
+fn find_does_not_empty_a_main_folder() {
+    let sample = Sample::new();
+    // As the shell expands `~/Documents/*`.
+    let items = "~/Documents/one.txt ~/Documents/two.txt";
+    for tests in [
+        "-delete",
+        "-type f -delete",
+        "-exec rm -rf {} +",
+        "-maxdepth 0 -exec rm -rf {} ;",
+        "! -name keep.txt -delete",
+        "-name .git -prune -o -delete",
+    ] {
+        let reason = sample.reason(&format!("find {items} {tests}"));
+        assert!(reason.starts_with("this would empty "), "{reason}");
+    }
+    sample.refuses(&[
+        "find ~/dev/project ~/dev/other -delete",
+        "rsync -a --remove-source-files ~/dev/project ~/dev/other /tmp",
+    ]);
+    sample.passes(&[
+        &format!("find {items} -name *.tmp -delete"),
+        &format!("find {items} -type f"),
+        "find ~/Documents/one.txt -delete",
+        "find ~/dev/project ~/dev/other -name node_modules -exec rm -rf {} +",
+        "find ~/dev/project/src ~/dev/project/build -delete",
+    ]);
+    Sample::new()
+        .working_in("~/Documents")
+        .passes(&["find one.txt two.txt -delete"]);
+    Sample::new()
+        .working_in("~/.local/share/work/tree")
+        .refuses(&["find build src -delete"]);
 }
 
 #[test]

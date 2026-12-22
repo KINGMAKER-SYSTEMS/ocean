@@ -2,8 +2,8 @@
 //!
 //! [`decide`] looks at the arguments of one `rm`, `unlink`, `mv`, `find` or
 //! `rsync` and says whether the real program may run. It reads file metadata
-//! and never changes anything, so tests can ask it about `/` or the account's
-//! own home folder without running a command.
+//! and the list of mounted disks and never changes anything, so tests can ask
+//! it about `/` or the account's own home folder without running a command.
 //!
 //! The table it implements is in `docs/OPERATIONS.md`, "Delete guard".
 
@@ -62,16 +62,28 @@ pub struct Protected {
     pub locked: Vec<PathBuf>,
     /// Each item directly inside is kept.
     pub keep_children: Vec<PathBuf>,
+    /// Folders that disks are mounted in. The root folder of a disk is kept.
+    pub disks: Vec<PathBuf>,
 }
 
 impl Protected {
     /// What is protected without any settings: the home folders, their login
-    /// and settings folders, and other settings folders the daemon was given.
+    /// and settings folders, other settings folders the daemon was given, and
+    /// mounted disks.
     pub(super) fn built_in(
         homes: impl IntoIterator<Item = PathBuf>,
         settings_folders: impl IntoIterator<Item = PathBuf>,
     ) -> Self {
-        let mut protected = Self::default();
+        let mac = cfg!(target_os = "macos");
+        let disks: &[&str] = if mac {
+            &["/Volumes"]
+        } else {
+            &["/mnt", "/media", "/run/media"]
+        };
+        let mut protected = Self {
+            disks: disks.iter().map(PathBuf::from).collect(),
+            ..Self::default()
+        };
         for home in homes {
             if protected.homes.contains(&home) {
                 continue;
@@ -80,6 +92,11 @@ impl Protected {
                 .sealed
                 .extend([home.join(".config"), home.join(".local")]);
             protected.locked.push(home.join(".ssh"));
+            if mac {
+                let library = home.join("Library");
+                protected.sealed.push(library.join("Application Support"));
+                protected.locked.push(library.join("Keychains"));
+            }
             protected.homes.push(home);
         }
         for folder in settings_folders {
@@ -315,6 +332,7 @@ struct Rules<'a> {
     sealed: Vec<Zone>,
     locked: Vec<Zone>,
     keep_children: Vec<Zone>,
+    disks: Vec<Zone>,
     call: Option<&'a Call>,
     /// The folder the turn runs in, which can differ from `folder`.
     working: Option<Zone>,
@@ -334,6 +352,7 @@ impl<'a> Rules<'a> {
             sealed: Zone::all(&protected.sealed),
             locked: Zone::all(&protected.locked),
             keep_children: Zone::all(&protected.keep_children),
+            disks: Zone::all(&protected.disks),
             call,
             working: call.and_then(|call| {
                 let real = std::fs::canonicalize(&call.working_folder).ok()?;
@@ -404,13 +423,27 @@ impl<'a> Rules<'a> {
             .map(|z| z.path().to_path_buf())
     }
 
-    /// A `keep_children` folder, or a folder that holds one. Deleting it
-    /// would delete every item that must be kept.
+    /// A `keep_children` folder, the root folder of a disk, or a folder that
+    /// holds one. Deleting it would delete every item that must be kept.
     fn holds_kept_items(&self, item: &Item) -> Option<PathBuf> {
         self.keep_children
             .iter()
             .find(|z| item.level_in(z) == Some(0) || item.contains(z))
             .map(|z| z.path().to_path_buf())
+            .or_else(|| self.disk_in(&item.chain))
+    }
+
+    /// The root folder of a mounted disk that this folder is or holds.
+    fn disk_in(&self, chain: &[Node]) -> Option<PathBuf> {
+        let level = self.disks.iter().find_map(|z| level(chain, z))?;
+        let folder = &chain[0].path;
+        if cfg!(target_os = "macos") {
+            return (level == 1).then(|| folder.clone());
+        }
+        // Elsewhere a disk can be mounted at any depth. The folder itself
+        // comes before the folders in it.
+        let disks = mounted_disks().into_iter();
+        disks.filter(|disk| disk.starts_with(folder)).min()
     }
 
     fn is_protected_folder(&self, item: &Item) -> bool {
@@ -592,12 +625,14 @@ impl<'a> Rules<'a> {
                 .working
                 .as_ref()
                 .is_some_and(|working| working.chain[0].is(&chain[0]));
-            let watched = if is_working {
-                self.sealed_level(chain).is_some()
-            } else {
-                self.homes.iter().any(|home| level(chain, home) == Some(1))
-                    && !std::fs::symlink_metadata(folder).is_ok_and(|meta| self.is_new(&meta))
-            };
+            let is_disk = self.disk_in(chain).is_some_and(|disk| disk == folder);
+            let watched = is_disk
+                || if is_working {
+                    self.sealed_level(chain).is_some()
+                } else {
+                    self.homes.iter().any(|home| level(chain, home) == Some(1))
+                        && !std::fs::symlink_metadata(folder).is_ok_and(|meta| self.is_new(&meta))
+                };
             if watched && empties(folder, &items) {
                 return Err(self.refuse(
                     all,
@@ -771,12 +806,14 @@ impl<'a> Rules<'a> {
     }
 
     fn sweep(&self, items: &[Item], filtered: bool) -> Outcome {
-        self.settle(
-            items,
-            items
-                .iter()
-                .map(|item| (item, self.judge_sweep(item, filtered))),
-        )
+        let rules = items
+            .iter()
+            .map(|item| (item, self.judge_sweep(item, filtered)));
+        let outcome = self.settle(items, rules)?;
+        if !filtered {
+            self.check_emptied(items, &items.iter().collect::<Vec<_>>())?;
+        }
+        Ok(outcome)
     }
 
     fn find(&self, args: &[OsString]) -> Outcome {
@@ -868,6 +905,20 @@ fn empties(folder: &Path, items: &[&Item]) -> bool {
         }
     }
     visible > 0
+}
+
+/// Where Linux has mounted something, from its own list.
+fn mounted_disks() -> Vec<PathBuf> {
+    let mounts = std::fs::read("/proc/self/mounts").unwrap_or_default();
+    String::from_utf8_lossy(&mounts)
+        .lines()
+        .filter_map(|line| line.split(' ').nth(1))
+        .map(|folder| {
+            // The list has some characters as octal numbers.
+            let folder = folder.replace("\\040", " ").replace("\\011", "\t");
+            PathBuf::from(folder.replace("\\012", "\n").replace("\\134", "\\"))
+        })
+        .collect()
 }
 
 /// A system temporary folder, or the link to one.
@@ -1002,8 +1053,22 @@ struct FindArgs {
     starts_from_file: bool,
     follow: bool,
     deletes: bool,
-    /// A real test comes before the first action that deletes.
+    /// Every action that deletes comes after a test that picks out files.
     filtered: bool,
+}
+
+/// What is known of a find expression, or of a `(` group in it, up to the
+/// word being read.
+#[derive(Default)]
+struct FindGroup {
+    /// There is a filter since the last `-o`.
+    filtered: bool,
+    /// Something before the last `-o` has no filter.
+    unfiltered_before: bool,
+    /// A filter in front of the group applies to all of it.
+    filtered_outside: bool,
+    /// The group follows a `!`.
+    negated: bool,
 }
 
 impl FindArgs {
@@ -1056,21 +1121,53 @@ impl FindArgs {
     }
 
     fn read_tests(&mut self, tests: &[OsString]) {
-        let mut filtered = false;
+        self.filtered = true;
+        let mut group = FindGroup::default();
+        let mut outer = Vec::new();
+        // A test after `!` only leaves something out, so it is no filter.
+        let mut negated = false;
         let mut index = 0;
         while let Some(test) = tests.get(index) {
             index += 1;
             let test = test.to_string_lossy();
+            let mut filter = false;
             match &*test {
+                "!" | "-not" => {
+                    negated = true;
+                    continue;
+                }
+                "(" => {
+                    let inner = FindGroup {
+                        filtered_outside: group.filtered || group.filtered_outside,
+                        negated,
+                        ..FindGroup::default()
+                    };
+                    outer.push(std::mem::replace(&mut group, inner));
+                }
+                ")" => {
+                    if let Some(around) = outer.pop() {
+                        let inner = std::mem::replace(&mut group, around);
+                        group.filtered |=
+                            inner.filtered && !inner.unfiltered_before && !inner.negated;
+                    }
+                }
+                "-o" | "-or" => {
+                    group.unfiltered_before |= !group.filtered;
+                    group.filtered = false;
+                }
+                "," => {
+                    group.unfiltered_before = false;
+                    group.filtered = false;
+                }
                 "-files0-from" => self.starts_from_file = true,
-                "-delete" => self.delete_here(filtered),
+                "-delete" => self.delete_here(&group),
                 "-exec" | "-execdir" | "-ok" | "-okdir" => {
                     let program = tests.get(index).map(Path::new).and_then(Path::file_name);
                     if program
                         .and_then(Program::from_name)
                         .is_some_and(|p| matches!(p, Program::Rm | Program::Unlink | Program::Mv))
                     {
-                        self.delete_here(filtered);
+                        self.delete_here(&group);
                     }
                     // Skip the command, so its words are not read as tests.
                     while let Some(word) = tests.get(index) {
@@ -1087,7 +1184,7 @@ impl FindArgs {
                     } else {
                         b"*?/"
                     };
-                    filtered |= tests.get(index).is_some_and(|pattern| {
+                    filter = tests.get(index).is_some_and(|pattern| {
                         !pattern
                             .as_bytes()
                             .iter()
@@ -1097,19 +1194,19 @@ impl FindArgs {
                 }
                 "-empty" | "-size" | "-used" | "-mtime" | "-atime" | "-ctime" | "-mmin"
                 | "-amin" | "-cmin" | "-Btime" | "-Bmin" | "-anewer" | "-cnewer" | "-Bnewer" => {
-                    filtered = true;
+                    filter = true;
                 }
-                other if other.starts_with("-newer") => filtered = true,
+                other if other.starts_with("-newer") => filter = true,
                 _ => {}
             }
+            group.filtered |= filter && !negated;
+            negated = false;
         }
     }
 
-    fn delete_here(&mut self, filtered: bool) {
-        if !self.deletes {
-            self.deletes = true;
-            self.filtered = filtered;
-        }
+    fn delete_here(&mut self, group: &FindGroup) {
+        self.deletes = true;
+        self.filtered &= group.filtered || group.filtered_outside;
     }
 }
 

@@ -16,8 +16,8 @@ use tokio::process::Command;
 use tokio::time::timeout;
 
 use super::program::{
-    self, account_home, find_real, message, RecordLine, RecordResult, Settings, CLAIMS, GUARDS,
-    MARKER, RECORD, SETTINGS, TEST_FOLDER,
+    self, account_home, find_real, message, open_record, RecordLine, RecordResult, Settings,
+    CLAIMS, GUARDS, MARKER, RECORD, SETTINGS, TEST_FOLDER,
 };
 use super::rules::{Program, Protected};
 use super::{GuardConfig, GuardState, GuardStatus, OFF_SWITCH};
@@ -274,7 +274,13 @@ impl DeleteGuard {
 
     fn build(&self, folder: &mut Option<GuardFolder>, fresh: bool) -> Result<(), Failure> {
         GuardFolder::build(self, folder, fresh)
-            .map_err(|error| Failure::new(format!("its files could not be created ({error})")))
+            .map_err(|error| Failure::new(format!("its files could not be created ({error})")))?;
+        // A guard that `sudo` runs as root adds to the record, but does not
+        // create it.
+        if let Err(error) = open_record(&self.config.state, true) {
+            tracing::warn!(%error, "delete guard record could not be created");
+        }
+        Ok(())
     }
 
     /// Use the guard the way a command would. Nothing here writes a file, so
