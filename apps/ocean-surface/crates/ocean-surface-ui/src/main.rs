@@ -16,6 +16,7 @@ mod call;
 mod canvas;
 mod coding_plans;
 mod components;
+mod computers;
 mod council;
 mod daemon;
 mod deck;

@@ -20,7 +20,7 @@ use crate::error::{AgentError, Result};
 use crate::output_meta::OutputMeta;
 use crate::types::{
     AgentConfig, AgentEvent, AgentTool, AgentToolResult, PermissionDecision, ProviderProjection,
-    RetryScope, ToolSideEffect,
+    RetryScope, ToolSideEffect, WaitPhase,
 };
 
 /// Active-run, provider-request-only tool-result replacements (minimizer M2).
@@ -633,8 +633,21 @@ pub async fn run_agent_with_history(
     // (the transcript still shows tools being used). That call is refused, and
     // the model gets exactly one more tools-off round to write its summary.
     let mut extra_synthesis_rounds: u32 = 0;
+    // Repeated identical tool rounds: note at NOTE_AFTER, then the tools-off
+    // synthesis round for the rest of the turn (sticky) at SYNTHESIZE_AFTER.
+    let mut repeat_guard = crate::repeat_guard::RepeatGuard::default();
+    let mut forced_synthesis = false;
+    // Once the guard trips, the turn gets the same budget as at the real step
+    // limit: one synthesis round plus at most MAX_EXTRA_SYNTHESIS_ROUNDS more if
+    // the model answers it with another (refused) tool call.
+    let mut forced_round_limit = u32::MAX;
 
-    'outer: while turn < config.max_turns.saturating_add(extra_synthesis_rounds) {
+    'outer: while turn
+        < config
+            .max_turns
+            .saturating_add(extra_synthesis_rounds)
+            .min(forced_round_limit)
+    {
         // Honor a cancellation request before starting another round. The daemon
         // signals `StreamOptions::cancel` from POST /v1/requests/{id}/cancel; the
         // provider stream also observes it mid-flight, but checking here stops the
@@ -676,11 +689,15 @@ pub async fn run_agent_with_history(
         // return no user-visible reply. On the last round we hide tools and make
         // the instruction explicit so the provider must answer from the results
         // it already has.
-        let final_answer_round = turn >= config.max_turns
+        let final_answer_round = (turn >= config.max_turns || forced_synthesis)
             && matches!(
                 messages[..round_message_end].last(),
                 Some(Message::ToolResult(_))
             );
+        let loop_note =
+            !final_answer_round && repeat_guard.count() >= crate::repeat_guard::NOTE_AFTER;
+        // The synthesis round was reached by the repeat guard, not the step limit.
+        let loop_synthesis = final_answer_round && forced_synthesis && turn < config.max_turns;
         let can_discover = turn < config.max_turns.saturating_sub(1);
         let system_prompt = if final_answer_round {
             format!(
@@ -704,6 +721,11 @@ pub async fn run_agent_with_history(
             )
         } else {
             config.system_prompt.clone()
+        };
+        let system_prompt = if loop_note {
+            format!("{system_prompt}\n\n{}", crate::repeat_guard::LOOP_NOTE)
+        } else {
+            system_prompt
         };
         let mut round_tools = if final_answer_round {
             Vec::new()
@@ -868,6 +890,14 @@ pub async fn run_agent_with_history(
             .as_ref()
             .is_some_and(|provider| !provider.uses_http_transport())
             || config.model.api == "native-cli";
+        let local_base_url = options
+            .base_url
+            .clone()
+            .unwrap_or_else(|| config.model.base_url.clone());
+        let local_wait = ocean_protocol::providers::openai::is_local_route(
+            &config.model.provider,
+            &local_base_url,
+        );
         let mut interrupted_round_retried = false;
         let mut attempt = 0;
         loop {
@@ -879,6 +909,8 @@ pub async fn run_agent_with_history(
 
             let mut native_activity = std::collections::BTreeMap::<String, String>::new();
             let stream_work = async {
+                let wait_started = std::time::Instant::now();
+                let mut first_event_seen = false;
                 let open_stream = async {
                     match &config.provider {
                         Some(provider) => provider.stream(&config.model, &ctx, &options).await,
@@ -891,8 +923,20 @@ pub async fn run_agent_with_history(
                     () = tokio::time::sleep(idle), if event_idle => {
                         return Err(AgentError::IdleTimeout { secs: idle.as_secs() });
                     }
+                    never = announce_waiting(
+                        &events,
+                        &sid,
+                        WaitPhase::Gate,
+                        wait_started,
+                        || ocean_protocol::providers::openai::gate_queue_ahead(
+                            &config.model.provider,
+                            &local_base_url,
+                            &config.model.id,
+                        ),
+                    ), if local_wait => match never {},
                     stream = open_stream => stream?,
                 };
+                let first_token_started = std::time::Instant::now();
                 loop {
                     let next = tokio::select! {
                         biased;
@@ -901,8 +945,16 @@ pub async fn run_agent_with_history(
                         () = tokio::time::sleep(idle), if event_idle && native_activity.keys().all(|id| id == "native-cli") => {
                             return Err(AgentError::IdleTimeout { secs: idle.as_secs() });
                         }
+                        never = announce_waiting(
+                            &events,
+                            &sid,
+                            WaitPhase::FirstToken,
+                            first_token_started,
+                            || None,
+                        ), if local_wait && !first_event_seen => match never {},
                         ev = stream.next() => ev,
                     };
+                    first_event_seen = true;
                     let Some(ev) = next else {
                         return Err(ocean_protocol::Error::StreamDropped(
                             "stream ended without a terminal event".into(),
@@ -1075,7 +1127,15 @@ pub async fn run_agent_with_history(
                     };
                     // Ocean tools run only after Done. Native tools can have
                     // effects while the reply is streaming, so never replay them.
+                    // A busy or silent local model goes to failover at once:
+                    // re-sending queues another copy behind the work already
+                    // on that server.
+                    let local_unavailable = matches!(
+                        &e,
+                        AgentError::Provider(error) if error.is_local_unavailable()
+                    );
                     let retryable = attempt < MAX_ROUND_ATTEMPTS
+                        && !local_unavailable
                         && !native_activity_observed
                         && !interrupted_round_retried
                         && if interruption.is_some() {
@@ -1168,10 +1228,15 @@ pub async fn run_agent_with_history(
             );
         }
         if final_answer_round && ends_without_tools {
-            let note = if has_text {
-                format!("\n\n{TURN_LIMIT_NOTE}")
+            let limit_note = if loop_synthesis {
+                crate::repeat_guard::LOOP_STOP_NOTE
             } else {
-                TURN_LIMIT_NOTE.to_string()
+                TURN_LIMIT_NOTE
+            };
+            let note = if has_text {
+                format!("\n\n{limit_note}")
+            } else {
+                limit_note.to_string()
             };
             emit(
                 &events,
@@ -1284,6 +1349,21 @@ pub async fn run_agent_with_history(
                 });
                 continue;
             }
+            // Fail closed on argument text the provider could not parse into a
+            // JSON object: answer with a bounded, content-free error and never
+            // reach the permission gate or the tool. Valid and repaired calls
+            // fall through to the checks below unchanged.
+            if let Some(content) = ocean_protocol::tool_args::invalid_tool_arguments_message(&args)
+            {
+                tracing::warn!(tool_name = %name, tool_call_id = %id, "tool call refused: invalid arguments");
+                gated.push(Gated::ReadyResult {
+                    id,
+                    name,
+                    content,
+                    is_error: true,
+                });
+                continue;
+            }
             if discovery && !offered_this_round.contains(&name) {
                 gated.push(Gated::ReadyResult {
                     id,
@@ -1328,6 +1408,20 @@ pub async fn run_agent_with_history(
                 continue;
             }
             let tool_obj = tool_index.get(&name).cloned();
+            // Fail closed on a call missing a required argument named by the
+            // tool's own schema: refuse before any permission check or preview,
+            // and never fill anything in. Complete calls continue unchanged.
+            if let Some(missing) = tool_obj.as_ref().and_then(|tool| {
+                crate::tool_hints::missing_required_arguments(&tool.parameters(), &args)
+            }) {
+                gated.push(Gated::ReadyResult {
+                    content: crate::tool_hints::missing_required_message(&name, &missing),
+                    id,
+                    name,
+                    is_error: true,
+                });
+                continue;
+            }
             let explicit_preview = match tool_obj.as_ref() {
                 Some(tool) => tool.explicit_permission_preview(&args),
                 None => Ok(None),
@@ -1395,6 +1489,8 @@ pub async fn run_agent_with_history(
 
         // Phase 2 — execute in original order, fanning out consecutive Shared
         // runs into one concurrent segment each.
+        // Time spent running tools; a slow round is waiting, not looping.
+        let tools_started = tokio::time::Instant::now();
         let mut any_terminate = false;
         let mut context_change = None;
         let mut i = 0usize;
@@ -1510,13 +1606,38 @@ pub async fn run_agent_with_history(
                         args: args.clone(),
                     },
                 );
-                futs.push(run_one(
+                // Unknown name: still the plain unknown-tool error (nothing runs,
+                // the name is never rewritten); add an advisory line naming close
+                // offered tools when there are any.
+                let hint = if tool.is_none() {
+                    if discovery {
+                        crate::tool_hints::unknown_tool_hint(
+                            name,
+                            offered_this_round.iter().map(String::as_str),
+                        )
+                    } else {
+                        crate::tool_hints::unknown_tool_hint(
+                            name,
+                            tool_index.keys().map(String::as_str),
+                        )
+                    }
+                } else {
+                    None
+                };
+                let run = run_one(
                     tool.clone(),
                     id.clone(),
                     name.clone(),
                     args.clone(),
                     &round_span,
-                ));
+                );
+                futs.push(async move {
+                    let mut outcome = run.await;
+                    if let Some(hint) = hint {
+                        outcome.content.push(Content::text(hint));
+                    }
+                    outcome
+                });
             }
             // Run the segment with LIVE completion events: each member's End
             // (and its side-effect events) is emitted the moment that member
@@ -1649,6 +1770,14 @@ pub async fn run_agent_with_history(
             context_history.record_rewind(rewind.clone());
         }
         round_message_end = messages.len();
+        let waited = tools_started.elapsed() >= crate::repeat_guard::WAITING_ROUND;
+        if !forced_synthesis
+            && repeat_guard.observe(&messages[..round_message_end], waited)
+                >= crate::repeat_guard::SYNTHESIZE_AFTER
+        {
+            forced_synthesis = true;
+            forced_round_limit = turn.saturating_add(1 + MAX_EXTRA_SYNTHESIS_ROUNDS);
+        }
         if drain_mutations(
             config,
             &events,
@@ -1710,7 +1839,15 @@ pub async fn run_agent_with_history(
     let stopped_at_turn_limit =
         stop_reason.is_none() && matches!(last_round_message, Some(Message::ToolResult(_)));
     if stop_reason.is_none() {
-        let reply = tool_limit_fallback_reply();
+        let reply = if forced_synthesis && turn < config.max_turns {
+            format!(
+                "{} {}",
+                crate::repeat_guard::LOOP_STOP_NOTE,
+                TURN_SAVED_NOTE
+            )
+        } else {
+            tool_limit_fallback_reply()
+        };
         emit(
             &events,
             AgentEvent::TextDelta {
@@ -2153,8 +2290,11 @@ const BUDGET_EXHAUSTED_TOOL_RESULT: &str = "not executed: the tool-call budget f
 /// Last-resort reply for a turn that used every round and still produced no
 /// summary. A plain sentence: tool output is never echoed into the chat, where
 /// it reads as the model's answer.
+const TURN_SAVED_NOTE: &str =
+    "The work so far is saved in this session; send \"continue\" to pick it up.";
+
 fn tool_limit_fallback_reply() -> String {
-    format!("{TURN_LIMIT_NOTE} The work so far is saved in this session; send \"continue\" to pick it up.")
+    format!("{TURN_LIMIT_NOTE} {TURN_SAVED_NOTE}")
 }
 
 fn assistant_text(message: &AssistantMessage) -> String {
@@ -2757,6 +2897,34 @@ fn steering_waiting(config: &AgentConfig) -> bool {
         .steering
         .as_ref()
         .is_some_and(|inbox| !inbox.close_if_idle())
+}
+
+/// How often a local-route wait is re-announced.
+const WAIT_NOTICE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Emit [`AgentEvent::ProviderWaiting`] now and then every
+/// [`WAIT_NOTICE_INTERVAL`]; never completes, so callers race it against the
+/// wait it reports on.
+async fn announce_waiting(
+    sink: &Option<mpsc::UnboundedSender<AgentEvent>>,
+    session_id: &Option<String>,
+    phase: WaitPhase,
+    started: std::time::Instant,
+    ahead: impl Fn() -> Option<&'static str>,
+) -> std::convert::Infallible {
+    let mut tick = tokio::time::interval(WAIT_NOTICE_INTERVAL);
+    loop {
+        tick.tick().await;
+        emit(
+            sink,
+            AgentEvent::ProviderWaiting {
+                session_id: session_id.clone(),
+                phase,
+                elapsed_s: started.elapsed().as_secs(),
+                ahead: ahead().map(str::to_string),
+            },
+        );
+    }
 }
 
 fn emit(sink: &Option<mpsc::UnboundedSender<AgentEvent>>, ev: AgentEvent) {
@@ -4414,6 +4582,75 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&sent).unwrap(),
             serde_json::to_value(&legacy).unwrap()
+        );
+    }
+
+    /// A provider whose every `stream()` call fails with the given error, as a
+    /// local route does when Ocean's gate reports the model busy or the
+    /// server sends nothing within the first-token window.
+    struct FailingProvider {
+        calls: AtomicUsize,
+        body: String,
+    }
+
+    #[async_trait]
+    impl Provider for FailingProvider {
+        async fn stream(
+            &self,
+            _model: &Model,
+            _context: &Context,
+            _options: &StreamOptions,
+        ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(ocean_protocol::Error::ProviderError {
+                status: 503,
+                body: self.body.clone(),
+            })
+        }
+    }
+
+    async fn calls_until_failure(body: &str) -> (usize, AgentError) {
+        let provider = Arc::new(FailingProvider {
+            calls: AtomicUsize::default(),
+            body: body.into(),
+        });
+        let cfg = AgentConfig::new(Model::anthropic_claude_sonnet_4_6(), "test")
+            .with_session_id("sess-local-unavailable")
+            .with_provider(provider.clone())
+            .with_max_turns(2);
+        let Err(error) = run_agent(&cfg, user("hi"), None).await else {
+            panic!("the turn must fail");
+        };
+        (provider.calls.load(Ordering::SeqCst), error)
+    }
+
+    /// A busy or silent local model is reported once and left to failover:
+    /// the round is not sent again to the same server (each retry would wait
+    /// at the gate, or the whole first-token window, once more). An ordinary
+    /// 503 from a server still gets the round retry.
+    #[tokio::test]
+    async fn a_busy_or_silent_local_model_is_not_retried_by_the_round() {
+        for body in [
+            format!(
+                "{}m is busy: no free slot after 10s",
+                ocean_protocol::error::LOCAL_UNAVAILABLE
+            ),
+            format!(
+                "{}m sent nothing within 600s",
+                ocean_protocol::error::LOCAL_UNAVAILABLE
+            ),
+        ] {
+            let (calls, error) = calls_until_failure(&body).await;
+            assert_eq!(calls, 1, "{body}: sent {calls} times");
+            assert!(
+                matches!(&error, AgentError::Provider(e) if e.is_local_unavailable()),
+                "{error}"
+            );
+        }
+        let (calls, _) = calls_until_failure("upstream overloaded").await;
+        assert_eq!(
+            calls, MAX_ROUND_ATTEMPTS as usize,
+            "a plain 503 still retries"
         );
     }
 

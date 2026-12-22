@@ -10,6 +10,7 @@ pub mod bash;
 pub mod browser;
 pub mod citation;
 pub mod component;
+pub mod device;
 pub mod edit;
 pub mod glob_tool;
 pub mod grep;

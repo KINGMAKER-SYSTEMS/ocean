@@ -315,9 +315,147 @@ fn create_session_dir(root: &Path) -> Result<TempProfileDir, BrowserError> {
     ))
 }
 
+/// Everyday Chrome user-data roots on macOS, Linux and Windows: platform
+/// defaults (including release channels and Chromium) plus configured roots
+/// from `CHROME_CONFIG_HOME`, `XDG_CONFIG_HOME` and `LOCALAPPDATA`. `env` is
+/// the variable lookup so callers and tests can inject values without
+/// touching the process environment.
+fn chrome_user_data_roots(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<PathBuf> {
+    const MACOS_APP_SUPPORT: &[&str] = &[
+        "Google/Chrome",
+        "Google/Chrome Beta",
+        "Google/Chrome Dev",
+        "Google/Chrome Canary",
+        "Chromium",
+    ];
+    const LINUX_CONFIG: &[&str] = &[
+        "google-chrome",
+        "google-chrome-beta",
+        "google-chrome-dev",
+        "google-chrome-unstable",
+        "chromium",
+    ];
+    const WINDOWS_LOCAL: &[&str] = &[
+        "Google/Chrome",
+        "Google/Chrome Beta",
+        "Google/Chrome Dev",
+        "Google/Chrome SxS",
+    ];
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut push = |root: PathBuf| {
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    };
+
+    if let Some(home) = env("HOME").or_else(|| env("USERPROFILE")) {
+        let home = PathBuf::from(home);
+        let app_support = home.join("Library").join("Application Support");
+        for name in MACOS_APP_SUPPORT {
+            push(app_support.join(name));
+        }
+        let config = home.join(".config");
+        for name in LINUX_CONFIG {
+            push(config.join(name));
+        }
+    }
+    if let Some(local) = env("LOCALAPPDATA") {
+        let local = PathBuf::from(local);
+        for name in WINDOWS_LOCAL {
+            push(local.join(name).join("User Data"));
+        }
+    }
+    if let Some(xdg) = env("XDG_CONFIG_HOME") {
+        let xdg = PathBuf::from(xdg);
+        for name in LINUX_CONFIG {
+            push(xdg.join(name));
+        }
+    }
+    if let Some(chrome_config) = env("CHROME_CONFIG_HOME") {
+        push(PathBuf::from(chrome_config));
+    }
+    roots
+}
+
+/// Canonicalized `path` when it exists, `None` otherwise.
+fn canonical_existing(path: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(path).ok()
+}
+
+/// Resolves `path` through symlinks as far as it exists, keeping the
+/// non-existent remainder, so containment checks work for paths whose leaf
+/// components do not exist yet.
+fn canonical_prefix(path: &Path) -> Option<PathBuf> {
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut current = path.to_path_buf();
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(&current) {
+            let mut resolved = canonical;
+            for part in suffix.iter().rev() {
+                resolved = resolved.join(part);
+            }
+            return Some(resolved);
+        }
+        let name = current.file_name()?.to_os_string();
+        current = current.parent()?.to_path_buf();
+        suffix.push(name);
+    }
+}
+
+/// Validates a seed profile before any destination directory is created or any
+/// path is mutated: the seed must be an existing directory, must not be or live
+/// under an everyday Chrome user-data root (all three platforms, including
+/// release channels and symlink aliases), and the temporary root must not be
+/// located inside the seed.
+fn validate_seed(seed: &Path, temp_root: &Path) -> Result<(), BrowserError> {
+    validate_seed_env(seed, temp_root, |name| std::env::var_os(name))
+}
+
+fn validate_seed_env(
+    seed: &Path,
+    temp_root: &Path,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<(), BrowserError> {
+    let meta = std::fs::metadata(seed)
+        .map_err(|e| BrowserError::Launch(format!("seed profile is not usable: {}", e.kind())))?;
+    if !meta.is_dir() {
+        return Err(BrowserError::Launch(
+            "seed profile is not a directory".into(),
+        ));
+    }
+    let seed_canonical = canonical_existing(seed)
+        .ok_or_else(|| BrowserError::Launch("could not resolve seed profile path".into()))?;
+
+    for root in chrome_user_data_roots(env) {
+        let rejected = seed_canonical.starts_with(&root)
+            || canonical_existing(&root)
+                .is_some_and(|canonical| seed_canonical.starts_with(&canonical));
+        if rejected {
+            return Err(BrowserError::Launch(
+                "seed profile is inside a Chrome user data directory".into(),
+            ));
+        }
+    }
+
+    // The temporary root may not exist yet; resolve what does exist.
+    if let Some(temp_canonical) = canonical_prefix(temp_root) {
+        if temp_canonical.starts_with(&seed_canonical) {
+            return Err(BrowserError::Launch(
+                "temporary profile root is inside the seed profile".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Prepares an isolated Chrome profile directory under `temp_root` (or the
-/// system temp dir). Seed validation and copying are not implemented yet: a
-/// `Some` seed is currently ignored and the empty session directory returned.
+/// system temp dir). An optional seed profile is validated before the
+/// destination is created: it must be an existing directory outside every
+/// everyday Chrome user-data root (macOS, Linux and Windows defaults plus
+/// configured roots, release channels and symlink aliases), and the temporary
+/// root must not be located inside the seed. The validated seed is not copied
+/// yet (see #2017): the returned session directory stays empty.
 pub fn prepare_isolated_profile(
     temp_root: Option<&Path>,
     seed_profile: Option<&Path>,
@@ -326,9 +464,12 @@ pub fn prepare_isolated_profile(
         Some(root) => root.to_path_buf(),
         None => std::env::temp_dir(),
     };
+    if let Some(seed) = seed_profile {
+        // Validation happens before `create_session_dir` so a rejected seed
+        // never leaves a destination directory behind.
+        validate_seed(seed, &root)?;
+    }
     let dir = create_session_dir(&root)?;
-    // TODO(#2017): validate and copy `seed_profile` into `dir` in the follow-up PRs.
-    let _ = seed_profile;
     Ok(dir)
 }
 
@@ -443,6 +584,160 @@ mod tests {
         assert!(default.path().starts_with(expected_temp));
         drop(default);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn validate_seed_rejects_missing_and_file_paths() {
+        let root = scratch_root("seed-missing");
+        let missing = root.join("does-not-exist");
+        let err = validate_seed(&missing, &root).unwrap_err();
+        assert!(err.to_string().contains("not usable"));
+
+        let file = root.join("a-file");
+        std::fs::write(&file, b"x").unwrap();
+        let err = validate_seed(&file, &root).unwrap_err();
+        assert!(err.to_string().contains("not a directory"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn validate_seed_rejects_everyday_chrome_roots() {
+        let home = scratch_root("seed-home");
+        // macOS default, a release channel and a Linux default.
+        let macos = home
+            .join("Library")
+            .join("Application Support")
+            .join("Google")
+            .join("Chrome");
+        let channel = home
+            .join("Library")
+            .join("Application Support")
+            .join("Google")
+            .join("Chrome Canary");
+        let linux = home.join(".config").join("google-chrome");
+        for dir in [&macos, &channel, &linux] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let temp_root = scratch_root("seed-root-reject");
+        let lookup = |name: &str| match name {
+            "HOME" => Some(home.clone().into_os_string()),
+            _ => None,
+        };
+        for seed in [&macos, &channel, &linux] {
+            let err = validate_seed_env(seed, &temp_root, lookup).unwrap_err();
+            assert!(err.to_string().contains("user data"));
+            // A descendant of the everyday root is rejected too.
+            let child = seed.join("Default");
+            std::fs::create_dir_all(&child).unwrap();
+            let err = validate_seed_env(&child, &temp_root, lookup).unwrap_err();
+            assert!(err.to_string().contains("user data"));
+        }
+        // A sibling of the root that is not an ancestor prefix is accepted.
+        let sibling = home
+            .join("Library")
+            .join("Application Support")
+            .join("Ocean");
+        std::fs::create_dir_all(&sibling).unwrap();
+        assert!(validate_seed_env(&sibling, &temp_root, lookup).is_ok());
+        std::fs::remove_dir_all(&home).unwrap();
+        std::fs::remove_dir_all(&temp_root).unwrap();
+    }
+
+    #[test]
+    fn validate_seed_rejects_configured_roots_and_symlink_alias() {
+        let home = scratch_root("seed-configured-home");
+        let xdg = scratch_root("seed-xdg");
+        let chrome_config = scratch_root("seed-chrome-config");
+        let localappdata = scratch_root("seed-localappdata");
+        let xdg_seed = xdg.join("chromium");
+        let chrome_seed = chrome_config.join("profile");
+        let windows_seed = localappdata.join("Google").join("Chrome").join("User Data");
+        for dir in [&xdg_seed, &chrome_seed, &windows_seed] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let temp_root = scratch_root("seed-configured-root");
+
+        let lookup = |name: &str| match name {
+            "CHROME_CONFIG_HOME" => Some(chrome_config.clone().into_os_string()),
+            "XDG_CONFIG_HOME" => Some(xdg.clone().into_os_string()),
+            "LOCALAPPDATA" => Some(localappdata.clone().into_os_string()),
+            _ => None,
+        };
+        for seed in [&xdg_seed, &chrome_seed, &windows_seed] {
+            let err = validate_seed_env(seed, &temp_root, lookup).unwrap_err();
+            assert!(err.to_string().contains("user data"));
+        }
+
+        // A symlink pointing at an everyday root must be rejected too.
+        let alias = home.join("chrome-alias");
+        std::os::unix::fs::symlink(&xdg_seed, &alias).unwrap();
+        let err = validate_seed_env(&alias, &temp_root, lookup).unwrap_err();
+        assert!(err.to_string().contains("user data"));
+
+        std::fs::remove_dir_all(&home).unwrap();
+        std::fs::remove_dir_all(&xdg).unwrap();
+        std::fs::remove_dir_all(&chrome_config).unwrap();
+        std::fs::remove_dir_all(&localappdata).unwrap();
+        std::fs::remove_dir_all(&temp_root).unwrap();
+    }
+
+    #[test]
+    fn validate_seed_rejects_temp_root_inside_seed() {
+        let root = scratch_root("seed-nested");
+        let seed = root.join("seed");
+        let nested_root = seed.join("temp");
+        std::fs::create_dir_all(&nested_root).unwrap();
+        let err = validate_seed(&seed, &nested_root).unwrap_err();
+        assert!(err.to_string().contains("inside the seed"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn prepare_seed_rejection_runs_in_isolated_process() {
+        let cwd = scratch_root("prepare-seed-process");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "launch::tests::prepare_seed_rejection_helper",
+                "--nocapture",
+            ])
+            .current_dir(&cwd)
+            .env("OCEAN_PREPARE_SEED_HELPER", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::remove_dir_all(cwd).unwrap();
+    }
+
+    #[test]
+    fn prepare_seed_rejection_helper() {
+        if std::env::var_os("OCEAN_PREPARE_SEED_HELPER").is_none() {
+            return;
+        }
+        let home = scratch_root("helper-home");
+        let xdg = scratch_root("helper-xdg");
+        let seed = xdg.join("chromium");
+        std::fs::create_dir_all(&seed).unwrap();
+        let temp_root = scratch_root("helper-temp-root");
+
+        // The configured root is injected through the process environment so
+        // the public entry point rejects a seed under it.
+        std::env::set_var("XDG_CONFIG_HOME", &xdg);
+        let err = prepare_isolated_profile(Some(&temp_root), Some(&seed)).unwrap_err();
+        assert!(err.to_string().contains("user data"));
+        // Validation runs before any destination directory is created.
+        assert_eq!(std::fs::read_dir(&temp_root).unwrap().count(), 0);
+        std::env::remove_var("XDG_CONFIG_HOME");
+
+        // A missing seed is rejected before any destination exists too.
+        let missing = temp_root.join("nope");
+        let err = prepare_isolated_profile(Some(&temp_root), Some(&missing)).unwrap_err();
+        assert!(err.to_string().contains("not usable"));
+        assert_eq!(std::fs::read_dir(&temp_root).unwrap().count(), 0);
+
+        std::fs::remove_dir_all(&home).unwrap();
+        std::fs::remove_dir_all(&xdg).unwrap();
+        std::fs::remove_dir_all(&temp_root).unwrap();
     }
 
     #[cfg(unix)]

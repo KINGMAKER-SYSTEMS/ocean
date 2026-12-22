@@ -619,6 +619,10 @@ pub struct ChatComponent {
     /// Confirm answers whose `/v1/component/event` POST is in flight:
     /// component id -> the mount sequence that submitted it.
     confirm_in_flight: HashMap<String, u64>,
+    /// Focused button per unresolved confirm: component id -> `true` for
+    /// `[Y]`, `false` for `[N]`. Absent means the default `[Y]` focus; a new
+    /// mount resets it.
+    confirm_focus: HashMap<String, bool>,
     /// Transient microphone UI. The draft and byte cursor remain untouched
     /// behind the meter until generation-tagged text chunks arrive.
     dictation: DictationUi,
@@ -769,7 +773,15 @@ pub(crate) fn sanitize_line(s: &str) -> String {
 /// Project the portable `component_render` contract into a compact terminal
 /// artifact. This is intentionally a pure local projection: the JSON is not
 /// added to model context and no terminal layout data crosses the daemon.
-fn component_lines(kind: &str, props: &serde_json::Value, width: usize) -> Vec<Line<'static>> {
+///
+/// `confirm_focus` is the focused button of an answerable confirm (`true` for
+/// `[Y]`); it is highlighted. `None` renders both buttons plainly.
+fn component_lines(
+    kind: &str,
+    props: &serde_json::Value,
+    width: usize,
+    confirm_focus: Option<bool>,
+) -> Vec<Line<'static>> {
     let title = props
         .get("title")
         .or_else(|| props.get("label"))
@@ -907,18 +919,20 @@ fn component_lines(kind: &str, props: &serde_json::Value, width: usize) -> Vec<L
             for text in body.lines().take(2) {
                 lines.push(row(truncate_to_width(&sanitize_line(text), inner), color));
             }
-            if let Some(confirm_label) = props.get("confirm_label").and_then(|v| v.as_str()) {
-                let cancel_label = props
-                    .get("cancel_label")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("n");
-                lines.push(row(
-                    format!("[Y] {confirm_label}  [N] {cancel_label}"),
-                    theme::FG,
-                ));
-            } else {
-                lines.push(row("[Y] confirm  [N] cancel".into(), theme::FG));
-            }
+            let (yes, no) = match props.get("confirm_label").and_then(|v| v.as_str()) {
+                Some(confirm_label) => {
+                    let cancel_label = props
+                        .get("cancel_label")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("n");
+                    (
+                        format!("[Y] {confirm_label}"),
+                        format!("[N] {cancel_label}"),
+                    )
+                }
+                None => ("[Y] confirm".to_string(), "[N] cancel".to_string()),
+            };
+            lines.push(confirm_buttons_line(&yes, &no, confirm_focus, inner));
         }
         "table" => {
             let columns = props
@@ -1105,6 +1119,33 @@ fn component_lines(kind: &str, props: &serde_json::Value, width: usize) -> Vec<L
     lines
 }
 
+/// One confirm button row: `[Y] …  [N] …`, clipped to `inner` cells, with the
+/// focused button reversed.
+fn confirm_buttons_line(yes: &str, no: &str, focus: Option<bool>, inner: usize) -> Line<'static> {
+    let style = |focused: bool| {
+        let base = Style::default().fg(theme::FG);
+        if focused {
+            base.add_modifier(Modifier::REVERSED)
+        } else {
+            base
+        }
+    };
+    let yes = truncate_to_width(&sanitize_line(yes), inner);
+    let left = inner.saturating_sub(UnicodeWidthStr::width(yes.as_str()));
+    let mut spans = vec![
+        Span::styled("  │ ", Style::default().fg(theme::EDGE)),
+        Span::styled(yes, style(focus == Some(true))),
+    ];
+    if left > 2 {
+        spans.push(Span::styled("  ", Style::default().fg(theme::FG)));
+        spans.push(Span::styled(
+            truncate_to_width(&sanitize_line(no), left - 2),
+            style(focus == Some(false)),
+        ));
+    }
+    Line::from(spans)
+}
+
 /// Transcript projection for components that can own image pixels. Pinned
 /// components intentionally keep the compact `component_lines` projection;
 /// only scrollable transcript galleries reserve graphics rows.
@@ -1113,8 +1154,9 @@ fn component_projection(
     props: &serde_json::Value,
     width: usize,
     image_base: &Path,
+    confirm_focus: Option<bool>,
 ) -> (Vec<Line<'static>>, Vec<LogicalImage>) {
-    let base = component_lines(kind, props, width);
+    let base = component_lines(kind, props, width, confirm_focus);
     if kind != "gallery" {
         return (base, Vec::new());
     }
@@ -3357,11 +3399,13 @@ impl ChatComponent {
     fn forget_confirm(&mut self, component_id: &str) {
         self.confirm_mounts.remove(component_id);
         self.confirm_in_flight.remove(component_id);
+        self.confirm_focus.remove(component_id);
     }
 
     fn clear_confirm_tracking(&mut self) {
         self.confirm_mounts.clear();
         self.confirm_in_flight.clear();
+        self.confirm_focus.clear();
     }
 
     /// Drop confirm tracking for ids no longer shown inline or pinned.
@@ -3377,6 +3421,29 @@ impl ChatComponent {
             .collect();
         self.confirm_mounts.retain(|id, _| live.contains(id));
         self.confirm_in_flight.retain(|id, _| live.contains(id));
+        self.confirm_focus.retain(|id, _| live.contains(id));
+    }
+
+    /// The confirm that answer keys target and its focused button (`true`
+    /// for `[Y]`), for highlighting.
+    fn focused_confirm(&self) -> Option<(String, bool)> {
+        let id = self.newest_pending_confirm()?;
+        let focus = self.confirm_focus.get(&id).copied().unwrap_or(true);
+        Some((id, focus))
+    }
+
+    /// Mark a confirm answer in flight for its current mount and ask App to
+    /// post it. The card settles only on `ComponentConfirmResult` `Ok`.
+    fn submit_confirm(&mut self, component_id: String, confirmed: bool) -> Action {
+        let seq = match self.confirm_mounts.get(&component_id) {
+            Some(seq) => *seq,
+            None => self.stamp_confirm(&component_id),
+        };
+        self.confirm_in_flight.insert(component_id.clone(), seq);
+        Action::ComponentConfirm {
+            component_id,
+            confirmed,
+        }
     }
 
     /// The newest unresolved confirm across the transcript and the pinned
@@ -3917,15 +3984,27 @@ impl Component for ChatComponent {
                     if self.confirm_in_flight.contains_key(&component_id) {
                         return None;
                     }
-                    let seq = match self.confirm_mounts.get(&component_id) {
-                        Some(seq) => *seq,
-                        None => self.stamp_confirm(&component_id),
-                    };
-                    self.confirm_in_flight.insert(component_id.clone(), seq);
-                    return Some(Action::ComponentConfirm {
-                        component_id,
-                        confirmed,
-                    });
+                    return Some(self.submit_confirm(component_id, confirmed));
+                }
+            }
+        }
+        // Confirm buttons: with an idle, empty composer, unmodified ←/→ move
+        // focus between [Y] and [N] on the newest unresolved confirm and Enter
+        // submits the focused choice through the same in-flight path. Once
+        // the card is answered or while its POST is in flight these keys keep
+        // their normal meaning.
+        if key.modifiers.is_empty()
+            && matches!(key.code, KeyCode::Left | KeyCode::Right | KeyCode::Enter)
+            && self.input.is_empty()
+            && !self.dictation.replaces_composer()
+        {
+            if let Some((component_id, focus)) = self.focused_confirm() {
+                if !self.confirm_in_flight.contains_key(&component_id) {
+                    if key.code == KeyCode::Enter {
+                        return Some(self.submit_confirm(component_id, focus));
+                    }
+                    self.confirm_focus.insert(component_id, !focus);
+                    return None;
                 }
             }
         }
@@ -4924,6 +5003,7 @@ impl Component for ChatComponent {
                         // A new mount must not be settled by the previous
                         // mount's answer.
                         self.confirm_in_flight.remove(component_id);
+                        self.confirm_focus.remove(component_id);
                         self.stamp_confirm(component_id);
                     } else {
                         self.forget_confirm(component_id);
@@ -5113,10 +5193,28 @@ impl Component for ChatComponent {
         let body = panel::draw(frame, transcript_area, "", None, self.focused);
 
         // ── pinned component (between transcript and composer) ───────────────
-        if let Some(Turn::Component { kind, props, .. }) = &self.pinned {
+        let focused_confirm = self.focused_confirm();
+        let confirm_focus_of = |id: &str, kind: &str, resolved: &Option<bool>| {
+            focused_confirm
+                .as_ref()
+                .filter(|(fid, _)| fid == id && kind == "confirm" && resolved.is_none())
+                .map(|(_, focus)| *focus)
+        };
+        if let Some(Turn::Component {
+            id,
+            kind,
+            props,
+            resolved,
+        }) = &self.pinned
+        {
             if pinned_lines > 0 {
                 let pinned_area = chunks[1];
-                let pinned_rows = component_lines(kind, props, pinned_area.width as usize);
+                let pinned_rows = component_lines(
+                    kind,
+                    props,
+                    pinned_area.width as usize,
+                    confirm_focus_of(id, kind, resolved),
+                );
                 let max_rows = (pinned_lines as usize).saturating_sub(1).max(1);
                 let trimmed: Vec<Line> = if pinned_rows.len() > max_rows {
                     let mut t = pinned_rows[..max_rows].to_vec();
@@ -5311,10 +5409,10 @@ impl Component for ChatComponent {
                     lines.extend(block_lines);
                 }
                 Turn::Component {
+                    id,
                     kind,
                     props,
                     resolved,
-                    ..
                 } => {
                     if kind == "confirm" && resolved.is_some() {
                         let confirmed = resolved.unwrap_or(false);
@@ -5353,8 +5451,13 @@ impl Component for ChatComponent {
                             Style::default().fg(theme::EDGE),
                         )));
                     } else {
-                        let (component_lines, mut component_images) =
-                            component_projection(kind, props, body.width as usize, image_base);
+                        let (component_lines, mut component_images) = component_projection(
+                            kind,
+                            props,
+                            body.width as usize,
+                            image_base,
+                            confirm_focus_of(id, kind, resolved),
+                        );
                         let line_base = lines.len();
                         for image in &mut component_images {
                             image.line += line_base;
@@ -6276,6 +6379,7 @@ mod tests {
             "chart",
             &json!({ "title": "load\ttrend", "series": [{"value": 1}, {"value": 4}] }),
             40,
+            None,
         );
         assert!(lines.len() >= 3);
         assert!(lines.iter().any(|line| line.to_string().contains('█')));
@@ -6285,6 +6389,7 @@ mod tests {
             "gallery",
             &json!({ "title": "x\u{1b}[31m", "images": [{"caption": "a\tb", "src": "x\r.png"}] }),
             30,
+            None,
         );
         assert!(hostile.iter().all(|line| {
             let text = line.to_string();
@@ -11144,5 +11249,112 @@ mod tests {
 
         let retry = chat.handle_key(key(KeyCode::Char('n')));
         assert!(is_confirm(&retry, "c1", false), "{retry:?}");
+    }
+
+    // ── confirm button focus (#1732) ────────────────────────────────────────
+
+    fn is_any_confirm(action: &Option<Action>) -> bool {
+        matches!(action, Some(Action::ComponentConfirm { .. }))
+    }
+
+    #[test]
+    fn confirm_enter_submits_default_confirm_focus_once() {
+        let mut chat = ChatComponent::default();
+        chat.update(&confirm_render("c1", "ship it", false));
+        assert_eq!(chat.focused_confirm(), Some(("c1".to_string(), true)));
+
+        let enter = chat.handle_key(key(KeyCode::Enter));
+        assert!(is_confirm(&enter, "c1", true), "{enter:?}");
+        assert_eq!(confirm_state(&chat, "c1"), None);
+
+        // In flight: focus keys and Enter no longer drive the card.
+        assert!(!is_any_confirm(&chat.handle_key(key(KeyCode::Enter))));
+        assert!(chat.handle_key(key(KeyCode::Right)).is_none());
+        assert_eq!(chat.focused_confirm(), Some(("c1".to_string(), true)));
+    }
+
+    #[test]
+    fn confirm_left_right_toggle_focus_and_enter_submits_it() {
+        let mut chat = ChatComponent::default();
+        chat.update(&confirm_render("c1", "ship it", false));
+        assert!(chat.handle_key(key(KeyCode::Right)).is_none());
+        assert_eq!(chat.focused_confirm(), Some(("c1".to_string(), false)));
+        let decline = chat.handle_key(key(KeyCode::Enter));
+        assert!(is_confirm(&decline, "c1", false), "{decline:?}");
+
+        // A failed post leaves the card answerable with its focus kept.
+        chat.update(&confirm_result("c1", false, Err("HTTP 500".into())));
+        assert_eq!(chat.focused_confirm(), Some(("c1".to_string(), false)));
+        assert!(chat.handle_key(key(KeyCode::Left)).is_none());
+        let confirm = chat.handle_key(key(KeyCode::Enter));
+        assert!(is_confirm(&confirm, "c1", true), "{confirm:?}");
+
+        // Left alone also moves focus off the default button.
+        let mut chat = ChatComponent::default();
+        chat.update(&confirm_render("c2", "drop it", true));
+        assert!(chat.handle_key(key(KeyCode::Left)).is_none());
+        let pinned = chat.handle_key(key(KeyCode::Enter));
+        assert!(is_confirm(&pinned, "c2", false), "{pinned:?}");
+    }
+
+    #[test]
+    fn confirm_focus_highlights_only_the_focused_button() {
+        let props = json!({ "body": "ship it", "confirm_label": "ship", "cancel_label": "hold" });
+        let button_style = |focus: Option<bool>, label: &str| {
+            component_lines("confirm", &props, 60, focus)
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .find(|span| span.content.contains(label))
+                .map(|span| span.style.add_modifier.contains(Modifier::REVERSED))
+                .expect("button span")
+        };
+        assert!(button_style(Some(true), "[Y] ship"));
+        assert!(!button_style(Some(true), "[N] hold"));
+        assert!(!button_style(Some(false), "[Y] ship"));
+        assert!(button_style(Some(false), "[N] hold"));
+        assert!(!button_style(None, "[Y] ship"));
+        assert!(!button_style(None, "[N] hold"));
+
+        let row = component_lines("confirm", &props, 60, Some(true))
+            .into_iter()
+            .find(|line| line.to_string().contains("[Y]"))
+            .expect("button row");
+        assert_eq!(row.to_string(), "  │ [Y] ship  [N] hold");
+
+        // A re-render resets focus to the default button.
+        let mut chat = ChatComponent::default();
+        chat.update(&confirm_render("c1", "first", false));
+        chat.handle_key(key(KeyCode::Right));
+        chat.update(&confirm_render("c1", "second", false));
+        assert_eq!(chat.focused_confirm(), Some(("c1".to_string(), true)));
+    }
+
+    #[test]
+    fn confirm_answered_releases_left_right_enter() {
+        let mut chat = ChatComponent::default();
+        chat.update(&confirm_render("c1", "ship it", false));
+        let enter = chat.handle_key(key(KeyCode::Enter));
+        assert!(is_confirm(&enter, "c1", true), "{enter:?}");
+        chat.update(&confirm_result("c1", true, Ok(())));
+        assert_eq!(confirm_state(&chat, "c1"), Some(true));
+        assert_eq!(chat.focused_confirm(), None);
+
+        for code in [KeyCode::Left, KeyCode::Right, KeyCode::Enter] {
+            assert!(!is_any_confirm(&chat.handle_key(key(code))), "{code:?}");
+        }
+        assert_eq!(confirm_state(&chat, "c1"), Some(true));
+    }
+
+    #[test]
+    fn confirm_keys_keep_composer_behavior_when_draft_is_present() {
+        let mut chat = ChatComponent::default();
+        chat.update(&confirm_render("c1", "ship it", false));
+        chat.input = "hello".into();
+
+        assert!(chat.handle_key(key(KeyCode::Left)).is_none());
+        assert_eq!(chat.cursor, Some(4));
+        assert_eq!(chat.focused_confirm(), Some(("c1".to_string(), true)));
+        assert!(!is_any_confirm(&chat.handle_key(key(KeyCode::Enter))));
+        assert_eq!(confirm_state(&chat, "c1"), None);
     }
 }

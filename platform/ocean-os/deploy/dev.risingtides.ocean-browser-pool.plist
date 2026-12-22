@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Template rendered by ops/install-browser-pool.sh; never copy directly.
+       The rendered copy holds the bearer token and is written owner-only (0600). -->
+  <key>Label</key>
+  <string>dev.risingtides.ocean-browser-pool</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__PYTHON3_BIN__</string>
+    <string>__OCEAN_HOME__/.local/share/ocean/browser-pool/pool_service.py</string>
+    <string>--host</string>
+    <string>__POOL_BIND__</string>
+    <string>--port</string>
+    <string>__POOL_PORT__</string>
+    <string>--advertise-host</string>
+    <string>__POOL_ADVERTISE_HOST__</string>
+    <!-- One argv string: pool_service.py shlex-splits the command prefix. -->
+    <string>--docker</string>
+    <string>docker --context colima-ocean-browsers</string>
+    <string>--image</string>
+    <string>ocean-browser:latest</string>
+    <string>--seed-root</string>
+    <string>__OCEAN_HOME__/.local/share/ocean/browser-pool/seeds</string>
+    <string>--gateway-host</string>
+    <string>__POOL_ADVERTISE_HOST__</string>
+    <string>--gateway-port</string>
+    <string>__POOL_GATEWAY_PORT__</string>
+    <!-- The engine-side disk check measures the VM's 40 GiB docker disk, which
+         already holds the image; 5 GiB leaves room for many sessions. -->
+    <string>--min-free-gb</string>
+    <string>5</string>
+    <!-- Run by the pool when its isolation probe finds a leak; one argv string,
+         shlex-split by pool_service.py. -->
+    <string>--egress-fix-command</string>
+    <string>colima ssh --profile ocean-browsers -- sudo /usr/local/sbin/ocean-pool-egress apply</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>__OCEAN_HOME__/.local/share/ocean/browser-pool</string>
+  <key>KeepAlive</key>
+  <true/>
+  <key>RunAtLoad</key>
+  <true/>
+  <!-- SIGTERM drains every box (several docker calls each); launchd's 20 s
+       default would SIGKILL a full pool mid-drain. -->
+  <key>ExitTimeOut</key>
+  <integer>180</integer>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>StandardOutPath</key>
+  <string>__OCEAN_HOME__/Library/Logs/ocean-browser-pool/stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>__OCEAN_HOME__/Library/Logs/ocean-browser-pool/stderr.log</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <!-- Passed by environment, not argv, so the token never shows in ps. -->
+    <!-- colima ssh in the egress fix command must find the installer's profile. -->
+    <key>COLIMA_HOME</key>
+    <string>__COLIMA_HOME__</string>
+    <key>OCEAN_BROWSER_POOL_TOKEN</key>
+    <string>__POOL_TOKEN__</string>
+  </dict>
+</dict>
+</plist>

@@ -372,6 +372,7 @@ struct RevealVisibility {
     rooms: bool,
     sessions: bool,
     floor: bool,
+    computers: bool,
     phone_dialer: bool,
     livekit: bool,
 }
@@ -383,6 +384,7 @@ enum RevealSurface {
     Rooms,
     Sessions,
     Floor,
+    Computers,
     PhoneDialer,
     LiveKit,
 }
@@ -415,6 +417,7 @@ fn competing_reveal_open(visibility: RevealVisibility) -> bool {
         || visibility.rooms
         || visibility.sessions
         || visibility.floor
+        || visibility.computers
         || visibility.phone_dialer
         || visibility.livekit
 }
@@ -432,6 +435,8 @@ fn topmost_reveal(visibility: RevealVisibility) -> Option<RevealSurface> {
         Some(RevealSurface::Sessions)
     } else if visibility.floor {
         Some(RevealSurface::Floor)
+    } else if visibility.computers {
+        Some(RevealSurface::Computers)
     } else if visibility.phone_dialer {
         Some(RevealSurface::PhoneDialer)
     } else if visibility.livekit {
@@ -1670,6 +1675,9 @@ pub fn App(daemon: Daemon) -> impl IntoView {
     // durable snapshot/live/replay contract. It is mounted only while open so
     // its single SSE connection and renderer loop tear down deterministically.
     let show_floor = RwSignal::new(false);
+    // Computers: every agent's browser-pool box at once (noVNC frames),
+    // mounted only while open so its list poll ends with it.
+    let show_computers = RwSignal::new(false);
     // Call controls — created early so reveal ordering and Rooms share the
     // same signals. They remain absent while false.
     let show_livekit_controls = RwSignal::new(false);
@@ -1706,6 +1714,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
         show_rooms.set(next.rooms);
         show_sessions.set(next.sessions);
         show_floor.set(next.floor);
+        show_computers.set(next.computers);
         show_phone_dialer.set(next.phone_dialer);
         show_livekit_controls.set(next.livekit);
     });
@@ -1729,6 +1738,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
         let r = show_rooms;
         let s = show_sessions;
         let f = show_floor;
+        let m = show_computers;
         let p = show_phone_dialer;
         let l = show_livekit_controls;
         move |vis: RevealVisibility| {
@@ -1736,6 +1746,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             r.set(vis.rooms);
             s.set(vis.sessions);
             f.set(vis.floor);
+            m.set(vis.computers);
             p.set(vis.phone_dialer);
             l.set(vis.livekit);
         }
@@ -1759,6 +1770,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             rooms: show_rooms.get(),
             sessions: show_sessions.get(),
             floor: show_floor.get(),
+            computers: show_computers.get(),
             phone_dialer: show_phone_dialer.get(),
             livekit: show_livekit_controls.get(),
         };
@@ -1826,6 +1838,20 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             slash: Some("/floor"),
             enabled: always,
             run: Callback::new(move |_| show_floor.set(true)),
+        });
+        registry.register(Command {
+            id: "open-computers",
+            title: "Open Computers".into(),
+            hint: Some("every agent's computer".into()),
+            scope: CommandScope::App,
+            slash: None,
+            enabled: always,
+            run: Callback::new(move |_| {
+                show_sessions.set(false);
+                show_rooms.set(false);
+                show_floor.set(false);
+                show_computers.set(true);
+            }),
         });
         registry.register(Command {
             id: "new-session",
@@ -2136,7 +2162,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                     crate::host::notify(&title, "Turn complete").await;
                 });
             }
-            if let Some((id, text)) = latest_assistant_text(&turns.get_untracked()) {
+            if let Some((id, text)) = spoken_reply(&turns.get_untracked()) {
                 if last_spoken.get_untracked().as_deref() != Some(id.as_str()) {
                     last_spoken.set(Some(id));
                     crate::tts::speak(text, muted);
@@ -2278,6 +2304,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             rooms: show_rooms.get(),
             sessions: show_sessions.get(),
             floor: show_floor.get(),
+            computers: show_computers.get(),
             phone_dialer: show_phone_dialer.get(),
             livekit: show_livekit_controls.get(),
         });
@@ -2287,6 +2314,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             Some(RevealSurface::Rooms) => show_rooms.set(false),
             Some(RevealSurface::Sessions) => show_sessions.set(false),
             Some(RevealSurface::Floor) => show_floor.set(false),
+            Some(RevealSurface::Computers) => show_computers.set(false),
             Some(RevealSurface::PhoneDialer) => show_phone_dialer.set(false),
             Some(RevealSurface::LiveKit) => show_livekit_controls.set(false),
             None => {
@@ -2713,10 +2741,25 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                                     if let Some(d) = more_ref.get() { let _ = d.remove_attribute("open"); }
                                     show_sessions.set(false);
                                     show_rooms.set(false);
+                                    show_computers.set(false);
                                     show_floor.set(true);
                                 }
                             >
                                 "Ocean Floor"
+                            </button>
+                            <button
+                                class="ocean-more__item"
+                                type="button"
+                                role="menuitem"
+                                on:click=move |_| {
+                                    if let Some(d) = more_ref.get() { let _ = d.remove_attribute("open"); }
+                                    show_sessions.set(false);
+                                    show_rooms.set(false);
+                                    show_floor.set(false);
+                                    show_computers.set(true);
+                                }
+                            >
+                                "Computers"
                             </button>
                             <button
                                 class="ocean-more__item"
@@ -3182,6 +3225,13 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                 />
             </Show>
 
+            <Show when=move || show_computers.get()>
+                <crate::computers::Computers
+                    daemon=daemon_for_floor.get_value()
+                    open=show_computers
+                />
+            </Show>
+
             <Show when=move || show_team.get()>
                 <crate::team_connection::TeamSettings on_close=Callback::new(move |()| {
                     show_team.set(false);
@@ -3272,22 +3322,40 @@ pub fn App(daemon: Daemon) -> impl IntoView {
     }
 }
 
-/// Pull the most recent assistant turn's concatenated text blocks, paired
-/// with its turn id (used to dedupe TTS). Skips thinking + tool output.
-fn latest_assistant_text(turns: &[Turn]) -> Option<(String, String)> {
+/// The one short line spoken when a turn fails before it produced any text.
+const VOICE_FAILURE_LINE: &str = "Sorry, that didn't go through.";
+
+/// What to speak when a turn finishes, paired with the turn id (used to dedupe
+/// TTS):
+/// - the most recent assistant turn's text blocks (thinking and tool output
+///   are skipped), or
+/// - if that turn failed, [`VOICE_FAILURE_LINE`] after any text that arrived
+///   before the failure, so a hands-free user can tell the reply did not
+///   finish. A failed turn is one carrying the `assistant_error` block that
+///   every Surface failure path writes (`daemon::append_turn_error`); the block
+///   itself shows the error.
+///
+/// A turn with neither (a user-cancelled turn, say) speaks nothing.
+fn spoken_reply(turns: &[Turn]) -> Option<(String, String)> {
     let turn = turns.iter().rev().find(|t| t.role == Role::Assistant)?;
     let id = turn.turn_id.clone()?;
     let mut text = String::new();
+    let mut failed = false;
     for block in &turn.blocks {
-        if let Block::Text(buf) = block {
-            text.push_str(buf);
+        match block {
+            Block::Text(buf) => text.push_str(buf),
+            Block::ToolCall { name, .. } if name == crate::daemon::TURN_ERROR_BLOCK => {
+                failed = true
+            }
+            _ => {}
         }
     }
-    let text = text.trim().to_string();
-    if text.is_empty() {
-        None
-    } else {
-        Some((id, text))
+    let text = text.trim();
+    match (text.is_empty(), failed) {
+        (false, false) => Some((id, text.to_string())),
+        (false, true) => Some((id, format!("{text} {VOICE_FAILURE_LINE}"))),
+        (true, true) => Some((id, VOICE_FAILURE_LINE.to_string())),
+        (true, false) => None,
     }
 }
 
@@ -3393,16 +3461,113 @@ mod tests {
         initial_planner_context, island_open_visibility, parse_deep_link, planner_candidates,
         run_slash, selected_planner_context, should_handle_recall_shortcut,
         should_handle_sessions_shortcut, should_submit_composer_key, slash_takes_arguments,
-        thinking_arg, thinking_usage_hint, token_footprint_chip, token_usage_label, topmost_reveal,
-        window_escape_should_handle, DeepLinkAction, PlannerAction, PlannerContext,
+        spoken_reply, thinking_arg, thinking_usage_hint, token_footprint_chip, token_usage_label,
+        topmost_reveal, window_escape_should_handle, DeepLinkAction, PlannerAction, PlannerContext,
         PlannerWorkflowFailureStage, PlannerWorkflowOps, PlannerWorkflowRequest, RevealSurface,
         RevealVisibility, ThinkingArg, COMPOSER_MAX_HEIGHT_PX, COMPOSER_MIN_HEIGHT_PX,
+        VOICE_FAILURE_LINE,
     };
     use crate::daemon::{Daemon, ProjectInfo, TokenStats, WorktreeInfo};
     use crate::palette::{Command, CommandRegistry, CommandScope};
     use futures_util::future::LocalBoxFuture;
     use futures_util::FutureExt;
     use leptos::prelude::*;
+
+    // ── Spoken reply on turn finish ─────────────────────────────────────
+
+    fn error_block(turn_id: &str) -> crate::model::Block {
+        // The exact block every Surface failure path writes
+        // (`daemon::append_turn_error`).
+        crate::model::Block::ToolCall {
+            call_id: format!("turn-error-{turn_id}"),
+            name: crate::daemon::TURN_ERROR_BLOCK.into(),
+            args_preview: String::new(),
+            output: "local model is busy".into(),
+            status: crate::model::ToolStatus::Err,
+            expanded: true,
+        }
+    }
+
+    fn assistant(turn_id: &str, blocks: Vec<crate::model::Block>) -> crate::model::Turn {
+        let mut turn = crate::model::Turn::assistant(turn_id.into());
+        turn.blocks = blocks;
+        turn
+    }
+
+    #[test]
+    fn spoken_reply_speaks_the_text_of_a_finished_turn() {
+        let turns = vec![
+            crate::model::Turn::user("hi"),
+            assistant(
+                "t1",
+                vec![crate::model::Block::Text("  Hello there. ".into())],
+            ),
+        ];
+        assert_eq!(
+            spoken_reply(&turns),
+            Some(("t1".to_string(), "Hello there.".to_string()))
+        );
+    }
+
+    #[test]
+    fn spoken_reply_speaks_a_short_failure_line_when_a_turn_failed_before_any_text() {
+        // Busy local model, hung model, connect error: the turn ends with only
+        // the error block. A hands-free user must hear that it failed.
+        let turns = vec![
+            crate::model::Turn::user("what's on my calendar"),
+            assistant("t1", vec![error_block("t1")]),
+        ];
+        assert_eq!(
+            spoken_reply(&turns),
+            Some(("t1".to_string(), VOICE_FAILURE_LINE.to_string()))
+        );
+    }
+
+    #[test]
+    fn spoken_reply_prefers_partial_text_over_the_failure_line() {
+        // Some text already streamed before the error: speak that, then the
+        // failure line, so a hands-free user can tell the reply did not finish.
+        let turns = vec![assistant(
+            "t1",
+            vec![
+                crate::model::Block::Text("Here is part".into()),
+                error_block("t1"),
+            ],
+        )];
+        assert_eq!(
+            spoken_reply(&turns),
+            Some((
+                "t1".to_string(),
+                format!("Here is part {VOICE_FAILURE_LINE}")
+            ))
+        );
+    }
+
+    #[test]
+    fn spoken_reply_stays_silent_for_a_turn_with_no_text_and_no_error() {
+        // A user-cancelled turn finishes with no error block: no failure line.
+        let thinking = crate::model::Block::Thinking {
+            content: "hmm".into(),
+            expanded: false,
+        };
+        assert_eq!(spoken_reply(&[assistant("t1", vec![thinking])]), None);
+        assert_eq!(spoken_reply(&[crate::model::Turn::user("hi")]), None);
+    }
+
+    #[test]
+    fn spoken_reply_ignores_tool_errors_that_are_not_the_turn_error() {
+        // An ordinary failed tool call is part of a working turn, not a failed
+        // turn: it must not trigger the failure line.
+        let tool_err = crate::model::Block::ToolCall {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            args_preview: String::new(),
+            output: "exit 1".into(),
+            status: crate::model::ToolStatus::Err,
+            expanded: false,
+        };
+        assert_eq!(spoken_reply(&[assistant("t1", vec![tool_err])]), None);
+    }
 
     // ── Composer slash dispatch ─────────────────────────────────────────
 
@@ -3939,6 +4104,7 @@ mod tests {
         assert!(!vis.rooms, "Rooms must be false");
         assert!(!vis.sessions, "Sessions must be false");
         assert!(!vis.floor, "Floor must be false");
+        assert!(!vis.computers, "Computers must be false");
         assert!(!vis.phone_dialer, "Phone must be false");
         assert!(!vis.livekit, "LiveKit must be false");
     }
@@ -3974,6 +4140,13 @@ mod tests {
                 ..RevealVisibility::default()
             }),
             "Floor must be detected"
+        );
+        assert!(
+            competing_reveal_open(RevealVisibility {
+                computers: true,
+                ..RevealVisibility::default()
+            }),
+            "Computers must be detected"
         );
         assert!(
             competing_reveal_open(RevealVisibility {
@@ -4016,6 +4189,7 @@ mod tests {
             rooms: true,
             sessions: true,
             floor: true,
+            computers: true,
             phone_dialer: true,
             livekit: true,
         };
@@ -4063,6 +4237,18 @@ mod tests {
                 floor: false,
                 ..all
             }),
+            Some(RevealSurface::Computers)
+        );
+        assert_eq!(
+            topmost_reveal(RevealVisibility {
+                council: false,
+                island: false,
+                rooms: false,
+                sessions: false,
+                floor: false,
+                computers: false,
+                ..all
+            }),
             Some(RevealSurface::PhoneDialer)
         );
         assert_eq!(
@@ -4072,6 +4258,7 @@ mod tests {
                 rooms: false,
                 sessions: false,
                 floor: false,
+                computers: false,
                 phone_dialer: false,
                 ..all
             }),

@@ -19,11 +19,21 @@ use tokio::{
 /// Executable override for `codex` (lets tests run a scripted mock app-server).
 pub(crate) const BIN_ENV: &str = "OCEAN_CODEX_APP_SERVER_BIN";
 
+/// Ordered realtime providers for `POST /v1/voice/realtime/session`
+/// (JSON array; default `["codex-plan", "openai-api"]`).
+pub(crate) const ENV_REALTIME_PROVIDERS: &str = "OCEAN_VOICE_REALTIME_PROVIDERS";
+
+/// Labeled Codex account for the realtime session endpoint
+/// (`openai-codex#N`, resolved through `ocean-providers::provider_accounts`).
+pub(crate) const ENV_REALTIME_CODEX_ACCOUNT: &str = "OCEAN_VOICE_REALTIME_CODEX_ACCOUNT";
+
 /// Minimum Codex CLI version required for experimental `thread/realtime/*`.
 pub(crate) const MIN_CODEX_VERSION: (u64, u64) = (0, 169);
 
 const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const ETXTBSY_MAX_ATTEMPTS: usize = 100;
+const ETXTBSY_RETRY_DELAY: Duration = Duration::from_millis(10);
 const MAX_ERROR_LEN: usize = 512;
 
 /// Typed upstream failure classification for the realtime fallback layer.
@@ -31,14 +41,17 @@ const MAX_ERROR_LEN: usize = 512;
 pub(crate) enum Error {
     /// API-key auth requirement or usage/rate limit error.
     AuthOrLimit(String),
-    /// Missing binary, version below gate, timeout, or transport/protocol error.
+    /// Codex executable missing, unusable, or below the version gate:
+    /// provider unavailability, not a protocol failure.
+    Unavailable(String),
+    /// Transport/protocol error inside a running app-server session.
     Other(String),
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::AuthOrLimit(msg) | Self::Other(msg) => f.write_str(msg),
+            Self::AuthOrLimit(msg) | Self::Unavailable(msg) | Self::Other(msg) => f.write_str(msg),
         }
     }
 }
@@ -273,6 +286,27 @@ pub(crate) fn resolve_bin() -> String {
         .unwrap_or_else(|| "codex".into())
 }
 
+/// Spawn a command, retrying briefly on transient `ETXTBSY` ("Text file busy").
+/// On Linux, when another thread forks while a freshly written script still has
+/// its write descriptor open, `execve` can fail with `ETXTBSY` until the forked
+/// child closes its inherited `O_CLOEXEC` descriptor at exec.
+async fn spawn_retrying_busy(command: &mut Command) -> io::Result<Child> {
+    let mut attempt = 0;
+    loop {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(err)
+                if err.kind() == io::ErrorKind::ExecutableFileBusy
+                    && attempt + 1 < ETXTBSY_MAX_ATTEMPTS =>
+            {
+                attempt += 1;
+                tokio::time::sleep(ETXTBSY_RETRY_DELAY).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Verify that `bin --version` succeeds and reports >= 0.169.
 pub(crate) async fn check_version(bin: &str) -> Result<(), Error> {
     let mut command = Command::new(bin);
@@ -282,10 +316,13 @@ pub(crate) async fn check_version(bin: &str) -> Result<(), Error> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let output = tokio::time::timeout(VERSION_TIMEOUT, command.output())
-        .await
-        .map_err(|_| Error::Other("codex version probe timed out".into()))?
-        .map_err(|e| Error::Other(format!("codex binary unavailable: {e}")))?;
+    let output = tokio::time::timeout(VERSION_TIMEOUT, async {
+        let child = spawn_retrying_busy(&mut command).await?;
+        child.wait_with_output().await
+    })
+    .await
+    .map_err(|_| Error::Unavailable("codex version probe timed out".into()))?
+    .map_err(|e| Error::Unavailable(format!("codex binary unavailable: {e}")))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let text = if stdout.trim().is_empty() {
         String::from_utf8_lossy(&output.stderr)
@@ -293,7 +330,7 @@ pub(crate) async fn check_version(bin: &str) -> Result<(), Error> {
         stdout
     };
     if !output.status.success() || !version_supported(&text) {
-        return Err(Error::Other(format!(
+        return Err(Error::Unavailable(format!(
             "codex version must be at least {}.{}",
             MIN_CODEX_VERSION.0, MIN_CODEX_VERSION.1
         )));
@@ -319,6 +356,16 @@ impl Client {
 
     /// Spawn `bin app-server` after checking `bin --version` >= 0.169.
     pub(crate) async fn spawn_with_bin(bin: &str) -> Result<Self, Error> {
+        Self::spawn_with_bin_and_env(bin, &[]).await
+    }
+
+    /// Spawn `bin app-server` with additional child-only environment entries.
+    /// The daemon uses this to bind the child to a selected Codex account via
+    /// `CODEX_HOME` without mutating the (test-shared) process environment.
+    pub(crate) async fn spawn_with_bin_and_env(
+        bin: &str,
+        extra_env: &[(String, String)],
+    ) -> Result<Self, Error> {
         check_version(bin).await?;
         let mut command = Command::new(bin);
         command
@@ -327,11 +374,12 @@ impl Client {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        command.envs(extra_env.iter().map(|(name, value)| (name, value)));
         #[cfg(unix)]
         command.process_group(0);
-        let mut child = command
-            .spawn()
-            .map_err(|e| Error::Other(format!("codex app-server unavailable: {e}")))?;
+        let mut child = spawn_retrying_busy(&mut command)
+            .await
+            .map_err(|e| Error::Unavailable(format!("codex app-server unavailable: {e}")))?;
         let input = child
             .stdin
             .take()

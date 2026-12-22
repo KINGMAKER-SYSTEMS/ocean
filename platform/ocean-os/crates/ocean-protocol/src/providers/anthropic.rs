@@ -1049,11 +1049,8 @@ impl Provider for AnthropicProvider {
                                     yield Ok(AssistantMessageEvent::ThinkingEnd { content_index: index, content: st.text_buf.clone() });
                                 }
                                 BlockKind::ToolUse => {
-                                    let args: Value = if st.json_buf.is_empty() {
-                                        Value::Object(Default::default())
-                                    } else {
-                                        serde_json::from_str(&st.json_buf).unwrap_or(Value::Object(Default::default()))
-                                    };
+                                    // Malformed input fails closed (refused by the runtime), never `{}`.
+                                    let args: Value = crate::tool_args::finalize_tool_arguments(&st.json_buf);
                                     yield Ok(AssistantMessageEvent::ToolCallEnd {
                                         content_index: index,
                                         id: st.tool_id.clone(),
@@ -1132,11 +1129,8 @@ impl Provider for AnthropicProvider {
                             thinking_signature: st.signature.clone(),
                         }),
                         BlockKind::ToolUse => {
-                            let args: Value = if st.json_buf.is_empty() {
-                                Value::Object(Default::default())
-                            } else {
-                                serde_json::from_str(&st.json_buf).unwrap_or(Value::Object(Default::default()))
-                            };
+                            // Malformed input fails closed (refused by the runtime), never `{}`.
+                            let args: Value = crate::tool_args::finalize_tool_arguments(&st.json_buf);
                             out_content.push(Content::ToolCall {
                                 id: st.tool_id.clone(),
                                 name: st.tool_name.clone(),
@@ -2017,34 +2011,25 @@ mod tests {
         assert_eq!(parsed["recursive"], true);
     }
 
-    // OCEAN-198: an empty arg buffer (a tool call with no streamed input) must
-    // finalize to `{}`, never panic — mirroring the loop's
-    // `if json_buf.is_empty() { {} }` guard. And a MALFORMED partial buffer must
-    // degrade to `{}` via unwrap_or, not blow up the turn.
+    // OCEAN-198: an empty arg buffer finalizes to `{}`. A malformed (cut-short)
+    // buffer fails closed to the invalid-arguments marker the runtime refuses,
+    // never a silent `{}`, and the marker holds none of the argument text.
     #[test]
-    fn anthropic_tool_call_empty_and_malformed_args_default_to_empty_object() {
-        // Empty buffer → {}.
-        let empty = String::new();
-        let args: Value = if empty.is_empty() {
-            Value::Object(Default::default())
-        } else {
-            serde_json::from_str(&empty).unwrap_or(Value::Object(Default::default()))
-        };
+    fn anthropic_tool_call_empty_args_default_to_empty_object_and_malformed_args_fail_closed() {
+        use crate::tool_args::{finalize_tool_arguments, invalid_tool_arguments_message};
+        let args = finalize_tool_arguments("");
         assert_eq!(
             args,
             json!({}),
             "empty tool args must finalize to an empty object"
         );
+        assert!(invalid_tool_arguments_message(&args).is_none());
 
-        // Truncated/malformed JSON → {} (no panic), exactly like the loop's
-        // unwrap_or fallback.
-        let bad = "{\"path\": \"/tmp".to_string();
-        let args2: Value = serde_json::from_str(&bad).unwrap_or(Value::Object(Default::default()));
-        assert_eq!(
-            args2,
-            json!({}),
-            "malformed tool args must fall back to an empty object, not panic"
-        );
+        let bad = finalize_tool_arguments("{\"path\": \"/tmp/SECRET");
+        assert_ne!(bad, json!({}), "malformed args must not be coerced to {{}}");
+        let message = invalid_tool_arguments_message(&bad).expect("marked invalid");
+        assert!(message.contains("truncated"), "{message}");
+        assert!(!bad.to_string().contains("SECRET") && !message.contains("SECRET"));
     }
 
     #[test]

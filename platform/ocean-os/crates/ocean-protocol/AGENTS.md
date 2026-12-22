@@ -23,6 +23,20 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   success through the optional `StreamOptions` observer; it never probes or
   owns provider persistence.
 
+- `tool_args.rs` finalizes streamed tool-call argument text for the
+  OpenAI-compatible (`providers/openai.rs`, which serves Ollama, llama.cpp and
+  mesh routes), Anthropic and Codex providers. It accepts only a JSON object, repairs only a
+  trailing comma that follows a value (outside strings, string contents kept
+  verbatim), and otherwise returns the `INVALID_TOOL_ARGUMENTS_KEY` marker,
+  never `{}`. The marker and `invalid_tool_arguments_message` carry only the
+  error category, line, column and input length, never argument text. The
+  runtime refuses marked calls before the permission gate (`ocean-runtime`
+  `agent_loop.rs`, Phase 1). Provider logs name the tool and input size only,
+  never raw argument text. Google receives structured arguments and needs no
+  finalizing. Verify with `cargo test -p ocean-protocol tool_args`,
+  `... malformed_args_fail_closed`, `... malformed_tool_arguments_fail_closed` and
+  `cargo test -p ocean-runtime --test agent_loop_e2e arguments`.
+
 - `providers/native_cli.rs` implements Unix-only Grok Build, Cursor, and Antigravity headless delegation (`native-cli`). Authorization and absolute turn cwd must be supplied by Agent. Grok always launches with `--permission-mode bypassPermissions --sandbox enabled` (never `--always-approve`); `native_cli_sandbox()` reports that profile. Grok input uses a private temporary prompt file; Cursor input uses stdin. Cancellation/drop kills the owned process group; stderr/provider error bodies are not published. Native activity is observational, never Ocean tool-call content. Grok parsing is verified against a real `streaming-json` capture (grok 1.0.97: `text`/`thought`/`tool_call`/`tool_call_update`/`usage`/`end`/`error`; fixture `tests/fixtures/grok_streaming_json.jsonl`, live Ocean turns verified 2026-12-02). The prompt file must not end in `.json` (grok parses those as ACP blocks). Cursor fixtures are still built from its documented stream-json, and its stdin behavior hasn't been checked live because it isn't signed in; when its `result` summary differs from the streamed chunks, the summary becomes the final text. Native chat-ID resume is deferred in favor of Ocean history replay. Verify with `cargo test -p ocean-protocol native_cli`.
 
 - Antigravity delegation uses only the unmodified `agy` executable, found on
@@ -32,7 +46,16 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   and optional `--model <id>` for non-`auto` models. Remove `GEMINI_API_KEY`,
   `GOOGLE_API_KEY`, and `OCEAN_GOOGLE_API_KEY` from the child environment.
   Pipe one newline-terminated `{"event":"user","message":{"role":"user","content":"<prompt>"}}`
-  and close stdin. Parse step events until the terminal result, then give the
+  and close stdin. `agy` replaces the tail of a user message with `<truncated N bytes>`
+  near 200,000 characters, which lost the newest turn on long chats, so the prompt
+  stays under `ANTIGRAVITY_PROMPT_LIMIT` (150,000 UTF-8 bytes): the system prompt,
+  the instruction and everything from the newest user message on are never cut; older
+  tool results over 8,000 bytes are shortened to their first 2,000 characters first,
+  then the oldest messages are dropped together with their tool results and a `note`
+  entry marks the removal. A call whose result follows the newest message stays. A
+  prompt that still does not fit is an error, never a cut prompt. Native CLI providers
+  have no user notice path, so trimming is logged (`tracing::warn`). Grok and Cursor
+  prompts are not trimmed. Verify with `cargo test --locked -p ocean-protocol --lib antigravity_prompt`. Parse step events until the terminal result, then give the
   process up to five seconds to exit before process-group cleanup.
   Short standalone quota and sign-in notices yield `antigravity quota exhausted`
   (with `; resets in <interval>` when reported) and
@@ -54,7 +77,7 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   removed every user message.
 - Ollama and llama.cpp reuse OpenAI Chat Completions streaming and can send keyless requests. These routes never inherit the OpenAI API key.
 - `mesh` routes (models on another machine's endpoint) are keyless the same way and hold a process-wide one-permit gate per `(base_url, model)` for the whole stream, so one daemon sends a peer model one request at a time; waiting honors turn cancellation. `local_context` probes mesh endpoints the Ollama way. Verify with `cargo test -p ocean-protocol --lib -- mesh keyless`.
-- `ollama`, `llama-cpp` and loopback `openai-compatible` routes also wait in one machine-wide first-come-first-served line per `(base_url, model)`: ticket and slot lock files in `OCEAN_LOCAL_GATE_DIR` (default `ocean-model-gate` under the temp dir), count from `OCEAN_LOCAL_PARALLEL` (default 1). A dead waiter's ticket is skipped, a gate-dir error shorter than 5s keeps the waiter in line, and Unix only. Cloud providers and mesh are not host-gated. Verify with `cargo test -p ocean-protocol --lib -- gate slot ticket waiting_turn` and `--test local_contention --test local_contention_processes`.
+- `ollama`, `llama-cpp` and loopback `openai-compatible` routes also wait in one machine-wide first-come-first-served line per `(base_url, model)`: ticket and slot lock files in `OCEAN_LOCAL_GATE_DIR` (default `ocean-model-gate` under the temp dir), count from `OCEAN_LOCAL_PARALLEL` (default 1). `OCEAN_LOCAL_GATE_WAIT_SECS` bounds a wait: past it the turn errors with `LOCAL_UNAVAILABLE` (a cancelled wait stays `Cancelled`) so provider fallback to `OCEAN_LOCAL_FALLBACK` can act. A dead waiter's ticket is skipped, a gate-dir error shorter than 5s keeps the waiter in line, and Unix only. Cloud providers and mesh are not host-gated. Verify with `cargo test -p ocean-protocol --lib -- gate slot ticket waiting_turn` and `--test local_contention --test local_contention_processes`.
 - When neither Ollama endpoint reports a context for an Ollama or mesh route
   (an MLX or vLLM server answers both with 404), `local_context` reads the
   route's `{base_url}/models` entry for exactly the wire id through `listed_context`.
