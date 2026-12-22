@@ -389,8 +389,8 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   offered-set enforcement, retry, request context cost, schema upgrades and Kimi
   declarations.
 - `cargo test -p ocean-runtime --test round_retry --locked` covers long active
-  streams, idle stalls, and mid-body socket drops, with checkpointed tool
-  results carried across a retry.
+  streams, idle stalls, mid-body socket drops, and errors sent inside a stream,
+  with checkpointed tool results carried across a retry.
 
 - `cargo test -p ocean-runtime runtime_event_queue_retains_full_tool_payload_until_drained`
 - `cargo test -p ocean-runtime bash_halt_ -- --test-threads=1`

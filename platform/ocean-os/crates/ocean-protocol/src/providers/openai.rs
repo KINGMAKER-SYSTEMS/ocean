@@ -15,6 +15,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::error::{Error, Result};
+use crate::failure::{in_stream_error, stated_error};
 use crate::providers::Provider;
 use crate::retry::{
     classify_response, parse_retry_after, provider_error_body, with_retry_observed, Attempt,
@@ -37,38 +38,27 @@ struct Chunk {
     /// mid-stream failure as a data frame carrying an `error` object instead of
     /// an HTTP status — `{"error": {"message": "...", ...}}`. Without capturing
     /// it the chunk parses with empty `choices` and the turn ends as a clean but
-    /// empty success, hiding the real failure (OCEAN-101).
-    #[serde(default)]
-    error: Option<StreamError>,
+    /// empty success, hiding the real failure (OCEAN-101). Some servers send a
+    /// plain string. No other field is read as a failure.
+    #[serde(default, deserialize_with = "stated_error")]
+    error: Option<Value>,
 }
 
-#[derive(Deserialize, Debug, Default)]
-struct StreamError {
-    #[serde(default)]
-    message: String,
-    #[serde(default)]
-    code: Option<Value>,
-    #[serde(default, rename = "type")]
-    kind: Option<String>,
-}
-
-impl StreamError {
-    fn describe(&self) -> String {
-        let mut s = String::new();
-        if let Some(k) = &self.kind {
-            s.push_str(k);
-            s.push_str(": ");
-        }
-        if self.message.is_empty() {
-            s.push_str("provider returned an in-stream error");
-        } else {
-            s.push_str(&self.message);
-        }
-        if let Some(c) = &self.code {
-            s.push_str(&format!(" (code: {c})"));
-        }
-        s
+/// The text of an in-stream error that `in_stream_error` does not know.
+fn describe_stream_error(error: &Value) -> String {
+    let mut s = String::new();
+    if let Some(k) = error["type"].as_str() {
+        s.push_str(k);
+        s.push_str(": ");
     }
+    match error.as_str().or(error["message"].as_str()) {
+        Some(message) if !message.is_empty() => s.push_str(message),
+        _ => s.push_str("provider returned an in-stream error"),
+    }
+    if !error["code"].is_null() {
+        s.push_str(&format!(" (code: {})", error["code"]));
+    }
+    s
 }
 
 #[derive(Deserialize, Debug)]
@@ -2029,9 +2019,18 @@ impl Provider for OpenAiProvider {
                     }
                 };
                 // Mid-stream error frame (OpenRouter/Together/etc.). Surface it
-                // rather than ending the turn as a clean empty success.
-                if let Some(err) = chunk.error {
-                    let msg = err.describe();
+                // rather than ending the turn as a clean empty success. The
+                // finish reason `error` is a failure whatever `error` states.
+                let failed = chunk
+                    .choices
+                    .iter()
+                    .any(|choice| choice.finish_reason.as_deref() == Some("error"));
+                if let Some(error) = chunk.error.or(failed.then(|| json!({}))) {
+                    if let Some(error) = in_stream_error(&error) {
+                        yield Err(error);
+                        return;
+                    }
+                    let msg = describe_stream_error(&error);
                     tracing::warn!(error = %msg, "OpenAI-compatible stream returned an in-stream error");
                     let am = AssistantMessage {
                         content: vec![],
@@ -3320,7 +3319,7 @@ mod tests {
         let err = chunk
             .error
             .expect("error object must be captured, not dropped");
-        let desc = err.describe();
+        let desc = describe_stream_error(&err);
         assert!(desc.contains("rate limited"), "message lost: {desc}");
         assert!(desc.contains("rate_limit_error"), "type lost: {desc}");
         assert!(desc.contains("429"), "code lost: {desc}");
@@ -5542,7 +5541,7 @@ mod tests {
         // Fully populated.
         let raw = r#"{"error":{"message":"boom","type":"server_error","code":"e_500"}}"#;
         let chunk: Chunk = serde_json::from_str(raw).expect("parses");
-        let d = chunk.error.unwrap().describe();
+        let d = describe_stream_error(&chunk.error.unwrap());
         assert!(
             d.contains("server_error") && d.contains("boom") && d.contains("e_500"),
             "full: {d}"
@@ -5551,17 +5550,17 @@ mod tests {
         // Message only — no type, no code.
         let raw = r#"{"error":{"message":"just a message"}}"#;
         let chunk: Chunk = serde_json::from_str(raw).expect("parses");
-        let d = chunk.error.unwrap().describe();
+        let d = describe_stream_error(&chunk.error.unwrap());
         assert_eq!(
             d, "just a message",
             "message-only must be exactly the message: {d}"
         );
 
-        // Completely empty error object — must still produce a non-empty,
+        // No message, type or code — must still produce a non-empty,
         // human-readable fallback, not "".
-        let raw = r#"{"error":{}}"#;
+        let raw = r#"{"error":{"param":"model"}}"#;
         let chunk: Chunk = serde_json::from_str(raw).expect("parses");
-        let d = chunk.error.unwrap().describe();
+        let d = describe_stream_error(&chunk.error.unwrap());
         assert!(!d.is_empty(), "empty error must still describe itself");
         assert!(
             d.contains("in-stream error"),
