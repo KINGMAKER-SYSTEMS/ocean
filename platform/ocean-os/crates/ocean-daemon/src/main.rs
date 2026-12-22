@@ -228,6 +228,9 @@ mod voice_speech;
 #[cfg(test)]
 #[path = "../tests/voice_speech/stt_fallback.rs"]
 mod voice_stt_fallback_tests;
+#[cfg(test)]
+#[path = "../tests/voice_speech/tts_chain.rs"]
+mod voice_tts_chain_tests;
 #[cfg(windows)]
 mod windows_skill_file;
 /// Pure ordinary agent-turn and session-read cwd/workspace policy.
@@ -520,6 +523,8 @@ struct AppState {
     /// Empty (the default — no `[roles]` table) ⇒ role indirection and the
     /// advisor are both no-ops, so behavior is 100% unchanged at zero cost.
     roles: Arc<std::collections::HashMap<String, String>>,
+    /// `[voice.tts]` from `ocean.toml`, read once at startup.
+    voice_tts: Arc<ocean_agent::VoiceTtsConfig>,
 }
 
 type LonghouseRegistryHandle = Arc<Mutex<ocean_longhouse::LonghouseRegistry>>;
@@ -1200,6 +1205,13 @@ async fn main() -> anyhow::Result<()> {
     let config_dir = ocean_agent::config_dir_from_env();
     let room_operator = Arc::new(room_operator::OperatorIdentity::load(&config_dir));
     let roles = load_model_roles(&config_dir);
+    // The runtime already refused an invalid file, so a failure here means it
+    // changed since; keep the default voice rather than block startup.
+    let voice_tts = ocean_agent::DaemonConfig::load(&config_dir)
+        .map_err(|err| tracing::warn!(error = %err, "failed to load [voice.tts]; using xAI"))
+        .ok()
+        .and_then(|cfg| cfg.voice?.tts)
+        .unwrap_or_default();
 
     // The lifecycle dispatcher exists before reconciliation so daemon_started is
     // sequence 1 and a late/restarted service can receive the retained boot fact.
@@ -1341,6 +1353,7 @@ async fn main() -> anyhow::Result<()> {
     let state = AppState {
         runtime,
         roles: Arc::new(roles),
+        voice_tts: Arc::new(voice_tts),
         events: EventBus::new(1024),
         call_sessions: Default::default(),
         extension_lifecycle: Arc::clone(&extension_lifecycle),
@@ -2307,6 +2320,40 @@ struct HealthEnvelope {
     /// "voice unavailable: <reason>" before the user speaks instead of
     /// failing at first use.
     stt: SttHealth,
+    /// Who reads replies aloud (`POST /v1/voice/tts`), additive like `stt`.
+    tts: TtsHealth,
+}
+
+/// The additive `tts` object of `GET /health`. `provider` is the first usable
+/// entry of `chain`, or `"none"`. A local server counts as ready when it is
+/// configured; `/health` does not call it.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct TtsHealth {
+    provider: String,
+    ready: bool,
+    chain: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+async fn tts_health(cfg: &ocean_agent::VoiceTtsConfig) -> TtsHealth {
+    let chain = cfg.effective_providers();
+    let mut provider = "none";
+    for name in &chain {
+        if *name == "local" || startup::resolve_xai_stt_key_bounded().await.is_some() {
+            provider = name;
+            break;
+        }
+    }
+    let ready = provider != "none";
+    TtsHealth {
+        provider: provider.to_string(),
+        ready,
+        chain: chain.iter().map(|name| name.to_string()).collect(),
+        reason: (!ready).then(|| {
+            "no XAI_API_KEY in env or Ocean auth file, and no [voice.tts] local_url".into()
+        }),
+    }
 }
 
 /// The additive `stt` object of `GET /health` (issue #1717). `provider` is
@@ -2369,6 +2416,7 @@ async fn health(State(state): State<AppState>) -> Json<HealthEnvelope> {
                 reason: stt.reason.map(str::to_owned),
             }
         },
+        tts: tts_health(&state.voice_tts).await,
     })
 }
 
@@ -10330,52 +10378,44 @@ where
     (status, Json(body))
 }
 
-/// Synthesize text to speech via xAI TTS (voice phase 4). The daemon holds
-/// the xAI key; the surface proxy forwards `/api/tts` here so the browser
-/// never touches the provider credential.
+/// Read a reply aloud with the `[voice.tts]` providers (xAI when unset). The
+/// daemon holds the keys; the surface proxy forwards `/api/tts` here so the
+/// browser never touches one. `x-ocean-tts-provider` names who spoke.
 async fn voice_tts(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     Json(req): Json<voice_speech::TtsRequest>,
-) -> impl IntoResponse {
-    let key = match ocean_providers::resolve_xai_api_key() {
-        Some(k) => k,
-        None => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({
-                    "error": "no xAI credential configured (XAI_API_KEY / auth.json xai block)"
-                })),
-            )
-                .into_response();
-        }
+) -> axum::response::Response {
+    let cfg = &state.voice_tts;
+    let xai_key = if cfg.effective_providers().contains(&"xai") {
+        ocean_providers::resolve_xai_api_key()
+    } else {
+        None
     };
+    voice_tts_inner(cfg, voice_speech::XAI_TTS_URL, xai_key, req).await
+}
 
+async fn voice_tts_inner(
+    cfg: &ocean_agent::VoiceTtsConfig,
+    xai_url: &str,
+    xai_key: Option<String>,
+    req: voice_speech::TtsRequest,
+) -> axum::response::Response {
     let voice = req
         .voice
         .as_deref()
         .filter(|v| !v.trim().is_empty())
         .unwrap_or(voice_speech::DEFAULT_VOICE);
-    let text = req.text.trim().to_string();
-
-    if text.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "text required" })),
-        )
-            .into_response();
-    }
-
-    match voice_speech::synthesize(&key, &text, voice).await {
-        Ok((audio, content_type)) => (
+    match voice_speech::speak(cfg, xai_url, xai_key, req.text.trim(), voice).await {
+        Ok(speech) => (
             StatusCode::OK,
-            [(axum::http::header::CONTENT_TYPE, content_type.as_str())],
-            audio,
+            [
+                (header::CONTENT_TYPE.as_str(), speech.content_type.as_str()),
+                ("x-ocean-tts-provider", speech.provider),
+            ],
+            speech.audio,
         )
             .into_response(),
-        Err(err) => {
-            tracing::warn!(error = %err, "tts upstream failed");
-            (StatusCode::BAD_GATEWAY, Json(json!({ "error": err }))).into_response()
-        }
+        Err((status, error)) => (status, Json(json!({ "error": error }))).into_response(),
     }
 }
 
@@ -17729,6 +17769,7 @@ mod tests {
         AppState {
             runtime,
             roles: Arc::new(std::collections::HashMap::new()),
+            voice_tts: Arc::default(),
             events: EventBus::new(64),
             call_sessions: Default::default(),
             extension_lifecycle: test_lifecycle_dispatcher(),
@@ -21567,6 +21608,7 @@ esac
         AppState {
             runtime,
             roles: Arc::new(std::collections::HashMap::new()),
+            voice_tts: Arc::default(),
             events: EventBus::new(1024),
             call_sessions: Default::default(),
             extension_lifecycle: test_lifecycle_dispatcher(),
@@ -22858,6 +22900,7 @@ esac
         let state = AppState {
             runtime,
             roles: Arc::new(std::collections::HashMap::new()),
+            voice_tts: Arc::default(),
             events: EventBus::new(1024),
             call_sessions: Default::default(),
             extension_lifecycle: test_lifecycle_dispatcher(),
@@ -25130,6 +25173,7 @@ esac
         AppState {
             runtime,
             roles: Arc::new(std::collections::HashMap::new()),
+            voice_tts: Arc::default(),
             events: EventBus::new(64),
             call_sessions: Default::default(),
             extension_lifecycle: test_lifecycle_dispatcher(),

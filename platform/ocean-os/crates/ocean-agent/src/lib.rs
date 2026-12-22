@@ -46,7 +46,7 @@ pub use account_pool::{account_is_rejected, cooling_accounts, CoolingAccount};
 mod config;
 pub use config::{
     DaemonConfig, McpSection, OffshoreSection, SearchAdapter, SearchProviderConfig, VoiceSection,
-    VoiceSttConfig, WebSearchConfig,
+    VoiceSttConfig, VoiceTtsConfig, WebSearchConfig,
 };
 /// Bounded, attributed read-only projection of one completed turn's tool
 /// activity, for the daemon's post-turn advisor observer (OMP/AD01).
