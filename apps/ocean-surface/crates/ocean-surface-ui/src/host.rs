@@ -303,6 +303,61 @@ mod workspace_watch_tests {
             None
         );
     }
+
+    #[test]
+    fn path_watch_event_path_without_paths_is_none() {
+        let watch = std::mem::ManuallyDrop::new(PathWatch {
+            owner: "new-a".into(),
+            paths: vec![],
+            root: "/alias".into(),
+        });
+        let event = PathEvent {
+            path: "/canonical/root/file".into(),
+            kind: "modified".into(),
+            owner: Some("new-a".into()),
+        };
+        assert_eq!(watch.event_path(&event), None);
+    }
+
+    #[test]
+    fn path_watch_event_path_with_foreign_owner_is_none() {
+        let watch = std::mem::ManuallyDrop::new(PathWatch {
+            owner: "new-a".into(),
+            paths: vec!["/canonical/root".into()],
+            root: "/alias".into(),
+        });
+        let mut event = PathEvent {
+            path: "/canonical/root/file".into(),
+            kind: "modified".into(),
+            owner: Some("new-a".into()),
+        };
+        assert_eq!(watch.event_path(&event).as_deref(), Some("/alias/file"));
+        event.owner = Some("old-a".into());
+        assert_eq!(watch.event_path(&event), None);
+        event.owner = None;
+        assert_eq!(watch.event_path(&event), None);
+    }
+
+    #[test]
+    fn path_watch_event_path_translates_only_the_first_canonical_path() {
+        let watch = std::mem::ManuallyDrop::new(PathWatch {
+            owner: "new-a".into(),
+            paths: vec!["/canonical/root".into(), "/second/path".into()],
+            root: "/alias/".into(),
+        });
+        let first = PathEvent {
+            path: "/canonical/root/file".into(),
+            kind: "modified".into(),
+            owner: Some("new-a".into()),
+        };
+        assert_eq!(watch.event_path(&first).as_deref(), Some("/alias/file"));
+        let second = PathEvent {
+            path: "/second/path/file".into(),
+            kind: "created".into(),
+            owner: Some("new-a".into()),
+        };
+        assert_eq!(watch.event_path(&second), None);
+    }
 }
 
 impl Drop for PathWatch {
