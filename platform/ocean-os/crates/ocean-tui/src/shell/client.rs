@@ -3191,6 +3191,7 @@ pub(crate) mod tests {
             client_type: Some("tui".into()),
             agent: None,
             require_named_agent: false,
+            exact_model: false,
             role: None,
             thinking_level: None,
             model_id: None,
@@ -3199,6 +3200,7 @@ pub(crate) mod tests {
             client_context: None,
             max_turns: None,
             advisor: None,
+            message_id: None,
         };
         let error = client
             .agent_turn_retrying(&request, |_, _| {})
@@ -3265,6 +3267,7 @@ pub(crate) mod tests {
             client_type: Some("tui".into()),
             agent: None,
             require_named_agent: false,
+            exact_model: false,
             role: None,
             thinking_level: None,
             model_id: None,
@@ -3273,6 +3276,7 @@ pub(crate) mod tests {
             client_context: None,
             max_turns: None,
             advisor: None,
+            message_id: None,
         };
         for _ in 0..2 {
             tokio::time::timeout(
@@ -3383,6 +3387,7 @@ pub(crate) mod tests {
             client_type: Some("tui".into()),
             agent: None,
             require_named_agent: false,
+            exact_model: false,
             role: None,
             thinking_level: None,
             model_id: None,
@@ -3391,6 +3396,7 @@ pub(crate) mod tests {
             client_context: None,
             max_turns: None,
             advisor: None,
+            message_id: None,
         };
         let client2 = client.clone();
         let turn = tokio::spawn(async move { client2.agent_turn_retrying(&req, |_, _| {}).await });

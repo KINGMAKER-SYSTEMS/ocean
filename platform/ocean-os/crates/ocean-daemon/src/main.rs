@@ -213,6 +213,8 @@ mod room_retirement;
 /// Room summarize: one model turn folded into the room's summary artifact.
 mod room_summary;
 mod room_tools;
+/// Turns sent with an id of the caller's own, so a repeat never runs twice.
+mod session_messages;
 /// Host fulfillment lifecycle retained for the external `ocean-slack` extension.
 mod slack_canvas_fulfillment;
 /// Restart continuation of interrupted ordinary turns (#635, issue 943).
@@ -403,6 +405,8 @@ struct AppState {
     /// payload is only `(room, seq)`; SQLite remains authoritative for replay,
     /// live delivery, lag recovery, ordering, and deduplication.
     room_wakes: RoomWakeBus,
+    /// Turns sent with a `message_id`: their rows and unsaved outcomes.
+    session_messages: Arc<session_messages::SessionMessages>,
     /// Bounded room-scoped wake hints for access-projection changes.
     room_access_wakes: RoomAccessWakeBus,
     /// Bounded room-scoped wake hints for read-cursor changes.
@@ -1191,6 +1195,8 @@ async fn main() -> anyhow::Result<()> {
         Err(e) => tracing::warn!(%e, "room agent run recovery failed"),
     }
     tracing::info!(path = %rooms_db_path.display(), "persistent rooms store ready");
+    let session_messages =
+        session_messages::SessionMessages::open(&rooms_db_path, &runtime).await?;
 
     // Persisted Longhouse title registry (OCEAN-246/272): open the durable escrow
     // store at startup so firekeeper/validator titles survive a daemon restart and
@@ -1223,7 +1229,8 @@ async fn main() -> anyhow::Result<()> {
     // The lifecycle dispatcher exists before reconciliation so daemon_started is
     // sequence 1 and a late/restarted service can receive the retained boot fact.
     // Reconciliation is fail-soft and asynchronous: no optional extension can
-    // delay daemon availability or an ordinary turn.
+    // delay daemon availability or an ordinary turn. Only the recovery of an
+    // interrupted registry change is awaited.
     let registered_extension_snapshot = runtime.list_projects().unwrap_or_default();
     let registered_extension_projects: HashSet<Uuid> = registered_extension_snapshot
         .iter()
@@ -1241,12 +1248,12 @@ async fn main() -> anyhow::Result<()> {
         daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
         stamp: lifecycle_stamp(),
     });
-    let extension_supervisor = extension_service::ExtensionSupervisor::new_with_lifecycle(
+    let extension_supervisor = start_extension_host(
+        &config_dir,
         Arc::clone(&extension_lifecycle),
-    );
-    extension_supervisor
-        .start(config_dir.clone(), registered_extension_projects)
-        .await;
+        registered_extension_projects,
+    )
+    .await;
     // Cache inspection is truthful and non-probing; A2b adds no public status
     // route or registry mutation surface.
     let extension_status_cache = extension_supervisor.status_cache();
@@ -1375,6 +1382,7 @@ async fn main() -> anyhow::Result<()> {
         room_attachments_root: Arc::new(room_attachments_root),
         room_maintenance_config,
         room_maintenance,
+        session_messages,
         provider_logins: Arc::default(),
         debug_adapters: Arc::new(if addr.ip().is_loopback() {
             debug_adapter::Adapters::from_env()
@@ -1917,6 +1925,22 @@ async fn wait_for_signal() {
     }
 }
 
+/// Recover the extension registry, then create and start its supervisor. The
+/// recovery is awaited, never spawned, so neither the first reconciliation nor
+/// a route can read a half-changed registry.
+async fn start_extension_host(
+    config_dir: &std::path::Path,
+    lifecycle: Arc<LifecycleDispatcher>,
+    registered_projects: HashSet<Uuid>,
+) -> Arc<extension_service::ExtensionSupervisor> {
+    extension_registry::recover_at_startup(config_dir.to_path_buf()).await;
+    let supervisor = extension_service::ExtensionSupervisor::new_with_lifecycle(lifecycle);
+    supervisor
+        .start(config_dir.to_path_buf(), registered_projects)
+        .await;
+    supervisor
+}
+
 /// The canonical route discovery list served by `GET /`.
 ///
 /// Extracted from `root()` so tests can assert no-duplicates without
@@ -2322,6 +2346,10 @@ struct HealthEnvelope {
     /// retention window that never got set looks exactly like a healthy
     /// daemon with nothing to collect.
     room_maintenance: room_maintenance::RoomMaintenanceReport,
+    /// Level of `message_id` support, `1` or more when it is honoured.
+    session_messages: u32,
+    /// Turn outcomes not saved to their message row yet; `0` when healthy.
+    message_writes_pending: usize,
     /// Speech-to-text readiness (issue #1717), additive so existing
     /// `HealthResponse` clients keep parsing. Lets a voice client show
     /// "voice unavailable: <reason>" before the user speaks instead of
@@ -2408,6 +2436,8 @@ async fn health(State(state): State<AppState>) -> Json<HealthEnvelope> {
         // poisoned by a panicked sweep must never be what takes `/health`
         // down, since this card is how that panic becomes visible.
         room_maintenance: room_maintenance::report_snapshot(&state.room_maintenance),
+        session_messages: session_messages::VERSION,
+        message_writes_pending: state.session_messages.writes_pending(),
         rev: short_revision().into(),
         revision: env!("OCEAN_BUILD_REVISION").into(),
         release: release_version().map(str::to_owned),
@@ -6152,13 +6182,14 @@ async fn persist_abandoned_session_turn(
     runtime: Arc<AgentRuntime>,
     session_id: SessionId,
     request_id: RequestId,
+    message: Option<session_messages::RunningMessage>,
 ) {
     let lease = runtime.session_operation(session_id).await;
-    persist_session_turn_result(
-        &runtime,
-        &lease,
-        &turn_failure(request_id, session_id, "interrupted"),
-    );
+    let result = turn_failure(request_id, session_id, "interrupted");
+    persist_session_turn_result(&runtime, &lease, &result);
+    if let Some(message) = message {
+        message.finish(&result).await;
+    }
 }
 
 fn persist_session_turn_result(
@@ -6180,6 +6211,8 @@ struct DurableTurnGuard {
     runtime: Arc<AgentRuntime>,
     session_id: SessionId,
     request_id: RequestId,
+    /// The turn's row when its caller sent a `message_id`.
+    message: Option<session_messages::RunningMessage>,
     armed: bool,
 }
 
@@ -6189,7 +6222,7 @@ impl DurableTurnGuard {
         lease: &SessionOperationLease,
         req: &PromptRequest,
     ) -> Result<Self, &'static str> {
-        Self::admit_with_provenance(runtime, lease, req, None, None, false)
+        Self::admit_with_provenance(runtime, lease, req, None, None, false, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6200,6 +6233,7 @@ impl DurableTurnGuard {
         origin: Option<String>,
         agent_name: Option<String>,
         agent_strict: bool,
+        exact_model: Option<String>,
     ) -> Result<Self, &'static str> {
         let request_id = req
             .request_id
@@ -6215,6 +6249,7 @@ impl DurableTurnGuard {
                         cwd,
                         agent_name,
                         agent_strict,
+                        exact_model,
                         origin,
                     )
                 } else {
@@ -6224,6 +6259,7 @@ impl DurableTurnGuard {
                         &req.prompt,
                         &req.cwd,
                         req.client_type.clone(),
+                        exact_model,
                         origin,
                     )
                 }
@@ -6236,6 +6272,7 @@ impl DurableTurnGuard {
                 cwd,
                 agent_name,
                 agent_strict,
+                exact_model,
                 origin,
             )
         };
@@ -6247,6 +6284,7 @@ impl DurableTurnGuard {
             runtime: runtime.clone(),
             session_id: lease.session_id(),
             request_id,
+            message: None,
             armed: true,
         })
     }
@@ -6254,13 +6292,26 @@ impl DurableTurnGuard {
     async fn abandon(mut self) {
         if self.armed {
             self.armed = false;
-            persist_abandoned_session_turn(self.runtime.clone(), self.session_id, self.request_id)
-                .await;
+            persist_abandoned_session_turn(
+                self.runtime.clone(),
+                self.session_id,
+                self.request_id,
+                self.message.take(),
+            )
+            .await;
         }
     }
 
     fn finish(&mut self, lease: &SessionOperationLease, result: &ocean_core::PromptResponse) {
         self.armed = !persist_session_turn_result(&self.runtime, lease, result);
+    }
+
+    /// Settle the caller's message row after [`Self::finish`], while the same
+    /// lease is still held.
+    async fn finish_message(&mut self, result: &ocean_core::PromptResponse) {
+        if let Some(message) = self.message.take() {
+            message.finish(result).await;
+        }
     }
 }
 
@@ -6272,6 +6323,7 @@ impl Drop for DurableTurnGuard {
                     self.runtime.clone(),
                     self.session_id,
                     self.request_id,
+                    self.message.take(),
                 ));
             }
         }
@@ -6574,6 +6626,8 @@ async fn agent_voice(
                 tokens_per_second: None,
                 context_usage: None,
                 wall_ms: None,
+                message_id: None,
+                repeated: false,
             }),
         );
     }
@@ -6608,8 +6662,10 @@ async fn agent_voice(
         // Voice turns run on the surface profile, not a named folder-as-agent.
         agent: None,
         require_named_agent: false,
+        message_id: None,
+        exact_model: false,
     };
-    agent_turn(State(state), Json(turn)).await
+    agent_turn(State(state), turn.into()).await
 }
 
 /// Look up the workspace binding (`cwd`, `workspace_root`) of an existing
@@ -6674,14 +6730,30 @@ pub(crate) fn resolve_turn_agent(
 
 async fn agent_turn(
     State(state): State<AppState>,
-    Json(req): Json<AgentTurnRequest>,
+    submission: session_messages::TurnSubmission,
 ) -> (StatusCode, Json<AgentTurnResponse>) {
+    // A repeated message id is answered before it can need a turn slot.
+    let message_id = submission.request.message_id;
+    let message = match message_id {
+        None => None,
+        Some(id) => match state
+            .session_messages
+            .claim(id, &submission, &state.requests)
+            .await
+        {
+            session_messages::Claim::New(message) => Some(message),
+            session_messages::Claim::Answered(status, response) => {
+                return (status, Json(*response));
+            }
+        },
+    };
+    let req = submission.request;
     // Reserve capacity before detaching admission. Disconnecting only drops
     // the wait for the ACK; the daemon still owns admitted work.
     let turn_permit = match state.turn_limiter.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
-            let turn_id = AgentTurnId::new_v4();
+            let turn_id = message_id.unwrap_or_else(AgentTurnId::new_v4);
             tracing::warn!(
                 limit = state.turn_limiter.available_permits(),
                 "agent_turn: at concurrency cap; rejecting turn with 429 (OCEAN-304)"
@@ -6703,13 +6775,15 @@ async fn agent_turn(
                     tokens_per_second: None,
                     context_usage: None,
                     wall_ms: None,
+                    message_id,
+                    repeated: false,
                 }),
             );
         }
     };
 
     let session_id = req.session_id;
-    match tokio::spawn(agent_turn_admission(state, req, turn_permit, None)).await {
+    match tokio::spawn(agent_turn_admission(state, req, turn_permit, None, message)).await {
         Ok(response) => response,
         Err(error) => {
             tracing::error!(%error, "turn admission task failed");
@@ -6717,7 +6791,7 @@ async fn agent_turn(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(AgentTurnResponse {
                     ok: false,
-                    turn_id: AgentTurnId::new_v4(),
+                    turn_id: message_id.unwrap_or_else(AgentTurnId::new_v4),
                     session_id: session_id.unwrap_or_else(AgentSessionId::new_v4),
                     status: AgentTurnStatus::Failed,
                     event_id_prefix: String::new(),
@@ -6728,6 +6802,8 @@ async fn agent_turn(
                     tokens_per_second: None,
                     context_usage: None,
                     wall_ms: None,
+                    message_id,
+                    repeated: false,
                 }),
             )
         }
@@ -6751,6 +6827,7 @@ pub(crate) async fn agent_turn_admission(
     req: AgentTurnRequest,
     _turn_permit: tokio::sync::OwnedSemaphorePermit,
     continuation_lease: Option<ocean_agent::SessionOperationLease>,
+    message: Option<session_messages::MessageClaim>,
 ) -> (StatusCode, Json<AgentTurnResponse>) {
     let AgentTurnRequest {
         project_command,
@@ -6771,9 +6848,11 @@ pub(crate) async fn agent_turn_admission(
         decision_token,
         agent,
         require_named_agent,
+        exact_model,
         client_context,
         max_turns,
         advisor: advisor_ctl,
+        message_id,
     } = req;
 
     // OCEAN-320: `TurnImage` is now `pub use ocean_core::PromptImage as TurnImage`
@@ -6814,7 +6893,7 @@ pub(crate) async fn agent_turn_admission(
                 StatusCode::BAD_REQUEST,
                 Json(AgentTurnResponse {
                     ok: false,
-                    turn_id: AgentTurnId::new_v4(),
+                    turn_id: message_id.unwrap_or_else(AgentTurnId::new_v4),
                     session_id: session_id.unwrap_or_else(AgentSessionId::new_v4),
                     status: AgentTurnStatus::Failed,
                     event_id_prefix: String::new(),
@@ -6825,6 +6904,8 @@ pub(crate) async fn agent_turn_admission(
                     tokens_per_second: None,
                     context_usage: None,
                     wall_ms: None,
+                    message_id,
+                    repeated: false,
                 }),
             );
         }
@@ -6833,7 +6914,7 @@ pub(crate) async fn agent_turn_admission(
     let is_new_session = session_id.is_none();
     let client_type = resolve_turn_client_type(client_type, is_new_session);
     let session_id = session_id.unwrap_or_else(AgentSessionId::new_v4);
-    let turn_id = AgentTurnId::new_v4();
+    let turn_id = message_id.unwrap_or_else(AgentTurnId::new_v4);
     let request_id = turn_id.0;
     let event_prefix = request_id.to_string()[..8].to_string();
 
@@ -6902,6 +6983,8 @@ pub(crate) async fn agent_turn_admission(
                     tokens_per_second: None,
                     context_usage: None,
                     wall_ms: None,
+                    message_id,
+                    repeated: false,
                 }),
             );
         }
@@ -6913,7 +6996,7 @@ pub(crate) async fn agent_turn_admission(
     // Capture the global and persisted-session candidates now; the final
     // selection and truthful `TurnStarted` announcement happen after the named
     // agent has resolved, when every precedence input is available.
-    let (_provider, global_model) = state.runtime.current_model();
+    let (global_provider, global_model) = state.runtime.current_model();
     // Session-config RPC v1: a positive config revision proves an explicit pin,
     // so a pin remains authoritative even when it equals the global model.
     // Revision-zero records preserve the prior model-difference fallback.
@@ -6946,9 +7029,14 @@ pub(crate) async fn agent_turn_admission(
     // instructions/model/tool policy remains fixed for the admitted turn even
     // if the on-disk profile is removed or edited while execution is queued.
     let is_continuation = continuation_lease.is_some();
+    // Without an explicit model an exact-model turn runs on its agent's.
+    let agent_names_model = exact_model
+        && model_id.is_none()
+        && role.is_none()
+        && agent.as_deref().is_some_and(|name| !name.trim().is_empty());
     let agent_resolution =
         resolve_turn_agent(agent.as_deref(), require_named_agent).and_then(|resolved| {
-            if is_continuation && agent.is_some() && resolved.is_none() {
+            if (agent_names_model || is_continuation && agent.is_some()) && resolved.is_none() {
                 return Err("named_agent_unavailable");
             }
             Ok(resolved)
@@ -6971,6 +7059,8 @@ pub(crate) async fn agent_turn_admission(
                     tokens_per_second: None,
                     context_usage: None,
                     wall_ms: None,
+                    message_id,
+                    repeated: false,
                 }),
             );
         }
@@ -7048,6 +7138,8 @@ pub(crate) async fn agent_turn_admission(
                     tokens_per_second: None,
                     context_usage: None,
                     wall_ms: None,
+                    message_id,
+                    repeated: false,
                 }),
             );
         }
@@ -7055,7 +7147,21 @@ pub(crate) async fn agent_turn_admission(
     let admission_state = state.clone();
     let workspace = cwd.clone();
     let continuation_model = is_continuation.then(|| model_resolution.announced_model.clone());
+    // An unknown role or a blank model would run on the global model instead.
+    let model_named = model_id.is_some() || role.is_some() || agent_model.is_some();
+    let model_resolved =
+        model_resolution.model_id.is_some() || model_resolution.agent_model.is_some();
+    let exact_refusal = (exact_model && model_named && !model_resolved).then_some(
+        if model_resolution.role_unresolved {
+            "unknown_model_role"
+        } else {
+            "model_unavailable"
+        },
+    );
     let lifecycle_project_id = tokio::task::spawn_blocking(move || {
+        if let Some(reason) = exact_refusal {
+            return Err(reason.into());
+        }
         if continuation_model
             .is_some_and(|model| !admission_state.runtime.model_is_routable(&model))
         {
@@ -7083,6 +7189,8 @@ pub(crate) async fn agent_turn_admission(
                     tokens_per_second: None,
                     context_usage: None,
                     wall_ms: None,
+                    message_id,
+                    repeated: false,
                 }),
             );
         }
@@ -7094,6 +7202,16 @@ pub(crate) async fn agent_turn_admission(
         Some(request_id),
         None,
     );
+    // Kept with the turn, so that a restart continuation runs on it or fails. A
+    // turn that named no model holds on to the global route.
+    let exact_route = exact_model.then(|| {
+        let route = format!("{global_provider}/{global_model}");
+        if !model_resolved && ocean_providers::catalog_model(&route).is_some() {
+            route
+        } else {
+            model_resolution.announced_model.clone()
+        }
+    });
     // Stamp guarded admissions so recovery never continues an interrupted continuation.
     let turn_origin = is_continuation.then(|| ocean_core::TURN_ORIGIN_CONTINUATION.to_string());
     let mut prompt_req = PromptRequest {
@@ -7115,6 +7233,38 @@ pub(crate) async fn agent_turn_admission(
         decision_token: decision_token.clone(),
     };
 
+    // Save the caller's message row before the turn exists anywhere else.
+    let running_message = match &message {
+        None => None,
+        Some(message) => match message
+            .record(session_id, prompt_req.client_type.as_deref())
+            .await
+        {
+            Ok(running) => Some(running),
+            Err(reason) => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(AgentTurnResponse {
+                        ok: false,
+                        turn_id,
+                        session_id,
+                        status: AgentTurnStatus::Failed,
+                        event_id_prefix: String::new(),
+                        error: Some(reason.into()),
+                        output_tokens: None,
+                        input_tokens: None,
+                        cache_read_tokens: None,
+                        tokens_per_second: None,
+                        context_usage: None,
+                        wall_ms: None,
+                        message_id,
+                        repeated: false,
+                    }),
+                );
+            }
+        },
+    };
+
     let mut durable = match DurableTurnGuard::admit_with_provenance(
         &state.runtime,
         &session_lease,
@@ -7122,9 +7272,13 @@ pub(crate) async fn agent_turn_admission(
         turn_origin,
         agent.clone(),
         require_named_agent,
+        exact_route,
     ) {
         Ok(durable) => durable,
         Err(reason) => {
+            if let Some(message) = running_message {
+                message.refuse().await;
+            }
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(AgentTurnResponse {
@@ -7140,10 +7294,13 @@ pub(crate) async fn agent_turn_admission(
                     tokens_per_second: None,
                     context_usage: None,
                     wall_ms: None,
+                    message_id,
+                    repeated: false,
                 }),
-            )
+            );
         }
     };
+    durable.message = running_message;
     // Longhouse pre-turn consult (OCEAN-283, default-ON). Unless the operator
     // opted out (`OCEAN_LONGHOUSE_PREPARE=0|false|no|off`), rank this turn's
     // prompt against the CACHED local skill libraries (off the hot path via
@@ -7194,11 +7351,14 @@ pub(crate) async fn agent_turn_admission(
     let Some(lifecycle_terminal_authority) =
         state.extension_lifecycle.register_request(lifecycle_scope)
     else {
-        let message = "lifecycle terminal bookkeeping unavailable; turn was not admitted";
-        durable.finish(
-            &session_lease,
-            &turn_failure(request_id, core_sid(session_id), "lifecycle_unavailable"),
+        let message = session_messages::LIFECYCLE_UNAVAILABLE_MESSAGE;
+        let failure = turn_failure(
+            request_id,
+            core_sid(session_id),
+            session_messages::LIFECYCLE_UNAVAILABLE,
         );
+        durable.finish(&session_lease, &failure);
+        durable.finish_message(&failure).await;
         let _ = update_request_finished(
             &state.requests,
             request_id,
@@ -7223,6 +7383,8 @@ pub(crate) async fn agent_turn_admission(
                 tokens_per_second: None,
                 context_usage: None,
                 wall_ms: None,
+                message_id,
+                repeated: false,
             }),
         );
     };
@@ -7768,7 +7930,8 @@ pub(crate) async fn agent_turn_admission(
     };
     let control = control
         .with_agent_model(model_resolution.agent_model)
-        .with_agent_fallback(agent_fallback);
+        .with_agent_fallback(agent_fallback)
+        .with_exact_model(exact_model);
     // Folder-as-agent rules as system-level context (see `agent_instructions`
     // above). No-op for every non-agent turn.
     let control = control.with_agent_instructions(agent_instructions);
@@ -7830,11 +7993,9 @@ pub(crate) async fn agent_turn_admission(
             .prompt_with_lease(prompt_req, control, &session_lease)
             .instrument(turn_span)
             .await;
-        turn_guard
-            .durable
-            .as_mut()
-            .unwrap()
-            .finish(&session_lease, &res);
+        let durable = turn_guard.durable.as_mut().unwrap();
+        durable.finish(&session_lease, &res);
+        durable.finish_message(&res).await;
         drop(steering);
         // Turn is done: drop the in-flight guard before the bridge drain and
         // post-processing so the gauge reflects only executing turns, then fold
@@ -8041,6 +8202,8 @@ pub(crate) async fn agent_turn_admission(
             tokens_per_second: None,
             context_usage: None,
             wall_ms: None,
+            message_id,
+            repeated: false,
         }),
     )
 }
@@ -14646,6 +14809,7 @@ mod tests {
             cwd: None,
             agent: None,
             agent_strict: false,
+            exact_model: None,
         });
         detail
     }
@@ -14899,6 +15063,7 @@ mod tests {
                 Some(marker_cwd.to_string()),
                 agent.map(|(name, _)| name.to_string()),
                 agent.is_some_and(|(_, strict)| strict),
+                None,
                 origin.map(str::to_string),
             )
             .unwrap();
@@ -15176,6 +15341,65 @@ mod tests {
         assert!(restart(&tmp).1.is_empty(), "refusals are never retried");
     }
 
+    /// An exact-model turn is continued on the model it asked for or not at
+    /// all, although its session is on another one that could serve it.
+    #[tokio::test]
+    async fn interrupted_exact_model_turn_never_continues_on_another_model() {
+        let _guard = process_env_guard_async().await;
+        let _env = TestEnvRestore::capture(RESTART_ENV);
+        let _provider_env =
+            TestEnvRestore::capture(&["DEEPSEEK_API_KEY", "OCEAN_PROVIDER_FALLBACK"]);
+        std::env::remove_var("DEEPSEEK_API_KEY");
+        std::env::set_var("OCEAN_PROVIDER_FALLBACK", "fake-ok");
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = canonical_test_workspace(tmp.path());
+        let first = restart_fixture_state(&tmp);
+        let seed = |model: &str| {
+            let (id, _, _) = first.runtime.create_session(&cwd, None).unwrap();
+            let lease = first.runtime.try_session_operation(id).unwrap();
+            first
+                .runtime
+                .record_strict_provenanced_turn_started_with_lease(
+                    &lease,
+                    RequestId::new_v4(),
+                    "exact work",
+                    Some(cwd.clone()),
+                    None,
+                    false,
+                    Some(model.to_string()),
+                    None,
+                )
+                .unwrap();
+            id
+        };
+        let limited = seed("deepseek/deepseek-v4-pro");
+        let gone = seed("missing-provider/unknown-model");
+        drop(first);
+
+        let (state, owed) = restart(&tmp);
+        assert_eq!(owed.len(), 2);
+        let outcomes = turn_continuation::continue_after_restart(state.clone(), owed).await;
+        let outcome = |sid| outcomes.iter().find(|(s, _)| *s == sid).unwrap().1.clone();
+        assert!(matches!(
+            outcome(limited),
+            turn_continuation::ContinuationOutcome::Continued(_)
+        ));
+        assert_eq!(
+            outcome(gone),
+            turn_continuation::ContinuationOutcome::Refused("model_unavailable".into())
+        );
+        let detail = settled_detail(&state, limited).await;
+        assert_eq!(
+            detail.last_turn_error.as_deref(),
+            Some("provider_unavailable")
+        );
+        assert_eq!(detail.reroute_reason, None);
+        assert_eq!(
+            detail.durable_turn.unwrap().exact_model.as_deref(),
+            Some("deepseek/deepseek-v4-pro")
+        );
+    }
+
     #[tokio::test]
     async fn interrupted_turn_lease_recheck_refuses_moved_on_sessions() {
         let _guard = process_env_guard_async().await;
@@ -15248,6 +15472,7 @@ mod tests {
                 Some(tmp.path().to_string_lossy().into_owned()),
                 None,
                 false,
+                None,
                 Some(ocean_core::TURN_ORIGIN_ROOM.to_string()),
             )
             .unwrap();
@@ -17823,6 +18048,7 @@ mod tests {
             sse_lag_events: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             sse_events_dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             canvas_fulfillments: Arc::new(Mutex::new(HashMap::new())),
+            session_messages: session_messages::SessionMessages::in_memory(),
             shutdown,
             metrics: Arc::new(TurnMetrics::default()),
             // OCEAN-304: generous cap in test helpers so existing concurrency
@@ -17872,11 +18098,12 @@ mod tests {
             .expect("model list response must be an object");
         assert_eq!(
             top.len(),
-            10,
-            "legacy keys plus auth routes, picker, pull peers, account status, native status, native sandbox and agent fallback"
+            11,
+            "legacy keys plus auth routes, picker, pull peers, account status, native status, native sandbox, agent fallback and exact model"
         );
         assert_eq!(top["pull_peers"], serde_json::Value::Null);
         assert_eq!(top["agent_fallback"], json!(true));
+        assert_eq!(top["exact_model"], json!(true));
         assert_eq!(top["native_cli_sandbox"], json!({"grok": "enabled"}));
         let native = top["native_cli_status"]
             .as_object()
@@ -18686,6 +18913,7 @@ esac
             [
                 "agent_fallback",
                 "current",
+                "exact_model",
                 "models",
                 "native_cli_sandbox",
                 "native_cli_status",
@@ -19281,9 +19509,11 @@ esac
             decision_token: None,
             agent: None,
             require_named_agent: false,
+            exact_model: false,
             client_context: None,
             max_turns: None,
             advisor: None,
+            message_id: None,
         }
     }
 
@@ -19306,7 +19536,8 @@ esac
         turn.cwd = cwd.clone();
         turn.guidance = Some(vec!["Be brief.".into()]);
         let permit = state.turn_limiter.clone().try_acquire_owned().unwrap();
-        let (status, Json(ack)) = agent_turn_admission(state.clone(), turn, permit, None).await;
+        let (status, Json(ack)) =
+            agent_turn_admission(state.clone(), turn, permit, None, None).await;
         assert_eq!(status, StatusCode::ACCEPTED);
         let session = core_sid(ack.session_id);
         let marker = state
@@ -19368,7 +19599,8 @@ esac
             .unwrap();
         let expected = state.runtime.session_detail(session).unwrap();
         drop(lease);
-        persist_abandoned_session_turn(state.runtime.clone(), session, legacy.request_id).await;
+        persist_abandoned_session_turn(state.runtime.clone(), session, legacy.request_id, None)
+            .await;
         assert_eq!(state.runtime.session_detail(session).unwrap(), expected);
 
         let (_, Json(result)) = prompt(State(state.clone()), Json(req.clone())).await;
@@ -19404,7 +19636,7 @@ esac
         let (created, _, _) = state.runtime.create_session(&turn.cwd, None).unwrap();
         let session_id = AgentSessionId(created);
         turn.session_id = Some(session_id);
-        let mut handler = Box::pin(agent_turn(State(state.clone()), Json(turn)));
+        let mut handler = Box::pin(agent_turn(State(state.clone()), turn.into()));
         poll_fn(|context| {
             assert!(handler.as_mut().poll(context).is_pending());
             Poll::Ready(())
@@ -19431,6 +19663,84 @@ esac
         let detail = state.runtime.session_detail(core_sid(session_id)).unwrap();
         assert_eq!(detail.last_turn_status.as_deref(), Some("completed"));
         assert_eq!(detail.last_turn_error, None);
+    }
+
+    #[tokio::test]
+    async fn exact_model_turn_fails_instead_of_using_another_provider() {
+        let _guard = process_env_guard_async().await;
+        let _env = TestEnvRestore::capture(&[
+            "DEEPSEEK_API_KEY",
+            "OCEAN_AGENTS_DIR",
+            "OCEAN_AUTH_FILE",
+            "OCEAN_CODEX_AUTH_FILE",
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_LONGHOUSE_PREPARE",
+            "OCEAN_MODEL",
+            "OCEAN_PROVIDER_FALLBACK",
+            "OCEAN_YOLO",
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let state = isolated_room_fixture_state(&tmp);
+        std::env::set_var("OCEAN_AGENTS_DIR", tmp.path().join("agents"));
+        std::env::set_var("OCEAN_LONGHOUSE_PREPARE", "0");
+        std::env::set_var("OCEAN_PROVIDER_FALLBACK", "fake-ok");
+        std::env::remove_var("DEEPSEEK_API_KEY");
+        let mut turn = sample_agent_turn();
+        turn.cwd = canonical_test_workspace(tmp.path());
+        turn.exact_model = true;
+
+        // Each of these would otherwise run on the global model.
+        for (role, agent, model_id, refusal) in [
+            (Some("unlisted"), None, None, "unknown_model_role"),
+            (None, Some("vanished"), None, "named_agent_unavailable"),
+            (None, None, Some("  "), "model_unavailable"),
+        ] {
+            let mut turn = turn.clone();
+            turn.role = role.map(Into::into);
+            turn.agent = agent.map(Into::into);
+            turn.model_id = model_id.map(Into::into);
+            let (status, body) = agent_turn(State(state.clone()), turn.into()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(body.error.as_deref(), Some(refusal));
+        }
+        assert!(state.runtime.list_sessions(None).unwrap().is_empty());
+
+        // The first two turns each open a session; the last one resumes it.
+        for exact in [false, true, true] {
+            turn.exact_model = exact;
+            turn.model_id = Some("deepseek/deepseek-v4-pro".into());
+            let (status, ack) = agent_turn(State(state.clone()), turn.clone().into()).await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+            let detail = settled_detail(&state, core_sid(ack.session_id)).await;
+            assert_eq!(
+                detail.last_turn_error.as_deref(),
+                exact.then_some("provider_unavailable")
+            );
+            assert_eq!(detail.reroute_reason.is_some(), !exact);
+            assert_eq!(
+                detail.durable_turn.unwrap().exact_model,
+                exact.then(|| "deepseek/deepseek-v4-pro".to_string())
+            );
+            turn.session_id = exact.then_some(ack.session_id);
+        }
+
+        // A turn that names no model is held to the global one, also once it ran.
+        turn.model_id = None;
+        for (global, error) in [
+            ("deepseek/deepseek-v4-pro", Some("provider_unavailable")),
+            ("fake-ok", None),
+        ] {
+            state.runtime.set_model(global).unwrap();
+            turn.session_id = None;
+            let (status, ack) = agent_turn(State(state.clone()), turn.clone().into()).await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+            let detail = settled_detail(&state, core_sid(ack.session_id)).await;
+            assert_eq!(detail.last_turn_error.as_deref(), error);
+            assert_eq!(
+                detail.durable_turn.unwrap().exact_model.as_deref(),
+                Some(global)
+            );
+        }
     }
 
     #[tokio::test]
@@ -19467,7 +19777,7 @@ esac
             let mut req = sample_agent_turn();
             req.require_named_agent = true;
             req.agent = name.map(str::to_owned);
-            let (status, body) = agent_turn(State(state.clone()), Json(req)).await;
+            let (status, body) = agent_turn(State(state.clone()), req.into()).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{name:?}");
             assert_eq!(body.error.as_deref(), Some(code));
             assert!(!body.ok);
@@ -19607,7 +19917,7 @@ esac
             req.agent = agent.map(str::to_owned);
             req.require_named_agent = strict;
             req.model_id = Some(ocean_runtime::FAKE_TOOL_MODEL.into());
-            let (status, body) = agent_turn(State(state.clone()), Json(req)).await;
+            let (status, body) = agent_turn(State(state.clone()), req.into()).await;
             assert!(body.ok, "{agent:?} {status} {:?}", body.error);
             tokio::time::timeout(std::time::Duration::from_secs(20), async {
                 // The single turn permit returns once the turn has finished.
@@ -19651,7 +19961,7 @@ esac
                 req.agent = Some(agent.into());
                 req.require_named_agent = strict;
                 req.model_id = Some(ocean_runtime::FAKE_TOOL_MODEL.into());
-                let (_, body) = agent_turn(State(state.clone()), Json(req)).await;
+                let (_, body) = agent_turn(State(state.clone()), req.into()).await;
                 tokio::time::timeout(std::time::Duration::from_secs(20), async {
                     while state.turn_limiter.available_permits() == 0 {
                         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -19738,7 +20048,7 @@ esac
         assert_eq!(state.turn_limiter.available_permits(), 0);
 
         // The next intake must be rejected immediately with 429 + ok:false.
-        let (status, body) = agent_turn(State(state.clone()), Json(sample_agent_turn())).await;
+        let (status, body) = agent_turn(State(state.clone()), sample_agent_turn().into()).await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         assert!(!body.ok, "over-cap turn must report ok:false");
         assert_eq!(body.status, AgentTurnStatus::Failed);
@@ -19772,7 +20082,7 @@ esac
         turn.session_id = Some(AgentSessionId(session_id));
         turn.cwd = tmp.path().to_string_lossy().into_owned();
 
-        let (status, body) = agent_turn(State(state.clone()), Json(turn)).await;
+        let (status, body) = agent_turn(State(state.clone()), turn.into()).await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert!(!body.ok);
         assert!(body
@@ -19909,7 +20219,7 @@ esac
         let mut mismatched_turn = sample_agent_turn();
         mismatched_turn.cwd = project_a.workspace_root.clone();
         mismatched_turn.project_id = Some(project_b.id);
-        let (status, response) = agent_turn(State(state.clone()), Json(mismatched_turn)).await;
+        let (status, response) = agent_turn(State(state.clone()), mismatched_turn.into()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(!response.ok);
 
@@ -19921,7 +20231,7 @@ esac
         resumed_turn.session_id = Some(AgentSessionId(resumed));
         resumed_turn.cwd = project_a.workspace_root;
         resumed_turn.project_id = Some(project_b.id);
-        let (status, response) = agent_turn(State(state.clone()), Json(resumed_turn)).await;
+        let (status, response) = agent_turn(State(state.clone()), resumed_turn.into()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(!response.ok);
         assert!(state.extension_lifecycle.attach().retained.is_empty());
@@ -19933,7 +20243,7 @@ esac
         use std::time::Duration;
 
         let state = capped_turn_state(1);
-        let (status, ack) = agent_turn(State(state.clone()), Json(sample_agent_turn())).await;
+        let (status, ack) = agent_turn(State(state.clone()), sample_agent_turn().into()).await;
         assert_eq!(status, StatusCode::ACCEPTED);
         assert!(ack.ok);
 
@@ -19975,7 +20285,7 @@ esac
         // turn calls no tools, so permission gating is irrelevant here).
         let state = capped_turn_state(1);
 
-        let (status, body) = agent_turn(State(state.clone()), Json(sample_agent_turn())).await;
+        let (status, body) = agent_turn(State(state.clone()), sample_agent_turn().into()).await;
         // fire-and-acknowledge: an accepted turn returns 202 with ok:true.
         assert_eq!(status, StatusCode::ACCEPTED);
         assert!(body.ok);
@@ -19998,7 +20308,7 @@ esac
 
         // A second turn on the same cap-1 limiter is admitted only once the first's
         // slot is genuinely freed — proving the permit wasn't leaked.
-        let (status2, body2) = agent_turn(State(state.clone()), Json(sample_agent_turn())).await;
+        let (status2, body2) = agent_turn(State(state.clone()), sample_agent_turn().into()).await;
         assert_eq!(status2, StatusCode::ACCEPTED);
         assert!(body2.ok);
         let released2 = tokio::time::timeout(Duration::from_secs(2), async {
@@ -20023,7 +20333,7 @@ esac
     #[tokio::test]
     async fn agent_turn_acks_running_before_completion() {
         let state = capped_turn_state(1);
-        let (status, body) = agent_turn(State(state.clone()), Json(sample_agent_turn())).await;
+        let (status, body) = agent_turn(State(state.clone()), sample_agent_turn().into()).await;
         // Accepted immediately — the turn runs detached.
         assert_eq!(status, StatusCode::ACCEPTED);
         assert!(body.ok);
@@ -20053,7 +20363,7 @@ esac
 
         let mut turn = sample_agent_turn();
         turn.cwd = "/tmp/ocean/../escape".to_string();
-        let (status, body) = agent_turn(State(state.clone()), Json(turn)).await;
+        let (status, body) = agent_turn(State(state.clone()), turn.into()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(!body.ok);
         // Even on this early error return, the permit must be back.
@@ -21662,6 +21972,7 @@ esac
             sse_lag_events: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             sse_events_dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             canvas_fulfillments: Arc::new(Mutex::new(HashMap::new())),
+            session_messages: session_messages::SessionMessages::in_memory(),
             shutdown,
             metrics: Arc::new(TurnMetrics::default()),
             // OCEAN-304: generous cap in test helpers so existing concurrency
@@ -22695,7 +23006,7 @@ esac
         turn.session_id = Some(sdk_sid(session_id));
         turn.cwd = tmp.path().to_string_lossy().into_owned();
         turn.role = Some("missing-role".into());
-        let (status, ack) = agent_turn(State(state.clone()), Json(turn)).await;
+        let (status, ack) = agent_turn(State(state.clone()), turn.into()).await;
         assert_eq!(status, StatusCode::ACCEPTED);
         assert!(ack.ok);
 
@@ -22837,7 +23148,7 @@ esac
             let mut turn = sample_agent_turn();
             turn.cwd = cwd.clone();
             turn.client_type = Some(client_type.into());
-            let turn = agent_turn(State(state.clone()), Json(turn)).await;
+            let turn = agent_turn(State(state.clone()), turn.into()).await;
             assert_eq!(
                 &announced_and_used_model(&state, turn).await,
                 expected,
@@ -22954,6 +23265,7 @@ esac
             sse_lag_events: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             sse_events_dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             canvas_fulfillments: Arc::new(Mutex::new(HashMap::new())),
+            session_messages: session_messages::SessionMessages::in_memory(),
             shutdown,
             metrics: Arc::new(TurnMetrics::default()),
             turn_limiter: Arc::new(tokio::sync::Semaphore::new(256)),
@@ -25225,6 +25537,7 @@ esac
             sse_lag_events: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             sse_events_dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             canvas_fulfillments: Arc::new(Mutex::new(HashMap::new())),
+            session_messages: session_messages::SessionMessages::in_memory(),
             shutdown,
             metrics: Arc::new(TurnMetrics::default()),
             // OCEAN-304: generous cap in test helpers so existing concurrency
@@ -33353,7 +33666,7 @@ esac
             name: "/review".into(),
             arguments: "src/lib.rs".into(),
         });
-        let (status, response) = agent_turn(State(state.clone()), Json(req.clone())).await;
+        let (status, response) = agent_turn(State(state.clone()), req.clone().into()).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{:?}", response.error);
         assert!(response.ok, "{:?}", response.error);
         let wait_for_turn = |response: AgentTurnResponse| {
@@ -33394,7 +33707,7 @@ esac
         );
         let admitted_session = response.session_id;
         req.cwd = config.path().to_string_lossy().into_owned();
-        let (status, response) = agent_turn(State(state.clone()), Json(req.clone())).await;
+        let (status, response) = agent_turn(State(state.clone()), req.clone().into()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(response
             .error
@@ -33408,7 +33721,7 @@ esac
         for index in 0..=128 {
             std::fs::write(commands.join(format!("overflow-{index}.md")), "x").unwrap();
         }
-        let (status, response) = agent_turn(State(state.clone()), Json(req.clone())).await;
+        let (status, response) = agent_turn(State(state.clone()), req.clone().into()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(response
             .error
@@ -33424,7 +33737,7 @@ esac
         );
         std::fs::remove_dir_all(&commands).unwrap();
         std::fs::write(&commands, "not a directory").unwrap();
-        let (status, _) = agent_turn(State(state.clone()), Json(req.clone())).await;
+        let (status, _) = agent_turn(State(state.clone()), req.clone().into()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(
             state
@@ -33436,7 +33749,7 @@ esac
         std::fs::remove_file(&commands).unwrap();
         std::fs::create_dir(&commands).unwrap();
         std::fs::write(config.path().join("ocean.toml"), "").unwrap();
-        let (status, _) = agent_turn(State(state.clone()), Json(req.clone())).await;
+        let (status, _) = agent_turn(State(state.clone()), req.clone().into()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(
             state
@@ -33447,7 +33760,7 @@ esac
         );
         // Slash-looking text without explicit intent is an ordinary user turn.
         req.project_command = None;
-        let (status, response) = agent_turn(State(state.clone()), Json(req.clone())).await;
+        let (status, response) = agent_turn(State(state.clone()), req.clone().into()).await;
         assert_eq!(status, StatusCode::ACCEPTED);
         let plain = wait_for_turn(response.0).await;
         assert_eq!(

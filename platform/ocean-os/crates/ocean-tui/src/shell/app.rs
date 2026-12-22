@@ -8370,6 +8370,7 @@ impl App {
                 client_type: Some("tui".into()),
                 agent: None,
                 require_named_agent: false,
+                exact_model: false,
                 role: None,
                 thinking_level: thinking,
                 model_id,
@@ -8378,6 +8379,7 @@ impl App {
                 client_context: None,
                 max_turns: None,
                 advisor,
+                message_id: None,
             };
             let on_retry = retry_status("turn", tx.clone());
             match client.agent_turn_retrying(&req, on_retry).await {

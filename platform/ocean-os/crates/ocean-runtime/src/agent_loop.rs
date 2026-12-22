@@ -174,15 +174,12 @@ impl<'a> SearchableTool<'a> {
         }
     }
 
-    fn score(&self, query: &str, terms: &HashSet<&str>) -> u32 {
-        let phrase_score = if self.name == query {
-            1_000
-        } else if self.name.starts_with(query) {
-            500
-        } else if self.name.contains(query) {
-            250
-        } else {
-            0
+    fn score(&self, query: Option<&str>, terms: &HashSet<&str>) -> u32 {
+        let phrase_score = match query {
+            Some(query) if self.name == query => 1_000,
+            Some(query) if self.name.starts_with(query) => 500,
+            Some(query) if self.name.contains(query) => 250,
+            _ => 0,
         };
         phrase_score
             + terms
@@ -420,17 +417,39 @@ fn dynamic_declarations_for_messages(
     declarations
 }
 
+/// Text of the newest user message that has any, steering included.
+fn latest_user_text(messages: &[Message]) -> String {
+    messages
+        .iter()
+        .rev()
+        .find_map(|message| {
+            let Message::User { content, .. } = message else {
+                return None;
+            };
+            let text: Vec<_> = content.iter().filter_map(Content::as_text).collect();
+            let text = text.join(" ");
+            (!text.trim().is_empty()).then_some(text)
+        })
+        .unwrap_or_default()
+}
+
 fn search_dynamic_tools(
     catalog: &[SearchableTool<'_>],
     loaded: &mut LoadedDynamicTools,
     args: &Value,
+    request: &str,
 ) -> std::result::Result<String, String> {
-    let query = args
-        .get("query")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|query| !query.is_empty())
-        .ok_or_else(|| "search_tools requires a non-empty string `query`".to_string())?;
+    const NEEDS_QUERY: &str =
+        r#"search_tools requires a non-empty string `query`, for example {"query":"browser"}"#;
+    let query = match args.get("query") {
+        None | Some(Value::Null) => "",
+        Some(Value::String(query)) => query.trim(),
+        Some(_) => return Err(NEEDS_QUERY.into()),
+    };
+    // A local model's server can lose `query` call after call, whatever the
+    // error says. Search for what the user asked instead of failing the turn:
+    // the catalog holds only tools this turn may already use.
+    let blank = query.is_empty();
 
     if query.chars().count() > MAX_DYNAMIC_SEARCH_QUERY_CHARS {
         return Err(format!(
@@ -438,16 +457,42 @@ fn search_dynamic_tools(
         ));
     }
 
-    let normalized = query.to_ascii_lowercase();
+    let normalized = if blank {
+        // Keep the end: goals and room history are put before the user's words.
+        let skip = request
+            .chars()
+            .count()
+            .saturating_sub(MAX_DYNAMIC_SEARCH_TEXT_CHARS);
+        request
+            .chars()
+            .skip(skip)
+            .collect::<String>()
+            .to_ascii_lowercase()
+    } else {
+        query.to_ascii_lowercase()
+    };
+    // Prose is full of short words that match any description; a query is not.
+    let shortest_term = if blank { 4 } else { 1 };
     let terms = normalized
         .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|term| !term.is_empty())
+        .filter(|term| term.len() >= shortest_term)
         .collect();
+    let named: HashSet<&str> = if blank {
+        normalized
+            .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let mut ranked: Vec<_> = catalog
         .iter()
         .filter_map(|tool| {
-            let score = tool.score(&normalized, &terms);
-            (score > 0).then_some((score, tool.definition))
+            // A tool the request names outranks any number of word matches.
+            let score = (
+                named.contains(tool.name.as_str()),
+                tool.score((!blank).then_some(normalized.as_str()), &terms),
+            );
+            (score.1 > 0 || score.0).then_some((score, tool.definition))
         })
         .collect();
     ranked.sort_by(|(left_score, left), (right_score, right)| {
@@ -456,6 +501,9 @@ fn search_dynamic_tools(
             .then_with(|| left.name.cmp(&right.name))
     });
     ranked.truncate(MAX_DYNAMIC_SEARCH_RESULTS);
+    if blank && ranked.is_empty() {
+        return Err(NEEDS_QUERY.into());
+    }
 
     let mut matches = Vec::with_capacity(ranked.len());
     let mut excluded_count = 0usize;
@@ -481,14 +529,18 @@ fn search_dynamic_tools(
             "already_loaded": was_loaded
         }));
     }
-    serde_json::to_string(&serde_json::json!({
+    let mut result = serde_json::json!({
         "query": query,
         "matches": matches,
         "loaded_count": loaded.names.len(),
         "loaded_limit": MAX_DYNAMIC_TOOLS,
         "excluded_count": excluded_count
-    }))
-    .map_err(|error| format!("failed to encode search result: {error}"))
+    });
+    if blank {
+        result["note"] = "`query` was missing, so the user's latest message was searched. Call a loaded tool in the next round.".into();
+    }
+    serde_json::to_string(&result)
+        .map_err(|error| format!("failed to encode search result: {error}"))
 }
 
 const TURN_LIMIT_NOTE: &str = "I reached the step limit for this turn.";
@@ -1404,7 +1456,12 @@ pub async fn run_agent_with_history(
                     let catalog = search_catalog.get_or_insert_with(|| {
                         SearchableTool::catalog(&tool_defs, top_level_discovery)
                     });
-                    search_dynamic_tools(catalog, &mut loaded_state, &args)
+                    search_dynamic_tools(
+                        catalog,
+                        &mut loaded_state,
+                        &args,
+                        &latest_user_text(&messages),
+                    )
                 } else {
                     Err("search_tools needs another tool-use round to activate matches".into())
                 };
@@ -1955,14 +2012,18 @@ async fn approve_native_relaunch(config: &AgentConfig, turn: u32) -> Result<()> 
     }
 }
 
+/// A rate limit or an overloaded provider. An exhausted request loop is final:
+/// it already sent the request as often as allowed.
 fn is_transient_stream_error(err: &AgentError) -> bool {
-    matches!(
-        err,
-        AgentError::Provider(ocean_protocol::Error::ProviderError {
-            status: 429 | 500..=599,
-            ..
-        })
-    )
+    use ocean_protocol::{Error, FailureClass};
+    match err {
+        AgentError::Provider(Error::RetryExhausted { .. }) => false,
+        AgentError::Provider(error) => matches!(
+            error.failure().class,
+            FailureClass::RateLimited | FailureClass::Overloaded
+        ),
+        _ => false,
+    }
 }
 
 /// A tool call after the permission gate: either cleared to run or denied.
@@ -3532,6 +3593,71 @@ mod tests {
     }
 
     #[test]
+    fn a_blank_tool_search_uses_the_users_words() {
+        let tool = |name: &str, description: &str| ocean_protocol::Tool {
+            name: name.into(),
+            description: description.into(),
+            parameters: serde_json::json!({"type": "object"}),
+        };
+        let mut tools = vec![
+            tool("send_email", "Send an email with this text to that person"),
+            tool("desktop_screenshot", "Capture the whole screen"),
+            tool("zz_plain", "Nothing alike"),
+            tool("mcp__gh-x__run", "Go"),
+        ];
+        // Decoys that match two words of the request by name.
+        tools.extend((0..12).map(|i| tool(&format!("browser_page_{i:02}"), "Web")));
+        let catalog = SearchableTool::catalog(&tools, false);
+        let search = |args: Value, request: &str| {
+            let mut loaded = LoadedDynamicTools::default();
+            search_dynamic_tools(&catalog, &mut loaded, &args, request).map(|text| {
+                let json: Value = serde_json::from_str(&text).unwrap();
+                (loaded.names, json)
+            })
+        };
+        let request = "Open the browser page, use zz_plain, then call desktop_screenshot once.";
+        for args in [
+            serde_json::json!({}),
+            Value::Null,
+            serde_json::json!({"query": null}),
+            serde_json::json!({"query": "  "}),
+        ] {
+            let (names, json) = search(args, request).expect("falls back to the request");
+            // Tools the request names come first, over the decoys.
+            assert_eq!(&names[..2], ["desktop_screenshot", "zz_plain"]);
+            assert_eq!(names.len(), MAX_DYNAMIC_SEARCH_RESULTS);
+            assert!(json["note"].as_str().unwrap().contains("was missing"));
+            // The user's words are not copied into the durable result.
+            assert_eq!(json["query"], "");
+        }
+        // Text Ocean puts before a long message does not hide the user's words.
+        let framed = format!("{} {request}", "browser goal ".repeat(1_000));
+        let (names, _) = search(serde_json::json!({}), &framed).unwrap();
+        assert_eq!(&names[..2], ["desktop_screenshot", "zz_plain"]);
+        // A name with a hyphen, as MCP servers may have.
+        let (names, _) = search(serde_json::json!({}), "run mcp__gh-x__run now").unwrap();
+        assert_eq!(names, ["mcp__gh-x__run"]);
+        // Short words do not match every description.
+        let (names, _) = search(serde_json::json!({}), "to an it: capture").unwrap();
+        assert_eq!(names, ["desktop_screenshot"]);
+
+        // A real query ignores the request and carries no note.
+        let (names, json) = search(serde_json::json!({"query": "email"}), request).unwrap();
+        assert_eq!(names, ["send_email"]);
+        assert!(json.get("note").is_none());
+
+        // Nothing to go on, or a wrong type: an error that shows the shape.
+        for (args, request) in [
+            (serde_json::json!({}), "b"),
+            (serde_json::json!({}), ""),
+            (serde_json::json!({"query": 5}), request),
+        ] {
+            let error = search(args, request).unwrap_err();
+            assert!(error.contains(r#"{"query":"browser"}"#), "{error}");
+        }
+    }
+
+    #[test]
     fn dynamic_tool_search_is_deterministic_and_enforces_both_caps() {
         let tools: Vec<ocean_protocol::Tool> = (0..20)
             .map(|index| ocean_protocol::Tool {
@@ -3542,9 +3668,13 @@ mod tests {
             .collect();
         let mut loaded = LoadedDynamicTools::default();
         let catalog = SearchableTool::catalog(&tools, false);
-        let result =
-            search_dynamic_tools(&catalog, &mut loaded, &serde_json::json!({"query": "tool"}))
-                .expect("search succeeds");
+        let result = search_dynamic_tools(
+            &catalog,
+            &mut loaded,
+            &serde_json::json!({"query": "tool"}),
+            "",
+        )
+        .expect("search succeeds");
         let json: Value = serde_json::from_str(&result).expect("JSON result");
         let matches = json["matches"].as_array().expect("matches");
         let names: Vec<&str> = matches
@@ -3568,6 +3698,7 @@ mod tests {
                 &catalog,
                 &mut loaded,
                 &serde_json::json!({"query": format!("tool{index:02}")}),
+                "",
             )
             .expect("exact-name search succeeds");
         }
@@ -3587,6 +3718,7 @@ mod tests {
             &catalog,
             &mut loaded,
             &serde_json::json!({"query": "tool19"}),
+            "",
         )
         .expect("post-cap search succeeds");
         let json: Value = serde_json::from_str(&result).expect("JSON result");
@@ -3621,6 +3753,7 @@ mod tests {
             &catalog,
             &mut loaded,
             &serde_json::json!({"query": "oversized"}),
+            "",
         )
         .expect("search succeeds");
         let json: Value = serde_json::from_str(&result).expect("JSON result");
@@ -3650,6 +3783,7 @@ mod tests {
             &catalog,
             &mut loaded,
             &serde_json::json!({"query": "large"}),
+            "",
         )
         .expect("bounded search succeeds");
         let bytes = tools
@@ -3669,6 +3803,7 @@ mod tests {
             &catalog,
             &mut loaded,
             &serde_json::json!({"query": "large"}),
+            "",
         )
         .expect("post-budget search succeeds");
         let json: Value = serde_json::from_str(&result).expect("JSON result");

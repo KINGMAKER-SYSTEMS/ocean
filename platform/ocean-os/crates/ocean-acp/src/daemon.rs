@@ -262,10 +262,12 @@ impl DaemonClient {
             // ACP bridge does not select a named folder-as-agent.
             agent: None,
             require_named_agent: false,
+            exact_model: false,
             // ACP bridge is not an in-browser surface (OCEAN-40).
             client_context: None,
             max_turns: None,
             advisor: None,
+            message_id: None,
         };
 
         let url = format!("{}/v1/agent/turns", self.base_url);

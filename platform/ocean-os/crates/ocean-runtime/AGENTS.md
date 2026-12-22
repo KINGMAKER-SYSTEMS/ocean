@@ -68,6 +68,13 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   broaden checks to all known tools, automatic follows each tool's conservative
   `requires_permission` classification, and only explicit skip-all may suppress
   checks.
+- `edit` matches exactly. A failed match adds advice after the first sentence
+  and applies nothing: the closest current lines in the `read` format (at most
+  40 lines or 4,000 bytes), or the line numbers of an ambiguous match. `read`
+  does not show how lines end, so the message says when `\r\n` or a missing final
+  newline is the difference. The same input must give the same text, because the
+  repeat guard compares results.
+  Tests: `cargo test --locked -p ocean-runtime --test tools_smoke edit`.
 - `src/tool_hints.rs` builds advisory feedback only. Phase 1 of the agent loop
   refuses a call missing a `required` property of the tool's own schema before
   any preview or permission check; nothing is filled in. An unknown tool name
@@ -273,6 +280,9 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   The exact offered set gates calls before the normal permission check.
   Each search returns up to eight matches and shares the schema budgets below.
   A search requires one more tool-use round before final synthesis.
+  When `query` is missing or blank, search the newest user message instead,
+  with the tools it names first; the result says so in `note` and never copies
+  the message. Only already permitted tools can match.
 - Exact `kimi`/`kimi-k3` turns use bounded dynamic tool discovery: expose only
   the synthetic permission-free `search_tools` globally and return at most eight
   deterministic matches per search. Durable search results persist names only;
@@ -327,6 +337,15 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 ## Verification
 
 - Run `cargo test -p ocean-runtime context_checkpoint::` for repeated compaction, tool-result boundaries, checkpoints and rewinds.
+
+- `tests/search_parity.rs` runs `grep` and the standalone `ocean-search` engine
+  on the same folders and records every difference. `ocean-search` is a
+  dev-dependency for this test only. A change to either side that alters a
+  recorded result updates its case. Run
+  `cargo test --locked -p ocean-runtime --test search_parity`, with a temporary
+  folder that is outside every git repository. The ignored
+  `real_folder` test replays a private list of searches; keep that list out of
+  the repository.
 
 - Run `cargo test -p ocean-runtime error::tests` for HTTP status propagation and the max-turn and timeout messages.
 

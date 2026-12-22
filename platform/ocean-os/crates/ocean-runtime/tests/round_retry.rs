@@ -249,6 +249,73 @@ async fn persistent_transient_failure_exhausts_budget_and_fails() {
     );
 }
 
+/// Refuses every request before the stream opens.
+struct RefusingProvider {
+    calls: AtomicUsize,
+    refusal: fn() -> ProtocolError,
+}
+
+#[async_trait]
+impl Provider for RefusingProvider {
+    async fn stream(
+        &self,
+        _model: &Model,
+        _context: &Context,
+        _options: &StreamOptions,
+    ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err((self.refusal)())
+    }
+}
+
+/// A spent quota is final, and so is a request loop that already used all its
+/// attempts: the round loop sends neither again. A plain rate limit still gets
+/// its round attempts.
+#[tokio::test(start_paused = true)]
+async fn a_spent_quota_and_an_exhausted_request_loop_are_sent_once() {
+    fn spent() -> ProtocolError {
+        ProtocolError::ProviderError {
+            status: 429,
+            body: r#"{"error":{"type":"usage_limit_reached"}}"#.into(),
+        }
+    }
+    fn limited() -> ProtocolError {
+        ProtocolError::ProviderError {
+            status: 429,
+            body: "slow down".into(),
+        }
+    }
+    fn exhausted() -> ProtocolError {
+        ProtocolError::RetryExhausted {
+            attempts: 3,
+            source: Box::new(limited()),
+        }
+    }
+    let cases: [(fn() -> ProtocolError, usize); 3] = [(spent, 1), (exhausted, 1), (limited, 3)];
+    for (refusal, expected_calls) in cases {
+        let provider = Arc::new(RefusingProvider {
+            calls: AtomicUsize::new(0),
+            refusal,
+        });
+        let cfg = AgentConfig::new(Model::anthropic_claude_sonnet_4_6(), "test")
+            .with_provider(provider.clone());
+        let error = ocean_runtime::run_agent(&cfg, user("hi"), None)
+            .await
+            .err()
+            .expect("every request is refused");
+        assert_eq!(
+            provider.calls.load(Ordering::SeqCst),
+            expected_calls,
+            "{error}"
+        );
+        assert_eq!(
+            error.to_string(),
+            format!("provider error: {}", refusal()),
+            "the text a client sees is unchanged"
+        );
+    }
+}
+
 /// Exercise the actual HTTP/SSE collector rather than substituting a 5xx for
 /// reqwest's body error, both before and after a visible delta.
 async fn socket_drop_round(partial: bool) {

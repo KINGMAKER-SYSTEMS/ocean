@@ -1,13 +1,15 @@
 //! Failover between one operator's own logins for the same provider.
 //!
 //! [`ocean_providers::provider_accounts`] lists logins in priority order. A
-//! request refused before streaming with a rate limit or credential rejection
-//! moves to the next login with the same model and context. The switch is safe
-//! at any round of a turn because the refused request produced no output.
+//! request refused before streaming with a rate limit, a spent quota or balance,
+//! a model outside the login's plan, or a credential rejection moves to the next
+//! login with the same model and context. The switch is safe at any round of a
+//! turn because the refused request produced no output.
 //!
 //! A rate-limited login cools down until the provider's reset (or a short
 //! default). A rejected credential stays out of rotation for the daemon's
-//! lifetime. Replacing it makes the login eligible again.
+//! lifetime. Replacing it makes the login eligible again. A login whose plan
+//! lacks the model does not rest: the turn only stops asking it for that model.
 //!
 //! By default each turn starts in priority order. With `OCEAN_ACCOUNT_SPREAD=1`,
 //! a turn instead reserves the next ready login in a daemon-wide per-provider
@@ -22,13 +24,13 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use ocean_protocol::error::AccountLimit;
 use ocean_protocol::types::AuthMethod;
-use ocean_protocol::{AssistantMessageEventStream, Context, Model, StreamOptions};
+use ocean_protocol::{AssistantMessageEventStream, Context, FailureClass, Model, StreamOptions};
 use ocean_providers::{CredentialKind, ProviderAccount};
 use ocean_runtime::types::AgentEvent;
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc::WeakUnboundedSender;
 
-/// Cooldown for a burst rate limit (429 without a spent-plan marker).
+/// Cooldown for a burst rate limit (a limit that is not a spent plan).
 const BURST_COOLDOWN: Duration = Duration::from_secs(60);
 /// Cooldown for a spent plan whose reset the provider did not state. Short
 /// enough that a wrong guess costs one refused request, not a lost day.
@@ -180,6 +182,8 @@ pub(crate) struct AccountPoolProvider {
     cooldowns: std::sync::Arc<AccountCooldowns>,
     events: Option<WeakUnboundedSender<AgentEvent>>,
     session_id: Option<String>,
+    /// Logins whose plan lacks a model, as label and model id, for this turn.
+    without_model: Mutex<HashSet<(String, String)>>,
     /// Announce a skipped preferred login once per turn.
     announced_skip: AtomicBool,
     start_index: usize,
@@ -241,6 +245,7 @@ impl AccountPoolProvider {
             cooldowns,
             events,
             session_id,
+            without_model: Mutex::default(),
             announced_skip: AtomicBool::new(false),
             start_index,
             now: Instant::now,
@@ -259,13 +264,28 @@ impl AccountPoolProvider {
         }
     }
 
-    fn switched(&self, from: &str, to: &str, reason: &str, resets_in: Option<Duration>) {
+    fn without_model(&self) -> std::sync::MutexGuard<'_, HashSet<(String, String)>> {
+        self.without_model
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// `class` is what the refused request ran into, when one was sent.
+    fn switched(
+        &self,
+        from: &str,
+        to: &str,
+        reason: &str,
+        class: Option<FailureClass>,
+        resets_in: Option<Duration>,
+    ) {
         let resets_in_secs = resets_in.map(|d| d.as_secs().max(1));
         tracing::warn!(
             provider = %self.provider,
             from_account = from,
             to_account = to,
             reason,
+            class = class.map(FailureClass::as_str),
             resets_in_secs,
             "continuing on the next provider account"
         );
@@ -315,29 +335,10 @@ fn limit_reason(limit: &AccountLimit) -> &'static str {
 }
 
 const REJECTED_REASON: &str = "login rejected";
+const MODEL_REASON: &str = "model unavailable";
 
 fn credential_rejected(error: &ocean_protocol::Error) -> bool {
-    if error.http_status() == Some(401) {
-        return true;
-    }
-    match error {
-        ocean_protocol::Error::ProviderError {
-            status: 400 | 403,
-            body,
-        } => {
-            let body = body.to_ascii_lowercase();
-            [
-                "token_revoked",
-                "invalid_token",
-                "invalidated oauth token",
-                "oauth token has been invalidated",
-            ]
-            .iter()
-            .any(|marker| body.contains(marker))
-        }
-        ocean_protocol::Error::RetryExhausted { source, .. } => credential_rejected(source),
-        _ => false,
-    }
+    error.failure().class == FailureClass::LoginRejected
 }
 
 fn rejected_error() -> ocean_protocol::Error {
@@ -360,9 +361,13 @@ impl ocean_protocol::Provider for AccountPoolProvider {
             self.cooldowns
                 .is_rejected(&self.provider, account.fingerprint)
         };
+        let lacks_model = |account: &PoolAccount| {
+            self.without_model()
+                .contains(&(account.label.clone(), model.id.clone()))
+        };
         let ready: Vec<&PoolAccount> = (0..self.accounts.len())
             .map(|offset| &self.accounts[(self.start_index + offset) % self.accounts.len()])
-            .filter(|account| !rejected(account))
+            .filter(|account| !rejected(account) && !lacks_model(account))
             .filter(|account| {
                 self.cooldowns
                     .cooling_for(&self.provider, &account.label, now)
@@ -370,9 +375,11 @@ impl ocean_protocol::Provider for AccountPoolProvider {
             })
             .collect();
         // If everyone eligible is resting, preserve the existing probe so a
-        // rate limit can reach cross-provider failover.
+        // rate limit can reach cross-provider failover. A login whose plan lacks
+        // the model is asked only when there is no other.
         let order = if ready.is_empty() {
-            let Some(account) = self.accounts.iter().find(|account| !rejected(account)) else {
+            let eligible = self.accounts.iter().filter(|account| !rejected(account));
+            let Some(account) = eligible.min_by_key(|account| lacks_model(account)) else {
                 return Err(rejected_error());
             };
             vec![account]
@@ -381,7 +388,10 @@ impl ocean_protocol::Provider for AccountPoolProvider {
         };
 
         let preferred = &self.accounts[self.start_index];
-        if !std::ptr::eq(order[0], preferred) && !self.announced_skip.swap(true, Ordering::Relaxed)
+        // A login that lacks the model was announced when it refused.
+        if !std::ptr::eq(order[0], preferred)
+            && !lacks_model(preferred)
+            && !self.announced_skip.swap(true, Ordering::Relaxed)
         {
             let (reason, resets_in) = if rejected(preferred) {
                 (REJECTED_REASON, None)
@@ -392,7 +402,7 @@ impl ocean_protocol::Provider for AccountPoolProvider {
                         .cooling_for(&self.provider, &preferred.label, now),
                 )
             };
-            self.switched(&preferred.label, &order[0].label, reason, resets_in);
+            self.switched(&preferred.label, &order[0].label, reason, None, resets_in);
         }
 
         let mut last_error = None;
@@ -412,39 +422,55 @@ impl ocean_protocol::Provider for AccountPoolProvider {
                 Err(error) if credential_rejected(&error) => {
                     self.cooldowns
                         .note_rejected(&self.provider, account.fingerprint);
+                    let class = FailureClass::LoginRejected;
                     if let Some(next) = order.iter().skip(index + 1).find(|next| !rejected(next)) {
-                        self.switched(&account.label, &next.label, REJECTED_REASON, None);
+                        self.switched(
+                            &account.label,
+                            &next.label,
+                            REJECTED_REASON,
+                            Some(class),
+                            None,
+                        );
                     } else {
                         tracing::warn!(
                             provider = %self.provider,
                             account = %account.label,
+                            class = class.as_str(),
                             "provider rejected login"
                         );
                     }
                     last_error = Some(rejected_error());
                 }
                 Err(error) => {
-                    let Some(limit) = error.account_limit() else {
-                        return Err(error);
-                    };
-                    let wait = self.cooldowns.note_limited(
-                        &self.provider,
-                        &account.label,
-                        limit,
-                        (self.now)(),
-                    );
-                    if let Some(next) = order.get(index + 1) {
+                    let class = error.failure().class;
+                    let (reason, stated) = if let Some(limit) = error.account_limit() {
+                        let wait = self.cooldowns.note_limited(
+                            &self.provider,
+                            &account.label,
+                            limit,
+                            (self.now)(),
+                        );
                         let stated = limit
                             .resets_in_secs
                             .map(|_| wait)
                             .or(limit.quota_exhausted.then_some(wait));
-                        self.switched(&account.label, &next.label, limit_reason(&limit), stated);
+                        (limit_reason(&limit), stated)
+                    } else if class == FailureClass::ModelUnavailable {
+                        self.without_model()
+                            .insert((account.label.clone(), model.id.clone()));
+                        (MODEL_REASON, None)
+                    } else {
+                        return Err(error);
+                    };
+                    if let Some(next) = order.get(index + 1) {
+                        self.switched(&account.label, &next.label, reason, Some(class), stated);
                     } else {
                         tracing::warn!(
                             provider = %self.provider,
                             account = %account.label,
-                            reason = limit_reason(&limit),
-                            "every account for this provider has hit its limit"
+                            reason,
+                            class = class.as_str(),
+                            "no other account for this provider can take the request"
                         );
                     }
                     last_error = Some(error);
@@ -686,6 +712,143 @@ mod tests {
         let cooling = cooldowns.cooling(Instant::now());
         assert_eq!(cooling.len(), 1);
         assert_eq!(cooling[0].account, "main");
+        test_stub::set(None);
+    }
+
+    /// An empty balance is a limit of one login: the next one takes the
+    /// request, and the refused login rests as long as a spent plan.
+    #[tokio::test]
+    async fn an_empty_balance_moves_to_the_next_login() {
+        fn main_empty(
+            _: &Model,
+            options: &StreamOptions,
+        ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+            record(options);
+            if options.api_key.as_deref() == Some("main-token") {
+                Err(ocean_protocol::Error::ProviderError {
+                    status: 402,
+                    body: "payment required".into(),
+                })
+            } else {
+                ok_stream()
+            }
+        }
+
+        take_seen();
+        test_stub::set(Some(main_empty));
+        let (pool, mut rx, _tx) = pool(Arc::new(AccountCooldowns::default()));
+        assert!(pool
+            .stream(&model(), &Context::default(), &StreamOptions::default())
+            .await
+            .is_ok());
+        assert_eq!(take_seen().len(), 2);
+        assert_eq!(
+            switches(&mut rx),
+            [(
+                "main".into(),
+                "2".into(),
+                "usage limit reached".into(),
+                Some(SPENT_DEFAULT_COOLDOWN.as_secs())
+            )]
+        );
+        test_stub::set(None);
+    }
+
+    fn model_not_included() -> ocean_protocol::Error {
+        ocean_protocol::Error::ProviderError {
+            status: 429,
+            body: r#"{"error":{"type":"usage_not_included"}}"#.into(),
+        }
+    }
+
+    /// A model outside one login's plan is not a limit of that login: the next
+    /// one takes the model for the rest of the turn, and the first one still
+    /// serves its other models.
+    #[tokio::test]
+    async fn a_model_outside_the_plan_moves_to_the_next_login() {
+        fn main_lacks_model(
+            model: &Model,
+            options: &StreamOptions,
+        ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+            record(options);
+            if options.api_key.as_deref() == Some("main-token") && model.id == "gpt-test" {
+                Err(model_not_included())
+            } else {
+                ok_stream()
+            }
+        }
+
+        take_seen();
+        test_stub::set(Some(main_lacks_model));
+        let cooldowns = Arc::new(AccountCooldowns::default());
+        let (pool, mut rx, _tx) = pool(cooldowns.clone());
+        let other = Model {
+            id: "gpt-other".into(),
+            ..model()
+        };
+        for model in [&model(), &model(), &other] {
+            assert!(pool
+                .stream(model, &Context::default(), &StreamOptions::default())
+                .await
+                .is_ok());
+        }
+        assert_eq!(
+            take_seen().iter().map(|s| s.0.as_str()).collect::<Vec<_>>(),
+            ["main-token", "two-token", "two-token", "main-token"]
+        );
+        assert_eq!(
+            switches(&mut rx),
+            [("main".into(), "2".into(), "model unavailable".into(), None)]
+        );
+        assert!(cooldowns.cooling(Instant::now()).is_empty());
+        test_stub::set(None);
+    }
+
+    /// When no login can serve the model, the refusal reaches cross-provider
+    /// failover. A login that only rests is asked again before one whose plan
+    /// lacks the model.
+    #[tokio::test]
+    async fn a_model_no_login_can_serve_returns_the_refusal() {
+        fn all_lack_model(
+            _: &Model,
+            options: &StreamOptions,
+        ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+            record(options);
+            Err(model_not_included())
+        }
+
+        fn backup_is_spent(
+            _: &Model,
+            options: &StreamOptions,
+        ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+            record(options);
+            if options.api_key.as_deref() == Some("main-token") {
+                Err(model_not_included())
+            } else {
+                Err(spent())
+            }
+        }
+
+        for (stub, asked_again) in [
+            (all_lack_model as test_stub::Stub, "main-token"),
+            (backup_is_spent, "two-token"),
+        ] {
+            take_seen();
+            test_stub::set(Some(stub));
+            let (pool, _rx, _tx) = pool(Arc::new(AccountCooldowns::default()));
+            for expected in [vec!["main-token", "two-token"], vec![asked_again]] {
+                let error = pool
+                    .stream(&model(), &Context::default(), &StreamOptions::default())
+                    .await
+                    .err()
+                    .expect("every login refuses");
+                assert!(error.is_retryable_availability());
+                assert_eq!(
+                    take_seen().iter().map(|s| s.0.as_str()).collect::<Vec<_>>(),
+                    expected
+                );
+            }
+        }
         test_stub::set(None);
     }
 
