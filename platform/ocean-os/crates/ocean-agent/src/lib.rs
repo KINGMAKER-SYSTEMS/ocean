@@ -739,6 +739,13 @@ impl AgentRuntime {
         Self::with_config_dir(config_dir_from_env())
     }
 
+    /// Test-only: script the provider behind real-loop turns, so dependent
+    /// crates' tests can observe what a turn sends it.
+    #[cfg(any(test, feature = "test-observe"))]
+    pub fn set_test_turn_provider(&mut self, provider: Arc<dyn ocean_protocol::Provider>) {
+        self.test_turn_provider = Some(TestCompactProvider(provider));
+    }
+
     /// Build the runtime rooted at an explicit config dir instead of the
     /// process-global `OCEAN_CONFIG_DIR`.
     ///
@@ -750,13 +757,6 @@ impl AgentRuntime {
     /// resolution still read the process env via `build_state_from_env`; only
     /// the on-disk root is injected. `from_env` is the production default and
     /// simply resolves the dir from the environment first.
-    /// Test-only: script the provider behind real-loop turns, so dependent
-    /// crates' tests can observe what a turn sends it.
-    #[cfg(any(test, feature = "test-observe"))]
-    pub fn set_test_turn_provider(&mut self, provider: Arc<dyn ocean_protocol::Provider>) {
-        self.test_turn_provider = Some(TestCompactProvider(provider));
-    }
-
     pub fn with_config_dir(config_dir: PathBuf) -> anyhow::Result<Self> {
         let state = build_state_from_env(&config_dir)?;
         // Stop hooks are fail-open at load: a malformed ocean.toml already logs
