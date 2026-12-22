@@ -1,7 +1,8 @@
 //! Notice when a model repeats the same tool round and stop it early.
 //!
 //! A round "repeats" when the model made exactly the same tool calls (names and
-//! arguments) and got exactly the same results as the previous round. After
+//! arguments) and got exactly the same results as the previous round (of a
+//! timed-out bash command only the sentence that says so counts). After
 //! [`NOTE_AFTER`] identical rounds in a row the next round's system prompt tells
 //! the model it is looping; after [`SYNTHESIZE_AFTER`] the loop switches to the
 //! existing tools-off final synthesis round for the rest of the turn. Nothing is
@@ -10,7 +11,9 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use ocean_protocol::{Content, Message};
+use ocean_protocol::{Content, Message, ToolResultMessage};
+
+use crate::tools::bash::TIMED_OUT;
 
 pub(crate) const NOTE_AFTER: u32 = 3;
 pub(crate) const SYNTHESIZE_AFTER: u32 = 6;
@@ -80,6 +83,18 @@ fn round_all_errors(messages: &[Message]) -> bool {
     results > 0
 }
 
+/// The part of a result that counts. Of a timed-out bash command that is the
+/// text up to the end of the timeout sentence: the output after it can hold a
+/// time or a new artifact id although nothing else changed.
+fn compared<'a>(result: &ToolResultMessage, text: &'a str) -> &'a str {
+    if !result.is_error || result.tool_name != "bash" {
+        return text;
+    }
+    let sentence = text.find(TIMED_OUT);
+    let end = sentence.and_then(|start| Some(start + text[start..].find('\n')?));
+    &text[..end.unwrap_or(text.len())]
+}
+
 fn round_signature(messages: &[Message]) -> Option<u64> {
     let mut hasher = DefaultHasher::new();
     let mut results = 0usize;
@@ -90,7 +105,8 @@ fn round_signature(messages: &[Message]) -> Option<u64> {
                 result.tool_name.hash(&mut hasher);
                 result.is_error.hash(&mut hasher);
                 for content in &result.content {
-                    content.as_text().unwrap_or("<non-text>").hash(&mut hasher);
+                    let text = content.as_text().unwrap_or("<non-text>");
+                    compared(result, text).hash(&mut hasher);
                 }
             }
             Message::Assistant(assistant) if results > 0 => {
@@ -173,6 +189,32 @@ mod tests {
             }
             history.extend(failed);
             assert_eq!(guard.observe(&history, true), expected);
+        }
+    }
+
+    #[test]
+    fn the_output_of_a_timed_out_command_does_not_reset() {
+        let timed_out = |text: String| {
+            let mut round = round(json!({"command": "date; sleep 60"}), &text);
+            set_last_result(&mut round, |r| {
+                r.tool_name = "bash".into();
+                r.is_error = true;
+            });
+            round
+        };
+        for refusal in ["", "ocean: refused: rm\n\n"] {
+            let mut guard = RepeatGuard::default();
+            for (output, expected) in ["", "\n12:00:01\n", "\n12:00:02\n"].iter().zip(1..) {
+                let round = timed_out(format!("{refusal}{TIMED_OUT} 500ms{output}"));
+                assert_eq!(guard.observe(&round, true), expected);
+            }
+            let other = timed_out(format!("{refusal}{TIMED_OUT} 900ms\n12:00:02\n"));
+            assert_eq!(guard.observe(&other, true), 1, "another time limit");
+        }
+        let mut guard = RepeatGuard::default();
+        for output in ["12:00:01", "12:00:02"] {
+            let round = timed_out(format!("ocean: refused: rm\n\n{output}"));
+            assert_eq!(guard.observe(&round, false), 1, "another error");
         }
     }
 

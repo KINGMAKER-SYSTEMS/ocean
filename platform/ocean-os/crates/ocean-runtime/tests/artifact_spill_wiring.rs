@@ -1003,6 +1003,7 @@ async fn bash_shows_both_ends_of_a_long_failed_output() {
 }
 
 /// An error result is not spilled by the wrapper, so it must be short already.
+/// A command that is stopped can leave half a character at the end.
 #[tokio::test]
 async fn bash_shows_both_ends_of_a_long_timed_out_output() {
     let state = tempfile::tempdir().unwrap();
@@ -1015,11 +1016,14 @@ async fn bash_shows_both_ends_of_a_long_timed_out_output() {
         let error = bash
             .execute(
                 "c",
-                json!({"command": format!("{LONG_OUTPUT}; sleep 60"), "timeout_ms": limit}),
+                json!({
+                    "command": format!("{LONG_OUTPUT}; printf '\\303'; sleep 60"),
+                    "timeout_ms": limit
+                }),
             )
             .await
             .unwrap_err();
-        let record = "[stdout: bytes 0..2976 and 33024..40000 of 40000; read artifact://";
+        let record = "[stdout: bytes 0..2976 and 33024..40000 of 40001; read artifact://";
         let Some((shown, rest)) = error.split_once(record) else {
             continue;
         };
@@ -1031,10 +1035,9 @@ async fn bash_shows_both_ends_of_a_long_timed_out_output() {
         assert!(!error.contains("[exit "), "{rest}");
         assert!(error.len() < SPILL_THRESHOLD_BYTES);
         let id = rest.split(';').next().unwrap();
-        assert_eq!(
-            read_bytes(&read, &format!("artifact://{id}")).await,
-            long_output(1..=1250).into_bytes()
-        );
+        let mut exact = long_output(1..=1250).into_bytes();
+        exact.push(0o303);
+        assert_eq!(read_bytes(&read, &format!("artifact://{id}")).await, exact);
         return;
     }
     panic!("the command never printed its output in time");

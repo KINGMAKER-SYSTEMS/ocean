@@ -88,7 +88,8 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   `--lib tools::component` and `--test agent_loop_e2e unknown_tool_hint
   missing_required component_render`.
 - `src/repeat_guard.rs` watches for tool rounds identical to the previous one
-  (same calls, arguments and results). After 3 in a row the next round's system
+  (same calls, arguments and results; the output of a timed-out bash command
+  does not count as a difference). After 3 in a row the next round's system
   prompt carries an advisory note; after 6 the turn switches (sticky) to the
   existing tools-off final synthesis round and the reply ends with a
   loop-specific sentence. After it trips the turn gets the step limit's budget
@@ -187,12 +188,12 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   and last 7,000 when the command failed or timed out; binary and incomplete
   streams always show their beginning. A timeout stays an error: the sentence
   `command timed out after Nms`, then what was captured, bounded here because
-  nothing shortens an error later. At the limit the process group gets SIGTERM,
-  parents before children so that no shell goes on with its next command,
-  except pipe filters such as `tail`, which print once their input ends. When
-  the output is complete, or after 500 ms, the whole group gets SIGKILL, always
-  before the leader is reaped, so nothing that ignores SIGTERM or redirects its
-  output survives. Halt kills at once.
+  nothing shortens an error later. At the limit the whole process group gets
+  SIGKILL at once, unless it has pipe filters such as `tail`, which print once
+  their input ends. Then the other processes get it first, parents before
+  children, and the filters have up to 500 ms before the whole group gets it.
+  Never send a signal that can be handled: a shell with a trap would go on with
+  its next command. The group leader is reaped last. Halt kills at once.
   Only EOF-complete streams with successful store publication receive artifact
   links; never spill or minimize a bounded preview. Small complete UTF-8
   results retain the existing provider-only minimization envelope. Validate

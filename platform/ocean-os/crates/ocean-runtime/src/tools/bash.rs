@@ -28,17 +28,20 @@ const SHOWN_BYTES: usize = 10_000;
 const SHOWN_HEAD_BYTES: usize = 3_000;
 const SHOWN_TAIL_BYTES: usize = SHOWN_BYTES - SHOWN_HEAD_BYTES;
 
-/// How long a timed-out command may take to pass on its output: first the wait
-/// for the process list, then for the output, then for what is left of it once
-/// every process is killed.
+/// How the error of a command that reached its time limit starts.
+pub(crate) const TIMED_OUT: &str = "command timed out after";
+
+/// How long a timed-out command may take to pass on its output: first the pipe
+/// filters get this long to print, then what they printed to be read.
 #[cfg(unix)]
-const PROCESS_LIST_LIMIT: Duration = Duration::from_millis(200);
-#[cfg(unix)]
-const STOP_LIMIT: Duration = Duration::from_millis(500);
+const FILTER_LIMIT: Duration = Duration::from_millis(500);
 const KILL_LIMIT: Duration = Duration::from_millis(200);
+/// How often to look for processes that were started in the meantime.
+#[cfg(unix)]
+const KILL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Programs that end by themselves when their input does, and may only then
-/// print.
+/// print. A `g` in front is the name that Homebrew gives to the GNU version.
 #[cfg(unix)]
 const PIPE_FILTERS: &[&str] = &[
     "tail", "head", "grep", "egrep", "rg", "sed", "awk", "sort", "uniq", "cut", "tr", "wc", "cat",
@@ -259,23 +262,29 @@ impl ProcessGroupGuard {
         }
     }
 
-    /// Stop a command that ran out of time, but first let it pass on its
-    /// output: `cmd | tail` prints only once `cmd` ends. Returns when `output`
-    /// is complete or its time is up, with every process of the group killed.
-    /// The group leader must not be reaped yet.
-    async fn stop(&self, launch: Option<&Launch>, output: impl Future<Output = ()>) {
+    /// Kill a command that ran out of time, but let its pipe filters print:
+    /// `cmd | tail` does so only once `cmd` has ended. Returns when `output` is
+    /// complete or its time is up, with every process of the group killed. The
+    /// group leader must not be reaped yet, so that the group is still this
+    /// command's.
+    async fn stop(&self, output: impl Future<Output = ()>) {
         #[cfg(not(unix))]
-        let _ = (launch, output);
+        let _ = output;
         #[cfg(unix)]
-        if let Some(pgid) = self.pgid {
-            tokio::select! {
-                biased;
-                () = output => {}
-                () = async {
-                    terminate(pgid, launch).await;
-                    tokio::time::sleep(STOP_LIMIT).await;
-                } => {}
-            }
+        if let Some(group) = self.pgid {
+            let filters = async {
+                while kill_all_but_filters(group) {
+                    tokio::time::sleep(KILL_INTERVAL).await;
+                }
+            };
+            let _ = timeout(FILTER_LIMIT, async {
+                tokio::select! {
+                    biased;
+                    () = output => {}
+                    () = filters => {}
+                }
+            })
+            .await;
         }
         self.kill();
     }
@@ -299,67 +308,115 @@ impl Drop for ProcessGroupGuard {
     }
 }
 
-/// Ask the processes of `group` to stop, except pipe filters. The group leader
-/// must not be reaped yet, so that `group` is still this command's.
+/// Kill the processes of `group` that are not pipe filters. Without a filter it
+/// does nothing and returns false: then the whole group can be killed at once.
 #[cfg(unix)]
-async fn terminate(group: i32, launch: Option<&Launch>) {
-    let mut ps = guarded(Command::new("ps"), launch);
-    ps.arg("-A");
-    ps.args(["-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "comm="]);
-    ps.stdin(Stdio::null());
-    ps.kill_on_drop(true);
-    let order = match timeout(PROCESS_LIST_LIMIT, ps.output()).await {
-        Ok(Ok(list)) if list.status.success() => {
-            stop_order(&String::from_utf8_lossy(&list.stdout), group)
-        }
-        _ => None,
-    };
-    // SAFETY: these calls only take numbers. A process that ended since the
-    // list was made is not in the group any more, even if its id is used again.
-    unsafe {
-        match order {
-            Some(pids) => {
-                for pid in pids {
-                    if libc::getpgid(pid) == group {
-                        libc::kill(pid, libc::SIGTERM);
-                    }
-                }
-            }
-            None => {
-                libc::kill(-group, libc::SIGTERM);
+fn kill_all_but_filters(group: i32) -> bool {
+    let members = members(group);
+    let order = kill_order(&members);
+    if order.len() == members.len() {
+        return false;
+    }
+    for pid in order {
+        // SAFETY: these calls only take numbers. A process that ended since the
+        // list was made is not in the group any more, even if its id is used
+        // again.
+        unsafe {
+            if libc::getpgid(pid) == group {
+                libc::kill(pid, libc::SIGKILL);
             }
         }
     }
+    true
 }
 
-/// The processes of `group` to stop, from a `ps` list of all processes, or
-/// `None` when the group is not in it. A parent comes before its children: a
-/// shell whose child stops first goes on with the next command.
+/// The processes to kill. This must be SIGKILL, and a parent comes before its
+/// children: a shell that outlives its child, or that handles a signal, goes on
+/// with the next command. So does `awk` with `system`, so a filter that has a
+/// child is no filter.
 #[cfg(unix)]
-fn stop_order(list: &str, group: i32) -> Option<Vec<i32>> {
-    let members: Vec<(i32, i32, &str)> = list
-        .lines()
-        .filter_map(|line| {
-            let mut numbers = line.split_whitespace().map_while(|word| word.parse().ok());
-            let (pid, parent, of) = (numbers.next()?, numbers.next()?, numbers.next()?);
-            // macOS lists the path of the program.
-            let name = line.trim_end().rsplit(['/', ' ']).next()?;
-            (of == group).then_some((pid, parent, name))
-        })
-        .collect();
-    let parent = |pid| members.iter().find(|m| m.0 == pid).map(|m| m.1);
+fn kill_order(members: &[Member]) -> Vec<i32> {
+    let is_filter = |member: &&Member| {
+        let name = member.name.as_str();
+        [Some(name), name.strip_prefix('g')]
+            .into_iter()
+            .flatten()
+            .any(|name| PIPE_FILTERS.contains(&name))
+            && !members.iter().any(|child| child.parent == member.pid)
+    };
+    let parent = |pid| members.iter().find(|m| m.pid == pid).map(|m| m.parent);
     let depth = |pid| {
         std::iter::successors(parent(pid), |pid| parent(*pid))
             .take(members.len())
             .count()
     };
-    let mut order: Vec<_> = members
-        .iter()
-        .filter(|(_, _, name)| !PIPE_FILTERS.contains(name))
-        .map(|(pid, _, _)| *pid)
-        .collect();
-    order.sort_by_cached_key(|pid| (depth(*pid), *pid != group));
-    (!members.is_empty()).then_some(order)
+    let doomed = members.iter().filter(|member| !is_filter(member));
+    let mut order: Vec<_> = doomed.map(|member| member.pid).collect();
+    order.sort_by_cached_key(|pid| depth(*pid));
+    order
+}
+
+/// A process of a command that has not ended.
+#[cfg(unix)]
+struct Member {
+    pid: i32,
+    parent: i32,
+    name: String,
+}
+
+/// The processes of `group`, or nothing when the system does not say. Asks the
+/// system itself, because `ps` can be missing and is slow on a busy computer.
+#[cfg(target_os = "linux")]
+fn members(group: i32) -> Vec<Member> {
+    let folders = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+    folders
+        .filter_map(|folder| folder.file_name().to_str()?.parse().ok())
+        // SAFETY: this call only takes a number.
+        .filter(|pid| unsafe { libc::getpgid(*pid) } == group)
+        .filter_map(|pid| {
+            // `pid (name) state parent ...`, where the name can hold anything.
+            let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+            let stat = String::from_utf8_lossy(&stat);
+            let (start, rest) = stat.rsplit_once(") ")?;
+            let mut rest = rest.split(' ');
+            let (state, parent) = (rest.next()?, rest.next()?.parse().ok()?);
+            let name = start.split_once('(')?.1.to_owned();
+            (!matches!(state, "Z" | "X")).then_some(Member { pid, parent, name })
+        })
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn members(group: i32) -> Vec<Member> {
+    let mut pids = vec![0_i32; 4096];
+    let size = std::mem::size_of_val(pids.as_slice()) as i32;
+    // SAFETY: the system writes at most `size` bytes to `pids`.
+    let count = unsafe { libc::proc_listpgrppids(group, pids.as_mut_ptr().cast(), size) };
+    pids.truncate(count.try_into().unwrap_or(0));
+    pids.into_iter()
+        .filter_map(|pid| {
+            // SAFETY: a structure of numbers, of which the system writes at
+            // most `size` bytes. It writes nothing for a process that ended.
+            let (info, written, size) = unsafe {
+                let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+                let size = std::mem::size_of_val(&info) as i32;
+                let to = std::ptr::from_mut(&mut info).cast();
+                let written = libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, to, size);
+                (info, written, size)
+            };
+            let name = info.pbi_comm.iter().take_while(|byte| **byte != 0);
+            (written == size).then(|| Member {
+                pid,
+                parent: info.pbi_ppid as i32,
+                name: name.map(|byte| char::from(*byte as u8)).collect(),
+            })
+        })
+        .collect()
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn members(_group: i32) -> Vec<Member> {
+    Vec::new()
 }
 
 impl Default for BashTool {
@@ -437,8 +494,18 @@ impl Capture {
 
     /// The whole stream, if it is complete and can be shown as text.
     fn text(&self) -> Option<&str> {
-        let bytes = Some(&self.bytes).filter(|bytes| self.complete() && !bytes.contains(&0));
-        bytes.and_then(|bytes| std::str::from_utf8(bytes).ok())
+        self.text_so_far().filter(|text| text.len() == self.total)
+    }
+
+    /// The same, but without a last character that is not complete. A program
+    /// that writes in blocks can be stopped in the middle of one.
+    fn text_so_far(&self) -> Option<&str> {
+        let bytes = Some(&self.bytes).filter(|bytes| self.complete() && !bytes.contains(&0))?;
+        let end = match std::str::from_utf8(bytes) {
+            Err(error) if error.error_len().is_none() => error.valid_up_to(),
+            _ => bytes.len(),
+        };
+        std::str::from_utf8(&bytes[..end]).ok()
     }
 }
 
@@ -571,14 +638,14 @@ impl BashTool {
                         Duration::from_millis(timeout_ms),
                     )
                     .await
-                    .map_err(|()| format!("command timed out after {timeout_ms}ms"))?;
+                    .map_err(|()| format!("{TIMED_OUT} {timeout_ms}ms"))?;
                     let Some((program, path)) = program else {
                         return Err(format!("'argv' executable '{}' was not found in the login-shell PATH (use 'command' otherwise)", tokens[0]));
                     };
                     let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
                     let remaining_ms = timeout_ms.saturating_sub(elapsed_ms);
                     if remaining_ms == 0 {
-                        return Err(format!("command timed out after {timeout_ms}ms"));
+                        return Err(format!("{TIMED_OUT} {timeout_ms}ms"));
                     }
                     let mut command = guarded(Command::new(program), launch);
                     command.args(&tokens[1..]);
@@ -826,7 +893,7 @@ impl BashTool {
         })
         .await;
         if finished.is_err() {
-            process_group.stop(launch, output.as_mut()).await;
+            process_group.stop(output.as_mut()).await;
             // Where there are no process groups, this is all there is to kill.
             let _ = child.start_kill();
             let reaped = timeout(KILL_LIMIT, async {
@@ -850,7 +917,7 @@ impl BashTool {
             }
             Ok(Err(error)) => return Err(format!("wait: {error}")),
             Err(_) => {
-                let mut error = format!("command timed out after {reported_timeout_ms}ms");
+                let mut error = format!("{TIMED_OUT} {reported_timeout_ms}ms");
                 if stdout.total > 0 || stderr.total > 0 {
                     error.push('\n');
                     let result = self.render(stdout, stderr, None);
@@ -905,23 +972,23 @@ impl BashTool {
             let complete = capture.complete();
             capture_failed |= !complete;
             let ends = capture
-                .text()
+                .text_so_far()
                 .filter(|text| exit != Some(0) && text.len() > SHOWN_BYTES)
-                .map(head_and_tail);
-            let shown = ends.map_or(shown, |(head, _)| head);
-            let tail = ends.map(|(_, tail)| tail);
+                .map(|text| (head_and_tail(text), text.len()));
+            let shown = ends.map_or(shown, |((head, _), _)| head);
+            let tail = ends.map(|((_, start), end)| (start, end));
             combined.push_str(&format!(
                 "[{name}]\n{}",
                 std::str::from_utf8(&capture.bytes[..shown]).unwrap()
             ));
-            if let Some(tail) = tail {
+            if let Some((start, end)) = tail {
                 if !combined.ends_with('\n') {
                     combined.push('\n');
                 }
                 combined.push_str(&format!(
                     "[... {} bytes not shown ...]\n{}",
-                    tail - shown,
-                    std::str::from_utf8(&capture.bytes[tail..]).unwrap()
+                    start - shown,
+                    std::str::from_utf8(&capture.bytes[start..end]).unwrap()
                 ));
             }
             combined.push('\n');
@@ -942,7 +1009,7 @@ impl BashTool {
             records.push((
                 name,
                 shown,
-                tail.map(|tail| (tail, capture.total)),
+                tail,
                 capture.eof.then_some(capture.total),
                 complete,
                 id,
@@ -1051,22 +1118,26 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_command_stops_from_its_shell_down_without_its_filters() {
-        let list = "    1     0     1 /sbin/launchd
-  105   104   100 sleep
-  104   100   100 /opt/My Tools/bin/build tool
-  100    50   100 -bash
-  103     1   100 server
-  102   100   100 /usr/bin/tail
-  106   102   100 helper
-  107   106   100 grep
-   99   100    99 other
-";
-        assert_eq!(stop_order(list, 100), Some(vec![100, 103, 104, 105, 106]));
-        assert_eq!(stop_order(" 7 1 7 tail\n", 7), Some(vec![]));
-        for unusable in ["", "error\n", "1 0 1 init\n100 1\n"] {
-            assert_eq!(stop_order(unusable, 100), None);
-        }
+    fn a_command_is_killed_from_its_shell_down_without_its_filters() {
+        let list = [
+            (105, 104, "sleep"),
+            (104, 100, "build tool"),
+            (100, 50, "bash"),
+            (103, 1, "server"),
+            (102, 100, "tail"),
+            (106, 100, "gsed"),
+            (107, 100, "awk"),
+            (108, 107, "sh"),
+            (109, 108, "grep"),
+            (110, 100, "g"),
+        ];
+        let members = list.map(|(pid, parent, name)| Member {
+            pid,
+            parent,
+            name: name.into(),
+        });
+        // `awk` runs a command, so it is not left to go on with the next one.
+        assert_eq!(kill_order(&members), [100, 103, 104, 107, 110, 105, 108]);
     }
 
     #[test]

@@ -668,8 +668,8 @@ async fn bash_timeout_kills_the_child_no_orphan() {
 
 /// Run a command that does not end by itself until it times out, with longer
 /// limits until `ready` accepts the error: login files can take seconds on a
-/// hosted runner, and under load the stop falls back to a plain signal. Every
-/// error must start with the timeout sentence; `ready` gets the rest.
+/// hosted runner. Every error must start with the timeout sentence; `ready` gets
+/// the rest.
 #[cfg(unix)]
 async fn time_out(dir: &std::path::Path, command: &str, ready: impl Fn(&str) -> bool) -> String {
     let mut rest = String::new();
@@ -719,20 +719,40 @@ async fn bash_timeout_lets_a_pipe_filter_print() {
     assert_eq!(numbers, [numbers[0], numbers[0] + 1, numbers[0] + 2]);
 }
 
-/// Stopping a command must not make its shell go on with the next one.
+/// A filter can start a process after the command is stopped. That process must
+/// not keep the next filter waiting.
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_timeout_stops_processes_that_start_late() {
+    let command = "while :; do echo a; sleep 0.05; done \
+        | awk 'END { print \"sum\"; system(\"sleep 60\") }' | tail -n 1";
+    time_out(&scratch_dir(), command, |rest| rest == "\nsum\n").await;
+}
+
+/// Stopping a command must not make its shell go on with the next one, also when
+/// the shell would survive a signal, and must not make `awk` do so either.
 #[cfg(unix)]
 #[tokio::test]
 async fn bash_timeout_does_not_run_the_rest_of_the_command() {
-    let dir = scratch_dir();
-    let started = dir.join("started");
-    let command = "(: > started; sleep 60; echo x; : > next); echo x; : > next";
-    let rest = time_out(&dir, command, |_| started.exists()).await;
-    assert_eq!(rest, "");
-    assert!(!dir.join("next").exists());
+    for command in [
+        "(: > started; sleep 60; echo x; : > next); echo x; : > next",
+        "trap : EXIT INT TERM; : > started; sleep 60; echo x; : > next",
+        "(trap : TERM; : > started; sleep 60; echo x; : > next) | tail -n 3",
+        "(trap : TERM; sleep 60 & : > started; wait; echo x; : > next) | tail -n 3",
+        "awk 'BEGIN { system(\": > started; sleep 60\"); system(\"echo x; : > next\") }'",
+    ] {
+        let dir = scratch_dir();
+        let started = dir.join("started");
+        let rest = time_out(&dir, command, |_| started.exists()).await;
+        assert_eq!(rest, "", "{command}");
+        // What went on by mistake might need a moment.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!dir.join("next").exists(), "{command}");
+    }
 }
 
-/// Processes that ignore the polite signal are killed, also when they do not
-/// hold the command's output open.
+/// Nothing survives, also when it ignores signals or does not hold the command's
+/// output open.
 #[cfg(unix)]
 #[tokio::test]
 async fn bash_timeout_kills_processes_that_ignore_sigterm() {
