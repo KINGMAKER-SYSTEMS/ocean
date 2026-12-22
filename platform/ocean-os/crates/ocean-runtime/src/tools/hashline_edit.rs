@@ -41,80 +41,6 @@ async fn commit_write(resolved: &Path, new_text: &str) -> std::io::Result<()> {
     fs::write(resolved, new_text).await
 }
 
-/// Test-only commit seam. A test holds the next [`commit_write`] of one path:
-/// the tool signals `entered` when it reaches that write — after every earlier
-/// file of the patch is committed — and then waits until the test releases it
-/// (or drops the gate, which also ends the wait).
-#[cfg(test)]
-pub(crate) mod commit_gate {
-    use std::path::{Path, PathBuf};
-    use std::sync::{Mutex, OnceLock};
-    use tokio::sync::oneshot;
-
-    struct Held {
-        path: PathBuf,
-        entered: oneshot::Sender<()>,
-        release: oneshot::Receiver<()>,
-    }
-
-    fn held() -> &'static Mutex<Vec<Held>> {
-        static HELD: OnceLock<Mutex<Vec<Held>>> = OnceLock::new();
-        HELD.get_or_init(|| Mutex::new(Vec::new()))
-    }
-
-    pub(crate) struct Gate {
-        entered: oneshot::Receiver<()>,
-        release: Option<oneshot::Sender<()>>,
-    }
-
-    impl Gate {
-        /// Hold the next commit-phase write of `path`.
-        pub(crate) fn hold(path: impl AsRef<Path>) -> Self {
-            let path = std::fs::canonicalize(path.as_ref())
-                .unwrap_or_else(|_| path.as_ref().to_path_buf());
-            let (entered, entered_rx) = oneshot::channel();
-            let (release, release_rx) = oneshot::channel();
-            held()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(Held {
-                    path,
-                    entered,
-                    release: release_rx,
-                });
-            Self {
-                entered: entered_rx,
-                release: Some(release),
-            }
-        }
-
-        /// Resolves once the tool is waiting at the held write.
-        pub(crate) async fn entered(&mut self) {
-            let _ = (&mut self.entered).await;
-        }
-
-        /// Let the held write proceed.
-        pub(crate) fn release(&mut self) {
-            if let Some(release) = self.release.take() {
-                let _ = release.send(());
-            }
-        }
-    }
-
-    /// Take the gate holding the write of `path`, if any. One-shot: a write is
-    /// held only on its first visit.
-    pub(crate) fn take(path: &Path) -> Option<(oneshot::Sender<()>, oneshot::Receiver<()>)> {
-        let mut held = held()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let index = held.iter().position(|held| held.path == path)?;
-        let Held {
-            entered, release, ..
-        } = held.swap_remove(index);
-        Some((entered, release))
-    }
-}
-
 /// Shared, session-scoped no-op loop guard. Tracks consecutive byte-identical
 /// no-op edits per path across the session's turns; trips to a hard error so a
 /// model stuck re-applying the same changeless patch stops looping instead of
@@ -369,5 +295,82 @@ impl<'a> CommittedMutations<'a> {
 impl Drop for CommittedMutations<'_> {
     fn drop(&mut self) {
         crate::types::forward_mutations(self.sink, &self.effects);
+    }
+}
+
+/// Test-only commit seam. A test holds the next [`commit_write`] of one path:
+/// the tool signals `entered` when it reaches that write — after every earlier
+/// file of the patch is committed — and then waits until the test releases it
+/// (or drops the gate, which also ends the wait).
+#[cfg(test)]
+pub(crate) mod commit_gate {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
+    use tokio::sync::oneshot;
+
+    struct Held {
+        path: PathBuf,
+        entered: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+    }
+
+    fn held() -> &'static Mutex<Vec<Held>> {
+        static HELD: OnceLock<Mutex<Vec<Held>>> = OnceLock::new();
+        HELD.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    // Test-only seam; no test holds a write yet, kept for crash-between-files tests.
+    #[allow(dead_code)]
+    pub(crate) struct Gate {
+        entered: oneshot::Receiver<()>,
+        release: Option<oneshot::Sender<()>>,
+    }
+
+    #[allow(dead_code)] // see `Gate`: no caller yet
+    impl Gate {
+        /// Hold the next commit-phase write of `path`.
+        pub(crate) fn hold(path: impl AsRef<Path>) -> Self {
+            let path = std::fs::canonicalize(path.as_ref())
+                .unwrap_or_else(|_| path.as_ref().to_path_buf());
+            let (entered, entered_rx) = oneshot::channel();
+            let (release, release_rx) = oneshot::channel();
+            held()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(Held {
+                    path,
+                    entered,
+                    release: release_rx,
+                });
+            Self {
+                entered: entered_rx,
+                release: Some(release),
+            }
+        }
+
+        /// Resolves once the tool is waiting at the held write.
+        pub(crate) async fn entered(&mut self) {
+            let _ = (&mut self.entered).await;
+        }
+
+        /// Let the held write proceed.
+        pub(crate) fn release(&mut self) {
+            if let Some(release) = self.release.take() {
+                let _ = release.send(());
+            }
+        }
+    }
+
+    /// Take the gate holding the write of `path`, if any. One-shot: a write is
+    /// held only on its first visit.
+    pub(crate) fn take(path: &Path) -> Option<(oneshot::Sender<()>, oneshot::Receiver<()>)> {
+        let mut held = held()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let index = held.iter().position(|held| held.path == path)?;
+        let Held {
+            entered, release, ..
+        } = held.swap_remove(index);
+        Some((entered, release))
     }
 }
