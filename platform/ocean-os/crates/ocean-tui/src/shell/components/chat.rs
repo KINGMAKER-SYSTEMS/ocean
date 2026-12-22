@@ -627,6 +627,15 @@ pub struct ChatComponent {
     /// `[Y]`, `false` for `[N]`. Absent means the default `[Y]` focus; a new
     /// mount resets it.
     confirm_focus: HashMap<String, bool>,
+    /// Focused option index per `choice` component: component id -> index.
+    /// Absent means option 0; a new mount resets it.
+    choice_focus: HashMap<String, usize>,
+    /// Selected option ids per `choice` component (the multi-select set).
+    /// Absent means nothing selected; a new mount resets it.
+    choice_selected: HashMap<String, Vec<String>>,
+    /// Settled `choice` answers: component id -> answer. Presence means the
+    /// choice is answered and renders as a single arrow line.
+    choice_answers: HashMap<String, ChoiceAnswer>,
     /// Transient microphone UI. The draft and byte cursor remain untouched
     /// behind the meter until generation-tagged text chunks arrive.
     dictation: DictationUi,
@@ -774,6 +783,92 @@ pub(crate) fn sanitize_line(s: &str) -> String {
     out
 }
 
+/// A settled `choice`: the option ids picked and an optional free-text
+/// "other" answer.
+#[derive(Clone, Default)]
+struct ChoiceAnswer {
+    option_ids: Vec<String>,
+    other: Option<String>,
+}
+
+/// Choice state handed to the projection. `answer` is `Some` once settled;
+/// until then `focus` and `selected` drive the option list.
+#[derive(Clone, Default)]
+struct ChoiceView {
+    focus: usize,
+    selected: Vec<String>,
+    answer: Option<ChoiceAnswer>,
+}
+
+/// One selectable option of a `choice` component.
+struct ChoiceOption {
+    id: String,
+    label: String,
+    description: Option<String>,
+}
+
+/// Options of a `choice` component in order. An option without a string `id`
+/// falls back to its position so it can still be focused and selected.
+fn choice_options(props: &serde_json::Value) -> Vec<ChoiceOption> {
+    props
+        .get("options")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .map(|(index, option)| ChoiceOption {
+            id: option
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map_or_else(|| index.to_string(), str::to_string),
+            label: option
+                .get("label")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            description: option
+                .get("description")
+                .and_then(|v| v.as_str())
+                .filter(|text| !text.is_empty())
+                .map(str::to_string),
+        })
+        .collect()
+}
+
+/// The choice state the projection draws for a component; empty for every
+/// other kind. Takes the maps rather than `&self` so the draw loop can hold
+/// other fields borrowed mutably.
+fn choice_view_of(
+    focus: &HashMap<String, usize>,
+    selected: &HashMap<String, Vec<String>>,
+    answers: &HashMap<String, ChoiceAnswer>,
+    component_id: &str,
+    kind: &str,
+) -> ChoiceView {
+    if kind != "choice" {
+        return ChoiceView::default();
+    }
+    ChoiceView {
+        focus: focus.get(component_id).copied().unwrap_or(0),
+        selected: selected.get(component_id).cloned().unwrap_or_default(),
+        answer: answers.get(component_id).cloned(),
+    }
+}
+
+/// The settled `choice` line: `→ <labels joined by ', '>`, then the other text.
+fn choice_answer_line(props: &serde_json::Value, answer: &ChoiceAnswer) -> Line<'static> {
+    let mut picked: Vec<String> = choice_options(props)
+        .into_iter()
+        .filter(|option| answer.option_ids.contains(&option.id))
+        .map(|option| option.label)
+        .collect();
+    picked.extend(answer.other.clone().filter(|text| !text.is_empty()));
+    Line::from(Span::styled(
+        format!("  → {}", sanitize_line(&picked.join(", "))),
+        Style::default().fg(theme::FG),
+    ))
+}
+
 /// Project the portable `component_render` contract into a compact terminal
 /// artifact. This is intentionally a pure local projection: the JSON is not
 /// added to model context and no terminal layout data crosses the daemon.
@@ -785,7 +880,12 @@ fn component_lines(
     props: &serde_json::Value,
     width: usize,
     confirm_focus: Option<bool>,
+    choice: &ChoiceView,
 ) -> Vec<Line<'static>> {
+    if let Some(answer) = choice.answer.as_ref().filter(|_| kind == "choice") {
+        // A settled choice collapses to one arrow line, with no card frame.
+        return vec![choice_answer_line(props, answer)];
+    }
     let title = props
         .get("title")
         .or_else(|| props.get("label"))
@@ -937,6 +1037,39 @@ fn component_lines(
                 None => ("[Y] confirm".to_string(), "[N] cancel".to_string()),
             };
             lines.push(confirm_buttons_line(&yes, &no, confirm_focus, inner));
+        }
+        "choice" => {
+            let question = props.get("question").and_then(|v| v.as_str()).unwrap_or("");
+            for text in question.lines().take(2) {
+                lines.push(row(text.to_string(), theme::FG));
+            }
+            let multi = props
+                .get("multi")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            for (index, option) in choice_options(props).iter().enumerate() {
+                let focus = if index == choice.focus {
+                    g("›", ">")
+                } else {
+                    " "
+                };
+                let mark = if !multi {
+                    ""
+                } else if choice.selected.contains(&option.id) {
+                    "[x] "
+                } else {
+                    "[ ] "
+                };
+                let description = option
+                    .description
+                    .as_deref()
+                    .map(|text| format!(" — {text}"))
+                    .unwrap_or_default();
+                lines.push(row(
+                    format!("{focus} {}. {mark}{}{description}", index + 1, option.label),
+                    theme::FG,
+                ));
+            }
         }
         "table" => {
             let columns = props
@@ -1159,8 +1292,9 @@ fn component_projection(
     width: usize,
     image_base: &Path,
     confirm_focus: Option<bool>,
+    choice: &ChoiceView,
 ) -> (Vec<Line<'static>>, Vec<LogicalImage>) {
-    let base = component_lines(kind, props, width, confirm_focus);
+    let base = component_lines(kind, props, width, confirm_focus, choice);
     if kind != "gallery" {
         return (base, Vec::new());
     }
@@ -3416,6 +3550,15 @@ impl ChatComponent {
         self.confirm_mounts.clear();
         self.confirm_in_flight.clear();
         self.confirm_focus.clear();
+        self.choice_focus.clear();
+        self.choice_selected.clear();
+        self.choice_answers.clear();
+    }
+
+    fn forget_choice(&mut self, component_id: &str) {
+        self.choice_focus.remove(component_id);
+        self.choice_selected.remove(component_id);
+        self.choice_answers.remove(component_id);
     }
 
     /// Drop confirm tracking for ids no longer shown inline or pinned.
@@ -3432,6 +3575,9 @@ impl ChatComponent {
         self.confirm_mounts.retain(|id, _| live.contains(id));
         self.confirm_in_flight.retain(|id, _| live.contains(id));
         self.confirm_focus.retain(|id, _| live.contains(id));
+        self.choice_focus.retain(|id, _| live.contains(id));
+        self.choice_selected.retain(|id, _| live.contains(id));
+        self.choice_answers.retain(|id, _| live.contains(id));
     }
 
     /// The confirm that answer keys target and its focused button (`true`
@@ -5039,6 +5185,9 @@ impl Component for ChatComponent {
                     } else {
                         self.forget_confirm(component_id);
                     }
+                    // Every mount of a choice starts unfocused-to-default and
+                    // unselected, whatever the previous mount held.
+                    self.forget_choice(component_id);
                 }
                 AgentTurnEvent::ComponentUnmount { component_id, .. } => {
                     if self.pinned.as_ref().is_some_and(
@@ -5050,6 +5199,7 @@ impl Component for ChatComponent {
                         |turn| !matches!(turn, Turn::Component { id, .. } if id == component_id),
                     );
                     self.forget_confirm(component_id);
+                    self.forget_choice(component_id);
                 }
                 AgentTurnEvent::TurnFinished {
                     turn_id,
@@ -5246,6 +5396,13 @@ impl Component for ChatComponent {
                     props,
                     pinned_area.width as usize,
                     confirm_focus_of(id, kind, resolved),
+                    &choice_view_of(
+                        &self.choice_focus,
+                        &self.choice_selected,
+                        &self.choice_answers,
+                        id,
+                        kind,
+                    ),
                 );
                 let max_rows = (pinned_lines as usize).saturating_sub(1).max(1);
                 let trimmed: Vec<Line> = if pinned_rows.len() > max_rows {
@@ -5489,6 +5646,13 @@ impl Component for ChatComponent {
                             body.width as usize,
                             image_base,
                             confirm_focus_of(id, kind, resolved),
+                            &choice_view_of(
+                                &self.choice_focus,
+                                &self.choice_selected,
+                                &self.choice_answers,
+                                id,
+                                kind,
+                            ),
                         );
                         let line_base = lines.len();
                         for image in &mut component_images {
@@ -6412,6 +6576,7 @@ mod tests {
             &json!({ "title": "load\ttrend", "series": [{"value": 1}, {"value": 4}] }),
             40,
             None,
+            &ChoiceView::default(),
         );
         assert!(lines.len() >= 3);
         assert!(lines.iter().any(|line| line.to_string().contains('█')));
@@ -6422,6 +6587,7 @@ mod tests {
             &json!({ "title": "x\u{1b}[31m", "images": [{"caption": "a\tb", "src": "x\r.png"}] }),
             30,
             None,
+            &ChoiceView::default(),
         );
         assert!(hostile.iter().all(|line| {
             let text = line.to_string();
@@ -11453,7 +11619,7 @@ mod tests {
     fn confirm_focus_highlights_only_the_focused_button() {
         let props = json!({ "body": "ship it", "confirm_label": "ship", "cancel_label": "hold" });
         let button_style = |focus: Option<bool>, label: &str| {
-            component_lines("confirm", &props, 60, focus)
+            component_lines("confirm", &props, 60, focus, &ChoiceView::default())
                 .iter()
                 .flat_map(|line| line.spans.iter())
                 .find(|span| span.content.contains(label))
@@ -11467,7 +11633,7 @@ mod tests {
         assert!(!button_style(None, "[Y] ship"));
         assert!(!button_style(None, "[N] hold"));
 
-        let row = component_lines("confirm", &props, 60, Some(true))
+        let row = component_lines("confirm", &props, 60, Some(true), &ChoiceView::default())
             .into_iter()
             .find(|line| line.to_string().contains("[Y]"))
             .expect("button row");
@@ -11479,6 +11645,116 @@ mod tests {
         chat.handle_key(key(KeyCode::Right));
         chat.update(&confirm_render("c1", "second", false));
         assert_eq!(chat.focused_confirm(), Some(("c1".to_string(), true)));
+    }
+
+    fn choice_render(id: &str) -> Action {
+        Action::AgentEvent(Box::new(AgentTurnEvent::ComponentRender {
+            session_id: AgentSessionId(Uuid::from_u128(0x1745)),
+            component_id: id.into(),
+            kind: "choice".into(),
+            props: json!({
+                "question": "Pick a fruit",
+                "options": [{ "id": "a", "label": "Apple" }]
+            }),
+            replace: true,
+        }))
+    }
+
+    fn choice_lines_of(props: &serde_json::Value, view: &ChoiceView) -> Vec<String> {
+        component_lines("choice", props, 60, None, view)
+            .iter()
+            .map(|line| line.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn choice_unanswered_lists_every_option_with_description() {
+        let props = json!({
+            "question": "Pick a fruit",
+            "options": [
+                { "id": "a", "label": "Apple", "description": "red" },
+                { "id": "b", "label": "Pear" },
+                { "id": "c", "label": "Plum" }
+            ]
+        });
+        let focus = ChoiceView {
+            focus: 1,
+            ..ChoiceView::default()
+        };
+        let text = choice_lines_of(&props, &focus);
+        assert!(text.iter().any(|l| l.contains("Pick a fruit")), "{text:?}");
+        assert!(
+            text.iter().any(|l| l.contains("1. Apple — red")),
+            "{text:?}"
+        );
+        assert!(text.iter().any(|l| l.contains("2. Pear")), "{text:?}");
+        assert!(text.iter().any(|l| l.contains("3. Plum")), "{text:?}");
+        // Single choice carries no selection markers.
+        assert!(!text.iter().any(|l| l.contains("[x]") || l.contains("[ ]")));
+    }
+
+    #[test]
+    fn choice_multi_shows_selection_markers() {
+        let props = json!({
+            "question": "Pick some",
+            "multi": true,
+            "options": [{ "id": "a", "label": "Apple" }, { "id": "b", "label": "Pear" }]
+        });
+        let view = ChoiceView {
+            selected: vec!["b".into()],
+            ..ChoiceView::default()
+        };
+        let text = choice_lines_of(&props, &view);
+        assert!(text.iter().any(|l| l.contains("1. [ ] Apple")), "{text:?}");
+        assert!(text.iter().any(|l| l.contains("2. [x] Pear")), "{text:?}");
+    }
+
+    #[test]
+    fn choice_answered_renders_only_the_arrow_line() {
+        let props = json!({
+            "question": "Pick some",
+            "multi": true,
+            "options": [{ "id": "a", "label": "Apple" }, { "id": "b", "label": "Pear" }]
+        });
+        let view = ChoiceView {
+            answer: Some(ChoiceAnswer {
+                option_ids: vec!["b".into(), "a".into()],
+                other: Some("figs".into()),
+            }),
+            ..ChoiceView::default()
+        };
+        let lines = component_lines("choice", &props, 60, None, &view);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].to_string(), "  → Apple, Pear, figs");
+    }
+
+    #[test]
+    fn choice_mount_resets_focus_and_selection() {
+        let mut chat = ChatComponent::default();
+        chat.choice_focus.insert("c1".into(), 2);
+        chat.choice_selected.insert("c1".into(), vec!["a".into()]);
+        chat.update(&choice_render("c1"));
+        assert!(!chat.choice_focus.contains_key("c1"));
+        assert!(!chat.choice_selected.contains_key("c1"));
+        let view = choice_view_of(
+            &chat.choice_focus,
+            &chat.choice_selected,
+            &chat.choice_answers,
+            "c1",
+            "choice",
+        );
+        assert_eq!(view.focus, 0);
+        assert!(view.selected.is_empty());
+        assert!(view.answer.is_none());
+        // Non-choice kinds never carry choice state.
+        let other = choice_view_of(
+            &chat.choice_focus,
+            &chat.choice_selected,
+            &chat.choice_answers,
+            "c1",
+            "confirm",
+        );
+        assert_eq!(other.focus, 0);
     }
 
     #[test]
