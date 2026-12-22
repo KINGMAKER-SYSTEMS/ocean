@@ -828,6 +828,7 @@ fn app_router(
         .route("/v1/observatory/snapshot", get(observatory::snapshot))
         .route("/v1/observatory/events", get(observatory::events))
         .route("/v1/observatory/replay", get(observatory::replay))
+        .route("/v1/extensions", get(extension_registry::list))
         .route(
             "/v1/extensions/{id}/inspect",
             get(extension_registry::inspect),
@@ -835,6 +836,10 @@ fn app_router(
         .route(
             "/v1/extensions/{id}/doctor",
             get(extension_registry::doctor),
+        )
+        .route(
+            "/v1/extensions/{id}/status",
+            get(extension_registry::status),
         )
         // OCEAN-262: the Slack canvas bridge (`ocean-agents`) POSTs a fulfilled
         // awareness result here after round-tripping a `read`/`list`/`create` to
@@ -1254,8 +1259,8 @@ async fn main() -> anyhow::Result<()> {
         registered_extension_projects,
     )
     .await;
-    // Cache inspection is truthful and non-probing; A2b adds no public status
-    // route or registry mutation surface.
+    // Cache inspection is truthful and non-probing. The extension read routes
+    // serve this same cache; no route changes the registry.
     let extension_status_cache = extension_supervisor.status_cache();
     let _ = extension_status_cache.snapshot();
 
@@ -1963,8 +1968,10 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/observatory/snapshot",
         "GET /v1/observatory/events",
         "GET /v1/observatory/replay",
+        "GET /v1/extensions",
         "GET /v1/extensions/{id}/inspect",
         "GET /v1/extensions/{id}/doctor",
+        "GET /v1/extensions/{id}/status",
         "POST /v1/agent/canvas/fulfill",
         "GET /v1/agent/canvas/fulfill",
         "GET /v1/agent/project-commands",
@@ -2141,8 +2148,10 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/observatory/snapshot",
             "GET /v1/observatory/events",
             "GET /v1/observatory/replay",
+            "GET /v1/extensions",
             "GET /v1/extensions/{id}/inspect",
             "GET /v1/extensions/{id}/doctor",
+            "GET /v1/extensions/{id}/status",
             "POST /v1/agent/canvas/fulfill",
             "GET /v1/agent/canvas/fulfill",
             "GET /v1/agent/project-commands",
@@ -34028,12 +34037,13 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 162 = 158 (through local background Ollama preloading, #1026) plus
-        // the three browser-box watch and take-over routes and
-        // POST /v1/voice/realtime/session (#1760).
+        // 164 = 158 (through local background Ollama preloading, #1026) plus
+        // the three browser-box watch and take-over routes,
+        // POST /v1/voice/realtime/session (#1760) and the extension list and
+        // status reads.
         assert_eq!(
             banner.len(),
-            162,
+            164,
             "route baseline changed; review the manifest"
         );
 

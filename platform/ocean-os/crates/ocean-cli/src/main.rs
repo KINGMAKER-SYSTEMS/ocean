@@ -5,9 +5,11 @@ use ocean_core::{
     PromptRequest, PromptResponse, SessionId, SessionResponse,
 };
 use std::io::{IsTerminal, Write};
-use std::path::PathBuf;
 
+mod extension;
 mod extension_author;
+
+use extension::ExtensionCmd;
 
 /// How the CLI answers a daemon `PermissionRequest` when it is NOT attached to
 /// an interactive terminal (piped / CI). In a TTY the operator is prompted
@@ -101,36 +103,6 @@ enum AgentsCmd {
         /// entire agents root. The folder name becomes the agent name.
         #[arg(value_name = "PATH")]
         path: Option<std::path::PathBuf>,
-    },
-}
-
-/// Local subprocess plugin authoring and read-only daemon diagnostics.
-#[derive(Debug, Subcommand)]
-enum ExtensionCmd {
-    /// Scaffold a stdio tool plugin in a new directory without running a build.
-    Init {
-        /// Plugin name (lowercase letters, digits and hyphens, starting with a letter).
-        name: String,
-        /// New project directory (defaults to NAME).
-        path: Option<PathBuf>,
-    },
-    /// Check a local plugin.toml and its entry without running project code.
-    Validate {
-        /// Plugin directory containing plugin.toml.
-        #[arg(default_value = ".")]
-        path: PathBuf,
-    },
-    /// Inspect installed/trusted/enabled state without executing package code.
-    Inspect {
-        id: String,
-        #[arg(long)]
-        project_id: Option<uuid::Uuid>,
-    },
-    /// Run static state, digest, manifest, trust, and enablement diagnostics.
-    Doctor {
-        id: String,
-        #[arg(long)]
-        project_id: Option<uuid::Uuid>,
     },
 }
 
@@ -326,31 +298,6 @@ fn usage_footer(res: &PromptResponse) -> String {
 fn check_response(res: &PromptResponse) -> anyhow::Result<()> {
     anyhow::ensure!(res.ok, "daemon reported error: {}", res.stderr.trim());
     Ok(())
-}
-
-fn check_extension_response(
-    status: reqwest::StatusCode,
-    body: &serde_json::Value,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        status.is_success(),
-        "extension request failed with {status}"
-    );
-    anyhow::ensure!(
-        body.get("ok").and_then(serde_json::Value::as_bool) == Some(true),
-        "extension diagnostics reported a failure"
-    );
-    Ok(())
-}
-
-async fn print_extension_response(client: &reqwest::Client, url: String) -> anyhow::Result<()> {
-    let response = client.get(url).send().await?;
-    let status = response.status();
-    let text = response.text().await.context("read extension response")?;
-    let body: serde_json::Value =
-        serde_json::from_str(&text).context("decode extension response")?;
-    println!("{}", serde_json::to_string_pretty(&body)?);
-    check_extension_response(status, &body)
 }
 
 fn urlencoding(s: &str) -> String {
@@ -676,20 +623,7 @@ async fn main() -> anyhow::Result<()> {
             );
             println!("{}", serde_json::to_string_pretty(&body)?);
         }
-        Cmd::Extension { subcmd } => {
-            let (id, project_id, action) = match subcmd {
-                ExtensionCmd::Init { name, path } => return extension_author::init(&name, path),
-                ExtensionCmd::Validate { path } => return extension_author::validate(&path),
-                ExtensionCmd::Inspect { id, project_id } => (id, project_id, "inspect"),
-                ExtensionCmd::Doctor { id, project_id } => (id, project_id, "doctor"),
-            };
-            let mut url = format!("{}/v1/extensions/{}/{}", base, urlencoding(&id), action);
-            if let Some(project_id) = project_id {
-                url.push_str("?project_id=");
-                url.push_str(&project_id.to_string());
-            }
-            print_extension_response(&client, url).await?;
-        }
+        Cmd::Extension { subcmd } => extension::run(&client, base, subcmd).await?,
         Cmd::Onboard { bedrock_url, token } => {
             let bedrock_url = resolve_or_prompt(
                 bedrock_url,
@@ -1032,25 +966,6 @@ mod tests {
                 subcmd: ExtensionCmd::Doctor { id, project_id: None }
             } if id == "example.phase-one"
         ));
-    }
-
-    #[test]
-    fn extension_response_exit_semantics_fail_on_http_or_doctor_error() {
-        assert!(check_extension_response(
-            reqwest::StatusCode::OK,
-            &serde_json::json!({"ok": true})
-        )
-        .is_ok());
-        assert!(check_extension_response(
-            reqwest::StatusCode::NOT_FOUND,
-            &serde_json::json!({"ok": false, "error": "extension_not_found"})
-        )
-        .is_err());
-        assert!(check_extension_response(
-            reqwest::StatusCode::OK,
-            &serde_json::json!({"ok": false, "diagnostics": []})
-        )
-        .is_err());
     }
 
     #[test]
