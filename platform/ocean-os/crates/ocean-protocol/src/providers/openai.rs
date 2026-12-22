@@ -1608,6 +1608,40 @@ fn tickets_ahead(
 #[cfg(unix)]
 const GATE_RECOVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How often a waiting turn logs the status of its line.
+#[cfg(unix)]
+const GATE_STATUS_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether a waiting turn should log its line now: when the wait starts, then
+/// once per [`GATE_STATUS_LOG_EVERY`].
+#[cfg(unix)]
+struct GateStatusLog {
+    last: Option<std::time::Instant>,
+}
+
+#[cfg(unix)]
+impl GateStatusLog {
+    fn due(&mut self, now: std::time::Instant) -> bool {
+        let due = self
+            .last
+            .is_none_or(|last| now.saturating_duration_since(last) >= GATE_STATUS_LOG_EVERY);
+        if due {
+            self.last = Some(now);
+        }
+        due
+    }
+}
+
+/// The status line for the queue `key` in `dir`, if it can be read.
+#[cfg(unix)]
+fn gate_status_line(dir: &std::path::Path, key: u64) -> Option<String> {
+    gate_status(dir)
+        .ok()?
+        .into_iter()
+        .find(|status| status.key == key)
+        .map(|status| status.to_string())
+}
+
 /// One look at the line: the slot file this turn now holds, or `None` to wait.
 #[cfg(unix)]
 fn poll_host_slot(
@@ -1683,10 +1717,18 @@ async fn acquire_host_key(
     // letting the turn in would run it beside the slot's holder. Only an error
     // that lasts GATE_RECOVERY falls back to the per-process gate.
     let mut failing_since: Option<std::time::Instant> = None;
+    let mut status_log = GateStatusLog { last: None };
     loop {
         match poll_host_slot(dir, key, slots, &ticket.path) {
             Ok(Some(file)) => return Ok(Some(file)),
-            Ok(None) => failing_since = None,
+            Ok(None) => {
+                failing_since = None;
+                if status_log.due(std::time::Instant::now()) {
+                    if let Some(line) = gate_status_line(dir, key) {
+                        tracing::info!("{line}");
+                    }
+                }
+            }
             Err(error) => {
                 let since = *failing_since.get_or_insert_with(std::time::Instant::now);
                 if since.elapsed() >= GATE_RECOVERY {
@@ -4617,6 +4659,32 @@ mod tests {
         assert_eq!(tickets_ahead(&dir, key, &mine).unwrap(), 0);
         assert!(!stale.exists(), "an old orphan is swept");
         assert!(fresh.exists(), "a fresh pending ticket is left alone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A waiting turn logs its line when the wait starts and once a minute
+    /// after, and the line it logs is the one for its own queue.
+    #[cfg(unix)]
+    #[test]
+    fn a_wait_logs_the_gate_status_at_the_start_and_each_minute() {
+        let start = std::time::Instant::now();
+        let mut log = GateStatusLog { last: None };
+        assert!(log.due(start), "the wait starts with a line");
+        assert!(!log.due(start + std::time::Duration::from_secs(59)));
+        assert!(log.due(start + GATE_STATUS_LOG_EVERY));
+        assert!(!log.due(start + GATE_STATUS_LOG_EVERY + std::time::Duration::from_secs(1)));
+        assert!(log.due(start + GATE_STATUS_LOG_EVERY * 2));
+
+        let dir = std::env::temp_dir().join(format!("ocean-gate-line-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let key = gate_key("http://127.0.0.1:9/v1", "m");
+        assert_eq!(gate_status_line(&dir, key), None);
+        std::fs::create_dir_all(&dir).unwrap();
+        let waiting = take_ticket(&dir, key).unwrap();
+        let line = gate_status_line(&dir, key).unwrap();
+        assert!(line.starts_with(&format!("model-gate {key:016x} live 0/0, queued 1")));
+        assert_eq!(gate_status_line(&dir, key ^ 1), None);
+        drop(waiting);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1502,8 +1502,8 @@ impl AgentRuntime {
         // otherwise send (see `refreshed_global_snapshot`).
         let global_snapshot = self.refreshed_global_snapshot(&env);
         let mut turn_snapshot: RuntimeState = turn_state.unwrap_or_else(|| global_snapshot.clone());
-        let primary = &turn_snapshot.provider_config.selection.provider;
-        if *primary == ProviderId::ClaudeCode
+        let primary = &turn_snapshot.provider_config.selection;
+        if primary.provider == ProviderId::ClaudeCode
             || (!turn_snapshot.provider_config.readiness().ok
                 && ocean_providers::has_claude_fallback_matching(&env, primary, |selection| {
                     control.permits_fallback(selection)
@@ -1872,7 +1872,7 @@ impl AgentRuntime {
                 // A ready unrelated primary never waits on Claude's issuer.
                 if ocean_providers::has_claude_fallback_matching(
                     env,
-                    &attempted_provider,
+                    &state.provider_config.selection,
                     |selection| control.permits_fallback(selection),
                 ) && !self
                     .provider_quarantine
@@ -14641,10 +14641,14 @@ done
         .await
         .unwrap();
         assert!(unrelated.ok, "{}", unrelated.stderr);
-        assert!(!ocean_providers::has_claude_fallback(
-            &env,
-            &ProviderId::Ollama
-        ));
+        let local = ocean_providers::ModelSelection {
+            provider: ProviderId::Ollama,
+            model: "local".into(),
+            base_url: "http://127.0.0.1:11434".into(),
+            context_window: 8192,
+            max_output_tokens: 1024,
+        };
+        assert!(!ocean_providers::has_claude_fallback(&env, &local));
         release.send(()).unwrap();
         let (response, ()) = tokio::join!(
             runtime.prompt(prompt_req("hello", None), PromptControl::yolo(false)),
