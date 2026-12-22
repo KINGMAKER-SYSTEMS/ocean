@@ -45,6 +45,7 @@ IDLE_TIMEOUT_SECONDS = 30 * 60
 LEASE_CHECK_SECONDS = 1.0
 CHUNK = 64 * 1024
 KINDS = ("cdp", "vnc")
+PHONE_PREFIX = "/p/"
 HOP_BY_HOP = {"connection", "keep-alive", "proxy-connection"}
 
 _REASONS = {400: "Bad Request", 404: "Not Found", 408: "Request Timeout",
@@ -104,10 +105,10 @@ def parse_head(head):
     return request[0], request[1], request[2], headers
 
 
-def split_target(target):
-    """``/b/<session>/<cap>/<kind>/<rest>`` -> (session, cap, kind, ``/<rest>``); 404 for anything else."""
+def split_target(target, prefix="b"):
+    """``/<prefix>/<session>/<cap>/<kind>/<rest>`` -> (session, cap, kind, ``/<rest>``); 404 for anything else."""
     parts = target.split("/", 5)
-    if len(parts) < 5 or parts[1] != "b" or parts[4] not in KINDS:
+    if len(parts) < 5 or parts[1] != prefix or parts[4] not in KINDS:
         raise Reject(404)
     return parts[2], parts[3], parts[4], "/" + (parts[5] if len(parts) == 6 else "")
 
@@ -188,8 +189,10 @@ class GatewayHandler(socketserver.BaseRequestHandler):
         try:
             head, early = read_head(client, timeout=server.head_timeout)
             method, target, version, headers = parse_head(head)
-            session_id, cap, kind, path = split_target(target)
-            lease = server.authorize(session_id, cap, kind)
+            # /p/... is a phone: its own lease table, and only its noVNC (a phone has no CDP).
+            phone = target.startswith(PHONE_PREFIX)
+            session_id, cap, kind, path = split_target(target, "p" if phone else "b")
+            lease = server.authorize(session_id, cap, kind, phone)
             port = lease.container.cdp_port if kind == "cdp" else lease.container.vnc_port
             try:
                 upstream = socket.create_connection(("127.0.0.1", port), timeout=server.connect_timeout)
@@ -232,6 +235,7 @@ class GatewayServer(pool.CappedConnections, socketserver.ThreadingTCPServer):
                  connect_timeout=CONNECT_TIMEOUT_SECONDS, idle_timeout=IDLE_TIMEOUT_SECONDS,
                  send_timeout=SEND_TIMEOUT_SECONDS, max_connections=MAX_CONNECTIONS):
         self.service = service
+        self.phone_service = None  # set by the pool when it leases phones; serves /p/<session>/<cap>/vnc/
         self.max_connections = max_connections
         self.send_timeout = send_timeout
         self.head_timeout = head_timeout
@@ -244,9 +248,11 @@ class GatewayServer(pool.CappedConnections, socketserver.ThreadingTCPServer):
             self.address_family = socket.AF_INET6
         super().__init__(address, GatewayHandler)
 
-    def authorize(self, session_id, cap, kind):
+    def authorize(self, session_id, cap, kind, phone=False):
         """The live lease when ``cap`` is its ``kind`` capability; one 404 for every other case."""
-        lease = self.service.lease(session_id) if pool.SESSION_ID_PATTERN.fullmatch(session_id) else None
+        service = self.phone_service if phone else self.service
+        known = service is not None and not (phone and kind != "vnc") and pool.SESSION_ID_PATTERN.fullmatch(session_id)
+        lease = service.lease(session_id) if known else None
         live = lease is not None and lease.container is not None and self.lease_alive(lease)
         expected = getattr(lease, f"{kind}_cap", "") if live else ""
         matched = hmac.compare_digest(cap.encode("latin-1"), (expected or "\0" * 43).encode("latin-1"))

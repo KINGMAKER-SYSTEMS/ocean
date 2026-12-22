@@ -653,6 +653,70 @@ mod tests {
         );
     }
 
+    fn todo_items(count: usize) -> Vec<TodoItem> {
+        (0..count)
+            .map(|i| TodoItem {
+                title: None,
+                text: format!("item {i}"),
+                done: false,
+            })
+            .collect()
+    }
+
+    fn context_usage() -> ContextUsage {
+        ContextUsage {
+            used_tokens: 1_000,
+            context_window: 200_000,
+            source: "provider_reported_final_round".into(),
+            measured_at_ms: 1,
+        }
+    }
+
+    #[test]
+    fn desired_height_fresh_tray_clamps_to_min() {
+        let tray = SessionComponentTray::new();
+        assert_eq!(tray.desired_height(), MIN_PANEL_H);
+    }
+
+    #[test]
+    fn desired_height_small_todo_list_clamps_to_min() {
+        let mut tray = SessionComponentTray::new();
+        tray.todo.items = todo_items(2);
+        // 1 header + 2 items + 3 base = 6
+        assert_eq!(tray.desired_height(), 6);
+    }
+
+    #[test]
+    fn desired_height_counts_todo_rows_and_status_row() {
+        let mut tray = SessionComponentTray::new();
+        tray.todo.items = todo_items(6);
+        // 1 header + 6 items + 3 base = 10
+        assert_eq!(tray.desired_height(), 10);
+
+        tray.todo.uncertain = true;
+        // the status row adds one more
+        assert_eq!(tray.desired_height(), 11);
+    }
+
+    #[test]
+    fn desired_height_context_adds_three_rows() {
+        let mut tray = SessionComponentTray::new();
+        tray.todo.items = todo_items(6);
+        let without_context = tray.desired_height();
+        tray.context_usage = Some(context_usage());
+        assert_eq!(tray.desired_height(), without_context + 3);
+        assert_eq!(tray.desired_height(), 13);
+    }
+
+    #[test]
+    fn desired_height_many_items_clamp_to_max() {
+        let mut tray = SessionComponentTray::new();
+        tray.todo.items = todo_items(20);
+        assert_eq!(tray.desired_height(), MAX_PANEL_H);
+        tray.context_usage = Some(context_usage());
+        assert_eq!(tray.desired_height(), MAX_PANEL_H);
+    }
+
     #[test]
     fn context_helpers_dither_clamp_and_use_semantic_thresholds() {
         let empty = context_meter(0, 5);

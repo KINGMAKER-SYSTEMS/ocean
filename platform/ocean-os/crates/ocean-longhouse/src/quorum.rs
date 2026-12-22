@@ -1859,4 +1859,64 @@ mod tests {
         assert_eq!(eng.proposer_of(p1), Some(a));
         assert_eq!(eng.proposer_of(uid(99)), None);
     }
+
+    fn stance_at(signed_weight: f32, at_ms: i64) -> Stance {
+        Stance {
+            signed_weight,
+            at_ms,
+        }
+    }
+
+    #[test]
+    fn stance_effective_non_positive_ttl_returns_weight_unchanged() {
+        let endorse = stance_at(0.75, 1_000);
+        let inhibit = stance_at(-0.75, 1_000);
+        for ttl in [0, -1, -60_000] {
+            for now in [0, 1_000, 5_000, 10_000_000] {
+                assert_eq!(endorse.effective(now, ttl), 0.75);
+                assert_eq!(inhibit.effective(now, ttl), -0.75);
+            }
+        }
+    }
+
+    #[test]
+    fn stance_effective_at_mark_time_is_full_weight() {
+        let s = stance_at(0.8, 5_000);
+        assert_eq!(s.effective(5_000, 60_000), 0.8);
+    }
+
+    #[test]
+    fn stance_effective_halves_at_ttl_and_quarters_at_two_ttl() {
+        let ttl = 60_000;
+        let s = stance_at(0.8, 5_000);
+        let half = s.effective(5_000 + ttl, ttl);
+        let quarter = s.effective(5_000 + 2 * ttl, ttl);
+        assert!((half - 0.4).abs() <= f32::EPSILON, "half = {half}");
+        assert!((quarter - 0.2).abs() <= f32::EPSILON, "quarter = {quarter}");
+    }
+
+    #[test]
+    fn stance_effective_future_at_ms_clamps_to_full_weight() {
+        // Clock skew: the mark is stamped after `now`; decay must not amplify.
+        let s = stance_at(0.8, 10_000);
+        assert_eq!(s.effective(9_999, 60_000), 0.8);
+        assert_eq!(s.effective(0, 60_000), 0.8);
+        assert_eq!(s.effective(i64::MIN / 2, 60_000), 0.8);
+    }
+
+    #[test]
+    fn stance_effective_negative_weight_decays_toward_zero_keeping_sign() {
+        let ttl = 60_000;
+        let s = stance_at(-1.0, 0);
+        let half = s.effective(ttl, ttl);
+        let quarter = s.effective(2 * ttl, ttl);
+        let late = s.effective(40 * ttl, ttl);
+        assert!((half + 0.5).abs() <= f32::EPSILON, "half = {half}");
+        assert!(
+            (quarter + 0.25).abs() <= f32::EPSILON,
+            "quarter = {quarter}"
+        );
+        assert!(late < 0.0 && late > quarter, "late = {late}");
+        assert!(late.abs() < 1e-6, "late = {late}");
+    }
 }

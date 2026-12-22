@@ -277,4 +277,48 @@ mod tests {
         assert_eq!(got.member_id.as_deref(), Some("jake"));
         assert_eq!(got.display_name.as_deref(), Some("Jake B"));
     }
+
+    fn parse_file(tmp: &tempfile::TempDir) -> Option<Identity> {
+        parse_member_toml(&tmp.path().join(MEMBER_FILE))
+    }
+
+    #[test]
+    fn parse_member_toml_missing_file_is_none() {
+        let tmp = dir_with(None);
+        assert!(parse_file(&tmp).is_none());
+    }
+
+    #[test]
+    fn parse_member_toml_reads_valid_file_directly() {
+        let tmp = dir_with(Some("member_id = \"smaths\"\ndisplay_name = \"John\"\n"));
+        let got = parse_file(&tmp).expect("valid member.toml should parse");
+        assert_eq!(got.member_id.as_deref(), Some("smaths"));
+        assert_eq!(got.display_name.as_deref(), Some("John"));
+        assert_eq!(got.source, IdentitySource::MemberToml);
+    }
+
+    #[test]
+    fn parse_member_toml_rejects_invalid_member_id() {
+        let tmp = dir_with(Some("member_id = \"not a member id\"\n"));
+        assert!(parse_file(&tmp).is_none());
+    }
+
+    #[test]
+    fn parse_member_toml_rejects_unknown_field() {
+        let tmp = dir_with(Some("member_id = \"smaths\"\nrole = \"admin\"\n"));
+        assert!(parse_file(&tmp).is_none());
+    }
+
+    #[test]
+    fn parse_member_toml_drops_overlong_display_name_but_keeps_identity() {
+        let body = format!(
+            "member_id = \"smaths\"\ndisplay_name = \"{}\"\n",
+            "a".repeat(81)
+        );
+        let tmp = dir_with(Some(&body));
+        let got = parse_file(&tmp).expect("member_id alone should still identify");
+        assert_eq!(got.member_id.as_deref(), Some("smaths"));
+        assert_eq!(got.display_name, None);
+        assert_eq!(got.source, IdentitySource::MemberToml);
+    }
 }

@@ -107,7 +107,8 @@ transcripts by session id.
   `cargo test --locked -p ocean-agent --lib durable_turn_boot_recovery`.
 - Persist the latest terminal turn outcome under the same session operation
   lease. Use `last_turn_status: "max_turns"` when the runtime exhausts its round
-  budget. Store the failure classification (including the terminal HTTP status,
+  budget, and `"repeat"` when it ends a turn that kept repeating the same step
+  (handled the same way). Store the failure classification (including the terminal HTTP status,
   even when wrapped by exhausted provider retries) without retaining raw provider
   error text. Verify with
   `cargo test --locked -p ocean-agent --lib turn_limit_reports_the_outcome_and_persists_the_reply`.
@@ -245,6 +246,18 @@ transcripts by session id.
   `NotFound` means absence; following directory symlinks and loose legacy files
   remain supported. Duplicate discovery after a successful atomic save is
   best-effort: warn on failure without failing the completed save.
+- The session goal (`session/goal.rs`) reaches the model only as a framed block
+  after the surface flag in each new user message. Keep it out of the system
+  prompt and tool list, and never rewrite an accepted message: a goal change
+  must not cost the provider's cached prefix. The text stays one quoted JSON
+  string with Unicode line breaks and direction marks escaped, the size limit
+  applies to that string, and `strip_goal_block` hides the block from people.
+  The turn after a goal ends retracts it once; the newest stored block decides
+  whether that is owed, because an older daemon drops the saved flag. A stored
+  goal this daemon cannot read is ignored, never a failed load. `room_session`
+  latches on load once a Room has used the session: it drops the goal, refuses
+  new ones, and no later turn clears it. Verify
+  `cargo test --locked -p ocean-agent --lib goal`.
 - Session model-pin provenance uses the existing monotonic `config_revision`:
   a positive revision proves an explicit config mutation, while revision zero
   (new inherited or legacy) retains the former model-difference fallback. The
@@ -388,7 +401,8 @@ transcripts by session id.
   Leptos component contract; do not add parallel desktop prompt families.
 - Persisted history search reads only display-projected user/assistant transcript text; it must never inspect tool payloads/raw provider messages or invoke providers/embeddings. Preflight cumulative raw session-file size against the 64 MiB request budget, then enforce the same cumulative bound while reading so concurrent replacement/growth cannot bypass it.
 - `PromptControl::without_tools()` is the fail-closed no-capabilities boundary.
-  Legacy `with_tool_allowlist` remains fail-open for empty/unmatched lists.
+  Legacy `with_tool_allowlist` ignores an empty list and never widens; an
+  unknown name in either allowlist refuses the turn.
   `with_strict_tool_allowlist` instead captures an exact-name ceiling applied
   after ambient, extra and admitted Room tools; empty/zero-match fails before
   inference with a fixed error ineligible for provider fallback. The ceiling

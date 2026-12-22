@@ -673,6 +673,187 @@ impl Drop for ProcessGroup {
     }
 }
 
+const NATIVE_INSTRUCTION: &str =
+    "Continue this Ocean conversation. Use your native tools as needed.";
+/// `agy` replaces the tail of a stream-json user message with
+/// `<truncated N bytes>` once it passes about 200,000 characters, which on a
+/// long chat silently removes the newest turn at the end of the conversation.
+/// Stay well under it. Counted in UTF-8 bytes, which never undercounts characters.
+const ANTIGRAVITY_PROMPT_LIMIT: usize = 150_000;
+/// An older tool result above this size is cut down to its head before any message is dropped.
+const ANTIGRAVITY_LARGE_TOOL_RESULT: usize = 8_000;
+/// Leading characters kept from a shortened tool result.
+const ANTIGRAVITY_TOOL_RESULT_HEAD: usize = 2_000;
+const ANTIGRAVITY_TOOL_RESULT_NOTE: &str =
+    "\n[Ocean: tool result shortened to fit the Antigravity prompt limit]";
+
+fn tool_call_ids(message: &Message) -> Vec<&str> {
+    match message {
+        Message::Assistant(assistant) => assistant
+            .content
+            .iter()
+            .filter_map(|content| match content {
+                Content::ToolCall { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn tool_result_id(message: &Message) -> Option<&str> {
+    match message {
+        Message::ToolResult(result) => Some(result.tool_call_id.as_str()),
+        _ => None,
+    }
+}
+
+/// A large old tool result reduced to the head of its text, cut on a character boundary.
+fn shortened_tool_result(message: &Message) -> Option<Message> {
+    let Message::ToolResult(result) = message else {
+        return None;
+    };
+    if serde_json::to_string(message).ok()?.len() <= ANTIGRAVITY_LARGE_TOOL_RESULT {
+        return None;
+    }
+    let mut head: String = result
+        .content
+        .iter()
+        .filter_map(Content::as_text)
+        .flat_map(str::chars)
+        .take(ANTIGRAVITY_TOOL_RESULT_HEAD)
+        .collect();
+    head.push_str(ANTIGRAVITY_TOOL_RESULT_NOTE);
+    Some(Message::ToolResult(ToolResultMessage {
+        content: vec![Content::text(head)],
+        ..result.clone()
+    }))
+}
+
+/// Marks the spot in the conversation where older history was removed.
+fn removed_note(messages: usize) -> Value {
+    let text = if messages == 1 {
+        "Ocean removed 1 older message".to_owned()
+    } else {
+        format!("Ocean removed {messages} older messages")
+    };
+    // A user-role note: `agy` accepts only user and assistant turns.
+    serde_json::json!({
+        "role": "user",
+        "content": [{"type": "text", "text": format!("{text} to fit the Antigravity prompt limit")}]
+    })
+}
+
+/// Native CLI providers have no user notice path, so prompt trimming is logged.
+fn antigravity_trimmed(shortened: usize, removed: usize) {
+    tracing::warn!(
+        provider = "antigravity",
+        shortened,
+        removed,
+        "antigravity prompt trimmed to stay under the size limit"
+    );
+}
+
+/// The one JSON text `agy` receives as its user message, kept under
+/// [`ANTIGRAVITY_PROMPT_LIMIT`]. The system prompt, the instruction and
+/// everything from the newest user message on are never cut: older large tool
+/// results are shortened first, then the oldest messages are dropped, each
+/// together with the results of its tool calls, and a note marks the spot.
+/// A prompt that still does not fit is an error, never a cut prompt.
+fn antigravity_prompt(system: Option<&str>, messages: &[Message]) -> Result<String> {
+    let size = |message: &Message| serde_json::to_string(message).map(|json| json.len());
+    let keep_from = messages
+        .iter()
+        .rposition(|message| matches!(message, Message::User { .. }))
+        .unwrap_or(messages.len());
+    let mut old: Vec<(Message, usize)> = Vec::with_capacity(keep_from);
+    for message in &messages[..keep_from] {
+        old.push((message.clone(), size(message)?));
+    }
+    let mut tail_bytes = 0;
+    for message in &messages[keep_from..] {
+        tail_bytes += size(message)?;
+    }
+    let tail_count = messages.len() - keep_from;
+    // The frame already holds `"conversation":[]`; each message adds its size and a comma.
+    let frame = serde_json::to_string(&serde_json::json!({
+        "system": system, "conversation": [], "instruction": NATIVE_INSTRUCTION
+    }))?
+    .len();
+    let total = |old: &[(Message, usize)], note: Option<&Value>| {
+        let bytes = tail_bytes
+            + note.map_or(0, |note| note.to_string().len())
+            + old.iter().map(|(_, bytes)| *bytes).sum::<usize>();
+        let count = tail_count + old.len() + usize::from(note.is_some());
+        frame + bytes + count.saturating_sub(1)
+    };
+    let render = |old: &[(Message, usize)], note: Option<(usize, Value)>| -> Result<String> {
+        let at = note.as_ref().map_or(0, |(at, _)| *at);
+        let mut conversation: Vec<Value> = old[..at]
+            .iter()
+            .map(|(message, _)| serde_json::to_value(message).map_err(Error::from))
+            .collect::<Result<Vec<_>>>()?;
+        if let Some((_, note)) = note {
+            conversation.push(note);
+        }
+        conversation.extend(
+            old[at..]
+                .iter()
+                .map(|(message, _)| serde_json::to_value(message).map_err(Error::from))
+                .collect::<Result<Vec<_>>>()?,
+        );
+        conversation.extend(
+            messages[keep_from..]
+                .iter()
+                .map(|message| serde_json::to_value(message).map_err(Error::from))
+                .collect::<Result<Vec<_>>>()?,
+        );
+        Ok(serde_json::to_string(&serde_json::json!({
+            "system": system, "conversation": conversation, "instruction": NATIVE_INSTRUCTION
+        }))?)
+    };
+    if total(&old, None) <= ANTIGRAVITY_PROMPT_LIMIT {
+        return render(&old, None);
+    }
+    let mut shortened = 0;
+    for index in 0..old.len() {
+        let Some(short) = shortened_tool_result(&old[index].0) else {
+            continue;
+        };
+        old[index] = (short, 0);
+        old[index].1 = size(&old[index].0)?;
+        shortened += 1;
+        if total(&old, None) <= ANTIGRAVITY_PROMPT_LIMIT {
+            antigravity_trimmed(shortened, 0);
+            return render(&old, None);
+        }
+    }
+    let mut removed = 0;
+    let mut note_at: Option<usize> = None;
+    while let Some(index) = old.iter().position(|(message, _)| {
+        let ids = tool_call_ids(message);
+        // A call whose result is kept with the newest message stays too.
+        !messages[keep_from..]
+            .iter()
+            .any(|kept| tool_result_id(kept).is_some_and(|id| ids.contains(&id)))
+    }) {
+        let (message, _) = old.remove(index);
+        let ids = tool_call_ids(&message);
+        let before = old.len();
+        old.retain(|(kept, _)| !tool_result_id(kept).is_some_and(|id| ids.contains(&id)));
+        removed += 1 + (before - old.len());
+        note_at = Some(note_at.map_or(index, |at| at.min(index)));
+        let note = removed_note(removed);
+        if total(&old, Some(&note)) <= ANTIGRAVITY_PROMPT_LIMIT {
+            antigravity_trimmed(shortened, removed);
+            return render(&old, Some((note_at.unwrap(), note)));
+        }
+    }
+    Err(Error::Other(format!(
+        "antigravity prompt limit exceeded: the system prompt and the newest messages do not fit in {ANTIGRAVITY_PROMPT_LIMIT} bytes; shorten the newest message"
+    )))
+}
+
 pub async fn stream(
     model: &Model,
     context: &Context,
@@ -704,11 +885,14 @@ fn stream_with_executable(
         .ok_or_else(|| Error::Other("native CLI requires an absolute turn cwd".into()))?;
     // Ocean history is authoritative. Fresh native conversations avoid borrowing
     // another chat, stale native instructions or double-replaying resumed history.
-    let prompt = serde_json::to_string(&serde_json::json!({
-        "system": context.system_prompt, "conversation": context.messages,
-        "instruction": "Continue this Ocean conversation. Use your native tools as needed."
-    }))?;
     let antigravity = model.provider == "antigravity";
+    let prompt = if antigravity {
+        antigravity_prompt(context.system_prompt.as_deref(), &context.messages)?
+    } else {
+        // Over the host's input limit the older turns are compacted into a summary
+        // so the newest request always arrives whole.
+        super::native_prompt::build(context)?
+    };
     let prompt_file = if model.provider == "grok" {
         // Grok treats *.json as ACP content blocks. Keep the prompt private and plain text.
         use std::io::Write;
@@ -868,6 +1052,105 @@ fn stream_with_executable(
 mod tests {
     use super::*;
 
+    /// Serializes the tests that write a stub CLI and run it. A fork that runs
+    /// while another test still holds its stub open for writing makes that
+    /// stub's exec fail with ETXTBSY on Linux.
+    static SPAWN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn assistant_with(content: Vec<Content>) -> Message {
+        Message::Assistant(AssistantMessage {
+            content,
+            api: "test".into(),
+            provider: "antigravity".into(),
+            model: "test-model".into(),
+            usage: Usage::default(),
+            stop_reason: StopReason::ToolUse,
+            error_message: None,
+            timestamp: 0,
+        })
+    }
+
+    fn tool_result(id: &str, text: &str) -> Message {
+        Message::ToolResult(ToolResultMessage {
+            tool_call_id: id.into(),
+            tool_name: "bash".into(),
+            content: vec![Content::text(text)],
+            is_error: false,
+            timestamp: 0,
+        })
+    }
+
+    #[test]
+    fn tool_call_ids_lists_assistant_tool_calls_in_order() {
+        let call = |id: &str| Content::ToolCall {
+            id: id.into(),
+            name: "bash".into(),
+            arguments: Value::Null,
+            thought_signature: None,
+        };
+        let message = assistant_with(vec![
+            Content::text("working"),
+            call("call-a"),
+            call("call-b"),
+        ]);
+        assert_eq!(tool_call_ids(&message), vec!["call-a", "call-b"]);
+        assert!(tool_call_ids(&Message::user_text("call-a")).is_empty());
+        assert!(tool_call_ids(&tool_result("call-a", "ok")).is_empty());
+    }
+
+    #[test]
+    fn tool_result_id_is_set_only_for_tool_results() {
+        assert_eq!(tool_result_id(&tool_result("call-a", "ok")), Some("call-a"));
+        assert_eq!(tool_result_id(&Message::user_text("call-a")), None);
+        assert_eq!(tool_result_id(&assistant_with(vec![])), None);
+    }
+
+    #[test]
+    fn shortened_tool_result_ignores_non_results_and_small_results() {
+        assert!(shortened_tool_result(&Message::user_text("x".repeat(20_000))).is_none());
+        assert!(shortened_tool_result(&tool_result("call-a", "small output")).is_none());
+    }
+
+    #[test]
+    fn shortened_tool_result_keeps_head_on_a_char_boundary_and_the_id() {
+        // Three-byte characters: 3_000 of them is 9_000 bytes, over the 8_000-byte threshold.
+        let big = "界".repeat(3_000);
+        let Some(Message::ToolResult(short)) = shortened_tool_result(&tool_result("call-a", &big))
+        else {
+            panic!("large tool result must be shortened");
+        };
+        assert_eq!(short.tool_call_id, "call-a");
+        assert_eq!(short.content.len(), 1);
+        let text = short.content[0].as_text().unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "{}{}",
+                "界".repeat(ANTIGRAVITY_TOOL_RESULT_HEAD),
+                ANTIGRAVITY_TOOL_RESULT_NOTE
+            )
+        );
+        assert!(text.starts_with("界"));
+        assert!(text.contains("[Ocean: tool result shortened"));
+    }
+
+    #[test]
+    fn removed_note_uses_singular_and_plural_wording_as_user_role() {
+        let one = removed_note(1);
+        assert_eq!(one["role"], "user");
+        let one_text = one["content"][0]["text"].as_str().unwrap();
+        assert!(one_text.contains("1 older message to fit"), "{one_text}");
+        assert!(!one_text.contains("messages"), "{one_text}");
+
+        let three = removed_note(3);
+        assert_eq!(three["role"], "user");
+        let three_text = three["content"][0]["text"].as_str().unwrap();
+        assert!(
+            three_text.contains("3 older messages to fit"),
+            "{three_text}"
+        );
+    }
+
     #[test]
     fn antigravity_effort_picks_the_matching_listed_model() {
         use crate::types::ThinkingLevel as L;
@@ -888,6 +1171,211 @@ mod tests {
             "gemini-4-neon-high"
         );
         assert_eq!(antigravity_model_for_effort("auto", Some(L::Low)), "auto");
+    }
+
+    const NEWEST: &str = "NEWEST MARKER";
+
+    fn antigravity_call(id: &str, arguments: Value) -> Message {
+        Message::Assistant(AssistantMessage {
+            content: vec![Content::ToolCall {
+                id: id.into(),
+                name: "shell".into(),
+                arguments,
+                thought_signature: None,
+            }],
+            api: "antigravity".into(),
+            provider: "antigravity".into(),
+            model: "auto".into(),
+            usage: Usage::default(),
+            stop_reason: StopReason::Stop,
+            error_message: None,
+            timestamp: 0,
+        })
+    }
+
+    fn antigravity_tool_result(id: &str, text: &str) -> Message {
+        Message::ToolResult(ToolResultMessage {
+            tool_call_id: id.into(),
+            tool_name: "shell".into(),
+            content: vec![Content::text(text)],
+            is_error: false,
+            timestamp: 0,
+        })
+    }
+
+    /// `pairs` call/result pairs, each result filled with `fill`, then `newest`.
+    fn antigravity_history(pairs: usize, fill: &str, newest: &str) -> Vec<Message> {
+        (0..pairs)
+            .flat_map(|i| {
+                let id = format!("call-{i}");
+                [
+                    antigravity_call(&id, serde_json::json!({})),
+                    antigravity_tool_result(&id, fill),
+                ]
+            })
+            .chain([Message::user_text(newest)])
+            .collect()
+    }
+
+    fn call_ids(conversation: &[Value]) -> Vec<&str> {
+        conversation
+            .iter()
+            .filter_map(|message| message["content"].as_array())
+            .flatten()
+            .filter(|content| content["type"] == "toolCall")
+            .filter_map(|content| content["id"].as_str())
+            .collect()
+    }
+
+    /// Every remaining tool result still has its call.
+    fn assert_results_keep_their_calls(conversation: &[Value]) {
+        let calls = call_ids(conversation);
+        for message in conversation {
+            if message["role"] == "toolResult" {
+                assert!(
+                    calls.contains(&message["tool_call_id"].as_str().unwrap()),
+                    "{message}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn antigravity_prompt_sends_a_short_history_unchanged() {
+        let messages = vec![
+            Message::user_text("first"),
+            antigravity_call("c1", serde_json::json!({"command": "ls"})),
+            antigravity_tool_result("c1", "output"),
+            Message::user_text(NEWEST),
+        ];
+        assert_eq!(
+            antigravity_prompt(Some("system"), &messages).unwrap(),
+            serde_json::to_string(&serde_json::json!({
+                "system": "system", "conversation": messages, "instruction": NATIVE_INSTRUCTION
+            }))
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn antigravity_prompt_trims_oversized_history_and_keeps_the_newest_message() {
+        let prompt = antigravity_prompt(
+            Some("system"),
+            &antigravity_history(100, &"x".repeat(20_000), NEWEST),
+        )
+        .unwrap();
+        assert!(
+            prompt.len() <= ANTIGRAVITY_PROMPT_LIMIT,
+            "{} bytes",
+            prompt.len()
+        );
+        let value: Value = serde_json::from_str(&prompt).unwrap();
+        assert_eq!(value["system"], "system");
+        assert_eq!(value["instruction"], NATIVE_INSTRUCTION);
+        let conversation = value["conversation"].as_array().unwrap();
+        assert_eq!(conversation.last().unwrap()["content"][0]["text"], NEWEST);
+        let notes: Vec<&str> = conversation
+            .iter()
+            .filter_map(|message| message["content"][0]["text"].as_str())
+            .filter(|text| text.starts_with("Ocean removed "))
+            .collect();
+        // 40 shortened call/result pairs (80 messages) stay ahead of the newest message.
+        assert_eq!(
+            notes,
+            ["Ocean removed 80 older messages to fit the Antigravity prompt limit"]
+        );
+        assert_eq!(conversation.len(), 122); // 40 kept pairs, the note, the newest message
+        assert_results_keep_their_calls(conversation);
+        let shortened = conversation
+            .iter()
+            .filter(|message| message["role"] == "toolResult")
+            .count();
+        assert!(shortened > 0 && shortened < 100, "{shortened} results kept");
+        for message in conversation
+            .iter()
+            .filter(|message| message["role"] == "toolResult")
+        {
+            assert!(message["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .ends_with(ANTIGRAVITY_TOOL_RESULT_NOTE));
+        }
+    }
+
+    #[test]
+    fn antigravity_prompt_never_splits_multibyte_text() {
+        let newest = "最新のメッセージ 🏆 ça va";
+        let messages = antigravity_history(40, &"日本語é".repeat(5_000), newest);
+        let prompt = antigravity_prompt(Some("システム"), &messages).unwrap();
+        assert!(
+            prompt.len() <= ANTIGRAVITY_PROMPT_LIMIT,
+            "{} bytes",
+            prompt.len()
+        );
+        let value: Value = serde_json::from_str(&prompt).unwrap();
+        assert_eq!(value["system"], "システム");
+        let conversation = value["conversation"].as_array().unwrap();
+        assert_eq!(conversation.last().unwrap()["content"][0]["text"], newest);
+        assert_results_keep_their_calls(conversation);
+        for message in conversation
+            .iter()
+            .filter(|message| message["role"] == "toolResult")
+        {
+            let text = message["content"][0]["text"].as_str().unwrap();
+            assert!(text.starts_with("日本語é"));
+            assert_eq!(
+                text.chars().count(),
+                ANTIGRAVITY_TOOL_RESULT_HEAD + ANTIGRAVITY_TOOL_RESULT_NOTE.chars().count()
+            );
+        }
+    }
+
+    #[test]
+    fn antigravity_prompt_refuses_an_oversized_newest_message() {
+        let messages = vec![
+            Message::user_text("old"),
+            Message::user_text(&"y".repeat(ANTIGRAVITY_PROMPT_LIMIT)),
+            antigravity_tool_result("c1", "result after the newest message"),
+        ];
+        let error = antigravity_prompt(Some("system"), &messages).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "antigravity prompt limit exceeded: the system prompt and the newest messages do not fit in {ANTIGRAVITY_PROMPT_LIMIT} bytes; shorten the newest message"
+            )
+        );
+    }
+
+    #[test]
+    fn antigravity_prompt_keeps_a_call_whose_result_follows_the_newest_message() {
+        let messages = vec![
+            antigravity_call("kept", serde_json::json!({})),
+            antigravity_call(
+                "dropped",
+                serde_json::json!({"command": "k".repeat(ANTIGRAVITY_PROMPT_LIMIT)}),
+            ),
+            antigravity_tool_result("dropped", "old output"),
+            Message::user_text(NEWEST),
+            antigravity_tool_result("kept", "late output"),
+        ];
+        let prompt = antigravity_prompt(None, &messages).unwrap();
+        assert!(
+            prompt.len() <= ANTIGRAVITY_PROMPT_LIMIT,
+            "{} bytes",
+            prompt.len()
+        );
+        let conversation = serde_json::from_str::<Value>(&prompt).unwrap()["conversation"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_results_keep_their_calls(&conversation);
+        assert_eq!(call_ids(&conversation), ["kept"]);
+        assert_eq!(conversation.last().unwrap()["tool_call_id"], "kept");
+        assert!(conversation
+            .iter()
+            .any(|message| message["content"][0]["text"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("Ocean removed "))));
     }
     #[test]
     fn failed_results_retain_reported_usage() {
@@ -927,6 +1415,7 @@ mod tests {
     async fn heartbeat_and_usage_are_streamed_before_failure() {
         use futures::StreamExt;
         use std::{fs, os::unix::fs::PermissionsExt};
+        let _spawn = SPAWN_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();
         let cli = cwd.join("cli");
@@ -991,6 +1480,7 @@ mod tests {
         use futures::TryStreamExt;
         use std::{fs, os::unix::fs::PermissionsExt};
 
+        let _spawn = SPAWN_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();
         let agy = cwd.join("agy");
@@ -1380,6 +1870,7 @@ exit 17
         use futures::TryStreamExt;
         use std::{fs, os::unix::fs::PermissionsExt};
 
+        let _spawn = SPAWN_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();
         let grok = cwd.join("grok");
@@ -1417,6 +1908,7 @@ exit 17
         use futures::TryStreamExt;
         use std::{fs, os::unix::fs::PermissionsExt};
 
+        let _spawn = SPAWN_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();
         let grok = cwd.join("grok");
@@ -1451,6 +1943,7 @@ exit 17
         use futures::TryStreamExt;
         use std::{fs, os::unix::fs::PermissionsExt};
 
+        let _spawn = SPAWN_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();
         let grok = cwd.join("grok");

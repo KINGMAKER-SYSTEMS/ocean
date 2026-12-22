@@ -611,8 +611,8 @@ pub(crate) fn build_block(provider: OAuthProvider, token: &ExchangedToken) -> se
 #[cfg(test)]
 mod tests {
     use super::{
-        build_authorize_url, build_block, build_chatgpt_authorize_url, check_exchange_status,
-        consts, decode_jwt_payload, extract_account_id, split_code_fragment,
+        bind_spec, build_authorize_url, build_block, build_chatgpt_authorize_url,
+        check_exchange_status, consts, decode_jwt_payload, extract_account_id, split_code_fragment,
         verify_chatgpt_id_token_with_jwks, ChatGptIdClaims, ExchangedToken, Result, CHATGPT_PLAN,
         CODEX,
     };
@@ -1245,5 +1245,61 @@ mod tests {
             err.to_string().contains("unsupported signing algorithm"),
             "expected the algorithm rejection, got: {err}"
         );
+    }
+
+    #[test]
+    fn bind_spec_claude_prefers_54545_with_fallback() {
+        let s = bind_spec(OAuthProvider::Claude);
+        assert_eq!(s.callback_path, "/callback");
+        assert_eq!(s.preferred_port, 54545);
+        assert!(s.allow_fallback);
+        assert_eq!(s.fixed_redirect_uri, None);
+        assert_eq!(s.redirect_host, "localhost");
+        assert_eq!(s.label, "claude");
+    }
+
+    #[test]
+    fn bind_spec_codex_is_fixed_1455_redirect_without_fallback() {
+        let s = bind_spec(OAuthProvider::Codex);
+        assert_eq!(s.callback_path, "/auth/callback");
+        assert_eq!(s.preferred_port, 1455);
+        assert!(!s.allow_fallback);
+        assert_eq!(
+            s.fixed_redirect_uri,
+            Some("http://localhost:1455/auth/callback")
+        );
+        assert_eq!(s.redirect_host, "localhost");
+        assert_eq!(s.label, "codex");
+    }
+
+    #[test]
+    fn bind_spec_chatgpt_plan_uses_ephemeral_port_on_loopback_ip() {
+        let s = bind_spec(OAuthProvider::ChatGptPlan);
+        assert_eq!(s.callback_path, "/auth/callback");
+        assert_eq!(s.preferred_port, 0);
+        assert!(s.allow_fallback);
+        assert_eq!(s.fixed_redirect_uri, None);
+        assert_eq!(s.redirect_host, "127.0.0.1");
+        assert_eq!(s.label, "chatgpt");
+    }
+
+    #[test]
+    fn bind_spec_fixed_redirect_disallows_fallback_and_matches_port_and_path() {
+        for provider in [
+            OAuthProvider::Claude,
+            OAuthProvider::Codex,
+            OAuthProvider::ChatGptPlan,
+        ] {
+            let s = bind_spec(provider);
+            if let Some(uri) = s.fixed_redirect_uri {
+                assert!(
+                    !s.allow_fallback,
+                    "{} fixed redirect allows fallback",
+                    s.label
+                );
+                assert!(uri.contains(&s.preferred_port.to_string()), "{uri}");
+                assert!(uri.contains(s.callback_path), "{uri}");
+            }
+        }
     }
 }

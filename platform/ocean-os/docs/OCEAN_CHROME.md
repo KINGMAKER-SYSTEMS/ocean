@@ -26,6 +26,19 @@ The extension is optional — without it, Ocean still fully drives Chrome; you
 just won't get the in-browser side panel. The daemon preloads the extension
 only if `<config>/chrome-extension` exists.
 
+## Extension ID and the one-time reload
+
+The public `key` in `manifest.json` gives every unpacked install the same ID,
+`iceinejoihmodmloohgboeheflhcdgmg`. It is the only extension
+the daemon trusts by default; list any other extension's full
+`chrome-extension://<id>` origin in `OCEAN_ALLOWED_ORIGINS`.
+
+A side panel installed before the `key` was added still has its old ID and is
+refused. Once: copy the updated `manifest.json` over the installed one (step 2's
+folder, `<config>/chrome-extension/`), then press reload for Ocean at
+`chrome://extensions`. If its ID does not change, remove it and load that folder
+unpacked again. The daemon logs one warning when it refuses an extension.
+
 ## Use
 
 Ask Ocean to do anything web ("open X, click Y, read me the result"). On the
@@ -42,9 +55,9 @@ All exposed to the agent, permission-gated except the read-only ones:
 | Tool | Permission | What it does |
 |---|---|---|
 | `browser_navigate` | ✅ prompts | Go to a URL |
-| `browser_read_page` | read-only | Structured read: title, URL, interactive elements (each with a `ref`), visible text, `visual_hint` |
-| `browser_screenshot` | read-only | PNG of the page (for visual pages / canvas / video) |
-| `browser_click` | ✅ prompts | Click by `ref` (from read_page) or `x`/`y` pixel |
+| `browser_read_page` | read-only | Structured read: title, URL, interactive elements (each with a `ref`), visible text, `visual_hint`. Shorter for small models; `truncated` says how much there was |
+| `browser_screenshot` | read-only | JPEG of the page (for visual pages / canvas / video), at most 1280 pixels wide, with the factor that turns image pixels into click coordinates |
+| `browser_click` | ✅ prompts | Click by `ref` (from read_page) or `x`/`y` pixel. A `ref` that matches no element, or several, clicks nothing |
 | `browser_type` | ✅ prompts | Type into the focused element |
 | `browser_key` | ✅ prompts | Press a key (Enter, Tab, …) |
 | `browser_scroll` | read-only | Scroll by a pixel delta |

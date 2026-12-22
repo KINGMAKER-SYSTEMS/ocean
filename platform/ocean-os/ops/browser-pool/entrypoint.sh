@@ -11,6 +11,7 @@ VNC_PORT=5900
 NOVNC_PORT=6080
 CDP_PORT=9222
 NOVNC_WEB=/usr/share/novnc
+SCREEN_DIR=/tmp/ocean-screen
 
 # Profile and VNC secrets must never reach the container's writable overlay.
 # Refuse to start unless /tmp is a tmpfs mount (run with --tmpfs /tmp).
@@ -35,7 +36,7 @@ cleanup() {
   for pid in "${PIDS[@]}"; do
     wait "${pid}" 2>/dev/null || true
   done
-  rm -rf "${RUNTIME_DIR}"
+  rm -rf "${RUNTIME_DIR}" "${SCREEN_DIR}"
 }
 # Signals only request an exit; the EXIT trap performs the single cleanup.
 on_signal() {
@@ -149,7 +150,11 @@ if [[ -n "${OCEAN_BROWSER_PROFILE:-}" ]]; then
   rm -f "${PROFILE_DIR}"/Singleton{Lock,Socket,Cookie}
 fi
 
-start Xvfb "${DISPLAY_VALUE}" -screen 0 "${SCREEN}" -nolisten tcp -ac +extension RANDR
+# -fbdir keeps the live screen as an XWD file (Xvfb_screen0) on the tmpfs. The
+# pool reads it for desktop screenshots (ops/browser-pool/desktop_actions.py),
+# so the image carries no screenshot tool. The path is fixed: the pool names it.
+mkdir -p -m 0700 "${SCREEN_DIR}"
+start Xvfb "${DISPLAY_VALUE}" -screen 0 "${SCREEN}" -nolisten tcp -ac +extension RANDR -fbdir "${SCREEN_DIR}"
 wait_for_socket "/tmp/.X11-unix/X${DISPLAY_VALUE#:}"
 
 DISPLAY="${DISPLAY_VALUE}" start openbox --sm-disable

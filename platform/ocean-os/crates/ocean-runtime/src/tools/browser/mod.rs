@@ -21,6 +21,8 @@
 //!   - `browser_captured_requests` (reads the netcap snapshot)
 //!   - `browser_downloads` (reads the download-tracking snapshot)
 
+#[cfg(any(test, feature = "legacy-chromium"))]
+mod delta;
 pub mod downloads;
 pub mod input;
 pub mod inspect;
@@ -31,8 +33,8 @@ pub mod remote;
 pub mod tabs;
 
 pub use remote::{
-    BrowserBox, BrowserLease, PoolClock, PoolTokenSource, RemoteBrowserConfig, RemoteBrowserPool,
-    Takeover, TakeoverRefused, DEFAULT_TAKEOVER_TTL,
+    BoxKind, BrowserBox, BrowserLease, DeviceReply, PoolClock, PoolTokenSource,
+    RemoteBrowserConfig, RemoteBrowserPool, Takeover, TakeoverRefused, DEFAULT_TAKEOVER_TTL,
 };
 
 /// What every browser tool answers while the operator has taken the session's
@@ -513,7 +515,11 @@ impl<H: PoolHandle> BrowserPool<H> {
         };
         for session_id in remote.session_ids() {
             if !self.slots().contains_key(&session_id) {
-                remote.release(&session_id).await;
+                // A box the desktop tools are using has no browser attached
+                // and is theirs to give back (`maintain_devices`).
+                if !remote.desktop_in_use(&session_id) {
+                    remote.release(&session_id).await;
+                }
                 continue;
             }
             if !remote.expires_within(&session_id, RENEW_WITHIN) {
@@ -606,10 +612,11 @@ impl<H: PoolHandle> BrowserPool<H> {
                             || slot.turn_ended().is_some_and(|ended| {
                                 now.saturating_duration_since(ended) >= self.after_turn
                             }))
-                        && !self
-                            .remote
-                            .as_ref()
-                            .is_some_and(|remote| remote.operator_control(id))
+                        // Not while the operator holds the box or the desktop
+                        // tools are still using it: closing would release it.
+                        && !self.remote.as_ref().is_some_and(|remote| {
+                            remote.operator_control(id) || remote.desktop_in_use(id)
+                        })
                 })
                 .map(|(id, _)| id.clone())
                 .collect();
@@ -771,6 +778,8 @@ async fn launch_local(cfg: &BrowserProviderConfig) -> Result<BrowserHandle, Stri
 #[derive(Clone)]
 pub struct BrowserToolCtx {
     pub lazy: LazyBrowser,
+    /// The model's context window in tokens; sizes page reads.
+    pub context_window: Option<u32>,
 }
 
 /// Stub context for builds without a browser engine: the tools keep their
@@ -927,6 +936,14 @@ impl BrowserProvider {
     /// A turn of `session_id` started (see [`Self::turn_finished`]).
     pub fn turn_started(&self, session_id: &str) {
         self.inner.pool.turn_started(session_id);
+        if let Some(remote) = &self.inner.pool.remote {
+            remote.device_turn_started(session_id);
+        }
+    }
+
+    /// Whether a browser is attached to `session_id`'s leased computer.
+    pub fn session_has_browser(&self, session_id: &str) -> bool {
+        self.inner.pool.slots().contains_key(session_id)
     }
 
     /// A turn of `session_id` finished, failed or was cancelled. Ocean has no
@@ -935,6 +952,9 @@ impl BrowserProvider {
     /// closed and its lease given back by the next upkeep pass.
     pub fn turn_finished(&self, session_id: &str) {
         self.inner.pool.turn_finished(session_id);
+        if let Some(remote) = &self.inner.pool.remote {
+            remote.device_turn_finished(session_id);
+        }
     }
 
     /// True when every session shares one local browser.
@@ -1003,11 +1023,26 @@ impl BrowserProvider {
             .take_over(session_id, refresh_only)
     }
 
-    /// No browser engine: nothing to release after a turn.
-    pub fn turn_started(&self, _session_id: &str) {}
+    /// A turn of `session_id` started. No browser engine here; the device
+    /// tools' boxes (desktop and phone) still follow the turn.
+    pub fn turn_started(&self, session_id: &str) {
+        if let Some(remote) = &self.remote {
+            remote.device_turn_started(session_id);
+        }
+    }
 
-    /// No browser engine: nothing to release after a turn.
-    pub fn turn_finished(&self, _session_id: &str) {}
+    /// A turn of `session_id` ended: its device boxes are given back unless
+    /// another turn starts within `release_after_turn_secs`.
+    pub fn turn_finished(&self, session_id: &str) {
+        if let Some(remote) = &self.remote {
+            remote.device_turn_finished(session_id);
+        }
+    }
+
+    /// This build attaches no browser to a leased computer.
+    pub fn session_has_browser(&self, _session_id: &str) -> bool {
+        false
+    }
 
     /// This build drives no local browser, shared or otherwise.
     pub fn is_shared(&self) -> bool {
@@ -1056,6 +1091,7 @@ impl CapabilityProvider for BrowserProvider {
                 inner: self.inner.clone(),
                 session_id,
             },
+            context_window: ctx.context_window,
         })
     }
 
@@ -1077,6 +1113,10 @@ impl CapabilityProvider for BrowserProvider {
 
     async fn health(&self) -> ProviderHealth {
         ProviderHealth::Unavailable
+    }
+
+    fn omit_when_unavailable(&self) -> bool {
+        true
     }
 }
 
@@ -2201,7 +2241,7 @@ mod remote_pool_tests {
         h.pool.take_over("a", false).unwrap();
         drop(held);
 
-        let blocked = caller.await.unwrap().err().expect("must not act");
+        let blocked = caller.await.unwrap().expect_err("must not act");
         assert_eq!(blocked, BROWSER_OPERATOR_CONTROL);
     }
 
@@ -2281,6 +2321,41 @@ mod remote_pool_tests {
         h.pool.maintain().await;
         assert_eq!(pool.calls(), ["POST /sessions", "DELETE /sessions/orphan"]);
         assert!(h.remote().boxes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_box_the_desktop_tools_are_using_is_not_taken_from_them() {
+        let pool = MockPool::healthy().await;
+        let mut h = Harness::new(pool.config());
+        h.pool.idle = Duration::from_millis(20);
+        let desktop = |session: &'static str| {
+            let remote = h.remote();
+            async move {
+                remote
+                    .device_action(BoxKind::Desktop, session, "screen_size", &json!({}), false)
+                    .await
+                    .unwrap();
+            }
+        };
+        // "desk" has no browser attached at all; "both" has an idle browser.
+        desktop("desk").await;
+        h.get("both").await.unwrap();
+        desktop("both").await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        h.pool.maintain().await;
+        assert_eq!(h.remote().boxes().len(), 2, "both leases are kept");
+        assert_eq!(h.closes.load(Ordering::SeqCst), 0, "the browser is kept");
+        assert!(!pool.calls().iter().any(|call| call.starts_with("DELETE")));
+
+        // Once the desktop tools have gone idle the boxes are given back:
+        // the bare one by device upkeep, the other by the browser's own reap.
+        let has_browser = |session: &str| h.pool.slots().contains_key(session);
+        h.remote()
+            .maintain_devices(Duration::ZERO, Duration::MAX, has_browser)
+            .await;
+        h.pool.maintain().await;
+        assert!(h.remote().boxes().is_empty());
+        assert_eq!(h.closes.load(Ordering::SeqCst), 1);
     }
 }
 

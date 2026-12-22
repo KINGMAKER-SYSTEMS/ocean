@@ -1553,6 +1553,51 @@ mod tests {
     }
 
     #[test]
+    fn split_complete_holds_an_unfinished_line_until_its_end_arrives() {
+        let mut lines = CompleteLines::<()>::new(());
+        let mut ready = Vec::new();
+        assert!(!lines.split_complete(b"da", &mut ready));
+        assert!(ready.is_empty());
+        assert_eq!(lines.partial, b"da");
+        assert!(lines.split_complete(b"ta\n", &mut ready));
+        assert_eq!(ready, b"data\n");
+        assert!(lines.partial.is_empty());
+    }
+
+    #[test]
+    fn split_complete_counts_a_crlf_split_across_chunks_once() {
+        let mut lines = CompleteLines::<()>::new(());
+        let mut ready = Vec::new();
+        assert!(!lines.split_complete(b"a\r", &mut ready));
+        assert!(ready.is_empty());
+        assert!(lines.pending_cr);
+        assert!(lines.split_complete(b"\nb", &mut ready));
+        assert_eq!(ready, b"a\r\n");
+        assert_eq!(lines.partial, b"b");
+        assert!(!lines.pending_cr);
+    }
+
+    #[test]
+    fn split_complete_treats_a_lone_cr_at_a_chunk_boundary_as_a_line_end() {
+        let mut lines = CompleteLines::<()>::new(());
+        let mut ready = Vec::new();
+        assert!(!lines.split_complete(b"a\r", &mut ready));
+        assert!(lines.split_complete(b"b\n", &mut ready));
+        assert_eq!(ready, b"a\rb\n");
+        assert!(lines.partial.is_empty());
+        assert!(!lines.pending_cr);
+    }
+
+    #[test]
+    fn split_complete_releases_every_line_in_a_chunk_and_keeps_the_tail() {
+        let mut lines = CompleteLines::<()>::new(());
+        let mut ready = Vec::new();
+        assert!(lines.split_complete(b"one\ntwo\r\nthree\rtail", &mut ready));
+        assert_eq!(ready, b"one\ntwo\r\nthree\r");
+        assert_eq!(lines.partial, b"tail");
+    }
+
+    #[test]
     fn check_response_size_accepts_the_cap_and_rejects_one_byte_more() {
         assert!(check_response_size(MAX_MESSAGE_BYTES).is_ok());
         assert!(check_response_size(MAX_MESSAGE_BYTES + 1).is_err());

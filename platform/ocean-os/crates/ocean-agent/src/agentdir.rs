@@ -42,11 +42,12 @@ pub struct AgentConfig {
     /// reads it to decide when to delegate (mirrors eve's subagent rule).
     #[serde(default)]
     pub description: Option<String>,
-    /// Tool allowlist by name. Empty = inherit/allow all (no narrowing). These
+    /// Tool allowlist by name. Absent = inherit/allow all (no narrowing); an
+    /// explicit empty list with no `tools/` files means no tools at all. These
     /// names match already-compiled built-in tools (`ocean_runtime` tool
     /// `name()`s like `web_fetch`, `bash`, `edit`) — tier-0 binding, no rebuild.
     #[serde(default)]
-    pub tools: Vec<String>,
+    pub tools: Option<Vec<String>>,
     /// Forward-declared capability provider refs the daemon binds this agent to
     /// when it classifies the folder. Each entry names a [`CapabilityProvider`]
     /// source by scheme:
@@ -228,7 +229,7 @@ pub struct AgentDef {
     /// `skills/*.md`, sorted by name for stable ordering.
     pub skills: Vec<Skill>,
     /// Tool allowlist entry names discovered under `tools/` (filename stems),
-    /// merged with any `config.tools`. Empty = no narrowing.
+    /// merged with any `config.tools` by [`AgentDef::effective_tools`].
     pub tools: Vec<String>,
     /// Names of child agents under `subagents/`, resolvable with [`resolve`]
     /// against `<root>/subagents`.
@@ -246,15 +247,20 @@ impl AgentDef {
     }
 
     /// Effective tool allowlist: `agent.toml` `tools` plus `tools/` filenames,
-    /// de-duplicated, order-stable. Empty means "do not narrow".
-    pub fn effective_tools(&self) -> Vec<String> {
-        let mut out = self.config.tools.clone();
+    /// de-duplicated, order-stable. `None` (no `tools` key and no `tools/`
+    /// files) means "do not narrow"; `Some(empty)` (`tools = []` and no
+    /// `tools/` files) means no tools at all.
+    pub fn effective_tools(&self) -> Option<Vec<String>> {
+        if self.config.tools.is_none() && self.tools.is_empty() {
+            return None;
+        }
+        let mut out = self.config.tools.clone().unwrap_or_default();
         for t in &self.tools {
             if !out.contains(t) {
                 out.push(t.clone());
             }
         }
-        out
+        Some(out)
     }
 }
 
@@ -631,7 +637,7 @@ pub fn validate(def: &AgentDef) -> Vec<Diagnostic> {
     // narrow the agent unexpectedly. Warn rather than error — future sideloaded
     // tools via subprocess:/wasm: may legitimately extend the set.
     let builtins = builtin_tool_names();
-    for tool in def.effective_tools() {
+    for tool in def.effective_tools().unwrap_or_default() {
         if !builtins.contains(tool.as_str()) {
             let mut names: Vec<_> = builtins.iter().copied().collect();
             names.sort_unstable();
@@ -639,7 +645,7 @@ pub fn validate(def: &AgentDef) -> Vec<Diagnostic> {
                 def.root.join("agent.toml"),
                 format!(
                     "tool {:?} is not a known builtin; known builtins: {}. \
-                     If this is a sideloaded tool (subprocess:/wasm:) it may be intentional.",
+                     The turn is refused if the tool is not available (e.g. from a plugin or MCP server).",
                     tool,
                     names.join(", ")
                 ),
@@ -778,6 +784,34 @@ mod tests {
         assert!(!ModelFallback::Disabled(NoModelFallback::None).allows(&chosen));
     }
 
+    #[test]
+    fn fallback_patterns_keep_exact_entries_in_order() {
+        let kept = deserialize_fallback_patterns(serde_json::json!(["gpt-5", "openai/gpt-5"]));
+        assert_eq!(kept.unwrap(), vec!["gpt-5", "openai/gpt-5"]);
+        let empty = deserialize_fallback_patterns(serde_json::json!([]));
+        assert_eq!(empty.unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn fallback_patterns_reject_malformed_entries() {
+        for bad in ["", "gpt 5", "gpt\t5", "a\u{7}b", "/gpt-5", "openai/"] {
+            let err =
+                deserialize_fallback_patterns(serde_json::json!(["gpt-5", bad])).expect_err(bad);
+            assert!(
+                err.to_string()
+                    .contains("expected an exact fallback model or provider/model"),
+                "{bad:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_patterns_reject_non_array_values() {
+        assert!(deserialize_fallback_patterns(serde_json::json!("gpt-5")).is_err());
+        assert!(deserialize_fallback_patterns(serde_json::json!(true)).is_err());
+        assert!(deserialize_fallback_patterns(serde_json::json!({"gpt-5": 1})).is_err());
+    }
+
     /// Build a throwaway agents tree under a unique temp dir. Returns the root.
     /// `tag` makes the path unique per test so parallel tests don't wipe each
     /// other's tree (pid alone collides — all tests share one process).
@@ -841,7 +875,7 @@ mod tests {
         let skill_names: Vec<_> = def.skills.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(skill_names, vec!["cite", "summarize"]);
         // tools merge: agent.toml web_search + tools/ fetch
-        assert_eq!(def.effective_tools(), vec!["web_search", "fetch"]);
+        assert_eq!(def.effective_tools().unwrap(), vec!["web_search", "fetch"]);
         // nested subagent discovered
         assert_eq!(def.subagents, vec!["fact_checker"]);
         let _ = fs::remove_dir_all(&root);
@@ -901,7 +935,14 @@ mod tests {
         assert_eq!(def.config, AgentConfig::default());
         assert_eq!(def.system_prompt(), Some("Minimal agent."));
         assert!(def.skills.is_empty());
-        assert!(def.effective_tools().is_empty());
+        assert_eq!(def.effective_tools(), None);
+        fs::write(root.join("minimal/agent.toml"), "tools = []\n").unwrap();
+        let declared_none = resolve(&root, "minimal").unwrap();
+        assert_eq!(declared_none.effective_tools(), Some(Vec::new()));
+        fs::create_dir_all(root.join("minimal/tools")).unwrap();
+        fs::write(root.join("minimal/tools/read.sh"), "").unwrap();
+        let from_files = resolve(&root, "minimal").unwrap();
+        assert_eq!(from_files.effective_tools(), Some(vec!["read".to_string()]));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -932,7 +973,7 @@ mod tests {
             definition.config.model.as_deref(),
             Some("claude-sonnet-4-5")
         );
-        assert_eq!(definition.effective_tools(), vec!["read", "check"]);
+        assert_eq!(definition.effective_tools().unwrap(), vec!["read", "check"]);
         assert_eq!(definition.skills[0].name, "review");
         assert_eq!(definition.subagents, vec!["worker"]);
     }
@@ -983,7 +1024,10 @@ mod tests {
         );
         assert!(def.config.description.is_some());
         assert!(def.system_prompt().is_some(), "has instructions.md");
-        assert!(def.effective_tools().contains(&"web_fetch".to_string()));
+        assert!(def
+            .effective_tools()
+            .unwrap()
+            .contains(&"web_fetch".to_string()));
         assert!(def.skills.iter().any(|s| s.name == "summarize"));
         assert_eq!(def.subagents, vec!["fact-checker"]);
 

@@ -987,8 +987,9 @@ pub(super) struct ResolvedAgent {
     /// Trimmed `instructions.md` when the agent authored any. Prepended as a
     /// steering layer above the (guided) prompt, exactly as `agent_turn` does.
     pub(super) instructions_layer: Option<String>,
-    /// `agent.toml` `tools` + `tools/` filename stems, non-empty only when the
-    /// agent narrows its toolset. Applied via `PromptControl::with_tool_allowlist`.
+    /// `agent.toml` `tools` + `tools/` filename stems. `None` = no narrowing;
+    /// `Some(empty)` = explicit `tools = []`, a no-tools turn
+    /// (`PromptControl::without_tools`), otherwise an allowlist.
     pub(super) tool_allowlist: Option<Vec<String>>,
     /// Declared per-agent model. Fail-soft to the global model when `None`/empty
     /// (the emptiness trim happens inside `PromptControl::with_agent_model`).
@@ -1009,6 +1010,8 @@ struct RoomTurnCapture {
     agent_id: String,
     prompt: String,
     tool_allowlist: Option<Vec<String>>,
+    /// The turn runs with no tools at all (`PromptControl::without_tools`).
+    tools_disabled: bool,
     model: Option<String>,
     subprocess_caps: Option<(
         std::path::PathBuf,
@@ -1035,6 +1038,7 @@ fn capture_room_turn(agent_id: &str, prompt: &str, control: &ocean_agent::Prompt
         agent_id: agent_id.to_string(),
         prompt: prompt.to_string(),
         tool_allowlist: control.tool_allowlist.clone(),
+        tools_disabled: control.tools_disabled,
         model: control.agent_model.clone(),
         subprocess_caps: control.agent_capabilities.clone(),
         extra_tools: control.room_turn_tool_names(),
@@ -1062,10 +1066,7 @@ pub(super) fn resolve_named_agent(
 ) -> Result<ResolvedAgent, ocean_agent::agentdir::ResolveError> {
     let def = ocean_agent::agentdir::resolve(&super::agents_root(), name)?;
     let instructions_layer = def.system_prompt().map(str::to_owned);
-    let tool_allowlist = {
-        let tools = def.effective_tools();
-        (!tools.is_empty()).then_some(tools)
-    };
+    let tool_allowlist = def.effective_tools();
     let subprocess_caps = {
         let caps = def.config.subprocess_capabilities.clone();
         (!caps.is_empty()).then(|| (def.root.clone(), caps))
@@ -11388,6 +11389,23 @@ env = { FIXTURE = "1" }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn empty_data_only_agentdef_is_resolved_and_queued() {
+        assert!(!dispatch_data_only_agent("").await.tools_disabled);
+    }
+
+    include!("persistent_rooms_unknown_tool_tests.rs");
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn explicit_empty_tools_agent_is_dispatched_without_tools() {
+        assert!(
+            dispatch_data_only_agent("tools = []\n")
+                .await
+                .tools_disabled
+        );
+    }
+
+    /// Mention a room agent whose whole package is `agent_toml` and return the
+    /// turn that reached runtime dispatch.
+    async fn dispatch_data_only_agent(agent_toml: &str) -> RoomTurnCapture {
         let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
         let _env = TestEnvRestore::capture(&[
             "OCEAN_AUTH_FILE",
@@ -11400,7 +11418,7 @@ env = { FIXTURE = "1" }
         let tmp = tempfile::tempdir().expect("tempdir");
         let state = crate::tests::isolated_room_fixture_state(&tmp);
         let agents_root = tmp.path().join("agents");
-        write_agent_fixture(&agents_root, "data-only", "", None);
+        write_agent_fixture(&agents_root, "data-only", agent_toml, None);
         std::env::set_var("OCEAN_AGENTS_DIR", &agents_root);
         clear_turn_captures();
         let (_replay, mut trigger_rx) = state.agent_events.subscribe_with_replay(None);
@@ -11469,6 +11487,7 @@ env = { FIXTURE = "1" }
                     generation,
                 )))
         }));
+        capture
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 use ocean_agent_sdk::{AgentSessionId, AgentTurnEvent, ThinkingLevel};
-use ocean_core::RequestId;
+use ocean_core::{RequestId, SessionGoal, SessionGoalUpdate};
 
 /// An operator answer to an interactive component card, posted to the daemon
 /// as a component event.
@@ -172,6 +172,14 @@ pub enum Action {
         workspace: String,
         generation: u64,
         catalog: ocean_agent_sdk::ProjectCommandCatalog,
+    },
+    /// `/goal` — show the bound session's goal (`None`) or change it.
+    Goal(Option<SessionGoalUpdate>),
+    /// The daemon's answer to a [`Action::Goal`]: the goal as now stored.
+    GoalFinished {
+        session_id: AgentSessionId,
+        update: Option<SessionGoalUpdate>,
+        result: Result<Option<SessionGoal>, String>,
     },
     /// `/compact` — ask the daemon to atomically compact the bound session.
     CompactSession,
@@ -480,6 +488,9 @@ pub enum Action {
         include_all: bool,
         title_epoch: u64,
         fell_back_global: bool,
+        /// Non-interactive sessions the default view omits; empty when the
+        /// source cannot count them (daemon list) or show-all is on.
+        hidden: crate::shell::sessions::HiddenCounts,
         sessions: Vec<crate::shell::sessions::Session>,
     },
     /// Blocking session discovery for the left session rail completed.
