@@ -1259,8 +1259,8 @@ async fn main() -> anyhow::Result<()> {
         registered_extension_projects,
     )
     .await;
-    // Cache inspection is truthful and non-probing; A2b adds no public status
-    // route or registry mutation surface.
+    // Cache inspection is truthful and non-probing. The extension read routes
+    // serve this same cache; no route changes the registry.
     let extension_status_cache = extension_supervisor.status_cache();
     let _ = extension_status_cache.snapshot();
 
