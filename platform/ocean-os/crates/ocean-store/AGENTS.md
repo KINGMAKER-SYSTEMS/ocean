@@ -15,7 +15,8 @@ participant retirement. One database file (`rooms.db`), one owning crate.
   durability, local and mirrored room read cursors, federation credential
   custody, producer counters, confirmed ingest, trigger-claim journal;
   local owner roles, agent authorization, immutable decision replay, attachment
-  metadata, profiles, resource grants/audits and participant aliases
+  metadata, profiles, resource grants/audits and participant aliases;
+  `session_messages`, the rows of turns sent with a caller's own id
 - **Does not own:** HTTP projection (daemon), federation network client,
   agent sessions/memory, Longhouse titles
 
@@ -29,6 +30,12 @@ participant retirement. One database file (`rooms.db`), one owning crate.
   Exact retries are unchanged. The daemon must separately validate the URL and
   operator authority and preserve environment overrides; this store API performs
   no networking, activation or credential migration. Local owner/Room state survives.
+- `src/session_messages.rs` owns `session_messages`: one row per agent turn sent
+  with a `message_id`. It holds a request hash and the turn's state, never the
+  request text or a token. `SessionMessageStore` is a second connection to
+  `rooms.db` with `synchronous=FULL`. The first final state of a row stays. Add
+  columns through `PRAGMA table_info` and `ALTER TABLE ADD COLUMN`. Verify with
+  `cargo test --locked -p ocean-store --lib session_messages`.
 - `room_prefs` stores owner-local mute and archive flags in its JSON body.
   `list_page_by_archive` applies the archive filter before the cursor page
   limit. Missing preferences and legacy bodies default to unarchived.
