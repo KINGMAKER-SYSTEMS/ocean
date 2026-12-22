@@ -708,6 +708,8 @@ pub struct App {
     actions_rx: mpsc::UnboundedReceiver<Action>,
     /// Hold-Space is enabled only when the terminal reports real key releases.
     hold_to_dictate: bool,
+    /// Which dictation gestures send their transcript (`OCEAN_VOICE_SEND`).
+    voice_send: dictation::VoiceSend,
     space_hold: Option<SpaceHold>,
     next_dictation_id: u64,
     active_dictation_id: Option<u64>,
@@ -1011,6 +1013,7 @@ impl App {
             actions_tx,
             actions_rx,
             hold_to_dictate: false,
+            voice_send: dictation::VoiceSend::from_env(),
             space_hold: None,
             next_dictation_id: 0,
             active_dictation_id: None,
@@ -1577,8 +1580,8 @@ impl App {
             }
         }
 
-        // While the prompt box is a live meter/transcription state, ordinary
-        // input stays locked. Esc cancels; Option+Space stops the recording.
+        // While the prompt box is a live meter, ordinary input stays locked.
+        // Esc cancels; Option+Space stops the recording.
         if self.chat.dictation_blocks_input() {
             if let CrosstermEvent::Key(key) = &evt {
                 if key.kind == KeyEventKind::Press
@@ -1602,6 +1605,19 @@ impl App {
                 }
             }
             return;
+        }
+
+        // A transcribing clip leaves the composer open for typing; Esc still
+        // cancels it before any other Esc meaning applies.
+        if self.chat.dictation_transcribing() {
+            if let CrosstermEvent::Key(key) = &evt {
+                if key.kind == KeyEventKind::Press && key.code == KeyCode::Esc {
+                    if let Some(id) = self.active_dictation_id {
+                        self.dispatch(Action::DictationCancel { id });
+                    }
+                    return;
+                }
+            }
         }
 
         // The `/image` viewer is a full-screen takeover: esc/q/enter or a click
@@ -3587,28 +3603,17 @@ impl App {
                     self.dictation_task.take();
                     match transcript {
                         Ok(text) => {
-                            let chunks = dictation_text_chunks(text);
-                            if chunks.is_empty() {
-                                self.active_dictation_id = None;
+                            let text = dictation_transcript_text(text);
+                            self.active_dictation_id = None;
+                            if text.is_empty() {
                                 self.set_notice("didn't catch that".into());
                                 follow_up = Some(Action::DictationCancel { id: *id });
                             } else {
-                                let tx = self.actions_tx.clone();
-                                let id = *id;
-                                self.dictation_task = Some(tokio::spawn(async move {
-                                    let last_index = chunks.len() - 1;
-                                    for (index, text) in chunks.into_iter().enumerate() {
-                                        if index > 0 {
-                                            tokio::time::sleep(Duration::from_millis(38)).await;
-                                        }
-                                        let _ = tx.send(Action::DictationTextChunk {
-                                            id,
-                                            text,
-                                            first: index == 0,
-                                            last: index == last_index,
-                                        });
-                                    }
-                                }));
+                                follow_up = Some(Action::DictationInsert {
+                                    id: *id,
+                                    text,
+                                    send: self.voice_send.sends(self.chat.dictation_is_toggle()),
+                                });
                             }
                         }
                         Err(error) => {
@@ -3619,12 +3624,6 @@ impl App {
                             self.set_notice(error.clone());
                         }
                     }
-                }
-            }
-            Action::DictationTextChunk { id, last, .. } => {
-                if self.active_dictation_id == Some(*id) && *last {
-                    self.active_dictation_id = None;
-                    self.dictation_task.take();
                 }
             }
             Action::DictationCancel { id } => {
@@ -9316,7 +9315,7 @@ fn stable_selection_text(
     }
 }
 
-fn dictation_text_chunks(text: &str) -> Vec<String> {
+fn dictation_transcript_text(text: &str) -> String {
     // STT is provider-controlled text. Preserve whitespace controls only as
     // word boundaries and drop every other control byte before it can reach a
     // raw composer Span (ESC/BEL would desynchronize the terminal).
@@ -9330,19 +9329,7 @@ fn dictation_text_chunks(text: &str) -> Vec<String> {
             }
         })
         .collect();
-    let words: Vec<&str> = clean.split_whitespace().collect();
-    let last = words.len().saturating_sub(1);
-    words
-        .into_iter()
-        .enumerate()
-        .map(|(index, word)| {
-            if index == last {
-                word.to_string()
-            } else {
-                format!("{word} ")
-            }
-        })
-        .collect()
+    clean.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 const MAX_CLIPBOARD_IMAGE_BYTES: usize = 20 * 1024 * 1024;
@@ -9693,16 +9680,78 @@ mod tests {
     }
 
     #[test]
-    fn dictation_chunks_normalize_controls_and_keep_word_cadence() {
+    fn dictation_transcript_text_normalizes_controls_and_spacing() {
         assert_eq!(
-            dictation_text_chunks("  hello\nworld\tfrom\u{1b}[2JOcean\u{7}  "),
-            ["hello ", "world ", "from[2JOcean"]
+            dictation_transcript_text("  hello\nworld\tfrom\u{1b}[2JOcean\u{7}  "),
+            "hello world from[2JOcean"
         );
-        assert!(dictation_text_chunks(" \n\t\u{1b}\u{7} ").is_empty());
-        assert!(dictation_text_chunks("safe\u{1b}[31mtext")
-            .iter()
-            .flat_map(|chunk| chunk.chars())
-            .all(|ch| !ch.is_control()));
+        assert!(dictation_transcript_text(" \n\t\u{1b}\u{7} ").is_empty());
+        assert!(!dictation_transcript_text("safe\u{1b}[31mtext")
+            .chars()
+            .any(char::is_control));
+    }
+
+    /// Put the app in a transcribing generation without opening a microphone.
+    fn transcribing_app(id: u64, toggle: bool) -> App {
+        let mut app = offline_app();
+        app.active_dictation_id = Some(id);
+        app.chat.update(&Action::DictationStart { id, toggle });
+        app.chat.update(&Action::DictationCaptureStarted { id });
+        app.chat.update(&Action::DictationStop { id });
+        app
+    }
+
+    #[test]
+    fn typing_is_not_blocked_while_transcribing_and_esc_cancels() {
+        let mut app = transcribing_app(4, true);
+        app.on_crossterm(key_with_kind(KeyCode::Char('h'), KeyEventKind::Press));
+        app.on_crossterm(key_with_kind(KeyCode::Char('i'), KeyEventKind::Press));
+        assert_eq!(app.chat.composer_text(), "hi");
+        assert!(app.chat.dictation_transcribing());
+
+        app.on_crossterm(key_with_kind(KeyCode::Esc, KeyEventKind::Press));
+        assert!(!app.chat.dictation_transcribing());
+        assert!(app.active_dictation_id.is_none());
+        assert_eq!(app.chat.composer_text(), "hi");
+    }
+
+    #[test]
+    fn toggle_transcript_inserts_without_sending_by_default() {
+        let mut app = transcribing_app(5, true);
+        app.voice_send = dictation::VoiceSend::Hold;
+        app.on_crossterm(key_with_kind(KeyCode::Char('x'), KeyEventKind::Press));
+        app.dispatch(Action::DictationTranscribed {
+            id: 5,
+            transcript: Ok("draft text".into()),
+        });
+        assert_eq!(app.chat.composer_text(), "x draft text");
+        assert!(!app.chat.is_busy());
+        assert!(app.active_dictation_id.is_none());
+    }
+
+    #[test]
+    fn voice_send_never_keeps_a_hold_transcript_in_the_composer() {
+        let mut app = transcribing_app(6, false);
+        app.voice_send = dictation::VoiceSend::Never;
+        app.dispatch(Action::DictationTranscribed {
+            id: 6,
+            transcript: Ok("hold words".into()),
+        });
+        assert_eq!(app.chat.composer_text(), "hold words");
+        assert!(!app.chat.is_busy());
+    }
+
+    #[tokio::test]
+    async fn hold_transcript_sends_on_arrival_by_default() {
+        let mut app = transcribing_app(8, false);
+        app.voice_send = dictation::VoiceSend::Hold;
+        app.dispatch(Action::DictationTranscribed {
+            id: 8,
+            transcript: Ok("ship it".into()),
+        });
+        assert_eq!(app.chat.composer_text(), "");
+        assert!(app.chat.is_busy(), "the transcript became a submitted turn");
+        assert!(app.active_dictation_id.is_none());
     }
 
     #[test]

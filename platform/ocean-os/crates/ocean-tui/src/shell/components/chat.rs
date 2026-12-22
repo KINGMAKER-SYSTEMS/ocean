@@ -426,8 +426,9 @@ enum DictationPhase {
     Idle,
     Starting,
     Recording,
+    /// The clip is at the daemon. The composer is ordinary input again; the
+    /// transcript lands at the cursor when it arrives.
     Transcribing,
-    Inserting,
 }
 
 #[derive(Default)]
@@ -455,7 +456,7 @@ impl DictationUi {
     fn replaces_composer(&self) -> bool {
         matches!(
             self.phase,
-            DictationPhase::Starting | DictationPhase::Recording | DictationPhase::Transcribing
+            DictationPhase::Starting | DictationPhase::Recording
         )
     }
 }
@@ -1404,15 +1405,26 @@ impl ChatComponent {
         self.dictation.phase == DictationPhase::Idle && !self.overlay_active()
     }
 
-    /// Capture, transcription, and the short final-word animation own ordinary
-    /// input until completion or Esc cancellation, preventing text interleave.
+    /// Capture owns ordinary input until it stops or Esc cancels it. Once the
+    /// clip is transcribing, typing goes to the composer again.
     pub fn dictation_blocks_input(&self) -> bool {
-        self.dictation.phase != DictationPhase::Idle
+        self.dictation.replaces_composer()
     }
 
-    /// Keep redraws moving while a transcription spinner owns the composer.
+    /// Keep redraws moving while the live meter replaces the composer.
     pub fn dictation_is_active(&self) -> bool {
-        self.dictation.phase != DictationPhase::Idle
+        self.dictation.replaces_composer()
+    }
+
+    /// A finished clip is waiting on the daemon's transcript. Esc cancels it.
+    pub fn dictation_transcribing(&self) -> bool {
+        self.dictation.phase == DictationPhase::Transcribing
+    }
+
+    /// Whether the current dictation came from the Option+Space toggle rather
+    /// than hold-to-talk.
+    pub fn dictation_is_toggle(&self) -> bool {
+        self.dictation.toggle
     }
 
     /// Elapsed duration and latest normalized input level (`0.0..=1.0`) while
@@ -1497,17 +1509,7 @@ impl ChatComponent {
                 let color = if near_cap { theme::YELLOW } else { theme::CYAN };
                 (g("●", "*"), label, hint, color)
             }
-            DictationPhase::Transcribing => {
-                let spinner = [g("◐", "-"), g("◓", "\\"), g("◑", "|"), g("◒", "/")]
-                    [((elapsed * 8.0) as usize) % 4];
-                (
-                    spinner,
-                    "TRANSCRIBING".to_string(),
-                    "Esc cancels".to_string(),
-                    theme::YELLOW,
-                )
-            }
-            DictationPhase::Idle | DictationPhase::Inserting => return,
+            DictationPhase::Idle | DictationPhase::Transcribing => return,
         };
         let content_w = area.width.saturating_sub(3) as usize;
         let header = clamp_line(&format!("  {mark} {label}"), content_w);
@@ -1525,7 +1527,6 @@ impl ChatComponent {
             let history_len = self.dictation.levels.len();
             let start = history_len.saturating_sub(wave_w);
             let left_pad = wave_w.saturating_sub(history_len);
-            let scan = ((elapsed * 24.0) as usize) % wave_w.max(1);
             let mut wave = vec![Span::raw("  ")];
             for column in 0..wave_w {
                 let level = if column < left_pad {
@@ -1537,16 +1538,9 @@ impl ChatComponent {
                         .copied()
                         .unwrap_or(0.0)
                 };
-                let mut style = Style::default()
+                let style = Style::default()
                     .fg(dictation_level_color(level))
                     .bg(theme::BG_DARK);
-                if self.dictation.phase == DictationPhase::Transcribing {
-                    style = if column == scan {
-                        style.fg(theme::YELLOW)
-                    } else {
-                        style.add_modifier(Modifier::DIM)
-                    };
-                }
                 wave.push(Span::styled(dictation_level_glyph(level), style));
             }
             frame.render_widget(
@@ -3396,6 +3390,101 @@ impl ChatComponent {
 
     /// Mark a confirm answer in flight for its current mount and ask App to
     /// post it. The card settles only on `ComponentConfirmResult` `Ok`.
+    /// Submit the composer the way Enter (or a busy Tab) does: native and
+    /// project slash commands run, a running turn is steered (or queued for
+    /// Alt+Enter/Tab), and an idle composer starts a turn. Voice auto-send uses
+    /// this same path with a plain Enter.
+    fn submit_composer(&mut self, code: KeyCode, modifiers: KeyModifiers) -> Option<Action> {
+        let text = self.input.trim().to_string();
+        if text.is_empty() {
+            return if self.busy {
+                None
+            } else {
+                self.release_terminal_queued_prompt()
+            };
+        }
+        // A markdown backtick accidentally prefixed the real incident's
+        // stop command. Stop/abort are control-only and safe to recover;
+        // never send that typo to the model as another queued prompt.
+        if matches!(text.as_str(), "`/stop" | "`/stop`" | "`/abort" | "`/abort`") {
+            let command = if text.contains("abort") {
+                "/abort"
+            } else {
+                "/stop"
+            };
+            return self.run_slash(command, "");
+        }
+        if text.starts_with('/') {
+            let text = self.input.trim_start().to_owned();
+            let (name, args) = match text.split_once(char::is_whitespace) {
+                Some((n, a)) => (n, a),
+                None => (text.as_str(), ""),
+            };
+            // `/Model x` is the command, not a prompt for the model.
+            let command = name.to_ascii_lowercase();
+            if slash::is_command(&command)
+                || self
+                    .project_commands
+                    .commands
+                    .iter()
+                    .any(|c| c.name == command)
+            {
+                return self.run_slash(&command, args);
+            }
+            let looks_like_cmd = name
+                .strip_prefix('/')
+                .map(|n| {
+                    !n.is_empty()
+                        && n.chars()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                })
+                .unwrap_or(false);
+            if looks_like_cmd {
+                let hint = if let Some(nearest) = slash::nearest(name) {
+                    format!(
+                        "unknown command {name} — did you mean {nearest}?  /help lists commands"
+                    )
+                } else {
+                    format!("unknown command {name} — /help lists commands")
+                };
+                self.turns.push(Turn::Notice(hint.clone()));
+                return Some(Action::Status(hint));
+            }
+        }
+        if self.busy || self.queued_prompts_paused {
+            self.history.push(&text);
+            self.reset_history_nav();
+            self.input.clear();
+            self.cursor = None;
+            self.scroll_back = 0;
+            if self.busy && busy_enter_route(code, modifiers) == BusyEnterRoute::Steer {
+                return Some(Action::Steer { text });
+            }
+            self.turns.push(Turn::Queued(text.clone()));
+            self.queued_prompts.push_back(text);
+            return Some(Action::Status(format!(
+                "message queued · {} waiting",
+                self.queued_prompts.len()
+            )));
+        }
+        self.history.push(&text);
+        self.reset_history_nav();
+        self.input.clear();
+        self.cursor = None;
+        self.scroll_back = 0;
+        self.turns.push(Turn::User(text.clone()));
+        self.busy = true;
+        self.clear_queue_pause();
+        self.next_submission_id = self.next_submission_id.wrapping_add(1);
+        let submission_id = self.next_submission_id;
+        self.pending_submission_id = Some(submission_id);
+        self.observed_turn_id = None;
+        Some(Action::SubmitPrompt {
+            submission_id,
+            prompt: text,
+        })
+    }
+
     fn submit_confirm(&mut self, component_id: String, confirmed: bool) -> Action {
         let seq = match self.confirm_mounts.get(&component_id) {
             Some(seq) => *seq,
@@ -4241,93 +4330,7 @@ impl Component for ChatComponent {
                     || ((self.busy || self.queued_prompts_paused)
                         && !self.input.trim().is_empty()) =>
             {
-                let text = self.input.trim().to_string();
-                if text.is_empty() {
-                    return if self.busy {
-                        None
-                    } else {
-                        self.release_terminal_queued_prompt()
-                    };
-                }
-                // A markdown backtick accidentally prefixed the real incident's
-                // stop command. Stop/abort are control-only and safe to recover;
-                // never send that typo to the model as another queued prompt.
-                if matches!(text.as_str(), "`/stop" | "`/stop`" | "`/abort" | "`/abort`") {
-                    let command = if text.contains("abort") {
-                        "/abort"
-                    } else {
-                        "/stop"
-                    };
-                    return self.run_slash(command, "");
-                }
-                if text.starts_with('/') {
-                    let text = self.input.trim_start().to_owned();
-                    let (name, args) = match text.split_once(char::is_whitespace) {
-                        Some((n, a)) => (n, a),
-                        None => (text.as_str(), ""),
-                    };
-                    // `/Model x` is the command, not a prompt for the model.
-                    let command = name.to_ascii_lowercase();
-                    if slash::is_command(&command)
-                        || self
-                            .project_commands
-                            .commands
-                            .iter()
-                            .any(|c| c.name == command)
-                    {
-                        return self.run_slash(&command, args);
-                    }
-                    let looks_like_cmd = name
-                        .strip_prefix('/')
-                        .map(|n| {
-                            !n.is_empty()
-                                && n.chars().all(|c| {
-                                    c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'
-                                })
-                        })
-                        .unwrap_or(false);
-                    if looks_like_cmd {
-                        let hint = if let Some(nearest) = slash::nearest(name) {
-                            format!("unknown command {name} — did you mean {nearest}?  /help lists commands")
-                        } else {
-                            format!("unknown command {name} — /help lists commands")
-                        };
-                        self.turns.push(Turn::Notice(hint.clone()));
-                        return Some(Action::Status(hint));
-                    }
-                }
-                if self.busy || self.queued_prompts_paused {
-                    self.history.push(&text);
-                    self.reset_history_nav();
-                    self.input.clear();
-                    self.cursor = None;
-                    self.scroll_back = 0;
-                    if self.busy && busy_enter_route(code, modifiers) == BusyEnterRoute::Steer {
-                        return Some(Action::Steer { text });
-                    }
-                    self.turns.push(Turn::Queued(text.clone()));
-                    self.queued_prompts.push_back(text);
-                    return Some(Action::Status(format!(
-                        "message queued · {} waiting",
-                        self.queued_prompts.len()
-                    )));
-                }
-                self.history.push(&text);
-                self.reset_history_nav();
-                self.input.clear();
-                self.cursor = None;
-                self.scroll_back = 0;
-                self.turns.push(Turn::User(text.clone()));
-                self.busy = true;
-                self.clear_queue_pause();
-                self.next_submission_id = self.next_submission_id.wrapping_add(1);
-                let submission_id = self.next_submission_id;
-                self.pending_submission_id = Some(submission_id);
-                self.observed_turn_id = None;
-                Some(Action::SubmitPrompt {
-                    submission_id,
-                    prompt: text,
-                })
+                self.submit_composer(code, modifiers)
             }
             (KeyCode::Backspace, _) => {
                 let c = self.cursor_byte();
@@ -4528,41 +4531,37 @@ impl Component for ChatComponent {
                 return None;
             }
             Action::DictationTranscribed { id, transcript } if self.dictation.accepts(*id) => {
-                if transcript.is_ok() {
-                    self.dictation.phase = DictationPhase::Inserting;
-                } else {
+                // A transcript arrives as `DictationInsert`; only a failure
+                // ends the generation here.
+                if transcript.is_err() {
                     self.dictation.reset();
                 }
                 return None;
             }
-            Action::DictationTextChunk {
-                id,
-                text,
-                first,
-                last,
-            } if self.dictation.accepts(*id) => {
-                if *first {
-                    let cursor = self.cursor_byte();
-                    let before = self.input[..cursor].chars().next_back();
-                    let next = text.chars().next();
-                    if dictation_needs_separator(before, next) {
-                        self.insert_at_cursor(" ");
-                    }
+            Action::DictationInsert { id, text, send } if self.dictation.accepts(*id) => {
+                // An open history search owns Enter, so it also holds back a send.
+                let send = *send && !self.overlay_active();
+                let cursor = self.cursor_byte();
+                let before = self.input[..cursor].chars().next_back();
+                if dictation_needs_separator(before, text.chars().next()) {
+                    self.insert_at_cursor(" ");
                 }
                 self.insert_at_cursor(text);
+                let cursor = self.cursor_byte();
+                let before = self.input[..cursor].chars().next_back();
+                let after = self.input[cursor..].chars().next();
+                if dictation_needs_separator(before, after) {
+                    self.insert_at_cursor(" ");
+                }
                 self.reset_history_nav();
                 self.menu_sel = 0;
                 self.mention_sel = 0;
-                if *last {
-                    let cursor = self.cursor_byte();
-                    let before = self.input[..cursor].chars().next_back();
-                    let after = self.input[cursor..].chars().next();
-                    if dictation_needs_separator(before, after) {
-                        self.insert_at_cursor(" ");
-                    }
-                    self.dictation.reset();
-                }
-                return None;
+                self.dictation.reset();
+                return if send {
+                    self.submit_composer(KeyCode::Enter, KeyModifiers::NONE)
+                } else {
+                    None
+                };
             }
             Action::DictationCancel { id } if self.dictation.accepts(*id) => {
                 self.dictation.reset();
@@ -5866,8 +5865,14 @@ impl Component for ChatComponent {
         // running does the footer carry the plain steer/queue/interrupt-and-send
         // key hint (no counters or activity copy; that is the status row's job).
         // The hint is withheld while an overlay or dictation owns the keys, since
-        // `Ctrl+Enter` / `Esc` then act on that control instead.
-        let footer = if self.busy && !self.overlay_active() && !self.dictation_blocks_input() {
+        // `Ctrl+Enter` / `Esc` then act on that control instead. A clip waiting
+        // on its transcript says so here while the composer stays usable.
+        let footer = if self.dictation_transcribing() {
+            g(
+                "transcribing… · esc cancels",
+                "transcribing... · esc cancels",
+            )
+        } else if self.busy && !self.overlay_active() && !self.dictation_blocks_input() {
             busy_footer_hint(
                 !self.input.trim().is_empty(),
                 usize::from(transcript_area.width.saturating_sub(2)),
@@ -6067,37 +6072,88 @@ mod tests {
         }))
     }
 
+    /// Start a dictation generation and stop it, leaving it transcribing.
+    fn transcribing(chat: &mut ChatComponent, id: u64, toggle: bool) {
+        chat.update(&Action::DictationStart { id, toggle });
+        chat.update(&Action::DictationCaptureStarted { id });
+        chat.update(&Action::DictationStop { id });
+        assert!(chat.dictation_transcribing());
+    }
+
+    fn insert(chat: &mut ChatComponent, id: u64, text: &str, send: bool) -> Option<Action> {
+        chat.update(&Action::DictationTranscribed {
+            id,
+            transcript: Ok(text.into()),
+        });
+        chat.update(&Action::DictationInsert {
+            id,
+            text: text.into(),
+            send,
+        })
+    }
+
     #[test]
-    fn dictation_chunks_preserve_utf8_cursor_and_neighbor_spacing() {
+    fn transcript_lands_at_cursor_after_typing_during_transcription() {
         let mut chat = chat_with("a你b");
         chat.cursor = Some("a你".len());
-        chat.update(&Action::DictationStart {
-            id: 7,
-            toggle: false,
-        });
-        chat.update(&Action::DictationTranscribed {
-            id: 7,
-            transcript: Ok("hello world".into()),
-        });
-        chat.update(&Action::DictationTextChunk {
-            id: 7,
-            text: "hello ".into(),
-            first: true,
-            last: false,
-        });
-        chat.update(&Action::DictationTextChunk {
-            id: 7,
-            text: "world".into(),
-            first: false,
-            last: true,
-        });
-        assert_eq!(chat.input, "a你 hello world b");
-        assert_eq!(chat.cursor, Some("a你 hello world ".len()));
-        assert!(!chat.busy, "dictation populates but never submits");
-        assert!(
-            chat.turns.is_empty(),
-            "dictation does not create a user turn"
-        );
+        transcribing(&mut chat, 7, true);
+        assert!(!chat.dictation_blocks_input());
+        assert!(chat
+            .handle_key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE))
+            .is_none());
+        assert_eq!(chat.input, "a你!b");
+
+        assert!(insert(&mut chat, 7, "hello world", false).is_none());
+        assert_eq!(chat.input, "a你! hello world b");
+        assert_eq!(chat.cursor, Some("a你! hello world ".len()));
+        assert!(chat.can_start_dictation());
+        assert!(!chat.busy, "send off leaves the draft for Enter");
+        assert!(chat.turns.is_empty());
+    }
+
+    #[test]
+    fn transcribing_keeps_the_composer_and_says_so_in_the_footer() {
+        let mut chat = chat_with("typed meanwhile");
+        transcribing(&mut chat, 5, false);
+        let screen = render_chat_to_string(&mut chat, 72, 18);
+        assert!(screen.contains("typed meanwhile"), "{screen:?}");
+        assert!(screen.contains("transcribing"), "{screen:?}");
+        assert!(!screen.contains("INPUT"), "{screen:?}");
+    }
+
+    #[test]
+    fn voice_send_on_submits_an_idle_composer_through_enter() {
+        let mut chat = ChatComponent::default();
+        transcribing(&mut chat, 2, false);
+        match insert(&mut chat, 2, "ship it", true) {
+            Some(Action::SubmitPrompt { prompt, .. }) => assert_eq!(prompt, "ship it"),
+            other => panic!("expected SubmitPrompt, got {other:?}"),
+        }
+        assert!(chat.busy);
+        assert!(chat.input.is_empty());
+        assert!(matches!(chat.turns.last(), Some(Turn::User(text)) if text == "ship it"));
+    }
+
+    #[test]
+    fn voice_send_on_steers_a_busy_turn_like_enter() {
+        let mut chat = chat_with("also");
+        chat.busy = true;
+        transcribing(&mut chat, 3, false);
+        match insert(&mut chat, 3, "check the tests", true) {
+            Some(Action::Steer { text }) => assert_eq!(text, "also check the tests"),
+            other => panic!("expected Steer, got {other:?}"),
+        }
+        assert!(chat.input.is_empty());
+    }
+
+    #[test]
+    fn voice_send_waits_while_history_search_owns_enter() {
+        let mut chat = ChatComponent::default();
+        transcribing(&mut chat, 4, false);
+        chat.search = Some(HistorySearch::default());
+        assert!(insert(&mut chat, 4, "later", true).is_none());
+        assert_eq!(chat.input, "later");
+        assert!(!chat.busy);
     }
 
     #[test]
@@ -6120,11 +6176,10 @@ mod tests {
             toggle: false,
         });
         chat.update(&Action::DictationCancel { id: 3 });
-        chat.update(&Action::DictationTextChunk {
+        chat.update(&Action::DictationInsert {
             id: 3,
-            text: " stale".into(),
-            first: true,
-            last: true,
+            text: "stale".into(),
+            send: true,
         });
         assert_eq!(chat.input, "keep this");
         assert!(chat.can_start_dictation());

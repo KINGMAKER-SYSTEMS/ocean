@@ -491,10 +491,16 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   replaces the prompt box with a btop-style meter while the footer shows a
   compact `REC M:SS` timer and level bar (switching to amber with a countdown
   within 10s of the capture cap in both the composer meter and footer), while
-  the draft/cursor remain untouched. `/v1/voice/stt` returns one final transcript, so word-by-word paint
-  is a generation-tagged insertion animation, not invented interim STT; Esc,
-  quit, late results, and dropped handles cancel safely, and dictation never
-  auto-submits.
+  the draft/cursor remain untouched. Once capture stops the composer is
+  ordinary input again while `/v1/voice/stt` runs: the chat footer shows
+  `transcribing… · esc cancels`, Esc cancels, and the one final transcript is
+  inserted at the cursor in a single generation-tagged step (no typing
+  animation). `OCEAN_VOICE_SEND` (`shell/dictation.rs` `VoiceSend`) decides
+  whether the transcript then sends through the same path as Enter (so a busy
+  turn is steered): `hold` (default) sends hold-to-talk transcripts only,
+  `always`/`on` sends both gestures, `never`/`off` sends neither; Option+Space
+  transcripts stay in the composer by default. An open history search holds
+  the send back. Late results and dropped handles cancel safely.
 - Bare `/login` categorizes credentials as Agent models and Voice models.
   Voice rows use masked inline API-key entry and dedicated auth blocks: `xai`
   for daemon-owned STT/TTS and `openai-realtime` for Realtime client-secret
@@ -684,6 +690,8 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 - Markdown block helpers and rendering: `cargo test -p ocean-tui shell::markdown`.
 - Chat display-cell width, line sanitization, and dictation glyph regressions:
   `cargo test -p ocean-tui chat::`.
+- Dictation transcript insertion, typing while transcribing, and voice send:
+  `cargo test -p ocean-tui -- transcri voice_send`.
 - Shell app helper regressions (pane geometry, truncation, memory badges,
   attachment MIME, and model ranking and preload names): `cargo test --locked -p ocean-tui app_helpers_`.
 - Room URL path-segment guards and encoding: `cargo test --locked -p ocean-tui --bin ocean-tui shell::client::tests::room_url_`.
