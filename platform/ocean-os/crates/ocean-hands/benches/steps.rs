@@ -291,7 +291,7 @@ async fn steer(
     Ok(false)
 }
 
-fn table(name: &str, runs: &[(&Request, Vec<Run>)]) -> String {
+fn table(name: &str, asks: bool, runs: &[(&Request, Vec<Run>)]) -> String {
     let mut out = format!("\n## {name}\n\n| request |");
     for (_, label) in Mark::ALL {
         out += &format!(" {label} p50 / p95 |");
@@ -304,13 +304,14 @@ fn table(name: &str, runs: &[(&Request, Vec<Run>)]) -> String {
         for (mark, _) in Mark::ALL {
             let ms: Vec<f64> = good.iter().filter_map(|r| r.clock.ms(mark)).collect();
             out += &match (percentile(&ms, 0.5), percentile(&ms, 0.95)) {
-                (Some(half), Some(most)) => format!(" {half:.1} / {most:.1} |"),
+                (Some(half), Some(most)) => format!(" {half:.2} / {most:.2} |"),
                 _ => " - |".into(),
             };
         }
         let total: f64 = good.iter().filter_map(|r| r.clock.ms(Mark::Verified)).sum();
         let steps: usize = good.iter().map(|r| r.steps).sum();
-        out += &match good.is_empty() {
+        // Without a model to wait for, a rate would only count this crate's code.
+        out += &match good.is_empty() || !asks {
             true => " - |".into(),
             false => format!(" {:.0} |", steps as f64 * 60_000.0 / total),
         };
@@ -367,7 +368,12 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    println!("{count} runs per request, milliseconds from the request");
+    // The rules are compiled the first time they are used, once per process.
+    let first = run(&REQUESTS[0], &Planner::AtOnce).await;
+    println!(
+        "{count} runs per request, milliseconds from the request (the first step ever took {:.0} ms)",
+        first.clock.ms(Mark::Verified).unwrap_or(f64::NAN)
+    );
     let mut all_worked = true;
     for (name, planner) in &planners {
         let mut rows = Vec::new();
@@ -383,7 +389,7 @@ async fn main() -> ExitCode {
             }
             rows.push((request, runs));
         }
-        println!("{}", table(name, &rows));
+        println!("{}", table(name, matches!(planner, Planner::Server { .. }), &rows));
     }
     if all_worked {
         ExitCode::SUCCESS
