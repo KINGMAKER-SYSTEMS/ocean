@@ -42,9 +42,9 @@ All exposed to the agent, permission-gated except the read-only ones:
 | Tool | Permission | What it does |
 |---|---|---|
 | `browser_navigate` | ✅ prompts | Go to a URL |
-| `browser_read_page` | read-only | Structured read: title, URL, interactive elements (each with a `ref`), visible text, `visual_hint` |
-| `browser_screenshot` | read-only | PNG of the page (for visual pages / canvas / video) |
-| `browser_click` | ✅ prompts | Click by `ref` (from read_page) or `x`/`y` pixel |
+| `browser_read_page` | read-only | Structured read: title, URL, interactive elements (each with a `ref`), visible text, `visual_hint`. Shorter for small models; `truncated` says how much there was |
+| `browser_screenshot` | read-only | JPEG of the page (for visual pages / canvas / video), at most 1280 pixels wide, with the factor that turns image pixels into click coordinates |
+| `browser_click` | ✅ prompts | Click by `ref` (from read_page) or `x`/`y` pixel. A `ref` that matches no element, or several, clicks nothing |
 | `browser_type` | ✅ prompts | Type into the focused element |
 | `browser_key` | ✅ prompts | Press a key (Enter, Tab, …) |
 | `browser_scroll` | read-only | Scroll by a pixel delta |

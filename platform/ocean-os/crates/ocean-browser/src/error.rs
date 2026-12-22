@@ -16,6 +16,12 @@ pub enum BrowserError {
     Cdp(String),
     #[error("element not found: {0}")]
     ElementNotFound(String),
+    #[error("page changed since it was read; call browser_read_page again and use the new ref")]
+    StaleRef,
+    #[error("ref matches {1} elements: {0}; call browser_read_page again and use one of its refs")]
+    AmbiguousRef(String, usize),
+    #[error("screenshot too large to send ({0} bytes after shrinking); try full_page=false or read the page as text")]
+    ScreenshotTooLarge(usize),
     #[error("timeout: {0}")]
     Timeout(String),
 }

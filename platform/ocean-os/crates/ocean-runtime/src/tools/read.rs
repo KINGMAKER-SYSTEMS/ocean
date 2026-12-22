@@ -1162,4 +1162,59 @@ mod tests {
         );
         assert!(!err.contains("artifact not found"));
     }
+
+    #[test]
+    fn same_file_version_true_for_untouched_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "hello").unwrap();
+        let before = std::fs::metadata(&file).unwrap();
+        let after = std::fs::metadata(&file).unwrap();
+        assert!(same_file_version(&before, &after));
+    }
+
+    #[test]
+    fn same_file_version_false_after_append() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "hello").unwrap();
+        let before = std::fs::metadata(&file).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap();
+        f.write_all(b" world").unwrap();
+        drop(f);
+        let after = std::fs::metadata(&file).unwrap();
+        assert!(!same_file_version(&before, &after));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_file_version_false_for_different_file_with_same_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        std::fs::write(&a, "same bytes").unwrap();
+        std::fs::write(&b, "same bytes").unwrap();
+        let ma = std::fs::metadata(&a).unwrap();
+        let mb = std::fs::metadata(&b).unwrap();
+        assert!(!same_file_version(&ma, &mb));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_file_version_false_after_rename_replace_with_same_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        let tmp = dir.path().join("a.txt.tmp");
+        std::fs::write(&file, "before").unwrap();
+        let before = std::fs::metadata(&file).unwrap();
+        std::fs::write(&tmp, "after!").unwrap();
+        std::fs::rename(&tmp, &file).unwrap();
+        let after = std::fs::metadata(&file).unwrap();
+        assert_eq!(before.len(), after.len());
+        assert!(!same_file_version(&before, &after));
+    }
 }
