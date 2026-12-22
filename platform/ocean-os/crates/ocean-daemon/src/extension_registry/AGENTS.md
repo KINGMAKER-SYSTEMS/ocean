@@ -61,7 +61,8 @@ schema, digest and descriptor authority in `../extension_registry.rs`.
   authorize later stages, or release the live migration hold.
 - Startup recovery runs once, awaited, before the supervisor exists. It returns
   early unless `recovery_needed` finds `extensions/` or an unpublished bootstrap
-  root, so other config folders never gain the acquisition lock file. A busy or
+  root, so other config folders never gain the acquisition lock file. Only a
+  real directory counts as such a root; a file or link by that name stays. A busy or
   failed recovery is logged by code and left to the next change or start.
 - A test that installs a package holds `TEST_GATE_LOCK`, and takes it before the
   environment lock when it needs both.

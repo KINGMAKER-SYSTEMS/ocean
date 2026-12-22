@@ -119,6 +119,36 @@ async fn recovery_creates_nothing_without_an_extension() {
     assert_eq!(names(), [".extensions-acquisition.lock", "projects.json"]);
 }
 
+/// Only a folder can be an interrupted first install. A file or a link by such
+/// a name is not the writer's, alone or beside a real leftover.
+#[tokio::test]
+async fn recovery_keeps_files_and_links_with_a_leftover_name() {
+    let config = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("note"), "keep").unwrap();
+    let leftover = || {
+        let name = format!(".extensions-bootstrap-{}", Uuid::new_v4());
+        config.path().join(name)
+    };
+    let (file, link, folder) = (leftover(), leftover(), leftover());
+    fs::write(&file, "keep").unwrap();
+    std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+    let kept = || {
+        assert_eq!(fs::read(&file).unwrap(), b"keep");
+        assert_eq!(fs::read_link(&link).unwrap(), outside.path());
+        assert_eq!(fs::read(link.join("note")).unwrap(), b"keep");
+    };
+
+    recover_at_startup(config.path().to_path_buf()).await;
+    kept();
+    assert_eq!(fs::read_dir(config.path()).unwrap().count(), 2);
+
+    fs::create_dir(&folder).unwrap();
+    recover_at_startup(config.path().to_path_buf()).await;
+    kept();
+    assert!(!folder.exists());
+}
+
 /// `main` reaches the host through the awaited function above, on a live line,
 /// before the router is served.
 #[test]

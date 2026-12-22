@@ -1177,7 +1177,9 @@ impl RegistryWriter {
         let mut report = RecoveryReport::default();
         if sweep.is_some() {
             for name in raw_names(&config).map_err(unavailable)? {
-                if name.to_str().is_ok_and(is_bootstrap_name) {
+                if name.to_str().is_ok_and(is_bootstrap_name)
+                    && is_dir_at(&config, &name).map_err(unavailable)? == Some(true)
+                {
                     custody.as_ref().expect("sweep owns custody").validate()?;
                     remove_tree_at(&config, &name, 0).map_err(unavailable)?;
                     report.orphans_removed += 1;
@@ -2681,7 +2683,8 @@ fn canonical_uuid(text: &str) -> bool {
     Uuid::parse_str(text).is_ok_and(|uuid| uuid.to_string() == text)
 }
 
-/// The private root of a first install that has not been published.
+/// The private root of a first install that has not been published. The writer
+/// only makes directories by this name, so callers leave files and links alone.
 fn is_bootstrap_name(name: &str) -> bool {
     name.strip_prefix(BOOTSTRAP_PREFIX)
         .is_some_and(canonical_uuid)
@@ -2694,7 +2697,9 @@ pub(crate) fn recovery_needed(config_dir: &FsPath) -> bool {
     match fs::read_dir(config_dir) {
         Ok(entries) => entries.flatten().any(|entry| {
             let name = entry.file_name();
-            name == "extensions" || name.to_str().is_some_and(is_bootstrap_name)
+            name == "extensions"
+                || name.to_str().is_some_and(is_bootstrap_name)
+                    && entry.file_type().is_ok_and(|kind| kind.is_dir())
         }),
         Err(error) => error.kind() != io::ErrorKind::NotFound,
     }
@@ -3046,12 +3051,9 @@ fn raw_names(directory: &File) -> io::Result<Vec<CString>> {
     Ok(names)
 }
 
-/// Descriptor-relative recursive removal that never follows a symlink: a
-/// non-directory row (including a symlink) is unlinked itself.
-fn remove_tree_at(parent: &File, name: &CStr, depth: usize) -> io::Result<()> {
-    if depth > MAX_REMOVAL_DEPTH {
-        return Err(io::Error::other("removal depth exceeded"));
-    }
+/// Whether an entry is itself a directory, not a link to one. `None` when it
+/// does not exist.
+fn is_dir_at(parent: &File, name: &CStr) -> io::Result<Option<bool>> {
     let mut status = std::mem::MaybeUninit::<libc::stat>::zeroed();
     // SAFETY: parent/name are live; status is writable.
     if unsafe {
@@ -3065,14 +3067,26 @@ fn remove_tree_at(parent: &File, name: &CStr, depth: usize) -> io::Result<()> {
     {
         let error = io::Error::last_os_error();
         return if error.raw_os_error() == Some(libc::ENOENT) {
-            Ok(())
+            Ok(None)
         } else {
             Err(error)
         };
     }
     // SAFETY: fstatat initialized status on success.
     let status = unsafe { status.assume_init() };
-    if status.st_mode & libc::S_IFMT == libc::S_IFDIR {
+    Ok(Some(status.st_mode & libc::S_IFMT == libc::S_IFDIR))
+}
+
+/// Descriptor-relative recursive removal that never follows a symlink: a
+/// non-directory row (including a symlink) is unlinked itself.
+fn remove_tree_at(parent: &File, name: &CStr, depth: usize) -> io::Result<()> {
+    if depth > MAX_REMOVAL_DEPTH {
+        return Err(io::Error::other("removal depth exceeded"));
+    }
+    let Some(is_dir) = is_dir_at(parent, name)? else {
+        return Ok(());
+    };
+    if is_dir {
         let child = open_dir_nofollow(parent, name)?;
         for entry in raw_names(&child)? {
             remove_tree_at(&child, &entry, depth + 1)?;

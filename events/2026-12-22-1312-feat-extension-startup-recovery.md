@@ -10,4 +10,4 @@
 
 The registry writer could already recover from its journal, but nothing called it at startup. The daemon now runs that recovery before it creates the extension supervisor or serves a route. A change interrupted before its commit point is undone and one interrupted after it is finished. If recovery fails, the daemon logs one fixed code and starts anyway, and a half-changed registry stays unreadable.
 
-A config folder without extensions is left alone: recovery returns before it creates its lock file. No route or command changes the registry yet, so ordinary installations see no difference. Ported from the earlier repository's extension work, with the check for an empty config folder added.
+A config folder without extensions is left alone: recovery returns before it creates its lock file. The leftover folder of an interrupted first install is removed; a plain file or a link with such a name is kept. No route or command changes the registry yet, so ordinary installations see no difference. Ported from the earlier repository's extension work, with the check for an empty config folder added.
