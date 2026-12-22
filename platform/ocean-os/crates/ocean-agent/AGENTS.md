@@ -250,8 +250,13 @@ transcripts by session id.
   after the surface flag in each new user message. Keep it out of the system
   prompt and tool list, and never rewrite an accepted message: a goal change
   must not cost the provider's cached prefix. The text stays one quoted JSON
-  string, `strip_goal_block` hides the block from people, the turn after a goal
-  ends retracts it once, and Room sessions neither accept nor show one. Verify
+  string with Unicode line breaks and direction marks escaped, the size limit
+  applies to that string, and `strip_goal_block` hides the block from people.
+  The turn after a goal ends retracts it once; the newest stored block decides
+  whether that is owed, because an older daemon drops the saved flag. A stored
+  goal this daemon cannot read is ignored, never a failed load. `room_session`
+  latches on load once a Room has used the session: it drops the goal, refuses
+  new ones, and no later turn clears it. Verify
   `cargo test --locked -p ocean-agent --lib goal`.
 - Session model-pin provenance uses the existing monotonic `config_revision`:
   a positive revision proves an explicit config mutation, while revision zero

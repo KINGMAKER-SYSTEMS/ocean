@@ -22385,7 +22385,7 @@ esac
             ),
             (
                 json!({"action": "set", "text": "x".repeat(4001)}),
-                "goal is longer than 4000 bytes",
+                "goal is longer than 4000 bytes (line breaks and quotes count double)",
             ),
             (json!({"action": "set"}), "invalid_request"),
             (json!({"action": "pause"}), "invalid_request"),
@@ -22428,9 +22428,16 @@ esac
         let missing = ocean_core::SessionId::new_v4();
         let (status, _) = patch(missing, json!({"action": "clear"})).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        let (status, body) = patch(create("room"), json!({"action": "set", "text": "mine"})).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert_eq!(body["error"], "a room session cannot have a goal");
+        let room = create("room");
+        // A direct turn takes over the client type, not the refusal.
+        for client in ["room", "tui"] {
+            let mut stored = state.runtime.session_write_for_test(room);
+            stored.client_type = Some(client.into());
+            state.runtime.save_session_for_test(stored);
+            let (status, body) = patch(room, json!({"action": "set", "text": "mine"})).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{client}");
+            assert_eq!(body["error"], "a room session cannot have a goal");
+        }
 
         let history = state.agent_events.history.lock().unwrap();
         let announced: Vec<_> = history

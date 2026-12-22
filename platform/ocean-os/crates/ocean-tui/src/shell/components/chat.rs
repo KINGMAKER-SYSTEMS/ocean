@@ -3353,15 +3353,17 @@ impl ChatComponent {
             "/cd" => Some(Action::SwitchProject(args.trim().to_string())),
             "/providers" => Some(Action::OpenProviders),
             "/compact" => Some(Action::CompactSession),
-            "/goal" => {
-                let args = args.trim();
-                Some(Action::Goal(match args.to_ascii_lowercase().as_str() {
-                    "" => None,
-                    "done" => Some(SessionGoalUpdate::Complete),
-                    "clear" => Some(SessionGoalUpdate::Clear),
-                    _ => Some(SessionGoalUpdate::Set { text: args.into() }),
-                }))
-            }
+            "/goal" => Some(Action::Goal(match args.to_ascii_lowercase().as_str() {
+                "" => None,
+                "done" => Some(SessionGoalUpdate::Complete),
+                "clear" => Some(SessionGoalUpdate::Clear),
+                _ => {
+                    // The daemon may refuse it, so ↑ has to bring it back.
+                    self.history.push(&format!("{name} {args}"));
+                    self.reset_history_nav();
+                    Some(SessionGoalUpdate::Set { text: args.into() })
+                }
+            })),
             "/copy" => match self.last_reply() {
                 Some(text) => Some(Action::CopyToClipboard(text)),
                 None => Some(Action::Status("nothing to copy yet".into())),
@@ -7395,6 +7397,28 @@ mod tests {
                 "{args:?}: {action:?}"
             );
         }
+    }
+
+    /// The daemon refuses a goal while a turn runs and one that is too long.
+    #[test]
+    fn a_typed_goal_can_be_recalled_after_a_refusal() {
+        let mut chat = chat_with_hist(&["earlier prompt"]);
+        for busy in [false, true] {
+            chat.busy = busy;
+            let typed = format!("/goal keep the redirects\nworking {busy}");
+            chat.input = typed.clone();
+            let action = chat.handle_key(key(KeyCode::Enter));
+            assert!(matches!(action, Some(Action::Goal(Some(_)))), "{action:?}");
+            assert_eq!(chat.input, "");
+            chat.handle_key(key(KeyCode::Up));
+            assert_eq!(chat.input, typed);
+        }
+        // Showing or ending the goal leaves nothing worth recalling.
+        let entries = chat.history.len();
+        for args in ["", "done", "clear"] {
+            chat.run_slash("/goal", args);
+        }
+        assert_eq!(chat.history.len(), entries);
     }
 
     #[test]

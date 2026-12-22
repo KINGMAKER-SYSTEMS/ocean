@@ -116,6 +116,10 @@ pub struct Session {
     /// when compaction has folded that block into a summary.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) goal_in_context: bool,
+    /// A Room has used this session. Never cleared: several people may post
+    /// here, so it holds no goal. See [`Session::settle_room_use`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) room_session: bool,
 }
 
 /// Wire mirror of [`Session`] used for `#[serde(from = "SessionWire")]` so
@@ -168,10 +172,12 @@ struct SessionWire {
     durable_turn: Option<ocean_core::DurableSessionTurn>,
     #[serde(default)]
     pending_continuation: Option<ocean_core::PendingContinuation>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "goal::read_stored")]
     goal: Option<SessionGoal>,
     #[serde(default)]
     goal_in_context: bool,
+    #[serde(default)]
+    room_session: bool,
 }
 
 impl From<SessionWire> for Session {
@@ -183,7 +189,7 @@ impl From<SessionWire> for Session {
             }
             None => None,
         };
-        Self {
+        let mut session = Self {
             id: raw.id,
             created_ms: raw.created_ms,
             updated_ms: raw.updated_ms,
@@ -211,7 +217,10 @@ impl From<SessionWire> for Session {
             pending_continuation: raw.pending_continuation,
             goal: raw.goal,
             goal_in_context: raw.goal_in_context,
-        }
+            room_session: raw.room_session,
+        };
+        session.settle_room_use();
+        session
     }
 }
 
@@ -272,6 +281,7 @@ impl Session {
             pending_continuation: None,
             goal: None,
             goal_in_context: false,
+            room_session: false,
         }
     }
 
@@ -2236,6 +2246,7 @@ mod history_search_tests {
             pending_continuation: None,
             goal: None,
             goal_in_context: false,
+            room_session: false,
         }
     }
 

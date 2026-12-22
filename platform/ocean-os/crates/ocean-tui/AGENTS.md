@@ -332,7 +332,9 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 - `/goal` (`/goal <text>`, `/goal done`, `/goal clear`, bare to show) reads and
   writes the daemon's stored goal and keeps no local copy. One request runs at a
   time; a busy session is reported, not retried, and an answer for a session
-  that is no longer open is dropped. Verify `cargo test --locked -p ocean-tui goal`.
+  that is no longer open is dropped. A typed goal goes into the prompt history,
+  so ↑ brings back one the daemon refused. Verify
+  `cargo test --locked -p ocean-tui goal`.
 - The upper right rail is a mutable Work Surface slot, not a Files-owned pane.
   Its typed representations currently include explicit `Files`, session-scoped
   `Usage`, and daemon-wide `Workflow`; domain projections keep their real schemas

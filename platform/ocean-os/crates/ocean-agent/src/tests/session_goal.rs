@@ -113,7 +113,7 @@ async fn each_turn_carries_the_current_goal_and_keeps_the_cached_prefix() {
     }
     // The turn after a goal ends retracts it once, then nothing is added.
     assert!(
-        texts[4].contains("ended the earlier session goal (done)") && !texts[4].contains("Goal:")
+        texts[4].contains("earlier session goal has ended (done)") && !texts[4].contains("Goal:")
     );
     assert!(texts[7].contains("removed") && !texts[7].contains("Goal:"));
     assert_eq!(texts[0], "[TUI] one");
@@ -236,32 +236,56 @@ async fn goal_survives_compaction() {
 }
 
 /// Several people post into a Room session, so nobody may set a goal there and
-/// no goal steers a Room turn, not even one set before the Room used it.
+/// no goal steers a Room turn. A direct turn in between changes neither.
 #[tokio::test]
 async fn room_sessions_have_no_goal() {
     let dir = tempfile::tempdir().unwrap();
     let requests = Arc::new(Requests::default());
     let rt = goal_runtime(dir.path(), &requests);
+    let refused = |rt: &AgentRuntime, lease: &SessionOperationLease| {
+        let error = rt
+            .update_session_goal_with_lease(lease, set("mine now"))
+            .unwrap_err();
+        assert_eq!(error.downcast_ref(), Some(&SessionGoalError::RoomSession));
+    };
+
+    let id = SessionId::new_v4();
+    turn(&rt, id, "room post", "room").await;
+    refused(&rt, &rt.session_operation(id).await);
+    turn(&rt, id, "direct", "tui").await;
+    refused(&rt, &rt.session_operation(id).await);
+    turn(&rt, id, "direct again", "tui").await;
+    // The mark is on the record, not in the daemon.
+    let rt = goal_runtime(dir.path(), &requests);
+    refused(&rt, &rt.session_operation(id).await);
+    turn(&rt, id, "room post two", "room").await;
+    for request in requests.0.lock().unwrap().drain(..) {
+        assert!(!bytes(&request.messages).contains("goal"));
+    }
+
+    // A goal set before a Room used the session: its old message stays, so the
+    // first Room turn says it ended, and later turns add nothing.
     let id = SessionId::new_v4();
     turn(&rt, id, "one", "tui").await;
-    assert!(update(&rt, id, set("ship it")).await);
-    turn(&rt, id, "two", "room").await;
-    assert_eq!(
-        requests
-            .0
-            .lock()
-            .unwrap()
-            .last()
-            .map(latest_user_text)
-            .unwrap()
-            .lines()
-            .last(),
-        Some("[?] two")
-    );
+    assert!(update(&rt, id, set("alices goal")).await);
+    turn(&rt, id, "two", "tui").await;
+    turn(&rt, id, "three", "room").await;
+    turn(&rt, id, "four", "room").await;
+    turn(&rt, id, "five", "tui").await;
+    refused(&rt, &rt.session_operation(id).await);
+    let config = rt.session_model_config_optional(id).unwrap().unwrap();
+    assert_eq!(config.goal, None);
 
-    let lease = rt.session_operation(id).await;
-    let error = rt
-        .update_session_goal_with_lease(&lease, set("mine now"))
-        .unwrap_err();
-    assert_eq!(error.downcast_ref(), Some(&SessionGoalError::RoomSession));
+    let requests = requests.0.lock().unwrap();
+    let active: Vec<bool> = requests
+        .iter()
+        .map(|request| {
+            ocean_protocol::session_goal::newest(&request.messages)
+                .is_some_and(|(_, block)| ocean_protocol::session_goal::is_active(block))
+        })
+        .collect();
+    assert_eq!(active, [false, true, false, false, false]);
+    let last = bytes(&requests[4].messages);
+    assert_eq!(last.matches("session goal has ended (removed)").count(), 1);
+    assert_eq!(last.matches("alices goal").count(), 1);
 }

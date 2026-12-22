@@ -2541,7 +2541,11 @@ fn tool_results(context: &Context) -> usize {
 /// request must stay inside the trim's budget: window, less the reply, the
 /// system prompt and the 5% margin that also covers the uncounted tool schemas.
 async fn tight_window_requests(prompt: &str, bytes: usize) -> Vec<Context> {
-    const WINDOW: u32 = 8_000;
+    window_requests(prompt, bytes, 8_000).await
+}
+
+/// [`tight_window_requests`] against a window of `window` tokens.
+async fn window_requests(prompt: &str, bytes: usize, window: u32) -> Vec<Context> {
     const REPLY: u32 = 1_000;
     const SYSTEM: &str = "test system";
     let provider = Arc::new(MockProvider::new(vec![
@@ -2555,7 +2559,7 @@ async fn tight_window_requests(prompt: &str, bytes: usize) -> Vec<Context> {
             "mesh",
             "local-model",
             "http://peer.invalid/v1",
-            WINDOW,
+            window,
             REPLY,
         ),
         SYSTEM,
@@ -2570,7 +2574,7 @@ async fn tight_window_requests(prompt: &str, bytes: usize) -> Vec<Context> {
     assert_no_orphan_tool_use(&run.messages);
     assert_eq!(provider.call_count(), 4);
     let contexts = provider.contexts();
-    let budget = (WINDOW - REPLY) as usize - estimated_tokens(&SYSTEM) - WINDOW as usize / 20;
+    let budget = (window - REPLY) as usize - estimated_tokens(&SYSTEM) - window as usize / 20;
     for context in &contexts {
         let size: usize = context.messages.iter().map(estimated_tokens).sum();
         assert!(size <= budget, "{size} > {budget}: {context:#?}");
@@ -2616,6 +2620,31 @@ async fn an_instruction_past_the_trimming_margin_is_not_brought_back() {
     let prompt = format!("Read with bulk three times. {}", "context ".repeat(300));
     let contexts = tight_window_requests(&prompt, 12_000).await;
     assert!(user_texts(contexts.last().unwrap()).is_empty());
+}
+
+/// The longest goal ocean-agent accepts, on a local model's default window: the
+/// turn's request and the goal stay in every round.
+#[tokio::test]
+async fn a_long_session_goal_does_not_cost_the_turn_its_instruction() {
+    use ocean_protocol::session_goal::{ACTIVE_LINE, FOOTER, HEADER};
+    let goal = |words: &str| format!("[TUI] {HEADER}Goal set.{ACTIVE_LINE}\"{words}\"{FOOTER}");
+    let prompt = format!("{}Read with bulk three times.", goal(&"g".repeat(4_000)));
+    let contexts = window_requests(&prompt, 22_000, 16_384).await;
+    // The window cannot hold the whole loop, so something was trimmed.
+    assert!(tool_results(contexts.last().unwrap()) < 3);
+    for context in &contexts {
+        assert_eq!(user_texts(context), vec![prompt.clone()]);
+    }
+
+    // The goal is no way around the limits: neither a long request beside it
+    // nor a block no session accepts comes back.
+    for prompt in [
+        format!("{}{}", goal("short"), "context ".repeat(500)),
+        format!("{}Read three times.", goal(&"g".repeat(20_000))),
+    ] {
+        let contexts = window_requests(&prompt, 22_000, 16_384).await;
+        assert!(user_texts(contexts.last().unwrap()).is_empty());
+    }
 }
 
 /// Runs three tool rounds of about 3,000 estimated tokens each on `provider`

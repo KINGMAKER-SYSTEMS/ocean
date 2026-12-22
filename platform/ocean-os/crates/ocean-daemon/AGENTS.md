@@ -712,8 +712,8 @@ target.
   500s. The same route reads and changes the session goal: `goal` is always in
   the response (`null` when there is none) and must be the only key of its
   PATCH. It takes the session lease like every other write (409 while a turn
-  runs), leaves the model and `config_revision` alone, answers 403 for a Room
-  session, and announces a real change as the scoped extension event
+  runs), leaves the model and `config_revision` alone, answers 403 for a session
+  a Room has ever used, and announces a real change as the scoped extension event
   `ocean.session_goal_changed` with the status, never the text. Verify
   `cargo test --locked -p ocean-daemon --bin ocean-daemon session_config_goal`.
   `model_source` comes from ocean-agent's persisted `config_revision`
