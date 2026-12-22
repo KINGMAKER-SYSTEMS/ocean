@@ -395,14 +395,99 @@ struct CompletionTokensDetails {
 
 pub struct OpenAiProvider {
     client: reqwest::Client,
+    /// For local routes: the transport idle window is the local first-token
+    /// window, so a long prefill or a model loading its weights is waited for.
+    /// Once tokens flow, the stream loop enforces the normal stall window
+    /// between them.
+    local_client: reqwest::Client,
+}
+
+/// Longest a local route may stay silent before its first token:
+/// `OCEAN_LOCAL_FIRST_TOKEN_SECS`. Unset, empty, zero or invalid means
+/// [`DEFAULT_LOCAL_FIRST_TOKEN_SECS`]. Never shorter than the stall window.
+pub const LOCAL_FIRST_TOKEN_ENV: &str = "OCEAN_LOCAL_FIRST_TOKEN_SECS";
+
+/// Ten minutes: a long prompt's prefill or a cold weight load on a large local
+/// model can outlast the 120s stall window.
+pub const DEFAULT_LOCAL_FIRST_TOKEN_SECS: u64 = 600;
+
+fn local_first_token_window(stall: std::time::Duration) -> std::time::Duration {
+    first_token_window_from(std::env::var(LOCAL_FIRST_TOKEN_ENV).ok().as_deref(), stall)
+}
+
+fn first_token_window_from(raw: Option<&str>, stall: std::time::Duration) -> std::time::Duration {
+    let configured = raw
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .unwrap_or(DEFAULT_LOCAL_FIRST_TOKEN_SECS);
+    std::time::Duration::from_secs(configured).max(stall)
+}
+
+/// Whether `provider` at `base_url` is a local route (see [`local_provider`]).
+pub fn is_local_route(provider: &str, base_url: &str) -> bool {
+    local_provider(provider, base_url)
+}
+
+/// A rough bucket (`"0"`, `"1"` or `"several"`) for how many turns wait ahead
+/// of a request at the local gate. `None` when the route has no host queue, or
+/// when the queue folder could be shared with other users (not owned by this
+/// user, or writable by others), so one user never learns another's load.
+#[cfg(unix)]
+pub fn gate_queue_ahead(provider: &str, base_url: &str, model: &str) -> Option<&'static str> {
+    use std::os::unix::fs::MetadataExt;
+    if !gated_provider(provider, base_url) {
+        return None;
+    }
+    let dir = local_gate_dir();
+    let meta = std::fs::metadata(&dir).ok()?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
+        return None;
+    }
+    let key = host_gate_key(
+        &std::env::var(LOCAL_SERVER_ENV).unwrap_or_default(),
+        base_url,
+        model,
+    );
+    let queued = gate_status(&dir)
+        .ok()?
+        .into_iter()
+        .find(|status| status.key == key)
+        .map_or(0, |status| status.queued);
+    Some(match queued.saturating_sub(1) {
+        0 => "0",
+        1 => "1",
+        _ => "several",
+    })
+}
+
+#[cfg(not(unix))]
+pub fn gate_queue_ahead(_provider: &str, _base_url: &str, _model: &str) -> Option<&'static str> {
+    None
+}
+
+/// A route served from this machine or its mesh: the named local providers,
+/// and `openai-compatible` on a loopback URL. Everything else is a cloud route
+/// and keeps the plain transport timeouts.
+fn local_provider(provider: &str, base_url: &str) -> bool {
+    match provider {
+        "mesh" | "ollama" | "llama-cpp" => true,
+        "openai-compatible" => loopback_url(base_url),
+        _ => false,
+    }
 }
 
 impl OpenAiProvider {
     pub fn new() -> Self {
         // OCEAN-221: streaming SSE client with connect + idle (read) timeouts
         // and NO total request timeout, so long completions are never cut off.
+        let stall = crate::http::StreamingTimeouts::from_env().stall;
         Self {
             client: crate::http::streaming_client(),
+            local_client: crate::http::streaming_client_builder()
+                .read_timeout(local_first_token_window(stall))
+                .build()
+                .expect("build local streaming reqwest client"),
         }
     }
 }
@@ -1080,7 +1165,54 @@ pub const LOCAL_GATE_DIR_ENV: &str = "OCEAN_LOCAL_GATE_DIR";
 /// shared with every other Ocean process on the host. Dropping it frees both.
 struct GatePermit {
     _process: tokio::sync::OwnedSemaphorePermit,
+    /// Server slot, taken after the model slot.
+    _server: Option<std::fs::File>,
     _host: Option<std::fs::File>,
+}
+
+/// Opt-in names for servers reached by more than one URL, as `url=name`
+/// entries separated by commas (same form as [`LOCAL_PARALLEL_ENV`]). URLs
+/// given one name share the host-wide queue for each model. Aliases cannot be
+/// seen from a URL (a relay and a direct port look unrelated), so nothing is
+/// merged unless named here.
+pub const LOCAL_SERVER_ENV: &str = "OCEAN_LOCAL_SERVER";
+
+/// Optional limit across all models on one named server, as `name=n`
+/// entries separated by commas (names from [`LOCAL_SERVER_ENV`]). A turn
+/// takes its model's slot first, then a server slot, always in that order, so
+/// two turns never wait on each other. Unset, a server has no cap of its own.
+pub const LOCAL_SERVER_PARALLEL_ENV: &str = "OCEAN_LOCAL_SERVER_PARALLEL";
+
+/// The server name `spec` (a [`LOCAL_SERVER_ENV`] value) gives `base_url`.
+fn server_name<'a>(spec: &'a str, base_url: &str) -> Option<&'a str> {
+    let url = base_url.trim_end_matches('/');
+    spec.split(',').find_map(|entry| {
+        let (key, name) = entry.split_once('=')?;
+        let name = name.trim();
+        (key.trim().trim_end_matches('/') == url && !name.is_empty()).then_some(name)
+    })
+}
+
+/// The server-wide slot key and count for `base_url`, when its server is
+/// named and given a cap of at least 1.
+fn server_cap(names: &str, caps: &str, base_url: &str) -> Option<(u64, usize)> {
+    let name = server_name(names, base_url)?;
+    let cap = caps.split(',').find_map(|entry| {
+        let (key, n) = entry.split_once('=')?;
+        (key.trim() == name)
+            .then(|| n.trim().parse::<usize>().ok())
+            .flatten()
+    })?;
+    (cap >= 1).then(|| (gate_key(&format!("server-cap:{name}"), ""), cap))
+}
+
+/// The host-wide gate key: by server name when `spec` names `base_url`,
+/// otherwise by the URL itself ([`gate_key`]).
+fn host_gate_key(spec: &str, base_url: &str, model: &str) -> u64 {
+    match server_name(spec, base_url) {
+        Some(name) => gate_key(&format!("server:{name}"), model),
+        None => gate_key(base_url, model),
+    }
 }
 
 /// FNV-1a: a lock file name that every Ocean build on the host agrees on.
@@ -1098,35 +1230,97 @@ fn gate_key(base_url: &str, model: &str) -> u64 {
     hash
 }
 
-/// Admit one request to `model` at `base_url`: first this process's gate, then
-/// a host-wide slot, so daemons in separate processes sharing one local server
-/// also wait their turn instead of queueing silently at the server.
+/// Longest a turn waits in a local model's line, in seconds:
+/// `OCEAN_LOCAL_GATE_WAIT_SECS`. Past it the turn fails with
+/// [`crate::error::LOCAL_UNAVAILABLE`] so it can fail over to another local
+/// route. Unset, zero or unparsable means wait as long as it takes.
+pub const LOCAL_GATE_WAIT_ENV: &str = "OCEAN_LOCAL_GATE_WAIT_SECS";
+
+/// The configured wait limit, if any.
+fn gate_wait_limit() -> Option<std::time::Duration> {
+    gate_wait_limit_from(std::env::var(LOCAL_GATE_WAIT_ENV).ok().as_deref())
+}
+
+fn gate_wait_limit_from(raw: Option<&str>) -> Option<std::time::Duration> {
+    raw.and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .map(std::time::Duration::from_secs)
+}
+
+/// Run `wait` (a line for `model`) for at most `limit`. A wait that runs out
+/// reports a busy model; a cancelled wait is passed through as cancelled, since
+/// the operator stopped it and the model was not shown to be busy. Dropping the
+/// timed-out wait gives up its place in line.
+async fn within_gate_wait<T>(
+    limit: Option<std::time::Duration>,
+    model: &str,
+    wait: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let Some(limit) = limit else {
+        return wait.await;
+    };
+    match tokio::time::timeout(limit, wait).await {
+        Ok(result) => result,
+        Err(_) => Err(Error::ProviderError {
+            status: 503,
+            body: format!(
+                "{}{model} is busy: waited {}s in line",
+                crate::error::LOCAL_UNAVAILABLE,
+                limit.as_secs()
+            ),
+        }),
+    }
+}
+
+/// Admit one request to `model` at `base_url`, waiting at most
+/// `OCEAN_LOCAL_GATE_WAIT_SECS` ([`acquire_gate_unbounded`] otherwise).
 async fn acquire_gate(
     provider: &str,
     base_url: &str,
     model: &str,
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<GatePermit> {
+    within_gate_wait(
+        gate_wait_limit(),
+        model,
+        acquire_gate_unbounded(provider, base_url, model, cancel),
+    )
+    .await
+}
+
+/// Admit one request to `model` at `base_url`: first this process's gate, then
+/// a host-wide slot, so daemons in separate processes sharing one local server
+/// also wait their turn instead of queueing silently at the server.
+async fn acquire_gate_unbounded(
+    provider: &str,
+    base_url: &str,
+    model: &str,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<GatePermit> {
     let process = acquire_mesh_gate(provider, base_url, model, cancel).await?;
+    let dir = local_gate_dir();
     let host = acquire_host_slot(
-        &default_or_env_gate_dir(),
+        &dir,
         gate_capacity(provider, base_url),
         base_url,
         model,
         cancel,
     )
     .await?;
+    // Server-wide cap, taken after the model slot (one lock order for all).
+    let server = match server_cap(
+        &std::env::var(LOCAL_SERVER_ENV).unwrap_or_default(),
+        &std::env::var(LOCAL_SERVER_PARALLEL_ENV).unwrap_or_default(),
+        base_url,
+    ) {
+        Some((key, cap)) => acquire_host_key(&dir, cap, key, cancel).await?,
+        None => None,
+    };
     Ok(GatePermit {
         _process: process,
+        _server: server,
         _host: host,
     })
-}
-
-/// The host's gate directory: `OCEAN_LOCAL_GATE_DIR`, else the default.
-fn default_or_env_gate_dir() -> std::path::PathBuf {
-    std::env::var_os(LOCAL_GATE_DIR_ENV)
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(default_gate_dir)
 }
 
 /// The host's shared gate directory when `OCEAN_LOCAL_GATE_DIR` is unset.
@@ -1223,6 +1417,155 @@ fn take_ticket(dir: &std::path::Path, key: u64) -> std::io::Result<Ticket> {
     Ok(Ticket { path, _lock: lock })
 }
 
+/// The host-wide gate directory: `OCEAN_LOCAL_GATE_DIR`, else the default
+/// under the system temporary directory.
+pub fn local_gate_dir() -> std::path::PathBuf {
+    std::env::var_os(LOCAL_GATE_DIR_ENV)
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(default_gate_dir)
+}
+
+/// One host-wide gate queue as found on disk, keyed by its gate key.
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateStatus {
+    pub key: u64,
+    /// Slots held right now.
+    pub live: usize,
+    /// Slot files seen (the largest count any process has used for this key).
+    pub slots: usize,
+    /// Turns waiting in line.
+    pub queued: usize,
+    /// How long the oldest waiting turn has waited.
+    pub oldest: Option<std::time::Duration>,
+    /// Dead tickets (their owner exited) removed while reading.
+    pub healed: usize,
+}
+
+/// A waiter older than this with a slot free means the line is not moving.
+#[cfg(unix)]
+pub const GATE_STUCK_AFTER: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+#[cfg(unix)]
+impl GateStatus {
+    /// Turns wait while a slot is free: the line is not moving.
+    pub fn stuck(&self) -> bool {
+        self.queued > 0
+            && self.live < self.slots
+            && self.oldest.is_some_and(|age| age >= GATE_STUCK_AFTER)
+    }
+}
+
+#[cfg(unix)]
+impl std::fmt::Display for GateStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "model-gate {:016x} live {}/{}, queued {}, oldest pending {}",
+            self.key,
+            self.live,
+            self.slots,
+            self.queued,
+            self.oldest
+                .map_or_else(|| "-".to_string(), |age| format!("{}s", age.as_secs())),
+        )?;
+        if self.healed > 0 {
+            write!(f, ", removed {} dead tickets", self.healed)?;
+        }
+        if self.stuck() {
+            write!(f, ", STUCK")?;
+        }
+        Ok(())
+    }
+}
+
+/// Read every queue in the gate directory. Dead tickets are removed on the
+/// way (the same repair a waiter makes), so a line blocked only by them moves
+/// again; what is left and still stuck is reported as STUCK.
+#[cfg(unix)]
+pub fn gate_status(dir: &std::path::Path) -> std::io::Result<Vec<GateStatus>> {
+    use std::collections::BTreeMap;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut queues: BTreeMap<u64, GateStatus> = BTreeMap::new();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(text) = name.to_str() else { continue };
+        let Some((key, rest)) = text.split_once('-') else {
+            continue;
+        };
+        let Ok(key) = u64::from_str_radix(key, 16) else {
+            continue;
+        };
+        let status = queues.entry(key).or_insert(GateStatus {
+            key,
+            live: 0,
+            slots: 0,
+            queued: 0,
+            oldest: None,
+            healed: 0,
+        });
+        let path = dir.join(&name);
+        if let Some(stamp) = rest.strip_prefix("t-") {
+            match try_lock_file(&path, false) {
+                Ok(Some(_dead)) => {
+                    let _ = std::fs::remove_file(&path);
+                    status.healed += 1;
+                }
+                Ok(None) => {
+                    status.queued += 1;
+                    let born: u128 = stamp.get(..24).and_then(|n| n.parse().ok()).unwrap_or(now);
+                    let age = std::time::Duration::from_nanos(
+                        u64::try_from(now.saturating_sub(born)).unwrap_or(u64::MAX),
+                    );
+                    status.oldest = Some(status.oldest.map_or(age, |old| old.max(age)));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        } else if rest.ends_with(".lock") {
+            status.slots += 1;
+            // Free slots are taken and dropped at once; a waiter that polls in
+            // that instant simply tries again on its next poll.
+            match try_lock_file(&path, false) {
+                Ok(Some(_free)) => {}
+                Ok(None) => status.live += 1,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => status.slots -= 1,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(queues
+        .into_values()
+        .filter(|q| q.slots > 0 || q.queued > 0)
+        .collect())
+}
+
+/// A pending ticket lives only between being created and being moved into
+/// line, a few microseconds. One that is old and unlocked belongs to a process
+/// that died in between: remove it. A young one is left alone, since its owner
+/// may not have locked it yet.
+#[cfg(unix)]
+fn sweep_orphaned_pending(entry: &std::fs::DirEntry) {
+    const ORPHAN_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+    let old = entry
+        .metadata()
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age > ORPHAN_AGE);
+    if old && matches!(try_lock_file(&entry.path(), false), Ok(Some(_))) {
+        let _ = std::fs::remove_file(entry.path());
+    }
+}
+
 /// How many live tickets for `key` are ahead of `mine`. A ticket whose lock
 /// is free belongs to a waiter that died, and is removed.
 #[cfg(unix)]
@@ -1232,12 +1575,17 @@ fn tickets_ahead(
     mine: &std::path::Path,
 ) -> std::io::Result<usize> {
     let prefix = format!("{key:016x}-t-");
+    let pending = format!("{key:016x}-p-");
     let mine = mine.file_name().unwrap_or_default();
     let mut ahead = 0;
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(text) = name.to_str() else { continue };
+        if text.starts_with(&pending) {
+            sweep_orphaned_pending(&entry);
+            continue;
+        }
         if !text.starts_with(&prefix) || name.as_os_str() >= mine {
             continue;
         }
@@ -1302,7 +1650,22 @@ async fn acquire_host_slot(
     model: &str,
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<Option<std::fs::File>> {
-    let key = gate_key(base_url, model);
+    let key = host_gate_key(
+        &std::env::var(LOCAL_SERVER_ENV).unwrap_or_default(),
+        base_url,
+        model,
+    );
+    acquire_host_key(dir, slots, key, cancel).await
+}
+
+/// [`acquire_host_slot`] for an already-computed gate key.
+#[cfg(unix)]
+async fn acquire_host_key(
+    dir: &std::path::Path,
+    slots: usize,
+    key: u64,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<Option<std::fs::File>> {
     let degrade = |error: std::io::Error| {
         tracing::warn!(%error, dir = %dir.display(), "model gate unusable; gating this process only");
         Ok(None)
@@ -1390,10 +1753,13 @@ impl Provider for OpenAiProvider {
         let cancel = options.cancel.clone();
         let extra_headers: BTreeMap<String, String> = options.headers.clone();
         // Held until the response stream ends or is dropped.
+        let local_route = local_provider(&model.provider, &base_url);
+        let stall = crate::http::StreamingTimeouts::from_env().stall;
         let mesh_permit = if model.provider == "mesh" {
             Some(GatePermit {
                 _process: acquire_mesh_gate(&model.provider, &base_url, &model.id, cancel.as_ref())
                     .await?,
+                _server: None,
                 _host: None,
             })
         } else if gated_provider(&model.provider, &base_url) {
@@ -1407,7 +1773,12 @@ impl Provider for OpenAiProvider {
             cancel.as_ref(),
             options.retry_observer.as_ref(),
             |_| {
-                let client = self.client.clone();
+                let client = if local_route {
+                    self.local_client.clone()
+                } else {
+                    self.client.clone()
+                };
+                let model_id = model.id.clone();
                 let url = url.clone();
                 let api_key = api_key.clone();
                 let body = body.clone();
@@ -1426,14 +1797,28 @@ impl Provider for OpenAiProvider {
                     let r = match req.json(&body).send().await {
                         Ok(r) => r,
                         Err(e) => {
-                            return if e.is_timeout() || e.is_connect() {
+                            // A local server that let the first-token window
+                            // pass without answering is busy or hung, not a
+                            // network blip: re-sending would queue a second copy
+                            // behind the first and wait the whole window again.
+                            // Fail once (an availability error, so the turn can
+                            // still fail over to another route).
+                            return if e.is_timeout() && local_route {
+                                Attempt::Fatal(Error::ProviderError {
+                                    status: 503,
+                                    body: format!(
+                                        "{}{model_id} sent nothing within the first-token window",
+                                        crate::error::LOCAL_UNAVAILABLE
+                                    ),
+                                })
+                            } else if e.is_timeout() || e.is_connect() {
                                 Attempt::Retry {
                                     error: Error::from(e),
                                     retry_after: None,
                                 }
                             } else {
                                 Attempt::Fatal(Error::from(e))
-                            }
+                            };
                         }
                     };
                     let status = r.status();
@@ -1495,8 +1880,30 @@ impl Provider for OpenAiProvider {
             let mut saw_terminal = false;
             let mut usage = Usage::default();
             let mut response_model: Option<String> = None;
+            // Local routes: silence before the first token is bounded by the
+            // first-token window (the transport's idle timeout); after it, by
+            // the stall window, enforced here.
+            let mut token_started = false;
 
-            while let Some(ev) = sse.next().await {
+            loop {
+                let next = if local_route && token_started {
+                    match tokio::time::timeout(stall, sse.next()).await {
+                        Ok(next) => next,
+                        // The reply already finished (finish_reason seen);
+                        // only the closing [DONE] is late. Keep the reply.
+                        Err(_) if saw_terminal => break,
+                        Err(_) => {
+                            yield Err(Error::StreamDropped(format!(
+                                "local model sent nothing for {}s after tokens began",
+                                stall.as_secs()
+                            )));
+                            return;
+                        }
+                    }
+                } else {
+                    sse.next().await
+                };
+                let Some(ev) = next else { break };
                 if let Some(c) = &cancel_for_stream {
                     if c.is_cancelled() {
                         yield Err(Error::Cancelled);
@@ -1569,6 +1976,10 @@ impl Provider for OpenAiProvider {
                         saw_terminal = true;
                     }
                     if let Some(delta) = choice.delta {
+                        token_started |= delta.reasoning_content.as_deref().is_some_and(|t| !t.is_empty())
+                            || delta.refusal.as_deref().is_some_and(|t| !t.is_empty())
+                            || delta.content.as_deref().is_some_and(|t| !t.is_empty())
+                            || !delta.tool_calls.is_empty();
                         // Reasoning / chain-of-thought (DeepSeek reasoner & v4-pro,
                         // OpenAI o-series). Streams as its own block ahead of text.
                         if let Some(r) = delta.reasoning_content {
@@ -1773,11 +2184,9 @@ impl Provider for OpenAiProvider {
             let structured_pairs: Vec<(String, Value)> = tool_calls
                 .values()
                 .map(|tc| {
-                    let args = if tc.args.is_empty() {
-                        Value::Object(Default::default())
-                    } else {
-                        serde_json::from_str(&tc.args).unwrap_or(Value::Object(Default::default()))
-                    };
+                    // Fail closed on malformed text: a marker the
+                    // runtime refuses, never a silent `{}`.
+                    let args = crate::tool_args::finalize_tool_arguments(&tc.args);
                     (tc.name.clone(), args)
                 })
                 .collect();
@@ -1806,11 +2215,7 @@ impl Provider for OpenAiProvider {
                 out_content.push(Content::Text { text: text_buf.clone() });
             }
             for (i, tc) in tool_calls {
-                let args: Value = if tc.args.is_empty() {
-                    Value::Object(Default::default())
-                } else {
-                    serde_json::from_str(&tc.args).unwrap_or(Value::Object(Default::default()))
-                };
+                let args: Value = crate::tool_args::finalize_tool_arguments(&tc.args);
                 let block_index = tool_block_indexes
                     .get(&i)
                     .copied()
@@ -3954,6 +4359,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn a_gate_wait_limit_reports_a_busy_model_instead_of_waiting() {
+        let limit = Some(std::time::Duration::from_millis(30));
+        let started = std::time::Instant::now();
+        let err = within_gate_wait(limit, "busy-model", std::future::pending::<Result<()>>())
+            .await
+            .unwrap_err();
+        match &err {
+            Error::ProviderError { status: 503, body } => {
+                assert!(body.starts_with(crate::error::LOCAL_UNAVAILABLE), "{body}");
+                assert!(body.contains("busy-model"), "{body}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(err.is_local_unavailable());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        // A wait that ends inside the limit, or has no limit, is unchanged.
+        assert_eq!(
+            within_gate_wait(limit, "m", async { Ok(7) }).await.unwrap(),
+            7
+        );
+        assert_eq!(
+            within_gate_wait(None, "m", async { Ok(8) }).await.unwrap(),
+            8
+        );
+    }
+
+    #[tokio::test]
+    async fn a_busy_model_can_fail_over_and_a_cancelled_wait_cannot() {
+        let limit = Some(std::time::Duration::from_secs(5));
+        let cancelled = within_gate_wait(limit, "m", async { Err::<(), _>(Error::Cancelled) })
+            .await
+            .unwrap_err();
+        assert!(matches!(cancelled, Error::Cancelled), "{cancelled:?}");
+        assert!(!cancelled.is_local_unavailable());
+        let busy = within_gate_wait(
+            Some(std::time::Duration::from_millis(10)),
+            "m",
+            std::future::pending::<Result<()>>(),
+        )
+        .await
+        .unwrap_err();
+        assert!(busy.is_local_unavailable());
+    }
+
+    #[test]
+    fn the_gate_wait_limit_is_parsed_from_seconds() {
+        assert_eq!(gate_wait_limit_from(None), None);
+        for (raw, want) in [("30", Some(30)), (" 5 ", Some(5)), ("0", None), ("x", None)] {
+            assert_eq!(
+                gate_wait_limit_from(Some(raw)).map(|d| d.as_secs()),
+                want,
+                "{raw}"
+            );
+        }
+    }
+
     /// Hosts that spell loopback unusually are still this machine; hosts that
     /// merely look like it are not.
     #[test]
@@ -3980,6 +4442,74 @@ mod tests {
         assert!(ticket_unique(5, 9, 0) < ticket_unique(5, 10, 0));
         assert!(ticket_unique(5, 7, 9) < ticket_unique(5, 7, 10));
         assert!(ticket_unique(5, u32::MAX, u64::MAX) < ticket_unique(6, 0, 0));
+    }
+
+    /// A process that died between creating its private ticket and moving it
+    /// into line leaves a `-p-` file nobody owns; it is swept once it is old,
+    /// while a fresh one (its owner may be about to lock it) is left alone.
+    #[cfg(unix)]
+    #[test]
+    fn an_orphaned_pending_ticket_is_swept_once_old() {
+        let dir = std::env::temp_dir().join(format!("ocean-gate-orphan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = gate_key("http://127.0.0.1:9/v1", "m");
+        let stale = dir.join(format!("{key:016x}-p-{}", ticket_unique(1, 1, 0)));
+        let fresh = dir.join(format!("{key:016x}-p-{}", ticket_unique(2, 1, 1)));
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        std::fs::File::create(&stale)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        std::fs::File::create(&fresh).unwrap();
+        let mine = dir.join(format!("{key:016x}-t-{}", ticket_unique(3, 1, 2)));
+        assert_eq!(tickets_ahead(&dir, key, &mine).unwrap(), 0);
+        assert!(!stale.exists(), "an old orphan is swept");
+        assert!(fresh.exists(), "a fresh pending ticket is left alone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The status line counts a held slot and a waiting turn, removes a dead
+    /// ticket on the way, and calls a line with a free slot and an old waiter
+    /// STUCK.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gate_status_reports_live_queued_and_heals_dead_tickets() {
+        let dir = std::env::temp_dir().join(format!("ocean-gate-status-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            gate_status(&dir).unwrap().is_empty(),
+            "no directory is no queues"
+        );
+        let key = gate_key("http://127.0.0.1:9/v1", "m");
+        let held = acquire_host_slot(&dir, 1, "http://127.0.0.1:9/v1", "m", None)
+            .await
+            .unwrap();
+        let waiting = take_ticket(&dir, key).unwrap();
+        // A dead ticket: on disk, nobody holds its lock.
+        std::fs::write(
+            dir.join(format!("{key:016x}-t-{:024}-{:010}-{:020}", 1, 1, 1)),
+            b"",
+        )
+        .unwrap();
+        let status = gate_status(&dir).unwrap();
+        assert_eq!(status.len(), 1);
+        let line = &status[0];
+        assert_eq!(
+            (line.live, line.slots, line.queued, line.healed),
+            (1, 1, 1, 1)
+        );
+        assert!(!line.stuck());
+        assert!(line.to_string().starts_with(&format!(
+            "model-gate {key:016x} live 1/1, queued 1, oldest pending "
+        )));
+        let stuck = GateStatus {
+            live: 0,
+            oldest: Some(GATE_STUCK_AFTER),
+            ..line.clone()
+        };
+        assert!(stuck.stuck() && stuck.to_string().ends_with(", STUCK"));
+        drop((held, waiting));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A temp cleaner removes slot files by age. Taking a slot marks the file
@@ -4094,7 +4624,7 @@ mod tests {
     }
 
     #[test]
-    fn a_local_model_takes_one_request_unless_local_parallel_says_more() {
+    fn a_batching_local_server_can_take_several_requests_per_model() {
         // `OCEAN_LOCAL_PARALLEL` uses the same `key=n` form as the mesh spec.
         let url = "http://127.0.0.1:8080/v1";
         assert_eq!(mesh_parallel("", "", url), 1);
@@ -4103,12 +4633,181 @@ mod tests {
         assert_eq!(mesh_parallel("http://127.0.0.1:11434/v1=4", "", url), 1);
     }
 
+    /// A server cap names a server and a count; anything else is no cap.
+    #[test]
+    fn a_server_cap_needs_a_named_server_and_a_count() {
+        let names =
+            "http://127.0.0.1:11434/v1=studio-ollama,http://127.0.0.1:11440/v1=studio-ollama";
+        let caps = "studio-ollama=2, other=9";
+        let direct = server_cap(names, caps, "http://127.0.0.1:11434/v1");
+        assert_eq!(direct.map(|(_, n)| n), Some(2));
+        assert_eq!(
+            direct,
+            server_cap(names, caps, "http://127.0.0.1:11440/v1/"),
+            "aliases share it"
+        );
+        assert_eq!(
+            server_cap(names, caps, "http://127.0.0.1:8110/v1"),
+            None,
+            "unnamed"
+        );
+        assert_eq!(
+            server_cap(names, "", "http://127.0.0.1:11434/v1"),
+            None,
+            "no cap set"
+        );
+        assert_eq!(
+            server_cap(names, "studio-ollama=0", "http://127.0.0.1:11434/v1"),
+            None
+        );
+        assert_eq!(
+            server_cap(names, "studio-ollama=x", "http://127.0.0.1:11434/v1"),
+            None
+        );
+        assert_ne!(
+            direct.unwrap().0,
+            host_gate_key(names, "http://127.0.0.1:11434/v1", ""),
+            "own key"
+        );
+    }
+
+    /// Two models on one server with a cap of 1: the second model waits for
+    /// the server slot though its own model slot is free; the cap's release
+    /// lets it in.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_server_cap_holds_back_a_second_model() {
+        let dir = std::env::temp_dir().join(format!("ocean-gate-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let names = "http://127.0.0.1:11434/v1=s";
+        let url = "http://127.0.0.1:11434/v1";
+        let (cap_key, cap) = server_cap(names, "s=1", url).unwrap();
+        let model_a = acquire_host_key(&dir, 1, host_gate_key(names, url, "a"), None)
+            .await
+            .unwrap();
+        let server_a = acquire_host_key(&dir, cap, cap_key, None).await.unwrap();
+        let model_b = acquire_host_key(&dir, 1, host_gate_key(names, url, "b"), None)
+            .await
+            .unwrap();
+        assert!(model_b.is_some(), "model b's own slot is free");
+        let blocked = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            acquire_host_key(&dir, cap, cap_key, None),
+        )
+        .await;
+        assert!(blocked.is_err(), "server cap holds model b back");
+        drop((server_a, model_a));
+        let admitted = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            acquire_host_key(&dir, cap, cap_key, None),
+        )
+        .await;
+        assert!(matches!(admitted, Ok(Ok(Some(_)))));
+        drop(model_b);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A turn on a server's relay URL waits while its direct URL holds the
+    /// slot, once both are named as one server; unnamed, they don't.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_named_alias_waits_for_the_holder_on_the_other_url() {
+        let dir = std::env::temp_dir().join(format!("ocean-gate-alias-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (direct, relay) = ("http://127.0.0.1:8110/v1", "http://100.64.0.10:8001/v1");
+        for (spec, shared) in [
+            (format!("{direct}=ds41u,{relay}=ds41u"), true),
+            (String::new(), false),
+        ] {
+            let held = acquire_host_key(&dir, 1, host_gate_key(&spec, direct, "m"), None)
+                .await
+                .unwrap();
+            assert!(held.is_some());
+            let other = tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                acquire_host_key(&dir, 1, host_gate_key(&spec, relay, "m"), None),
+            )
+            .await;
+            assert_eq!(other.is_err(), shared, "spec {spec:?}: waited = shared");
+            drop(held);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two URLs named as one server share a queue per model; anything not
+    /// named keeps its own queue, as before.
+    #[test]
+    fn urls_named_as_one_server_share_a_gate() {
+        let spec = "http://127.0.0.1:8110/v1=ds41u, http://100.64.0.10:8001/v1/=ds41u";
+        let direct = host_gate_key(spec, "http://127.0.0.1:8110/v1", "m");
+        let relay = host_gate_key(spec, "http://100.64.0.10:8001/v1", "m");
+        assert_eq!(direct, relay);
+        assert_ne!(
+            direct,
+            host_gate_key(spec, "http://127.0.0.1:8110/v1", "n"),
+            "per model"
+        );
+        assert_eq!(
+            host_gate_key(spec, "http://127.0.0.1:11434/v1", "m"),
+            gate_key("http://127.0.0.1:11434/v1", "m"),
+            "an unnamed URL is unchanged"
+        );
+        assert_eq!(
+            host_gate_key("", "http://a/v1", "m"),
+            gate_key("http://a/v1", "m"),
+            "unset is unchanged"
+        );
+        assert_eq!(
+            host_gate_key("http://a/v1=", "http://a/v1", "m"),
+            gate_key("http://a/v1", "m"),
+            "an empty name is ignored"
+        );
+    }
+
     #[test]
     fn the_gate_key_is_stable_and_ignores_a_trailing_slash() {
         assert_eq!(gate_key("http://a/v1/", "m"), gate_key("http://a/v1", "m"));
         assert_ne!(gate_key("http://a/v1", "m"), gate_key("http://a/v1", "n"));
         // Fixed value: every Ocean build on a host must name the same file.
         assert_eq!(gate_key("", ""), 0xaf63_c74c_8601_c8dd);
+    }
+
+    #[test]
+    fn first_token_window_defaults_overrides_and_never_undercuts_the_stall() {
+        use std::time::Duration;
+        let stall = Duration::from_secs(120);
+        let default = Duration::from_secs(DEFAULT_LOCAL_FIRST_TOKEN_SECS);
+        for raw in [None, Some(""), Some("0"), Some("-3"), Some("soon")] {
+            assert_eq!(first_token_window_from(raw, stall), default, "{raw:?}");
+        }
+        assert_eq!(
+            first_token_window_from(Some(" 900 "), stall),
+            Duration::from_secs(900)
+        );
+        assert_eq!(first_token_window_from(Some("30"), stall), stall);
+    }
+
+    #[test]
+    fn only_local_routes_get_the_first_token_window() {
+        for provider in ["mesh", "ollama", "llama-cpp"] {
+            assert!(local_provider(provider, "http://10.0.0.5:11434/v1"));
+        }
+        for url in [
+            "http://127.0.0.1:8080/v1",
+            "http://localhost:8080/v1",
+            "http://[::1]:8080/v1",
+        ] {
+            assert!(local_provider("openai-compatible", url), "{url}");
+        }
+        assert!(!local_provider(
+            "openai-compatible",
+            "https://api.example.com/v1"
+        ));
+        assert!(!local_provider(
+            "openai-compatible",
+            "http://10.0.0.5:8080/v1"
+        ));
+        assert!(!local_provider("openai", "http://127.0.0.1:8080/v1"));
     }
 
     #[test]
@@ -4397,26 +5096,27 @@ mod tests {
         assert_eq!(acc[&1].args, "{\"tz\":\"UTC\"}");
     }
 
-    // OCEAN-198: a tool call whose args never streamed must finalize to `{}`, and
-    // a malformed/truncated arg buffer must degrade to `{}` via unwrap_or — never
-    // panic the turn. This mirrors the loop's finalize-args fallback.
+    // OCEAN-198: a tool call whose args never streamed finalizes to `{}`, and a
+    // malformed/truncated arg buffer never panics the turn. It now fails closed:
+    // it becomes the invalid-arguments marker the runtime refuses, never `{}`.
     #[test]
-    fn tool_call_empty_and_malformed_args_default_to_empty_object() {
-        let empty = String::new();
-        let args: Value = if empty.is_empty() {
-            Value::Object(Default::default())
-        } else {
-            serde_json::from_str(&empty).unwrap_or(Value::Object(Default::default()))
-        };
-        assert_eq!(args, json!({}), "empty args finalize to an empty object");
-
-        let truncated = "{\"q\": \"ru".to_string();
-        let args2: Value =
-            serde_json::from_str(&truncated).unwrap_or(Value::Object(Default::default()));
+    fn tool_call_empty_args_default_to_empty_object_and_malformed_args_fail_closed() {
+        use crate::tool_args::{finalize_tool_arguments, invalid_tool_arguments_message};
         assert_eq!(
+            finalize_tool_arguments(""),
+            json!({}),
+            "empty args finalize to an empty object"
+        );
+
+        let args2 = finalize_tool_arguments("{\"q\": \"ru");
+        assert_ne!(
             args2,
             json!({}),
-            "malformed args fall back to an empty object, not panic"
+            "malformed args are not coerced to an empty object"
+        );
+        assert!(
+            invalid_tool_arguments_message(&args2).is_some(),
+            "malformed args are marked"
         );
     }
 

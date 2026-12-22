@@ -102,6 +102,9 @@ pub fn event_to_update(event: &AgentTurnEvent) -> Option<SessionUpdate> {
             "⚠ {reason} — reconnecting ({attempt}/{max_attempts})\n"
         )))),
 
+        // Transient wait status; an editor chat has no place for a ticking line.
+        AgentTurnEvent::ProviderWaiting { .. } => None,
+
         AgentTurnEvent::ThinkingDelta { delta, .. } => {
             Some(SessionUpdate::AgentThoughtChunk(text_chunk(delta.clone())))
         }

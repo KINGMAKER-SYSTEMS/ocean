@@ -2771,3 +2771,623 @@ async fn a_cloud_route_sends_an_oversized_batch_as_before() {
         }
     }
 }
+
+// ===========================================================================
+// Malformed tool-call arguments fail closed.
+// The OpenAI-compatible finalizer turns argument text that is not a JSON object
+// into the invalid-arguments marker. The loop must answer that call with a
+// bounded, content-free error BEFORE the permission gate and never run the tool,
+// while a valid or repaired call in the same batch still goes through the
+// existing permission check and runs.
+// ===========================================================================
+#[tokio::test]
+async fn malformed_tool_arguments_never_run_and_valid_calls_keep_the_permission_gate() {
+    use ocean_protocol::tool_args::finalize_tool_arguments;
+    const SECRET: &str = "sk-live-DO-NOT-ECHO";
+
+    let ran = Arc::new(AtomicUsize::new(0));
+    // Ask the policy about EVERY call, so a malformed call reaching the gate
+    // would show up as an extra check.
+    let (policy, checks) = ScriptedPolicy::always_check(PermissionDecision::Allow);
+
+    let malformed = finalize_tool_arguments(&format!("{{\"token\": \"{SECRET}"));
+    let repaired = finalize_tool_arguments("{\"x\": 1,}");
+    assert_eq!(
+        repaired,
+        serde_json::json!({ "x": 1 }),
+        "trailing comma repaired"
+    );
+
+    let provider = Arc::new(MockProvider::new(vec![
+        vec![done(
+            vec![
+                tool_call("call-bad", "gated", malformed),
+                tool_call("call-ok", "gated", repaired),
+            ],
+            StopReason::ToolUse,
+        )],
+        vec![done(vec![Content::text("done")], StopReason::Stop)],
+    ]));
+    let cfg = base_config(provider.clone())
+        .with_tools(vec![Arc::new(GatedTool { ran: ran.clone() })])
+        .with_permission(policy);
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let run = ocean_runtime::run_agent(&cfg, user("call the gated tool twice"), Some(tx))
+        .await
+        .expect("a malformed call does not error the run");
+
+    assert_eq!(
+        checks.load(Ordering::SeqCst),
+        1,
+        "only the valid call reaches the permission gate"
+    );
+    assert_eq!(
+        ran.load(Ordering::SeqCst),
+        1,
+        "only the valid call executes"
+    );
+    assert_no_orphan_tool_use(&run.messages);
+
+    let result_text = |id: &str| {
+        run.messages
+            .iter()
+            .find_map(|m| match m {
+                Message::ToolResult(tr) if tr.tool_call_id == id => Some((
+                    tr.is_error,
+                    tr.content
+                        .iter()
+                        .filter_map(|c| c.as_text())
+                        .collect::<String>(),
+                )),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{id} must have a paired tool_result"))
+    };
+    let (bad_is_error, bad_text) = result_text("call-bad");
+    assert!(bad_is_error, "the refused call is an error result");
+    assert!(
+        bad_text.starts_with("tool not run: the JSON ended early (truncated)"),
+        "{bad_text}"
+    );
+    assert!(
+        !bad_text.contains(SECRET),
+        "feedback must not echo argument text: {bad_text}"
+    );
+    assert!(
+        bad_text.len() < 256,
+        "feedback is bounded: {} bytes",
+        bad_text.len()
+    );
+    let (ok_is_error, ok_text) = result_text("call-ok");
+    assert!(!ok_is_error, "the valid call succeeds: {ok_text}");
+
+    let events = collect_events(&mut rx);
+    let started = |id: &str| {
+        events.iter().any(|e| {
+            matches!(e, AgentEvent::ToolExecutionStart { tool_call_id, .. } if tool_call_id == id)
+        })
+    };
+    assert!(
+        !started("call-bad"),
+        "a refused call never starts executing"
+    );
+    assert!(started("call-ok"), "the valid call starts executing");
+}
+
+/// Records the arguments every permission check is asked about.
+struct RecordingPolicy {
+    seen: std::sync::Mutex<Vec<(String, Value)>>,
+}
+
+#[async_trait]
+impl PermissionPolicy for RecordingPolicy {
+    fn should_check(
+        &self,
+        _tool_name: &str,
+        _args: &Value,
+        tool_requires_permission: bool,
+    ) -> bool {
+        tool_requires_permission
+    }
+
+    async fn check(&self, tool_name: &str, args: &Value) -> PermissionDecision {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((tool_name.to_string(), args.clone()));
+        PermissionDecision::Allow
+    }
+}
+
+#[tokio::test]
+async fn repaired_arguments_reach_the_normal_permission_check_with_values_unchanged() {
+    use ocean_protocol::tool_args::finalize_tool_arguments;
+
+    // Trailing commas outside strings; comma-bracket text and an escaped quote
+    // inside strings that must arrive verbatim.
+    let sloppy = r#"{"cmd": "echo \",}\" [a,]", "paths": ["a,]", "b",], "n": 2,}"#;
+    let expected = serde_json::json!({ "cmd": "echo \",}\" [a,]", "paths": ["a,]", "b"], "n": 2 });
+    let repaired = finalize_tool_arguments(sloppy);
+    assert_eq!(repaired, expected);
+
+    let ran = Arc::new(AtomicUsize::new(0));
+    let policy = Arc::new(RecordingPolicy {
+        seen: std::sync::Mutex::new(Vec::new()),
+    });
+    let provider = Arc::new(MockProvider::new(vec![
+        vec![done(
+            vec![tool_call("call-fixed", "gated", repaired)],
+            StopReason::ToolUse,
+        )],
+        vec![done(vec![Content::text("done")], StopReason::Stop)],
+    ]));
+    let cfg = base_config(provider)
+        .with_tools(vec![Arc::new(GatedTool { ran: ran.clone() })])
+        .with_permission(policy.clone());
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    ocean_runtime::run_agent(&cfg, user("run it"), Some(tx))
+        .await
+        .expect("repaired call runs");
+
+    let seen = policy.seen.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec![("gated".to_string(), expected.clone())],
+        "permission saw exact values"
+    );
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+    let events = collect_events(&mut rx);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::ToolExecutionStart { tool_call_id, args, .. }
+            if tool_call_id == "call-fixed" && *args == expected
+    )));
+}
+
+// ===========================================================================
+// Advisory hints never change what runs.
+// An unknown tool name is answered with the plain unknown-tool error plus an
+// advisory line; the suggested tool is NOT run and the permission policy is NOT
+// asked. A call missing a schema-required argument is refused before the
+// permission check and nothing is filled in; a complete call keeps the normal
+// permission path.
+// ===========================================================================
+
+/// A permission-requiring tool whose schema requires `path`.
+struct RequiresPathTool {
+    ran: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl AgentTool for RequiresPathTool {
+    fn name(&self) -> &str {
+        "needs_path"
+    }
+    fn description(&self) -> &str {
+        "requires a path"
+    }
+    fn parameters(&self) -> Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": { "path": { "type": "string" }, "mode": { "type": "string" } },
+            "required": ["path"]
+        })
+    }
+    fn requires_permission(&self) -> bool {
+        true
+    }
+    async fn execute(&self, _id: &str, args: Value) -> Result<AgentToolResult, String> {
+        self.ran.fetch_add(1, Ordering::SeqCst);
+        Ok(AgentToolResult::text(format!("ran with {args}")))
+    }
+}
+
+fn tool_result<'a>(messages: &'a [Message], id: &str) -> (bool, Vec<&'a str>) {
+    messages
+        .iter()
+        .find_map(|m| match m {
+            Message::ToolResult(tr) if tr.tool_call_id == id => Some((
+                tr.is_error,
+                tr.content.iter().filter_map(|c| c.as_text()).collect(),
+            )),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{id} must have a paired tool_result"))
+}
+
+#[tokio::test]
+async fn unknown_tool_hint_is_advisory_and_never_runs_the_suggestion() {
+    let ran = Arc::new(AtomicUsize::new(0));
+    let (policy, checks) = ScriptedPolicy::always_check(PermissionDecision::Allow);
+    let provider = Arc::new(MockProvider::new(vec![
+        vec![done(
+            vec![
+                tool_call("call-typo", "gatd", serde_json::json!({ "x": 1 })),
+                tool_call("call-far", "deploy_everything", serde_json::json!({})),
+            ],
+            StopReason::ToolUse,
+        )],
+        vec![done(vec![Content::text("done")], StopReason::Stop)],
+    ]));
+    let cfg = base_config(provider)
+        .with_tools(vec![Arc::new(GatedTool { ran: ran.clone() })])
+        .with_permission(policy);
+
+    let run = ocean_runtime::run_agent(&cfg, user("go"), None)
+        .await
+        .expect("unknown tools do not error the run");
+
+    assert_eq!(
+        ran.load(Ordering::SeqCst),
+        0,
+        "the suggested tool must not run"
+    );
+    assert_eq!(
+        checks.load(Ordering::SeqCst),
+        0,
+        "no permission asked for an unknown name"
+    );
+    assert_no_orphan_tool_use(&run.messages);
+
+    let (is_error, texts) = tool_result(&run.messages, "call-typo");
+    assert!(is_error);
+    assert_eq!(
+        texts[0], "unknown tool: gatd",
+        "the plain error is unchanged"
+    );
+    assert_eq!(
+        texts[1],
+        "Nothing was run. Did you mean `gated`? Call again using one exact tool name that was offered."
+    );
+    let (is_error, texts) = tool_result(&run.messages, "call-far");
+    assert!(is_error);
+    assert_eq!(
+        texts,
+        vec!["unknown tool: deploy_everything"],
+        "no hint when nothing is close"
+    );
+}
+
+#[tokio::test]
+async fn missing_required_argument_is_refused_before_permission_and_complete_calls_pass() {
+    let ran = Arc::new(AtomicUsize::new(0));
+    let (policy, checks) = ScriptedPolicy::always_check(PermissionDecision::Allow);
+    let provider = Arc::new(MockProvider::new(vec![
+        vec![done(
+            vec![
+                tool_call(
+                    "call-missing",
+                    "needs_path",
+                    serde_json::json!({ "mode": "w" }),
+                ),
+                tool_call(
+                    "call-complete",
+                    "needs_path",
+                    serde_json::json!({ "path": "a.txt" }),
+                ),
+            ],
+            StopReason::ToolUse,
+        )],
+        vec![done(vec![Content::text("done")], StopReason::Stop)],
+    ]));
+    let cfg = base_config(provider)
+        .with_tools(vec![Arc::new(RequiresPathTool { ran: ran.clone() })])
+        .with_permission(policy);
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let run = ocean_runtime::run_agent(&cfg, user("go"), Some(tx))
+        .await
+        .expect("a refused call does not error the run");
+
+    assert_eq!(
+        checks.load(Ordering::SeqCst),
+        1,
+        "only the complete call is permission-checked"
+    );
+    assert_eq!(ran.load(Ordering::SeqCst), 1, "only the complete call runs");
+    assert_no_orphan_tool_use(&run.messages);
+
+    let (is_error, texts) = tool_result(&run.messages, "call-missing");
+    assert!(is_error);
+    assert_eq!(
+        texts,
+        vec!["tool not run: `needs_path` is missing required argument(s) `path`. Nothing was filled in; call again with every required argument."]
+    );
+    let (is_error, texts) = tool_result(&run.messages, "call-complete");
+    assert!(!is_error);
+    assert_eq!(
+        texts,
+        vec![r#"ran with {"path":"a.txt"}"#],
+        "arguments reach the tool unchanged"
+    );
+
+    let events = collect_events(&mut rx);
+    assert!(
+        !events.iter().any(|e| matches!(
+            e,
+            AgentEvent::ToolExecutionStart { tool_call_id, .. } if tool_call_id == "call-missing"
+        )),
+        "a refused call never starts executing"
+    );
+}
+
+// A built-in whose code defaults an optional key must not be refused by the
+// required-argument check: `component_render` without `props` still runs.
+#[tokio::test]
+async fn component_render_without_props_runs_through_the_loop() {
+    let provider = Arc::new(MockProvider::new(vec![
+        vec![done(
+            vec![tool_call(
+                "call-render",
+                "component_render",
+                serde_json::json!({ "id": "c1", "kind": "table" }),
+            )],
+            StopReason::ToolUse,
+        )],
+        vec![done(vec![Content::text("shown")], StopReason::Stop)],
+    ]));
+    let cfg = base_config(provider.clone()).with_tools(vec![Arc::new(
+        ocean_runtime::tools::component::ComponentRenderTool,
+    )]);
+
+    let run = ocean_runtime::run_agent(&cfg, user("render"), None)
+        .await
+        .expect("turn completes");
+
+    let result = run
+        .messages
+        .iter()
+        .find_map(|m| match m {
+            Message::ToolResult(r) if r.tool_call_id == "call-render" => Some(r.clone()),
+            _ => None,
+        })
+        .expect("a result for the render call");
+    assert!(!result.is_error, "not refused: {:?}", result.content);
+    let text = result
+        .content
+        .iter()
+        .filter_map(|c| c.as_text())
+        .collect::<String>();
+    assert!(!text.contains("missing required"), "{text}");
+}
+
+// ===========================================================================
+// Repeated identical tool rounds: an advisory system note after 3 in a row,
+// then the existing tools-off synthesis round after 6. Every call the model
+// made before that still ran normally; the guard never skips or rewrites one.
+// ===========================================================================
+#[tokio::test]
+async fn repeated_identical_tool_rounds_get_a_note_then_the_synthesis_round() {
+    let ran = Arc::new(AtomicUsize::new(0));
+    let same_call = || {
+        vec![done(
+            vec![tool_call(
+                "call-loop",
+                "echo",
+                serde_json::json!({ "msg": "again" }),
+            )],
+            StopReason::ToolUse,
+        )]
+    };
+    let mut turns: Vec<Turn> = (0..6).map(|_| same_call()).collect();
+    turns.push(vec![done(vec![Content::text("summary")], StopReason::Stop)]);
+    let provider = Arc::new(MockProvider::new(turns));
+    let cfg =
+        base_config(provider.clone()).with_tools(vec![Arc::new(EchoTool { ran: ran.clone() })]);
+
+    let run = ocean_runtime::run_agent(&cfg, user("loop"), None)
+        .await
+        .expect("the guarded loop completes");
+
+    assert_eq!(
+        ran.load(Ordering::SeqCst),
+        6,
+        "every requested call still ran"
+    );
+    assert_eq!(
+        provider.call_count(),
+        7,
+        "stopped after six repeats, not at max_turns"
+    );
+    assert!(!run.stopped_at_turn_limit);
+    let contexts = provider.contexts();
+    let prompt = |i: usize| contexts[i].system_prompt.clone().unwrap_or_default();
+    for i in 0..3 {
+        assert!(
+            !prompt(i).contains("repeated the same calls"),
+            "no note before 3 repeats (request {i})"
+        );
+    }
+    for (i, context) in contexts.iter().enumerate().take(6).skip(3) {
+        assert!(
+            prompt(i).contains("repeated the same calls"),
+            "note after 3 repeats (request {i})"
+        );
+        assert!(
+            !context.tools.is_empty(),
+            "tools stay available with the note (request {i})"
+        );
+    }
+    assert!(
+        contexts[6].tools.is_empty(),
+        "tools hidden on the synthesis round"
+    );
+    assert!(prompt(6).contains("tool-call budget is exhausted"));
+    assert_eq!(
+        last_assistant_text(&run.messages),
+        "summary\n\nI stopped because the same step kept repeating."
+    );
+}
+
+// A status-check tool that takes real time (a build or subagent poll).
+struct SlowPollTool {
+    ran: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl AgentTool for SlowPollTool {
+    fn name(&self) -> &str {
+        "poll"
+    }
+    fn description(&self) -> &str {
+        "waits, then reports status"
+    }
+    fn parameters(&self) -> Value {
+        serde_json::json!({ "type": "object", "properties": {} })
+    }
+    fn requires_permission(&self) -> bool {
+        false
+    }
+    async fn execute(&self, _id: &str, _args: Value) -> Result<AgentToolResult, String> {
+        self.ran.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+        Ok(AgentToolResult::text("still running"))
+    }
+}
+
+// Waiting is not looping: seven identical polls that each take real time keep
+// their tools and get no note, and the model finishes normally. Paused clock:
+// the 15 s waits advance virtual time only (no provider round is idle).
+#[tokio::test(start_paused = true)]
+async fn slow_identical_polls_are_waiting_not_a_loop() {
+    let ran = Arc::new(AtomicUsize::new(0));
+    let mut turns: Vec<Turn> = (0..7)
+        .map(|_| {
+            vec![done(
+                vec![tool_call("call-poll", "poll", serde_json::json!({}))],
+                StopReason::ToolUse,
+            )]
+        })
+        .collect();
+    turns.push(vec![done(
+        vec![Content::text("build finished")],
+        StopReason::Stop,
+    )]);
+    let provider = Arc::new(MockProvider::new(turns));
+    let cfg =
+        base_config(provider.clone()).with_tools(vec![Arc::new(SlowPollTool { ran: ran.clone() })]);
+
+    let run = ocean_runtime::run_agent(&cfg, user("wait for the build"), None)
+        .await
+        .expect("the polling turn completes");
+
+    assert_eq!(ran.load(Ordering::SeqCst), 7);
+    assert_eq!(provider.call_count(), 8);
+    for (i, context) in provider.contexts().iter().enumerate() {
+        let prompt = context.system_prompt.clone().unwrap_or_default();
+        assert!(
+            !prompt.contains("repeated the same calls"),
+            "no note on request {i}"
+        );
+        assert!(!context.tools.is_empty(), "tools kept on request {i}");
+    }
+    assert_eq!(last_assistant_text(&run.messages), "build finished");
+}
+
+// After the guard trips, a model that keeps calling tools gets the same budget
+// as at the step limit: the synthesis round plus one more, then the turn ends.
+// Calls on those rounds are refused, never run.
+#[tokio::test]
+async fn forced_synthesis_is_capped_when_the_model_keeps_calling_tools() {
+    let ran = Arc::new(AtomicUsize::new(0));
+    let call = || {
+        vec![done(
+            vec![tool_call(
+                "call-loop",
+                "echo",
+                serde_json::json!({ "msg": "again" }),
+            )],
+            StopReason::ToolUse,
+        )]
+    };
+    let turns: Vec<Turn> = (0..12).map(|_| call()).collect();
+    let provider = Arc::new(MockProvider::new(turns));
+    let cfg =
+        base_config(provider.clone()).with_tools(vec![Arc::new(EchoTool { ran: ran.clone() })]);
+
+    let run = ocean_runtime::run_agent(&cfg, user("loop"), None)
+        .await
+        .expect("the capped turn completes");
+
+    assert_eq!(
+        ran.load(Ordering::SeqCst),
+        6,
+        "only the six pre-guard calls ran"
+    );
+    assert_eq!(
+        provider.call_count(),
+        8,
+        "six rounds, the synthesis round, one more"
+    );
+    assert!(run.stopped_at_turn_limit);
+    assert_eq!(
+        last_assistant_text(&run.messages),
+        "I stopped because the same step kept repeating. The work so far is saved in \
+         this session; send \"continue\" to pick it up."
+    );
+}
+
+// A call that fails slowly the same way every time (a dead host, a hung
+// server) is not waiting on progress: the guard still notes it at 3 and
+// stops it at 6, as for fast repeats.
+struct SlowFailTool {
+    ran: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl AgentTool for SlowFailTool {
+    fn name(&self) -> &str {
+        "fetch"
+    }
+    fn description(&self) -> &str {
+        "fetches after a long timeout"
+    }
+    fn parameters(&self) -> Value {
+        serde_json::json!({ "type": "object", "properties": {} })
+    }
+    fn requires_permission(&self) -> bool {
+        false
+    }
+    async fn execute(&self, _id: &str, _args: Value) -> Result<AgentToolResult, String> {
+        self.ran.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+        Err("connection timed out".into())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_identical_failures_still_trip_the_guard() {
+    let ran = Arc::new(AtomicUsize::new(0));
+    let mut turns: Vec<Turn> = (0..6)
+        .map(|_| {
+            vec![done(
+                vec![tool_call("call-fetch", "fetch", serde_json::json!({}))],
+                StopReason::ToolUse,
+            )]
+        })
+        .collect();
+    turns.push(vec![done(
+        vec![Content::text("host is down")],
+        StopReason::Stop,
+    )]);
+    let provider = Arc::new(MockProvider::new(turns));
+    let cfg =
+        base_config(provider.clone()).with_tools(vec![Arc::new(SlowFailTool { ran: ran.clone() })]);
+
+    let run = ocean_runtime::run_agent(&cfg, user("fetch it"), None)
+        .await
+        .expect("the guarded turn completes");
+
+    assert_eq!(ran.load(Ordering::SeqCst), 6);
+    let contexts = provider.contexts();
+    assert_eq!(contexts.len(), 7, "stopped after six repeats");
+    assert!(contexts[3]
+        .system_prompt
+        .clone()
+        .unwrap_or_default()
+        .contains("repeated the same calls"));
+    assert!(contexts[6].tools.is_empty(), "summary round has no tools");
+    assert!(last_assistant_text(&run.messages).starts_with("host is down"));
+}

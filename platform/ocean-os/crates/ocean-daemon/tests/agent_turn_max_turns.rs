@@ -30,9 +30,9 @@ fn sse(body: impl Into<Body>) -> Response {
     ([("Content-Type", "text/event-stream")], body.into()).into_response()
 }
 
-fn tool_round_sse(call: usize) -> Response {
+fn tool_round_sse(call: usize, path: &str) -> Response {
     let payload = format!(
-        "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_{call}\",\"type\":\"function\",\"function\":{{\"name\":\"ls\",\"arguments\":\"{{\\\"path\\\":\\\".\\\"}}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+        "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_{call}\",\"type\":\"function\",\"function\":{{\"name\":\"ls\",\"arguments\":\"{{\\\"path\\\":\\\"{path}\\\"}}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
     );
     sse(payload)
 }
@@ -50,7 +50,10 @@ fn text_round_sse(text: &str) -> Response {
 #[derive(Clone, Copy)]
 enum Mode {
     /// Obeys tools-off on the synthesis round (3 rounds total for max_turns=3).
+    /// Each call differs from the one before, so the repeat guard stays out of it.
     ObeyNoTools,
+    /// Makes the very same call every round until tools are taken away.
+    RepeatSameCall,
     /// Attempts one more tool call on the synthesis round, then summarizes on
     /// the extra tools-off round (4 rounds total for max_turns=3).
     ToolOnSynthesisThenSummary,
@@ -122,16 +125,17 @@ async fn agent_turn_honours_max_turns_and_reports_stop_reason_and_true_rounds() 
             async move {
                 match current_mode {
                     Mode::FinishEarly => text_round_sse("All done early."),
-                    Mode::ObeyNoTools => {
+                    Mode::ObeyNoTools | Mode::RepeatSameCall => {
                         if has_tools {
-                            tool_round_sse(call)
+                            let vary = matches!(current_mode, Mode::ObeyNoTools) && call % 2 == 1;
+                            tool_round_sse(call, if vary { "./" } else { "." })
                         } else {
                             text_round_sse("Summary at budget boundary.")
                         }
                     }
                     Mode::ToolOnSynthesisThenSummary => {
                         if call < 3 {
-                            tool_round_sse(call)
+                            tool_round_sse(call, ".")
                         } else {
                             text_round_sse("Summary after refused tool call.")
                         }
@@ -217,6 +221,8 @@ async fn agent_turn_honours_max_turns_and_reports_stop_reason_and_true_rounds() 
         // trimmed, yet model_rounds and last_turn_model_rounds still report the
         // true round count.
         (Mode::ObeyNoTools, 105u32, 105u32, "max_turns"),
+        // Six identical rounds in a row, then the no-tools summary round.
+        (Mode::RepeatSameCall, 105u32, 7u32, "max_turns"),
     ] {
         calls.store(0, Ordering::SeqCst);
         saw_empty_tools.store(0, Ordering::SeqCst);
@@ -318,7 +324,7 @@ async fn prompt_timeout_reports_completed_rounds() {
                     // Turn 1: finishes immediately in 1 round.
                     0 => text_round_sse("Turn 1 complete."),
                     // Turn 2, round 1: runs a fast tool call and checkpoints.
-                    1 => tool_round_sse(call),
+                    1 => tool_round_sse(call, "."),
                     // Turn 2, round 2: hangs past OCEAN_PROMPT_TIMEOUT_SECS.
                     _ => {
                         tokio::time::sleep(Duration::from_secs(10)).await;

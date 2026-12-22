@@ -1271,10 +1271,11 @@ class PoolHTTPTests(PoolServiceTests):
         self.assertEqual(reply, self.pool.session_document(lease, "127.0.0.1"))
         self.assertEqual(reply["expires_at"], pool.format_utc(NOW + 100 + pool.DEFAULT_TTL_SECONDS))
         response, reply = self.call("GET", "/sessions")
-        self.assertEqual((response.status, reply), (200, self.pool.list_sessions("127.0.0.1")))
+        listed = self.pool.list_sessions("127.0.0.1")["sessions"]
+        self.assertEqual((response.status, reply), (200, {"sessions": [{"kind": "desktop", **s} for s in listed]}))
         self.assertEqual([(s["session_id"], s["headful"]) for s in reply["sessions"]], [("alpha", True)])
         response, reply = self.call("GET", "/health")
-        self.assertEqual((response.status, reply), (200, self.pool.health()))
+        self.assertEqual((response.status, reply), (200, {**self.pool.health(), "phone": None}))
         self.assertEqual(reply["sessions"], 1)
         response, reply = self.call("DELETE", "/sessions/alpha")
         self.assertEqual((response.status, reply["status"]), (200, "released"))

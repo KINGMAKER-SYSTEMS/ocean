@@ -500,3 +500,53 @@ async fn the_pulled_model_and_its_copy_both_reach_discovery_with_contexts() {
         Some(&262_144)
     );
 }
+
+#[test]
+fn trained_context_prefers_the_architectures_own_key() {
+    let show = json!({"model_info": {
+        "general.architecture": "qwen3",
+        "clip.context_length": 77,
+        "qwen3.context_length": 131_072,
+    }});
+    assert_eq!(trained_context(&show), Some(131_072));
+}
+
+#[test]
+fn trained_context_falls_back_to_any_context_length_key() {
+    let no_architecture = json!({"model_info": {"llama.context_length": 8192}});
+    assert_eq!(trained_context(&no_architecture), Some(8192));
+    let key_absent = json!({"model_info": {
+        "general.architecture": "qwen3",
+        "llama.context_length": 4096,
+    }});
+    assert_eq!(trained_context(&key_absent), Some(4096));
+}
+
+#[test]
+fn trained_context_is_none_without_a_context_length() {
+    assert_eq!(trained_context(&json!({})), None);
+    let no_key = json!({"model_info": {"general.architecture": "qwen3"}});
+    assert_eq!(trained_context(&no_key), None);
+}
+
+#[test]
+fn modelfile_weights_reads_the_first_from_line() {
+    let show = json!({
+        "modelfile": "# FROM comment\n  FROM   /blobs/sha256-first  \nFROM /blobs/sha256-second\n",
+    });
+    assert_eq!(
+        modelfile_weights(&show).as_deref(),
+        Some("/blobs/sha256-first")
+    );
+}
+
+#[test]
+fn modelfile_weights_is_none_without_a_named_blob() {
+    for show in [
+        json!({"modelfile": "FROM \nTEMPLATE x\n"}),
+        json!({}),
+        json!({"modelfile": 7}),
+    ] {
+        assert_eq!(modelfile_weights(&show), None, "{show}");
+    }
+}

@@ -321,6 +321,7 @@ pub enum BrowserLocalMode {
 /// # idle_secs      = 900       (close a browser unused this long)
 /// # release_after_turn_secs = 300  (per-session browsers: close this long after the session's last turn finished)
 /// # takeover_ttl_secs = 120    (remote only: an operator takeover ends this long after its last refresh)
+/// # phones         = false     (remote only: offer the phone_* tools; the pool must run a phone runtime)
 /// ```
 ///
 /// The pool bearer token is not configured here: it comes from the
@@ -353,6 +354,10 @@ pub struct BrowserSection {
     /// operator's client refreshes it.
     #[serde(default = "default_browser_takeover_ttl_secs")]
     pub takeover_ttl_secs: u64,
+    /// Offer the `phone_*` tools: each session may lease a phone from the
+    /// pool. Remote backend only.
+    #[serde(default)]
+    pub phones: bool,
 }
 
 fn default_browser_release_after_turn_secs() -> u64 {
@@ -384,6 +389,7 @@ impl Default for BrowserSection {
             idle_secs: default_browser_idle_secs(),
             release_after_turn_secs: default_browser_release_after_turn_secs(),
             takeover_ttl_secs: default_browser_takeover_ttl_secs(),
+            phones: false,
         }
     }
 }
@@ -405,6 +411,9 @@ impl BrowserSection {
         }
         if self.takeover_ttl_secs == 0 {
             anyhow::bail!("[browser] takeover_ttl_secs must be at least 1");
+        }
+        if self.phones && self.backend != BrowserBackend::Remote {
+            anyhow::bail!("[browser] phones = true needs backend = \"remote\"");
         }
         if self.backend == BrowserBackend::Remote {
             let url = self.pool_url.as_deref().unwrap_or_default();
@@ -924,6 +933,7 @@ mod tests {
             assert!(!browser.headful && !browser.fallback_local);
             assert_eq!((browser.max_sessions, browser.idle_secs), (4, 900));
             assert_eq!(browser.takeover_ttl_secs, 120);
+            assert!(!browser.phones);
             assert_eq!(browser.release_after_turn_secs, 300);
         }
         // An untouched section is not written back into the file.
@@ -941,6 +951,7 @@ mod tests {
             fallback_local = true
             max_sessions = 8
             idle_secs = 60
+            phones = true
             "#,
         )
         .unwrap()
@@ -949,6 +960,7 @@ mod tests {
         assert_eq!(browser.pool_url.as_deref(), Some("http://pool.test:7790"));
         assert!(browser.fallback_local);
         assert_eq!((browser.max_sessions, browser.idle_secs), (8, 60));
+        assert!(browser.phones);
     }
 
     #[test]
@@ -968,6 +980,7 @@ mod tests {
                 "[browser]\nbackend = \"remote\"",
                 "needs an http(s) pool_url",
             ),
+            ("[browser]\nphones = true", "phones = true needs backend"),
             (
                 "[browser]\nbackend = \"remote\"\npool_url = \"pool.test\"",
                 "needs an http(s) pool_url",

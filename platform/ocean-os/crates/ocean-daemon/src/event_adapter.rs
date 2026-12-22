@@ -12,6 +12,8 @@ pub(super) fn agent_to_ocean_event(event: AgentTurnEvent) -> Option<OceanEvent> 
         // Transient connection status, not a transcript fact: it has no
         // `OceanEvent` counterpart and must not land in the durable log.
         AgentTurnEvent::ProviderRetrying { .. } => None,
+        // Transient wait status, not a transcript fact: never durable.
+        AgentTurnEvent::ProviderWaiting { .. } => None,
         AgentTurnEvent::ThinkingDelta { .. } => None,
         AgentTurnEvent::ToolCallStarted {
             turn_id: _, call, ..
@@ -69,6 +71,7 @@ pub(super) fn agent_event_type_name(event: &AgentTurnEvent) -> &'static str {
         AgentTurnEvent::ModelRerouted { .. } => "model_rerouted",
         AgentTurnEvent::AccountSwitched { .. } => "account_switched",
         AgentTurnEvent::ProviderRetrying { .. } => "provider_retrying",
+        AgentTurnEvent::ProviderWaiting { .. } => "provider_waiting",
         AgentTurnEvent::AssistantTextDelta { .. } => "assistant_text_delta",
         AgentTurnEvent::ThinkingDelta { .. } => "thinking_delta",
         AgentTurnEvent::ToolCallStarted { .. } => "tool_call_started",

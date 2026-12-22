@@ -232,6 +232,7 @@ target.
   card. Apply asks for a decision in every mode, scoped to the offered preview.
   Verify the gate with `cargo test --locked -p ocean-daemon --bin ocean-daemon structural_edits_require_the_surface_permission_ui`.
 - `browser_boxes.rs` serves operator watch and take-over of leased browser computers: `GET /v1/browser/boxes` (read like `GET /v1/sessions`, so it carries the watch link `vnc_view_url` and never the control link `vnc_url`; empty for the local backend) and `POST`/`DELETE /v1/browser/boxes/{session_id}/takeover` (operator mutations: `X-Ocean-Operator`, fail-closed through `room_operator`, unknown session `404 browser_box_not_found`). `POST` alone returns `vnc_url` and is idempotent: a takeover ends `[browser] takeover_ttl_secs` (default 120) after the last `POST` and is dropped lazily on the next tool call or listing, so no timer exists for it. Heartbeats use the refresh form, body `{"refresh": true}`, which only extends a running takeover and answers `409 takeover_lapsed` otherwise; any other non-empty body is `400 invalid_takeover_body`. A takeover stops tool calls that start, or are still waiting for the browser, while it runs; an action already running in the browser finishes. The state lives in the one `BrowserProvider` from `AgentRuntime::browser()`; the daemon holds none. Daemon shutdown reaps plugins first and then calls the bounded `shutdown_browsers`. `/v1/browser/screencast` and `/v1/browser/input` attach to the shared-profile Chrome only while agents use it (`BrowserProvider::is_shared`); with `backend = "remote"` or `local_mode = "per_session"` they answer `no-browser`. Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon browser_boxes` and the `router_contract` filter.
+- Boxes have an `id` and a `kind` (`desktop` or `phone`). The takeover routes take the box `id`: the session id for the desktop box, `phone:<session_id>` for the session's phone (leased by the `phone_*` tools). Each box has its own takeover with the same rules, including the refresh form and `409 takeover_lapsed` (a phone heartbeat must never start a takeover); the desktop one is shared by the `browser_*` and `desktop_*` tools. The listing is still built field by field and must never carry `vnc_url` for either kind; `BrowserBox` has no control link for either.
 - The room board endpoint projects card envelopes from the existing transcript on a blocking worker. It uses the same read authority as the transcript and introduces no board write route.
 - Legacy `/v1/prompt` and `/v1/requests` capture a fresh internal registration
   UUID and arm a registry-only terminal guard before advisory preparation.
@@ -1522,3 +1523,13 @@ time on a seeded virtual-second `Schedule` (`OCEAN_SOAK_SECS`, default 120;
 report), and classifies each result through `/v1/agent/events` `Last-Event-ID`
 replay as `Resumed`, `Escalated`, or `SilentStall`. The soak fails on any
 `SilentStall`. Run it with `cargo test -p ocean-daemon --test soak_faults`.
+
+Issue #2219 adds the real `Restart` and `NetworkLoss` faults to that harness
+(`RestartFault`, `NetworkLossFault`). The model stub sits behind a controllable
+loopback `Proxy`; `DaemonControl` SIGKILLs the daemon child by PID and respawns
+it on the same state dir and port. Restart is `Resumed` when the one
+`ocean.turn_continued` continuation streams the reply once, `Escalated` when the
+interrupted turn shows `daemon_restarted` on the session. Network loss is
+`Resumed` when the turn after an idle outage completes, `Escalated` when an
+in-flight turn ends with a visible provider failure and the next turn completes.
+Run them with `cargo test -p ocean-daemon --test soak_faults -- restart network`.
