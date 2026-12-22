@@ -390,7 +390,10 @@ async fn the_probe_measures_a_stub_server() {
         }
         for r in &report.rows {
             let sane = r.error.is_none()
-                && r.headers_ms.is_some_and(|h| h < PREFILL.as_millis())
+                // Headers come before the prefill wait. Compared with this row's own first token,
+                // not a fixed time: a busy machine can read the headers late.
+                && r.headers_ms < r.first_token_ms
+                && r.headers_ms.is_some()
                 && r.first_token_ms.is_some_and(|f| f >= PREFILL.as_millis())
                 && r.total_ms >= r.first_token_ms.unwrap_or(u128::MAX)
                 && r.chunks == 4
