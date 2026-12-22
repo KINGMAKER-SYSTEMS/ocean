@@ -231,6 +231,7 @@ target.
   UI displays the runtime-owned preview and requires a click on its permission
   card. Apply asks for a decision in every mode, scoped to the offered preview.
   Verify the gate with `cargo test --locked -p ocean-daemon --bin ocean-daemon structural_edits_require_the_surface_permission_ui`.
+- `browser_boxes.rs` serves operator watch and take-over of leased browser computers: `GET /v1/browser/boxes` (read like `GET /v1/sessions`, so it carries the watch link `vnc_view_url` and never the control link `vnc_url`; empty for the local backend) and `POST`/`DELETE /v1/browser/boxes/{session_id}/takeover` (operator mutations: `X-Ocean-Operator`, fail-closed through `room_operator`, unknown session `404 browser_box_not_found`). `POST` alone returns `vnc_url` and is idempotent: a takeover ends `[browser] takeover_ttl_secs` (default 120) after the last `POST` and is dropped lazily on the next tool call or listing, so no timer exists for it. Heartbeats use the refresh form, body `{"refresh": true}`, which only extends a running takeover and answers `409 takeover_lapsed` otherwise; any other non-empty body is `400 invalid_takeover_body`. A takeover stops tool calls that start, or are still waiting for the browser, while it runs; an action already running in the browser finishes. The state lives in the one `BrowserProvider` from `AgentRuntime::browser()`; the daemon holds none. Daemon shutdown reaps plugins first and then calls the bounded `shutdown_browsers`. `/v1/browser/screencast` and `/v1/browser/input` attach to the shared-profile Chrome only while agents use it (`BrowserProvider::is_shared`); with `backend = "remote"` or `local_mode = "per_session"` they answer `no-browser`. Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon browser_boxes` and the `router_contract` filter.
 - The room board endpoint projects card envelopes from the existing transcript on a blocking worker. It uses the same read authority as the transcript and introduces no board write route.
 - Legacy `/v1/prompt` and `/v1/requests` capture a fresh internal registration
   UUID and arm a registry-only terminal guard before advisory preparation.
@@ -583,6 +584,13 @@ target.
   voice credential (`OCEAN_OPENAI_REALTIME_API_KEY`,
   `OPENAI_REALTIME_API_KEY`, or auth-file `openai-realtime.api_key`). It must
   never inherit the agent `openai` API-key block or `openai-codex` OAuth.
+- `POST /v1/voice/realtime/session` accepts the client-secret fields plus
+  `offer_sdp`, walks `OCEAN_VOICE_REALTIME_PROVIDERS` (default
+  `["codex-plan","openai-api"]`) with optional `OCEAN_VOICE_REALTIME_CODEX_ACCOUNT`
+  resolved via `ocean-providers::provider_accounts`, relays assistant
+  `thread/realtime/transcript/{delta,done}` into the session handoff path, and
+  falls back to `openai-api` on `AuthOrLimit` or unavailable Codex binary.
+  Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon voice_realtime`.
 - The daemon default Realtime model is `gpt-realtime-2.1`; preserve that exact
   ID in the upstream `session.model` body unless a surface explicitly supplies
   a compatible per-request override.
@@ -1504,3 +1512,13 @@ session-scoped `Last-Event-ID` resume, cross-session isolation, `reset_required`
 unknown-anchor gap delivery, and that the Surface product feed never uses
 `?all=1`. Verify with
 `cargo test --locked -p ocean-daemon --test event_resume_proxy_e2e`.
+
+Issue #2218 (part of #2199) adds the soak fault-injection harness core:
+`tests/soak/mod.rs` plus the `tests/soak_faults.rs` target. It spawns the real
+daemon binary against a loopback Chat Completions stub, injects one `Fault`
+(Restart, SleepWake, ModelReload, NetworkLoss; no-op placeholders today) at a
+time on a seeded virtual-second `Schedule` (`OCEAN_SOAK_SECS`, default 120;
+`OCEAN_SOAK_INTERVAL_SECS`, default 30; `OCEAN_SOAK_REPORT_DIR` keeps the JSON
+report), and classifies each result through `/v1/agent/events` `Last-Event-ID`
+replay as `Resumed`, `Escalated`, or `SilentStall`. The soak fails on any
+`SilentStall`. Run it with `cargo test -p ocean-daemon --test soak_faults`.

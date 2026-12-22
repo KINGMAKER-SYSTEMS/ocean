@@ -48,7 +48,7 @@ fn capture_request_body_is_gated_by_the_capture_dir_env_var() {
         .collect();
     assert_eq!(entries.len(), 1, "exactly one capture file");
     let captured: Value =
-        serde_json::from_slice(&fs::read(&entries.remove(0)).expect("read capture"))
+        serde_json::from_slice(&fs::read(entries.remove(0)).expect("read capture"))
             .expect("valid json");
     assert_eq!(captured["capture_format"], "ocean-provider-request-v1");
     assert_eq!(captured["api"], api);

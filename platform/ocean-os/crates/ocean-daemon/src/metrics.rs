@@ -842,4 +842,35 @@ mod tests {
             "decrement at zero must saturate, never wrap to u64::MAX"
         );
     }
+
+    /// `record_observer_token_rotation_failure` returns the running
+    /// daemon-lifetime total and `render_prometheus` reports the same value on
+    /// the counter; unrelated turn/advisor records leave it untouched.
+    #[test]
+    fn metrics_record_observer_token_rotation_failure_running_total() {
+        const NAME: &str = "ocean_observatory_token_rotation_failures_total";
+        let m = TurnMetrics::default();
+
+        let fresh = m.render_prometheus(0, 0, 0, 0);
+        assert_eq!(metric_value(&fresh, NAME), Some(0));
+        assert!(fresh.contains(&format!("# HELP {NAME} ")));
+        assert!(fresh.contains(&format!("# TYPE {NAME} counter")));
+
+        assert_eq!(m.record_observer_token_rotation_failure(), 1);
+        assert_eq!(m.record_observer_token_rotation_failure(), 2);
+        assert_eq!(m.record_observer_token_rotation_failure(), 3);
+
+        let body = m.render_prometheus(0, 0, 0, 0);
+        assert_eq!(metric_value(&body, NAME), Some(3));
+        assert!(body.contains(&format!("# TYPE {NAME} counter")));
+
+        m.record_turn(10, true);
+        m.record_turn(10, false);
+        m.record_advisor(
+            AdvisorOutcome::ProviderError,
+            std::time::Duration::from_millis(5),
+        );
+        let after = m.render_prometheus(0, 0, 0, 0);
+        assert_eq!(metric_value(&after, NAME), Some(3));
+    }
 }
