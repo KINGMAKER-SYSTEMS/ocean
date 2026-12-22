@@ -4518,6 +4518,9 @@ fn failover_eligible(err: &anyhow::Error) -> bool {
 fn reroute_reason_for(err: &anyhow::Error) -> &'static str {
     fn classify(e: &ocean_protocol::Error) -> &'static str {
         match e {
+            ocean_protocol::Error::ProviderError { .. } if e.is_local_unavailable() => {
+                "local model busy"
+            }
             ocean_protocol::Error::ProviderError { status, .. } => {
                 if *status == 429 {
                     "rate limited"
@@ -15267,6 +15270,36 @@ done
         assert!(
             !failover_eligible(&err),
             "a turn that already streamed must never fail over"
+        );
+    }
+
+    // A reroute caused by a busy or silent local model reads "local model busy";
+    // any other 503 keeps "server error".
+    #[test]
+    fn reroute_reason_names_a_busy_local_model() {
+        let failure = |status: u16, body: &str| -> anyhow::Error {
+            TurnFailure {
+                stdout: String::new(),
+                stderr: String::new(),
+                streamed_output: false,
+                usage: TokenUsage::default(),
+                model_rounds: 0,
+                error: anyhow::Error::new(AgentError::Provider(
+                    ocean_protocol::Error::ProviderError {
+                        status,
+                        body: body.into(),
+                    },
+                )),
+            }
+            .into()
+        };
+        assert_eq!(
+            reroute_reason_for(&failure(503, "local model unavailable: qwen is busy")),
+            "local model busy"
+        );
+        assert_eq!(
+            reroute_reason_for(&failure(503, "upstream overloaded")),
+            "server error"
         );
     }
 
