@@ -18,6 +18,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -263,6 +264,160 @@ def render_table(summary, results):
     )
     lines.extend(f"{name}: {summary['failure_counts'][name]}" for name in FAILURE_CLASSES)
     return "\n".join(lines) + "\n"
+
+
+def check_task(check, workdir, page_state):
+    """Evaluate one task check against files under workdir and the final page state."""
+    kind = check.get("type")
+    if kind in {"file_exists", "file_text"}:
+        relative_task_path(check.get("path"), "check")
+        root = Path(workdir).resolve()
+        target = (root / check["path"]).resolve()
+        if root != target and root not in target.parents:
+            raise EvalError("check: path escapes the working directory")
+        if kind == "file_exists":
+            return target.is_file()
+        try:
+            actual = target.read_text()
+        except (OSError, UnicodeDecodeError):
+            return False
+    elif kind == "page_text":
+        actual = (page_state or {}).get("text") or ""
+    elif kind == "page_url":
+        actual = (page_state or {}).get("url") or ""
+    else:
+        raise EvalError(f"check: unknown type {kind!r}")
+    if "equals" in check:
+        return actual == check["equals"]
+    return check["contains"] in actual
+
+
+class Agent:
+    """Abstract computer-use agent: one observation in, one action dict out."""
+
+    def step(self, observation):
+        raise NotImplementedError
+
+
+class StubAgent(Agent):
+    """Replays a scripted action list per task ID; an exception entry is raised."""
+
+    def __init__(self, scripts):
+        self.scripts = {name: list(actions) for name, actions in scripts.items()}
+        self.cursor = {}
+
+    def step(self, observation):
+        name = observation["task_id"]
+        index = self.cursor.get(name, 0)
+        self.cursor[name] = index + 1
+        actions = self.scripts.get(name, [])
+        if index >= len(actions):
+            return {"tool": "done"}
+        action = actions[index]
+        if isinstance(action, BaseException) or (isinstance(action, type) and issubclass(action, BaseException)):
+            raise action
+        return dict(action)
+
+
+class StubEnvironment:
+    """In-memory fake file surface and browser for the stub path (no daemon, browser or network).
+
+    `elements` maps a click target to the page state it produces: {"url": ..., "text": ...}.
+    Clicking an unknown target is a tool error; a click that changes nothing is a tool error too.
+    """
+
+    def __init__(self, task, elements=None):
+        start = task["start"]
+        self.task_id = task["id"]
+        self.goal = task["goal"]
+        self.files = dict(start.get("files", {}))
+        self.page = {"url": start.get("page", ""), "text": ""}
+        self.elements = dict(elements or {})
+
+    def observe(self, step, last_error):
+        return {
+            "task_id": self.task_id, "goal": self.goal, "step": step, "last_error": last_error,
+            "url": self.page["url"], "text": self.page["text"], "files": sorted(self.files),
+        }
+
+    def apply(self, action):
+        """Run one action; return a tool error string or None."""
+        tool = action.get("tool") if isinstance(action, dict) else None
+        try:
+            if tool == "click":
+                effect = self.elements.get(action.get("target"))
+                if effect is None:
+                    return f"element not found: {action.get('target')!r}"
+                updated = {**self.page, **effect}
+                if updated == self.page:
+                    return "no state change after click"
+                self.page = updated
+            elif tool == "write_file":
+                relative_task_path(action.get("path"), "write_file")
+                if not isinstance(action.get("text"), str):
+                    return "write_file: text must be a string"
+                self.files[action["path"]] = action["text"]
+            elif tool == "move_file":
+                relative_task_path(action.get("path"), "move_file")
+                relative_task_path(action.get("to"), "move_file")
+                if action["path"] not in self.files:
+                    return f"file not found: {action['path']}"
+                self.files[action["to"]] = self.files.pop(action["path"])
+            else:
+                return f"unknown tool: {tool!r}"
+        except EvalError as error:
+            return str(error)
+        return None
+
+    def materialize(self, workdir):
+        root = Path(workdir)
+        for path, text in self.files.items():
+            target = root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text)
+
+
+def run_task(task, agent, environment=None, seconds=60, workdir=None):
+    """Drive agent through one task in a stub environment; return the outcome dict for classify."""
+    environment = environment or StubEnvironment(task)
+    outcome = {
+        "id": task["id"], "check_passed": False, "steps": 0, "step_budget": task["step_budget"],
+        "timed_out": False, "model_error": None, "repeated_action_count": 0,
+        "last_tool_error": None, "seconds": 0.0,
+    }
+    started = time.monotonic()
+    with contextlib.ExitStack() as stack:
+        if workdir is None:
+            workdir = stack.enter_context(tempfile.TemporaryDirectory())
+        previous = None
+        try:
+            with deadline(seconds):
+                while outcome["steps"] < outcome["step_budget"]:
+                    try:
+                        action = agent.step(environment.observe(outcome["steps"], outcome["last_tool_error"]))
+                    except DeadlineExceeded:
+                        raise
+                    except Exception as error:
+                        outcome["model_error"] = type(error).__name__
+                        break
+                    outcome["steps"] += 1
+                    if not isinstance(action, dict) or action.get("tool") == "done":
+                        break
+                    outcome["repeated_action_count"] = outcome["repeated_action_count"] + 1 if action == previous else 1
+                    previous = action
+                    error = environment.apply(action)
+                    if error:
+                        outcome["last_tool_error"] = error
+                    environment.materialize(workdir)
+                    if check_task(task["check"], workdir, environment.page):
+                        outcome["check_passed"] = True
+                        break
+                    if outcome["repeated_action_count"] >= STALL_REPEATS:
+                        break
+        except DeadlineExceeded:
+            outcome["timed_out"] = True
+    outcome["seconds"] = round(time.monotonic() - started, 3)
+    return outcome
 
 
 def validate_candidate(suite, endpoint, model, profile, timeout, cost):
