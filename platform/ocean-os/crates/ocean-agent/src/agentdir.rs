@@ -778,6 +778,34 @@ mod tests {
         assert!(!ModelFallback::Disabled(NoModelFallback::None).allows(&chosen));
     }
 
+    #[test]
+    fn fallback_patterns_keep_exact_entries_in_order() {
+        let kept = deserialize_fallback_patterns(serde_json::json!(["gpt-5", "openai/gpt-5"]));
+        assert_eq!(kept.unwrap(), vec!["gpt-5", "openai/gpt-5"]);
+        let empty = deserialize_fallback_patterns(serde_json::json!([]));
+        assert_eq!(empty.unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn fallback_patterns_reject_malformed_entries() {
+        for bad in ["", "gpt 5", "gpt\t5", "a\u{7}b", "/gpt-5", "openai/"] {
+            let err =
+                deserialize_fallback_patterns(serde_json::json!(["gpt-5", bad])).expect_err(bad);
+            assert!(
+                err.to_string()
+                    .contains("expected an exact fallback model or provider/model"),
+                "{bad:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_patterns_reject_non_array_values() {
+        assert!(deserialize_fallback_patterns(serde_json::json!("gpt-5")).is_err());
+        assert!(deserialize_fallback_patterns(serde_json::json!(true)).is_err());
+        assert!(deserialize_fallback_patterns(serde_json::json!({"gpt-5": 1})).is_err());
+    }
+
     /// Build a throwaway agents tree under a unique temp dir. Returns the root.
     /// `tag` makes the path unique per test so parallel tests don't wipe each
     /// other's tree (pid alone collides — all tests share one process).

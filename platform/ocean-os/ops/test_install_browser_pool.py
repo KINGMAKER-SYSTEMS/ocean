@@ -5,11 +5,13 @@ Colima, docker, tailscale, openssl, launchd, lsof and curl are mocked; no VM,
 image, token or LaunchAgent is ever created for real. Filesystem operations run
 in a private temporary tree; plutil lint uses the real tool when available.
 """
+import ast
 import hashlib
 import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shlex
 import shutil
 import stat
@@ -84,6 +86,10 @@ if name == "colima":
     vm = state.get("vm")
     if args == ["start", "--help"]:
         end(0, state.get("help", os.environ["POOL_COLIMA_HELP"]))
+    if not os.path.isdir(os.environ["COLIMA_HOME"]):
+        # Colima 0.10.3 ignores a COLIMA_HOME that does not exist and silently
+        # uses ~/.colima, where the operator's other VMs live.
+        end(97, "COLIMA_HOME is missing: this would act in ~/.colima")
     if args[0] == "status":
         end(0 if vm and vm["status"] == "Running" else 1)
     if args == ["list", "--json"]:
@@ -234,6 +240,7 @@ class BrowserPoolInstaller(unittest.TestCase):
         (self.repo / "deploy").mkdir()
         (self.repo / "ops/browser-pool/pool_service.py").write_text("# fixture service v1\n")
         (self.repo / "ops/browser-pool/gateway.py").write_text("# fixture gateway v1\n")
+        (self.repo / "ops/browser-pool/desktop_actions.py").write_text("# fixture desktop v1\n")
         shutil.copyfile(EGRESS, self.repo / "ops/browser-pool/ocean-pool-egress")
         self.script = self.repo / "ops" / SOURCE.name
         self.script.write_text(SOURCE.read_text().replace(
@@ -272,6 +279,7 @@ class BrowserPoolInstaller(unittest.TestCase):
         self.pool = self.home / ".local/share/ocean/browser-pool"
         self.service = self.pool / "pool_service.py"
         self.gateway = self.pool / "gateway.py"
+        self.desktop = self.pool / "desktop_actions.py"
         self.token_file = self.home / ".config/ocean-rs/browser-pool.env"
         # The installer's default COLIMA_HOME: one of its own, next to the pool files.
         self.colima = self.home / ".local/share/ocean/colima"
@@ -361,6 +369,7 @@ class BrowserPoolInstaller(unittest.TestCase):
             self.assertEqual(plist[key], str(self.home / "Library/Logs/ocean-browser-pool" / filename))
         self.assertEqual(self.service.read_text(), "# fixture service v1\n")
         self.assertEqual(self.gateway.read_text(), "# fixture gateway v1\n")
+        self.assertEqual(self.desktop.read_text(), "# fixture desktop v1\n")
         self.assertIn(f"session gateway listens on {TAILNET}:8768", result.stdout)
         for path in (self.plist, self.token_file, self.service, self.gateway):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600, path)
@@ -481,6 +490,11 @@ class BrowserPoolInstaller(unittest.TestCase):
         self.assertEqual(self.rendered()["EnvironmentVariables"]["COLIMA_HOME"], str(self.colima))
         self.assertIn(f"under {self.colima}", result.stdout)
 
+    def test_uninstall_without_a_colima_home_never_calls_colima(self):
+        self.assertFalse(self.colima.exists())
+        self.run_script("--uninstall", "--purge")
+        self.assertEqual(self.calls("colima"), [])
+
     def test_colima_home_with_other_profiles_is_refused(self):
         shared = self.root / "shared-colima"
         for other in ("ci/colima.yaml", "_lima/colima-ci2/lima.yaml", "default/MOVED.txt"):
@@ -577,6 +591,7 @@ class BrowserPoolInstaller(unittest.TestCase):
         self.assertFalse(self.plist.exists())
         self.assertFalse(self.service.exists())
         self.assertFalse(self.gateway.exists())
+        self.assertFalse(self.desktop.exists())
         self.assertFalse(self.state()["loaded"])
         self.assert_no_staging()
 
@@ -585,11 +600,13 @@ class BrowserPoolInstaller(unittest.TestCase):
         previous = self.plist.read_bytes()
         (self.repo / "ops/browser-pool/pool_service.py").write_text("# fixture service v2\n")
         (self.repo / "ops/browser-pool/gateway.py").write_text("# fixture gateway v2\n")
+        (self.repo / "ops/browser-pool/desktop_actions.py").write_text("# fixture desktop v2\n")
         self.configure(health_status=503)
         self.run_script("--port", "8799", ok=False)
         self.assertEqual(self.plist.read_bytes(), previous)
         self.assertEqual(self.service.read_text(), "# fixture service v1\n")
         self.assertEqual(self.gateway.read_text(), "# fixture gateway v1\n")
+        self.assertEqual(self.desktop.read_text(), "# fixture desktop v1\n")
         self.assertTrue(self.state()["loaded"])
         self.assertEqual(self.state()["active_port"], "8765")
         self.assert_no_staging()
@@ -606,6 +623,23 @@ class BrowserPoolInstaller(unittest.TestCase):
         self.assertEqual(self.plist.read_bytes(), previous)
         self.assertEqual(self.state()["active_gateway_port"], "9001")
         self.assert_no_staging()
+
+    def test_every_pool_module_the_service_imports_is_installed(self):
+        # The real sources: an import the installer does not copy works in the
+        # checkout and fails only on an installed pool.
+        installed = set(re.search(r"^POOL_FILES=\((.*)\)$", SOURCE.read_text(), re.M).group(1).split())
+        needed, queue = set(), ["pool_service.py"]
+        while queue:
+            name = queue.pop()
+            if name in needed:
+                continue
+            needed.add(name)
+            for node in ast.walk(ast.parse((EGRESS.parent / name).read_text())):
+                modules = ([alias.name for alias in node.names] if isinstance(node, ast.Import)
+                           else [node.module or ""] if isinstance(node, ast.ImportFrom) else [])
+                queue += [f"{module}.py" for module in modules if (EGRESS.parent / f"{module}.py").exists()]
+        self.assertIn("desktop_actions.py", needed)
+        self.assertEqual(installed, needed)
 
     def test_missing_gateway_source_is_refused_before_changes(self):
         (self.repo / "ops/browser-pool/gateway.py").unlink()

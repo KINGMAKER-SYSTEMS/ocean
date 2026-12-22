@@ -3,7 +3,9 @@ pub mod codex;
 pub mod google;
 pub mod hub;
 pub mod native_cli;
+mod native_prompt;
 pub mod openai;
+mod text_tool_calls;
 
 use async_trait::async_trait;
 

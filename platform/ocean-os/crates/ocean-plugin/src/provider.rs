@@ -302,6 +302,43 @@ mod tests {
         })
     }
 
+    #[test]
+    fn build_tools_applies_description_and_schema_defaults() {
+        let object_schema = json!({
+            "type": "object",
+            "properties": { "text": { "type": "string" } }
+        });
+        let defs = vec![
+            PluginTool {
+                name: "bare".into(),
+                description: None,
+                input_schema: Value::Null,
+            },
+            PluginTool {
+                name: "full".into(),
+                description: Some("Full tool".into()),
+                input_schema: object_schema.clone(),
+            },
+        ];
+
+        let tools = build_tools("demo", defs, &echo_plugin());
+
+        let names: Vec<_> = tools.iter().map(|t| t.name().to_string()).collect();
+        assert_eq!(
+            names,
+            [
+                format!("plugin{NS}demo{NS}bare"),
+                format!("plugin{NS}demo{NS}full")
+            ]
+        );
+        assert_eq!(tools[0].description(), "plugin tool");
+        assert_eq!(tools[0].parameters(), normalize_schema(Value::Null));
+        assert!(tools[0].parameters().is_object());
+        assert_eq!(tools[1].description(), "Full tool");
+        assert_eq!(tools[1].parameters(), object_schema);
+        assert!(tools.iter().all(|t| t.requires_permission()));
+    }
+
     #[tokio::test]
     async fn tool_names_preserve_plugin_namespace_and_listing_order() {
         let tools = ["echo", "count"]

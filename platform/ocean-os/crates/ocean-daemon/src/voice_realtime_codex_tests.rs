@@ -68,6 +68,18 @@ impl EnvGuard {
     }
 }
 
+impl EnvGuard {
+    fn set_raw(value: &str) -> Self {
+        Self::set(Path::new(value))
+    }
+
+    fn unset() -> Self {
+        let prev = std::env::var(BIN_ENV).ok();
+        std::env::remove_var(BIN_ENV);
+        Self(prev)
+    }
+}
+
 impl Drop for EnvGuard {
     fn drop(&mut self) {
         match &self.0 {
@@ -592,4 +604,113 @@ async fn upstream_auth_and_limit_errors_classify_as_auth_or_limit() {
         Err(Error::AuthOrLimit(_))
     ));
     let _ = client.shutdown().await;
+}
+
+#[test]
+fn from_message_extracts_method_and_params() {
+    use serde_json::json;
+    // No "method" (a JSON-RPC response) and unknown methods are ignored.
+    assert_eq!(
+        RealtimeNotification::from_message(&json!({"jsonrpc":"2.0","id":1,"result":{}})),
+        Ok(None)
+    );
+    assert_eq!(
+        RealtimeNotification::from_message(
+            &json!({"method":"thread/realtime/unknown","params":{"threadId":"t"}})
+        ),
+        Ok(None)
+    );
+    // A missing "params" key defaults to Null, which cannot deserialize into
+    // the `Closed` struct: pin the current Err(Other) behaviour.
+    assert!(matches!(
+        RealtimeNotification::from_message(&json!({"method":"thread/realtime/closed"})),
+        Err(Error::Other(_))
+    ));
+    // Known method with valid params yields the matching variant.
+    assert_eq!(
+        RealtimeNotification::from_message(&json!({
+            "jsonrpc":"2.0",
+            "method":"thread/realtime/closed",
+            "params":{"threadId":"thr_1","reason":"bye"}
+        })),
+        Ok(Some(RealtimeNotification::Closed(Closed {
+            thread_id: Some("thr_1".into()),
+            reason: Some("bye".into()),
+        })))
+    );
+    assert_eq!(
+        RealtimeNotification::from_message(&json!({"method":"thread/realtime/closed","params":{}})),
+        Ok(Some(RealtimeNotification::Closed(Closed {
+            thread_id: None,
+            reason: None,
+        })))
+    );
+}
+
+#[tokio::test]
+async fn resolve_bin_trims_and_defaults() {
+    let _lock = AUTO_CONVENE_ENV_LOCK.lock().await;
+    {
+        let _env = EnvGuard::unset();
+        assert_eq!(resolve_bin(), "codex");
+    }
+    {
+        let _env = EnvGuard::set_raw("   ");
+        assert_eq!(resolve_bin(), "codex");
+    }
+    {
+        let _env = EnvGuard::set_raw(" /x/codex ");
+        assert_eq!(resolve_bin(), "/x/codex");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn check_version_probes_stdout_then_stderr() {
+    let probe = |name: &str, body: &str| TempScript::write(name, &format!("#!/bin/sh\n{body}\n"));
+    async fn run(script: &TempScript) -> Result<(), Error> {
+        check_version(script.path().to_str().unwrap()).await
+    }
+
+    let ok = probe("cv-stdout", "echo 'codex 0.169.0'");
+    assert_eq!(run(&ok).await, Ok(()));
+
+    let stderr_only = probe("cv-stderr", "echo 'codex 0.169.0' >&2");
+    assert_eq!(run(&stderr_only).await, Ok(()));
+
+    let failing = probe("cv-exit1", "echo 'codex 0.169.0'; exit 1");
+    assert!(matches!(run(&failing).await, Err(Error::Unavailable(_))));
+
+    let old = probe("cv-old", "echo 'codex 0.168.9'");
+    assert!(matches!(run(&old).await, Err(Error::Unavailable(_))));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn transient_etxtbsy_retries_and_succeeds() {
+    let script = mock_script("busy", "codex 0.169.0", "");
+    let writer = std::fs::OpenOptions::new()
+        .write(true)
+        .open(script.path())
+        .expect("open mock script for writing");
+
+    let raw_err = Command::new(script.path())
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect_err("open writer should trigger ETXTBSY on Linux");
+    assert_eq!(raw_err.kind(), io::ErrorKind::ExecutableFileBusy);
+
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        drop(writer);
+    });
+
+    let mut client = Client::spawn_with_bin(script.path().to_str().unwrap())
+        .await
+        .expect("spawn should retry past transient ETXTBSY");
+    let _ = client.shutdown().await;
+    release.await.expect("release writer task");
 }

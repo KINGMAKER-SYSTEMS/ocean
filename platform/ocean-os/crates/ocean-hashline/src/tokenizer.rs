@@ -961,4 +961,82 @@ mod tests {
             }
         );
     }
+
+    fn del(start: usize, end: usize) -> Op {
+        Op::Del { start, end }
+    }
+
+    fn swap(start: usize, end: usize) -> Op {
+        Op::Swap {
+            start,
+            end,
+            body: vec!["x".into()],
+        }
+    }
+
+    fn ins_post(line: usize) -> Op {
+        Op::Ins {
+            pos: InsertPos::Post(line),
+            body: vec!["x".into()],
+        }
+    }
+
+    fn section_with(ops: Vec<Op>) -> Section {
+        Section {
+            path: PATH.into(),
+            expected_hash: "AB12".into(),
+            ops,
+        }
+    }
+
+    #[test]
+    fn validate_no_overlap_accepts_disjoint_ranges() {
+        let section = section_with(vec![swap(3, 5), del(10, 12)]);
+        for op in [del(1, 2), swap(6, 9), del(13, 13)] {
+            assert_eq!(validate_no_overlap(&section, &op, 4), Ok(()), "{op:?}");
+        }
+    }
+
+    #[test]
+    fn validate_no_overlap_rejects_a_shared_boundary_line() {
+        let section = section_with(vec![swap(3, 5)]);
+        for op in [del(5, 7), swap(1, 3)] {
+            let e = validate_no_overlap(&section, &op, 9).unwrap_err();
+            assert_eq!(e.line, 9, "{op:?}");
+            assert!(e.message.contains("overlapping ranges"), "{}", e.message);
+        }
+        let e = validate_no_overlap(&section, &del(5, 7), 9).unwrap_err();
+        assert!(e.message.contains("5.=7"), "{}", e.message);
+        assert!(e.message.contains("3.=5"), "{}", e.message);
+    }
+
+    #[test]
+    fn validate_no_overlap_rejects_contained_and_containing_ranges() {
+        let section = section_with(vec![del(2, 10)]);
+        for op in [swap(4, 6), del(2, 10), swap(1, 20)] {
+            let e = validate_no_overlap(&section, &op, 3).unwrap_err();
+            assert_eq!(e.line, 3, "{op:?}");
+            assert!(e.message.contains("overlapping ranges"), "{}", e.message);
+        }
+    }
+
+    #[test]
+    fn validate_no_overlap_ignores_existing_ins_ops() {
+        let section = section_with(vec![
+            ins_post(4),
+            Op::Ins {
+                pos: InsertPos::Head,
+                body: vec!["x".into()],
+            },
+        ]);
+        assert_eq!(validate_no_overlap(&section, &del(4, 4), 2), Ok(()));
+        assert_eq!(validate_no_overlap(&section, &swap(1, 8), 2), Ok(()));
+    }
+
+    #[test]
+    fn validate_no_overlap_accepts_an_incoming_ins_op() {
+        let section = section_with(vec![swap(3, 5), del(8, 9)]);
+        assert_eq!(validate_no_overlap(&section, &ins_post(4), 6), Ok(()));
+        assert_eq!(validate_no_overlap(&section, &ins_post(9), 6), Ok(()));
+    }
 }

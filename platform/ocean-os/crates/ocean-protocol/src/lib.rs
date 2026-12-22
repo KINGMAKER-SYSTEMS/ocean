@@ -14,6 +14,7 @@ pub mod providers;
 mod readiness;
 pub mod retry;
 pub mod stream;
+pub mod tool_args;
 pub mod types;
 
 pub use error::{Error, Result};

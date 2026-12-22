@@ -1049,11 +1049,8 @@ impl Provider for AnthropicProvider {
                                     yield Ok(AssistantMessageEvent::ThinkingEnd { content_index: index, content: st.text_buf.clone() });
                                 }
                                 BlockKind::ToolUse => {
-                                    let args: Value = if st.json_buf.is_empty() {
-                                        Value::Object(Default::default())
-                                    } else {
-                                        serde_json::from_str(&st.json_buf).unwrap_or(Value::Object(Default::default()))
-                                    };
+                                    // Malformed input fails closed (refused by the runtime), never `{}`.
+                                    let args: Value = crate::tool_args::finalize_tool_arguments(&st.json_buf);
                                     yield Ok(AssistantMessageEvent::ToolCallEnd {
                                         content_index: index,
                                         id: st.tool_id.clone(),
@@ -1132,11 +1129,8 @@ impl Provider for AnthropicProvider {
                             thinking_signature: st.signature.clone(),
                         }),
                         BlockKind::ToolUse => {
-                            let args: Value = if st.json_buf.is_empty() {
-                                Value::Object(Default::default())
-                            } else {
-                                serde_json::from_str(&st.json_buf).unwrap_or(Value::Object(Default::default()))
-                            };
+                            // Malformed input fails closed (refused by the runtime), never `{}`.
+                            let args: Value = crate::tool_args::finalize_tool_arguments(&st.json_buf);
                             out_content.push(Content::ToolCall {
                                 id: st.tool_id.clone(),
                                 name: st.tool_name.clone(),
@@ -1253,6 +1247,111 @@ mod tests {
                 (actual, expected) => panic!("{kind}: expected {expected:?}, got {actual:?}"),
             }
         }
+    }
+
+    /// A call cut off mid-argument, sent through the whole stream path: it ends
+    /// marked invalid (so the runtime refuses it), never as an empty object.
+    #[tokio::test]
+    async fn malformed_input_json_delta_fails_closed_through_the_stream() {
+        use std::io::{Read, Write};
+
+        let body: String = [
+            json!({"type": "message_start", "message": {"id": "m", "type": "message", "role": "assistant", "content": [], "model": "fixture", "usage": {"input_tokens": 1, "output_tokens": 1}}}),
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "call_1", "name": "read", "input": {}}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": "{\"path\": \"SECRET"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 2}}),
+            json!({"type": "message_stop"}),
+        ]
+        .iter()
+        .map(|event| format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap()))
+        .collect();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0; 8192];
+            assert!(socket.read(&mut request).unwrap() > 0);
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        });
+        let options = StreamOptions {
+            api_key: Some("test-key".into()),
+            base_url: Some(format!("http://{address}")),
+            ..Default::default()
+        };
+        let events: Vec<_> = AnthropicProvider::new()
+            .stream(&anthropic_model(), &Context::default(), &options)
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        server.join().unwrap();
+        let ended = events
+            .iter()
+            .find_map(|event| match event {
+                Ok(AssistantMessageEvent::ToolCallEnd { arguments, .. }) => Some(arguments.clone()),
+                _ => None,
+            })
+            .expect("the call is kept, not dropped");
+        assert!(crate::tool_args::invalid_tool_arguments_message(&ended).is_some());
+        assert_ne!(ended, json!({}));
+        assert!(!ended.to_string().contains("SECRET"));
+        let Some(Ok(AssistantMessageEvent::Done { message, .. })) = events.last() else {
+            panic!("no final message: {events:?}");
+        };
+        assert!(message.content.iter().any(|content| matches!(
+            content,
+            Content::ToolCall { arguments, .. } if *arguments == ended
+        )));
+    }
+
+    /// After a switch to this provider, a refused call replays as valid history.
+    #[test]
+    fn marker_replays_as_a_json_object_tool_use_input() {
+        let marker = crate::tool_args::finalize_tool_arguments("{\"path\": \"a");
+        let context = Context {
+            messages: refused_call_history(&marker),
+            ..Default::default()
+        };
+        let messages = convert_messages(&context.messages);
+        let input = messages
+            .iter()
+            .flat_map(|message| message["content"].as_array().into_iter().flatten())
+            .find(|block| block["type"] == "tool_use")
+            .map(|block| block["input"].clone())
+            .expect("the call is replayed");
+        assert!(input.is_object());
+        assert_eq!(input, marker);
+        let body = build_body(&anthropic_model(), &context, &StreamOptions::default());
+        assert!(serde_json::to_string(&body).is_ok());
+    }
+
+    fn refused_call_history(marker: &Value) -> Vec<Message> {
+        vec![
+            Message::user_text("read a"),
+            Message::Assistant(AssistantMessage {
+                content: vec![Content::ToolCall {
+                    id: "call_1".into(),
+                    name: "read".into(),
+                    arguments: marker.clone(),
+                    thought_signature: None,
+                }],
+                api: "openai-completions".into(),
+                provider: "ollama".into(),
+                model: "fixture".into(),
+                usage: Usage::default(),
+                stop_reason: StopReason::ToolUse,
+                error_message: None,
+                timestamp: now_ms(),
+            }),
+            Message::ToolResult(crate::types::ToolResultMessage {
+                tool_call_id: "call_1".into(),
+                tool_name: "read".into(),
+                content: vec![Content::text("tool not run")],
+                is_error: true,
+                timestamp: now_ms(),
+            }),
+        ]
     }
 
     #[test]
@@ -2017,34 +2116,25 @@ mod tests {
         assert_eq!(parsed["recursive"], true);
     }
 
-    // OCEAN-198: an empty arg buffer (a tool call with no streamed input) must
-    // finalize to `{}`, never panic — mirroring the loop's
-    // `if json_buf.is_empty() { {} }` guard. And a MALFORMED partial buffer must
-    // degrade to `{}` via unwrap_or, not blow up the turn.
+    // OCEAN-198: an empty arg buffer finalizes to `{}`. A malformed (cut-short)
+    // buffer fails closed to the invalid-arguments marker the runtime refuses,
+    // never a silent `{}`, and the marker holds none of the argument text.
     #[test]
-    fn anthropic_tool_call_empty_and_malformed_args_default_to_empty_object() {
-        // Empty buffer → {}.
-        let empty = String::new();
-        let args: Value = if empty.is_empty() {
-            Value::Object(Default::default())
-        } else {
-            serde_json::from_str(&empty).unwrap_or(Value::Object(Default::default()))
-        };
+    fn anthropic_tool_call_empty_args_default_to_empty_object_and_malformed_args_fail_closed() {
+        use crate::tool_args::{finalize_tool_arguments, invalid_tool_arguments_message};
+        let args = finalize_tool_arguments("");
         assert_eq!(
             args,
             json!({}),
             "empty tool args must finalize to an empty object"
         );
+        assert!(invalid_tool_arguments_message(&args).is_none());
 
-        // Truncated/malformed JSON → {} (no panic), exactly like the loop's
-        // unwrap_or fallback.
-        let bad = "{\"path\": \"/tmp".to_string();
-        let args2: Value = serde_json::from_str(&bad).unwrap_or(Value::Object(Default::default()));
-        assert_eq!(
-            args2,
-            json!({}),
-            "malformed tool args must fall back to an empty object, not panic"
-        );
+        let bad = finalize_tool_arguments("{\"path\": \"/tmp/SECRET");
+        assert_ne!(bad, json!({}), "malformed args must not be coerced to {{}}");
+        let message = invalid_tool_arguments_message(&bad).expect("marked invalid");
+        assert!(message.contains("truncated"), "{message}");
+        assert!(!bad.to_string().contains("SECRET") && !message.contains("SECRET"));
     }
 
     #[test]

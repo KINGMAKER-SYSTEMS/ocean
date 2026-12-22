@@ -30,6 +30,9 @@ Documentation policy: [`OCEAN_DOCUMENTATION_CONTRACT.md`](OCEAN_DOCUMENTATION_CO
 
 ## Package and subsystem references
 
+- [`RELIABILITY_SOAK.md`](RELIABILITY_SOAK.md) — soak fault injection (daemon restart,
+  simulated sleep/wake, model unload/reload, network loss), outcomes, short and
+  long-mode commands; the 8-hour real-model run still needs a person.
 - [`DEVICE_ACTIONS.md`](DEVICE_ACTIONS.md) — default-off Room device actions,
   deployment prerequisites and [parser-checked inert registry](devices.toml.example);
   device-side interfaces remain pending, not production-ready.
@@ -39,6 +42,7 @@ Documentation policy: [`OCEAN_DOCUMENTATION_CONTRACT.md`](OCEAN_DOCUMENTATION_CO
 - [`OCEAN_BROWSER_CONTROL_PLANE.md`](OCEAN_BROWSER_CONTROL_PLANE.md) and [`OCEAN_BROWSER_CONTROL_SURFACE.md`](OCEAN_BROWSER_CONTROL_SURFACE.md) — browser planning and presentation references; current tools and typed context live in source.
 - [`../oceanbuddy.md`](../oceanbuddy.md) — Ocean Buddy free-device workstation: typed attachment mock plus installable iPhone/watchOS shells for bounded foreground Realtime voice, with explicit hardware/non-goals.
 - [`OCEAN_CALL_SETUP.md`](OCEAN_CALL_SETUP.md) — optional call/voice setup reference; external account, phone, and end-to-end status require live revalidation.
+- [`OCEAN_COMPUTER_USE_EVAL.md`](OCEAN_COMPUTER_USE_EVAL.md) — the `ocean_eval.py computer-use` subcommand: frozen 20-task set, stub CI run, real local-model run and failure-class table; no real-model results are claimed.
 - [`LONGHOUSE.md`](LONGHOUSE.md) and [`LONGHOUSE_ORCHESTRATION.md`](LONGHOUSE_ORCHESTRATION.md) — current Longhouse subsystem overview, entry-path behavior, orchestration boundaries, and explicitly labeled target work.
 - [`OCEAN_NATIVE_INTERNALS_MAP.md`](OCEAN_NATIVE_INTERNALS_MAP.md) — focused
   `ocean-agent` internal seams; verify planned sections before acting.

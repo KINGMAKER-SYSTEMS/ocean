@@ -18,6 +18,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -263,6 +264,160 @@ def render_table(summary, results):
     )
     lines.extend(f"{name}: {summary['failure_counts'][name]}" for name in FAILURE_CLASSES)
     return "\n".join(lines) + "\n"
+
+
+def check_task(check, workdir, page_state):
+    """Evaluate one task check against files under workdir and the final page state."""
+    kind = check.get("type")
+    if kind in {"file_exists", "file_text"}:
+        relative_task_path(check.get("path"), "check")
+        root = Path(workdir).resolve()
+        target = (root / check["path"]).resolve()
+        if root != target and root not in target.parents:
+            raise EvalError("check: path escapes the working directory")
+        if kind == "file_exists":
+            return target.is_file()
+        try:
+            actual = target.read_text()
+        except (OSError, UnicodeDecodeError):
+            return False
+    elif kind == "page_text":
+        actual = (page_state or {}).get("text") or ""
+    elif kind == "page_url":
+        actual = (page_state or {}).get("url") or ""
+    else:
+        raise EvalError(f"check: unknown type {kind!r}")
+    if "equals" in check:
+        return actual == check["equals"]
+    return check["contains"] in actual
+
+
+class Agent:
+    """Abstract computer-use agent: one observation in, one action dict out."""
+
+    def step(self, observation):
+        raise NotImplementedError
+
+
+class StubAgent(Agent):
+    """Replays a scripted action list per task ID; an exception entry is raised."""
+
+    def __init__(self, scripts):
+        self.scripts = {name: list(actions) for name, actions in scripts.items()}
+        self.cursor = {}
+
+    def step(self, observation):
+        name = observation["task_id"]
+        index = self.cursor.get(name, 0)
+        self.cursor[name] = index + 1
+        actions = self.scripts.get(name, [])
+        if index >= len(actions):
+            return {"tool": "done"}
+        action = actions[index]
+        if isinstance(action, BaseException) or (isinstance(action, type) and issubclass(action, BaseException)):
+            raise action
+        return dict(action)
+
+
+class StubEnvironment:
+    """In-memory fake file surface and browser for the stub path (no daemon, browser or network).
+
+    `elements` maps a click target to the page state it produces: {"url": ..., "text": ...}.
+    Clicking an unknown target is a tool error; a click that changes nothing is a tool error too.
+    """
+
+    def __init__(self, task, elements=None):
+        start = task["start"]
+        self.task_id = task["id"]
+        self.goal = task["goal"]
+        self.files = dict(start.get("files", {}))
+        self.page = {"url": start.get("page", ""), "text": ""}
+        self.elements = dict(elements or {})
+
+    def observe(self, step, last_error):
+        return {
+            "task_id": self.task_id, "goal": self.goal, "step": step, "last_error": last_error,
+            "url": self.page["url"], "text": self.page["text"], "files": sorted(self.files),
+        }
+
+    def apply(self, action):
+        """Run one action; return a tool error string or None."""
+        tool = action.get("tool") if isinstance(action, dict) else None
+        try:
+            if tool == "click":
+                effect = self.elements.get(action.get("target"))
+                if effect is None:
+                    return f"element not found: {action.get('target')!r}"
+                updated = {**self.page, **effect}
+                if updated == self.page:
+                    return "no state change after click"
+                self.page = updated
+            elif tool == "write_file":
+                relative_task_path(action.get("path"), "write_file")
+                if not isinstance(action.get("text"), str):
+                    return "write_file: text must be a string"
+                self.files[action["path"]] = action["text"]
+            elif tool == "move_file":
+                relative_task_path(action.get("path"), "move_file")
+                relative_task_path(action.get("to"), "move_file")
+                if action["path"] not in self.files:
+                    return f"file not found: {action['path']}"
+                self.files[action["to"]] = self.files.pop(action["path"])
+            else:
+                return f"unknown tool: {tool!r}"
+        except EvalError as error:
+            return str(error)
+        return None
+
+    def materialize(self, workdir):
+        root = Path(workdir)
+        for path, text in self.files.items():
+            target = root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text)
+
+
+def run_task(task, agent, environment=None, seconds=60, workdir=None):
+    """Drive agent through one task in a stub environment; return the outcome dict for classify."""
+    environment = environment or StubEnvironment(task)
+    outcome = {
+        "id": task["id"], "check_passed": False, "steps": 0, "step_budget": task["step_budget"],
+        "timed_out": False, "model_error": None, "repeated_action_count": 0,
+        "last_tool_error": None, "seconds": 0.0,
+    }
+    started = time.monotonic()
+    with contextlib.ExitStack() as stack:
+        if workdir is None:
+            workdir = stack.enter_context(tempfile.TemporaryDirectory())
+        previous = None
+        try:
+            with deadline(seconds):
+                while outcome["steps"] < outcome["step_budget"]:
+                    try:
+                        action = agent.step(environment.observe(outcome["steps"], outcome["last_tool_error"]))
+                    except DeadlineExceeded:
+                        raise
+                    except Exception as error:
+                        outcome["model_error"] = type(error).__name__
+                        break
+                    outcome["steps"] += 1
+                    if not isinstance(action, dict) or action.get("tool") == "done":
+                        break
+                    outcome["repeated_action_count"] = outcome["repeated_action_count"] + 1 if action == previous else 1
+                    previous = action
+                    error = environment.apply(action)
+                    if error:
+                        outcome["last_tool_error"] = error
+                    environment.materialize(workdir)
+                    if check_task(task["check"], workdir, environment.page):
+                        outcome["check_passed"] = True
+                        break
+                    if outcome["repeated_action_count"] >= STALL_REPEATS:
+                        break
+        except DeadlineExceeded:
+            outcome["timed_out"] = True
+    outcome["seconds"] = round(time.monotonic() - started, 3)
+    return outcome
 
 
 def validate_candidate(suite, endpoint, model, profile, timeout, cost):
@@ -670,6 +825,250 @@ def run_cases(run, lock):
     return int(any(result["score"] == 0 for result in results))
 
 
+COMPUTER_USE_TASKS = FIXTURES / "computer-use" / "tasks.json"
+DEFAULT_LOCAL_ENDPOINT = "http://127.0.0.1:1234/v1"
+READBACK_PROMPT = (
+    "Call browser_eval_js exactly once with the expression "
+    "JSON.stringify({url: location.href, text: document.body.innerText}) "
+    "and then reply Done. Take no other action."
+)
+
+
+def _stub_write(path, text):
+    return {"tool": "write_file", "path": path, "text": text}
+
+
+# Scripted solutions for the stub: they exercise the driver, scoring and table in CI.
+# Tasks without a script end immediately and score as check_failed.
+STUB_SCRIPTS = {
+    "browse-open-about": [{"tool": "click", "target": "About"}],
+    "browse-click-button": [{"tool": "click", "target": "Press"}],
+    "file-create-hello": [_stub_write("hello.txt", "Hello, Ocean")],
+    "file-create-nested": [_stub_write("notes/todo.txt", "buy milk\n")],
+    "file-edit-replace-word": [_stub_write("draft.txt", "The slow brown fox\n")],
+    "file-append-line": [_stub_write("log.txt", "start\ndone\n")],
+    "file-rename": [{"tool": "move_file", "path": "old-name.txt", "to": "new-name.txt"}],
+    "file-move-into-dir": [{"tool": "move_file", "path": "a.txt", "to": "archive/a.txt"}],
+    "file-copy-content": [_stub_write("dst.txt", "copy me\n")],
+    "file-edit-json-version": [_stub_write("config.json", '{\n  "name": "demo",\n  "version": 2\n}\n')],
+    "file-rename-and-edit": [
+        {"tool": "move_file", "path": "draft.md", "to": "final.md"},
+        _stub_write("final.md", "# Final\nBody text\n"),
+    ],
+    "file-move-and-rename": [
+        {"tool": "move_file", "path": "inbox/report.txt", "to": "archive/2024-report.txt"},
+    ],
+}
+STUB_ELEMENTS = {
+    "browse-open-about": {"About": {"url": "pages/about.html"}},
+    "browse-click-button": {"Press": {"text": "Button clicked"}},
+}
+
+
+def result_row(outcome):
+    failure = classify(outcome)
+    return {
+        "id": outcome["id"], "passed": failure == "none", "steps": outcome["steps"],
+        "seconds": outcome["seconds"], "failure_class": failure,
+    }
+
+
+def parse_trace(path):
+    """Reduce one daemon turn trace to step count, repeat count, last tool error and tool outputs."""
+    started, finished = {}, []
+    calls, repeats, run, previous = 0, 0, 0, None
+    for line in Path(path).read_text().splitlines():
+        event = json.loads(line)
+        if event.get("type") == "tool_call_started":
+            call = event["call"]
+            started[call["id"]] = call
+            calls += 1
+            key = (call["name"], json.dumps(call.get("args_json"), sort_keys=True))
+            run = run + 1 if key == previous else 1
+            previous = key
+            repeats = max(repeats, run)
+        elif event.get("type") == "tool_call_finished":
+            finished.append((started.get(event["call_id"], {}).get("name"), event["result"]))
+    failures = [result.get("output") for _name, result in finished if not result.get("ok")]
+    return {
+        "steps": calls, "repeated_action_count": repeats,
+        "last_tool_error": str(failures[-1])[:200] if failures else None,
+        "finished": finished,
+    }
+
+
+def parse_page_state(finished):
+    """Read the url/text object the readback turn's browser_eval_js call returned."""
+    for name, result in reversed(finished):
+        if name != "browser_eval_js" or not result.get("ok"):
+            continue
+        output = str(result.get("output", ""))
+        for match in re.finditer(r"\{.*\}", output, re.DOTALL):
+            with contextlib.suppress(ValueError):
+                state = json.loads(match.group(0))
+                if isinstance(state, dict) and "url" in state:
+                    return {"url": str(state["url"]), "text": str(state.get("text", ""))}
+    return None
+
+
+def approve_all(port, member, session, token, stop):
+    """Allow every permission the session raises; the daemon is disposable and workspace-scoped."""
+    while not stop.is_set():
+        try:
+            with daemon_connection(port, member) as connection:
+                pending = request(connection, "GET", "/v1/permissions")["permissions"]
+            for permission in pending:
+                if permission.get("session_id") == session:
+                    pid = permission["permission_id"]
+                    mutate(port, member, f"/v1/permissions/{pid}/decision", {
+                        "permission_id": pid, "decision": "allow", "decision_token": token,
+                    })
+        except (EvalError, OSError, ValueError, KeyError):
+            pass
+        stop.wait(0.1)
+
+
+def daemon_turn(port, member, config, session, workdir, prompt, folder):
+    folder.mkdir(mode=0o700, exist_ok=True)
+    token = secrets.token_hex(32)
+    ack = mutate(port, member, "/v1/agent/turns", {
+        "session_id": session, "cwd": str(workdir), "prompt": prompt,
+        "client_type": "cli", "model_id": config["model"],
+        "decision_token": token, "advisor": {"enabled": False},
+    })
+    if ack["session_id"] != session:
+        raise EvalError("daemon turn acknowledgement changed sessions")
+    stop = threading.Event()
+    approver = threading.Thread(target=approve_all, args=(port, member, session, token, stop), daemon=True)
+    approver.start()
+    try:
+        finished = collect_trace(port, member, folder, session, ack["turn_id"])
+    finally:
+        stop.set()
+        approver.join()
+    return finished, parse_trace(folder / "trace.jsonl")
+
+
+def run_daemon_task(config, task, folder, lock):
+    """Drive one task through a disposable Ocean daemon session and score it from page and file state."""
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    workdir = folder / "work"
+    workdir.mkdir(mode=0o700, exist_ok=True)
+    for path, text in task["start"].get("files", {}).items():
+        target = workdir / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+    prompt = task["goal"] + f"\nYour working directory is {workdir}."
+    if task["start"].get("page"):
+        prompt += (
+            " Use the browser tools (browser_navigate, browser_click, browser_type, browser_read_page) "
+            f"and start at {(config['root'] / task['start']['page']).as_uri()}."
+        )
+    outcome = {
+        "id": task["id"], "check_passed": False, "steps": 0, "step_budget": task["step_budget"],
+        "timed_out": False, "model_error": None, "repeated_action_count": 0,
+        "last_tool_error": None, "seconds": 0.0,
+    }
+    started = time.monotonic()
+    member = "cu-" + secrets.token_hex(16)
+    home = folder / "home"
+    home.mkdir(mode=0o700, exist_ok=True)
+    profile = home / "ocean"
+    profile.mkdir(mode=0o700, exist_ok=True)
+    env = clean_env(home)
+    env.update(
+        OCEAN_UNSUPERVISED="1", OCEAN_YOLO="0", OCEAN_MODEL=config["model"],
+        OCEAN_CONFIG_DIR=str(profile), OCEAN_DB_PATH=str(profile / "rooms.db"),
+        OCEAN_AUTH_FILE=str(profile / "auth.json"),
+        OCEAN_CODEX_AUTH_FILE=str(profile / "codex-auth.json"),
+        CLAUDE_CONFIG_DIR=str(home / "claude"), OCEAN_MEMBER_ID=member,
+        OCEAN_OPENAI_BASE_URL=config["endpoint"], OCEAN_OPENAI_API_KEY="local-model",
+    )
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+    env["OCEAN_BIND"] = f"127.0.0.1:{port}"
+    page_state = None
+    try:
+        with deadline(config["timeout"]), (folder / "daemon.log").open("wb") as log:
+            with guarded_process([config["daemon"]], home, env, log, lock) as child:
+                wait_for_daemon(child, port, member)
+                created = mutate(port, member, "/v1/agent/sessions", {
+                    "workspace_root": str(workdir), "client_type": "cli",
+                })
+                session = created["session_id"]
+                finished, trace = daemon_turn(port, member, config, session, workdir, prompt, folder / "turn")
+                outcome.update({key: trace[key] for key in ("steps", "repeated_action_count", "last_tool_error")})
+                if finished.get("status") != "completed":
+                    outcome["model_error"] = "turn_" + str(finished.get("status"))
+                if task["check"]["type"].startswith("page_"):
+                    _done, readback = daemon_turn(
+                        port, member, config, session, workdir, READBACK_PROMPT, folder / "readback",
+                    )
+                    page_state = parse_page_state(readback["finished"])
+    except DeadlineExceeded:
+        outcome["timed_out"] = True
+    except (EvalError, OSError, ValueError, KeyError, TypeError) as error:
+        outcome["model_error"] = type(error).__name__
+    outcome["check_passed"] = check_task(task["check"], workdir, page_state)
+    outcome["seconds"] = round(time.monotonic() - started, 3)
+    return outcome
+
+
+def computer_use(args):
+    tasks_path = Path(args.tasks).resolve(strict=True)
+    doc = read_json(tasks_path)
+    root = tasks_path.parent
+    validate_computer_use_tasks(doc, root)
+    if args.agent == "daemon":
+        if args.daemon is None:
+            raise EvalError("--agent daemon requires --daemon PATH to an ocean-daemon binary")
+        if not args.model:
+            raise EvalError("--agent daemon requires --model (the model name served at --endpoint)")
+        if not re.fullmatch(r"https?://[^\s?#@]+", args.endpoint):
+            raise EvalError("--endpoint must be an http(s) URL without credentials or a query")
+        binary = args.daemon.resolve(strict=True)
+        if not binary.is_file() or not os.access(binary, os.X_OK):
+            raise EvalError("daemon must be an executable file")
+    tasks = doc["tasks"]
+    if args.only:
+        unknown = sorted(set(args.only) - {task["id"] for task in tasks})
+        if unknown:
+            raise EvalError(f"unknown task ID: {', '.join(unknown)}")
+        tasks = [task for task in tasks if task["id"] in args.only]
+    out = args.out.resolve() if args.out else None
+    if out is not None:
+        out.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (out / "tasks").mkdir(exist_ok=True)
+    results = []
+    with contextlib.ExitStack() as stack:
+        scratch = out or Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        if args.agent == "daemon":
+            lock = stack.enter_context((scratch / ".lock").open("a+b"))
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            model = args.model if args.model.startswith("openai-compatible/") else "openai-compatible/" + args.model
+            config = {
+                "daemon": str(binary), "model": model, "endpoint": args.endpoint,
+                "timeout": args.timeout, "root": root,
+            }
+        for task in tasks:
+            if args.agent == "stub":
+                environment = StubEnvironment(task, STUB_ELEMENTS.get(task["id"]))
+                outcome = run_task(task, StubAgent(STUB_SCRIPTS), environment, seconds=args.timeout)
+            else:
+                outcome = run_daemon_task(config, task, scratch / "daemon" / task["id"], lock)
+            results.append(result_row(outcome))
+            if out is not None:
+                save_json(out / "tasks" / f"{task['id']}.json", {**results[-1], "outcome": outcome})
+    summary = summarize(results)
+    table = render_table(summary, results)
+    sys.stdout.write(table)
+    if out is not None:
+        (out / "table.txt").write_text(table)
+        save_json(out / "summary.json", {"agent": args.agent, **summary})
+    return 0
+
+
 def timeout_value(value):
     seconds = int(value)
     if not 1 <= seconds <= 3600:
@@ -701,8 +1100,19 @@ def main(argv):
     start.add_argument("--max-cost-usd", type=cost_value, default=0)
     resume = modes.add_parser("resume", help="continue a checkpointed run")
     resume.add_argument("directory", type=Path)
+    cu = modes.add_parser("computer-use", help="score an agent on the frozen computer-use task set")
+    cu.add_argument("--tasks", type=Path, default=COMPUTER_USE_TASKS)
+    cu.add_argument("--agent", choices=("stub", "daemon"), default="stub")
+    cu.add_argument("--daemon", type=Path)
+    cu.add_argument("--endpoint", default=DEFAULT_LOCAL_ENDPOINT)
+    cu.add_argument("--model")
+    cu.add_argument("--timeout", type=timeout_value, default=120, metavar="SECONDS")
+    cu.add_argument("--only", nargs="+", metavar="ID")
+    cu.add_argument("--out", type=Path)
     args = parser.parse_args(argv)
     try:
+        if args.mode == "computer-use":
+            return computer_use(args)
         run = args.directory.resolve()
         if args.mode == "run":
             initialize(args, run)
