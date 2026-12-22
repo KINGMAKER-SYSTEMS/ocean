@@ -432,7 +432,6 @@ enum DictationPhase {
     Starting,
     Recording,
     Transcribing,
-    Inserting,
 }
 
 #[derive(Default)]
@@ -460,7 +459,7 @@ impl DictationUi {
     fn replaces_composer(&self) -> bool {
         matches!(
             self.phase,
-            DictationPhase::Starting | DictationPhase::Recording | DictationPhase::Transcribing
+            DictationPhase::Starting | DictationPhase::Recording
         )
     }
 }
@@ -1418,15 +1417,22 @@ impl ChatComponent {
         self.dictation.phase == DictationPhase::Idle && !self.overlay_active()
     }
 
-    /// Capture, transcription, and the short final-word animation own ordinary
-    /// input until completion or Esc cancellation, preventing text interleave.
+    /// Capture owns ordinary input while the live meter replaces the composer
+    /// until recording stops or Esc cancels.
     pub fn dictation_blocks_input(&self) -> bool {
-        self.dictation.phase != DictationPhase::Idle
+        self.dictation.replaces_composer()
     }
 
-    /// Keep redraws moving while a transcription spinner owns the composer.
+    /// Keep redraws moving at meter cadence while live capture replaces the
+    /// composer.
     pub fn dictation_is_active(&self) -> bool {
-        self.dictation.phase != DictationPhase::Idle
+        self.dictation.replaces_composer()
+    }
+
+    /// Whether a stopped capture is waiting on `/v1/voice/stt` while the
+    /// composer stays usable.
+    pub fn dictation_transcribing(&self) -> bool {
+        self.dictation.phase == DictationPhase::Transcribing
     }
 
     /// Elapsed duration and latest normalized input level (`0.0..=1.0`) while
@@ -1511,17 +1517,7 @@ impl ChatComponent {
                 let color = if near_cap { theme::YELLOW } else { theme::CYAN };
                 (g("●", "*"), label, hint, color)
             }
-            DictationPhase::Transcribing => {
-                let spinner = [g("◐", "-"), g("◓", "\\"), g("◑", "|"), g("◒", "/")]
-                    [((elapsed * 8.0) as usize) % 4];
-                (
-                    spinner,
-                    "TRANSCRIBING".to_string(),
-                    "Esc cancels".to_string(),
-                    theme::YELLOW,
-                )
-            }
-            DictationPhase::Idle | DictationPhase::Inserting => return,
+            DictationPhase::Idle | DictationPhase::Transcribing => return,
         };
         let content_w = area.width.saturating_sub(3) as usize;
         let header = clamp_line(&format!("  {mark} {label}"), content_w);
@@ -1539,7 +1535,6 @@ impl ChatComponent {
             let history_len = self.dictation.levels.len();
             let start = history_len.saturating_sub(wave_w);
             let left_pad = wave_w.saturating_sub(history_len);
-            let scan = ((elapsed * 24.0) as usize) % wave_w.max(1);
             let mut wave = vec![Span::raw("  ")];
             for column in 0..wave_w {
                 let level = if column < left_pad {
@@ -1551,16 +1546,9 @@ impl ChatComponent {
                         .copied()
                         .unwrap_or(0.0)
                 };
-                let mut style = Style::default()
+                let style = Style::default()
                     .fg(dictation_level_color(level))
                     .bg(theme::BG_DARK);
-                if self.dictation.phase == DictationPhase::Transcribing {
-                    style = if column == scan {
-                        style.fg(theme::YELLOW)
-                    } else {
-                        style.add_modifier(Modifier::DIM)
-                    };
-                }
                 wave.push(Span::styled(dictation_level_glyph(level), style));
             }
             frame.render_widget(
@@ -4620,40 +4608,29 @@ impl Component for ChatComponent {
                 return None;
             }
             Action::DictationTranscribed { id, transcript } if self.dictation.accepts(*id) => {
-                if transcript.is_ok() {
-                    self.dictation.phase = DictationPhase::Inserting;
-                } else {
+                if transcript.is_err() {
                     self.dictation.reset();
                 }
                 return None;
             }
-            Action::DictationTextChunk {
-                id,
-                text,
-                first,
-                last,
-            } if self.dictation.accepts(*id) => {
-                if *first {
-                    let cursor = self.cursor_byte();
-                    let before = self.input[..cursor].chars().next_back();
-                    let next = text.chars().next();
-                    if dictation_needs_separator(before, next) {
-                        self.insert_at_cursor(" ");
-                    }
+            Action::DictationInsert { id, text } if self.dictation.accepts(*id) => {
+                let cursor = self.cursor_byte();
+                let before = self.input[..cursor].chars().next_back();
+                let next = text.chars().next();
+                if dictation_needs_separator(before, next) {
+                    self.insert_at_cursor(" ");
                 }
                 self.insert_at_cursor(text);
+                let cursor = self.cursor_byte();
+                let before = self.input[..cursor].chars().next_back();
+                let after = self.input[cursor..].chars().next();
+                if dictation_needs_separator(before, after) {
+                    self.insert_at_cursor(" ");
+                }
                 self.reset_history_nav();
                 self.menu_sel = 0;
                 self.mention_sel = 0;
-                if *last {
-                    let cursor = self.cursor_byte();
-                    let before = self.input[..cursor].chars().next_back();
-                    let after = self.input[cursor..].chars().next();
-                    if dictation_needs_separator(before, after) {
-                        self.insert_at_cursor(" ");
-                    }
-                    self.dictation.reset();
-                }
+                self.dictation.reset();
                 return None;
             }
             Action::DictationCancel { id } if self.dictation.accepts(*id) => {
@@ -5976,12 +5953,18 @@ impl Component for ChatComponent {
             body.width.saturating_sub(2),
         );
         frame.render_widget(para.scroll((scroll, 0)), body);
-        // Idle and idle-scrolled footers stay blank; only while a turn is
-        // running does the footer carry the plain steer/queue/interrupt-and-send
-        // key hint (no counters or activity copy; that is the status row's job).
-        // The hint is withheld while an overlay or dictation owns the keys, since
-        // `Ctrl+Enter` / `Esc` then act on that control instead.
-        let footer = if self.busy && !self.overlay_active() && !self.dictation_blocks_input() {
+        // Idle and idle-scrolled footers stay blank; while dictation is
+        // transcribing the footer carries the cancel hint, and while a turn is
+        // running it carries the plain steer/queue/interrupt-and-send key hint
+        // (no counters or activity copy; that is the status row's job). The
+        // busy hint is withheld while an overlay or dictation owns the keys,
+        // since `Ctrl+Enter` / `Esc` then act on that control instead.
+        let footer = if self.dictation_transcribing() {
+            g(
+                "transcribing… · esc cancels",
+                "transcribing... - esc cancels",
+            )
+        } else if self.busy && !self.overlay_active() && !self.dictation_blocks_input() {
             busy_footer_hint(
                 !self.input.trim().is_empty(),
                 usize::from(transcript_area.width.saturating_sub(2)),
@@ -6182,31 +6165,27 @@ mod tests {
     }
 
     #[test]
-    fn dictation_chunks_preserve_utf8_cursor_and_neighbor_spacing() {
+    fn dictation_insert_preserves_utf8_cursor_and_neighbor_spacing() {
         let mut chat = chat_with("a你b");
         chat.cursor = Some("a你".len());
         chat.update(&Action::DictationStart {
             id: 7,
             toggle: false,
         });
+        chat.update(&Action::DictationStop { id: 7 });
+        assert!(chat.dictation_transcribing());
         chat.update(&Action::DictationTranscribed {
             id: 7,
             transcript: Ok("hello world".into()),
         });
-        chat.update(&Action::DictationTextChunk {
+        chat.update(&Action::DictationInsert {
             id: 7,
-            text: "hello ".into(),
-            first: true,
-            last: false,
-        });
-        chat.update(&Action::DictationTextChunk {
-            id: 7,
-            text: "world".into(),
-            first: false,
-            last: true,
+            text: "hello world".into(),
         });
         assert_eq!(chat.input, "a你 hello world b");
         assert_eq!(chat.cursor, Some("a你 hello world ".len()));
+        assert!(!chat.dictation_transcribing());
+        assert!(chat.can_start_dictation());
         assert!(!chat.busy, "dictation populates but never submits");
         assert!(
             chat.turns.is_empty(),
@@ -6234,14 +6213,50 @@ mod tests {
             toggle: false,
         });
         chat.update(&Action::DictationCancel { id: 3 });
-        chat.update(&Action::DictationTextChunk {
+        chat.update(&Action::DictationInsert {
             id: 3,
-            text: " stale".into(),
-            first: true,
-            last: true,
+            text: "stale".into(),
         });
         assert_eq!(chat.input, "keep this");
         assert!(chat.can_start_dictation());
+    }
+
+    #[test]
+    fn transcribing_footer_shows_hint_and_keeps_composer_visible() {
+        let mut chat = chat_with("draft stays editable");
+        chat.update(&Action::DictationStart {
+            id: 10,
+            toggle: true,
+        });
+        chat.update(&Action::DictationCaptureStarted { id: 10 });
+        chat.update(&Action::DictationStop { id: 10 });
+
+        assert!(chat.dictation_transcribing());
+        assert!(!chat.dictation_blocks_input());
+        assert!(!chat.dictation_is_active());
+
+        let hint = g(
+            "transcribing… · esc cancels",
+            "transcribing... - esc cancels",
+        );
+        let screen = render_chat_to_string(&mut chat, 80, 18);
+        assert!(screen.contains(hint), "expected footer hint in {screen:?}");
+        assert!(
+            screen.contains("draft stays editable"),
+            "composer stays visible while transcribing: {screen:?}"
+        );
+        assert!(!screen.contains("TRANSCRIBING"), "{screen:?}");
+
+        chat.update(&Action::DictationInsert {
+            id: 10,
+            text: "spoken".into(),
+        });
+        let after = render_chat_to_string(&mut chat, 80, 18);
+        assert!(
+            !after.contains(hint),
+            "footer hint clears after insert: {after:?}"
+        );
+        assert_eq!(chat.input, "draft stays editable spoken");
     }
 
     #[test]
