@@ -59,7 +59,8 @@ PCRE2, regex repair, auto-multiline, oversized-prefix search, or runtime policy.
   `path_output_saturated` limit boundaries, `content_text_bytes` context
   byte sums, and `display_path` unix projections.
 - For the line rule, root resolution, `node_modules` and skip counters, run
-  `cargo test -p ocean-search --test grep_rules`.
+  `cargo test -p ocean-search --test grep_rules`. `--test root_read_error` sets
+  the open-file limit of its process, so keep it the only test in its file.
 - `cargo test -p ocean-search`
 - `cargo test -p ocean-runtime --test search_parity`
 - `cargo clippy -p ocean-search --all-targets -- -D warnings`

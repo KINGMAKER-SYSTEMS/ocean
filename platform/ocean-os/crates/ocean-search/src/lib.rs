@@ -14,7 +14,7 @@ use grep_regex::{ErrorKind, RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{Searcher, SearcherBuilder, Sink, SinkContext, SinkContextKind, SinkMatch};
 use ocean_walker::{
     CompiledWalkGlob, DirectoryErrorMode, FileCandidate, FileType, FollowLinks, SizeHintPolicy,
-    WalkDetail, WalkFilter, WalkOrder, WalkRequest,
+    WalkDetail, WalkError, WalkFilter, WalkOrder, WalkRequest,
 };
 use std::{
     borrow::Cow,
@@ -484,7 +484,9 @@ pub struct SkipCounters {
     pub special: u64,
     pub search_errors: u64,
     pub filtered: u64,
-    /// Folders that could not be read. The search goes on without them.
+    /// Folders that could not be read. The search goes on without them. The
+    /// root counts only if it is gone or closed to the reader; any other error
+    /// on it is a [`SearchError::Walk`].
     pub directory_errors: u64,
     /// Links to regular files that the hidden, ignore and name filters accept.
     pub linked_files: u64,
@@ -615,10 +617,14 @@ where
     let (matcher, interpretation) = compile_matcher(&options.search)?;
     let mut root = absolute_path(&options.root)?;
     if options.resolve_root {
-        root = std::fs::canonicalize(&root).map_err(|error| SearchError::Root {
-            path: root.clone(),
-            message: error.to_string(),
-        })?;
+        // On macOS, `canonicalize` alone resolves `file/` and `file/..`, which
+        // do not exist.
+        root = std::fs::metadata(&root)
+            .and_then(|_| std::fs::canonicalize(&root))
+            .map_err(|error| SearchError::Root {
+                path: root.clone(),
+                message: error.to_string(),
+            })?;
     }
     let mut summary = SearchSummary::default();
     let mut candidates = collect_candidates(
@@ -719,14 +725,16 @@ fn compile_matcher(
         builder.build(pattern)
     };
     let build = |pattern: &str| {
-        let line_terminator = (!options.multiline).then_some(b'\n');
+        let rust_lines = options.line_rule == LineRule::RustLines;
+        // With the flags `m` and `R`, `$` takes a carriage return that belongs
+        // to the line for a part of the line ending.
+        let own_line_ends = ["(?", "m", "R"].iter().all(|part| pattern.contains(part));
+        let line_terminator =
+            (!options.multiline && !(rust_lines && own_line_ends)).then_some(b'\n');
         match build_with(pattern, line_terminator) {
             // Without a line terminator the searcher strips each line and tests
             // it alone, so a line break in the pattern matches nothing.
-            Err(error)
-                if options.line_rule == LineRule::RustLines
-                    && matches!(error.kind(), ErrorKind::NotAllowed(_)) =>
-            {
+            Err(error) if rust_lines && matches!(error.kind(), ErrorKind::NotAllowed(_)) => {
                 build_with(pattern, None)
             }
             result => result,
@@ -900,7 +908,7 @@ where
     let mut exceeded = false;
     request
         .for_each_entry_with_heartbeat(
-            heartbeat,
+            || beat(heartbeat),
             |entry| {
                 let absolute = entry.absolute_path.into_owned();
                 let native_relative = absolute
@@ -939,16 +947,27 @@ where
                 });
                 Ok(ocean_walker::WalkDecision::Include)
             },
-            |_| {
+            |failed| {
+                let gone_or_closed = matches!(
+                    failed.error.kind(),
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::NotADirectory
+                        | io::ErrorKind::PermissionDenied
+                );
+                if failed.path == root && !gone_or_closed {
+                    let error = WalkError::<SearchError>::InvalidData {
+                        path: root.to_path_buf(),
+                        message: failed.error.to_string(),
+                    };
+                    return Err(SearchError::Walk(error.to_string()));
+                }
                 summary.skipped.directory_errors =
                     summary.skipped.directory_errors.saturating_add(1);
                 Ok(ocean_walker::WalkDecision::Include)
             },
         )
         .map_err(|error| match error {
-            ocean_walker::WalkError::Interrupted(interruption) => {
-                SearchError::Interrupted(interruption)
-            }
+            WalkError::Interrupted(error) => error,
             other => SearchError::Walk(other.to_string()),
         })?;
     if exceeded {

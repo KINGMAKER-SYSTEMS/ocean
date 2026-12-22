@@ -51,6 +51,7 @@ fn rust_lines_finds_what_str_lines_and_regex_find() {
             "",
             "foo\\n?",
             "foo\\r?\\n?bar",
+            "foo\\r(?mR:$)",
         ] {
             let regex = regex::Regex::new(pattern).unwrap();
             let expected: Vec<_> = (1u64..)
@@ -240,6 +241,18 @@ mod unix {
     }
 
     #[test]
+    fn a_path_that_leads_through_a_file_is_an_error() {
+        let temp = tree(&["file", "lib/a"]);
+        for root in ["file/../lib", "file/", "file/."] {
+            let result = search_path(&like_grep(temp.path().join(root)));
+            assert!(
+                matches!(result, Err(SearchError::Root { .. })),
+                "{root}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
     fn links_to_files_are_counted() {
         let temp = tree(&["real/a", ".ignore=ignored\n"]);
         for (link, target) in [
@@ -281,11 +294,13 @@ mod unix {
         let temp = tree(&["a", "locked/b", "z"]);
         let locked = temp.path().join("locked");
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-        let result = search_path(&like_grep(temp.path()));
+        let results = [temp.path(), &locked].map(|root| search_path(&like_grep(root)));
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
-        let result = result.unwrap();
-        assert_eq!(paths(&result), ["a", "z"]);
-        assert_eq!(result.summary.skipped.directory_errors, 1);
+        for (result, found) in results.into_iter().zip([vec!["a", "z"], vec![]]) {
+            let result = result.unwrap();
+            assert_eq!(paths(&result), found);
+            assert_eq!(result.summary.skipped.directory_errors, 1);
+        }
     }
 
     /// Swap the only file for a link at the first heartbeat, at the second, and

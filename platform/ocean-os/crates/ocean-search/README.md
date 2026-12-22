@@ -19,7 +19,8 @@ agent, TUI, capability, profile, tool-schema, or session wiring.
   followed.
 - `SkipCounters` also counts folders that could not be read
   (`directory_errors`) and links to files that the filters accept
-  (`linked_files`).
+  (`linked_files`). A root that is gone or closed to the reader is counted too;
+  any other error on the root ends the search.
 - `PatternMode::{Regex,Literal,RegexOrLiteral}` uses Rust's linear-time regex
   implementation only. Multiline is explicit. Fallback provenance is returned.
 - `OutputMode` selects real typed `Content`, `Count`, or `FilesWithMatches`
