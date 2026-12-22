@@ -8607,4 +8607,38 @@ mod backup_account_tests {
         labels.sort_by(|a, b| account_label_order(a, b));
         assert_eq!(labels, ["1", "2", "10", "home", "work"]);
     }
+
+    #[test]
+    fn auth_file_key_follows_lookup_order() {
+        // /providers/{p}/api_key wins over /{p}/api_key and /{p}/key.
+        let json = serde_json::json!({
+            "providers": { "x": { "api_key": "nested" } },
+            "x": { "api_key": "top-api", "key": "top-key" },
+        });
+        assert_eq!(auth_file_key(&json, "x"), Some("nested"));
+
+        // /{p}/api_key wins over /{p}/key.
+        let json = serde_json::json!({ "x": { "api_key": "top-api", "key": "top-key" } });
+        assert_eq!(auth_file_key(&json, "x"), Some("top-api"));
+
+        // /{p}/key alone is returned.
+        let json = serde_json::json!({ "x": { "key": "top-key" } });
+        assert_eq!(auth_file_key(&json, "x"), Some("top-key"));
+
+        // Missing provider returns None.
+        let json = serde_json::json!({ "other": { "api_key": "k" } });
+        assert_eq!(auth_file_key(&json, "x"), None);
+    }
+
+    #[test]
+    fn auth_file_key_trims_and_rejects_blank_or_non_string() {
+        let json = serde_json::json!({ "x": { "api_key": " tok " } });
+        assert_eq!(auth_file_key(&json, "x"), Some("tok"));
+
+        let json = serde_json::json!({ "x": { "api_key": "   " } });
+        assert_eq!(auth_file_key(&json, "x"), None);
+
+        let json = serde_json::json!({ "x": { "api_key": 42 } });
+        assert_eq!(auth_file_key(&json, "x"), None);
+    }
 }
