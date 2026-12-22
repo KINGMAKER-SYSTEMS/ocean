@@ -29,7 +29,7 @@ use ocean_observatory::{
 };
 use tokio::sync::mpsc;
 
-use super::action::{Action, CompactFailure, HealthSource};
+use super::action::{Action, CompactFailure, ComponentAnswer, HealthSource};
 
 #[derive(Clone, serde::Deserialize)]
 pub(super) struct DaemonHealth {
@@ -1079,24 +1079,17 @@ impl DaemonClient {
         })
     }
 
-    /// Convenience wrapper around [`Self::post_component_event`] for `confirm`
-    /// component responses.
-    pub async fn post_confirm_event(
+    /// Convenience wrapper around [`Self::post_component_event`] for operator
+    /// answers to component cards.
+    pub async fn post_component_answer(
         &self,
         session_id: AgentSessionId,
         component_id: &str,
-        confirmed: bool,
+        answer: &ComponentAnswer,
     ) -> Result<(), String> {
-        self.post_component_event(session_id, component_id, confirm_event_payload(confirmed))
+        self.post_component_event(session_id, component_id, answer.event())
             .await
     }
-}
-
-fn confirm_event_payload(confirmed: bool) -> serde_json::Value {
-    serde_json::json!({
-        "type": "confirm_response",
-        "payload": { "confirmed": confirmed },
-    })
 }
 
 /// Build the JSON payload expected by `POST /v1/component/event`.
@@ -1112,14 +1105,14 @@ pub fn component_event_body(
     })
 }
 
-/// Build the `POST /v1/component/event` JSON payload for a `confirm`
-/// component response.
-pub fn confirm_component_event_body(
+/// Build the `POST /v1/component/event` JSON payload for a component answer.
+#[cfg(test)]
+pub fn component_answer_event_body(
     session_id: AgentSessionId,
     component_id: &str,
-    confirmed: bool,
+    answer: &ComponentAnswer,
 ) -> serde_json::Value {
-    component_event_body(session_id, component_id, confirm_event_payload(confirmed))
+    component_event_body(session_id, component_id, answer.event())
 }
 
 fn extract_component_event_error(body: &str) -> Option<String> {
@@ -3599,12 +3592,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn confirm_component_event_body_matches_daemon_contract() {
+    fn component_answer_event_body_matches_daemon_contract() {
         let session_id = AgentSessionId(uuid::Uuid::from_u128(0x1730));
         let expected_session = session_id.to_string();
 
         for confirmed in [true, false] {
-            let body = confirm_component_event_body(session_id, "confirm-deploy", confirmed);
+            let body = component_answer_event_body(
+                session_id,
+                "confirm-deploy",
+                &ComponentAnswer::Confirm(confirmed),
+            );
             assert_eq!(
                 body,
                 serde_json::json!({
@@ -3661,7 +3658,11 @@ pub(crate) mod tests {
         assert_eq!(request_line, "POST /v1/component/event HTTP/1.1");
         assert_eq!(
             body,
-            confirm_component_event_body(session_id, "cmp-confirm-1", true)
+            component_answer_event_body(
+                session_id,
+                "cmp-confirm-1",
+                &ComponentAnswer::Confirm(true)
+            )
         );
     }
 
@@ -3695,7 +3696,11 @@ pub(crate) mod tests {
 
         let client = DaemonClient::new(&format!("http://{address}")).expect("client");
         client
-            .post_confirm_event(session_id, "cmp-confirm-2", false)
+            .post_component_answer(
+                session_id,
+                "cmp-confirm-2",
+                &ComponentAnswer::Confirm(false),
+            )
             .await
             .expect("200 OK should succeed");
 
@@ -3703,7 +3708,11 @@ pub(crate) mod tests {
         assert_eq!(request_line, "POST /v1/component/event HTTP/1.1");
         assert_eq!(
             body,
-            confirm_component_event_body(session_id, "cmp-confirm-2", false)
+            component_answer_event_body(
+                session_id,
+                "cmp-confirm-2",
+                &ComponentAnswer::Confirm(false)
+            )
         );
     }
 
@@ -3757,7 +3766,7 @@ pub(crate) mod tests {
 
             let client = DaemonClient::new(&format!("http://{address}")).expect("client");
             let err = client
-                .post_confirm_event(session_id, "cmp-missing", true)
+                .post_component_answer(session_id, "cmp-missing", &ComponentAnswer::Confirm(true))
                 .await
                 .expect_err("non-2xx status must return Err");
             assert!(
