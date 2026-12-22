@@ -6,6 +6,7 @@
 
 use std::time::Duration;
 
+use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 
 use crate::error::{reset_secs, Error};
@@ -120,7 +121,7 @@ pub(crate) fn classify(status: u16, body: &str) -> Failure {
 /// The error for an `error` value sent inside a stream that opened with HTTP
 /// 200. It carries the status and body of the same refusal before the stream,
 /// so [`Error::failure`] reads both alike. `None` for an error without a status
-/// or a known code, such as refused content.
+/// that names no known failure or refuses the request.
 pub fn in_stream_error(error: &Value) -> Option<Error> {
     let body = json!({ "error": error });
     let sent = code(&error["code"])
@@ -129,6 +130,7 @@ pub fn in_stream_error(error: &Value) -> Option<Error> {
     let named = |name: &str| error["code"] == name || error["type"] == name;
     let status = match sent {
         Some(status) => status,
+        None if refuses_request(error) => return None,
         // Read as a 429, which counts every code in the table.
         None => match named_class(429, &body) {
             Some(
@@ -148,6 +150,62 @@ pub fn in_stream_error(error: &Value) -> Option<Error> {
         status,
         body: body.to_string(),
     })
+}
+
+/// Names in `code` or `type` that refuse the request itself, so sending it again
+/// cannot help. They count only inside a stream, where no HTTP status says so.
+/// Refused content is in [`code_class`].
+const REFUSED_REQUEST_CODES: [&str; 18] = [
+    "invalid_request_error",
+    "invalid_prompt",
+    "context_length_exceeded",
+    "model_not_found",
+    "data_residency_mismatch",
+    "invalid_image",
+    "invalid_image_format",
+    "invalid_base64_image",
+    "invalid_image_url",
+    "invalid_image_mode",
+    "image_too_large",
+    "image_too_small",
+    "image_parse_error",
+    "image_file_too_large",
+    "unsupported_image_media_type",
+    "empty_image_file",
+    "failed_to_download_image",
+    "image_file_not_found",
+];
+
+/// Whether an `error` value sent inside a stream refuses its content or the
+/// request. A refusing code wins over any `type` beside it, and a refusing type
+/// over a broad code such as `server_error`.
+pub(crate) fn refuses_request(error: &Value) -> bool {
+    let refused = |name: &Value| {
+        name.as_str()
+            .is_some_and(|name| REFUSED_REQUEST_CODES.contains(&name))
+    };
+    match named_class(429, &json!({ "error": error })) {
+        Some(FailureClass::Declined) => true,
+        Some(_) => refused(&error["code"]),
+        None => refused(&error["code"]) || refused(&error["type"]),
+    }
+}
+
+/// Decodes an `error` field. One that states nothing is no error.
+pub(crate) fn stated_error<'de, D: Deserializer<'de>>(field: D) -> Result<Option<Value>, D::Error> {
+    Ok(Some(Value::deserialize(field)?).filter(|error| !states_nothing(error)))
+}
+
+/// `null`, `false`, `0`, an empty text, or a list or object of only such values.
+pub(crate) fn states_nothing(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Bool(set) => !set,
+        Value::Number(number) => number.as_f64() == Some(0.0),
+        Value::String(text) => text.is_empty(),
+        Value::Array(values) => values.iter().all(states_nothing),
+        Value::Object(fields) => fields.values().all(states_nothing),
+    }
 }
 
 /// An error code sent as a string or as a number.
@@ -218,6 +276,12 @@ fn code_class(code: &str) -> Option<FailureClass> {
         | "insufficient_balance"
         | "insufficient_balance_error" => FailureClass::NoBalance,
         "1311" | "1315" | "usage_not_included" => FailureClass::ModelUnavailable,
+        "content_policy_violation"
+        | "image_content_policy_violation"
+        | "cyber_policy"
+        | "bio_policy"
+        | "misalignment_policy_violation"
+        | "refusal" => FailureClass::Declined,
         "1302"
         | "1313"
         | "rate_limit_reached_error"
@@ -371,7 +435,7 @@ mod tests {
             }
         }
 
-        let words: [(&[&str], FailureClass); 5] = [
+        let words: [(&[&str], FailureClass); 6] = [
             (
                 &[
                     "usage_limit_reached",
@@ -394,6 +458,17 @@ mod tests {
                 NoBalance,
             ),
             (&["usage_not_included"], ModelUnavailable),
+            (
+                &[
+                    "content_policy_violation",
+                    "image_content_policy_violation",
+                    "cyber_policy",
+                    "bio_policy",
+                    "misalignment_policy_violation",
+                    "refusal",
+                ],
+                Declined,
+            ),
             (
                 &[
                     "rate_limit_reached_error",
@@ -476,6 +551,21 @@ mod tests {
             (json!({"code": "server_is_overloaded"}), 503, Overloaded),
             (json!({"type": "overloaded_error"}), 529, Overloaded),
             (json!({"code": "server_error"}), 500, Overloaded),
+            (
+                json!({"type": "server_error", "code": "a_new_code"}),
+                500,
+                Overloaded,
+            ),
+            (
+                json!({"type": "invalid_request_error", "code": "insufficient_quota"}),
+                429,
+                QuotaSpent,
+            ),
+            (
+                json!({"code": 403, "metadata": {"error_type": "content_policy_violation"}}),
+                403,
+                Declined,
+            ),
             (json!({"type": "api_error"}), 500, Overloaded),
             (json!({"type": "timeout_error"}), 504, Overloaded),
         ] {
@@ -489,6 +579,11 @@ mod tests {
             json!({"type": "invalid_request_error", "message": "rate_limit_error"}),
             json!({"type": "authentication_error"}),
             json!({"code": "content_policy_violation"}),
+            // A refusal wins over a broad name beside it.
+            json!({"type": "server_error", "code": "content_policy_violation"}),
+            json!({"type": "api_error", "code": "context_length_exceeded"}),
+            json!({"type": "rate_limit_error", "code": "image_too_large"}),
+            json!({"type": "invalid_request_error", "code": "server_error"}),
             json!({"code": 200}),
             json!({"code": 399}),
             json!({"code": 600}),

@@ -39,7 +39,8 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   repair a request refused with another 4xx. Text markers apply to a 429 that
   names no known code, and the login markers to any 400 or 403. The words of any
   other 403 decide nothing here, since it can quote the prompt; only
-  `readiness.rs` reads them.
+  `readiness.rs` reads them. A code for refused content (`Declined`) is final
+  with any status.
   Request retry, `account_limit`, `is_retryable_availability`, `RetryReason`,
   the agent's account pool and reroute reason, and the runtime's round retry
   read this table: add a new provider code here, with a row in its test, and
@@ -56,7 +57,9 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   reads the failure table for a 429: a spent quota or balance rests the account
   until its stated reset or for 30 minutes (Gemini per-model quotas rest only
   that model), a model outside the plan rests only that model, and a rate limit
-  that outlasted the request retry rests the account for 90 seconds.
+  that outlasted the request retry rests the account for 90 seconds. Refused
+  content is never recorded: it says nothing about the account, and its body can
+  quote the prompt.
 
 - `tool_args.rs` finalizes streamed tool-call argument text for the
   OpenAI-compatible (`providers/openai.rs`, which serves Ollama, llama.cpp and
@@ -330,13 +333,17 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   `failure::in_stream_error`. A numeric code from 400 to 599, a code in the
   failure table, or `server_error`, `api_error` or `timeout_error` becomes a
   typed `Error::ProviderError` with the status of the same refusal before the
-  stream and the body `{"error": ...}`, so the table reads both alike. Any other
-  error is final: a terminal message event from Anthropic, Chat Completions and
-  Gemini, and `InvalidResponse` for a Codex `error` event. A Gemini
-  `promptFeedback.blockReason` is a terminal message event too. A Codex
-  `response.failed` stays `InvalidResponse` only for the request refusals in
-  `REFUSED_REQUEST_CODES` (`providers/codex.rs`); any other or missing code
-  counts as a 500. Runtime retries and provider failover use the typed class
+  stream and the body `{"error": ...}`, so the table reads both alike. Without a
+  numeric code, refused content and the names in `REFUSED_REQUEST_CODES`
+  (`failure.rs`: a bad request, prompt or image, a model that does not exist)
+  win over a broad name beside them and are final, like any unknown error: a
+  terminal message event from Anthropic, Chat Completions and Gemini, and
+  `InvalidResponse` from Codex. Only a Codex `response.failed` with an unknown or
+  missing code counts as a 500; add a new OpenAI code that refuses the request to
+  the list. A Gemini `promptFeedback.blockReason` is a terminal message event
+  too. An `error` field that states nothing (`null`, `""`, `{}`, only such
+  values) is no error, except beside the Chat Completions `finish_reason`
+  `error`. Runtime retries and provider failover use the typed class
   only before model output; emitted output still forbids replay. Verify with
   `cargo test --locked -p ocean-protocol --test sse_errors` and
   `cargo test --locked -p ocean-runtime --test round_retry`.

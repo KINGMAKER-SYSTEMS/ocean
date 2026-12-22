@@ -19,7 +19,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::error::{Error, Result};
-use crate::failure::in_stream_error;
+use crate::failure::{in_stream_error, stated_error};
 use crate::providers::Provider;
 use crate::retry::{classify_response, parse_retry_after, with_retry_observed, Attempt};
 use crate::stream::AssistantMessageEventStream;
@@ -45,7 +45,7 @@ struct Chunk {
     #[serde(default)]
     model_version: Option<String>,
     /// A failure sent inside the stream instead of an HTTP status.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "stated_error")]
     error: Option<Value>,
     /// Says why a blocked prompt gets no candidates.
     #[serde(default)]
@@ -662,13 +662,17 @@ impl GoogleProvider {
                         yield Err(error);
                         return;
                     }
-                    let message = error["message"].as_str().unwrap_or("unknown stream error");
+                    let message = error.as_str().or(error["message"].as_str()).unwrap_or("unknown stream error");
                     yield Ok(error_event(format!("Gemini stream error: {message}"), &response_model, &usage));
                     return;
                 }
                 // A blocked prompt is final. Left alone, the stream would end
                 // without a `finishReason` and the prompt would be sent again.
-                if let Some(reason) = chunk.prompt_feedback.and_then(|feedback| feedback.block_reason) {
+                if let Some(reason) = chunk
+                    .prompt_feedback
+                    .and_then(|feedback| feedback.block_reason)
+                    .filter(|reason| !matches!(reason.as_str(), "" | "BLOCK_REASON_UNSPECIFIED"))
+                {
                     yield Ok(error_event(format!("Gemini blocked the prompt (blockReason: {reason})"), &response_model, &usage));
                     return;
                 }

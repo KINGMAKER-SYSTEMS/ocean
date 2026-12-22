@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::error::{Error, Result};
-use crate::failure::in_stream_error;
+use crate::failure::{in_stream_error, refuses_request, states_nothing};
 use crate::providers::Provider;
 use crate::retry::{
     classify_response, parse_retry_after, provider_error_body, with_retry_observed, Attempt,
@@ -498,26 +498,15 @@ struct ResponseError {
     message: String,
 }
 
-/// `response.failed` codes that refuse the request itself, so sending it again
-/// cannot help.
-const REFUSED_REQUEST_CODES: [&str; 7] = [
-    "invalid_prompt",
-    "context_length_exceeded",
-    "content_policy_violation",
-    "cyber_policy",
-    "bio_policy",
-    "misalignment_policy_violation",
-    "model_not_found",
-];
-
 /// The error for a `response.failed` event. A failure that the table does not
 /// know and that does not refuse the request is the provider's own.
 fn failed_response(error: &Value) -> Error {
     if let Some(error) = in_stream_error(error) {
         return error;
     }
-    let code = error["code"].as_str().unwrap_or_default();
-    if REFUSED_REQUEST_CODES.contains(&code) {
+    if refuses_request(error) {
+        let code = error["code"].as_str().or(error["type"].as_str());
+        let code = code.unwrap_or_default();
         let message = error["message"].as_str().unwrap_or_default();
         return Error::InvalidResponse(format!("codex response response.failed: {code} {message}"));
     }
@@ -1006,6 +995,7 @@ impl Provider for CodexProvider {
                 }
                 // The Responses API names events via the SSE `event:` field, but
                 // also embeds `type` in the JSON payload. Prefer the payload type.
+                // A frame without one that states an error is an `error` event.
                 let value: Value = match serde_json::from_str(&ev.data) {
                     Ok(v) => v,
                     Err(e) => {
@@ -1013,11 +1003,12 @@ impl Provider for CodexProvider {
                         continue;
                     }
                 };
-                let kind = value
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or(ev.event.as_str())
-                    .to_string();
+                let kind = match value["type"].as_str() {
+                    Some(kind) => kind,
+                    None if !states_nothing(&value["error"]) => "error",
+                    None => ev.event.as_str(),
+                }
+                .to_string();
 
                 match kind.as_str() {
                     "response.output_text.delta" => {
@@ -1223,12 +1214,12 @@ impl Provider for CodexProvider {
                             yield Err(error);
                             return;
                         }
-                        let message = value
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .or_else(|| value.get("error").and_then(|e| e.get("message")).and_then(Value::as_str))
-                            .unwrap_or("unknown stream error")
-                            .to_string();
+                        let error = &value["error"];
+                        let message = value["message"]
+                            .as_str()
+                            .or(error["message"].as_str())
+                            .or(error.as_str())
+                            .unwrap_or("unknown stream error");
                         yield Err(Error::InvalidResponse(format!(
                             "codex stream error: {message}"
                         )));

@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::error::{Error, Result};
-use crate::failure::in_stream_error;
+use crate::failure::{in_stream_error, stated_error};
 use crate::providers::Provider;
 use crate::retry::{
     classify_response, parse_retry_after, provider_error_body, with_retry_observed, Attempt,
@@ -40,7 +40,7 @@ struct Chunk {
     /// it the chunk parses with empty `choices` and the turn ends as a clean but
     /// empty success, hiding the real failure (OCEAN-101). Some servers send a
     /// plain string. No other field is read as a failure.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "stated_error")]
     error: Option<Value>,
 }
 
@@ -2019,8 +2019,13 @@ impl Provider for OpenAiProvider {
                     }
                 };
                 // Mid-stream error frame (OpenRouter/Together/etc.). Surface it
-                // rather than ending the turn as a clean empty success.
-                if let Some(error) = chunk.error {
+                // rather than ending the turn as a clean empty success. The
+                // finish reason `error` is a failure whatever `error` states.
+                let failed = chunk
+                    .choices
+                    .iter()
+                    .any(|choice| choice.finish_reason.as_deref() == Some("error"));
+                if let Some(error) = chunk.error.or(failed.then(|| json!({}))) {
                     if let Some(error) = in_stream_error(&error) {
                         yield Err(error);
                         return;
@@ -5551,9 +5556,9 @@ mod tests {
             "message-only must be exactly the message: {d}"
         );
 
-        // Completely empty error object — must still produce a non-empty,
+        // No message, type or code — must still produce a non-empty,
         // human-readable fallback, not "".
-        let raw = r#"{"error":{}}"#;
+        let raw = r#"{"error":{"param":"model"}}"#;
         let chunk: Chunk = serde_json::from_str(raw).expect("parses");
         let d = describe_stream_error(&chunk.error.unwrap());
         assert!(!d.is_empty(), "empty error must still describe itself");

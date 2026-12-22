@@ -96,34 +96,42 @@ async fn sse_transport_and_utf8_errors_keep_their_class_for_every_provider() {
     }
 }
 
-/// Send `frame` as the only SSE event and return how the stream ends: its
-/// error, or the text of its final error event.
-async fn end_of_stream(model: &Model, frame: &Value) -> Result<String, Error> {
+/// Send `frames` as SSE events and return what the collector makes of them.
+async fn collect(model: &Model, frames: &[Value]) -> Vec<Result<AssistantMessageEvent, Error>> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let options = StreamOptions {
         api_key: Some("synthetic-key".into()),
         base_url: Some(format!("http://{}", listener.local_addr().unwrap())),
         ..Default::default()
     };
-    let body = format!("data: {frame}\n\n");
+    let body: String = frames
+        .iter()
+        .map(|frame| format!("data: {frame}\n\n"))
+        .collect();
     let probe = async {
-        let events: Vec<_> = stream_simple(model, &Context::default(), &options)
+        stream_simple(model, &Context::default(), &options)
             .await
             .unwrap()
             .collect()
-            .await;
-        // Only the start may come before the failure, and nothing after it.
-        assert_eq!(events.len(), 2, "{frame}: {events:?}");
-        match events.into_iter().next_back().unwrap()? {
-            AssistantMessageEvent::Error { error, .. } => Ok(error.error_message.unwrap()),
-            event => panic!("{frame}: expected a failure, got {event:?}"),
-        }
+            .await
     };
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         tokio::join!(answer(listener, body.as_bytes(), 0), probe).1
     })
     .await
     .expect("local SSE fixture timed out")
+}
+
+/// Send `frame` as the only SSE event and return how the stream ends: its
+/// error, or the text of its final error event.
+async fn end_of_stream(model: &Model, frame: &Value) -> Result<String, Error> {
+    let events = collect(model, std::slice::from_ref(frame)).await;
+    // Only the start may come before the failure, and nothing after it.
+    assert_eq!(events.len(), 2, "{frame}: {events:?}");
+    match events.into_iter().next_back().unwrap()? {
+        AssistantMessageEvent::Error { error, .. } => Ok(error.error_message.unwrap()),
+        event => panic!("{frame}: expected a failure, got {event:?}"),
+    }
 }
 
 #[tokio::test]
@@ -192,6 +200,13 @@ async fn errors_inside_a_stream_have_the_type_of_a_refused_request() {
             429,
             RateLimited,
         ),
+        // A frame that does not name its event.
+        (
+            &codex,
+            json!({"error": {"code": "insufficient_quota", "message": "fixture"}}),
+            429,
+            QuotaSpent,
+        ),
         (
             &gemini,
             json!({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "fixture"}}),
@@ -243,6 +258,16 @@ async fn refused_content_inside_a_stream_stays_final() {
         ),
         (
             &chat,
+            json!({"error": {"type": "server_error", "code": "content_policy_violation", "message": "fixture"}}),
+            "server_error: fixture (code: \"content_policy_violation\")",
+        ),
+        (
+            &chat,
+            json!({"error": {}, "choices": [{"delta": {}, "finish_reason": "error"}]}),
+            "provider returned an in-stream error",
+        ),
+        (
+            &chat,
             json!({"error": "the model stopped", "choices": []}),
             "the model stopped",
         ),
@@ -256,15 +281,35 @@ async fn refused_content_inside_a_stream_stays_final() {
             json!({"error": {"message": "fixture"}}),
             "Gemini stream error: fixture",
         ),
+        (
+            &gemini,
+            json!({"error": "fixture"}),
+            "Gemini stream error: fixture",
+        ),
     ] {
         let end = end_of_stream(model, &frame).await;
         assert_eq!(end.expect("an error event"), text, "{frame}");
     }
 
-    let mut refused = vec![(
+    let failed = |error: Value| json!({"type": "response.failed", "response": {"error": error}});
+    let mut refused: Vec<_> = [
         json!({"type": "error", "code": "a_new_code", "message": "fixture"}),
-        "codex stream error: fixture".to_string(),
-    )];
+        json!({"type": "error", "error": {"type": "server_error", "code": "content_policy_violation", "message": "fixture"}}),
+        json!({"type": "error", "error": "fixture"}),
+    ]
+    .map(|frame| (frame, "codex stream error: fixture".to_string()))
+    .into();
+    // The refusal is in the type, or has a broad type beside it.
+    for (code, kind) in [
+        ("server_error", "invalid_request_error"),
+        ("a_new_code", "invalid_request_error"),
+        ("invalid_prompt", "server_error"),
+    ] {
+        refused.push((
+            failed(json!({"code": code, "type": kind, "message": "fixture"})),
+            format!("codex response response.failed: {code} fixture"),
+        ));
+    }
     for code in [
         "invalid_prompt",
         "context_length_exceeded",
@@ -273,9 +318,24 @@ async fn refused_content_inside_a_stream_stays_final() {
         "bio_policy",
         "misalignment_policy_violation",
         "model_not_found",
+        "data_residency_mismatch",
+        "image_content_policy_violation",
+        "invalid_image",
+        "invalid_image_format",
+        "invalid_base64_image",
+        "invalid_image_url",
+        "invalid_image_mode",
+        "image_too_large",
+        "image_too_small",
+        "image_parse_error",
+        "image_file_too_large",
+        "unsupported_image_media_type",
+        "empty_image_file",
+        "failed_to_download_image",
+        "image_file_not_found",
     ] {
         refused.push((
-            json!({"type": "response.failed", "response": {"error": {"code": code, "message": "fixture"}}}),
+            failed(json!({"code": code, "message": "fixture"})),
             format!("codex response response.failed: {code} fixture"),
         ));
     }
@@ -286,5 +346,50 @@ async fn refused_content_inside_a_stream_stays_final() {
             panic!("{frame}: {error:?}");
         };
         assert_eq!(actual, text, "{frame}");
+    }
+}
+
+/// A server can send the field of an error with nothing in it. The answer beside
+/// it counts.
+#[tokio::test]
+async fn an_error_field_that_states_nothing_leaves_the_answer() {
+    let chat = Model::openai_gpt_4o_mini();
+    let gemini = Model::gemini_2_0_flash();
+    let gemini_answer =
+        json!([{"content": {"parts": [{"text": "answer"}]}, "finishReason": "STOP"}]);
+    let mut cases = Vec::new();
+    for error in [
+        json!(null),
+        json!(""),
+        json!(false),
+        json!(0),
+        json!({}),
+        json!({"message": null, "code": null}),
+        json!({"message": "", "code": 0}),
+    ] {
+        cases.push((
+            &chat,
+            vec![
+                json!({"choices": [{"delta": {"content": "answer"}, "finish_reason": "stop"}]}),
+                json!({"choices": [], "error": error}),
+            ],
+        ));
+        cases.push((
+            &gemini,
+            vec![json!({"candidates": gemini_answer, "error": error})],
+        ));
+    }
+    for reason in [json!(null), json!(""), json!("BLOCK_REASON_UNSPECIFIED")] {
+        cases.push((
+            &gemini,
+            vec![json!({"candidates": gemini_answer, "promptFeedback": {"blockReason": reason}})],
+        ));
+    }
+    for (model, frames) in cases {
+        let events = collect(model, &frames).await;
+        let Some(Ok(AssistantMessageEvent::Done { message, .. })) = events.last() else {
+            panic!("{frames:?}: {events:?}");
+        };
+        assert_eq!(message.content[0].as_text(), Some("answer"), "{frames:?}");
     }
 }

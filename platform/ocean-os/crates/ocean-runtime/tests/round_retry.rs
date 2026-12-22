@@ -497,13 +497,31 @@ async fn an_overload_inside_the_stream_is_retried_to_success() {
 }
 
 #[tokio::test]
-async fn a_blocked_gemini_prompt_is_sent_once() {
-    let blocked = json!({"promptFeedback": {"blockReason": "SAFETY"}});
-    let (calls, run, reasons) = run_replies(Model::gemini_2_0_flash(), &[blocked]).await;
-    let error = run.err().expect("a blocked prompt fails the turn");
-    assert_eq!(calls, 1, "{error}");
-    assert!(error.to_string().contains("blockReason: SAFETY"), "{error}");
-    assert!(reasons.is_empty(), "{reasons:?}");
+async fn refused_content_inside_the_stream_is_sent_once() {
+    for (model, refusal, text) in [
+        (
+            Model::gemini_2_0_flash(),
+            json!({"promptFeedback": {"blockReason": "SAFETY"}}),
+            "blockReason: SAFETY",
+        ),
+        (
+            Model::codex("fixture", 8192, 1024),
+            json!({"type": "response.failed", "response": {"error": {"code": "image_content_policy_violation", "message": "fixture"}}}),
+            "image_content_policy_violation fixture",
+        ),
+        // The numeric code alone would be sent again.
+        (
+            Model::openai_gpt_4o_mini(),
+            json!({"error": {"code": 502, "message": "fixture", "metadata": {"error_type": "content_policy_violation"}}}),
+            "content_policy_violation",
+        ),
+    ] {
+        let (calls, run, reasons) = run_replies(model, &[refusal]).await;
+        let error = run.err().expect("refused content fails the turn");
+        assert_eq!(calls, 1, "{error}");
+        assert!(error.to_string().contains(text), "{error}");
+        assert!(reasons.is_empty(), "{reasons:?}");
+    }
 }
 
 #[derive(Clone, Copy)]
