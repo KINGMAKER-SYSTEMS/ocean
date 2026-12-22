@@ -311,7 +311,7 @@ fn table(name: &str, asks: bool, runs: &[(&Request, Vec<Run>)]) -> String {
         let total: f64 = good.iter().filter_map(|r| r.clock.ms(Mark::Verified)).sum();
         let steps: usize = good.iter().map(|r| r.steps).sum();
         // Without a model to wait for, a rate would only count this crate's code.
-        out += &match good.is_empty() || !asks {
+        out += &match good.iter().all(|r| r.clock.ms(Mark::FirstToken).is_none()) || !asks {
             true => " - |".into(),
             false => format!(" {:.0} |", steps as f64 * 60_000.0 / total),
         };
