@@ -2769,7 +2769,8 @@ mod tests {
 
     #[test]
     fn api_error_constructors_map_status_and_code() {
-        let table: [(fn(&'static str) -> ApiError, StatusCode); 6] = [
+        type ErrorConstructor = fn(&'static str) -> ApiError;
+        let table: [(ErrorConstructor, StatusCode); 6] = [
             (ApiError::bad_request, StatusCode::BAD_REQUEST),
             (ApiError::forbidden, StatusCode::FORBIDDEN),
             (ApiError::not_found, StatusCode::NOT_FOUND),
