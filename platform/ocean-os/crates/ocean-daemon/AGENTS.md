@@ -280,7 +280,8 @@ target.
 - `main` first calls `ocean_runtime::tools::delete_guard::run_if_guard()`: the
   delete guard's programs are this executable under the names `rm`, `unlink`,
   `mv`, `find` and `rsync`. Nothing may run before that call, and a process
-  started under one of those names must never become a daemon.
+  started under one of those names or from a guard folder must never become a
+  daemon.
   `startup::install_delete_guard` installs the guard before
   `AgentRuntime::from_env`; `/health` reports `delete_guard` without paths.
   Verify with `cargo test --locked -p ocean-daemon --test delete_guard`, on

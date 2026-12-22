@@ -107,16 +107,33 @@ pub(super) fn account_home() -> Option<PathBuf> {
     home.is_absolute().then_some(home)
 }
 
-/// Act as the guard if this process was started under a guarded name, and
-/// return otherwise. This never returns as a guard, even when something is
-/// wrong: a daemon must not start because a shell wanted `rm`.
+/// Act as the guard if this process was started under a guarded name or from
+/// a guard folder, and return otherwise. This never returns as a guard, even
+/// when something is wrong: a daemon must not start because a shell wanted
+/// `rm`.
 pub fn run_if_guard() {
-    let name = std::env::args_os()
-        .next()
-        .and_then(|first| Path::new(&first).file_name().map(OsStr::to_os_string));
-    if let Some(program) = name.as_deref().and_then(Program::from_name) {
+    let first = std::env::args_os().next();
+    if let Some(program) = first.as_deref().and_then(program_at) {
         std::process::exit(run(program));
     }
+    // `exec -a name rm` and `exec -l rm` pass another name.
+    let own = std::env::current_exe().unwrap_or_default();
+    let Some(folder) = own.parent().filter(|folder| folder.join(MARKER).exists()) else {
+        return;
+    };
+    // Where the programs are links to the first one, its name says nothing.
+    let linked = std::fs::symlink_metadata(folder.join(Program::Unlink.name()))
+        .is_ok_and(|meta| meta.is_symlink());
+    if let (Some(program), false) = (program_at(own.as_os_str()), linked) {
+        std::process::exit(run(program));
+    }
+    say("ocean: a delete guard program was started under another name, so it did nothing");
+    std::process::exit(126);
+}
+
+/// The guard program that a path names.
+fn program_at(path: &OsStr) -> Option<Program> {
+    Program::from_name(Path::new(path).file_name()?)
 }
 
 fn run(program: Program) -> i32 {

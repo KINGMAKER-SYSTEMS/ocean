@@ -299,6 +299,10 @@ deleted. A command that names every visible item of a folder directly in the
 home folder is refused too, unless that is the working folder. The same applies
 to a working folder inside a sealed folder.
 
+On macOS, setting an item's date back also sets back the time it was created.
+So a folder that was unpacked or copied with older dates, for example with
+`tar`, `cp -p` or `rsync -a`, does not count as created since the call began.
+
 - `mv` may rename a file in its own folder, move an item at level 2 or deeper
   within its sealed folder, and put a file into a protected folder or over an
   existing file. It is refused when an empty file would replace a protected
@@ -383,6 +387,18 @@ ocean: bash is paused because the delete guard is not working: REASON. Other too
 A damaged guard folder is repaired before the next bash call without any of
 this. On macOS the first bash call after a restart can wait a few seconds while
 the system checks the new program files.
+
+#### Effects on scripts
+
+- Bash also gets functions named `rm`, `unlink` and `mv` that call the guard. A
+  function of yours with one of these names is kept.
+- `bash -x` shows a second line for each of these three commands, with the path
+  of the guard program.
+- After `rm ... &`, `kill $!` stops the shell that waits for `rm`, not `rm`
+  itself. The same is true for `unlink` and `mv`.
+- The daemon keeps its own guard folder and the one before it. A background
+  script that is still running after the daemon has restarted twice gets
+  `No such file or directory` for these commands. Start the script again.
 
 #### What it does not do
 

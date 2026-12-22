@@ -349,6 +349,7 @@ impl Bed {
         found
     }
 
+    /// Run it by its path: some systems' login files drop `bin` from `PATH`.
     fn script(&self, name: &str, text: &str) -> PathBuf {
         let path = self.root.join("bin").join(name);
         write_program(&path, text);
@@ -501,21 +502,23 @@ fn deletes_through_other_programs_are_refused() {
     in_sample_home(
         "deletes_through_other_programs_are_refused",
         |bed| async move {
-            bed.script("clean", "#!/bin/sh\nrm -rf \"$HOME/.config/gh\"\n");
-            bed.script("clean-bash", "#!/bin/bash\nrm -rf \"$HOME/.config/gh\"\n");
-            bed.script(
-                "clean-path",
-                "#!/bin/bash\nexport PATH=/usr/bin:/bin\nrm -rf \"$HOME/.config/gh\"\n",
-            );
+            for (name, text) in [
+                ("clean", "#!/bin/sh\nrm -rf \"$HOME/.config/gh\"\n"),
+                ("clean-bash", "#!/bin/bash\nrm -rf \"$HOME/.config/gh\"\n"),
+                (
+                    "clean-path",
+                    "#!/bin/bash\nexport PATH=/usr/bin:/bin\nrm -rf \"$HOME/.config/gh\"\n",
+                ),
+            ] {
+                let script = bed.script(name, text);
+                bed.refused(&script.display().to_string()).await;
+            }
             std::fs::write(
                 bed.working.join("Makefile"),
                 "clean:\n\trm -rf \"$(HOME)/.config/gh\"\n",
             )
             .unwrap();
             for command in [
-                "clean",
-                "clean-bash",
-                "clean-path",
                 "find ~/.config/gh -type f | xargs rm -f",
                 "eval 'rm -r'\"f ~/.config/gh\"",
                 "bash -lc 'rm -rf ~/.config/gh'",
@@ -996,7 +999,7 @@ fn nested_shells_and_strict_scripts_work() {
             "#!/bin/bash\nset -euo pipefail\nt=$(mktemp -d)\nrm -rf \"$t\"\n\
              set -o posix\nrm -f nothing\necho \"left: $(set | grep -c __ocean || true)\"\n",
         );
-        let text = bed.allowed("strict").await;
+        let text = bed.allowed(&strict.display().to_string()).await;
         assert!(text.contains("left: 0"), "{text}");
         let text = bed
             .allowed(&format!("bash -euo pipefail {}", strict.display()))
@@ -1004,6 +1007,117 @@ fn nested_shells_and_strict_scripts_work() {
         assert!(text.contains("left: 0"), "{text}");
         bed.allowed("unset PATH; echo started").await;
     });
+}
+
+#[test]
+fn a_function_of_the_user_is_kept() {
+    in_sample_home("a_function_of_the_user_is_kept", |mut bed| async move {
+        let script = bed.script("clean", "#!/bin/bash\nrm -rf build\n");
+        let text = bed
+            .allowed(&format!(
+                "rm() {{ echo \"mock $*\"; }}; export -f rm; {}",
+                script.display()
+            ))
+            .await;
+        assert!(text.contains("mock -rf build"), "{text}");
+        assert!(bed.exists("dev/project/build/out"));
+
+        // One in the login files does not disturb the self-test.
+        let profile = "rm() { echo \"mine $*\"; }\n";
+        std::fs::write(bed.home.join(".bash_profile"), profile).unwrap();
+        bed.guard_with(bed.config()).await;
+        let text = bed.allowed("rm -rf build").await;
+        assert!(text.contains("mine -rf build"), "{text}");
+        assert!(bed.exists("dev/project/build/out"));
+        bed.refused("command rm -rf ~/.config/gh").await;
+    });
+}
+
+#[test]
+fn a_failure_reaches_the_traps_of_a_script() {
+    in_sample_home(
+        "a_failure_reaches_the_traps_of_a_script",
+        |bed| async move {
+            let strict = "set -e; trap 'echo rollback' ERR; ";
+            let text = bed.bash(&format!("{strict}mv missing current")).await;
+            assert!(text.unwrap().starts_with("rollback\n"));
+            let error = bed.refused(&format!("{strict}rm -rf ~/.config/gh")).await;
+            assert!(error.contains("\n\nrollback\n"), "{error}");
+            let error = bed
+                .refused("trap 'rm -rf ~/.config/gh || echo status=$?' EXIT; true")
+                .await;
+            assert!(error.contains("status=1"), "{error}");
+        },
+    );
+}
+
+#[test]
+fn a_find_in_the_background_can_be_stopped() {
+    in_sample_home(
+        "a_find_in_the_background_can_be_stopped",
+        |bed| async move {
+            let folder = bed.root.join("tmp/stand-in");
+            std::fs::create_dir(&folder).unwrap();
+            let find = "#!/bin/sh\necho $$ > \"$TMPDIR/pid\"\nexec sleep 60\n";
+            write_program(&folder.join("find"), find);
+            // `$!` must be the program itself, or `kill $!` misses it.
+            bed.allowed(
+                "export PATH=\"$TMPDIR/stand-in:$PATH\"; bash -c 'find . & started=$!; \
+                 until [ -s \"$TMPDIR/pid\" ]; do sleep 0.05; done; \
+                 running=$(cat \"$TMPDIR/pid\"); kill \"$running\"; \
+                 [ \"$started\" = \"$running\" ]'",
+            )
+            .await;
+        },
+    );
+}
+
+#[test]
+fn a_trace_shows_only_the_script() {
+    in_sample_home("a_trace_shows_only_the_script", |bed| async move {
+        let script = bed.script("traced", "#!/bin/bash\necho one\nrm -f nothing\n");
+        let text = bed.allowed(&format!("bash -x {}", script.display())).await;
+        let trace: Vec<&str> = text.lines().filter(|l| l.starts_with('+')).collect();
+        let guard = format!("+ {}/rm -f nothing", bed.guard_folder().display());
+        assert_eq!(trace, ["+ echo one", "+ rm -f nothing", &guard]);
+    });
+}
+
+#[test]
+fn a_guard_program_under_another_name_is_not_a_daemon() {
+    in_sample_home(
+        "a_guard_program_under_another_name_is_not_a_daemon",
+        |bed| async move {
+            // A daemon could not listen here either.
+            let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = taken.local_addr().unwrap().to_string();
+            for exec in ["exec -a cleanup rm", "exec -l rm"] {
+                let exec = format!("export OCEAN_BIND={address}; {exec}");
+                bed.refused(&format!("{exec} -rf ~/.config/gh")).await;
+                bed.allowed(&format!("{exec} -rf build")).await;
+                assert!(!bed.exists("dev/project/build"));
+                bed.refill().await;
+            }
+
+            // Where the other programs are links to `rm`, its name is not
+            // enough to know which one was meant.
+            let folder = bed.root.join("tmp/linked");
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::write(folder.join("ocean-delete-guard"), "").unwrap();
+            std::fs::hard_link(bed.guard_folder().join("rm"), folder.join("rm")).unwrap();
+            symlink("rm", folder.join("unlink")).unwrap();
+            let before = bed.snapshot();
+            let output = Command::new(folder.join("rm"))
+                .arg0("cleanup")
+                .args(["-rf", "build"])
+                .env("OCEAN_BIND", &address)
+                .current_dir(&bed.working)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(126), "{output:?}");
+            assert_eq!(bed.snapshot(), before);
+        },
+    );
 }
 
 #[test]
@@ -1163,22 +1277,25 @@ fn a_broken_guard_pauses_bash_until_it_is_fixed() {
         "a_broken_guard_pauses_bash_until_it_is_fixed",
         |mut bed| async move {
             let program = bed.root.join("tmp/daemon");
-            let build = |retry_after| {
+            write_program(&program, "#!/bin/sh\nexit 0\n");
+            let build = |state, retry_after| {
                 DeleteGuard::new(GuardConfig {
                     program: program.clone(),
+                    state,
                     retry_after,
                     ..bed.config()
                 })
             };
-            // One program is missing, the other one guards nothing.
-            let missing = build(Duration::ZERO);
-            write_program(&program, "#!/bin/sh\nexit 0\n");
-            let useless = build(Duration::ZERO);
-            let waiting = build(Duration::from_secs(60));
-            std::fs::remove_file(&program).unwrap();
-            assert_eq!(missing.status().state, GuardState::Broken);
+            // One has a file where its folder should be. The program of the
+            // others guards nothing.
+            let in_the_way = bed.root.join("tmp/state");
+            std::fs::write(&in_the_way, "").unwrap();
+            let blocked = build(in_the_way.join("ocean"), Duration::ZERO);
+            let useless = build(bed.state(), Duration::ZERO);
+            let waiting = build(bed.state(), Duration::from_secs(60));
+            assert_eq!(blocked.status().state, GuardState::Broken);
             assert_eq!(useless.status().state, GuardState::Starting);
-            for guard in [&missing, &useless, &waiting] {
+            for guard in [&blocked, &useless, &waiting] {
                 bed.guard = guard.clone();
                 let error = bed.bash("touch ran").await.unwrap_err();
                 assert!(
@@ -1200,8 +1317,10 @@ fn a_broken_guard_pauses_bash_until_it_is_fixed() {
                 .await
                 .unwrap();
 
-            std::os::unix::fs::symlink(DAEMON, &program).unwrap();
-            for guard in [&missing, &useless] {
+            std::fs::remove_file(&in_the_way).unwrap();
+            std::fs::remove_file(&program).unwrap();
+            symlink(DAEMON, &program).unwrap();
+            for guard in [&blocked, &useless] {
                 bed.guard = guard.clone();
                 bed.refused("rm -rf ~/.config/gh").await;
                 assert_eq!(guard.status().state, GuardState::Active);

@@ -190,7 +190,10 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
     unsure, and must never store command text.
   - `delete_guard/host.rs` owns the guard folder, the environment of each call,
     the record and the self-test. When the guard does not work, bash refuses
-    every command. Each new way to start a shell must apply `Launch`.
+    every command. Each new way to start a shell must apply `Launch`. The
+    generated shell file should change scripts as little as possible: it keeps
+    existing functions, passes a failure on to the caller's ERR trap, stays out
+    of `bash -x` traces, and leaves `find` and `rsync` to the search path.
   - A refusal is a tool error, not `AgentEvent::PermissionDenied`, which the
     daemon would turn into a second tool call for clients.
   - Tests that run a delete live in `crates/ocean-daemon/tests/delete_guard.rs`

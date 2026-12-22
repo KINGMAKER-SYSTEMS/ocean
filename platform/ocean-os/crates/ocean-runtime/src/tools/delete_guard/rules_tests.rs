@@ -661,11 +661,15 @@ fn rsync_checks_what_it_would_delete() {
         "rsync -a --exclude --delete --delete build/ ~/.config/gh/",
         "rsync -a --remove-source-files ~/.config/ build/",
         "rsync -ae ssh --delete host:x ~/.config/gh/",
+        "rsync -a --delete build/ ~/Documents/ --time-limit 5",
+        "rsync -a --delete build/ ~/.config/ --zl 9 --zc zstd --zt 2 --stderr all",
+        "rsync -a --delete build/ ~/.config/gh/ --new-option 5 --another 6",
     ]);
     sample.passes(&[
         "rsync -a build/ ~/.config/gh/",
         "rsync -a --exclude --delete build/ ~/.config/gh/",
         "rsync -a --delete ~/.config/ build/",
+        "rsync -a --delete --progress ~/.config ~/.ssh build/",
         "rsync -an --delete build/ ~/.config/gh/",
         "rsync -a --dry-run --delete build/ ~/.config/gh/",
         "rsync -a --delete build/ host:.config/",

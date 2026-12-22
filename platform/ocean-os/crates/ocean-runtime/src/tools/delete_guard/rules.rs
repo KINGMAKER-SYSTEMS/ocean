@@ -802,24 +802,24 @@ impl<'a> Rules<'a> {
         if parsed.dry_run {
             return Ok(None);
         }
-        let Some((target, sources)) = parsed.operands.split_last() else {
-            return Ok(None);
-        };
-        if sources.is_empty() {
+        let last = parsed.operands.len().saturating_sub(1);
+        if last == 0 {
             return Ok(None); // One path only lists it.
         }
+        let sources = &parsed.operands[..last];
+        // The first path is always a source.
+        let targets = &parsed.operands[last.saturating_sub(parsed.uncertain).max(1)..];
+        let local = |paths: &[OsString]| -> Vec<OsString> {
+            let local = paths.iter().filter(|path| !is_remote(path));
+            local.cloned().collect()
+        };
         let mut items = Vec::new();
-        if parsed.deletes && !is_remote(target) {
+        if parsed.deletes {
             // rsync writes through a link to the folder behind it.
-            items.extend(self.items(std::slice::from_ref(target), true)?);
+            items.extend(self.items(&local(targets), true)?);
         }
         if parsed.removes_sources {
-            let local: Vec<OsString> = sources
-                .iter()
-                .filter(|path| !is_remote(path))
-                .cloned()
-                .collect();
-            items.extend(self.items(&local, false)?);
+            items.extend(self.items(&local(sources), false)?);
         }
         self.sweep(&items, false)
     }
@@ -1114,7 +1114,7 @@ impl FindArgs {
 }
 
 /// rsync options that take their value from the next argument.
-const RSYNC_VALUES: [&str; 58] = [
+const RSYNC_VALUES: [&str; 63] = [
     "address",
     "backup-dir",
     "block-size",
@@ -1166,18 +1166,26 @@ const RSYNC_VALUES: [&str; 58] = [
     "rsync-path",
     "skip-compress",
     "sockopts",
+    "stderr",
     "stop-after",
     "stop-at",
     "suffix",
     "temp-dir",
+    "time-limit",
     "timeout",
     "usermap",
     "write-batch",
+    "zc",
+    "zl",
+    "zt",
 ];
 
 #[derive(Default)]
 struct RsyncArgs {
     operands: Vec<OsString>,
+    /// How many of the last operands can be the value of an option that this
+    /// parser does not know. Then the destination is an earlier one.
+    uncertain: usize,
     deletes: bool,
     removes_sources: bool,
     dry_run: bool,
@@ -1187,10 +1195,14 @@ impl RsyncArgs {
     fn parse(args: &[OsString]) -> Self {
         let mut parsed = Self::default();
         let mut rest = args.iter();
+        let mut after_unknown = false;
         while let Some(arg) = rest.next() {
             let bytes = arg.as_bytes();
+            let may_be_value = std::mem::take(&mut after_unknown);
             if bytes == b"--" {
-                parsed.operands.extend(rest.by_ref().cloned());
+                for operand in rest.by_ref() {
+                    parsed.operand(operand, false);
+                }
             } else if let Some(name) = bytes.strip_prefix(b"--") {
                 let name = String::from_utf8_lossy(name);
                 match &*name {
@@ -1201,7 +1213,7 @@ impl RsyncArgs {
                     name if RSYNC_VALUES.contains(&name) => {
                         rest.next();
                     }
-                    _ => {}
+                    name => after_unknown = !name.contains('='),
                 }
             } else if bytes.len() > 1 && bytes[0] == b'-' {
                 for (at, flag) in bytes.iter().enumerate().skip(1) {
@@ -1217,10 +1229,15 @@ impl RsyncArgs {
                     }
                 }
             } else {
-                parsed.operands.push(arg.clone());
+                parsed.operand(arg, may_be_value);
             }
         }
         parsed
+    }
+
+    fn operand(&mut self, operand: &OsStr, may_be_value: bool) {
+        self.operands.push(operand.to_os_string());
+        self.uncertain = if may_be_value { self.uncertain + 1 } else { 0 };
     }
 }
 

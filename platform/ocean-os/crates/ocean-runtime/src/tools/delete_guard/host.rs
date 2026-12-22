@@ -904,13 +904,19 @@ fn bash_env(folder: &Path, users_own: Option<&OsStr>) -> Vec<u8> {
     };
     let guard = quote(folder.as_os_str());
     line(&[b"# Ocean delete guard. Bash loads this through BASH_ENV."]);
+    // `bash -x` traces to the error stream, so the groups keep this file out
+    // of a script's trace.
+    line(&[b"{"]);
     line(&[b"if [ -n \"${__ocean_guard_loading-}\" ]; then return 0; fi"]);
     line(&[b"__ocean_guard_loading=1"]);
     if let Some(own) = users_own {
         // In double quotes, because bash expands variables in BASH_ENV.
         let own = own.to_string_lossy().replace('"', "\\\"");
         line(&[b"__ocean_guard_own=\"", own.as_bytes(), b"\""]);
-        line(&[b"if [ -r \"$__ocean_guard_own\" ]; then . \"$__ocean_guard_own\"; fi"]);
+        line(&[b"[ -r \"$__ocean_guard_own\" ] || __ocean_guard_own=/dev/null"]);
+        line(&[b"} 2>/dev/null"]);
+        line(&[b". \"$__ocean_guard_own\""]);
+        line(&[b"{"]);
     }
     line(&[b"__ocean_guard_folder=", guard.as_bytes()]);
     line(&[br#"case "${PATH-}" in
@@ -928,17 +934,37 @@ fn bash_env(folder: &Path, users_own: Option<&OsStr>) -> Vec<u8> {
     export PATH="$__ocean_guard_folder:${__ocean_guard_path%:}"
     ;;
 esac"#]);
-    // No function for rsync: scripts test `[ -x "$(command -v rsync)" ]`.
-    for program in Program::ALL {
-        if program != Program::Rsync {
-            let path = quote(folder.join(program.name()).as_os_str());
-            let name = program.name().as_bytes();
-            line(&[b"function ", name, b" { ", path.as_bytes(), b" \"$@\"; }"]);
-        }
+    // The search path alone covers the other two. Scripts test
+    // `[ -x "$(command -v rsync)" ]`, and they stop a long `find &` with
+    // `kill $!`, which would only stop the shell that runs a function.
+    for program in [Program::Rm, Program::Unlink, Program::Mv] {
+        let path = quote(folder.join(program.name()).as_os_str());
+        let name = program.name().as_bytes();
+        // A function that the user or a script exported stays, except in the
+        // self-test, which is about the guard's own.
+        line(&[
+            b"if [ -n \"${",
+            program::VAR_SELF_TEST.as_bytes(),
+            b"-}\" ] || ! declare -F ",
+            name,
+            b" >/dev/null; then",
+        ]);
+        // With `return`, a failure under `set -e` ends the script in the
+        // caller, where its ERR trap runs. The status is named because some
+        // versions of bash return an older one inside a trap.
+        line(&[
+            b"function ",
+            name,
+            b" { ",
+            path.as_bytes(),
+            b" \"$@\" || return $?; }",
+        ]);
+        line(&[b"fi"]);
     }
     line(&[
         b"unset -v __ocean_guard_loading __ocean_guard_own __ocean_guard_folder __ocean_guard_path",
     ]);
+    line(&[b"} 2>/dev/null"]);
     text
 }
 

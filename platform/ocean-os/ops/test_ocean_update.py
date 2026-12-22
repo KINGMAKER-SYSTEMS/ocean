@@ -425,6 +425,30 @@ class PackageUpdater(unittest.TestCase):
         self.assertEqual(os.readlink(current), f"ocean-daemon-{OLD}")
         self.assertEqual(self.running.read_text(), OLD)
 
+    def test_scheduled_runs_try_a_broken_delete_guard_once(self):
+        self.supervise()
+        stops = lambda: sum(call[0] == "bootout" for call in self.calls("launchctl"))
+        result = self.update("--auto", manager="launchd", guard=["broken"])
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(stops(), 2)  # The old version, then the new one.
+        result = self.update("--auto")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(stops(), 2)
+        self.assertEqual(self.running.read_text(), OLD)
+        self.assertIn("daemon stays on 0.2.2",
+                      (self.home / "Library/Logs/ocean-update.log").read_text())
+        # A run by hand tries it again, and a schedule tries a newer version.
+        result = self.update()
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(stops(), 4)
+        newer = "4" * 40
+        (self.package / "package.json").write_text(json.dumps(
+            {"name": "@kingmaker-systems/ocean", "oceanRevision": newer, "version": "0.2.4"}
+        ))
+        result = self.update("--auto", latest="0.2.4", guard=["active"])
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(self.running.read_text(), newer)
+
     def test_starting_delete_guard_is_waited_for(self):
         current = self.supervise()
         result = self.update(manager="launchd", guard=["starting"] * 3 + ["active"])

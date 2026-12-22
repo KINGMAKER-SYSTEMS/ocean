@@ -338,6 +338,13 @@ if [[ "$PREVIOUS" == "$TARGET" ]]; then
   exit 0
 fi
 
+# Each try stops the daemon twice, so scheduled runs wait for a newer version.
+GUARD_REJECTED="$state_dir/update-guard-rejected"
+if "$AUTO" && [[ -r "$GUARD_REJECTED" && "$(<"$GUARD_REJECTED")" == "$TARGET" ]]; then
+  echo "daemon stays on $OLD_VERSION; the delete guard of $NEW_VERSION did not work"
+  exit 0
+fi
+
 listener_pid() {
   local pid
   pid="$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null | sort -u)" || return 1
@@ -446,8 +453,12 @@ if [[ -n "$SERVICE_MANAGER" ]]; then
     exit 1
   }
   trap rollback_release INT TERM
-  restart_selected "$DEST_BIN" >/dev/null 2>&1 && wait_healthy "$TARGET" "$HEALTH_TIMEOUT" &&
-    wait_guard "$GUARD_TIMEOUT" || rollback_release
+  restart_selected "$DEST_BIN" >/dev/null 2>&1 && wait_healthy "$TARGET" "$HEALTH_TIMEOUT" ||
+    rollback_release
+  if ! wait_guard "$GUARD_TIMEOUT"; then
+    printf '%s\n' "$TARGET" 2>/dev/null >"$GUARD_REJECTED" || true
+    rollback_release
+  fi
   trap - INT TERM
 else
   confirm_idle_listener

@@ -916,7 +916,8 @@ After a new version passes its health check, the updater waits up to
 `delete-guard-not-working`, because bash would refuse every command. A version
 without that field passes. The check runs only after a new version starts, so a
 guard that breaks later never causes a restart. The npm package's updater does
-the same.
+the same, and its scheduled runs do not try a revision again after its guard
+failed.
 A failed promotion rejects the candidate and restores the prior selection
 even if the restart fails. Recovery is verified only after successful
 supervision restart and both `/health` and `/ready` confirm the prior revision;
