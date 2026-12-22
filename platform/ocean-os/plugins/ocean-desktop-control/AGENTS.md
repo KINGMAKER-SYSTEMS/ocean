@@ -628,3 +628,11 @@ Hard tier, counted by `bench/tally.py`: 82 passes in 264 runs, 17 of 33 tasks pa
 - **Live testing is now held up by the shared server**, not by the assistant. What would move it: a lane on the Studio that other work cannot fill (its owner's call), or runs at hours when nobody else is using it.
 
 Hard tier, counted by `bench/tally.py`: 83 passes in 273 runs, 17 of 33 tasks passed at least once, 17 run. 24 of those runs ended because the model server stopped answering; without them, 83 passes in 249. No Skydive baseline has been run.
+
+### LFM3-VL-2B as local eyes on this Mac (2026-12-21, offline, no live runs)
+
+Liquid AI's LFM3-VL-2B (Q4_K_M GGUF with its picture reader, 1.3 GB, from the publisher's own Hugging Face page, LFM Open License v1.0) runs in Ollama on this Mac as `desk-lfm3-vl-2b` (context 8192). Its DFlash2 drafter, which the publisher says speeds up writing the reply about 3.4 times, runs only in the publisher's own engine on an M5 chip or newer; this Mac and the laptop are M4, so it was not downloaded or tried.
+
+- **Pointing at a named control** (`bench/grounding`, the same 156 targets from 12 recorded screens): 32.7% inside the estimated box with the Qwen point prompt, against Holo2-4B 37.8% and GUI-Owl-1.5-8B 39.1%. A new screen took 1.86 s at the median, against 6.66 s and 11.08 s; a screen it had seen, 0.39 s. Holo2's prompt left 34 of 156 replies unreadable (25.6%); the Qwen JSON prompt gave 30.8%.
+- **Replaying 49 recorded `look` finds** of the Studio planner on the new model, each with the screen picture kept from that step: its first box fell inside the planner's first box on 28 (57%). That is agreement with the planner, not correctness, and the new model saw the step's picture where the planner had a fresh window shot. It answered in 2.5 s at the median (2.0 to 7.3 s); the planner's own looks had taken 3.7 s at the median and up to 42 s while the Studio was busy.
+- Not wired into the pilot. It is fast enough to stand in when the Studio is slow, and not accurate enough to replace the planner's own eyes.
