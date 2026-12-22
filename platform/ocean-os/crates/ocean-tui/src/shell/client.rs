@@ -702,7 +702,10 @@ impl DaemonClient {
                     title,
                     mtime,
                     branch: None,
-                    client_type: None,
+                    client_type: item
+                        .get("client_type")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string),
                     user_messages: 0,
                     path: crate::shell::sessions::find_session_path(id),
                 });
