@@ -46,21 +46,32 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   and optional `--model <id>` for non-`auto` models. Remove `GEMINI_API_KEY`,
   `GOOGLE_API_KEY`, and `OCEAN_GOOGLE_API_KEY` from the child environment.
   Pipe one newline-terminated `{"event":"user","message":{"role":"user","content":"<prompt>"}}`
-  and close stdin. `agy` replaces the tail of a user message with `<truncated N bytes>`
-  near 200,000 characters, which lost the newest turn on long chats, so the prompt
-  stays under `ANTIGRAVITY_PROMPT_LIMIT` (150,000 UTF-8 bytes): the system prompt,
-  the instruction and everything from the newest user message on are never cut; older
-  tool results over 8,000 bytes are shortened to their first 2,000 characters first,
-  then the oldest messages are dropped together with their tool results and a `note`
-  entry marks the removal. A call whose result follows the newest message stays. A
-  prompt that still does not fit is an error, never a cut prompt. Native CLI providers
-  have no user notice path, so trimming is logged (`tracing::warn`). Grok and Cursor
-  prompts are not trimmed. Verify with `cargo test --locked -p ocean-protocol --lib antigravity_prompt`. Parse step events until the terminal result, then give the
+  and close stdin. Parse step events until the terminal result, then give the
   process up to five seconds to exit before process-group cleanup.
   Short standalone quota and sign-in notices yield `antigravity quota exhausted`
   (with `; resets in <interval>` when reported) and
   `antigravity CLI is not signed in`. A failed exit before a result also yields
   the sign-in error. The protocol fixture is derived from documented shapes.
+
+- `providers/native_prompt.rs` is the only prompt builder for Antigravity, Grok
+  and Cursor: `build(provider, context)` returns the whole conversation as one JSON
+  document. Limits count the UTF-8 bytes of that document. Antigravity: 150,000
+  (`agy` replaces the tail of a user message with `<truncated N bytes>` near 200,000
+  characters). Grok: 98,000 (measured: 98,310 bytes arrived whole, 100,442 were cut in
+  the middle). Cursor: 98,000, borrowed from Grok and not measured. Messages are
+  reduced to role, text, tool calls (id, name, arguments) and tool results (id, text,
+  `is_error`) before they are measured; thinking, signatures, usage, route metadata,
+  stop reasons and timestamps are left out, and an image becomes `[image not shown]`.
+  Over the limit, older tool results over 8,000 bytes are shortened to their first
+  2,000 characters, oldest first; then the oldest messages are dropped, each call
+  together with its results, and one user-role note says how many went. The system
+  text, the instruction and everything from the newest user message on are never cut,
+  and a call whose result follows that message stays. If those alone are over the
+  limit, Antigravity returns an error, and Grok and Cursor send them whole, where the
+  CLI itself may cut them. Native CLI providers have no user notice path, so a trimmed
+  prompt and one sent over the limit are logged (`tracing::warn`) with sizes and counts
+  only, never message text. Verify with
+  `cargo test --locked -p ocean-protocol --lib native_`.
 
 - Native stdout lines (including heartbeat/init metadata) emit `NativeProgress`
   with the latest usage snapshot even before a terminal error. Grok interim
