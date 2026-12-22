@@ -115,6 +115,20 @@ model waits on this daemon until the first request ends. A batching server
 peer, for example `OCEAN_MESH_PARALLEL=studio-fast=8`. Without it, a chat waits
 behind every long agent turn already using that model. Leave Ollama peers at 1.
 
+Local models share one line per machine. Every Ocean process on the host (one
+daemon per seat, the TUI, tests) takes a turn through lock files in a shared
+directory before sending to Ollama, llama.cpp or an `openai-compatible` route
+whose URL is loopback, so a one-slot server never queues a request silently
+behind another. Turns go first come first served per model; a process that
+exits gives up its place. Cloud providers are not gated. By default one request
+per model runs at once. `OCEAN_LOCAL_PARALLEL` raises it for a batching server,
+as comma-separated `url=n` entries by base URL or `*` for every server, for
+example `OCEAN_LOCAL_PARALLEL=http://127.0.0.1:8080/v1=4`.
+`OCEAN_LOCAL_GATE_DIR` moves the lock directory (default `ocean-model-gate`
+under the system temporary directory); every process that shares a server must
+use the same one. The gate is Unix only. If the directory cannot be used for
+several seconds, a turn falls back to the per-process gate.
+
 Add a backup login in either of these ways:
 
 - Sign in through the daemon with an account label:

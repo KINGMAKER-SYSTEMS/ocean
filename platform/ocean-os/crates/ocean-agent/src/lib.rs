@@ -650,6 +650,9 @@ pub struct AgentRuntime {
     /// hardcoded `default_tools()` call. Assembled once at startup.
     capabilities: Arc<CapabilityRegistry>,
     owned_plugins: Arc<OwnedPlugins>,
+    /// Owner of every session's browser (see [`Self::browser`]). `None` until
+    /// capabilities are assembled.
+    browser: Option<Arc<ocean_runtime::tools::browser::BrowserProvider>>,
     /// The same memory-store authority backing the registry's ordinary
     /// operator provider. It alone can mint opaque Room handles from final
     /// admission evidence, so room tools can never be redirected by a raw key.
@@ -758,6 +761,7 @@ impl AgentRuntime {
                 BuiltinProvider::with_artifact_state(&config_dir),
             )])),
             owned_plugins: Arc::new(OwnedPlugins::default()),
+            browser: None,
             memory_factory: None,
             startup_native_mcp: Default::default(),
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -879,9 +883,31 @@ impl AgentRuntime {
         let built =
             build_capability_registry(&self.config_dir, longhouse, &self.owned_plugins).await;
         self.capabilities = Arc::new(built.registry);
+        self.browser = built.browser;
         self.memory_factory = built.memory_factory;
         self.startup_native_mcp = built.startup_native_mcp;
         self
+    }
+
+    /// The provider that owns every session's browser, once
+    /// [`Self::with_extensions`] has assembled capabilities.
+    pub fn browser(&self) -> Option<Arc<ocean_runtime::tools::browser::BrowserProvider>> {
+        self.browser.clone()
+    }
+
+    /// Close every per-session browser and give every pool lease back. Called
+    /// on daemon shutdown so no Chrome process, temp profile or leased computer
+    /// outlives the daemon. Bounded: after eight seconds it gives up (dropping
+    /// the provider still kills local Chrome, and the pool expires leases it
+    /// did not hear about), so a dead pool cannot hold up process exit.
+    pub async fn shutdown_browsers(&self) {
+        if let Some(browser) = &self.browser {
+            let bounded =
+                tokio::time::timeout(std::time::Duration::from_secs(8), browser.shutdown_all());
+            if bounded.await.is_err() {
+                tracing::warn!("browser shutdown timed out; leaving cleanup to process exit");
+            }
+        }
     }
 
     /// Fence subprocess launches and wait for each owned child to exit.
@@ -3820,6 +3846,9 @@ impl AgentRuntime {
             mutation_sink: None,
         };
         let mut tools = self.capabilities.tools_for_session(&tool_ctx).await;
+        // From here until this turn ends (finished, failed or cancelled) the
+        // session's browser counts as in use; see `BrowserTurn`.
+        let _browser_turn = BrowserTurn::start(self.browser.clone(), session_id.to_string());
         for tool in project_tools {
             if !tools.iter().any(|existing| existing.name() == tool.name()) {
                 tools.push(tool);
@@ -5339,8 +5368,91 @@ impl PermissionPolicy for StaticPermissionPolicy {
 /// are never logged.
 struct BuiltCapabilities {
     registry: CapabilityRegistry,
+    /// The same provider the registry serves browser tools from, kept so the
+    /// daemon can close, list and take over session browsers.
+    browser: Option<Arc<ocean_runtime::tools::browser::BrowserProvider>>,
     memory_factory: Option<memory_tools::MemoryToolsFactory>,
     startup_native_mcp: std::collections::HashSet<String>,
+}
+
+/// Marks one running turn on the session's browser. Ocean has no "session
+/// ended" event, so the end of a turn is the release signal: when this guard
+/// drops, the browser provider starts the session's `release_after_turn_secs`
+/// window, and closes the session's browser (giving back its pool lease) if no
+/// new turn starts inside it. Dropping covers every way a turn ends, including
+/// cancellation and panics.
+struct BrowserTurn {
+    browser: Option<Arc<ocean_runtime::tools::browser::BrowserProvider>>,
+    session_id: String,
+}
+
+impl BrowserTurn {
+    fn start(
+        browser: Option<Arc<ocean_runtime::tools::browser::BrowserProvider>>,
+        session_id: String,
+    ) -> Self {
+        if let Some(browser) = &browser {
+            browser.turn_started(&session_id);
+        }
+        Self {
+            browser,
+            session_id,
+        }
+    }
+}
+
+impl Drop for BrowserTurn {
+    fn drop(&mut self) {
+        if let Some(browser) = &self.browser {
+            browser.turn_finished(&self.session_id);
+        }
+    }
+}
+
+/// Turn the `[browser]` table into the provider's settings. The pool token is
+/// looked up on every pool call (auth file `browser-pool` block or
+/// `OCEAN_BROWSER_POOL_TOKEN`), never stored here.
+fn browser_provider_config(
+    config_dir: &Path,
+    section: &config::BrowserSection,
+) -> ocean_runtime::tools::browser::BrowserProviderConfig {
+    use ocean_runtime::tools::browser::{BrowserProviderConfig, RemoteBrowserConfig};
+
+    // Shared mode is the default local behaviour: one visible Chrome on the
+    // persistent profile for every session. The remote backend is always per
+    // session and ignores it.
+    let shared_profile = (section.backend == config::BrowserBackend::Local
+        && section.local_mode == config::BrowserLocalMode::Shared)
+        .then(|| config_dir.join("chrome-profile"));
+    let extension_dir = {
+        let p = config_dir.join("chrome-extension");
+        ((shared_profile.is_some() || section.headful) && p.exists()).then_some(p)
+    };
+    let remote = match (section.backend, &section.pool_url) {
+        (config::BrowserBackend::Remote, Some(pool_url)) => Some(RemoteBrowserConfig {
+            pool_url: pool_url.clone(),
+            token: Arc::new(ocean_providers::resolve_browser_pool_token),
+            fallback_local: section.fallback_local,
+            seed_profile: section
+                .seed_profile
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+            takeover_ttl: std::time::Duration::from_secs(section.takeover_ttl_secs),
+        }),
+        _ => None,
+    };
+    BrowserProviderConfig {
+        headful: section.headful,
+        seed_profile: section.seed_profile.clone(),
+        max_sessions: section.max_sessions,
+        idle_secs: section.idle_secs,
+        temp_root: None,
+        extension_dir,
+        chrome_executable: resolve_chrome_for_testing(config_dir),
+        remote,
+        release_after_turn_secs: section.release_after_turn_secs,
+        shared_profile,
+    }
 }
 
 async fn build_capability_registry(
@@ -5362,20 +5474,21 @@ async fn build_capability_registry(
     // profile means we never conflict with (or require quitting) the user's
     // running Chrome. The user logs into their accounts once inside Ocean's
     // CfT; the profile persists them.
-    let chrome_exe = resolve_chrome_for_testing(config_dir);
-    let browser_profile = config_dir.join("chrome-profile");
-    let browser_ext = {
-        let p = config_dir.join("chrome-extension");
-        p.exists().then_some(p)
-    };
-    providers.push(Arc::new(
-        ocean_runtime::tools::browser::BrowserProvider::new(
-            browser_profile,
-            None,
-            browser_ext,
-            chrome_exe,
-        ),
+    //
+    // `[browser]` in ocean.toml picks the browser: by default one shared
+    // visible Chrome on `chrome-profile`; with `local_mode = "per_session"` a
+    // private headless Chrome per session; with `backend = "remote"` a browser
+    // computer leased from the browser pool per session. A malformed ocean.toml falls back
+    // to the default section; the error is logged below.
+    let loaded_config = config::DaemonConfig::load(config_dir);
+    let browser_section = loaded_config
+        .as_ref()
+        .map(|cfg| cfg.browser.clone())
+        .unwrap_or_default();
+    let browser = Arc::new(ocean_runtime::tools::browser::BrowserProvider::with_config(
+        browser_provider_config(config_dir, &browser_section),
     ));
+    providers.push(browser.clone());
 
     // Code intelligence (W5 of the OMP port). Cheap to register: the provider
     // offers the `lsp` tool only for workspaces where a known language server's
@@ -5395,7 +5508,7 @@ async fn build_capability_registry(
             }
         };
 
-    let cfg = match config::DaemonConfig::load(config_dir) {
+    let cfg = match loaded_config {
         Ok(c) => c,
         Err(e) => {
             // A malformed config shouldn't take the agent down — run with
@@ -5403,6 +5516,7 @@ async fn build_capability_registry(
             tracing::error!(error = %e, "failed to load ocean.toml; running with built-in tools only");
             return BuiltCapabilities {
                 registry: CapabilityRegistry::new(providers),
+                browser: Some(browser),
                 memory_factory,
                 startup_native_mcp: Default::default(),
             };
@@ -5499,6 +5613,7 @@ async fn build_capability_registry(
 
     BuiltCapabilities {
         registry: CapabilityRegistry::new(providers),
+        browser: Some(browser),
         memory_factory,
         startup_native_mcp: cfg
             .mcp
@@ -10979,6 +11094,71 @@ done
         }
     }
 
+    #[tokio::test]
+    async fn browser_backend_follows_the_browser_section() {
+        let local =
+            std::env::temp_dir().join(format!("ocean-browser-local-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&local).unwrap();
+        let built = build_capability_registry(&local, None, &OwnedPlugins::default()).await;
+        let default_cfg = browser_provider_config(&local, &config::BrowserSection::default());
+        assert_eq!(
+            default_cfg.shared_profile,
+            Some(local.join("chrome-profile")),
+            "the default is the shared browser on the persistent profile"
+        );
+        assert!(default_cfg.is_shared());
+        let per_session = browser_provider_config(
+            &local,
+            &config::BrowserSection {
+                local_mode: config::BrowserLocalMode::PerSession,
+                release_after_turn_secs: 45,
+                ..Default::default()
+            },
+        );
+        assert!(!per_session.is_shared() && per_session.shared_profile.is_none());
+        assert_eq!(per_session.release_after_turn_secs, 45);
+        assert_eq!(default_cfg.release_after_turn_secs, 300);
+        let remote_cfg = browser_provider_config(
+            &local,
+            &config::BrowserSection {
+                backend: config::BrowserBackend::Remote,
+                pool_url: Some("http://pool.test:7790".into()),
+                ..Default::default()
+            },
+        );
+        assert!(
+            !remote_cfg.is_shared() && remote_cfg.shared_profile.is_none(),
+            "remote is per session whatever local_mode says"
+        );
+
+        let browser = built.browser.expect("browser provider is kept");
+        assert!(browser.remote_pool().is_none(), "local is the default");
+        assert!(browser.boxes().is_empty());
+        assert!(built
+            .registry
+            .providers()
+            .iter()
+            .any(|p| p.id() == "browser"));
+
+        let remote =
+            std::env::temp_dir().join(format!("ocean-browser-remote-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&remote).unwrap();
+        std::fs::write(
+            remote.join("ocean.toml"),
+            "[browser]\nbackend = \"remote\"\npool_url = \"http://pool.test:7790\"\n",
+        )
+        .unwrap();
+        let built = build_capability_registry(&remote, None, &OwnedPlugins::default()).await;
+        let browser = built.browser.expect("browser provider is kept");
+        assert!(browser.remote_pool().is_some(), "remote backend is wired");
+        // Nothing is leased until a browser tool runs.
+        assert!(browser.boxes().is_empty());
+        assert!(!browser.close_session("no-such-session").await);
+
+        let _ = std::fs::remove_dir_all(local);
+        let _ = std::fs::remove_dir_all(remote);
+    }
+
     // An enabled `[offshore]` table registers the offshore provider and its ten
     // tools alongside the built-ins.
     #[tokio::test]
@@ -11481,6 +11661,7 @@ done
             state: std::sync::Arc::new(std::sync::RwLock::new(state)),
             capabilities: Arc::new(CapabilityRegistry::builtin_only()),
             owned_plugins: Arc::new(OwnedPlugins::default()),
+            browser: None,
             memory_factory: None,
             startup_native_mcp: Default::default(),
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),

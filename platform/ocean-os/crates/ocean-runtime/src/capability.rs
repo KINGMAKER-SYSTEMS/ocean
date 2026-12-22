@@ -1092,9 +1092,20 @@ mod tests {
     #[tokio::test]
     async fn builtin_provider_returns_all_default_tools() {
         let provider = BuiltinProvider::new();
-        let got = provider.tools(&ctx()).await;
-        let expected = default_tools();
-        assert_eq!(names(&got), names(&expected));
+        let off = SessionContext {
+            code_intelligence: false,
+            ..ctx()
+        };
+        let got_off = provider.tools(&off).await;
+        assert_eq!(names(&got_off), names(&default_tools()));
+
+        let got_on = provider.tools(&ctx()).await;
+        let mut expected_on = names(&default_tools());
+        expected_on.extend(names(&crate::tools::ast_edit::for_turn(
+            PathBuf::from("/tmp"),
+            false,
+        )));
+        assert_eq!(names(&got_on), expected_on);
     }
 
     #[tokio::test]
@@ -1375,7 +1386,11 @@ mod tests {
     #[tokio::test]
     async fn registry_builtin_only_matches_default_tools() {
         let registry = CapabilityRegistry::builtin_only();
-        let got = registry.tools_for_session(&ctx()).await;
+        let off = SessionContext {
+            code_intelligence: false,
+            ..ctx()
+        };
+        let got = registry.tools_for_session(&off).await;
         let expected = default_tools();
         // Behaviour preservation: the exact vec (names + order) that used to
         // reach run_agent still does.
