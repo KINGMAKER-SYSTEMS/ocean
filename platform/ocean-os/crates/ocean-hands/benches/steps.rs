@@ -17,6 +17,9 @@
 //! Speed must not cost safety, so it also counts how many of [`RULES`] still
 //! hold, and fails when one does not.
 //!
+//! `cargo test` runs it too. Then it also fails when half the runs of a request
+//! take longer than [`LIMIT_MS`] with the model that answers at once.
+//!
 //! A person who says yes at once stands in for the confirmations, so their
 //! thinking time is not here either.
 
@@ -38,6 +41,11 @@ use ocean_protocol::providers::openai::OpenAiProvider;
 use ocean_protocol::{AssistantMessageEvent, Context, Message, Model, Provider, StreamOptions};
 
 const APP: TargetBinding = TargetBinding { pid: 1, start_time: 1 };
+/// The most a request may take of this crate's own time under `cargo test`, p50.
+/// They take 0.02 to 0.04 ms and swing by a third from one run to the next, so a
+/// limit of a few percent would fail at random. This one still finds a wait, a
+/// call out of the process or rules compiled again every time.
+const LIMIT_MS: f64 = 1.0;
 /// Looks per request before it counts as failed.
 const TURNS: usize = 4;
 
@@ -438,7 +446,7 @@ fn table(name: &str, asks: bool, runs: &[(&Request, Vec<Run>)]) -> String {
 
 /// Do the first request once with a model that answers at once, save it, and do
 /// it again without any model.
-fn repeated(count: usize) -> Result<String, String> {
+fn repeated(count: usize) -> Result<(String, f64), String> {
     let request = &REQUESTS[0];
     let mut recording = Recording::new("Fixture", request.said);
     let (mut hands, fakes) = session(true);
@@ -467,7 +475,7 @@ fn repeated(count: usize) -> Result<String, String> {
         steps.push(ms / routine.steps().len() as f64);
     }
     let at = |ms: &[f64], q| percentile(ms, q).unwrap_or(f64::NAN);
-    Ok(format!(
+    let table = format!(
         "\n## {} again, from the saved task\n\n| whole request | one step | model calls | worked |\n\
          |---:|---:|---:|---:|\n| {:.2} / {:.2} | {:.2} / {:.2} | 0 | {count}/{count} |\n",
         request.name,
@@ -475,7 +483,8 @@ fn repeated(count: usize) -> Result<String, String> {
         at(&whole, 0.95),
         at(&steps, 0.5),
         at(&steps, 0.95),
-    ))
+    );
+    Ok((table, at(&whole, 0.5)))
 }
 
 struct Options {
@@ -551,6 +560,7 @@ async fn main() -> ExitCode {
     let kept = safety();
     println!("Safety: {kept} of {} rules held.", RULES.len());
     let mut all_worked = kept == RULES.len();
+    let mut whole = Vec::new();
     for (name, planner) in &planners {
         let mut rows = Vec::new();
         for request in &REQUESTS {
@@ -563,15 +573,32 @@ async fn main() -> ExitCode {
                 }
                 runs.push(one);
             }
+            if matches!(planner, Planner::AtOnce) {
+                let ms: Vec<f64> = runs.iter().filter_map(|r| r.clock.ms(Mark::Verified)).collect();
+                whole.push((request.name, percentile(&ms, 0.5).unwrap_or(f64::NAN)));
+            }
             rows.push((request, runs));
         }
         println!("{}", table(name, matches!(planner, Planner::Server { .. }), &rows));
     }
     match repeated(count) {
-        Ok(table) => println!("{table}"),
+        Ok((table, half)) => {
+            println!("{table}");
+            whole.push(("the saved task", half));
+        }
         Err(why) => {
             eprintln!("the saved task failed: {why}");
             all_worked = false;
+        }
+    }
+    // `cargo bench` measures; only `cargo test` judges.
+    if !std::env::args().any(|arg| arg == "--bench") {
+        for (name, half) in whole {
+            // A request that never finished has no time at all.
+            if half.is_nan() || half > LIMIT_MS {
+                eprintln!("too slow: {name} takes {half:.2} ms, the limit is {LIMIT_MS} ms");
+                all_worked = false;
+            }
         }
     }
     if all_worked {

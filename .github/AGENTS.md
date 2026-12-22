@@ -87,7 +87,8 @@ Root GitHub Actions builds for the public Ocean monorepo.
   issue #712; that issue's trigger allowlist still applies.
 - Build Ocean (Linux) runs `cargo test --locked -p ocean-tui`,
   `cargo test --locked -p ocean-daemon`,
-  `cargo test --locked -p ocean-agent -p ocean-runtime -p ocean-protocol -p ocean-providers`
+  `cargo test --locked -p ocean-agent -p ocean-runtime -p ocean-protocol -p ocean-providers`,
+  `cargo test --locked -p ocean-hands`
   and, from `apps/ocean-surface`, `cargo test --locked -p ocean-surface-ui`.
   Build Surface (macOS) runs
   `cargo test --locked -p ocean-surface-ui -p ocean-surface-proxy`.

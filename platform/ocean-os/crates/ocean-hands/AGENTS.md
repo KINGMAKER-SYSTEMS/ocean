@@ -75,3 +75,5 @@ fake screen, a real X11 one (feature `linux`) or a real macOS one (feature `maco
   `benches/results/`. `--no-instant` sends plain commands to the model
   too. It fails when a line in its safety list is judged differently: keep it
   failing then, a faster step that skips a question is not faster.
+  `cargo test` runs it too and fails above `LIMIT_MS`: look for a new wait, a call out of
+  the process or work done again every time before raising the limit.
