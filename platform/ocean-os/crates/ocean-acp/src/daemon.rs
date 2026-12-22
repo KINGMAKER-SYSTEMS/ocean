@@ -266,6 +266,7 @@ impl DaemonClient {
             client_context: None,
             max_turns: None,
             advisor: None,
+            message_id: None,
         };
 
         let url = format!("{}/v1/agent/turns", self.base_url);

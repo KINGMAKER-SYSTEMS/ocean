@@ -156,9 +156,10 @@ async fn continue_one(
         client_context: None,
         max_turns: None,
         advisor: None,
+        message_id: None,
     };
     let (status, axum::Json(ack)) =
-        agent_turn_admission(state.clone(), request, permit, Some(lease)).await;
+        agent_turn_admission(state.clone(), request, permit, Some(lease), None).await;
     if status == StatusCode::ACCEPTED && ack.ok {
         state.agent_events.emit(AgentTurnEvent::Extension {
             extension: TURN_CONTINUED_EXTENSION.into(),
