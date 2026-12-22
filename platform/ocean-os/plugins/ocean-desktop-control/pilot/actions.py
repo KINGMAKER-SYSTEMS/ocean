@@ -600,12 +600,19 @@ def working_of(text: Any, max_lines: int = 16, max_chars: int = 900) -> Optional
     return "\n".join(out[:max_lines])[:max_chars]
 
 
+_MARKUP_TAIL = re.compile("(?:\\s*</?\uff5c+[^<>\"]{0,60}>)+$")
+
+
 def parse_command_line(line: str) -> List[Dict[str, Any]]:
     """Raw action dicts for one line of commands. Raises InvalidAction when the
     line is anything else (prose, JSON, a code fence): every command on the
     line has to parse, so a sentence that merely starts with a command word is
     not mistaken for one."""
     s = line.strip()
+    if "\uff5c" in s:
+        # DeepSeek's own tool-call markup, left at the end of a plain command or on a line of its own:
+        # `look "the top result"</\uff5cDSML\uff5c parameter>`
+        s = _MARKUP_TAIL.sub("", s).strip()
     if "<" in s:
         # tool-call wrappers some models leak around a plain command:
         # `<function=open "Notes"<tool_call>` is the command open "Notes"

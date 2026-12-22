@@ -6,6 +6,12 @@ from pilot.model import ActionScanner, LineScanner
 
 
 class CommandLineTests(unittest.TestCase):
+    def test_a_models_own_markup_after_a_command_is_dropped(self):
+        got = parse_command_line('look "the top result"</\uff5c\uff5cDSML\uff5c\uff5c parameter>')
+        self.assertEqual([(a["do"], a["query"]) for a in got], [("look", "the top result")])
+        got = parse_command_line('type "a </\uff5cDSML\uff5c b>"')          # inside the quotes it is the person's text
+        self.assertEqual(got[0]["text"], "a </\uff5cDSML\uff5c b>")
+
     def test_each_command(self):
         cases = [
             ("press 14", [{"do": "press", "target": 14}]),
