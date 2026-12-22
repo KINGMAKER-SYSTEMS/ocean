@@ -297,6 +297,35 @@ fn dangling_git_link_is_no_repository() {
     tree.check("sub", &["skip"]);
 }
 
+/// Below the root the walker knows ignore files and repositories by the names
+/// in the folder listing; the library asks the file system.
+#[test]
+fn names_in_another_case_count_where_the_disk_ignores_case() {
+    let tree = TempTree::new(
+        "case",
+        &[
+            (".git/HEAD", ""),
+            (".gitignore", "*.out"),
+            ("git/.GITIGNORE", "skip"),
+            ("git/skip", ""),
+            ("jj/.JJ/repo", ""),
+            ("jj/a.out", ""),
+            ("plain/.Ignore", "skip"),
+            ("plain/skip", ""),
+            ("repo/.GIT/info/exclude", "private"),
+            ("repo/a.out", ""),
+            ("repo/private", ""),
+        ],
+    );
+    if tree.0.join("git/.gitignore").exists() {
+        tree.check("", &["jj/a.out", "repo/a.out"]);
+        tree.check("repo", &["a.out"]);
+    } else {
+        tree.check("", &["git/skip", "plain/skip", "repo/private"]);
+        tree.check("repo", &["private"]);
+    }
+}
+
 #[test]
 fn cached_scans_keep_the_two_rule_sets_apart() {
     let tree = TempTree::new("cache", &[(".gitignore", "skip"), ("skip", "")]);

@@ -3118,7 +3118,7 @@ fn collect_directory_entries<E>(
     let mut read_buffer = std::mem::take(&mut scratch.read_buffer);
     let result = platform::read_dir_entries(dir, detail, &mut read_buffer, |entry| {
         if track_ignore_entries {
-            ignore_entries.record(entry.name.as_ref(), entry.file_type);
+            ignore_entries.record(entry.name.as_ref(), entry.file_type, matcher.rules);
         }
         scratch.push(entry);
         Ok(ReadDirControl::Continue)
@@ -3158,18 +3158,25 @@ struct IgnoreEntryNames {
 }
 
 impl IgnoreEntryNames {
-    fn record(&mut self, name: &OsStr, file_type: FileType) {
+    /// The `ignore` library asks the file system for these names, and the disk
+    /// may ignore case. So with [`IgnoreRules::Git`] a name in another case is
+    /// recorded too; the later checks by exact path decide whether it counts.
+    fn record(&mut self, name: &OsStr, file_type: FileType, rules: IgnoreRules) {
+        let named = |expected: &str| match rules {
+            IgnoreRules::Donor => name == OsStr::new(expected),
+            IgnoreRules::Git => name.eq_ignore_ascii_case(expected),
+        };
         if matches!(file_type, FileType::File | FileType::Symlink) {
-            if name == OsStr::new(".ignore") {
+            if named(".ignore") {
                 self.ignore_file = true;
-            } else if name == OsStr::new(".gitignore") {
+            } else if named(".gitignore") {
                 self.gitignore_file = true;
             }
         }
-        if name == OsStr::new(".git") {
+        if named(".git") {
             self.git_dir = true;
             self.repo_marker = true;
-        } else if name == OsStr::new(".jj") {
+        } else if named(".jj") {
             self.repo_marker = true;
         }
     }
@@ -3328,7 +3335,8 @@ impl IgnoreState {
             } else {
                 None
             },
-            // To the library a dangling `.git` link is no repository.
+            // To the library a dangling `.git` link is no repository, nor is
+            // `.GIT` on a disk that respects case.
             names.repo_marker && (rules == IgnoreRules::Donor || has_repo_marker(dir)),
         )
     }
