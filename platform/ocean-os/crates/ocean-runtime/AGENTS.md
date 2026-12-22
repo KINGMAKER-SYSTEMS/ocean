@@ -183,6 +183,16 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   the artifact entry quota (or the legacy cap when unbound); login-PATH
   probes keep their own cap. Bounded results describe each stream's byte
   range, known total, continuation and recovery independently of exit status.
+  Of a long text stream they show the first 10,000 bytes, or the first 3,000
+  and last 7,000 when the command failed or timed out; binary and incomplete
+  streams always show their beginning. A timeout stays an error: the sentence
+  `command timed out after Nms`, then what was captured, bounded here because
+  nothing shortens an error later. At the limit the process group gets SIGTERM,
+  parents before children so that no shell goes on with its next command,
+  except pipe filters such as `tail`, which print once their input ends. When
+  the output is complete, or after 500 ms, the whole group gets SIGKILL, always
+  before the leader is reaped, so nothing that ignores SIGTERM or redirects its
+  output survives. Halt kills at once.
   Only EOF-complete streams with successful store publication receive artifact
   links; never spill or minimize a bounded preview. Small complete UTF-8
   results retain the existing provider-only minimization envelope. Validate

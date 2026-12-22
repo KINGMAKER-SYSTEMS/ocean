@@ -865,15 +865,14 @@ fn a_refusal_turns_the_result_into_an_error() {
             let (_, other) = tokio::join!(bed.refused(clean), bed.bash("sleep 1; echo fine"));
             assert_eq!(other.unwrap(), "fine\n\n[exit 0]");
 
-            // A command that times out still reports its refusal.
-            let error = run_tool(
-                &bed.tool(),
-                json!({ "command": "rm -rf ~/.config/gh; sleep 30", "timeout_ms": 4000 }),
-            )
-            .await
-            .unwrap_err();
+            // A command that times out still reports its refusal, and its output.
+            let slow = "echo before; rm -rf ~/.config/gh 2>/dev/null; sleep 30";
+            let error = run_tool(&bed.tool(), json!({ "command": slow, "timeout_ms": 4000 }))
+                .await
+                .unwrap_err();
             assert!(error.starts_with("ocean: refused: "), "{error}");
-            assert!(error.ends_with("command timed out after 4000ms"), "{error}");
+            let output = "\n\ncommand timed out after 4000ms\nbefore\n";
+            assert!(error.ends_with(output), "{error}");
 
             // Without a refusal, the result is what it always was.
             let plain = BashTool::for_cwd(bed.working.clone());

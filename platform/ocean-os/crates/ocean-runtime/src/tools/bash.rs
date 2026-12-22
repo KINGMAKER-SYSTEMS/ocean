@@ -1,9 +1,12 @@
 use std::ffi::OsStr;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::pin;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
+use futures::future::maybe_done;
 use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -17,6 +20,30 @@ use crate::types::{AgentTool, AgentToolResult};
 /// Retention bound for unbound commands and the separately capped login-PATH
 /// probes. Artifact-enabled executions instead use the durable entry quota.
 const MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
+
+/// How much of a long stream a result shows.
+const SHOWN_BYTES: usize = 10_000;
+/// The same for the text of a command that failed or timed out, whose end
+/// usually says why.
+const SHOWN_HEAD_BYTES: usize = 3_000;
+const SHOWN_TAIL_BYTES: usize = SHOWN_BYTES - SHOWN_HEAD_BYTES;
+
+/// How long a timed-out command may take to pass on its output: first the wait
+/// for the process list, then for the output, then for what is left of it once
+/// every process is killed.
+#[cfg(unix)]
+const PROCESS_LIST_LIMIT: Duration = Duration::from_millis(200);
+#[cfg(unix)]
+const STOP_LIMIT: Duration = Duration::from_millis(500);
+const KILL_LIMIT: Duration = Duration::from_millis(200);
+
+/// Programs that end by themselves when their input does, and may only then
+/// print.
+#[cfg(unix)]
+const PIPE_FILTERS: &[&str] = &[
+    "tail", "head", "grep", "egrep", "rg", "sed", "awk", "sort", "uniq", "cut", "tr", "wc", "cat",
+    "tee",
+];
 
 pub struct BashTool {
     cwd: Option<PathBuf>,
@@ -231,10 +258,29 @@ impl ProcessGroupGuard {
             self.pgid = None;
         }
     }
-}
 
-impl Drop for ProcessGroupGuard {
-    fn drop(&mut self) {
+    /// Stop a command that ran out of time, but first let it pass on its
+    /// output: `cmd | tail` prints only once `cmd` ends. Returns when `output`
+    /// is complete or its time is up, with every process of the group killed.
+    /// The group leader must not be reaped yet.
+    async fn stop(&self, launch: Option<&Launch>, output: impl Future<Output = ()>) {
+        #[cfg(not(unix))]
+        let _ = (launch, output);
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            tokio::select! {
+                biased;
+                () = output => {}
+                () = async {
+                    terminate(pgid, launch).await;
+                    tokio::time::sleep(STOP_LIMIT).await;
+                } => {}
+            }
+        }
+        self.kill();
+    }
+
+    fn kill(&self) {
         #[cfg(unix)]
         if let Some(pgid) = self.pgid {
             // SAFETY: `pgid` is the positive PID returned for the child we
@@ -245,6 +291,75 @@ impl Drop for ProcessGroupGuard {
             }
         }
     }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// Ask the processes of `group` to stop, except pipe filters. The group leader
+/// must not be reaped yet, so that `group` is still this command's.
+#[cfg(unix)]
+async fn terminate(group: i32, launch: Option<&Launch>) {
+    let mut ps = guarded(Command::new("ps"), launch);
+    ps.arg("-A");
+    ps.args(["-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "comm="]);
+    ps.stdin(Stdio::null());
+    ps.kill_on_drop(true);
+    let order = match timeout(PROCESS_LIST_LIMIT, ps.output()).await {
+        Ok(Ok(list)) if list.status.success() => {
+            stop_order(&String::from_utf8_lossy(&list.stdout), group)
+        }
+        _ => None,
+    };
+    // SAFETY: these calls only take numbers. A process that ended since the
+    // list was made is not in the group any more, even if its id is used again.
+    unsafe {
+        match order {
+            Some(pids) => {
+                for pid in pids {
+                    if libc::getpgid(pid) == group {
+                        libc::kill(pid, libc::SIGTERM);
+                    }
+                }
+            }
+            None => {
+                libc::kill(-group, libc::SIGTERM);
+            }
+        }
+    }
+}
+
+/// The processes of `group` to stop, from a `ps` list of all processes, or
+/// `None` when the group is not in it. A parent comes before its children: a
+/// shell whose child stops first goes on with the next command.
+#[cfg(unix)]
+fn stop_order(list: &str, group: i32) -> Option<Vec<i32>> {
+    let members: Vec<(i32, i32, &str)> = list
+        .lines()
+        .filter_map(|line| {
+            let mut numbers = line.split_whitespace().map_while(|word| word.parse().ok());
+            let (pid, parent, of) = (numbers.next()?, numbers.next()?, numbers.next()?);
+            // macOS lists the path of the program.
+            let name = line.trim_end().rsplit(['/', ' ']).next()?;
+            (of == group).then_some((pid, parent, name))
+        })
+        .collect();
+    let parent = |pid| members.iter().find(|m| m.0 == pid).map(|m| m.1);
+    let depth = |pid| {
+        std::iter::successors(parent(pid), |pid| parent(*pid))
+            .take(members.len())
+            .count()
+    };
+    let mut order: Vec<_> = members
+        .iter()
+        .filter(|(_, _, name)| !PIPE_FILTERS.contains(name))
+        .map(|(pid, _, _)| *pid)
+        .collect();
+    order.sort_by_cached_key(|pid| (depth(*pid), *pid != group));
+    (!members.is_empty()).then_some(order)
 }
 
 impl Default for BashTool {
@@ -308,6 +423,7 @@ impl BashTool {
 
 /// A bounded byte capture. EOF is distinct from an I/O failure, and
 /// counting continues after the retention quota has been exhausted.
+#[derive(Default)]
 struct Capture {
     bytes: Vec<u8>,
     total: usize,
@@ -318,17 +434,36 @@ impl Capture {
     fn complete(&self) -> bool {
         self.eof && self.bytes.len() == self.total
     }
+
+    /// The whole stream, if it is complete and can be shown as text.
+    fn text(&self) -> Option<&str> {
+        let bytes = Some(&self.bytes).filter(|bytes| self.complete() && !bytes.contains(&0));
+        bytes.and_then(|bytes| std::str::from_utf8(bytes).ok())
+    }
 }
 
-async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut stream: R, cap: usize) -> Capture {
-    let mut capture = Capture {
-        bytes: Vec::new(),
-        total: 0,
-        eof: false,
-    };
+fn lock(capture: &Mutex<Capture>) -> MutexGuard<'_, Capture> {
+    capture.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(stream: R, cap: usize) -> Capture {
+    let capture = Mutex::default();
+    drain(stream, cap, &capture).await;
+    capture.into_inner().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Read `stream` to its end. What it gave so far is in `capture` even when this
+/// future is dropped first.
+async fn drain<R: tokio::io::AsyncRead + Unpin>(
+    mut stream: R,
+    cap: usize,
+    capture: &Mutex<Capture>,
+) {
     let mut buf = [0u8; 8192];
     loop {
-        match stream.read(&mut buf).await {
+        let read = stream.read(&mut buf).await;
+        let mut capture = lock(capture);
+        match read {
             Ok(0) => {
                 capture.eof = true;
                 break;
@@ -341,7 +476,23 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut stream: R, cap: usize)
             }
         }
     }
-    capture
+}
+
+/// Where to cut a text of more than `SHOWN_BYTES`: the end of its first part
+/// and the start of its last part. Cuts at a line break, unless that would hide
+/// more than half of a part because its lines are long.
+fn head_and_tail(text: &str) -> (usize, usize) {
+    let after_line_break = |at: &usize| text.as_bytes()[at - 1] == b'\n';
+    let boundary = |at: &usize| text.is_char_boundary(*at);
+    let start = text.len() - SHOWN_TAIL_BYTES;
+    let head = (SHOWN_HEAD_BYTES / 2..=SHOWN_HEAD_BYTES)
+        .rev()
+        .find(after_line_break)
+        .or_else(|| (0..=SHOWN_HEAD_BYTES).rev().find(boundary));
+    let tail = (start..=start + SHOWN_TAIL_BYTES / 2)
+        .find(after_line_break)
+        .or_else(|| (start..=text.len()).find(boundary));
+    (head.unwrap_or(0), tail.unwrap_or(text.len()))
 }
 
 #[async_trait]
@@ -658,48 +809,68 @@ impl BashTool {
         } else {
             MAX_CAPTURE_BYTES
         };
-        let work = async {
+        let (stdout, stderr) = (Mutex::default(), Mutex::default());
+        let mut output = pin!(maybe_done(async {
+            tokio::join!(
+                drain(stdout_pipe, capture_cap, &stdout),
+                drain(stderr_pipe, capture_cap, &stderr)
+            );
+        }));
+        let finished = timeout(Duration::from_millis(timeout_ms), async {
             // Drain both pipes before reaping the group leader. A descendant
             // can inherit a pipe and then escape the process group; retaining
             // the unreaped leader prevents its PID/PGID from being reused while
             // the guard remains armed and the inherited pipe stays open.
-            let (stdout_res, stderr_res) = tokio::join!(
-                read_capped(stdout_pipe, capture_cap),
-                read_capped(stderr_pipe, capture_cap)
-            );
-            let status = child.wait().await;
-            (stdout_res, stderr_res, status)
-        };
-        let (stdout, stderr, status) = match timeout(Duration::from_millis(timeout_ms), work).await
-        {
-            Ok(r) => r,
-            // On elapse the process-group guard kills descendants and
+            output.as_mut().await;
+            child.wait().await
+        })
+        .await;
+        if finished.is_err() {
+            process_group.stop(launch, output.as_mut()).await;
+            // Where there are no process groups, this is all there is to kill.
+            let _ = child.start_kill();
+            let reaped = timeout(KILL_LIMIT, async {
+                output.as_mut().await;
+                child.wait().await
+            })
+            .await;
+            // Otherwise the process-group guard kills the group once more and
             // kill_on_drop also targets the direct child.
-            Err(_) => return Err(format!("command timed out after {reported_timeout_ms}ms")),
-        };
-        let status = match status {
-            Ok(status) => {
+            if let Ok(Ok(_)) = reaped {
+                process_group.disarm();
+            }
+        }
+        let [stdout, stderr] = [&stdout, &stderr].map(|c| std::mem::take(&mut *lock(c)));
+        let status = match finished {
+            Ok(Ok(status)) => {
                 // child.wait() succeeded, so this PID/PGID can eventually be
                 // reused; never let the guard signal it after this point.
                 process_group.disarm();
                 status
             }
-            Err(error) => return Err(format!("wait: {error}")),
+            Ok(Err(error)) => return Err(format!("wait: {error}")),
+            Err(_) => {
+                let mut error = format!("command timed out after {reported_timeout_ms}ms");
+                if stdout.total > 0 || stderr.total > 0 {
+                    error.push('\n');
+                    let result = self.render(stdout, stderr, None);
+                    error.extend(result.content.iter().filter_map(|part| part.as_text()));
+                }
+                return Err(error);
+            }
         };
+        Ok(self.render(stdout, stderr, Some(status.code().unwrap_or(-1))))
+    }
 
-        let code = status.code().unwrap_or(-1);
+    /// The result of a command that ended with the exit code `exit`, or that
+    /// timed out (`None`). Bounded, because nothing shortens an error later.
+    fn render(&self, stdout: Capture, stderr: Capture, exit: Option<i32>) -> AgentToolResult {
+        let trailer = exit.map_or(String::new(), |code| format!("\n[exit {code}]"));
         // Preserve the ordinary text envelope for small complete UTF-8
         // captures, so eligible argv output can still be minimized.
-        let intact = [&stdout, &stderr].iter().all(|capture| {
-            capture.complete()
-                && !capture.bytes.contains(&0)
-                && std::str::from_utf8(&capture.bytes).is_ok()
-        });
         let small = stdout.total.saturating_add(stderr.total).saturating_add(64)
             <= crate::capability::SPILL_THRESHOLD_BYTES;
-        if intact && small {
-            let stdout = std::str::from_utf8(&stdout.bytes).unwrap();
-            let stderr = std::str::from_utf8(&stderr.bytes).unwrap();
+        if let (true, Some(stdout), Some(stderr)) = (small, stdout.text(), stderr.text()) {
             let mut combined = stdout.to_owned();
             if !stderr.is_empty() {
                 if !combined.is_empty() && !combined.ends_with('\n') {
@@ -708,8 +879,8 @@ impl BashTool {
                 combined.push_str("[stderr]\n");
                 combined.push_str(stderr);
             }
-            combined.push_str(&format!("\n[exit {code}]"));
-            return Ok(AgentToolResult::text(combined));
+            combined.push_str(&trailer);
+            return AgentToolResult::text(combined);
         }
 
         let mut combined = String::new();
@@ -721,7 +892,7 @@ impl BashTool {
         let captures = [("stdout", stdout), ("stderr", stderr)];
         let mut records = Vec::new();
         for (name, capture) in captures {
-            let end = capture.bytes.len().min(10_000);
+            let end = capture.bytes.len().min(SHOWN_BYTES);
             let prefix = &capture.bytes[..end];
             let prefix = &prefix[..prefix
                 .iter()
@@ -733,10 +904,27 @@ impl BashTool {
             };
             let complete = capture.complete();
             capture_failed |= !complete;
+            let ends = capture
+                .text()
+                .filter(|text| exit != Some(0) && text.len() > SHOWN_BYTES)
+                .map(head_and_tail);
+            let shown = ends.map_or(shown, |(head, _)| head);
+            let tail = ends.map(|(_, tail)| tail);
             combined.push_str(&format!(
-                "[{name}]\n{}\n",
-                std::str::from_utf8(&prefix[..shown]).unwrap()
+                "[{name}]\n{}",
+                std::str::from_utf8(&capture.bytes[..shown]).unwrap()
             ));
+            if let Some(tail) = tail {
+                if !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(&format!(
+                    "[... {} bytes not shown ...]\n{}",
+                    tail - shown,
+                    std::str::from_utf8(&capture.bytes[tail..]).unwrap()
+                ));
+            }
+            combined.push('\n');
             let id = if complete {
                 store.as_mut().and_then(|store| {
                     store.put_capture(
@@ -754,12 +942,13 @@ impl BashTool {
             records.push((
                 name,
                 shown,
+                tail.map(|tail| (tail, capture.total)),
                 capture.eof.then_some(capture.total),
                 complete,
                 id,
             ));
         }
-        for (name, shown, total, complete, id) in records {
+        for (name, shown, tail, total, complete, id) in records {
             // The second insertion may have evicted the first under quota.
             let id = id.filter(|id| store.as_ref().is_some_and(|store| store.get(id).is_some()));
             let next = id
@@ -775,7 +964,8 @@ impl BashTool {
                 None => format!("full stream unavailable ({reason})"),
             };
             combined.push_str(&format!(
-                "\n[{name}: bytes 0..{shown} of {}; {recovery}{}]",
+                "\n[{name}: bytes 0..{shown}{} of {}; {recovery}{}]",
+                tail.map_or(String::new(), |(start, end)| format!(" and {start}..{end}")),
                 total.map_or("unknown".into(), |n| n.to_string()),
                 next.map_or(String::new(), |n| format!("; next byte_offset {n}"))
             ));
@@ -784,6 +974,7 @@ impl BashTool {
                 json!({
                     "unit": "bytes",
                     "shown": {"start": 0, "end": shown},
+                    "shown_tail": tail.map(|(start, end)| json!({"start": start, "end": end})),
                     "total_bytes": total,
                     "capture_complete": complete,
                     "capture_failure": if complete { None } else if total.is_some() {
@@ -799,16 +990,16 @@ impl BashTool {
                 }),
             );
         }
-        combined.push_str(&format!("\n[exit {code}]"));
+        combined.push_str(&trailer);
         let mut result = AgentToolResult::text(combined);
-        result.details = json!({"streams": streams, "exit_code": code});
-        Ok(result.with_output_meta(OutputMeta {
+        result.details = json!({"streams": streams, "exit_code": exit});
+        result.with_output_meta(OutputMeta {
             complete: false,
             truncation: None,
             capture_failure: capture_failed.then(|| crate::output_meta::CaptureFailure {
                 reason: "bash_stream_incomplete".into(),
             }),
-        }))
+        })
     }
 }
 
@@ -839,6 +1030,43 @@ mod tests {
         assert_eq!(failed.total, 3);
         assert!(!failed.eof);
         assert!(!failed.complete());
+    }
+
+    #[test]
+    fn a_long_text_is_cut_at_line_breaks_or_characters() {
+        let lines = "123456789\n".repeat(2_000);
+        assert_eq!(head_and_tail(&lines), (3_000, 13_000));
+        let shifted = format!("abc{lines}de");
+        assert_eq!(head_and_tail(&shifted), (2_993, 13_013));
+
+        // The only line breaks would leave next to nothing of each part.
+        let one_line = format!("a\n{}\n", "€".repeat(5_000));
+        let (head, tail) = head_and_tail(&one_line);
+        assert_eq!((head, tail), (2_999, 8_003));
+        assert!(one_line.is_char_boundary(head) && one_line.is_char_boundary(tail));
+
+        let (head, tail) = head_and_tail(&"x".repeat(SHOWN_BYTES + 1));
+        assert_eq!((head, tail), (3_000, 3_001));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_stops_from_its_shell_down_without_its_filters() {
+        let list = "    1     0     1 /sbin/launchd
+  105   104   100 sleep
+  104   100   100 /opt/My Tools/bin/build tool
+  100    50   100 -bash
+  103     1   100 server
+  102   100   100 /usr/bin/tail
+  106   102   100 helper
+  107   106   100 grep
+   99   100    99 other
+";
+        assert_eq!(stop_order(list, 100), Some(vec![100, 103, 104, 105, 106]));
+        assert_eq!(stop_order(" 7 1 7 tail\n", 7), Some(vec![]));
+        for unusable in ["", "error\n", "1 0 1 init\n100 1\n"] {
+            assert_eq!(stop_order(unusable, 100), None);
+        }
     }
 
     #[test]

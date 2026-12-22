@@ -666,6 +666,101 @@ async fn bash_timeout_kills_the_child_no_orphan() {
     );
 }
 
+/// Run a command that does not end by itself until it times out, with longer
+/// limits until `ready` accepts the error: login files can take seconds on a
+/// hosted runner, and under load the stop falls back to a plain signal. Every
+/// error must start with the timeout sentence; `ready` gets the rest.
+#[cfg(unix)]
+async fn time_out(dir: &std::path::Path, command: &str, ready: impl Fn(&str) -> bool) -> String {
+    let mut rest = String::new();
+    for limit in [300_u64, 1_000, 4_000, 15_000] {
+        let start = std::time::Instant::now();
+        let error = bash::BashTool::for_cwd(dir.to_path_buf())
+            .execute("1", json!({ "command": command, "timeout_ms": limit }))
+            .await
+            .expect_err("the command must time out");
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(limit + 10_000),
+            "timeout must return promptly"
+        );
+        rest = error
+            .strip_prefix(&format!("command timed out after {limit}ms"))
+            .unwrap_or_else(|| panic!("unexpected error: {error}"))
+            .to_owned();
+        if ready(&rest) {
+            return rest;
+        }
+    }
+    panic!("`{command}` never got that far; the last error ended with {rest:?}");
+}
+
+/// What a command printed before its limit is in the error.
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_timeout_returns_the_output_so_far() {
+    let command = "echo one; echo two; echo oops >&2; sleep 60";
+    time_out(&scratch_dir(), command, |rest| {
+        rest == "\none\ntwo\n[stderr]\noops\n"
+    })
+    .await;
+}
+
+/// `cmd | tail` prints only at the end, so the filter must outlive the command.
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_timeout_lets_a_pipe_filter_print() {
+    let command = "i=0; while :; do i=$((i+1)); echo \"line $i\"; sleep 0.05; done | tail -n 3";
+    let rest = time_out(&scratch_dir(), command, |rest| rest.lines().count() == 4).await;
+    let numbers: Vec<u32> = rest
+        .lines()
+        .skip(1)
+        .map(|line| line.strip_prefix("line ").expect(line).parse().unwrap())
+        .collect();
+    assert_eq!(numbers, [numbers[0], numbers[0] + 1, numbers[0] + 2]);
+}
+
+/// Stopping a command must not make its shell go on with the next one.
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_timeout_does_not_run_the_rest_of_the_command() {
+    let dir = scratch_dir();
+    let started = dir.join("started");
+    let command = "(: > started; sleep 60; echo x; : > next); echo x; : > next";
+    let rest = time_out(&dir, command, |_| started.exists()).await;
+    assert_eq!(rest, "");
+    assert!(!dir.join("next").exists());
+}
+
+/// Processes that ignore the polite signal are killed, also when they do not
+/// hold the command's output open.
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_timeout_kills_processes_that_ignore_sigterm() {
+    for command in [
+        "trap '' HUP TERM; sleep 60 & echo $! > child; echo $$ > parent; wait",
+        "(trap '' HUP TERM; exec sleep 60) > /dev/null 2>&1 & echo $! > child; echo $$ > parent; wait",
+        "tail -f /dev/null > /dev/null 2>&1 & echo $! > child; echo $$ > parent; wait",
+    ] {
+        let dir = scratch_dir();
+        let parent_file = dir.join("parent");
+        time_out(&dir, command, |_| parent_file.exists()).await;
+        let parent = wait_for_pid(&parent_file).await;
+        let child = wait_for_pid(&dir.join("child")).await;
+        let mut cleanup = PidCleanup {
+            process_group: parent,
+            pids: vec![parent, child],
+            armed: true,
+        };
+        for pid in [parent, child] {
+            assert!(
+                wait_until_not_running(pid).await,
+                "{pid} survived the timeout of `{command}`"
+            );
+        }
+        cleanup.disarm();
+    }
+}
+
 /// Dropping the BashTool future is the runtime's Halt boundary. The direct
 /// command process must die promptly rather than outliving its cancelled turn.
 #[cfg(unix)]

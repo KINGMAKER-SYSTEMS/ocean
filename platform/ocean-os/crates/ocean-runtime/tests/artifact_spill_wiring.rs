@@ -947,6 +947,99 @@ async fn bash_preview_split_and_quota_failure_are_explicit() {
     assert!(!body(&result).contains('\u{fffd}'));
 }
 
+/// 1,250 lines of 32 bytes.
+const LONG_OUTPUT: &str = "printf 'line %026d\\n' $(seq 1 1250)";
+
+fn long_output(lines: std::ops::RangeInclusive<usize>) -> String {
+    lines.map(|line| format!("line {line:026}\n")).collect()
+}
+
+/// The end of a failed command usually says why it failed.
+#[tokio::test]
+async fn bash_shows_both_ends_of_a_long_failed_output() {
+    let state = tempfile::tempdir().unwrap();
+    let registry = durable_registry(state.path(), "");
+    let ctx = spill_ctx("bash-failed");
+    let bash = tool_named(&registry, &ctx, "bash").await;
+    let read = tool_named(&registry, &ctx, "read").await;
+    let run =
+        |after: &str| bash.execute("c", json!({"command": format!("{LONG_OUTPUT}; {after}")}));
+
+    let failed = run("exit 1").await.unwrap();
+    let stdout = &failed.details["streams"]["stdout"];
+    let id = stdout["recovery"]["id"].as_str().unwrap();
+    let stderr_id = failed.details["streams"]["stderr"]["recovery"]["id"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        body(&failed),
+        format!(
+            "[stdout]\n{}[... 30048 bytes not shown ...]\n{}\n[stderr]\n\n\n\
+             [stdout: bytes 0..2976 and 33024..40000 of 40000; read artifact://{id}; \
+             next byte_offset 2976]\n\
+             [stderr: bytes 0..0 of 0; read artifact://{stderr_id}]\n[exit 1]",
+            long_output(1..=93),
+            long_output(1033..=1250),
+        )
+    );
+    assert_eq!(stdout["shown"], json!({"start": 0, "end": 2976}));
+    assert_eq!(stdout["shown_tail"], json!({"start": 33024, "end": 40000}));
+    assert_eq!(stdout["next_offset"], 2976);
+    assert_eq!(failed.details["exit_code"], 1);
+    let exact = long_output(1..=1250).into_bytes();
+    assert_eq!(read_bytes(&read, &format!("artifact://{id}")).await, exact);
+
+    // A command that worked shows its beginning, as before.
+    let worked = run("exit 0").await.unwrap();
+    let text = body(&worked);
+    let head = &std::str::from_utf8(&exact).unwrap()[..10_000];
+    assert!(text.starts_with(&format!("[stdout]\n{head}\n[stderr]\n")));
+    assert!(text.contains("[stdout: bytes 0..10000 of 40000; read artifact://"));
+    assert!(worked.details["streams"]["stdout"]["shown_tail"].is_null());
+
+    // So does the beginning of a stream that is not text.
+    let binary = run("printf '\\0'; exit 1").await.unwrap();
+    assert!(body(&binary).contains("[stdout: bytes 0..10000 of 40001; "));
+}
+
+/// An error result is not spilled by the wrapper, so it must be short already.
+#[tokio::test]
+async fn bash_shows_both_ends_of_a_long_timed_out_output() {
+    let state = tempfile::tempdir().unwrap();
+    let registry = durable_registry(state.path(), "");
+    let ctx = spill_ctx("bash-timeout");
+    let bash = tool_named(&registry, &ctx, "bash").await;
+    let read = tool_named(&registry, &ctx, "read").await;
+    // Login files can take seconds on a hosted runner.
+    for limit in [500, 2_000, 8_000, 20_000] {
+        let error = bash
+            .execute(
+                "c",
+                json!({"command": format!("{LONG_OUTPUT}; sleep 60"), "timeout_ms": limit}),
+            )
+            .await
+            .unwrap_err();
+        let record = "[stdout: bytes 0..2976 and 33024..40000 of 40000; read artifact://";
+        let Some((shown, rest)) = error.split_once(record) else {
+            continue;
+        };
+        assert!(shown.starts_with(&format!(
+            "command timed out after {limit}ms\n[stdout]\n{}[... ",
+            long_output(1..=93)
+        )));
+        assert!(shown.contains(&long_output(1033..=1250)));
+        assert!(!error.contains("[exit "), "{rest}");
+        assert!(error.len() < SPILL_THRESHOLD_BYTES);
+        let id = rest.split(';').next().unwrap();
+        assert_eq!(
+            read_bytes(&read, &format!("artifact://{id}")).await,
+            long_output(1..=1250).into_bytes()
+        );
+        return;
+    }
+    panic!("the command never printed its output in time");
+}
+
 #[tokio::test]
 async fn filesystem_record_windows_recover_exact_order_after_restart() {
     let dir = tempfile::tempdir().unwrap();

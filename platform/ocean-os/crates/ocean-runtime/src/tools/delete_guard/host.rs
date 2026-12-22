@@ -312,9 +312,13 @@ impl DeleteGuard {
         let output = BashTool::for_cwd(folder.to_path_buf())
             .run_captured(command, None, limit, limit)
             .await
-            .map_err(|error| Failure {
-                reason: format!("its self-test did not finish ({error})"),
-                rebuild: false,
+            .map_err(|error| {
+                // The lines after the first are its output, which has paths.
+                let error = error.lines().next().unwrap_or_default();
+                Failure {
+                    reason: format!("its self-test did not finish ({error})"),
+                    rebuild: false,
+                }
             })?;
         let output = text_of(&output);
         if !output.contains("self-test:1100") {
