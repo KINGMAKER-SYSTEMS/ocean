@@ -28,8 +28,10 @@
 
 use std::env;
 use std::net::SocketAddr;
+use std::path::Path;
 
 use ocean_longhouse::LonghouseMode;
+use ocean_runtime::tools::delete_guard::{self, GuardConfig, GuardState};
 
 /// The daemon's default listen address, used when `OCEAN_BIND` is unset,
 /// empty, or whitespace-only. Single source of truth for validation and
@@ -469,6 +471,26 @@ fn warn_partial_features() {
              loop is not compiled in, so these keys are inert. Lifecycle + demo \
              call paths still work. Rebuild with --features livekit-tap to activate."
         );
+    }
+}
+
+/// Protect the bash tool of every session in this process. The guard logs when
+/// it becomes active or broken; this logs what the operator chose or got wrong.
+pub fn install_delete_guard(config_dir: &Path, revision: &str) {
+    let section = ocean_agent::DeleteGuardSection::load(config_dir);
+    // Without its own path or a state folder the guard reports `broken`.
+    let program = env::current_exe().unwrap_or_default();
+    let state = crate::device_actions::state_dir().unwrap_or_default();
+    let mut config = GuardConfig::from_env(program, revision, state, config_dir.to_path_buf());
+    config.protect = section.protect;
+    config.keep_children = section.keep_children;
+    config.problems = section.problems;
+    let status = delete_guard::install(config).status();
+    if status.state == GuardState::Off {
+        tracing::warn!("delete guard is off; shell commands can delete protected folders");
+    }
+    if let Some(reason) = status.reason {
+        tracing::warn!(state = ?status.state, %reason, "delete guard");
     }
 }
 

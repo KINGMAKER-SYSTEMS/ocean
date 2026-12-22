@@ -95,6 +95,68 @@ impl VadCore {
     }
 }
 
+/// How much louder than the normal threshold a sound must be to count as the
+/// person while Ocean is talking. Speaker sound that echo cancellation misses
+/// usually stays below this. A first value, not a measured one.
+const PLAYBACK_THRESHOLD_FACTOR: f32 = 3.0;
+/// How many such frames in a row it takes, about 130 ms at 60 frames a second:
+/// longer than a click or a loud syllable of Ocean's own voice.
+const BARGE_IN_FRAMES: u32 = 8;
+/// How long the higher bar stays after playback ends, about 300 ms: the echo.
+const PLAYBACK_TAIL_FRAMES: u32 = 18;
+
+/// What to do with one frame of microphone sound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardVerdict {
+    /// Ocean is quiet: listen as usual.
+    Open,
+    /// Ocean is talking and this may be its own voice: do not listen.
+    Hold,
+    /// The person is talking over Ocean: stop playback and listen.
+    BargeIn,
+}
+
+/// Keeps hands-free mode from hearing Ocean's own voice as the person's. Pure,
+/// like [`VadCore`]; it sits in front of it, so speech that is only Ocean's
+/// never starts a recording at all.
+#[derive(Debug, Clone, Default)]
+pub struct SelfSpeechGuard {
+    /// Loud frames in a row while guarding.
+    loud_run: u32,
+    /// Frames of echo still to wait out after playback.
+    tail_left: u32,
+    /// The person already spoke over this playback, so the guard is off until
+    /// it has ended.
+    barged_in: bool,
+}
+
+impl SelfSpeechGuard {
+    /// Judge one frame. `playing` is whether Ocean is talking right now.
+    pub fn frame(&mut self, rms: f32, threshold: f32, playing: bool) -> GuardVerdict {
+        if playing {
+            self.tail_left = PLAYBACK_TAIL_FRAMES;
+        } else if self.barged_in || self.tail_left == 0 {
+            *self = Self::default();
+            return GuardVerdict::Open;
+        } else {
+            self.tail_left -= 1;
+        }
+        if self.barged_in {
+            return GuardVerdict::Open;
+        }
+        if rms >= threshold * PLAYBACK_THRESHOLD_FACTOR {
+            self.loud_run += 1;
+        } else {
+            self.loud_run = 0;
+        }
+        if self.loud_run < BARGE_IN_FRAMES {
+            return GuardVerdict::Hold;
+        }
+        self.barged_in = true;
+        GuardVerdict::BargeIn
+    }
+}
+
 /// Root-mean-square energy of a frame of normalized audio samples.
 ///
 /// The `AnalyserNode` hands us time-domain samples (roughly -1.0..=1.0). RMS is
@@ -159,6 +221,75 @@ mod tests {
             assert_eq!(vad.push(0.0), VadEvent::None);
         }
         assert!(!vad.in_speech());
+    }
+
+    const NORMAL: f32 = 0.02;
+    const BLEED: f32 = NORMAL * 2.0;
+    const LOUD: f32 = NORMAL * 4.0;
+
+    /// Run frames through the guard and the detector the way the listener does.
+    fn hear(
+        guard: &mut SelfSpeechGuard,
+        vad: &mut VadCore,
+        frames: impl IntoIterator<Item = (f32, bool)>,
+    ) -> (Vec<GuardVerdict>, Vec<VadEvent>) {
+        let (mut verdicts, mut events) = (Vec::new(), Vec::new());
+        for (rms, playing) in frames {
+            let verdict = guard.frame(rms, NORMAL, playing);
+            let held = verdict == GuardVerdict::Hold;
+            events.push(vad.push(if held { 0.0 } else { rms }));
+            verdicts.push(verdict);
+        }
+        events.retain(|event| *event != VadEvent::None);
+        (verdicts, events)
+    }
+
+    #[test]
+    fn oceans_own_voice_is_never_recorded() {
+        let (mut guard, mut vad) = (SelfSpeechGuard::default(), VadCore::new(NORMAL, 3));
+        // The whole reply, then its echo dying away.
+        let reply = [(BLEED, true)].repeat(200);
+        let echo = [(BLEED, false)].repeat(PLAYBACK_TAIL_FRAMES as usize);
+        let (verdicts, events) = hear(&mut guard, &mut vad, [reply, echo].concat());
+        assert!(verdicts.iter().all(|v| *v == GuardVerdict::Hold));
+        assert_eq!(events, []);
+        // After that, listening is back to normal.
+        let (verdicts, events) = hear(&mut guard, &mut vad, [(BLEED, false)]);
+        assert_eq!(verdicts, [GuardVerdict::Open]);
+        assert_eq!(events, [VadEvent::SpeechStart]);
+    }
+
+    #[test]
+    fn talking_over_ocean_interrupts_it_once() {
+        let (mut guard, mut vad) = (SelfSpeechGuard::default(), VadCore::new(NORMAL, 3));
+        // One quiet frame starts the count again.
+        let short = [(LOUD, true)].repeat(BARGE_IN_FRAMES as usize - 1);
+        let frames = [short.clone(), vec![(BLEED, true)], short].concat();
+        let (verdicts, events) = hear(&mut guard, &mut vad, frames);
+        assert!(!verdicts.contains(&GuardVerdict::BargeIn));
+        assert_eq!(events, []);
+        // The next loud frame is enough. The person's words are then followed
+        // at the normal bar, also while playback is still winding down.
+        let words = [(LOUD, true), (BLEED, true), (BLEED, false), (BLEED, false)];
+        let (verdicts, events) = hear(&mut guard, &mut vad, words);
+        use GuardVerdict::{BargeIn, Open};
+        assert_eq!(verdicts, [BargeIn, Open, Open, Open]);
+        assert_eq!(events, [VadEvent::SpeechStart]);
+        assert!(vad.in_speech());
+        // The next reply is guarded again.
+        assert_eq!(guard.frame(BLEED, NORMAL, true), GuardVerdict::Hold);
+    }
+
+    #[test]
+    fn with_nothing_playing_the_guard_changes_nothing() {
+        let sounds = [0.0, 0.05, 0.02, 0.0, 0.0, 0.0, 0.3, 0.0];
+        let (mut guarded, mut plain) = (VadCore::new(NORMAL, 3), VadCore::new(NORMAL, 3));
+        let mut guard = SelfSpeechGuard::default();
+        let (verdicts, events) = hear(&mut guard, &mut guarded, sounds.map(|rms| (rms, false)));
+        assert!(verdicts.iter().all(|v| *v == GuardVerdict::Open));
+        let mut expected: Vec<_> = sounds.iter().map(|rms| plain.push(*rms)).collect();
+        expected.retain(|event| *event != VadEvent::None);
+        assert_eq!(events, expected);
     }
 
     #[test]

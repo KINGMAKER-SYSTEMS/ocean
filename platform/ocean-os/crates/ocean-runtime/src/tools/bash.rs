@@ -1,5 +1,7 @@
+use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -9,6 +11,7 @@ use tokio::time::{timeout, Duration};
 
 use crate::artifacts::{SharedArtifacts, MAX_DURABLE_ENTRY_BYTES};
 use crate::output_meta::OutputMeta;
+use crate::tools::delete_guard::{self, DeleteGuard, Launch};
 use crate::types::{AgentTool, AgentToolResult};
 
 /// Retention bound for unbound commands and the separately capped login-PATH
@@ -23,6 +26,10 @@ pub struct BashTool {
     /// carries the (default-off) command-output-minimization gate.
     argv_mode: bool,
     artifacts: Option<SharedArtifacts>,
+    /// Named in the delete guard's record.
+    session: Option<String>,
+    /// Used instead of the guard installed for the whole process.
+    guard: Option<Arc<DeleteGuard>>,
 }
 
 /// Description offered when argv mode is enabled.
@@ -252,20 +259,38 @@ impl BashTool {
             cwd: None,
             argv_mode: false,
             artifacts: None,
+            session: None,
+            guard: None,
         }
     }
 
     pub fn for_cwd(cwd: PathBuf) -> Self {
         Self {
             cwd: Some(cwd),
-            argv_mode: false,
-            artifacts: None,
+            ..Self::new()
         }
     }
 
     pub(crate) fn with_artifacts(mut self, artifacts: SharedArtifacts) -> Self {
         self.artifacts = Some(artifacts);
         self
+    }
+
+    #[must_use]
+    pub fn with_session(mut self, session: String) -> Self {
+        self.session = Some(session);
+        self
+    }
+
+    /// Use this delete guard rather than the installed one.
+    #[must_use]
+    pub fn with_guard(mut self, guard: Arc<DeleteGuard>) -> Self {
+        self.guard = Some(guard);
+        self
+    }
+
+    fn guard(&self) -> Option<Arc<DeleteGuard>> {
+        self.guard.clone().or_else(delete_guard::installed)
     }
 
     /// Enable the additive, explicitly tokenized `argv` mode (minimizer M2).
@@ -322,12 +347,14 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut stream: R, cap: usize)
 #[async_trait]
 impl AgentTool for BashTool {
     fn execute_timeout(&self, args: &Value) -> std::time::Duration {
+        // The first call can wait for the delete guard's self-test.
+        let guard_wait = if self.guard().is_some() { 35 } else { 0 };
         Duration::from_millis(
             args.get("timeout_ms")
                 .and_then(Value::as_u64)
                 .unwrap_or(120_000),
         )
-        .saturating_add(Duration::from_secs(30))
+        .saturating_add(Duration::from_secs(30 + guard_wait))
     }
 
     fn name(&self) -> &str {
@@ -356,14 +383,32 @@ impl AgentTool for BashTool {
             "required": ["command"]
         })
     }
-    async fn execute(&self, _id: &str, args: Value) -> Result<AgentToolResult, String> {
+    async fn execute(&self, id: &str, args: Value) -> Result<AgentToolResult, String> {
+        let launch = match self.guard() {
+            Some(guard) => {
+                guard
+                    .begin(self.cwd.as_deref(), self.session.as_deref(), id)
+                    .await?
+            }
+            None => None,
+        };
+        let result = self.run(launch.as_ref(), &args).await;
+        match launch {
+            Some(launch) => launch.finish(result),
+            None => result,
+        }
+    }
+}
+
+impl BashTool {
+    async fn run(&self, launch: Option<&Launch>, args: &Value) -> Result<AgentToolResult, String> {
         let timeout_ms = args
             .get("timeout_ms")
             .and_then(|v| v.as_u64())
             .unwrap_or(120_000);
         let (command, execution_timeout_ms) = if self.argv_mode {
-            match parse_argv_mode_args(&args)? {
-                Invocation::Command(cmd) => (shell_command(cmd), timeout_ms),
+            match parse_argv_mode_args(args)? {
+                Invocation::Command(cmd) => (guarded(shell_command(cmd), launch), timeout_ms),
                 Invocation::Argv(tokens) => {
                     // Direct execution: no shell, alias, function, expansion,
                     // redirection, pipeline, or re-tokenization.
@@ -371,6 +416,7 @@ impl AgentTool for BashTool {
                     let program = resolve_login_path(
                         tokens[0],
                         self.cwd.as_deref(),
+                        launch,
                         Duration::from_millis(timeout_ms),
                     )
                     .await
@@ -383,12 +429,15 @@ impl AgentTool for BashTool {
                     if remaining_ms == 0 {
                         return Err(format!("command timed out after {timeout_ms}ms"));
                     }
-                    let mut command = Command::new(program);
+                    let mut command = guarded(Command::new(program), launch);
                     command.args(&tokens[1..]);
                     // The executable was selected from the login shell's
                     // post-profile PATH. Preserve that environment for
                     // shebangs such as `#!/usr/bin/env node` as well.
-                    command.env("PATH", path);
+                    command.env(
+                        "PATH",
+                        launch.map_or(path.clone(), |l| l.search_path(&path)),
+                    );
                     (command, remaining_ms)
                 }
             }
@@ -397,16 +446,25 @@ impl AgentTool for BashTool {
                 .get("command")
                 .and_then(|v| v.as_str())
                 .ok_or("missing 'command'")?;
-            (shell_command(cmd), timeout_ms)
+            (guarded(shell_command(cmd), launch), timeout_ms)
         };
         self.run_captured(command, execution_timeout_ms, timeout_ms)
             .await
     }
 }
 
-fn shell_command(cmd: &str) -> Command {
+pub(super) fn shell_command(cmd: impl AsRef<OsStr>) -> Command {
     let mut command = Command::new("bash");
     command.arg("-lc").arg(cmd);
+    command
+}
+
+/// Give `command` the delete guard's environment. Every process that a tool
+/// call starts must go through here.
+fn guarded(mut command: Command, launch: Option<&Launch>) -> Command {
+    if let Some(launch) = launch {
+        launch.apply(&mut command);
+    }
     command
 }
 
@@ -416,16 +474,17 @@ fn shell_command(cmd: &str) -> Command {
 async fn resolve_login_path(
     program: &str,
     cwd: Option<&std::path::Path>,
+    launch: Option<&Launch>,
     timeout: Duration,
 ) -> Result<Option<(PathBuf, String)>, ()> {
     let started = tokio::time::Instant::now();
     let Some(builtin_probe) =
-        resolve_login_path_probe(program, cwd, false, started, timeout).await?
+        resolve_login_path_probe(program, cwd, launch, false, started, timeout).await?
     else {
         return Ok(None);
     };
     let Some(command_probe) =
-        resolve_login_path_probe(program, cwd, true, started, timeout).await?
+        resolve_login_path_probe(program, cwd, launch, true, started, timeout).await?
     else {
         return Ok(None);
     };
@@ -435,6 +494,7 @@ async fn resolve_login_path(
 async fn resolve_login_path_probe(
     program: &str,
     cwd: Option<&std::path::Path>,
+    launch: Option<&Launch>,
     command_dispatch: bool,
     started: tokio::time::Instant,
     timeout: Duration,
@@ -444,10 +504,10 @@ async fn resolve_login_path_probe(
     } else {
         "\\builtin"
     };
-    let mut command = Command::new("bash");
-    command.arg("-lc").arg(format!(
+    let script = format!(
         "login_cwd=$({dispatch} pwd -P) || exit 1; resolved=$({dispatch} type -P -- {program}) || exit 1; case \"$resolved\" in /*) absolute=\"$resolved\" ;; *) absolute=\"$login_cwd/$resolved\" ;; esac; {dispatch} printf '\\000%s\\000%s\\000%s\\000' \"$absolute\" \"$PATH\" \"$login_cwd\""
-    ));
+    );
+    let mut command = guarded(shell_command(script), launch);
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
@@ -562,7 +622,7 @@ impl BashTool {
     /// Shared capture path for both modes: cwd, closed stdin, piped streams,
     /// timeout, Unix process group, `kill_on_drop`, exact byte capture, and
     /// bounded stream previews.
-    async fn run_captured(
+    pub(super) async fn run_captured(
         &self,
         mut command: Command,
         timeout_ms: u64,
