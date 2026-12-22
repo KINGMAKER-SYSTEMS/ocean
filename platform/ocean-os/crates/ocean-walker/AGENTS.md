@@ -40,7 +40,8 @@ candidate delivery, and bounded TTL scan-cache library.
 - Keep Rust 2021, Rust 1.88 compatibility, and warnings denied.
 - Keep the crate standalone and outside `default-members`; `ocean-search` may
   depend on this crate, but no live runtime, grep, glob, agent, daemon, or TUI
-  dependency/wiring belongs in M1.
+  dependency/wiring belongs in M1. `ocean-runtime` reaches it only through its
+  `ocean-search` dev-dependency, for `tests/search_parity.rs`.
 - Preserve pinned Oh My Pi attribution in `LICENSE` and `NOTICE`.
 
 ## Work Guidance

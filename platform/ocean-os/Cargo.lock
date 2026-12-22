@@ -3822,6 +3822,7 @@ dependencies = [
  "ocean-hashline",
  "ocean-minimizer",
  "ocean-protocol",
+ "ocean-search",
  "proptest",
  "regex",
  "reqwest 0.12.28",
