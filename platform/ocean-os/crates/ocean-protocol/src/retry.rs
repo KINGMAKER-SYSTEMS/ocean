@@ -28,6 +28,7 @@ use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{Error, Result};
+use crate::failure::{self, FailureClass};
 
 /// Default maximum number of attempts (initial try + retries). Matches the
 /// historical hard-coded value so unset env => unchanged behavior.
@@ -166,9 +167,9 @@ fn parse_env_millis(key: &str) -> Option<Duration> {
 pub enum RetryReason {
     /// Connect/DNS/TLS/timeout — the endpoint was unreachable ([`Error::Http`]).
     Connection,
-    /// HTTP 429.
+    /// A rate limit, usually HTTP 429.
     RateLimited,
-    /// HTTP 5xx.
+    /// An overloaded or failing upstream, usually HTTP 5xx.
     ServerError,
     /// Anything else classified as retry-worthy by a provider.
     Transient,
@@ -187,14 +188,10 @@ impl RetryReason {
 
     /// Classify the error that caused a retry.
     pub fn classify(error: &Error) -> Self {
-        match error {
-            Error::Http(_) => Self::Connection,
-            Error::ProviderError { status, .. } => match classify_status(*status) {
-                Some(ClassifiedStatus::RateLimited) => Self::RateLimited,
-                Some(ClassifiedStatus::ServerError) => Self::ServerError,
-                None => Self::Transient,
-            },
-            Error::RetryExhausted { source, .. } => Self::classify(source),
+        match error.failure().class {
+            FailureClass::Unreachable => Self::Connection,
+            FailureClass::RateLimited => Self::RateLimited,
+            FailureClass::Overloaded => Self::ServerError,
             _ => Self::Transient,
         }
     }
@@ -296,6 +293,7 @@ where
             Attempt::Fatal(e) => return Err(e),
             Attempt::Retry { error, retry_after } => {
                 let reason = RetryReason::classify(&error);
+                let class = error.failure().class.as_str();
                 let kind = error.failure_kind();
                 let status = error.http_status();
                 last_err = Some(error);
@@ -312,6 +310,7 @@ where
                     ?delay,
                     attempt,
                     reason = reason.as_str(),
+                    class,
                     kind,
                     status,
                     "retrying after transient error"
@@ -351,14 +350,16 @@ pub fn classify_status(status: u16) -> Option<ClassifiedStatus> {
     }
 }
 
-/// [`classify_status`] for a response whose body is known: a spent plan
-/// allowance is final for this account, so it is never retried in place. The
-/// caller can switch to another account for the same provider instead.
+/// [`classify_status`] for a response whose body is known, read from the
+/// failure table: a spent plan allowance or balance and a model outside the
+/// plan are final for this account, so they are never retried in place. The
+/// caller can switch to another account or provider instead.
 pub fn classify_response(status: u16, body: &str) -> Option<ClassifiedStatus> {
-    if status == 429 && crate::error::quota_exhausted_body(body) {
-        return None;
+    match failure::classify(status, body).class {
+        FailureClass::RateLimited => Some(ClassifiedStatus::RateLimited),
+        FailureClass::Overloaded => Some(ClassifiedStatus::ServerError),
+        _ => None,
     }
-    classify_status(status)
 }
 
 /// The response body carried by a provider status error, or empty.

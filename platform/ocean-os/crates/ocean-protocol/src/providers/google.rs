@@ -457,36 +457,8 @@ fn build_body(context: &Context, options: &StreamOptions) -> Value {
     body
 }
 
-fn has_daily_quota_violation(body: &str) -> bool {
-    let Ok(response) = serde_json::from_str::<Value>(body) else {
-        return false;
-    };
-    let error = &response["error"];
-    if error["code"].as_u64() != Some(429) || error["status"].as_str() != Some("RESOURCE_EXHAUSTED")
-    {
-        return false;
-    }
-    error["details"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|detail| detail["@type"] == "type.googleapis.com/google.rpc.QuotaFailure")
-        .filter_map(|detail| detail["violations"].as_array())
-        .flatten()
-        .any(|violation| {
-            matches!(
-                violation["quotaId"].as_str(),
-                Some(
-                    "GenerateRequestsPerDayPerProjectPerModel-FreeTier"
-                        | "GenerateContentInputTokensPerModelPerDay-FreeTier"
-                )
-            )
-        })
-}
-
 fn failed_response<T>(status: u16, body: String, retry_after: Option<Duration>) -> Attempt<T> {
-    let retryable = !(status == 429 && has_daily_quota_violation(&body))
-        && classify_response(status, &body).is_some();
+    let retryable = classify_response(status, &body).is_some();
     let error = Error::ProviderError { status, body };
     if retryable {
         Attempt::Retry { error, retry_after }
@@ -1028,73 +1000,6 @@ mod tests {
                 returned_body == body,
                 "{label}: provider error body changed"
             );
-        }
-    }
-
-    #[test]
-    fn has_daily_quota_violation_matches_daily_free_tier_quota_ids() {
-        let quota_type = "type.googleapis.com/google.rpc.QuotaFailure";
-        let daily_requests = "GenerateRequestsPerDayPerProjectPerModel-FreeTier";
-        let daily_tokens = "GenerateContentInputTokensPerModelPerDay-FreeTier";
-        let per_minute = "GenerateRequestsPerMinutePerProjectPerModel-FreeTier";
-        let quota_body = |code: i64, status: &str, detail_type: &str, quota_id: &str| {
-            json!({
-                "error": {
-                    "code": code,
-                    "status": status,
-                    "details": [{
-                        "@type": detail_type,
-                        "violations": [{"quotaId": quota_id}]
-                    }]
-                }
-            })
-            .to_string()
-        };
-        let cases = [
-            (
-                "daily requests quota",
-                quota_body(429, "RESOURCE_EXHAUSTED", quota_type, daily_requests),
-                true,
-            ),
-            (
-                "daily tokens quota",
-                quota_body(429, "RESOURCE_EXHAUSTED", quota_type, daily_tokens),
-                true,
-            ),
-            (
-                "per-minute quota",
-                quota_body(429, "RESOURCE_EXHAUSTED", quota_type, per_minute),
-                false,
-            ),
-            (
-                "code 503",
-                quota_body(503, "RESOURCE_EXHAUSTED", quota_type, daily_requests),
-                false,
-            ),
-            (
-                "status UNAVAILABLE",
-                quota_body(429, "UNAVAILABLE", quota_type, daily_requests),
-                false,
-            ),
-            (
-                "retry-info detail",
-                quota_body(
-                    429,
-                    "RESOURCE_EXHAUSTED",
-                    "google.rpc.RetryInfo",
-                    daily_requests,
-                ),
-                false,
-            ),
-            (
-                "no details key",
-                json!({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED"}}).to_string(),
-                false,
-            ),
-            ("not json", "not json".to_string(), false),
-        ];
-        for (label, body, expected) in cases {
-            assert_eq!(has_daily_quota_violation(&body), expected, "{label}");
         }
     }
 
