@@ -1472,11 +1472,10 @@ async fn main() -> anyhow::Result<()> {
     //
     // Why a predicate (and not a fixed list): the browser PWA can be served from
     // any loopback port (`trunk serve` → :8080, vite → :5173, the proxy → :8790)
-    // and the Chrome side-panel runs from a per-install `chrome-extension://<id>`
-    // origin we can't enumerate ahead of time. `is_trusted_origin` matches those
-    // classes by shape, so we don't have to hardcode every port. The proxy is a
-    // server-side HTTP caller and never sends a browser `Origin`, so CORS does
-    // not gate it.
+    // so `is_trusted_origin` matches loopback by shape instead of hardcoding
+    // ports. The Chrome side-panel has one fixed extension ID
+    // (`cors::OCEAN_EXTENSION_ID`). The proxy is a server-side HTTP caller and
+    // never sends a browser `Origin`, so CORS does not gate it.
     let extra_origins = env::var("OCEAN_ALLOWED_ORIGINS").unwrap_or_default();
     let extra_origins: Vec<String> = parse_allowed_origins(&extra_origins);
     if !extra_origins.is_empty() {
