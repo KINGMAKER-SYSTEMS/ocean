@@ -793,9 +793,16 @@ pub async fn run_agent_with_history(
                 .iter()
                 .rposition(|message| matches!(message, Message::User { .. })),
         };
+        // A session goal inside the instruction does not count toward the
+        // margin: it has a size limit of its own, and a long one must not cost
+        // the model both the goal and the task. The quarter-window bound keeps
+        // the whole message from crowding out the tool output.
         if let Some(index) = latest_operator_input.filter(|index| !kept.contains(index)) {
             let cost = estimate_tokens_json(&provider_history[index]);
-            if cost <= trim_window as usize / 20 {
+            let goal = ocean_protocol::session_goal::newest(&provider_history[index..=index])
+                .map_or(0, |(_, block)| estimate_tokens_json(&block));
+            let window = trim_window as usize;
+            if cost.saturating_sub(goal) <= window / 20 && cost <= window / 4 {
                 kept = trim_indices_to_context_window(
                     provider_history,
                     &system_prompt,
