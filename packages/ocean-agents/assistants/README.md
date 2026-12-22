@@ -40,7 +40,7 @@ make assistants-check
 
 Commit source and generated output together. The manual check rejects drift,
 missing output, and empty published profiles. From the monorepo root, run
-`make -C packages/ocean-agents assistants-check`. Routine root CI is build-only;
+`make -C packages/ocean-agents assistants-check`. Routine root CI does not run it;
 the nested compose-check workflow and pre-commit config are historical, not active
 gates. See [the composer documentation](tools/README.md).
 

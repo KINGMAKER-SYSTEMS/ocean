@@ -709,6 +709,17 @@ mod tests {
     }
 
     #[test]
+    fn is_http_base_url_requires_http_scheme_and_host() {
+        assert!(is_http_base_url("http://local"));
+        assert!(is_http_base_url("https://api.openai.com/v1"));
+        assert!(is_http_base_url("http://127.0.0.1:8080"));
+        assert!(!is_http_base_url("ftp://host"));
+        assert!(!is_http_base_url("file:///tmp/x"));
+        assert!(!is_http_base_url("not a url"));
+        assert!(!is_http_base_url(""));
+    }
+
+    #[test]
     fn valid_search_name_enforces_length_and_charset() {
         assert!(!valid_search_name(""));
         assert!(valid_search_name("brave"));

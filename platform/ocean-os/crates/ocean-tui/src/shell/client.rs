@@ -21,7 +21,7 @@ use ocean_agent_sdk::{
 use ocean_core::{
     CompactResponse, EventEnvelope, HealthResponse, PermissionDecision, PermissionDecisionRequest,
     PermissionId, PermissionMode, PermissionSettingsRequest, PermissionSettingsResponse,
-    PermissionsResponse, RequestId, SessionSyncResponse,
+    PermissionsResponse, RequestId, SessionGoal, SessionGoalUpdate, SessionSyncResponse,
 };
 use ocean_observatory::{
     observer_token_for_child, observer_token_from_file, EventEnvelope as ObservatoryEventEnvelope,
@@ -29,7 +29,7 @@ use ocean_observatory::{
 };
 use tokio::sync::mpsc;
 
-use super::action::{Action, CompactFailure, HealthSource};
+use super::action::{Action, CompactFailure, ComponentAnswer, HealthSource};
 
 #[derive(Clone, serde::Deserialize)]
 pub(super) struct DaemonHealth {
@@ -1082,24 +1082,17 @@ impl DaemonClient {
         })
     }
 
-    /// Convenience wrapper around [`Self::post_component_event`] for `confirm`
-    /// component responses.
-    pub async fn post_confirm_event(
+    /// Convenience wrapper around [`Self::post_component_event`] for operator
+    /// answers to component cards.
+    pub async fn post_component_answer(
         &self,
         session_id: AgentSessionId,
         component_id: &str,
-        confirmed: bool,
+        answer: &ComponentAnswer,
     ) -> Result<(), String> {
-        self.post_component_event(session_id, component_id, confirm_event_payload(confirmed))
+        self.post_component_event(session_id, component_id, answer.event())
             .await
     }
-}
-
-fn confirm_event_payload(confirmed: bool) -> serde_json::Value {
-    serde_json::json!({
-        "type": "confirm_response",
-        "payload": { "confirmed": confirmed },
-    })
 }
 
 /// Build the JSON payload expected by `POST /v1/component/event`.
@@ -1115,14 +1108,14 @@ pub fn component_event_body(
     })
 }
 
-/// Build the `POST /v1/component/event` JSON payload for a `confirm`
-/// component response.
-pub fn confirm_component_event_body(
+/// Build the `POST /v1/component/event` JSON payload for a component answer.
+#[cfg(test)]
+pub fn component_answer_event_body(
     session_id: AgentSessionId,
     component_id: &str,
-    confirmed: bool,
+    answer: &ComponentAnswer,
 ) -> serde_json::Value {
-    component_event_body(session_id, component_id, confirm_event_payload(confirmed))
+    component_event_body(session_id, component_id, answer.event())
 }
 
 fn extract_component_event_error(body: &str) -> Option<String> {
@@ -1854,6 +1847,49 @@ impl DaemonClient {
             .json::<SessionConfigResponse>()
             .await
             .map_err(|error| error.to_string())
+    }
+
+    /// Read the session goal, or change it, and return it as the daemon now has
+    /// it. A change while a turn runs is refused by the daemon, not retried.
+    pub async fn session_goal(
+        &self,
+        session_id: AgentSessionId,
+        update: Option<&SessionGoalUpdate>,
+    ) -> Result<Option<SessionGoal>, String> {
+        const TOO_OLD: &str = "this daemon does not support /goal yet; update and restart it";
+        let url = format!("{}/v1/agent/sessions/{session_id}/config", self.base);
+        let request = match update {
+            Some(update) => self
+                .http
+                .patch(url)
+                .json(&serde_json::json!({ "goal": update })),
+            None => self.http.get(url),
+        };
+        let response = request
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            .map_err(|_| "could not reach daemon".to_string())?;
+        let accepted = response.status().is_success();
+        let body = response
+            .text()
+            .await
+            .map_err(|_| "could not read the daemon's answer".to_string())?;
+        if !accepted {
+            return Err(match rejection_reason(&body) {
+                Some(reason) if reason == "invalid_request" => TOO_OLD.into(),
+                Some(reason) if reason == SESSION_ACTIVE_OPERATION => {
+                    "the session is busy; try again when the turn ends".into()
+                }
+                Some(reason) => reason,
+                None => "daemon rejected the goal".into(),
+            });
+        }
+        // A daemon without goals answers the read without a `goal` key.
+        let config: serde_json::Value =
+            serde_json::from_str(&body).map_err(|_| "invalid session goal response".to_string())?;
+        let goal = config.get("goal").ok_or(TOO_OLD)?;
+        serde_json::from_value(goal.clone()).map_err(|_| "invalid session goal response".into())
     }
 
     /// Persist a title on the daemon-owned session and return the authoritative
@@ -3595,19 +3631,24 @@ pub(crate) mod tests {
             buf.extend_from_slice(&chunk[..n]);
         }
         let request_line = headers.lines().next().unwrap_or_default().to_string();
-        let body: serde_json::Value =
-            serde_json::from_slice(&buf[header_end..header_end + content_length])
-                .expect("valid JSON request body");
+        let body = match &buf[header_end..header_end + content_length] {
+            [] => serde_json::Value::Null,
+            body => serde_json::from_slice(body).expect("valid JSON request body"),
+        };
         (request_line, body)
     }
 
     #[test]
-    fn confirm_component_event_body_matches_daemon_contract() {
+    fn component_answer_event_body_matches_daemon_contract() {
         let session_id = AgentSessionId(uuid::Uuid::from_u128(0x1730));
         let expected_session = session_id.to_string();
 
         for confirmed in [true, false] {
-            let body = confirm_component_event_body(session_id, "confirm-deploy", confirmed);
+            let body = component_answer_event_body(
+                session_id,
+                "confirm-deploy",
+                &ComponentAnswer::Confirm(confirmed),
+            );
             assert_eq!(
                 body,
                 serde_json::json!({
@@ -3664,7 +3705,11 @@ pub(crate) mod tests {
         assert_eq!(request_line, "POST /v1/component/event HTTP/1.1");
         assert_eq!(
             body,
-            confirm_component_event_body(session_id, "cmp-confirm-1", true)
+            component_answer_event_body(
+                session_id,
+                "cmp-confirm-1",
+                &ComponentAnswer::Confirm(true)
+            )
         );
     }
 
@@ -3698,7 +3743,11 @@ pub(crate) mod tests {
 
         let client = DaemonClient::new(&format!("http://{address}")).expect("client");
         client
-            .post_confirm_event(session_id, "cmp-confirm-2", false)
+            .post_component_answer(
+                session_id,
+                "cmp-confirm-2",
+                &ComponentAnswer::Confirm(false),
+            )
             .await
             .expect("200 OK should succeed");
 
@@ -3706,7 +3755,11 @@ pub(crate) mod tests {
         assert_eq!(request_line, "POST /v1/component/event HTTP/1.1");
         assert_eq!(
             body,
-            confirm_component_event_body(session_id, "cmp-confirm-2", false)
+            component_answer_event_body(
+                session_id,
+                "cmp-confirm-2",
+                &ComponentAnswer::Confirm(false)
+            )
         );
     }
 
@@ -3760,7 +3813,7 @@ pub(crate) mod tests {
 
             let client = DaemonClient::new(&format!("http://{address}")).expect("client");
             let err = client
-                .post_confirm_event(session_id, "cmp-missing", true)
+                .post_component_answer(session_id, "cmp-missing", &ComponentAnswer::Confirm(true))
                 .await
                 .expect_err("non-2xx status must return Err");
             assert!(

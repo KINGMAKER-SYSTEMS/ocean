@@ -329,6 +329,12 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   terminal, or interrupt barrier. A scoped `SessionConfigChanged` updates model
   metadata without transcript sync; generic
   `ocean.session_changed` remains a transcript invalidation.
+- `/goal` (`/goal <text>`, `/goal done`, `/goal clear`, bare to show) reads and
+  writes the daemon's stored goal and keeps no local copy. One request runs at a
+  time; a busy session is reported, not retried, and an answer for a session
+  that is no longer open is dropped. A typed goal goes into the prompt history,
+  so ↑ brings back one the daemon refused. Verify
+  `cargo test --locked -p ocean-tui goal`.
 - The upper right rail is a mutable Work Surface slot, not a Files-owned pane.
   Its typed representations currently include explicit `Files`, session-scoped
   `Usage`, and daemon-wide `Workflow`; domain projections keep their real schemas
@@ -628,8 +634,8 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 - Confirm cards answer through the daemon. Unmodified `Y`/`N` (Shift allowed;
   Ctrl stays on the permission/yank path, Alt is not an answer) marks the
   newest unresolved confirm, inline or pinned, in flight and emits
-  `Action::ComponentConfirm`; App posts `/v1/component/event`. The card settles
-  as Confirmed or Declined only on `ComponentConfirmResult` `Ok` for the same
+  `Action::ComponentAnswer` (`ComponentAnswer::Confirm`); App posts `/v1/component/event`. The card settles
+  as Confirmed or Declined only on `ComponentAnswerResult` `Ok` for the same
   mount (a re-rendered confirm gets a new mount sequence). A duplicate `Y`/`N`
   during the POST is ignored. A failed post or no bound session surfaces
   `confirm: …` and leaves the card answerable. With an idle, empty composer

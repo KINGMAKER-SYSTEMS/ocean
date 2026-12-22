@@ -250,9 +250,9 @@ pub const COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "/goal",
-        desc: "set the session goal (W7)",
+        desc: "show the session goal, or set one (done · clear)",
         group: "agent",
-        soon: true,
+        soon: false,
     },
     SlashCommand {
         name: "/handoff",

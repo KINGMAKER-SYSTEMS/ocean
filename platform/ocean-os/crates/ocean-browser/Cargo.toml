@@ -14,10 +14,11 @@ default = []
 # off (the default) the crate compiles to an inert stub and no chromiumoxide
 # enters the build graph. Enable through a consumer
 # (`ocean-daemon --features legacy-chromium`), never directly in production.
-legacy-chromium = ["dep:chromiumoxide"]
+legacy-chromium = ["dep:chromiumoxide", "dep:libc"]
 
 [dependencies]
 chromiumoxide = { workspace = true, optional = true }
+libc = { version = "0.2", optional = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
 futures = "0.3"
