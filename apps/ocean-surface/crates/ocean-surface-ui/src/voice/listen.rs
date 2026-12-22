@@ -156,8 +156,12 @@ pub async fn start() -> Result<Rc<RefCell<ListenLoop>>, String> {
                     // Real utterance → stop segment, which uploads to STT. The
                     // orb now shows "transcribing…" until the transcript lands
                     // (deliver_transcript publishes the Final state).
-                    super::set_hands_free_status(super::HandsFreeStatus::Transcribing);
-                    segment_recorder_stop(&segment);
+                    // With no recording to send there is nothing to wait for.
+                    super::set_hands_free_status(if segment_recorder_stop(&segment) {
+                        super::HandsFreeStatus::Transcribing
+                    } else {
+                        super::HandsFreeStatus::Idle
+                    });
                 } else {
                     // Too short — discard without an STT round-trip; back to ambient.
                     super::set_hands_free_status(super::HandsFreeStatus::Idle);

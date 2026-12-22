@@ -146,6 +146,13 @@ fn fall_back(text: &str, muted: RwSignal<bool>) {
     }
 }
 
+/// Say a short failure line in the device's own voice. It never calls the cloud
+/// voice, which may be the very thing that just failed, and it obeys `muted` and
+/// the on-device voice setting.
+pub fn say_on_device(line: &str, muted: RwSignal<bool>) {
+    fall_back(line, muted);
+}
+
 /// Must be called from a user-gesture handler (e.g., VoiceOrb pointer-down).
 /// Creates the persistent audio element, mounts it in the document body, and
 /// plays/pauses it so the browser marks it as user-trusted. Without this,
