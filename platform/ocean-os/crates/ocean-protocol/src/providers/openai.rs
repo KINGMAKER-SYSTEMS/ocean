@@ -1080,7 +1080,54 @@ pub const LOCAL_GATE_DIR_ENV: &str = "OCEAN_LOCAL_GATE_DIR";
 /// shared with every other Ocean process on the host. Dropping it frees both.
 struct GatePermit {
     _process: tokio::sync::OwnedSemaphorePermit,
+    /// Server slot, taken after the model slot.
+    _server: Option<std::fs::File>,
     _host: Option<std::fs::File>,
+}
+
+/// Opt-in names for servers reached by more than one URL, as `url=name`
+/// entries separated by commas (same form as [`LOCAL_PARALLEL_ENV`]). URLs
+/// given one name share the host-wide queue for each model. Aliases cannot be
+/// seen from a URL (a relay and a direct port look unrelated), so nothing is
+/// merged unless named here.
+pub const LOCAL_SERVER_ENV: &str = "OCEAN_LOCAL_SERVER";
+
+/// Optional limit across all models on one named server, as `name=n`
+/// entries separated by commas (names from [`LOCAL_SERVER_ENV`]). A turn
+/// takes its model's slot first, then a server slot, always in that order, so
+/// two turns never wait on each other. Unset, a server has no cap of its own.
+pub const LOCAL_SERVER_PARALLEL_ENV: &str = "OCEAN_LOCAL_SERVER_PARALLEL";
+
+/// The server name `spec` (a [`LOCAL_SERVER_ENV`] value) gives `base_url`.
+fn server_name<'a>(spec: &'a str, base_url: &str) -> Option<&'a str> {
+    let url = base_url.trim_end_matches('/');
+    spec.split(',').find_map(|entry| {
+        let (key, name) = entry.split_once('=')?;
+        let name = name.trim();
+        (key.trim().trim_end_matches('/') == url && !name.is_empty()).then_some(name)
+    })
+}
+
+/// The server-wide slot key and count for `base_url`, when its server is
+/// named and given a cap of at least 1.
+fn server_cap(names: &str, caps: &str, base_url: &str) -> Option<(u64, usize)> {
+    let name = server_name(names, base_url)?;
+    let cap = caps.split(',').find_map(|entry| {
+        let (key, n) = entry.split_once('=')?;
+        (key.trim() == name)
+            .then(|| n.trim().parse::<usize>().ok())
+            .flatten()
+    })?;
+    (cap >= 1).then(|| (gate_key(&format!("server-cap:{name}"), ""), cap))
+}
+
+/// The host-wide gate key: by server name when `spec` names `base_url`,
+/// otherwise by the URL itself ([`gate_key`]).
+fn host_gate_key(spec: &str, base_url: &str, model: &str) -> u64 {
+    match server_name(spec, base_url) {
+        Some(name) => gate_key(&format!("server:{name}"), model),
+        None => gate_key(base_url, model),
+    }
 }
 
 /// FNV-1a: a lock file name that every Ocean build on the host agrees on.
@@ -1108,16 +1155,27 @@ async fn acquire_gate(
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<GatePermit> {
     let process = acquire_mesh_gate(provider, base_url, model, cancel).await?;
+    let dir = default_or_env_gate_dir();
     let host = acquire_host_slot(
-        &default_or_env_gate_dir(),
+        &dir,
         gate_capacity(provider, base_url),
         base_url,
         model,
         cancel,
     )
     .await?;
+    // Server-wide cap, taken after the model slot (one lock order for all).
+    let server = match server_cap(
+        &std::env::var(LOCAL_SERVER_ENV).unwrap_or_default(),
+        &std::env::var(LOCAL_SERVER_PARALLEL_ENV).unwrap_or_default(),
+        base_url,
+    ) {
+        Some((key, cap)) => acquire_host_key(&dir, cap, key, cancel).await?,
+        None => None,
+    };
     Ok(GatePermit {
         _process: process,
+        _server: server,
         _host: host,
     })
 }
@@ -1302,7 +1360,22 @@ async fn acquire_host_slot(
     model: &str,
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<Option<std::fs::File>> {
-    let key = gate_key(base_url, model);
+    let key = host_gate_key(
+        &std::env::var(LOCAL_SERVER_ENV).unwrap_or_default(),
+        base_url,
+        model,
+    );
+    acquire_host_key(dir, slots, key, cancel).await
+}
+
+/// [`acquire_host_slot`] for an already-computed gate key.
+#[cfg(unix)]
+async fn acquire_host_key(
+    dir: &std::path::Path,
+    slots: usize,
+    key: u64,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<Option<std::fs::File>> {
     let degrade = |error: std::io::Error| {
         tracing::warn!(%error, dir = %dir.display(), "model gate unusable; gating this process only");
         Ok(None)
@@ -1394,6 +1467,7 @@ impl Provider for OpenAiProvider {
             Some(GatePermit {
                 _process: acquire_mesh_gate(&model.provider, &base_url, &model.id, cancel.as_ref())
                     .await?,
+                _server: None,
                 _host: None,
             })
         } else if gated_provider(&model.provider, &base_url) {
@@ -4088,13 +4162,144 @@ mod tests {
     }
 
     #[test]
-    fn a_local_model_takes_one_request_unless_local_parallel_says_more() {
+    fn a_batching_local_server_can_take_several_requests_per_model() {
         // `OCEAN_LOCAL_PARALLEL` uses the same `key=n` form as the mesh spec.
         let url = "http://127.0.0.1:8080/v1";
         assert_eq!(mesh_parallel("", "", url), 1);
         assert_eq!(mesh_parallel("http://127.0.0.1:8080/v1/=4", "", url), 4);
         assert_eq!(mesh_parallel("*=2", "", url), 2);
         assert_eq!(mesh_parallel("http://127.0.0.1:11434/v1=4", "", url), 1);
+    }
+
+    /// A server cap names a server and a count; anything else is no cap.
+    #[test]
+    fn a_server_cap_needs_a_named_server_and_a_count() {
+        let names =
+            "http://127.0.0.1:11434/v1=studio-ollama,http://127.0.0.1:11440/v1=studio-ollama";
+        let caps = "studio-ollama=2, other=9";
+        let direct = server_cap(names, caps, "http://127.0.0.1:11434/v1");
+        assert_eq!(direct.map(|(_, n)| n), Some(2));
+        assert_eq!(
+            direct,
+            server_cap(names, caps, "http://127.0.0.1:11440/v1/"),
+            "aliases share it"
+        );
+        assert_eq!(
+            server_cap(names, caps, "http://127.0.0.1:8110/v1"),
+            None,
+            "unnamed"
+        );
+        assert_eq!(
+            server_cap(names, "", "http://127.0.0.1:11434/v1"),
+            None,
+            "no cap set"
+        );
+        assert_eq!(
+            server_cap(names, "studio-ollama=0", "http://127.0.0.1:11434/v1"),
+            None
+        );
+        assert_eq!(
+            server_cap(names, "studio-ollama=x", "http://127.0.0.1:11434/v1"),
+            None
+        );
+        assert_ne!(
+            direct.unwrap().0,
+            host_gate_key(names, "http://127.0.0.1:11434/v1", ""),
+            "own key"
+        );
+    }
+
+    /// Two models on one server with a cap of 1: the second model waits for
+    /// the server slot though its own model slot is free; the cap's release
+    /// lets it in.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_server_cap_holds_back_a_second_model() {
+        let dir = std::env::temp_dir().join(format!("ocean-gate-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let names = "http://127.0.0.1:11434/v1=s";
+        let url = "http://127.0.0.1:11434/v1";
+        let (cap_key, cap) = server_cap(names, "s=1", url).unwrap();
+        let model_a = acquire_host_key(&dir, 1, host_gate_key(names, url, "a"), None)
+            .await
+            .unwrap();
+        let server_a = acquire_host_key(&dir, cap, cap_key, None).await.unwrap();
+        let model_b = acquire_host_key(&dir, 1, host_gate_key(names, url, "b"), None)
+            .await
+            .unwrap();
+        assert!(model_b.is_some(), "model b's own slot is free");
+        let blocked = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            acquire_host_key(&dir, cap, cap_key, None),
+        )
+        .await;
+        assert!(blocked.is_err(), "server cap holds model b back");
+        drop((server_a, model_a));
+        let admitted = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            acquire_host_key(&dir, cap, cap_key, None),
+        )
+        .await;
+        assert!(matches!(admitted, Ok(Ok(Some(_)))));
+        drop(model_b);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A turn on a server's relay URL waits while its direct URL holds the
+    /// slot, once both are named as one server; unnamed, they don't.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_named_alias_waits_for_the_holder_on_the_other_url() {
+        let dir = std::env::temp_dir().join(format!("ocean-gate-alias-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (direct, relay) = ("http://127.0.0.1:8110/v1", "http://100.113.218.15:8001/v1");
+        for (spec, shared) in [
+            (format!("{direct}=ds41u,{relay}=ds41u"), true),
+            (String::new(), false),
+        ] {
+            let held = acquire_host_key(&dir, 1, host_gate_key(&spec, direct, "m"), None)
+                .await
+                .unwrap();
+            assert!(held.is_some());
+            let other = tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                acquire_host_key(&dir, 1, host_gate_key(&spec, relay, "m"), None),
+            )
+            .await;
+            assert_eq!(other.is_err(), shared, "spec {spec:?}: waited = shared");
+            drop(held);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two URLs named as one server share a queue per model; anything not
+    /// named keeps its own queue, as before.
+    #[test]
+    fn urls_named_as_one_server_share_a_gate() {
+        let spec = "http://127.0.0.1:8110/v1=ds41u, http://100.113.218.15:8001/v1/=ds41u";
+        let direct = host_gate_key(spec, "http://127.0.0.1:8110/v1", "m");
+        let relay = host_gate_key(spec, "http://100.113.218.15:8001/v1", "m");
+        assert_eq!(direct, relay);
+        assert_ne!(
+            direct,
+            host_gate_key(spec, "http://127.0.0.1:8110/v1", "n"),
+            "per model"
+        );
+        assert_eq!(
+            host_gate_key(spec, "http://127.0.0.1:11434/v1", "m"),
+            gate_key("http://127.0.0.1:11434/v1", "m"),
+            "an unnamed URL is unchanged"
+        );
+        assert_eq!(
+            host_gate_key("", "http://a/v1", "m"),
+            gate_key("http://a/v1", "m"),
+            "unset is unchanged"
+        );
+        assert_eq!(
+            host_gate_key("http://a/v1=", "http://a/v1", "m"),
+            gate_key("http://a/v1", "m"),
+            "an empty name is ignored"
+        );
     }
 
     #[test]
