@@ -653,6 +653,10 @@ pub struct DurableSessionTurn {
     /// with a widened ceiling.
     #[serde(default)]
     pub agent_strict: bool,
+    /// The model of a turn admitted with `exact_model`: a continuation runs on
+    /// it or fails, whatever model the session itself is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_model: Option<String>,
 }
 
 /// Whether a [`SessionGoal`] still steers the session.
@@ -707,6 +711,10 @@ pub struct PendingContinuation {
     /// [`DurableSessionTurn::agent_strict`]).
     #[serde(default)]
     pub agent_strict: bool,
+    /// The only model that may continue the turn (see
+    /// [`DurableSessionTurn::exact_model`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_model: Option<String>,
     /// Text the continuation quotes: the full interrupted request when its
     /// user message was never saved to the transcript, else a short excerpt.
     pub context: String,

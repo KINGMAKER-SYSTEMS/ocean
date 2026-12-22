@@ -2662,12 +2662,12 @@ impl AgentRuntime {
         origin: Option<String>,
     ) -> anyhow::Result<()> {
         self.record_strict_provenanced_turn_started_with_lease(
-            lease, request_id, prompt, cwd, agent, false, origin,
+            lease, request_id, prompt, cwd, agent, false, None, origin,
         )
     }
 
     /// [`Self::record_provenanced_turn_started_with_lease`] for a turn admitted
-    /// under the strict named-agent contract.
+    /// under the strict named-agent contract or for exactly one model.
     #[allow(clippy::too_many_arguments)]
     pub fn record_strict_provenanced_turn_started_with_lease(
         &self,
@@ -2677,6 +2677,7 @@ impl AgentRuntime {
         cwd: Option<String>,
         agent: Option<String>,
         agent_strict: bool,
+        exact_model: Option<String>,
         origin: Option<String>,
     ) -> anyhow::Result<()> {
         let session =
@@ -2688,6 +2689,7 @@ impl AgentRuntime {
             cwd,
             agent,
             agent_strict,
+            exact_model,
             origin,
         )?;
         *lease.admitted_request.lock().unwrap() = Some(request_id);
@@ -2711,10 +2713,13 @@ impl AgentRuntime {
             cwd,
             client_type,
             None,
+            None,
         )
     }
 
-    /// [`Self::record_new_turn_started_with_lease`] carrying the marker origin.
+    /// [`Self::record_new_turn_started_with_lease`] carrying the model of an
+    /// exact-model turn and the marker origin.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_new_provenanced_turn_started_with_lease(
         &self,
         lease: &SessionOperationLease,
@@ -2722,6 +2727,7 @@ impl AgentRuntime {
         prompt: &str,
         cwd: &str,
         client_type: Option<String>,
+        exact_model: Option<String>,
         origin: Option<String>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -2731,7 +2737,16 @@ impl AgentRuntime {
         let mut session = session::Session::new_with_route(lease.id, String::new(), String::new());
         session.bind_workspace(Path::new(cwd));
         session.client_type = Some(resolve_new_session_client_type(client_type));
-        self.admit_provenanced_turn(session, request_id, prompt, None, None, false, origin)?;
+        self.admit_provenanced_turn(
+            session,
+            request_id,
+            prompt,
+            None,
+            None,
+            false,
+            exact_model,
+            origin,
+        )?;
         *lease.admitted_request.lock().unwrap() = Some(request_id);
         Ok(())
     }
@@ -2742,7 +2757,7 @@ impl AgentRuntime {
         request_id: RequestId,
         prompt: &str,
     ) -> anyhow::Result<()> {
-        self.admit_provenanced_turn(session, request_id, prompt, None, None, false, None)
+        self.admit_provenanced_turn(session, request_id, prompt, None, None, false, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2754,6 +2769,7 @@ impl AgentRuntime {
         cwd: Option<String>,
         agent: Option<String>,
         agent_strict: bool,
+        exact_model: Option<String>,
         origin: Option<String>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -2781,6 +2797,7 @@ impl AgentRuntime {
             cwd,
             agent,
             agent_strict,
+            exact_model,
             origin,
         );
         if superseded {
@@ -2801,6 +2818,7 @@ impl AgentRuntime {
         cwd: Option<String>,
         agent: Option<String>,
         agent_strict: bool,
+        exact_model: Option<String>,
         origin: Option<String>,
     ) {
         if session
@@ -2821,6 +2839,7 @@ impl AgentRuntime {
             cwd,
             agent,
             agent_strict,
+            exact_model,
         });
         session.updated_ms = now;
         session.last_turn_status = Some("running".into());
@@ -2893,6 +2912,7 @@ impl AgentRuntime {
             cwd,
             agent: turn.agent.clone(),
             agent_strict: turn.agent_strict,
+            exact_model: turn.exact_model.clone(),
             context,
             full_request,
         })
@@ -3483,6 +3503,7 @@ impl AgentRuntime {
                 None,
                 false,
                 None,
+                None,
             );
         }
         session.bind_workspace(Path::new(&req.cwd));
@@ -3695,6 +3716,7 @@ impl AgentRuntime {
                 Some(req.cwd.clone()),
                 None,
                 false,
+                None,
                 None,
             );
         }
@@ -9333,6 +9355,7 @@ mod tests {
                 None,
                 false,
                 None,
+                None,
             );
             if status == "completed" {
                 stored.last_turn_status = Some(status.into());
@@ -9442,6 +9465,7 @@ mod tests {
             None,
             None,
             false,
+            None,
             None,
         );
         // A loose pre-bucket file: recovery only sees it once migration moves it.
@@ -10416,6 +10440,7 @@ mod tests {
             None,
             None,
             false,
+            None,
             None,
         );
         marked.durable_turn.as_mut().unwrap().accepted_user_boundary = Some(original.len());
@@ -11691,6 +11716,7 @@ done
             None,
             None,
             false,
+            None,
             None,
         );
         let boundary = Some(messages.len());

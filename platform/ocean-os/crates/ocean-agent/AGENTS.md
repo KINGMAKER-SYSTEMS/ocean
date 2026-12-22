@@ -354,7 +354,9 @@ transcripts by session id.
   whatever the daemon or the package policy allows. It never uses another
   provider and never replaces an unresolvable agent model, and it reports the
   bare provider or credential error. Another login of the same provider may
-  still serve the turn. The TUI and web apps do not set it. Verify with
+  still serve the turn. The turn marker stores the model
+  (`DurableSessionTurn::exact_model`), so a restart continuation runs on it or
+  fails too. The TUI and web apps do not set it. Verify with
   `cargo test --locked -p ocean-agent --lib -- exact_model`.
 - Selection-time and pre-stream failover reroutes persist additive optional
   session fields `requested_model` and `reroute_reason` on both `Session` and
