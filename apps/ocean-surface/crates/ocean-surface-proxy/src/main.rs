@@ -20,7 +20,7 @@ use std::net::{IpAddr, SocketAddr};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
 use axum::{
@@ -93,6 +93,106 @@ struct AppState {
     /// Read immediately before each owner mutation the authenticated session
     /// makes; never sent to the browser.
     operator_key_path: PathBuf,
+    /// Consecutive failed operator sign-ins, shared by the login form and
+    /// Basic credentials. Process-local by design (restart clears it).
+    sign_in_limiter: Arc<Mutex<SignInLimiter>>,
+}
+
+const SIGN_IN_FAILURES_BEFORE_PAUSE: u32 = 5;
+const SIGN_IN_BASE_PAUSE_SECS: u64 = 30;
+const SIGN_IN_MAX_PAUSE_SECS: u64 = 15 * 60;
+
+/// Source of "now" for the sign-in limiter. Production reads `Instant::now`;
+/// tests inject a clock they can advance.
+type SignInClock = Arc<dyn Fn() -> std::time::Instant + Send + Sync>;
+
+/// Counts consecutive failed operator sign-ins. It never looks at client
+/// addresses or forwarded headers, so every failure counts whatever the
+/// connection.
+struct SignInLimiter {
+    clock: SignInClock,
+    consecutive_failures: u32,
+    paused_until: Option<std::time::Instant>,
+}
+
+impl SignInLimiter {
+    fn with_clock(clock: SignInClock) -> Self {
+        Self {
+            clock,
+            consecutive_failures: 0,
+            paused_until: None,
+        }
+    }
+
+    fn shared() -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self::with_clock(Arc::new(
+            std::time::Instant::now,
+        ))))
+    }
+
+    /// Whole seconds left in an active pause, rounded up; `None` when open.
+    fn retry_after_secs(&self) -> Option<u64> {
+        let now = (self.clock)();
+        let remaining = self
+            .paused_until?
+            .checked_duration_since(now)
+            .filter(|left| !left.is_zero())?;
+        Some(remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0))
+    }
+
+    /// Counts one failed attempt. Returns the pause length in seconds when this
+    /// failure starts or lengthens a pause, so the caller can log once.
+    fn record_failure(&mut self) -> Option<u64> {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures < SIGN_IN_FAILURES_BEFORE_PAUSE {
+            return None;
+        }
+        let doublings = (self.consecutive_failures - SIGN_IN_FAILURES_BEFORE_PAUSE).min(16);
+        let pause_secs = (SIGN_IN_BASE_PAUSE_SECS << doublings).min(SIGN_IN_MAX_PAUSE_SECS);
+        self.paused_until = Some((self.clock)() + std::time::Duration::from_secs(pause_secs));
+        Some(pause_secs)
+    }
+
+    fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.paused_until = None;
+    }
+}
+
+fn lock_sign_in_limiter(state: &AppState) -> std::sync::MutexGuard<'_, SignInLimiter> {
+    state
+        .sign_in_limiter
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Counts one failed attempt and logs once if it starts a pause. The log names
+/// the channel and pause length only: never a username, password, or header.
+fn record_sign_in_failure(state: &AppState, channel: &'static str) {
+    let pause = lock_sign_in_limiter(state).record_failure();
+    if let Some(pause_secs) = pause {
+        tracing::warn!(
+            channel,
+            pause_secs,
+            "operator sign-in paused after repeated failures"
+        );
+    }
+}
+
+fn sign_in_paused_response(retry_after_secs: u64) -> Response {
+    let mut response = (
+        StatusCode::TOO_MANY_REQUESTS,
+        login_html(LoginNotice::Paused),
+    )
+        .into_response();
+    response.headers_mut().insert(
+        header::RETRY_AFTER,
+        retry_after_secs
+            .to_string()
+            .parse()
+            .expect("whole seconds are a valid header value"),
+    );
+    response
 }
 
 impl AppState {
@@ -584,6 +684,7 @@ async fn main() -> anyhow::Result<()> {
         maps_map_id,
         observer_token_path,
         operator_key_path,
+        sign_in_limiter: SignInLimiter::shared(),
     });
 
     let app = build_app(state, &dist);
@@ -626,6 +727,7 @@ pub fn build_contract_test_app(
         maps_map_id: "DEMO_MAP_ID".to_string(),
         observer_token_path: dist.join("observatory-token"),
         operator_key_path: dist.join("operator.key"),
+        sign_in_limiter: SignInLimiter::shared(),
     });
     build_app(state, dist)
 }
@@ -917,18 +1019,37 @@ fn has_valid_basic_credentials(state: &AppState, headers: &HeaderMap) -> bool {
     let Some((want_user, want_pass)) = state.basic_auth.as_ref() else {
         return true;
     };
-    let provided = headers
+    // Only a presented Basic credential is a sign-in attempt.
+    let Some(encoded) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Basic "))
-        .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
-        .and_then(|bytes| String::from_utf8(bytes).ok());
-    let Some((user, pass)) = provided.as_deref().and_then(|value| value.split_once(':')) else {
+    else {
         return false;
     };
-    let user_ok = constant_time_eq(user.as_bytes(), want_user.as_bytes());
-    let pass_ok = constant_time_eq(pass.as_bytes(), want_pass.as_bytes());
-    user_ok & pass_ok
+    let paused = lock_sign_in_limiter(state).retry_after_secs();
+    if paused.is_some() {
+        // Refused before the password is compared.
+        return false;
+    }
+    let credentials = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok());
+    let matched = credentials
+        .as_deref()
+        .and_then(|value| value.split_once(':'))
+        .is_some_and(|(user, pass)| {
+            let user_ok = constant_time_eq(user.as_bytes(), want_user.as_bytes());
+            let pass_ok = constant_time_eq(pass.as_bytes(), want_pass.as_bytes());
+            user_ok & pass_ok
+        });
+    if matched {
+        lock_sign_in_limiter(state).record_success();
+    } else {
+        record_sign_in_failure(state, "basic");
+    }
+    matched
 }
 
 async fn session_auth_gate(
@@ -1066,11 +1187,22 @@ fn request_is_https(headers: &HeaderMap, secure_cookie: bool) -> bool {
             .is_some_and(|value| value.eq_ignore_ascii_case("https"))
 }
 
-fn login_html(error: bool) -> Html<String> {
-    let error_message = if error {
-        "<p class=\"error\" role=\"alert\">That username or password was not accepted.</p>"
-    } else {
-        ""
+#[derive(Clone, Copy)]
+enum LoginNotice {
+    Idle,
+    Rejected,
+    Paused,
+}
+
+fn login_html(notice: LoginNotice) -> Html<String> {
+    let error_message = match notice {
+        LoginNotice::Idle => "",
+        LoginNotice::Rejected => {
+            "<p class=\"error\" role=\"alert\">That username or password was not accepted.</p>"
+        }
+        LoginNotice::Paused => {
+            "<p class=\"error\" role=\"alert\">Too many failed sign-in attempts. Wait before trying again.</p>"
+        }
     };
     Html(format!(
         r##"<!doctype html>
@@ -1085,7 +1217,13 @@ async fn login_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     if state.basic_auth.is_none() || has_valid_session(&state, &headers) {
         return Redirect::to("/").into_response();
     }
-    login_html(false).into_response()
+    let paused = lock_sign_in_limiter(&state).retry_after_secs().is_some();
+    let notice = if paused {
+        LoginNotice::Paused
+    } else {
+        LoginNotice::Idle
+    };
+    login_html(notice).into_response()
 }
 
 async fn login_submit(
@@ -1096,15 +1234,23 @@ async fn login_submit(
     let Some((want_user, want_pass)) = state.basic_auth.as_ref() else {
         return Redirect::to("/").into_response();
     };
+    // A paused attempt is refused before the password is compared and is not
+    // counted as a new failure.
+    let paused_for = lock_sign_in_limiter(&state).retry_after_secs();
+    if let Some(retry_after) = paused_for {
+        return sign_in_paused_response(retry_after);
+    }
     // Username and password are the complete login gate. Do not reject valid
     // credentials based on Origin, Host, forwarding headers, device identity,
     // or tunnel topology; those transport details are not authentication.
     let user_ok = constant_time_eq(form.username.as_bytes(), want_user.as_bytes());
     let pass_ok = constant_time_eq(form.password.as_bytes(), want_pass.as_bytes());
     if !(user_ok & pass_ok) {
+        record_sign_in_failure(&state, "login-form");
         tokio::time::sleep(std::time::Duration::from_millis(750)).await;
-        return (StatusCode::UNAUTHORIZED, login_html(true)).into_response();
+        return (StatusCode::UNAUTHORIZED, login_html(LoginNotice::Rejected)).into_response();
     }
+    lock_sign_in_limiter(&state).record_success();
 
     let secure = if request_is_https(&headers, state.secure_cookie) {
         "; Secure"
@@ -3312,6 +3458,7 @@ mod tests {
             secure_cookie: true,
             observer_token_path: PathBuf::from("/not-used-in-auth-tests"),
             operator_key_path: PathBuf::from("/not-used-operator-key"),
+            sign_in_limiter: super::SignInLimiter::shared(),
         })
     }
 
@@ -4339,6 +4486,7 @@ mod tests {
             secure_cookie: false,
             observer_token_path: PathBuf::from("/not-used-in-config-tests"),
             operator_key_path: PathBuf::from("/not-used-operator-key"),
+            sign_in_limiter: super::SignInLimiter::shared(),
         };
 
         let payload = config_payload(&state);
@@ -4419,6 +4567,7 @@ mod tests {
             secure_cookie: false,
             observer_token_path: PathBuf::from("/not-used"),
             operator_key_path: PathBuf::from("/not-used-operator-key"),
+            sign_in_limiter: super::SignInLimiter::shared(),
         });
         let app = build_app(state, dist.path());
 
@@ -4500,6 +4649,7 @@ mod tests {
             secure_cookie: false,
             observer_token_path: PathBuf::from("/not-used"),
             operator_key_path: PathBuf::from("/not-used-operator-key"),
+            sign_in_limiter: super::SignInLimiter::shared(),
         });
         let app = build_app(state, dist.path());
 
@@ -4639,6 +4789,7 @@ mod tests {
             secure_cookie: false,
             observer_token_path: PathBuf::from("/not-used"),
             operator_key_path: PathBuf::from("/not-used-operator-key"),
+            sign_in_limiter: super::SignInLimiter::shared(),
         });
         let app = build_app(state, dist.path());
 
@@ -4732,6 +4883,7 @@ mod tests {
             secure_cookie: false,
             observer_token_path: PathBuf::from("/not-used"),
             operator_key_path: PathBuf::from("/not-used-operator-key"),
+            sign_in_limiter: super::SignInLimiter::shared(),
         });
         let app = build_app(state, dist.path());
 
@@ -4816,6 +4968,7 @@ mod tests {
             secure_cookie: false,
             observer_token_path: PathBuf::from("/not-used"),
             operator_key_path: PathBuf::from("/not-used-operator-key"),
+            sign_in_limiter: super::SignInLimiter::shared(),
         });
         let app = build_app(state, dist.path());
 
@@ -4878,6 +5031,7 @@ mod tests {
             secure_cookie: false,
             observer_token_path: PathBuf::from("/not-used"),
             operator_key_path: PathBuf::from("/not-used-operator-key"),
+            sign_in_limiter: super::SignInLimiter::shared(),
         });
         let app = build_app(state, dist.path());
 
@@ -4909,5 +5063,210 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// Fake clock for the sign-in limiter: time moves only when a test advances it.
+    #[derive(Clone)]
+    struct FakeClock(Arc<Mutex<std::time::Instant>>);
+
+    impl FakeClock {
+        fn new() -> Self {
+            Self(Arc::new(Mutex::new(std::time::Instant::now())))
+        }
+
+        fn advance(&self, by: std::time::Duration) {
+            *self.0.lock().unwrap() += by;
+        }
+
+        fn limiter(&self) -> super::SignInLimiter {
+            let now = self.0.clone();
+            super::SignInLimiter::with_clock(Arc::new(move || *now.lock().unwrap()))
+        }
+    }
+
+    fn sign_in_test_state(clock: &FakeClock) -> Arc<AppState> {
+        let mut state = Arc::try_unwrap(auth_test_state())
+            .ok()
+            .expect("fresh test state has one owner");
+        state.sign_in_limiter = Arc::new(Mutex::new(clock.limiter()));
+        Arc::new(state)
+    }
+
+    fn sign_in_retry_after(state: &AppState) -> Option<u64> {
+        super::lock_sign_in_limiter(state).retry_after_secs()
+    }
+
+    fn basic_auth_headers(user: &str, pass: &str) -> HeaderMap {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Basic {encoded}").parse().unwrap(),
+        );
+        headers
+    }
+
+    #[test]
+    fn parallel_sign_in_failures_are_each_counted() {
+        let clock = FakeClock::new();
+        let state = sign_in_test_state(&clock);
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let state = state.clone();
+                std::thread::spawn(move || super::record_sign_in_failure(&state, "test"))
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(super::lock_sign_in_limiter(&state).consecutive_failures, 8);
+        // Fifth starts at 30s; the eighth has doubled three times: 240s.
+        assert_eq!(sign_in_retry_after(&state), Some(240));
+    }
+
+    #[test]
+    fn fifth_failure_starts_thirty_second_pause_that_expires() {
+        let clock = FakeClock::new();
+        let mut limiter = clock.limiter();
+        for _ in 0..4 {
+            assert_eq!(limiter.record_failure(), None);
+        }
+        assert_eq!(limiter.retry_after_secs(), None);
+        assert_eq!(limiter.record_failure(), Some(30));
+        assert_eq!(limiter.retry_after_secs(), Some(30));
+        clock.advance(std::time::Duration::from_secs(10));
+        assert_eq!(limiter.retry_after_secs(), Some(20));
+        clock.advance(std::time::Duration::from_millis(19_500));
+        assert_eq!(limiter.retry_after_secs(), Some(1));
+        clock.advance(std::time::Duration::from_millis(500));
+        assert_eq!(limiter.retry_after_secs(), None);
+    }
+
+    #[test]
+    fn pause_doubles_on_each_further_failure_up_to_fifteen_minutes() {
+        let clock = FakeClock::new();
+        let mut limiter = clock.limiter();
+        for _ in 0..4 {
+            limiter.record_failure();
+        }
+        let pauses: Vec<Option<u64>> = (0..7).map(|_| limiter.record_failure()).collect();
+        assert_eq!(
+            pauses,
+            vec![
+                Some(30),
+                Some(60),
+                Some(120),
+                Some(240),
+                Some(480),
+                Some(900),
+                Some(900),
+            ]
+        );
+        assert_eq!(limiter.retry_after_secs(), Some(900));
+        clock.advance(std::time::Duration::from_secs(900));
+        assert_eq!(limiter.retry_after_secs(), None);
+    }
+
+    #[test]
+    fn successful_sign_in_resets_the_failure_count() {
+        let clock = FakeClock::new();
+        let mut limiter = clock.limiter();
+        for _ in 0..4 {
+            limiter.record_failure();
+        }
+        limiter.record_success();
+        for _ in 0..4 {
+            assert_eq!(limiter.record_failure(), None);
+        }
+        assert_eq!(limiter.record_failure(), Some(30));
+    }
+
+    #[tokio::test]
+    async fn correct_password_during_pause_is_refused_with_429() {
+        let clock = FakeClock::new();
+        let state = sign_in_test_state(&clock);
+        for _ in 0..5 {
+            super::record_sign_in_failure(&state, "test");
+        }
+        let app = Router::new()
+            .route("/login", post(super::login_submit))
+            .with_state(state.clone());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/login")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from("username=ocean&password=surface"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(resp.headers()[header::RETRY_AFTER], "30");
+        assert!(resp.headers().get(header::SET_COOKIE).is_none());
+        let body = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("Too many failed sign-in attempts"));
+        // The refused attempt was not counted: the pause is still the original 30s.
+        assert_eq!(sign_in_retry_after(&state), Some(30));
+    }
+
+    #[test]
+    fn basic_attempts_share_the_limiter_and_are_refused_during_pause() {
+        let clock = FakeClock::new();
+        let state = sign_in_test_state(&clock);
+        for _ in 0..4 {
+            super::record_sign_in_failure(&state, "login-form");
+        }
+        // The fifth failure arrives as a wrong Basic credential.
+        assert!(!super::has_valid_basic_credentials(
+            &state,
+            &basic_auth_headers("ocean", "nope"),
+        ));
+        assert_eq!(sign_in_retry_after(&state), Some(30));
+        // The correct Basic credential during the pause is refused unchecked.
+        assert!(!super::has_valid_basic_credentials(
+            &state,
+            &basic_auth_headers("ocean", "surface"),
+        ));
+        clock.advance(std::time::Duration::from_secs(30));
+        assert!(super::has_valid_basic_credentials(
+            &state,
+            &basic_auth_headers("ocean", "surface"),
+        ));
+        assert_eq!(sign_in_retry_after(&state), None);
+    }
+
+    #[tokio::test]
+    async fn signed_in_cookie_passes_session_gate_during_pause() {
+        let clock = FakeClock::new();
+        let state = sign_in_test_state(&clock);
+        for _ in 0..5 {
+            super::record_sign_in_failure(&state, "test");
+        }
+        let app = Router::new()
+            .route("/app", get(|| async { "ok" }))
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                session_auth_gate,
+            ))
+            .with_state(state.clone());
+        let signed_in = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/app")
+                    .header(header::COOKIE, "ocean_session=test-session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(signed_in.status(), StatusCode::OK);
+        let anonymous = app
+            .oneshot(Request::builder().uri("/app").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
     }
 }
