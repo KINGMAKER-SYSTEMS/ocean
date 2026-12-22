@@ -80,6 +80,59 @@ pub struct DaemonConfig {
 pub struct VoiceSection {
     #[serde(default)]
     pub stt: Option<VoiceSttConfig>,
+    /// Who speaks `POST /v1/voice/tts` replies. Absent → xAI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tts: Option<VoiceTtsConfig>,
+}
+
+/// The `[voice.tts]` table: the ordered providers that read replies aloud.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VoiceTtsConfig {
+    /// `local` and/or `xai`, tried in order. Omitted → `local` then `xai` when
+    /// `local_url` is set, else `xai`. Use `["local"]` to keep reply text on
+    /// your own machines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub providers: Option<Vec<String>>,
+    /// Base URL of a server that answers the OpenAI-style
+    /// `POST /v1/audio/speech` (Kokoro-FastAPI, speaches, Piper wrappers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_voice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_model: Option<String>,
+}
+
+impl VoiceTtsConfig {
+    pub fn effective_providers(&self) -> Vec<&str> {
+        match (&self.providers, &self.local_url) {
+            (Some(providers), _) => providers.iter().map(String::as_str).collect(),
+            (None, Some(_)) => vec!["local", "xai"],
+            (None, None) => vec!["xai"],
+        }
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let providers = self.effective_providers();
+        anyhow::ensure!(
+            !providers.is_empty(),
+            "[voice.tts] providers must not be empty"
+        );
+        for p in &providers {
+            anyhow::ensure!(
+                ["local", "xai"].contains(p),
+                "unknown [voice.tts] provider `{p}`"
+            );
+        }
+        if providers.contains(&"local") {
+            anyhow::ensure!(
+                self.local_url.as_deref().is_some_and(is_http_base_url),
+                "[voice.tts] local_url must be an absolute HTTP(S) URL with a host"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -649,6 +702,9 @@ impl DaemonConfig {
             if let Some(stt) = &voice.stt {
                 stt.validate()?;
             }
+            if let Some(tts) = &voice.tts {
+                tts.validate()?;
+            }
         }
         self.hooks.validate()?;
         Ok(())
@@ -662,6 +718,35 @@ pub(crate) fn valid_search_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_tts_config_picks_its_chain_and_refuses_bad_values() {
+        let parse = |body: &str| {
+            let cfg: DaemonConfig = toml::from_str(&format!("[voice.tts]\n{body}")).unwrap();
+            cfg.voice.unwrap().tts.unwrap()
+        };
+        for (body, chain) in [
+            ("", vec!["xai"]),
+            ("local_url='http://127.0.0.1:8880'", vec!["local", "xai"]),
+            (
+                "providers=['local']\nlocal_url='http://127.0.0.1:8880'\nlocal_voice='v'\nlocal_model='m'",
+                vec!["local"],
+            ),
+        ] {
+            let tts = parse(body);
+            assert_eq!(tts.effective_providers(), chain, "{body}");
+            tts.validate().unwrap();
+        }
+        for body in [
+            "providers=[]",
+            "providers=['openai']",
+            "providers=['local']",
+            "local_url='127.0.0.1:8880'",
+        ] {
+            assert!(parse(body).validate().is_err(), "{body}");
+        }
+        assert!(toml::from_str::<DaemonConfig>("[voice.tts]\nlocal_kind='x'").is_err());
+    }
 
     #[test]
     fn voice_stt_config_distinguishes_omitted_and_empty_providers() {

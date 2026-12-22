@@ -682,7 +682,7 @@ pub fn VoiceOrb(
                         <span class="voice-menu__item-icon"><crate::icons::SoundOn /></span>
                         <span class="voice-menu__item-label">"On-device voice fallback"</span>
                     </button>
-                    <p class="voice-menu__note">"Hands-free streams mic audio to xAI. Voice replies use xAI TTS; if that fails, this device's own voice reads them (when the fallback is on)."</p>
+                    <p class="voice-menu__note">"Hands-free streams mic audio to xAI. Voice replies use the voice set up on your Ocean server (xAI unless changed); if that fails, this device's own voice reads them (when the fallback is on)."</p>
                 </div>
             </Show>
 
