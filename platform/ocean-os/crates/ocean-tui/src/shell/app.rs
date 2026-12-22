@@ -124,6 +124,15 @@ fn permission_mode_label(mode: PermissionMode) -> &'static str {
     PERMISSION_OPTIONS[permission_mode_index(mode)].1
 }
 
+/// Status line for a turn that ended early; `None` for every other ending.
+fn turn_stop_note(reason: Option<&str>) -> Option<&'static str> {
+    match reason? {
+        "repeat" => Some("stopped: kept repeating the same step"),
+        "max_turns" => Some("stopped: reached the step limit"),
+        _ => None,
+    }
+}
+
 /// Largest dock height that still leaves the main surface `MIN_CENTER_H` rows,
 /// given the center column's total height (crumb + surface + splitter + dock).
 fn max_term_h(center_h: u16) -> u16 {
@@ -3429,7 +3438,14 @@ impl App {
                             self.request_turn_interrupt();
                         }
                     }
-                    AgentTurnEvent::TurnFinished { turn_id, .. } => {
+                    AgentTurnEvent::TurnFinished {
+                        turn_id,
+                        stop_reason,
+                        ..
+                    } => {
+                        if let Some(note) = turn_stop_note(stop_reason.as_deref()) {
+                            self.set_notice(note.into());
+                        }
                         settle_interrupt_send_after_update = true;
                         let matched_active_request = self.active_request_id == Some(turn_id.0);
                         if matched_active_request {
@@ -9523,6 +9539,21 @@ mod tests {
         }
         for pos in [(3, 8), (9, 8), (6, 6), (6, 11)] {
             assert!(!rect_has(rect, pos), "expected {pos:?} outside the pane");
+        }
+    }
+
+    #[test]
+    fn turn_stop_note_names_only_early_stops() {
+        assert_eq!(
+            turn_stop_note(Some("repeat")),
+            Some("stopped: kept repeating the same step")
+        );
+        assert_eq!(
+            turn_stop_note(Some("max_turns")),
+            Some("stopped: reached the step limit")
+        );
+        for reason in [None, Some("completed"), Some("cancelled")] {
+            assert_eq!(turn_stop_note(reason), None, "{reason:?}");
         }
     }
 

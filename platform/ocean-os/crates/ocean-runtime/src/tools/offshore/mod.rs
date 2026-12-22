@@ -387,6 +387,7 @@ mod tests {
             artifacts: false,
             structural_edits: false,
             command_output_minimization: false,
+            context_window: None,
             mutation_sink: None,
         };
         let fetch = provider
@@ -416,6 +417,7 @@ mod tests {
             artifacts: false,
             structural_edits: false,
             command_output_minimization: false,
+            context_window: None,
             mutation_sink: None,
         };
         let fetch = provider

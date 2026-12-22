@@ -127,6 +127,12 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   markers; preserve known-leaker gating, structured-call deduplication,
   surrounding prose, truncation recovery and string/JSON argument semantics.
   Empty or structurally broken blocks remain visible text, never tool calls.
+- `src/providers/text_tool_calls.rs` reads tool calls a local model wrote as
+  plain text (`<tool_call>`, `<function=NAME>`, `[TOOL_CALLS]`), only for
+  `ollama`, `llama-cpp` and `mesh`, only when tools were offered, the round
+  finished normally and there were no structured calls. A broken wrapper stays
+  text; broken arguments carry the invalid-arguments marker. Verify with
+  `cargo test --locked -p ocean-protocol --lib text_tool_calls`.
 - Direct OpenAI API-key GPT-6/5.6 uses `openai-responses` with the shared
   Responses request/stream collector. Bearer API-key requests omit Codex
   originator, beta, version, session and account headers. The API-key route
