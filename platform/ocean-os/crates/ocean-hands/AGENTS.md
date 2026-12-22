@@ -5,15 +5,15 @@
 Own the parts Ocean needs to act on a native app: today, the grammar of the
 command lines a model writes, the safety rules for them, short
 commands that need no model, hiding keys in text, running checked lines on a
-fake screen, and the four agent tools for that. Web pages stay with `ocean-browser`.
+fake screen or (feature `linux`) a real X11 one, and the four agent tools for that. Web pages stay with `ocean-browser`.
 
 ## Ownership
 
 - **Scope:** `crates/ocean-hands/`
 - **Parent contracts:** `../../AGENTS.md` and `../AGENTS.md`
-- **Does not own:** a real screen, mouse or keyboard, the window that asks a
+- **Does not own:** a real macOS, Windows or Wayland screen, the window that asks a
   person, or model calls. None of those exist here yet, and nothing registers
-  `src/tools.rs::HandsProvider`;
+  `src/tools.rs::HandsProvider` or calls `src/backend/linux/mod.rs::open`;
   `src/core/backend.rs` and the callbacks in `src/core/run.rs` are where they join.
 
 ## Local Contracts
@@ -28,6 +28,10 @@ fake screen, and the four agent tools for that. Web pages stay with `ocean-brows
   With no one to ask, the answer is no. The first line that does not run ends the batch.
 - No frame is captured before the user accepted who receives it, and a session bound to
   one app never falls back to the whole screen.
+- `src/backend/` is off unless its feature is on. On Linux, one app's frame holds only
+  pixels that app drew: the X server fills a new or resized window from the screen, so it
+  is blacked out first and counts only once the app has drawn again. Real input goes out only while the bound app's own window would
+  get it. A mode that acts does not start without a way for the user to stop it.
 - `src/tools.rs` implements the `ocean-runtime` capability seam; the runtime never
   depends back. A tool cannot change the mode, the app, the consent or who is asked:
   the code that builds `Hands` sets those. Looking and acting need permission,
@@ -47,6 +51,9 @@ fake screen, and the four agent tools for that. Web pages stay with `ocean-brows
 - `cargo test --locked -p ocean-hands` (four test files replay
   answers recorded from Freefall in `tests/fixtures/`)
 - `cargo clippy --locked -p ocean-hands --all-targets -- -D warnings`
+- `scripts/linux-e2e.sh`, on Linux, after any change in `src/backend/linux/`: a virtual
+  screen with two GTK windows, real clicks, typing and frames. CI does not run it. Add
+  `--features linux` to the test and clippy lines above too.
 - `cargo bench --locked -p ocean-hands --bench steps` times each part of a step on a
   pretend app; add `-- --model URL=NAME` to time a model. Measured tables are in
   `benches/results/`.

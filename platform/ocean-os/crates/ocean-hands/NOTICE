@@ -13,6 +13,10 @@
   from `session.rs`: it has no connection to a separate program, and it puts each
   line through `src/gate/` itself. `line.rs` replaces a second line parser.
   `consent.rs` is shorter and stricter.
+- `src/backend/linux/`, `scripts/linux-e2e.sh`, `tests/linux_e2e.rs` and
+  `tests/linux/gtk_fixture.py` from `clients/linux`, without its Wayland parts and its
+  command-line program. `x11.rs` changes how input is sent and when a window counts as
+  drawn; the comments there say why.
 
 Copyright (c) 2026 Freefall contributors
 

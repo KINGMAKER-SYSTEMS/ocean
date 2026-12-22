@@ -2,9 +2,8 @@
 //! (`clients/core`) without its connection to a separate brain.
 //!
 //! [`run::Hands`] looks at the screen, reads the model's lines, puts each one
-//! through the safety rules and hands what is left to a [`backend`]. The only
-//! backend here is the fake one, so nothing in this crate can move a real
-//! mouse or press a real key yet.
+//! through the safety rules and hands what is left to a [`backend`]. Here
+//! that is a fake one; real ones are in `crate::backend`, off by default.
 
 pub mod backend;
 pub mod consent;

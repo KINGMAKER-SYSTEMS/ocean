@@ -40,7 +40,7 @@ pub struct DisplayInfo {
 }
 
 /// One control of the target app, as the model sees it. Rect in frame pixels.
-#[derive(Serialize, Debug, Clone, PartialEq)]
+#[derive(Default, Serialize, Debug, Clone, PartialEq)]
 pub struct AxElement {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub n: Option<u32>,

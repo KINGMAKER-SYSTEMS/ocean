@@ -218,7 +218,7 @@ The workspace currently contains 32 Rust packages.
 - `ocean-daemon/` — HTTP daemon, call session task wiring (`src/calls.rs`), process-lifetime session custody, API surface, local-model picker state/endpoint projection, guarded restart continuation, named-agent instruction delivery, persistent Rooms and owner-granted AgentsWorld floor levers → `ocean-daemon/AGENTS.md`
 - `ocean-dap/` — bounded debug adapter transport → `ocean-dap/AGENTS.md`
 - `ocean-extension/` — non-executing extension package schema validation → `ocean-extension/AGENTS.md`
-- `ocean-hands/` — computer-control lines, safety rules, runner and tools, not wired in yet → `ocean-hands/AGENTS.md`
+- `ocean-hands/` — computer-control lines, safety rules, runner, tools and an optional Linux screen, not wired in yet → `ocean-hands/AGENTS.md`
 - `ocean-lsp/` — code intelligence over workspace language servers → `ocean-lsp/AGENTS.md`
 - `ocean-mcp/` — MCP clients and daemon-backed stdio server → `ocean-mcp/AGENTS.md`
 - `ocean-memory/` — operator/project/Room memory, scoped lifecycle and offline rollback → `ocean-memory/AGENTS.md`

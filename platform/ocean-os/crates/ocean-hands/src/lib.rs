@@ -6,9 +6,12 @@
 //! and tokens in text. `core` runs what is left on a screen, and `tools` offers
 //! that to an agent.
 //!
-//! Nothing in Ocean calls this crate yet, and the only screen it has is a fake
-//! one: it cannot move a real mouse, press a key or see a window.
+//! Nothing in Ocean calls this crate yet. As built by default, the only screen
+//! it has is a fake one: it cannot move a real mouse, press a key or see a
+//! window. The `linux` feature adds a real X11 screen in `backend::linux`.
 
+#[cfg(feature = "linux")]
+pub mod backend;
 pub mod clock;
 pub mod core;
 pub mod gate;
