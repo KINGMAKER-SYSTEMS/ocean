@@ -299,6 +299,23 @@ mod pty_io_tests {
         pane.send_key(KeyEvent::new(code, KeyModifiers::NONE));
     }
 
+    /// Pump until no shell output has arrived for `quiet`, so a startup
+    /// chunk still in flight when the first empty pump returns is not
+    /// mistaken for output caused by a later keypress.
+    fn drain_until_quiet(pane: &mut TermPane, quiet: Duration) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut quiet_since = Instant::now();
+        while Instant::now() < deadline {
+            if pane.pump() {
+                quiet_since = Instant::now();
+            } else if quiet_since.elapsed() >= quiet {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
     #[test]
     fn send_key_and_pump_round_trip_through_real_shell() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -324,16 +341,10 @@ mod pty_io_tests {
 
         // Once the shell goes quiet (prompt redraws included), pump reports
         // nothing new.
-        let mut drained = false;
-        while Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(100));
-            if !pane.pump() {
-                drained = true;
-                break;
-            }
-        }
-        assert!(drained, "shell output never settled");
-        assert!(!pane.pump());
+        assert!(
+            drain_until_quiet(&mut pane, Duration::from_millis(500)),
+            "shell output never settled"
+        );
     }
 
     #[test]
@@ -341,13 +352,10 @@ mod pty_io_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut pane = TermPane::new(dir.path(), 24, 80).expect("spawn shell");
         // Let the shell's startup output settle before the keypress.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(100));
-            if !pane.pump() {
-                break;
-            }
-        }
+        assert!(
+            drain_until_quiet(&mut pane, Duration::from_millis(500)),
+            "shell startup output never settled"
+        );
         press(&mut pane, KeyCode::F(1));
         std::thread::sleep(Duration::from_millis(200));
         assert!(!pane.pump(), "unmapped key produced shell output");
