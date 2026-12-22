@@ -60,7 +60,13 @@ Root GitHub Actions builds for the public Ocean monorepo.
   two named build jobs, locked single-step builds, no automatic test steps or
   skip list, the 5/40/60-minute timeouts, read-only permissions and same-ref
   cancellation. Its `AUTOMATIC_TRIGGERS` table is the single authorization
-  source for automatic triggers.
+  source for automatic triggers. The guards above are on a recorded hold
+  (2026-12-19 hold relaxed): `Build Ocean` is not a single build step — it
+  runs the TUI, daemon, protocol and runtime suites after the locked build,
+  and the timeout is 60 minutes — and `test-ci-contract.py` currently fails
+  those two checks on the base branch; issue #2207 carries the change and
+  the skip lists stay named-only and never extended to make a pull request
+  pass.
 - `test-daemon-startup.py` checks actual candidate startup, revision, isolated
   member identity and state-file creation; Unix also checks private file modes.
   Its optional `--mcp` checks the bundled bridge over real stdio against that
