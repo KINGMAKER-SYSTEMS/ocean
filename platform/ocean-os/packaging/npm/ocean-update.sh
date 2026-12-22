@@ -94,7 +94,10 @@ import tempfile
 
 kernel, command, plist, unit_dir, label = sys.argv[1:]
 home = os.environ["HOME"]
-path = os.environ["PATH"]
+# An Ocean shell puts the delete guard first. The schedule outlives that shell
+# and removes temporary files of its own, so leave the guard's folder out.
+path = ":".join(folder for folder in os.environ["PATH"].split(":")
+                if not os.path.exists(os.path.join(folder, "ocean-delete-guard")))
 
 def replace(destination, contents):
     destination = Path(destination)

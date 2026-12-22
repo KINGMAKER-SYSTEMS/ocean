@@ -280,7 +280,8 @@ is needed.
 #### What is protected
 
 - **Home** is the account's home folder and the daemon's own `HOME`. A `HOME`
-  set inside a command changes nothing.
+  set inside a command changes nothing. On macOS the same folders count under
+  `/System/Volumes/Data`, where the system shows that disk a second time.
 - **Kept** items cannot be deleted or moved away themselves: `/` and everything
   directly in it, the parents of the home folder, the home folder, every folder
   directly in it, every item directly in it whose name starts with a dot, on
@@ -325,7 +326,9 @@ names two or more items that together are everything visible in one of these:
 
 This also applies to a `find` without a filter and to an `rsync` with
 `--remove-source-files`, for example when the shell has expanded `folder/*` into
-their paths.
+their paths. A clean-up that happens to pick everything visible is refused as
+well when it goes through `rm`, as in `find ~/Downloads -mtime +30 -exec rm {} +`.
+With `-delete` the filter decides.
 
 On macOS, setting an item's date back also sets back the time it was created.
 So a folder that was unpacked or copied with older dates, for example with
@@ -342,7 +345,12 @@ So a folder that was unpacked or copied with older dates, for example with
   so they are no filter. An age is a filter in both forms, so
   `! -newermt 2026-11-01` counts.
 - `rsync` is checked with a `--delete` option or `--remove-source-files`, as a
-  `find` without a filter. Remote paths are not checked.
+  `find` without a filter. With `--delete`, a local source without a slash at
+  the end, as in `rsync -a --delete ~/Documents /Volumes/Backup/`, is checked as
+  `/Volumes/Backup/Documents`, because rsync deletes only there. The destination
+  itself is checked for a source with a slash at the end, for a remote source,
+  and with `--relative`, `--files-from`, `--delete-missing-args` or an option
+  that the guard does not know. Remote paths are not checked.
 
 #### What the agent sees
 
@@ -357,8 +365,9 @@ that clears its environment and also runs in a process group of its own, as
 record, `/health` and the daemon log show it.
 
 There is no approval that an agent can ask for. To delete a protected item, run
-the command in your own terminal: the guard applies only to commands that Ocean
-starts.
+the command in your own terminal. The guard applies to commands that Ocean
+starts, and to a shell that uses a search path saved from an Ocean shell; see
+[Effects on scripts](#effects-on-scripts).
 
 #### Settings
 
@@ -415,7 +424,8 @@ ocean: bash is paused because the delete guard is not working: REASON. Other too
 
 1. Read `delete_guard.reason` in `/health` and the daemon log.
 2. Check that Ocean's state folder exists, that the daemon can write to it, and
-   that programs may run from there.
+   that programs may run from there. If the self-test did not finish, look for a
+   wrapper named `rm` in the folders that your login files add to `PATH`.
 3. Run any bash command. The daemon repairs the files and tests again, at most
    once a minute.
 4. If bash has to work before you find the cause, restart the daemon with
@@ -424,6 +434,10 @@ ocean: bash is paused because the delete guard is not working: REASON. Other too
 A damaged guard folder is repaired before the next bash call without any of
 this. On macOS the first bash call after a restart can wait a few seconds while
 the system checks the new program files.
+
+Do not share Ocean's state folder between a Mac and a container. Each daemon
+would put its own guard programs in the place of the other's, and commands then
+fail with `cannot execute binary file`.
 
 #### Effects on scripts
 
@@ -436,15 +450,24 @@ the system checks the new program files.
 - `command -v rm` prints `rm` instead of a path, so `[ -x "$(command -v rm)" ]`
   fails. Use `type -P rm` to get a path. The same is true for `unlink` and `mv`.
 - When one of these three fails, `$BASH_COMMAND` in an ERR trap is `return $?`.
-- A wrapper of yours that runs the next `rm` on the search path works. The guard
-  checks the command, runs the wrapper, checks what the wrapper runs, and then
-  skips the wrapper. A wrapper for `find` or `rsync` can run up to eight times
-  first.
+- A wrapper of yours that runs the next `rm` on the search path works when it
+  leaves out its own file or its own folder. The guard checks the command, runs
+  the wrapper, checks what the wrapper runs, and then skips the wrapper. A bash
+  wrapper that expects to be first on the search path, and for example runs the
+  second match, starts itself again without end, because every new bash puts the
+  guard first.
+- A `find` or `rsync` can also run below another one, so the guard skips these
+  only after 64 rounds. A script that nests its own calls deeper than that gets
+  the next `find` on the search path instead of the first.
 - Tools such as CMake and Autoconf save the paths of the programs they find. In
   an Ocean shell that is a path in `delete-guard/bin` in Ocean's state folder,
   which stays the same when the daemon restarts or is updated. The guard then
   also checks these commands when you run the build in your own terminal. To
   save the system's paths, configure the build outside Ocean.
+- A search path that was saved in an Ocean shell, for example in a shell profile
+  or a scheduled job, keeps the guard for whatever uses it. Remove the
+  `delete-guard/bin` entry to undo that. `ocean-update` leaves the entry out of
+  its own schedule.
 
 #### What it does not do
 

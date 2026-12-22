@@ -16,7 +16,9 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use super::rules::{decide, one_file_refusal, Call, Decision, Program, Protected, Refusal};
+use super::rules::{
+    decide, one_file_refusal, rsync_destination, Call, Decision, Program, Protected, Refusal,
+};
 
 /// Names inside a guard folder.
 pub(super) const MARKER: &str = "ocean-delete-guard";
@@ -36,8 +38,10 @@ pub(super) const VAR_TOOL_CALL: &str = "OCEAN_GUARD_TOOL_CALL";
 pub(super) const VAR_HOME: &str = "OCEAN_GUARD_HOME";
 pub(super) const VAR_CONFIG: &str = "OCEAN_GUARD_CONFIG";
 pub(super) const VAR_SELF_TEST: &str = "OCEAN_GUARD_SELF_TEST";
-/// The files of the programs that this command has already gone through.
+/// The programs that this command has already gone through, by name and file.
 pub(super) const VAR_BEHIND: &str = "OCEAN_GUARD_BEHIND";
+/// The local destination of an rsync command that the guard let through.
+pub(super) const VAR_DESTINATION: &str = "OCEAN_GUARD_DESTINATION";
 
 /// Most paths kept in one record line.
 const MAX_PATHS: usize = 20;
@@ -149,6 +153,9 @@ fn program_at(path: &OsStr) -> Option<Program> {
 
 fn run(program: Program) -> i32 {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if program == Program::Rsync && is_checked_server(&args) {
+        return run_real(program, &args);
+    }
     let guard = Guard::from_process();
     let folder = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let refusal = match decide(
@@ -178,6 +185,16 @@ fn run(program: Program) -> i32 {
         ));
     }
     1
+}
+
+/// Whether this is the second half of an rsync command that was checked. On
+/// macOS rsync starts itself again to write to a local destination. That
+/// command does not name the sources, so it does not say where it deletes.
+fn is_checked_server(args: &[OsString]) -> bool {
+    let checked = std::env::var_os(VAR_DESTINATION);
+    checked.is_some()
+        && args.first().is_some_and(|arg| arg == "--server")
+        && args.last() == checked.as_ref()
 }
 
 /// Print a line for the agent. A closed error stream is not a reason to crash.
@@ -402,27 +419,36 @@ fn call_from_env() -> Option<Call> {
 fn run_real(program: Program, args: &[OsString]) -> i32 {
     let name = program.name();
     let mut behind = std::env::var(VAR_BEHIND).unwrap_or_default();
-    // Only a wrapper starts `rm` below `rm`. A real `find` or `rsync` can do
-    // that too, but not many times over.
+    // Only a wrapper starts `rm` below `rm`. A real `find` can do that too, for
+    // example in a script that calls itself for each folder in a folder.
     let rounds = match program {
         Program::Rm | Program::Unlink | Program::Mv => 1,
-        Program::Find | Program::Rsync => 8,
+        Program::Find | Program::Rsync => 64,
     };
-    let passed = |file: &str| behind.split(' ').filter(|other| *other == file).count() >= rounds;
+    // One wrapper can have several names, and going through it as `find` says
+    // nothing about `rm`.
+    let entry = |file: &str| format!("{name}:{file}");
+    let passed = |file: &str| {
+        let entry = entry(file);
+        behind.split(' ').filter(|other| *other == entry).count() >= rounds
+    };
     let path = std::env::var_os("PATH");
     let Some(real) = find_real(OsStr::new(name), path, passed) else {
         say(&format!("ocean: {name}: command not found"));
         return 127;
     };
     behind.push(' ');
-    behind.push_str(&file_id(&real).unwrap_or_default());
+    behind.push_str(&entry(&file_id(&real).unwrap_or_default()));
     // Some systems ship one program that acts by its name, so pass the plain
     // name rather than the path.
-    let error = std::process::Command::new(real)
-        .arg0(name)
-        .args(args)
-        .env(VAR_BEHIND, behind.trim_start())
-        .exec();
+    let mut command = std::process::Command::new(real);
+    command.arg0(name).args(args);
+    command.env(VAR_BEHIND, behind.trim_start());
+    command.env_remove(VAR_DESTINATION);
+    if program == Program::Rsync {
+        command.envs(rsync_destination(args).map(|path| (VAR_DESTINATION, path)));
+    }
+    let error = command.exec();
     say(&format!("ocean: {name}: {error}"));
     126
 }

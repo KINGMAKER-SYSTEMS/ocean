@@ -97,7 +97,9 @@ impl Protected {
                 protected.sealed.push(library.join("Application Support"));
                 protected.locked.push(library.join("Keychains"));
             }
+            let second_path = on_data_volume(&home);
             protected.homes.push(home);
+            protected.homes.extend(second_path);
         }
         for folder in settings_folders {
             if !protected.sealed.contains(&folder) {
@@ -106,6 +108,17 @@ impl Protected {
         }
         protected
     }
+}
+
+/// Where macOS shows the disk that holds `/Users` a second time.
+const MAC_DATA_VOLUME: &str = "/System/Volumes/Data";
+
+/// The second path of a home folder on macOS. It is the same folder, but the
+/// folders above it are others.
+fn on_data_volume(home: &Path) -> Option<PathBuf> {
+    let path = Path::new(MAC_DATA_VOLUME).join(home.strip_prefix("/").ok()?);
+    let id = |path: &Path| Some(id_of(&std::fs::metadata(path).ok()?));
+    (cfg!(target_os = "macos") && id(home)? == id(&path)?).then_some(path)
 }
 
 /// The bash call a command belongs to.
@@ -493,8 +506,9 @@ impl<'a> Rules<'a> {
             return true;
         };
         // On macOS `/tmp`, `/var` and `/etc` are links into `/private`.
+        let like_root = ["/private", MAC_DATA_VOLUME].map(Path::new);
         if item.chain.len() == 2
-            || (cfg!(target_os = "macos") && parent.path == Path::new("/private"))
+            || (cfg!(target_os = "macos") && like_root.iter().any(|path| parent.path == *path))
         {
             return true;
         }
@@ -843,22 +857,52 @@ impl<'a> Rules<'a> {
         if last == 0 {
             return Ok(None); // One path only lists it.
         }
-        let sources = &parsed.operands[..last];
-        // The first path is always a source.
-        let targets = &parsed.operands[last.saturating_sub(parsed.uncertain).max(1)..];
-        let local = |paths: &[OsString]| -> Vec<OsString> {
-            let local = paths.iter().filter(|path| !is_remote(path));
-            local.cloned().collect()
-        };
         let mut items = Vec::new();
         if parsed.deletes {
-            // rsync writes through a link to the folder behind it.
-            items.extend(self.items(&local(targets), true)?);
+            // The first path is always a source.
+            for target in last.saturating_sub(parsed.uncertain).max(1)..=last {
+                items.extend(self.mirrored(&parsed, target)?);
+            }
         }
+        let staying = items.len();
         if parsed.removes_sources {
-            items.extend(self.items(&local(sources), false)?);
+            let sources = parsed.operands[..last].iter();
+            let local: Vec<_> = sources.filter(|path| !is_remote(path)).cloned().collect();
+            items.extend(self.items(&local, false)?);
         }
-        self.sweep(&items, false)
+        let rules = items
+            .iter()
+            .map(|item| (item, self.judge_sweep(item, false)));
+        let outcome = self.settle(&items, rules)?;
+        // A folder that rsync copies to stays, so it leaves nothing empty.
+        self.check_emptied(&items, &items[staying..].iter().collect::<Vec<_>>())?;
+        Ok(outcome)
+    }
+
+    /// The folders in which `rsync --delete` deletes when the operand at
+    /// `target` is the destination: `dest/src` for the source `src`, and
+    /// `dest` itself for `src/`.
+    fn mirrored(&self, parsed: &RsyncArgs, target: usize) -> Result<Vec<Item>, Refusal> {
+        let (sources, target) = (&parsed.operands[..target], &parsed.operands[target]);
+        if is_remote(target) {
+            return Ok(Vec::new());
+        }
+        let mut whole = parsed.whole_target;
+        let mut folders = Vec::new();
+        for source in sources {
+            match name_in_target(source) {
+                Some(name) => folders.push(Path::new(target).join(name).into_os_string()),
+                None => whole = true,
+            }
+        }
+        // rsync writes through a link to the folder behind it.
+        let mut items = self.items(&folders, true)?;
+        // A file is only replaced, as it is without `--delete`.
+        items.retain(|item| item.meta.is_dir());
+        if whole {
+            items.extend(self.items(std::slice::from_ref(target), true)?);
+        }
+        Ok(items)
     }
 }
 
@@ -1367,6 +1411,8 @@ struct RsyncArgs {
     /// parser does not know. Then the destination is an earlier one.
     uncertain: usize,
     deletes: bool,
+    /// The names of the sources do not say where in the destination it deletes.
+    whole_target: bool,
     removes_sources: bool,
     dry_run: bool,
 }
@@ -1385,21 +1431,33 @@ impl RsyncArgs {
                 }
             } else if let Some(name) = bytes.strip_prefix(b"--") {
                 let name = String::from_utf8_lossy(name);
-                match &*name {
+                let (name, attached) = match name.split_once('=') {
+                    Some((name, _)) => (name, true),
+                    None => (&*name, false),
+                };
+                parsed.whole_target |=
+                    matches!(name, "relative" | "files-from" | "delete-missing-args");
+                match name {
                     "del" => parsed.deletes = true,
                     "remove-source-files" | "remove-sent-files" => parsed.removes_sources = true,
                     "dry-run" | "list-only" => parsed.dry_run = true,
                     name if name.starts_with("delete") => parsed.deletes = true,
                     name if RSYNC_VALUES.contains(&name) => {
-                        rest.next();
+                        if !attached {
+                            rest.next();
+                        }
                     }
                     name if name.starts_with("no-") || RSYNC_FLAGS.contains(&name) => {}
-                    name => after_unknown = !name.contains('='),
+                    _ => {
+                        parsed.whole_target = true;
+                        after_unknown = !attached;
+                    }
                 }
             } else if bytes.len() > 1 && bytes[0] == b'-' {
                 for (at, flag) in bytes.iter().enumerate().skip(1) {
                     match flag {
                         b'n' => parsed.dry_run = true,
+                        b'R' => parsed.whole_target = true,
                         b'e' | b'f' | b'T' | b'M' | b'B' | b'@' => {
                             if at + 1 == bytes.len() {
                                 rest.next();
@@ -1420,6 +1478,22 @@ impl RsyncArgs {
         self.operands.push(operand.to_os_string());
         self.uncertain = if may_be_value { self.uncertain + 1 } else { 0 };
     }
+}
+
+/// The local path that an rsync command copies to, if that is certain.
+pub(super) fn rsync_destination(args: &[OsString]) -> Option<OsString> {
+    let mut parsed = RsyncArgs::parse(args);
+    let certain = parsed.uncertain == 0 && parsed.operands.len() > 1;
+    let destination = parsed.operands.pop().filter(|_| certain)?;
+    (!is_remote(&destination)).then_some(destination)
+}
+
+/// The name that a source gets in the destination. `None` when rsync copies
+/// what is in the source, or when another computer decides what it names.
+fn name_in_target(source: &OsStr) -> Option<&OsStr> {
+    let name = source.as_bytes().rsplit(|byte| *byte == b'/').next()?;
+    let itself = !matches!(name, b"" | b"." | b"..") && !is_remote(source);
+    itself.then(|| OsStr::from_bytes(name))
 }
 
 /// `host:path`, `host::module` or `rsync://host/path`.

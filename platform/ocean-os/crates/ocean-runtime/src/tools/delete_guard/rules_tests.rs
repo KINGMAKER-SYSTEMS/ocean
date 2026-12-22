@@ -214,6 +214,23 @@ fn the_root_the_home_folder_and_its_parents_are_refused() {
         "find ~/.. -name x -delete",
         "find / -name x -delete",
     ]);
+    // The rules are the same where macOS shows these folders a second time.
+    #[cfg(target_os = "macos")]
+    {
+        sample.refuses(&[
+            "rm -rf /System/Volumes/Data",
+            "rm -rf /System/Volumes",
+            "rm -rf /System/Volumes/Data/Users",
+            "rm -rf /System/Volumes/Data/Applications",
+            "mv /System/Volumes/Data /elsewhere",
+            "find /System/Volumes/Data -type f -delete",
+            "find /System/Volumes/Data -name *.log -delete",
+            "rsync -a --delete build/ /System/Volumes/Data/",
+        ]);
+        let again = format!("/System/Volumes/Data{}", sample.home().display());
+        sample.refuses(&[&format!("rm -rf {again}"), &format!("rm -rf {again}/dev")]);
+        sample.passes(&[&format!("rm -rf {again}/dev/other")]);
+    }
     let mut parent = sample.home();
     while parent.pop() {
         sample.refuses(&[&format!("rm -rf {}", parent.display())]);
@@ -422,6 +439,7 @@ fn the_root_folder_of_a_disk_is_kept() {
         format!("find {disk} -type f -delete"),
         format!("find {disk}/letters {disk}/photos -delete"),
         format!("rsync -a --delete build/ {disk}/"),
+        format!("rsync -a --delete backup/disk {elsewhere}/../Volumes"),
     ];
     let refused: Vec<&str> = refused.iter().map(String::as_str).collect();
     sample.passes(&refused);
@@ -433,6 +451,11 @@ fn the_root_folder_of_a_disk_is_kept() {
         &format!("find {disk} -name .DS_Store -delete"),
         &format!("find {disk}/photos -delete"),
         &format!("rsync -a --delete build/ {disk}/photos/"),
+        // Backups that delete only in the folders they copy, also when these
+        // are all that the disk has.
+        &format!("rsync -a --delete ~/.config ~/.ssh {disk}/"),
+        &format!("rsync -a --delete --exclude node_modules ~/dev {disk}"),
+        &format!("rsync -avh --progress --delete ~/letters ~/photos {disk}/"),
     ]);
     // Also when a turn runs there.
     let sample = sample.working_in(&disk);
@@ -906,5 +929,47 @@ fn rsync_checks_what_it_would_delete() {
         "rsync -a --delete src/ build/",
         "rsync -a --delete src/ ~/dev/project",
         "rsync --version",
+    ]);
+}
+
+#[test]
+fn rsync_deletes_only_in_the_folders_it_copies() {
+    let sample = Sample::new();
+    sample.write("~/Documents/src", "a file");
+    std::fs::create_dir(sample.expand("~/Documents/build")).unwrap();
+    std::fs::create_dir(sample.expand("~/.config/app/a/b/c/build")).unwrap();
+    sample.passes(&[
+        "rsync -a --delete build ~/Documents/",
+        "rsync -a --delete ../project/build ~/Documents",
+        "rsync -a --delete --exclude=x src build ~/Documents/",
+        "rsync -a --delete src build new ~/Documents/ --no-perms",
+        "rsync -a --delete new-folder ~/",
+        "rsync -a --delete build ~/.config/app/a/b/c",
+        // A file is only replaced.
+        "rsync -a --delete copy/.zshrc ~/",
+        "rsync -a --delete copy/hosts.yml copy/config.yml ~/.config/gh/",
+    ]);
+    sample.refuses(&[
+        // The folder it copies to is itself protected.
+        "rsync -a --delete copy/Documents ~/",
+        "rsync -a --delete copy/.config ~",
+        "rsync -a --delete build copy/gh ~/.config/",
+        "rsync -a --delete copy/me ~/..",
+        "rsync -a --delete build copy/Documents ~/ --new-option 5",
+        // These copy what is in the source.
+        "rsync -a --delete build/ ~/Documents/",
+        "rsync -a --delete build/. ~/Documents/",
+        "rsync -a --delete . ~/Documents/",
+        "rsync -a --delete build/.. ~/Documents/",
+        "rsync -a --delete src build/ ~/Documents/",
+        // The name of the source does not say what is copied, or where to.
+        "rsync -a --delete host:build ~/Documents/",
+        "rsync -aR --delete build ~/Documents/",
+        "rsync -a --relative --delete build ~/Documents/",
+        "rsync -a --delete --files-from list build ~/Documents/",
+        "rsync -a --delete --files-from=list build ~/Documents/",
+        "rsync -a --delete --new-option=5 build ~/Documents/",
+        // This one deletes files that have no source.
+        "rsync -a --delete-missing-args gone/one.txt ~/Documents/",
     ]);
 }

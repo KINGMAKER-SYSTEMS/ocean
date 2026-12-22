@@ -410,6 +410,7 @@ impl Launch {
             program::VAR_TOOL_CALL,
             program::VAR_SELF_TEST,
             program::VAR_BEHIND,
+            program::VAR_DESTINATION,
         ] {
             launch.set(name, None);
         }

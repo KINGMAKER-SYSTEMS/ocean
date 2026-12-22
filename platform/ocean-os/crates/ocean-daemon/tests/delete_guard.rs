@@ -769,6 +769,23 @@ fn rsync_still_works() {
         bed.allowed("mkdir out && touch out/old && rsync -a --delete src/ out/")
             .await;
         assert!(!bed.exists("dev/project/out/old"));
+        // Without the slash it deletes only in the folder of that name.
+        bed.allowed("mkdir -p ~/Documents/src && touch ~/Documents/src/old")
+            .await;
+        bed.allowed("rsync -a --delete src ~/Documents/").await;
+        assert!(bed.exists("Documents/src/main.rs") && bed.exists("Documents/one.txt"));
+        assert!(!bed.exists("Documents/src/old"));
+        bed.refused("rsync -a --delete src/ ~/Documents/").await;
+        // The half of rsync that writes counts as checked only below a command
+        // that was checked for the same folder.
+        bed.refused("rsync --server -r --delete . ~/Documents/")
+            .await;
+        bed.script("local-shell", "#!/bin/sh\nshift\nexec \"$@\"\n");
+        bed.refused(&format!(
+            "rsync -a --delete -e {}/bin/local-shell src/ host:\"$HOME/Documents/\"",
+            bed.root.display()
+        ))
+        .await;
     });
 }
 
@@ -1250,7 +1267,7 @@ fn a_wrapper_that_runs_the_next_program_on_the_path_works() {
             let wrapper = |run: &str| {
                 format!(
                     "#!/bin/bash\nname=${{0##*/}}\necho >>\"$TMPDIR/rounds\"\n\
-                     [ \"$(grep -c '' \"$TMPDIR/rounds\")\" -lt 30 ] || exit 99\n\
+                     [ \"$(grep -c '' \"$TMPDIR/rounds\")\" -lt 100 ] || exit 99\n\
                      for next in $(type -aP \"$name\"); do\n  \
                      [ \"$next\" -ef \"$0\" ] || {{ {run} \"$next\" \"$@\"; exit; }}\ndone\n"
                 )
@@ -1274,7 +1291,7 @@ fn a_wrapper_that_runs_the_next_program_on_the_path_works() {
                 assert!(!bed.exists("dev/project/build"));
                 bed.refill().await;
                 bed.allowed("find build -delete").await;
-                assert!(rounds() < 30, "`{run}`");
+                assert!(rounds() < 100, "`{run}`");
                 assert!(!bed.exists("dev/project/build"));
                 bed.refill().await;
                 bed.refused("rm -rf ~/.config/gh").await;
@@ -1286,6 +1303,25 @@ fn a_wrapper_that_runs_the_next_program_on_the_path_works() {
             bed.allowed(r"find . -maxdepth 0 -exec sh -c 'find . -maxdepth 0' \;")
                 .await;
             assert_eq!(rounds(), 2);
+            // Nor are many, in a script that calls itself for each folder.
+            let walk =
+                "#!/bin/sh\nfind \"$1\" -mindepth 1 -maxdepth 1 -type d -exec \"$0\" {} \\;\n";
+            write_program(&bed.root.join("tmp/walk"), walk);
+            bed.allowed("mkdir -p d/2/3/4/5/6/7/8/9/10/11/12 && \"$TMPDIR/walk\" d")
+                .await;
+            assert_eq!(rounds(), 12);
+            // One script under several names, which moves files to a trash
+            // folder as `rm`.
+            let script = "#!/bin/sh\nname=${0##*/}\necho \"$name\" >>\"$TMPDIR/rounds\"\n\
+                 [ \"$name\" = rm ] || exec \"/usr/bin/$name\" \"$@\"\n\
+                 mkdir -p \"$TMPDIR/trash\" && exec /bin/mv \"$@\" \"$TMPDIR/trash\"\n";
+            write_program(&folder.join("rm"), script);
+            std::fs::remove_file(folder.join("find")).unwrap();
+            std::fs::hard_link(folder.join("rm"), folder.join("find")).unwrap();
+            bed.allowed(r"find build -name out -exec rm {} \;").await;
+            assert_eq!(rounds(), 2);
+            assert!(!bed.exists("dev/project/build/out"));
+            assert!(bed.root.join("tmp/trash/out").exists());
         },
     );
 }

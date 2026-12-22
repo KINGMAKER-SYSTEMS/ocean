@@ -195,7 +195,9 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
     unsure, and must never store command text. As root in another user's guard
     folder, which `sudo` causes, it must not create a file there. Links to it
     must work like the program, so find the guard folder through `own_program`.
-    It must not start the same wrapper again and again.
+    It must not start the same wrapper again and again. On macOS rsync starts
+    `rsync --server` for a local destination, without naming the sources; it
+    counts as checked only below a command checked for the same destination.
   - `delete_guard/host.rs` owns the guard folder, the environment of each call,
     the record and the self-test. When the guard does not work, bash refuses
     every command. Each new way to start a shell must apply `Launch`. Commands
