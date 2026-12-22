@@ -40,7 +40,7 @@ impl PyRe {
     }
 
     /// `pattern.search(text)`.
-    pub fn search<'t>(&self, text: &'t str) -> Option<Captures<'t>> {
+    pub fn search<'t>(&self, text: &'t str) -> Option<Captures<'t, str>> {
         self.search.captures(text).ok().flatten()
     }
 
@@ -49,12 +49,12 @@ impl PyRe {
     }
 
     /// `pattern.match(text)`: anchored at the start.
-    pub fn match_<'t>(&self, text: &'t str) -> Option<Captures<'t>> {
+    pub fn match_<'t>(&self, text: &'t str) -> Option<Captures<'t, str>> {
         self.at_start.captures(text).ok().flatten()
     }
 
     /// `pattern.fullmatch(text)`.
-    pub fn fullmatch<'t>(&self, text: &'t str) -> Option<Captures<'t>> {
+    pub fn fullmatch<'t>(&self, text: &'t str) -> Option<Captures<'t, str>> {
         self.full.captures(text).ok().flatten()
     }
 
@@ -64,7 +64,7 @@ impl PyRe {
 
     /// `pattern.sub(repl, text, count)` (`count` 0: every match). After an
     /// empty match the search moves on one character, as in Python.
-    pub fn sub(&self, text: &str, count: usize, mut repl: impl FnMut(&Captures<'_>) -> String) -> String {
+    pub fn sub(&self, text: &str, count: usize, mut repl: impl FnMut(&Captures<'_, str>) -> String) -> String {
         let mut out = String::new();
         let mut last = 0;
         let mut pos = 0;
@@ -109,7 +109,7 @@ impl PyRe {
 }
 
 /// The text of group `i`, or "" when it did not take part.
-pub fn group<'t>(c: &Captures<'t>, i: usize) -> &'t str {
+pub fn group<'t>(c: &Captures<'t, str>, i: usize) -> &'t str {
     c.get(i).map_or("", |m| m.as_str())
 }
 

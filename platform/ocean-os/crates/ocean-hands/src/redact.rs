@@ -97,7 +97,7 @@ static ID_LABEL: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Every match replaced by `replace`. An engine error hides the rest of the text.
-fn sub(pattern: &Regex, text: &str, replace: impl Fn(&Captures<'_>) -> String) -> String {
+fn sub(pattern: &Regex, text: &str, replace: impl Fn(&Captures<'_, str>) -> String) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
     for found in pattern.captures_iter(text) {

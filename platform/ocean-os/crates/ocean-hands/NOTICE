@@ -10,7 +10,7 @@
 
 Copyright (c) 2026 Freefall contributors
 
-The copies differ from their source only in module paths, comments, and small
-changes that let them build with the `fancy-regex` version Ocean already uses.
+The copies differ from their source only in module paths, comments and
+formatting.
 `tests/fixtures/gate_cases.json` keeps an eighth of the source's texts and all of
 its other cases. See `LICENSE` for the MIT terms.

@@ -11,15 +11,18 @@ description = "Computer-control parts for Ocean OS: the command lines a model wr
 [lints.rust]
 warnings = "deny"
 
-# Style only: Freefall supports Rust 1.85, which lacks the newer helpers these
-# lints suggest. Allowed so the copies keep matching their source.
+# Style only: Freefall supports Rust 1.85, which lacks the newer syntax and
+# helpers these lints suggest. Allowed so the copies keep matching their source.
 [lints.clippy]
+collapsible_if = "allow"
 manual_is_multiple_of = "allow"
 manual_pop_if = "allow"
 
 [dependencies]
-# Freefall's rules use look-around, which `regex` does not have.
-fancy-regex = "0.16"
+# Freefall's rules use look-around, which `regex` does not have. This is the
+# version they were measured with: on 0.16 two rules slow down faster than the
+# text grows (`tests/gate_backtracking.rs`).
+fancy-regex = { version = "=0.20.2", default-features = false, features = ["std", "unicode", "perf"] }
 regex.workspace = true
 serde_json.workspace = true
 
