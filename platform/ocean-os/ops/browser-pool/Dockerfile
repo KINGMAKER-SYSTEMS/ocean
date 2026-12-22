@@ -1,6 +1,9 @@
 # Per-session browser computer leased by the browser pool.
 # Chromium (headful, on Xvfb) with CDP on 9222 and noVNC on 6080.
 # No host mounts and no credentials are baked into this image.
+# xdotool (about 0.3 MB with libxdo3) lets the pool run the desktop action
+# allow-list (mouse, keyboard) with `docker exec`; it needs no capability and
+# writes nothing. Screenshots need no package: Xvfb -fbdir, see entrypoint.sh.
 # debian:bookworm-slim publishes linux/amd64 and linux/arm64.
 FROM debian:bookworm-slim
 
@@ -16,6 +19,7 @@ RUN apt-get update \
       openbox \
       xvfb \
       x11vnc \
+      xdotool \
       novnc \
       websockify \
       fonts-liberation \

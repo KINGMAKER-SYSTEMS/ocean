@@ -286,6 +286,28 @@ and the API, then drains the pool.
 The pool removes `OCEAN_BROWSER_POOL_TOKEN` from its own environment after
 reading it, so child processes never see it.
 
+### Desktop actions
+
+Agents can use the whole computer in their box, not only the browser. The pool
+runs a fixed list of actions inside the box with `docker exec` (argv only, no
+shell): `screenshot`, `screen_size`, `move`, `click`, `drag`, `type`, `key` and
+`scroll`. Send `POST /sessions/{id}/desktop` with a body such as
+`{"action": "click", "x": 100, "y": 200}`. A screenshot answers `image/png`;
+everything else answers `{"result": ...}`.
+
+Coordinates must be inside the 1280x800 screen, `type` takes at most 2000
+characters, and `key` takes a name from a fixed list with optional modifiers
+(for example `ctrl+c` or `alt+f4`). An unknown action or parameter is 400
+`invalid_action`. One action runs at a time per box. Each has a timeout and an
+output cap (504 `action_timeout`, 502 `output_too_large`). Actions are refused
+with 503 while the pool is draining or the isolation check is failing, and
+with 404 `not_found` when the session holds no live lease.
+
+Input uses `xdotool`, the one package this adds to the box image (under 1 MB,
+estimated). Screenshots need no package: Xvfb keeps the screen in a file on
+the box's tmpfs (`/tmp/ocean-screen`) and the pool turns it into a PNG. Rebuild
+the box image after updating; an older image has no `xdotool`.
+
 ### Isolation
 
 Session networks use `10.213.0.0/16` (one /24 each, bridges named `obp-*`).
@@ -443,7 +465,7 @@ environment, not on its command line. Put the same token in the daemon's auth
 file as `{"browser-pool": {"key": "<token>"}}`, or in its environment as
 `OCEAN_BROWSER_POOL_TOKEN`.
 
-**What the installer sets.** It copies `pool_service.py` and `gateway.py` to
+**What the installer sets.** It copies `pool_service.py`, `gateway.py` and `desktop_actions.py` to
 `~/.local/share/ocean/browser-pool/` (seed profiles go in `seeds/` there), builds
 the image from the checkout, and loads the LaunchAgent
 `dev.risingtides.ocean-browser-pool`. It passes `--min-free-gb 5`, because the
@@ -654,6 +676,78 @@ docker network rm ocean-browser-pool-session-1
   with about 90 MB of resources) and its Mesa and GTK stack are most of it.
   The amd64 build was not run on this host.
 - Contract checks: `cd platform/ocean-os/ops && python3 -B -m unittest test_browser_pool_image`.
+
+## Phone pool (prototype)
+
+Status: a design and an offline prototype. Nothing is deployed, no phone has
+ever been started, and no Docker image has been built. The design is in
+[`docs/specs/2026-12-21-ocean-vm-phone-box.md`](../docs/specs/2026-12-21-ocean-vm-phone-box.md).
+
+`ops/phone-pool/` holds code for a disposable Android phone per agent session.
+`PooledPhoneRuntime` extends the browser pool's `DockerRuntime` and
+`PhonePoolService` extends its `PoolService`, so phones get the same lease
+cap, disk floor, idle expiry, restart reconcile and isolation check as
+desktops. Each session is two containers on its own Docker network:
+
+- The phone: a privileged redroid container (`redroid/redroid:14.0.0_64only-240527`)
+  with `/data` on a named volume.
+- The viewer: an unprivileged sidecar (`ocean-phone-viewer`) that shares the
+  phone's network namespace. It runs adb, scrcpy on Xvfb, x11vnc and noVNC
+  (port 6080). The phone's adb port 5555 is never published. Only noVNC is
+  published, on `127.0.0.1`.
+
+The viewer has a control VNC password and a separate view-only one, so x11vnc
+itself enforces view-only. Agent actions run adb inside the viewer from a
+closed list: `tap`, `swipe`, `type`, `key`, `open_url`, `launch`,
+`install_apk`, `screenshot`, `ui_dump`, `list_packages` and `screen_size`.
+Arguments are checked and shell-quoted first. Apps that need Google Play
+services do not work, and nothing here passes Play Integrity.
+
+The browser pool serves phones when it is started with
+`--phone-docker "<docker command for the phone VM>"` (or
+`OCEAN_PHONE_POOL_DOCKER`). Related flags: `--phone-max-sessions` (default 4),
+`--phone-min-free-gb` (default 10), `--phone-apk-root` and
+`--phone-egress-fix-command`. Without `--phone-docker` a phone request answers
+503 `phone_unavailable` and desktops work as before.
+
+- `POST /sessions` takes `"kind": "phone"` (default `"desktop"`; anything else
+  is 400 `invalid_kind`). A phone takes no seed profile (400
+  `seed_unsupported`). The lease is handed out once Android has booted.
+- `DELETE /sessions/{id}?kind=phone` and `POST /sessions/{id}/renew?kind=phone`
+  address the phone. A session can hold a desktop and a phone at once.
+- `POST /sessions/{id}/phone` runs one action from the list above, with the
+  same answers and refusals as a desktop action.
+- `GET /sessions` shows each lease's `kind`. `GET /health` has a `phone` block
+  (`null` without a phone runtime) with `status`, `sessions` and
+  `max_sessions`.
+- Phone watch and control links go through the same gateway port as desktops,
+  under `/p/`.
+
+In `ocean.toml`, `[browser] backend = "remote"` gives agents the `desktop_*`
+tools; add `phones = true` for the `phone_*` tools. The operator's Computers
+grid shows each phone as its own tile beside the session's computer.
+
+Stage 0 is the one-time operator step on the host that will run phones. Do it
+before anything else. It needs the host owner's OK on a shared machine.
+
+1. Create a dedicated VM with no host mounts:
+   `colima start --profile ocean-phones --vm-type vz --arch aarch64 --cpus 8 --memory 16 --disk 40 --mount none --runtime docker`.
+2. Install `linux-modules-extra-$(uname -r)` in the VM, make `binder_linux`
+   load at boot with `devices=binder,hwbinder,vndbinder`, and load it now.
+3. Pull the pinned redroid image and build `ocean-phone-viewer` from
+   `ops/phone-pool` (it needs the `SCRCPY_SERVER_SHA256` build argument).
+4. Run the proof commands in section 7 of the spec (`uname -r`, `dpkg -s`,
+   `modprobe`, `ls /dev/binder*`, `getconf PAGESIZE`, `/proc/filesystems`,
+   `docker images`). If the page size is not 4096 or the binder devices are
+   missing, stop: the design does not hold on that host.
+
+The exact commands are in section 8 of the spec. Checks run offline, with no
+Docker:
+
+```sh
+cd platform/ocean-os
+python3 -B -m unittest discover -s ops/phone-pool -p 'test_*.py'
+```
 
 ## Run from source
 

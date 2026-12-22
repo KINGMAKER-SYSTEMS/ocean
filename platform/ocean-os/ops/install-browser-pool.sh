@@ -85,21 +85,22 @@ VM_HOST_DISK_GIB=$((VM_DISK_GIB + VM_ROOT_DISK_GIB))
 DEFAULT_COLIMA_HOME="$HOME/.local/share/ocean/colima"
 export COLIMA_HOME="${COLIMA_HOME:-$DEFAULT_COLIMA_HOME}"
 POOL_DIR="$HOME/.local/share/ocean/browser-pool"
-# pool_service.py imports gateway.py from its own directory; both are copied
-# out of the checkout and promoted or restored together.
-POOL_FILES=(pool_service.py gateway.py)
+# pool_service.py imports the others from its own directory; all are copied
+# out of the checkout and promoted or restored together. The FILE_* arrays
+# below need one entry per file.
+POOL_FILES=(pool_service.py gateway.py desktop_actions.py)
 LOG_DIR="$HOME/Library/Logs/ocean-browser-pool"
 TOKEN_FILE="$HOME/.config/ocean-rs/browser-pool.env"
 PLIST_DST="$HOME/Library/LaunchAgents/$LABEL.plist"
 LOCK="$HOME/.local/share/ocean/.browser-pool-install-lock"
 PLIST_BACKUP=""
-FILE_BACKUP=("" "")
-FILE_CREATED=(0 0)
+FILE_BACKUP=("" "" "")
+FILE_CREATED=(0 0 0)
 KEEP_BACKUP=0
 PROMOTING=0
 LOCK_HELD=0
 PLIST_TMP=""
-FILE_TMP=("" "")
+FILE_TMP=("" "" "")
 TOKEN_TMP=""
 cleanup() {
   local status=$?
@@ -114,7 +115,7 @@ cleanup() {
     fi
   fi
   [[ -z "$PLIST_TMP" ]] || rm -f "$PLIST_TMP"
-  for i in 0 1; do
+  for i in "${!POOL_FILES[@]}"; do
     [[ -z "${FILE_TMP[i]}" ]] || rm -f "${FILE_TMP[i]}"
     if [[ -n "${FILE_BACKUP[i]}" && "$KEEP_BACKUP" == 0 ]]; then rm -f "${FILE_BACKUP[i]}"; fi
   done
@@ -518,7 +519,7 @@ plutil -lint "$PLIST_TMP" >/dev/null || fail "Rendered LaunchAgent is not a vali
 if grep -Eq '__[[:alnum:]_]+__' "$PLIST_TMP"; then
   fail "Unresolved placeholders in rendered LaunchAgent."
 fi
-for i in 0 1; do
+for i in "${!POOL_FILES[@]}"; do
   FILE_TMP[i]="$(mktemp "$POOL_DIR/.pool_service.XXXXXX")"
   cp "$REPO/ops/browser-pool/${POOL_FILES[i]}" "${FILE_TMP[i]}"
 done
@@ -536,7 +537,7 @@ if [[ -e "$PLIST_DST" ]]; then
 elif [[ "$WAS_LOADED" == 1 ]]; then
   fail "Cannot safely reload a loaded job without its previous plist."
 fi
-for i in 0 1; do
+for i in "${!POOL_FILES[@]}"; do
   if [[ -e "$POOL_DIR/${POOL_FILES[i]}" ]]; then
     FILE_BACKUP[i]="$(mktemp "$POOL_DIR/.pool_service.backup.XXXXXX")"
     cp -p "$POOL_DIR/${POOL_FILES[i]}" "${FILE_BACKUP[i]}"
@@ -548,7 +549,7 @@ done
 restore_previous() {
   # Restore disk state even if launchd observation/recovery is unavailable.
   local i
-  for i in 0 1; do
+  for i in "${!POOL_FILES[@]}"; do
     if [[ -n "${FILE_BACKUP[i]}" ]]; then
       mv -f "${FILE_BACKUP[i]}" "$POOL_DIR/${POOL_FILES[i]}" || return 1
       FILE_BACKUP[i]=""
@@ -634,7 +635,7 @@ if unload_if_loaded; then
       exit 1
     fi
   done
-  for i in 0 1; do
+  for i in "${!POOL_FILES[@]}"; do
     mv -f "${FILE_TMP[i]}" "$POOL_DIR/${POOL_FILES[i]}" || exit 1
     FILE_TMP[i]=""
   done
