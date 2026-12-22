@@ -13,6 +13,7 @@ pub mod prompt_capture;
 pub mod providers;
 mod readiness;
 pub mod retry;
+pub mod session_goal;
 pub mod stream;
 pub mod tool_args;
 pub mod types;

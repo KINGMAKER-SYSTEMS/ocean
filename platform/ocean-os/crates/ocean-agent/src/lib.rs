@@ -9,9 +9,9 @@ use anyhow::Context;
 use async_trait::async_trait;
 use ocean_core::{
     ImageMeta, PendingContinuation, PermissionMode, Project, ProjectId, PromptImage, PromptRequest,
-    PromptResponse, RequestId, SessionDetail, SessionId, SessionRunState, SessionSummary,
-    SessionToolContext, SessionTranscriptEntry, TokenUsage, TURN_ORIGIN_CONTINUATION,
-    TURN_ORIGIN_ROOM,
+    PromptResponse, RequestId, SessionDetail, SessionGoal, SessionGoalUpdate, SessionId,
+    SessionRunState, SessionSummary, SessionToolContext, SessionTranscriptEntry, TokenUsage,
+    TURN_ORIGIN_CONTINUATION, TURN_ORIGIN_ROOM,
 };
 use ocean_protocol::{AssistantMessage, Content, Message, Model, StopReason, Usage};
 use ocean_providers::{
@@ -34,7 +34,9 @@ use serde_json::Value;
 /// The stored session record, re-exported so callers of
 /// [`AgentRuntime::interrupted_turn_sessions`] can read a candidate without a
 /// dependency on the private `session` module.
-pub use session::{Session as StoredSession, TitleSource};
+pub use session::{
+    Session as StoredSession, SessionGoalError, TitleSource, SESSION_GOAL_MAX_BYTES,
+};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
@@ -259,6 +261,8 @@ pub struct SessionModelConfig {
     /// Provenance of `title`: `auto` when derived from a turn prompt, `user`
     /// when set explicitly. `None` when the session has no title yet.
     pub title_source: Option<TitleSource>,
+    /// The session goal, active or done. `None` when there is none.
+    pub goal: Option<SessionGoal>,
 }
 
 impl SessionModelConfig {
@@ -270,6 +274,7 @@ impl SessionModelConfig {
             client_type: session.client_type,
             title: session.title,
             title_source: session.title_source,
+            goal: session.goal,
         }
     }
 
@@ -2594,6 +2599,26 @@ impl AgentRuntime {
         Ok(true)
     }
 
+    /// Set, complete or clear a persisted session's goal (session-config RPC v1).
+    /// Holds the same per-session lease as the run path and leaves the model pin
+    /// and `config_revision` alone. Returns the stored config and whether the
+    /// goal changed, `Ok(None)` when no such session exists, and a
+    /// [`SessionGoalError`] when the update is refused.
+    pub fn update_session_goal_with_lease(
+        &self,
+        lease: &SessionOperationLease,
+        update: SessionGoalUpdate,
+    ) -> anyhow::Result<Option<(SessionModelConfig, bool)>> {
+        let Some(mut session) = session::load_resumable(&self.config_dir, lease.id)? else {
+            return Ok(None);
+        };
+        let changed = session.update_goal(update)?;
+        if changed {
+            session::save(&self.config_dir, &session)?;
+        }
+        Ok(Some((SessionModelConfig::from_session(session), changed)))
+    }
+
     /// Read the authoritative public session projection under the same mutation
     /// lane as turns/compact/config/message append. This is refresh-only: it
     /// performs no provider call and never changes persistence.
@@ -3724,6 +3749,14 @@ impl AgentRuntime {
         // arrived on — robust to session reuse across surfaces (the system
         // prompt alone isn't, since a resumed session can switch surfaces).
         // On a detected surface switch (Fix 3), lead with a one-line notice.
+        // The session goal follows the flag: it changes between turns, so it
+        // belongs in the new message, not in the cached system prompt. A replay
+        // keeps the message, and the goal in it, that was already accepted.
+        let goal_block = if reuse_accepted_user {
+            String::new()
+        } else {
+            session.next_goal_block()
+        };
         let user_text = {
             let flag = system_prompt::surface_flag(req.client_type.as_deref());
             let mut out = String::new();
@@ -3732,6 +3765,7 @@ impl AgentRuntime {
                 out.push_str(&compose_surface_switch_notice(flag, from));
             }
             out.push_str(&format!("[{flag}] "));
+            out.push_str(&goal_block);
             out.push_str(&req.prompt);
             out
         };
@@ -6847,6 +6881,7 @@ mod session;
 #[cfg(test)]
 mod tests {
     mod context_checkpoint;
+    mod session_goal;
     #[cfg(unix)]
     mod web_search;
 
@@ -12673,6 +12708,7 @@ done
             client_type: Some("test".into()),
             title: None,
             title_source: None,
+            goal: None,
         };
 
         assert!(config(1).is_session_pinned("fake-ok"));
@@ -12691,6 +12727,7 @@ done
                 client_type: None,
                 title: None,
                 title_source: None,
+                goal: None,
             };
             assert_eq!(config.model_spec(), route.id);
             let selection = ocean_providers::resolve_model_selection(&ProviderEnv {
