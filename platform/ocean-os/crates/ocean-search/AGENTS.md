@@ -28,6 +28,11 @@ engine over `ocean-walker`.
   before worker staging as well as through validated finite maxima and ordered commit.
 - Treat the supplied root as explicit: descendant hidden/ignore/pruning policy
   must not silently reject a direct file root. Zero output limits admit no candidates.
+- `line_rule`, `ignore_rules`, `skip_node_modules` and `resolve_root` default to
+  the donor's behavior. `RustLines`, `Git`, `false` and `true` select the rules
+  of the live `grep` tool, and `tests/search_parity.rs` runs with them. Resolve
+  the root at most once, before the walk, and do not use the CRLF mode of the
+  regex library, which is a different line rule.
 - Keep deterministic path-window completion through ocean-walker's centralized
   helper. Heartbeat before validation and successful return, around I/O, during
   callbacks, and during commit. Interruption never returns partial success.
@@ -53,6 +58,8 @@ PCRE2, regex repair, auto-multiline, oversized-prefix search, or runtime policy.
   byte counts, `node_modules` globs, `compile_globs` count/byte limits,
   `path_output_saturated` limit boundaries, `content_text_bytes` context
   byte sums, and `display_path` unix projections.
+- For the line rule, root resolution, `node_modules` and skip counters, run
+  `cargo test -p ocean-search --test grep_rules`.
 - `cargo test -p ocean-search`
 - `cargo test -p ocean-runtime --test search_parity`
 - `cargo clippy -p ocean-search --all-targets -- -D warnings`
