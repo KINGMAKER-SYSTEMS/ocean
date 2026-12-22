@@ -1072,6 +1072,10 @@ def classify(a, cand: Optional[Candidate], ob: Optional[Observation]) -> Verdict
 
     elif do in ("open", "activate"):
         classify_open(a.app or "", v)
+        from .actions import app_called, installed_app_names
+        called = app_called(a.app or "", installed_app_names())
+        if called and called != a.app:
+            classify_open(called, v)        # a short name is rated as the app it opens, too
 
     elif do == "drag":
         if cand is not None and re.search(r"trash|bin", _labels(cand), re.I):

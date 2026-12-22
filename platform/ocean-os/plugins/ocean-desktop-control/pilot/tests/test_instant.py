@@ -32,6 +32,13 @@ class Matching(unittest.TestCase):
         self.assertEqual(clean("Hey, can you please open TextEdit for me?"), "open textedit")
         self.assertEqual(clean("  Scroll   down.  "), "scroll down")
 
+    def test_an_app_by_the_name_people_use(self):
+        apps = ["Google Chrome", "Google Drive", "System Settings", "Xcode", "Visual Studio Code"]
+        self.assertEqual(line("can you open Chrome?", apps=apps), 'open "Google Chrome" ; done "Opening Google Chrome."')
+        self.assertEqual(line("open code", apps=apps), 'open "Visual Studio Code" ; done "Opening Visual Studio Code."')
+        self.assertIsNone(line("open Google", apps=apps))         # two of them: not ours to guess
+        self.assertIsNone(line("open chrome settings", apps=apps))
+
     def test_the_way_a_command_is_said_aloud(self):
         for said in ("Uh, open TextEdit.", "Alright, open up TextEdit real quick.", "I need you to open TextEdit.",
                      "So can you pull up TextEdit for a sec?"):

@@ -270,6 +270,7 @@ class Task(object):
         self.seeded = False        # other apps' window locations noted once, before the first look
         self.instant = None        # rule name, once the request was answered without the planner
         self.invalid = 0
+        self.rejected = set()       # commands turned down as impossible on the screen they were sent for
         self.last_invalid = None   # type: Optional[str]   # the last reply that had no command, to spot it sent again
         self.unread_reply = None   # type: Optional[str]   # a reply with no command, shown back once so it can be put right
         self.to_write = None       # words the goal asks to have written -> whether they were typed or seen (_wrote)
@@ -3005,6 +3006,13 @@ class Pilot(object):
             self.emit("step", n=task.steps + 1, action={"do": str(raw.get("do"))[:20], "desc": "invalid"},
                       risk="low", ok=False, error="invalid: %s" % one_line(e, 200),
                       ms=_ms(observe_ms, plan_ms, 0, 0, 0), via="key")
+            same = json.dumps(raw, sort_keys=True, default=str)
+            if same in task.rejected and raw.get("do") != "_rejected":
+                # Told why it cannot run, the model sent it again. None of 207 recorded tasks did that and
+                # went on to finish; live, a small model did it four times, over 20 s, then asked for help.
+                self._finish(task, False, "I couldn't do that. I kept trying a step that isn't possible here.", "failed")
+                return "end"
+            task.rejected.add(same)
             return "stop"
         task.invalid = 0
         task.last_chance = False

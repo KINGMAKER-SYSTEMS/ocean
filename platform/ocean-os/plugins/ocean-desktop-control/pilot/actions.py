@@ -1146,6 +1146,33 @@ def _set_number(send, c, text):
                      "not_applied")
 
 
+def app_called(name: str, names) -> Optional[str]:
+    """The one app in `names` that people would call `name`: its exact name, or else the only one
+    whose name has those words in it ("Chrome" is Google Chrome). None when none or several do."""
+    want = name.lower().split()
+    if not want:
+        return None
+    for n in names:
+        if isinstance(n, str) and n.lower().split() == want:
+            return n
+    found = set()
+    for n in names:
+        words = n.lower().split() if isinstance(n, str) else []
+        if any(words[i:i + len(want)] == want for i in range(len(words) - len(want) + 1)):
+            found.add(n)
+    return found.pop() if len(found) == 1 else None
+
+
+def installed_app_names() -> List[str]:
+    out = []  # type: List[str]
+    for d in APP_DIRS:
+        try:
+            out += [f[:-4] for f in os.listdir(os.path.expanduser(d)) if f.endswith(".app") and not f.startswith(".")]
+        except OSError:
+            continue
+    return out
+
+
 def _open_params(name: str) -> Dict[str, Any]:
     """`name` has been through risk.normalise_target (validate)."""
     from .risk import URL_RE, normalise_target
@@ -1162,6 +1189,9 @@ def _open_params(name: str) -> Dict[str, Any]:
         p = os.path.join(os.path.expanduser(d), fname)
         if os.path.exists(p):
             return {"path": p}
+    called = app_called(name[:-4] if name.endswith(".app") else name, installed_app_names())
+    if called and called.lower() + ".app" != fname.lower():
+        return _open_params(called)
     return {"path": os.path.join("/Applications", fname)}
 
 

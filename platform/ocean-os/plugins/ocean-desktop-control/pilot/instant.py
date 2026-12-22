@@ -12,12 +12,11 @@ reply, so "click Send" still stops at a review card. Anything that is not
 unmistakably one of these commands returns None and the planner is asked.
 """
 
-import os
 import re
 import time
 from typing import List, Optional, Sequence, Tuple
 
-from .actions import APP_DIRS, COMBO_RE, normalise_combo
+from .actions import COMBO_RE, app_called, installed_app_names, normalise_combo
 from .observe import Observation
 from .risk import is_browser, is_finder
 
@@ -89,14 +88,7 @@ def installed_apps(max_age_s: float = 60.0) -> List[str]:
     now = time.monotonic()
     if _apps_cache[1] and now - _apps_cache[0] < max_age_s:
         return list(_apps_cache[1])
-    names = []  # type: List[str]
-    for d in APP_DIRS:
-        try:
-            for f in os.listdir(os.path.expanduser(d)):
-                if f.endswith(".app") and not f.startswith("."):
-                    names.append(f[:-4])
-        except OSError:
-            continue
+    names = installed_app_names()
     _apps_cache[0], _apps_cache[1] = now, names
     return list(names)
 
@@ -188,9 +180,9 @@ def instant_command(text: str, ob: Observation, app_names: Sequence[str]) -> Opt
     m = _OPEN.match(t)
     if m:
         want = m.group(1).strip()
-        for name in app_names:
-            if isinstance(name, str) and name.lower() == want and _quotable(name):
-                return "open", _line('open "%s"' % name, "Opening %s." % name)
+        name = app_called(want, app_names)
+        if name and _quotable(name):
+            return "open", _line('open "%s"' % name, "Opening %s." % name)
         # not an app by that name: a file, a folder, a site. The planner's job.
         return None
 

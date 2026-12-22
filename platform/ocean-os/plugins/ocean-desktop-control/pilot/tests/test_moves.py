@@ -381,6 +381,14 @@ class Stuck(unittest.TestCase):
         self.assertEqual([x["params"].get("combo") for x in h.input_log() if x["method"] == "key"].count("down"), 6)
         self.assertNotIn("not getting you there", last_user_text(h.model.requests[1]["body"]))
 
+    def test_an_impossible_command_sent_twice_ends_the_task(self):
+        """Live: a small model sent a number that was not on the list four times, over 20 seconds."""
+        h, r = self._editor(["click 977"])
+        done = h.wait_done(r["task_id"], timeout=20)
+        self.assertFalse(done["ok"])
+        self.assertIn("isn't possible here", done["summary"])
+        self.assertEqual(len(h.model.requests), 2)
+
     def test_the_same_step_alone_three_times_is(self):
         h, r = self._editor(["key cmd+left"])
         h.wait_event(lambda e: e.get("event") == "caption" and "I'm stuck: key cmd+left" in (e.get("text") or ""), timeout=20)

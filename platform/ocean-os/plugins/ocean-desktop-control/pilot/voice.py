@@ -93,8 +93,8 @@ class SttEngine(object):
 
 
 # What a speech recogniser makes of a cough, a chair or a far-off voice. None of them is an instruction.
-FILLERS = {"", "you", "uh", "um", "hmm", "mm", "so", "bye", "great", "thank you", "thanks", "thank you very much",
-           "okay", "ok", "yeah"}
+NOISE = {"", "you", "uh", "um", "hmm", "mm", "so", "bye", "great", "thank you", "thanks", "thank you very much"}
+CASUAL = {"okay", "ok", "yeah"}      # an answer when something was asked, and nothing otherwise
 ECHO_TAIL_S = 0.8          # our own voice is still in the room this long after it ends
 
 
@@ -146,7 +146,7 @@ class VoiceGlue(object):
         if words not in STOP_WORDS:     # "stop" is heard whatever else is going on
             review, task = getattr(p, "_review", None), getattr(p, "task", None)
             asked = (review is not None and not review.event.is_set()) or bool(task and task.waiting_answer)
-            if ours or (words in FILLERS and not asked):
+            if ours or words in NOISE or (words in CASUAL and not asked):
                 return None
         if p._speaking:
             p.deskd.notify("speak_stop", {})

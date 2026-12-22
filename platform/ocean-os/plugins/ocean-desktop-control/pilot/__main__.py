@@ -82,7 +82,9 @@ def cmd_serve(a) -> int:
     sight_model = a.sight_model or os.environ.get("DESKTOP_PILOT_SIGHT_MODEL")
     if sight_url and sight_model:
         cfg.sight_family = a.sight_family or os.environ.get("DESKTOP_PILOT_SIGHT_FAMILY") or "qwen"
-        pilot.sight = ModelClient(sight_url, sight_model, api_key, 30.0, 45.0, 160)
+        pilot.sight = ModelClient(sight_url, sight_model, None, 30.0, 45.0, 160)
+        if (pilot.sight.scheme, pilot.sight.host) == (planner.scheme, planner.host):
+            pilot.sight.api_key = api_key       # the key is the planner's: no other server is shown it
         # one model for both jobs: it can look at the picture while it decides
         one = (planner.host, planner.port, planner.base_path, planner.model) == \
             (pilot.sight.host, pilot.sight.port, pilot.sight.base_path, pilot.sight.model)

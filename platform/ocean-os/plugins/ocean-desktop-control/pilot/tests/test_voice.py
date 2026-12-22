@@ -57,6 +57,7 @@ class Heard(unittest.TestCase):
         class Task(object):
             waiting_answer = True
         self.p.task = Task()
+        self.glue._say("you", None)         # live, this was taken as the answer
         self.glue._say("Okay.", None)
         self.assertEqual(self.p.said, ["Okay."])
 
