@@ -42,6 +42,9 @@ fake screen, a real X11 one (feature `linux`) or a real macOS one (feature `maco
   the code that builds `Hands` sets those. Looking and acting need permission,
   stopping never does. A dropped call interrupts the batch, a call ends with nothing
   held, and a batch with a line that did not run is returned as an error.
+- A look sends the list of controls; a picture goes only to a model that asked for one, or
+  when there is no list. A batch that ran in full ends with a new look. That look must never undo
+  a stop, and when it fails the answer still says the lines ran, or an agent does them twice.
 - `src/instant.rs` only writes a command line. The caller must send it through the
   safety rules like any other line.
 - `src/routines.rs` keeps names and word numbers, never a point, a key press or text a

@@ -36,6 +36,10 @@ pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent> + Send>;
 pub const UNSCORED: &str = "it changes something, and nothing here can score the risk yet";
 /// How often a `wait` checks whether the user took over.
 const WAIT_SLICE: Duration = Duration::from_millis(50);
+/// After a batch: how long the controls must stay the same to count as the
+/// app's answer, and how long to wait for one.
+const ANSWER_QUIET: Duration = Duration::from_millis(150);
+const ANSWER_LIMIT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -241,6 +245,45 @@ impl Hands {
             frame,
             elements: table,
         })
+    }
+
+    /// [`Self::look`], but an interrupt since `interrupts` was read still counts:
+    /// a new look would forgive it.
+    pub(crate) fn look_on(&mut self, interrupts: u64) -> Result<Look, String> {
+        let look = self.look()?;
+        if self.interrupt.count() != interrupts {
+            self.seen = None;
+            return Err("interrupted: look at the screen again before acting".into());
+        }
+        Ok(look)
+    }
+
+    /// Look again after a batch, once the app has answered: its controls changed
+    /// and then stayed the same for a moment, or nothing changed for a second.
+    /// Also says whether they changed since the last look. None when there is no
+    /// list of controls to tell by, or nothing was really done.
+    pub(crate) fn look_after(&mut self, interrupts: u64) -> Result<Option<(Look, bool)>, String> {
+        let Some(before) = self.seen.as_ref().filter(|s| s.table.is_some()) else {
+            return Ok(None);
+        };
+        if self.cfg.mode.posts_nothing() {
+            return Ok(None);
+        }
+        let before = before.elements.clone();
+        let (started, mut last, mut since) = (Instant::now(), before.clone(), Instant::now());
+        loop {
+            let look = self.look_on(interrupts)?;
+            let now = self.seen.as_ref().map(|s| s.elements.clone()).unwrap_or_default();
+            if now != last {
+                (last, since) = (now, Instant::now());
+            }
+            let changed = last != before;
+            if (changed && since.elapsed() >= ANSWER_QUIET) || started.elapsed() >= ANSWER_LIMIT {
+                return Ok(Some((look, changed)));
+            }
+            std::thread::sleep(WAIT_SLICE);
+            self.check_user(false)?;
+        }
     }
 
     /// Run `text`, one command per line, written for the look `seq`. Prose and

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use ocean_hands::core::consent::Gate;
-use ocean_hands::core::fakes::{FakeHandles, backends};
+use ocean_hands::core::fakes::{FakeHandles, Shared, backends};
 use ocean_hands::core::privacy::{AxNode, CaptureScope, TargetBinding};
 use ocean_hands::core::{Config, Hands, Mode};
 use ocean_hands::gate::Platform;
@@ -173,31 +173,207 @@ async fn an_agent_without_permission_never_sees_the_screen() {
     assert_eq!(*fakes.grabs.get(), 0);
 }
 
-#[tokio::test]
-async fn a_look_gives_a_picture_and_the_controls_with_keys_hidden() {
-    let app = TargetBinding {
-        pid: 42,
-        start_time: 1000,
-    };
+const APP: TargetBinding = TargetBinding {
+    pid: 42,
+    start_time: 1000,
+};
+
+fn node(role: &str, title: &str, value: &str, y: i64) -> AxNode {
+    AxNode {
+        role: role.into(),
+        title: Some(title.into()),
+        value: (!value.is_empty()).then(|| value.into()),
+        enabled: true,
+        owner: Some(APP),
+        rect: [100, y, 80, 20],
+        ..AxNode::default()
+    }
+}
+
+/// A search page in one app, and a person who says yes.
+fn search_page() -> (Hands, FakeHandles) {
     let scope = CaptureScope::Private {
         display: 1,
-        binding: app,
+        binding: APP,
         name: "Notes".into(),
     };
-    let (hands, fakes) = hands(Mode::Background, scope);
-    fakes.tree.get().push(AxNode {
-        role: "button".into(),
-        title: Some("Bearer abcdefghijklmnop1234567890".into()),
-        enabled: true,
-        owner: Some(app),
-        rect: [100, 100, 80, 20],
-        ..AxNode::default()
-    });
-    let seen = call(&tools(hands).await, "hands_observe", json!({})).await.unwrap();
-    assert!(text(&seen).contains("\n#1 button ") && text(&seen).contains("@140,110"));
+    let (mut hands, fakes) = hands(Mode::Background, scope);
+    hands.on_confirm(Box::new(|_, _| true));
+    *fakes.tree.get() = vec![node("field", "Search", "", 40), node("button", "Go", "", 100)];
+    (hands, fakes)
+}
+
+/// Shows a result `delay` after Go was pressed, and says how long after the
+/// first action the second one came.
+fn answers(fakes: &FakeHandles, delay: Duration) -> std::thread::JoinHandle<Duration> {
+    let (acted, tree) = (fakes.acted.clone(), fakes.tree.clone());
+    std::thread::spawn(move || {
+        let wait_for = |n: usize| {
+            while acted.get().len() < n {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::time::Instant::now()
+        };
+        let first = wait_for(1);
+        let between = wait_for(2) - first;
+        std::thread::sleep(delay);
+        tree.get().push(node("text", "Result", "3 notes about Jev", 160));
+        between
+    })
+}
+
+const SEARCH: [&str; 2] = ["type #1 \"Jev\"", "press #2"];
+
+#[tokio::test]
+async fn a_look_is_the_list_of_controls_with_keys_hidden() {
+    let (hands, fakes) = search_page();
+    fakes
+        .tree
+        .get()
+        .push(node("button", "Bearer abcdefghijklmnop1234567890", "", 160));
+    let tools = tools(hands).await;
+    let seen = call(&tools, "hands_observe", json!({})).await.unwrap();
+    assert!(text(&seen).contains("\n#3 button ") && text(&seen).contains("@140,170"));
     assert!(!text(&seen).contains("abcdefghijklmnop"), "{}", text(&seen));
+    assert_eq!(seen.content.len(), 1, "no picture is sent unless it is asked for");
+
+    let picture = |r: &AgentToolResult| matches!(r.content.get(1), Some(Content::Image { data, mime_type }) if data == "/9j/2Q==" && mime_type == "image/jpeg");
+    let seen = call(&tools, "hands_observe", json!({"picture": true})).await.unwrap();
+    assert!(picture(&seen) && text(&seen).contains("#1 field"));
+    // Without a list a picture is all there is.
+    fakes.tree.get().clear();
+    assert!(picture(&call(&tools, "hands_observe", json!({})).await.unwrap()));
+    let (hands, _) = driving();
+    assert!(picture(
+        &call(&self::tools(hands).await, "hands_observe", json!({}))
+            .await
+            .unwrap()
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_look_and_one_batch_are_enough_to_see_the_result() {
+    let (hands, fakes) = search_page();
+    let tools = tools(hands).await;
+    let n = look(&tools).await;
+    let app = answers(&fakes, Duration::from_millis(100));
+    let done = call(&tools, "hands_act", json!({"look": n, "lines": SEARCH}))
+        .await
+        .unwrap();
+    assert!(app.join().unwrap() < Duration::from_millis(300));
+    assert_eq!(done.content.len(), 1, "no picture");
+    let lines: Vec<&str> = text(&done).lines().collect();
+    assert!(lines[0].contains("ran") && lines[1].contains("ran"));
+    let head: Value = serde_json::from_str(lines[2]).unwrap();
+    assert_eq!(head["changed"], true);
     assert!(
-        matches!(&seen.content[1], Content::Image { data, mime_type } if data == "/9j/2Q==" && mime_type == "image/jpeg")
+        lines[5].starts_with("#3 text \"Result\" = \"3 notes about Jev\""),
+        "{lines:?}"
+    );
+    // It goes on from the new number, and the old one is no longer good.
+    let again = |n: &Value| call(&tools, "hands_act", json!({"look": n, "lines": ["press #2"]}));
+    assert!(again(&json!(n)).await.unwrap_err().starts_with("stale_look"));
+    assert!(again(&head["look"]).await.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_that_does_not_answer_is_not_waited_for_long() {
+    let (hands, _fakes) = search_page();
+    let tools = tools(hands).await;
+    let n = look(&tools).await;
+    let start = std::time::Instant::now();
+    let done = call(&tools, "hands_act", json!({"look": n, "lines": SEARCH}))
+        .await
+        .unwrap();
+    assert!(text(&done).contains(r#""changed":false"#), "{}", text(&done));
+    assert!(start.elapsed() < Duration::from_secs(3));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_ran_is_never_reported_as_failed_when_the_look_after_it_fails() {
+    // The user stops while it waits for the app.
+    let (hands, fakes) = search_page();
+    let tools = tools(hands).await;
+    let n = look(&tools).await;
+    let act = call(&tools, "hands_act", json!({"look": n, "lines": SEARCH}));
+    let (done, _) = tokio::join!(act, async {
+        while fakes.acted.get().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        call(&tools, "hands_stop", json!({})).await.unwrap()
+    });
+    let done = done.unwrap();
+    assert!(
+        text(&done).lines().nth(2).unwrap().contains("no_new_look"),
+        "{}",
+        text(&done)
+    );
+    // The looks it took meanwhile do not undo the stop.
+    for guess in n..n + 30 {
+        let why = call(&tools, "hands_act", json!({"look": guess, "lines": ["press #2"]}))
+            .await
+            .unwrap_err();
+        assert!(why.starts_with("stale_look"), "{why}");
+    }
+
+    // The same at every moment the user's input is read, also right before a look.
+    let stopped_at = async |at: usize| {
+        let (mut hands, fakes) = search_page();
+        let tree = fakes.tree.clone();
+        hands.on_confirm(Box::new(move |line, _| {
+            if line.starts_with("press") {
+                tree.get().push(node("text", "Result", "3 notes about Jev", 160));
+            }
+            true
+        }));
+        let reads: Shared<usize> = Shared::default();
+        let (count, interrupt) = (reads.clone(), hands.interrupt());
+        hands.set_user_monitor(Box::new(move || {
+            *count.get() += 1;
+            if *count.get() == at {
+                interrupt.now();
+            }
+            Vec::new()
+        }));
+        let tools = self::tools(hands).await;
+        let n = look(&tools).await;
+        let done = call(&tools, "hands_act", json!({"look": n, "lines": SEARCH})).await;
+        let read = *reads.get();
+        let guesses = futures::future::join_all((n..n + 30).map(|guess| {
+            let again = json!({"look": guess, "lines": ["wait 1"]});
+            call(&tools, "hands_act", again)
+        }));
+        (done, guesses.await.iter().any(Result::is_ok), read)
+    };
+    let (done, goes_on, reads) = stopped_at(0).await;
+    assert!(text(&done.unwrap()).contains(r#""changed":true"#) && goes_on);
+    for at in 1..=reads {
+        let (done, goes_on, _) = stopped_at(at).await;
+        assert!(!goes_on, "a stop at read {at} of {reads} was forgiven");
+        if let Ok(done) = done {
+            assert!(text(&done).contains("no_new_look"), "read {at}: {}", text(&done));
+        }
+    }
+
+    // The app is gone.
+    let (mut hands, fakes) = search_page();
+    let alive = fakes.alive.clone();
+    hands.on_confirm(Box::new(move |line, _| {
+        if line.starts_with("press") {
+            alive.get().clear();
+        }
+        true
+    }));
+    let tools = self::tools(hands).await;
+    let n = look(&tools).await;
+    let done = call(&tools, "hands_act", json!({"look": n, "lines": SEARCH}))
+        .await
+        .unwrap();
+    assert!(
+        text(&done).lines().nth(2).unwrap().contains("no_new_look"),
+        "{}",
+        text(&done)
     );
 }
 

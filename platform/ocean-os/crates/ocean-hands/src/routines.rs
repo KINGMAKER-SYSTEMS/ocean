@@ -400,11 +400,7 @@ fn steps(hands: &mut Hands, routine: &Routine, patience: Duration, done: &mut us
         let started = Instant::now();
         let (look, line) = loop {
             hands.check_user(true)?;
-            let look = hands.look()?;
-            // A new look would forgive an interrupt from between two steps.
-            if interrupts.count() != before {
-                return Err("interrupted: look at the screen again before acting".into());
-            }
+            let look = hands.look_on(before)?;
             let table = look.elements.as_ref().ok_or("no list of controls")?;
             match step.line(&routine.request, table) {
                 Ok(line) => break (look.seq, line),
