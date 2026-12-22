@@ -20,7 +20,7 @@ use crate::error::{AgentError, Result};
 use crate::output_meta::OutputMeta;
 use crate::types::{
     AgentConfig, AgentEvent, AgentTool, AgentToolResult, PermissionDecision, ProviderProjection,
-    RetryScope, ToolSideEffect,
+    RetryScope, ToolSideEffect, WaitPhase,
 };
 
 /// Active-run, provider-request-only tool-result replacements (minimizer M2).
@@ -890,6 +890,14 @@ pub async fn run_agent_with_history(
             .as_ref()
             .is_some_and(|provider| !provider.uses_http_transport())
             || config.model.api == "native-cli";
+        let local_base_url = options
+            .base_url
+            .clone()
+            .unwrap_or_else(|| config.model.base_url.clone());
+        let local_wait = ocean_protocol::providers::openai::is_local_route(
+            &config.model.provider,
+            &local_base_url,
+        );
         let mut interrupted_round_retried = false;
         let mut attempt = 0;
         loop {
@@ -901,6 +909,8 @@ pub async fn run_agent_with_history(
 
             let mut native_activity = std::collections::BTreeMap::<String, String>::new();
             let stream_work = async {
+                let wait_started = std::time::Instant::now();
+                let mut first_event_seen = false;
                 let open_stream = async {
                     match &config.provider {
                         Some(provider) => provider.stream(&config.model, &ctx, &options).await,
@@ -913,8 +923,20 @@ pub async fn run_agent_with_history(
                     () = tokio::time::sleep(idle), if event_idle => {
                         return Err(AgentError::IdleTimeout { secs: idle.as_secs() });
                     }
+                    never = announce_waiting(
+                        &events,
+                        &sid,
+                        WaitPhase::Gate,
+                        wait_started,
+                        || ocean_protocol::providers::openai::gate_queue_ahead(
+                            &config.model.provider,
+                            &local_base_url,
+                            &config.model.id,
+                        ),
+                    ), if local_wait => match never {},
                     stream = open_stream => stream?,
                 };
+                let first_token_started = std::time::Instant::now();
                 loop {
                     let next = tokio::select! {
                         biased;
@@ -923,8 +945,16 @@ pub async fn run_agent_with_history(
                         () = tokio::time::sleep(idle), if event_idle && native_activity.keys().all(|id| id == "native-cli") => {
                             return Err(AgentError::IdleTimeout { secs: idle.as_secs() });
                         }
+                        never = announce_waiting(
+                            &events,
+                            &sid,
+                            WaitPhase::FirstToken,
+                            first_token_started,
+                            || None,
+                        ), if local_wait && !first_event_seen => match never {},
                         ev = stream.next() => ev,
                     };
+                    first_event_seen = true;
                     let Some(ev) = next else {
                         return Err(ocean_protocol::Error::StreamDropped(
                             "stream ended without a terminal event".into(),
@@ -2867,6 +2897,34 @@ fn steering_waiting(config: &AgentConfig) -> bool {
         .steering
         .as_ref()
         .is_some_and(|inbox| !inbox.close_if_idle())
+}
+
+/// How often a local-route wait is re-announced.
+const WAIT_NOTICE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Emit [`AgentEvent::ProviderWaiting`] now and then every
+/// [`WAIT_NOTICE_INTERVAL`]; never completes, so callers race it against the
+/// wait it reports on.
+async fn announce_waiting(
+    sink: &Option<mpsc::UnboundedSender<AgentEvent>>,
+    session_id: &Option<String>,
+    phase: WaitPhase,
+    started: std::time::Instant,
+    ahead: impl Fn() -> Option<&'static str>,
+) -> std::convert::Infallible {
+    let mut tick = tokio::time::interval(WAIT_NOTICE_INTERVAL);
+    loop {
+        tick.tick().await;
+        emit(
+            sink,
+            AgentEvent::ProviderWaiting {
+                session_id: session_id.clone(),
+                phase,
+                elapsed_s: started.elapsed().as_secs(),
+                ahead: ahead().map(str::to_string),
+            },
+        );
+    }
 }
 
 fn emit(sink: &Option<mpsc::UnboundedSender<AgentEvent>>, ev: AgentEvent) {
