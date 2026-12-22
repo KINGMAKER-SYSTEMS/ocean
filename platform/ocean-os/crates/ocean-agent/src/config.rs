@@ -73,6 +73,101 @@ pub struct DaemonConfig {
     pub project_compatibility: Vec<ProjectCompatibility>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_mcp: Vec<ProjectMcpApproval>,
+    /// More folders for the bash tool's delete guard to protect.
+    #[serde(default, skip_serializing_if = "DeleteGuardSection::is_default")]
+    pub delete_guard: DeleteGuardSection,
+}
+
+/// The `[delete_guard]` table. Both lists can only add protection.
+///
+/// ```toml
+/// [delete_guard]
+/// protect = ["~/important"]      # nothing inside can be deleted
+/// keep_children = ["~/projects"] # each item directly inside is kept
+/// ```
+///
+/// Reading it never fails. A mistake here must not switch off the rest of the
+/// guard or of `ocean.toml`, so invalid entries are left out and described in
+/// `problems`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(from = "toml::Value")]
+pub struct DeleteGuardSection {
+    /// Absolute paths, or paths that start with `~/`.
+    pub protect: Vec<String>,
+    pub keep_children: Vec<String>,
+    /// What was wrong, without paths: `GET /health` shows it.
+    #[serde(skip)]
+    pub problems: Vec<String>,
+}
+
+impl From<toml::Value> for DeleteGuardSection {
+    fn from(value: toml::Value) -> Self {
+        let mut section = Self::default();
+        let toml::Value::Table(table) = value else {
+            section.problems.push("delete_guard is not a table".into());
+            return section;
+        };
+        for (key, value) in table {
+            let paths = match key.as_str() {
+                "protect" => &mut section.protect,
+                "keep_children" => &mut section.keep_children,
+                _ => {
+                    let problem = "delete_guard has a setting other than protect and keep_children";
+                    section.problems.push(problem.into());
+                    continue;
+                }
+            };
+            let toml::Value::Array(entries) = value else {
+                section
+                    .problems
+                    .push(format!("delete_guard.{key} is not a list"));
+                continue;
+            };
+            for (index, entry) in entries.into_iter().enumerate() {
+                match entry {
+                    toml::Value::String(path)
+                        if Path::new(&path).is_absolute() || path.starts_with("~/") =>
+                    {
+                        paths.push(path);
+                    }
+                    _ => section.problems.push(format!(
+                        "delete_guard.{key} entry {} is not an absolute or ~/ path",
+                        index + 1
+                    )),
+                }
+            }
+        }
+        section
+    }
+}
+
+impl DeleteGuardSection {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Read only this table from `<config_dir>/ocean.toml`, so a mistake in
+    /// another section cannot take these folders' protection away.
+    pub fn load(config_dir: &Path) -> Self {
+        let table = match std::fs::read_to_string(config_dir.join("ocean.toml")) {
+            Ok(text) => text.parse::<toml::Table>().ok(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(_) => None,
+        };
+        match table {
+            Some(mut table) => table
+                .remove("delete_guard")
+                .map(Self::from)
+                .unwrap_or_default(),
+            None => Self {
+                problems: vec![
+                    "ocean.toml could not be read, so only the built-in folders are protected"
+                        .into(),
+                ],
+                ..Self::default()
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -923,6 +1018,54 @@ mod tests {
         let cfg = DaemonConfig::default();
         assert_eq!(cfg.role_model("fast"), None);
         assert_eq!(cfg.advisor_model(), None);
+    }
+
+    #[test]
+    fn delete_guard_section_keeps_valid_entries_and_describes_the_rest() {
+        let body = r#"
+            [delete_guard]
+            protect = ["~/important", "/srv/data", "relative/path", 3]
+            keep_children = "~/projects"
+            protected = ["~/typo"]
+        "#;
+        let section = load_toml(body).unwrap().delete_guard;
+        assert_eq!(section.protect, ["~/important", "/srv/data"]);
+        assert!(section.keep_children.is_empty());
+        let mut problems = section.problems.clone();
+        problems.sort();
+        assert_eq!(
+            problems,
+            [
+                "delete_guard has a setting other than protect and keep_children",
+                "delete_guard.keep_children is not a list",
+                "delete_guard.protect entry 3 is not an absolute or ~/ path",
+                "delete_guard.protect entry 4 is not an absolute or ~/ path",
+            ]
+        );
+        assert!(load_toml("").unwrap().delete_guard.is_default());
+        assert!(!load_toml("delete_guard = 1")
+            .unwrap()
+            .delete_guard
+            .problems
+            .is_empty());
+    }
+
+    #[test]
+    fn delete_guard_section_survives_mistakes_elsewhere_in_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = |body: &str| {
+            std::fs::write(dir.path().join("ocean.toml"), body).unwrap();
+            DeleteGuardSection::load(dir.path())
+        };
+        assert!(DeleteGuardSection::load(dir.path()).is_default());
+        let section = load("roles = 5\n[delete_guard]\nprotect = ['/srv/data']");
+        assert_eq!(section.protect, ["/srv/data"]);
+        assert!(section.problems.is_empty());
+        assert!(DaemonConfig::load(dir.path()).is_err());
+
+        let section = load("not toml");
+        assert!(section.protect.is_empty());
+        assert_eq!(section.problems.len(), 1);
     }
 
     fn load_toml(body: &str) -> anyhow::Result<DaemonConfig> {

@@ -67,6 +67,8 @@ starts. In the TUI, run `/permissions` and choose:
 - **Automatically approve** (`automatic`, the default) — run safe/read-only
   tools and pause for tools the runtime classifies as mutating or side-effecting.
 - **Skip all approvals** (`skip_all`) — never pause, even for unsafe actions.
+  The [delete guard](OPERATIONS.md#delete-guard) still refuses to delete
+  protected folders, in every mode.
 
 A mode is captured when a turn starts. If the TUI is already waiting on a
 permission and the daemon confirms `skip_all`, the TUI authorizes only the

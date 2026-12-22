@@ -95,6 +95,13 @@ elif name == "curl":
                   "release": "0.2.2" if revision.startswith("2") else "0.2.3"}
         if not (state["legacy"] and revision.startswith("2")):
             health["revision"] = revision
+        if state["guard"]:
+            # One state per answer; the last one stays.
+            seen = home / "guard-answers"
+            count = int(seen.read_text()) if seen.exists() else 0
+            seen.write_text(str(count + 1))
+            guard = state["guard"]
+            health["delete_guard"] = {"state": guard[min(count, len(guard) - 1)]}
         print(json.dumps(health))
     elif endpoint == "metrics":
         print("ocean_turns_in_flight 0\n200", end="")
@@ -204,11 +211,11 @@ class PackageUpdater(unittest.TestCase):
         timeout.chmod(0o755)
         self.mocks = mocks
         self.env = {"PATH": str(mocks), "HOME": str(self.home), "OCEAN_UPDATE_IDLE_MAX_WAIT": "3",
-                    "OCEAN_UPDATE_HEALTH_TIMEOUT": "2"}
+                    "OCEAN_UPDATE_HEALTH_TIMEOUT": "2", "OCEAN_UPDATE_GUARD_TIMEOUT": "4"}
         self.settings = {"manager": "", "pid": self.old_process.pid, "busy": False,
                          "fail": False, "ambiguous": False, "legacy": False, "unlinked": False,
                          "busy_on_recheck": False, "source_loaded": False,
-                         "latest": "0.2.3", "install_fails": False}
+                         "latest": "0.2.3", "install_fails": False, "guard": None}
 
     def stop_fixture(self):
         if self.old_process.poll() is None:
@@ -408,6 +415,32 @@ class PackageUpdater(unittest.TestCase):
                          (1, "daemon update failed; rolled back to 0.2.2"))
         self.assertEqual(os.readlink(current), f"ocean-daemon-{OLD}")
         self.assertEqual(self.running.read_text(), OLD)
+        self.assertIsNone(self.old_process.poll())
+
+    def test_broken_delete_guard_rolls_back(self):
+        current = self.supervise()
+        result = self.update(manager="launchd", guard=["broken"])
+        self.assertEqual((result.returncode, result.stdout.strip()),
+                         (1, "daemon update failed; rolled back to 0.2.2"))
+        self.assertEqual(os.readlink(current), f"ocean-daemon-{OLD}")
+        self.assertEqual(self.running.read_text(), OLD)
+
+    def test_starting_delete_guard_is_waited_for(self):
+        current = self.supervise()
+        result = self.update(manager="launchd", guard=["starting"] * 3 + ["active"])
+        self.assertEqual((result.returncode, result.stdout.strip()),
+                         (0, "updated daemon 0.2.2 → 0.2.3"))
+        self.assertEqual(current.resolve().name, f"ocean-daemon-{NEW}")
+
+    def test_broken_delete_guard_is_reported_without_a_supervisor(self):
+        result = self.update(guard=["broken"])
+        self.assertEqual((result.returncode, result.stdout.strip()),
+                         (1, "daemon update failed; the new revision's delete guard does not work"))
+
+    def test_broken_delete_guard_on_the_current_version_does_not_restart(self):
+        self.running.write_text(NEW)
+        result = self.update(guard=["broken"])
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "already current"))
         self.assertIsNone(self.old_process.poll())
 
     def test_systemd_restarts_only_named_user_unit_and_rolls_back(self):

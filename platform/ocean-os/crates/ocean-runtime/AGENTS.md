@@ -178,6 +178,26 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   with `cargo test --locked -p ocean-runtime --test tools_smoke bash`,
   `--lib tools::bash::tests`, `--lib output_economy`,
   `--test artifact_spill_wiring bash` and `--test m2b_command_minimization`.
+- `src/tools/delete_guard.rs` keeps bash commands from deleting protected
+  folders. It sits below the permission check, so it applies in every approval
+  mode and nothing may switch it off per turn. `delete_guard::install` sets one
+  guard for the process and every `BashTool` reads it; with none installed, as
+  in library tests, bash behaves as before. Rules:
+  - `delete_guard/rules.rs` is the pure decision: it reads metadata, changes
+    nothing, and never sees command text. Its table is documented in
+    `../../docs/OPERATIONS.md`, "Delete guard"; change both together.
+  - `delete_guard/program.rs` runs inside a command. It must refuse when it is
+    unsure, and must never store command text.
+  - `delete_guard/host.rs` owns the guard folder, the environment of each call,
+    the record and the self-test. When the guard does not work, bash refuses
+    every command. Each new way to start a shell must apply `Launch`.
+  - A refusal is a tool error, not `AgentEvent::PermissionDenied`, which the
+    daemon would turn into a second tool call for clients.
+  - Tests that run a delete live in `crates/ocean-daemon/tests/delete_guard.rs`
+    with a new temporary `HOME`. Ask `decide` about `/`, the parents of a home
+    folder and the real home; never name them in a command.
+  Validate with `cargo test --locked -p ocean-runtime --lib tools::` and
+  `cargo test --locked -p ocean-daemon --test delete_guard`.
 - On Unix, `BashTool` owns a fresh process group and Halt/timeout must kill the complete ordinary descendant tree before dropping the direct child handle. Disarm group cleanup only after `child.wait()` completes; deliberately re-sessioned descendants and non-Unix tree termination are outside this contract.
 - `BrowserProvider` has two local modes (legacy-chromium feature only). Shared mode (`BrowserProviderConfig.shared_profile = Some(dir)`, what `BrowserProvider::new` builds and what the daemon uses by default): every session's tools are bound to one fixed pool key, so all sessions drive ONE visible Chrome on that persistent profile (attach-first `BrowserHandle::launch`, extension forwarded); it is never idle-closed and `close_session`/`shutdown_all` leave it running. Shared mode is ignored when `remote` is set. Per-session mode (`shared_profile = None`, opt-in until per-session screencast and local seed copy exist): tools are bound to `SessionContext.session_id` (a fresh key when absent) and a `BrowserPool` holds one slot per session, launched lazily on that session's first browser tool call through `BrowserHandle::launch_isolated` on a private temp profile. Browsers are headless unless `BrowserProviderConfig.headful` is set (the extension is forwarded only then). At most `max_sessions` (default 4) sessions hold a browser; one more gets an error starting `browser_busy:`. A browser unused for `idle_secs` (default 900) is closed on the next acquire or `reap_idle`; `close_session` and `shutdown_all` kill Chrome and delete the profile. Per-session startup (`LazyBrowser::get`) remains mutex-single-flight: one caller probes/launches while peers in that session wait and other sessions launch independently. Bound lock wait, liveness, and launch separately; a liveness timeout preserves the cached handle, while a failed, timed-out or cancelled first launch must cache nothing partial and free the slot. Default builds compile no Chromium backend: the 19 `browser_*` tools keep identical schemas and return `browser_host_unavailable`, and the lifecycle methods are no-ops; never let a default build launch or probe a browser.
 - Remote browser backend (`tools/browser/remote.rs`, plain HTTP, compiled in every build): with `BrowserProviderConfig.remote` set, a session's first browser tool call leases a browser computer from the pool (`POST /sessions`, always `headful: true` so the VNC view shows it), connects to its `cdp_ws_url` with `BrowserHandle::connect`, and closing the session, idle reap or `shutdown_all` gives the lease back (`DELETE /sessions/{id}`). A background pass every 20s reaps idle browsers, renews leases ending within 90s, releases a lease with no browser behind it, and closes a browser whose lease the pool took back (renew `404`) so the next call leases again. A held lease is renewed and reused; a pool `409` is adopted through renew. Every pool failure reaches the tool as `browser_host_unavailable: <reason>` (no token, unreachable, timed out, or the pool's status, code and message); the pool address and token never appear in it. There is no local fallback unless `fallback_local` is true. The bearer token comes from a `PoolTokenSource` closure on every call and is never stored. Default builds have no CDP client, so their tools never lease.
