@@ -108,7 +108,9 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   a route fell to the 16,384-token mesh default while the picker showed the
   listed context. An `/api/ps` that gets no answer at all (an offline peer)
   ends the probe, so the listing never adds a timeout to such a turn. An
-  explicit `OCEAN_LOCAL_CONTEXT_WINDOWS` entry still wins. Verify with
+  explicit `OCEAN_LOCAL_CONTEXT_WINDOWS` entry still wins. The same probe reads
+  whether the model takes images (`vision` in `/api/show`, `modalities.vision`
+  in `/props`); no answer means text only. Verify with
   `cargo test --locked -p ocean-protocol --lib local_context`.
 - `local_context` probes native routes and shares canonical Ollama names, context parsing and
   llama.cpp no-autoload request construction with daemon discovery.
@@ -249,7 +251,7 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
 - Anthropic assistant thinking history is replayable only with a non-empty
   provider signature. Drop unsigned cross-provider reasoning at wire encoding;
   never convert it into visible text or reject the shared persisted schema.
-- Anthropic replay must omit empty text blocks, including empty tool-result text; an empty tool result omits optional `content`. Rolling cache breakpoints skip thinking/redacted-thinking blocks and bind to the last cacheable block.
+- Anthropic replay must omit empty text blocks, including empty tool-result text; an empty tool result omits optional `content`. The one rolling cache breakpoint sits on the last cacheable block of the newest message, also when a session has only one message. A one-shot request (one message, no `session_id`) gets none, since nothing reads it back. It skips thinking/redacted-thinking blocks and walks back to an earlier message when the newest has nothing else. With the last tool and the last system block that makes at most three of the four markers Anthropic allows; do not add a second message marker, since the look-back from the newest one finds the previous request's entry. Verify with `cargo test --locked -p ocean-protocol --lib anthropic`.
 - Codex OAuth turns with a bound Ocean session must use that stable session id
   for both `prompt_cache_key` and the HTTP `session_id`; a fresh UUID is only
   valid for ad-hoc provider calls with no session.

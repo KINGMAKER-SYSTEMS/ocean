@@ -17,6 +17,7 @@
 pub mod admit;
 pub mod listen;
 pub mod mode;
+pub mod narrator;
 pub mod planner;
 pub mod realtime;
 pub mod transport;
@@ -87,6 +88,8 @@ pub fn VoiceOrb(
     on_transcript: Callback<String>,
     /// Surface STT / mic errors to the shell (reuses the status line).
     on_status: Callback<String>,
+    /// Stop the running turn: the person said "stop".
+    on_cancel: Callback<()>,
     /// Gates spoken (TTS) replies; wired to the menu's "Spoken replies" row.
     muted: RwSignal<bool>,
     /// Dictation mode callback — if set, transcripts are handed off here instead
@@ -440,6 +443,8 @@ pub fn VoiceOrb(
     // grab them. All three are stable component-scoped handles; routing between
     // them is decided by each capture's stamped mode, not by swapping these.
     provide_voice_callback(on_transcript, on_status);
+    CANCEL_CB.with(|c| c.set(Some(on_cancel)));
+    SPOKEN_MUTED.with(|c| c.set(Some(muted)));
     DICTATE_CB.with(|c| *c.borrow_mut() = on_dictate);
 
     let glyph = move || match voice_mode.get() {
@@ -682,7 +687,7 @@ pub fn VoiceOrb(
                         <span class="voice-menu__item-icon"><crate::icons::SoundOn /></span>
                         <span class="voice-menu__item-label">"On-device voice fallback"</span>
                     </button>
-                    <p class="voice-menu__note">"Hands-free streams mic audio to xAI. Voice replies use xAI TTS; if that fails, this device's own voice reads them (when the fallback is on)."</p>
+                    <p class="voice-menu__note">"Hands-free streams mic audio to xAI. Voice replies use the voice set up on your Ocean server (xAI unless changed); if that fails, this device's own voice reads them (when the fallback is on)."</p>
                 </div>
             </Show>
 
@@ -698,6 +703,31 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
+// Stops the running turn, the same way the Stop button does.
+thread_local! {
+    static CANCEL_CB: Cell<Option<Callback<()>>> = const { Cell::new(None) };
+}
+
+/// localStorage key for a person's own stop words, separated by commas.
+const CANCEL_PHRASES_KEY: &str = "ocean-voice-cancel-phrases";
+
+/// Whether `text` asks to stop the running turn (see [`mode::is_cancel_phrase`]).
+fn asks_to_stop(text: &str) -> bool {
+    let stored = web_sys::window()
+        .and_then(|w| w.local_storage().ok().flatten())
+        .and_then(|s| s.get_item(CANCEL_PHRASES_KEY).ok().flatten());
+    mode::is_cancel_phrase(text, stored.as_deref())
+}
+
+/// Silence Ocean and stop the running turn. Nothing is sent as a prompt, also
+/// when no turn is running.
+fn cancel_turn() {
+    tts::stop();
+    if let Some(cb) = CANCEL_CB.with(Cell::get) {
+        cb.run(());
+    }
+}
+
 fn provide_voice_callback(on_transcript: Callback<String>, on_status: Callback<String>) {
     VOICE_CB.with(|c| *c.borrow_mut() = Some((on_transcript, on_status)));
 }
@@ -707,6 +737,39 @@ fn provide_voice_callback(on_transcript: Callback<String>, on_status: Callback<S
 // routes here is decided by its stamped capture mode, not by toggling this slot.
 thread_local! {
     static DICTATE_CB: RefCell<Option<Callback<String>>> = const { RefCell::new(None) };
+}
+
+// The shell's "Spoken replies" mute, so a failure line obeys it too.
+thread_local! {
+    static SPOKEN_MUTED: Cell<Option<RwSignal<bool>>> = const { Cell::new(None) };
+    static STT_FAILURE_CUE: Cell<FailureCue> = const { Cell::new(FailureCue::Ready) };
+}
+
+/// Say a failure line aloud, on-device. Silent when spoken replies are muted.
+fn say_failure(line: &str) {
+    if let Some(muted) = SPOKEN_MUTED.with(Cell::get) {
+        tts::say_on_device(line, muted);
+    }
+}
+
+/// Whether the next hands-free failure is said aloud. Only the first one is: with
+/// speech-to-text down, every noise in the room would repeat the line, and the
+/// open mic could hear it and set off the next one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailureCue {
+    Ready,
+    Said,
+}
+
+impl FailureCue {
+    /// The cue state after a segment, and whether to speak now.
+    fn after(self, failed: bool) -> (Self, bool) {
+        match (self, failed) {
+            (_, false) => (Self::Ready, false),
+            (Self::Ready, true) => (Self::Said, true),
+            (Self::Said, true) => (Self::Said, false),
+        }
+    }
 }
 
 // The live voice generation + mode. Advanced on every mode/capture lifecycle
@@ -780,6 +843,26 @@ pub(super) fn set_hands_free_status(status: HandsFreeStatus) {
     }
 }
 
+/// Where a segment that gave no transcript leaves the orb: back to listening,
+/// unless the user has already started talking again.
+fn status_after_miss(current: HandsFreeStatus) -> HandsFreeStatus {
+    match current {
+        HandsFreeStatus::Transcribing => HandsFreeStatus::Idle,
+        newer => newer,
+    }
+}
+
+/// Take the orb off "transcribing…" for a segment that gave no transcript.
+fn end_missed_segment(capture: admit::CaptureId) {
+    if admit::admit(capture, current_voice_gen()).is_admitted() {
+        let current = hands_free_status_signal().get_untracked();
+        let next = status_after_miss(current.clone());
+        if next != current {
+            set_hands_free_status(next);
+        }
+    }
+}
+
 /// Hand an admitted transcript to the shell's auto-send callback.
 fn submit_transcript(text: String) {
     VOICE_CB.with(|c| {
@@ -798,12 +881,21 @@ fn submit_transcript(text: String) {
 /// from submitting after Off. When admitted, the route is chosen by
 /// `capture.mode`, not by whichever thread-local callback happens to be
 /// installed now: HandsFree runs the utterance decision and submits, Dictate
-/// appends to the composer for review, and push-to-talk auto-sends.
+/// appends to the composer for review, and push-to-talk auto-sends. In the two
+/// modes that send, a bare "stop" cancels the running turn instead.
 fn deliver_transcript(text: String, capture: admit::CaptureId) {
     if !admit::admit(capture, current_voice_gen()).is_admitted() {
         return;
     }
     match capture.mode {
+        mode::VoiceMode::HandsFree if asks_to_stop(&text) => {
+            cancel_turn();
+            set_hands_free_status(HandsFreeStatus::Final("stopped".into()));
+        }
+        mode::VoiceMode::PushToTalk if asks_to_stop(&text) => {
+            cancel_turn();
+            report_status("stopped".into());
+        }
         mode::VoiceMode::HandsFree => {
             // Surface what STT heard so the user gets a final-text confirmation
             // (closes the listening→transcribing→final loop); an ignored empty
@@ -1104,10 +1196,9 @@ pub(super) fn segment_recorder_start(seg: &Rc<RefCell<SegmentRecorder>>, stream:
             let parts = chunks.borrow();
             let blob = assemble_blob(&parts, &mime);
             drop(parts);
-            if let Some(blob) = blob {
-                if blob.size() >= 800.0 {
-                    spawn_local(upload_segment(blob, capture));
-                }
+            match blob {
+                Some(blob) if blob.size() >= 800.0 => spawn_local(upload_segment(blob, capture)),
+                _ => end_missed_segment(capture),
             }
         }) as Box<dyn FnMut(web_sys::Event)>)
     };
@@ -1126,11 +1217,10 @@ pub(super) fn segment_recorder_start(seg: &Rc<RefCell<SegmentRecorder>>, stream:
 }
 
 /// Stop the segment and let its `onstop` upload to STT.
-pub(super) fn segment_recorder_stop(seg: &Rc<RefCell<SegmentRecorder>>) {
-    let mut slot = seg.borrow_mut();
-    if let Some(recorder) = slot.recorder.take() {
-        let _ = recorder.stop();
-    }
+/// Returns false when nothing was recording, so no upload will follow.
+pub(super) fn segment_recorder_stop(seg: &Rc<RefCell<SegmentRecorder>>) -> bool {
+    let recorder = seg.borrow_mut().recorder.take();
+    recorder.is_some_and(|recorder| recorder.stop().is_ok())
 }
 
 /// Stop the segment and throw it away without an STT round-trip (too short, or
@@ -1144,15 +1234,32 @@ pub(super) fn segment_recorder_stop_discard(seg: &Rc<RefCell<SegmentRecorder>>) 
 }
 
 /// Upload one segment's audio to /api/stt and deliver the transcript through the
-/// hands-free router. Mirrors `upload_blob` but without the RecState machine.
+/// hands-free router. Every other ending puts the orb back to listening; a real
+/// failure also shows on the status line and is said aloud once.
 async fn upload_segment(blob: Blob, capture: admit::CaptureId) {
-    let bytes = match blob_to_bytes(&blob).await {
-        Ok(b) => b,
+    let result = transcribe_segment(blob).await;
+    if !admit::admit(capture, current_voice_gen()).is_admitted() {
+        return;
+    }
+    let (cue, speak) = STT_FAILURE_CUE.with(Cell::get).after(result.is_err());
+    STT_FAILURE_CUE.with(|c| c.set(cue));
+    match result {
+        Ok(Some(text)) => deliver_transcript(text, capture),
+        // Room noise, not words: no cue, just keep listening.
+        Ok(None) => end_missed_segment(capture),
         Err(msg) => {
-            report_status_if_current(capture, msg);
-            return;
+            end_missed_segment(capture);
+            report_status(msg);
+            if speak {
+                say_failure("Sorry, I can't make out speech right now. You can still type.");
+            }
         }
-    };
+    }
+}
+
+/// One STT round-trip. `Ok(None)` means it worked but heard no words.
+async fn transcribe_segment(blob: Blob) -> Result<Option<String>, String> {
+    let bytes = blob_to_bytes(&blob).await?;
     let mime = blob.type_();
     let content_type = if mime.is_empty() {
         "application/octet-stream".to_string()
@@ -1160,31 +1267,27 @@ async fn upload_segment(blob: Blob, capture: admit::CaptureId) {
         mime
     };
     let url = transport::voice_transport_url(&transport::daemon_base(), transport::VoiceRoute::Stt);
-    let req = Request::post(&url)
+    let resp = Request::post(&url)
         .header("content-type", &content_type)
-        .body(bytes);
-    let resp = match req {
-        Ok(r) => r.send().await,
-        Err(err) => {
-            report_status_if_current(capture, format!("stt encode error: {err}"));
-            return;
-        }
-    };
-    if let Ok(r) = resp {
-        // Same JSON guard as `upload_blob`; hands-free drops failures silently
-        // (only an admitted transcript advances the listen loop).
-        let content_type = r.headers().get("content-type");
-        if !transport::is_json_content_type(content_type.as_deref()) {
-            return;
-        }
-        let status_ok = r.ok();
-        if let Ok(body) = r.json::<transport::SttBody>().await {
-            if let transport::SttOutcome::Transcript(text) =
-                transport::interpret_stt(status_ok, &body)
-            {
-                deliver_transcript(text, capture);
-            }
-        }
+        .body(bytes)
+        .map_err(|err| format!("stt encode error: {err}"))?
+        .send()
+        .await
+        .map_err(|err| format!("stt request failed: {err}"))?;
+    // Same JSON guard as `upload_blob`.
+    let content_type = resp.headers().get("content-type");
+    if !transport::is_json_content_type(content_type.as_deref()) {
+        return Err("voice service unavailable".into());
+    }
+    let status_ok = resp.ok();
+    let body = resp
+        .json::<transport::SttBody>()
+        .await
+        .map_err(|err| format!("stt decode error: {err}"))?;
+    match transport::interpret_stt(status_ok, &body) {
+        transport::SttOutcome::Transcript(text) => Ok(Some(text)),
+        transport::SttOutcome::Report(_) if transport::stt_succeeded(status_ok, &body) => Ok(None),
+        transport::SttOutcome::Report(msg) => Err(msg),
     }
 }
 
@@ -1221,6 +1324,30 @@ mod tests {
     use super::*;
 
     fn assert_arc_rw_signal<T>(_signal: ArcRwSignal<T>) {}
+
+    #[test]
+    fn a_missed_segment_never_leaves_the_orb_transcribing() {
+        assert!(status_after_miss(HandsFreeStatus::Transcribing) == HandsFreeStatus::Idle);
+        // The user is already talking again, or a newer result is on screen.
+        for newer in [
+            HandsFreeStatus::Listening,
+            HandsFreeStatus::Idle,
+            HandsFreeStatus::Final("hi".into()),
+        ] {
+            assert!(status_after_miss(newer.clone()) == newer);
+        }
+    }
+
+    #[test]
+    fn an_outage_is_said_once_until_speech_works_again() {
+        let (cue, speak) = FailureCue::Ready.after(true);
+        assert!(speak);
+        let (cue, speak) = cue.after(true);
+        assert!(!speak, "a second failure in a row stays quiet");
+        let (cue, speak) = cue.after(false);
+        assert!(!speak);
+        assert!(cue.after(true).1, "a new outage is said again");
+    }
 
     #[test]
     fn hands_free_status_signal_is_owner_independent_arc_rw_signal() {

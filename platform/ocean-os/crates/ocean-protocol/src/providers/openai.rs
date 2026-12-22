@@ -682,7 +682,14 @@ fn convert_messages(
                     if !text.is_empty() {
                         text.push('\n');
                     }
-                    text.push_str("[screenshot omitted: this model has no image input]");
+                    // It must also say a retry is pointless: a model told only that
+                    // the image was omitted asked again until its step limit.
+                    text.push_str(
+                        "[screenshot omitted: this model is not taking images. Do not take \
+                         another screenshot; it will be omitted too. Use a tool that returns \
+                         text (browser_read_page for a web page), or say you cannot see the \
+                         screen.]",
+                    );
                 }
                 out.push(json!({
                     "role": "tool",
@@ -809,6 +816,7 @@ fn glm_reasoning_effort(level: ThinkingLevel) -> Option<&'static str> {
 ///   - Z.AI GLM             → top-level `reasoning_effort` (low|medium|high);
 ///     Off → `thinking: {"type": "disabled"}` (see `glm_reasoning_effort`)
 ///   - xAI Grok             → top-level `reasoning_effort` (model-specific levels)
+///   - Ollama               → Off → top-level `reasoning_effort: "none"`
 ///   - other openai-compatible backends → left untouched (no agreed param)
 ///
 /// DeepSeek's shape (verified live against api.deepseek.com 2026-07-12):
@@ -881,6 +889,14 @@ fn apply_reasoning(body: &mut Value, model: &Model, level: ThinkingLevel) {
                 body["thinking"] = json!({"type": "disabled"});
             }
         },
+        // Ollama thinks by default with a thinking model. Its `/v1` endpoint
+        // reads "none" as off, also for a model that never thinks; the other
+        // levels are not passed on, since not every model takes them.
+        "ollama" => {
+            if level == ThinkingLevel::Off {
+                body["reasoning_effort"] = json!("none");
+            }
+        }
         // MiniMax, Kimi, OpenRouter passthrough, and arbitrary `openai_compat`
         // backends have no common reasoning-effort param — sending one risks a
         // 400. They already stream reasoning by default, so we leave the body
@@ -3179,6 +3195,10 @@ mod tests {
             "omission note missing: {text}"
         );
         assert!(
+            text.contains("Do not take another screenshot") && text.contains("browser_read_page"),
+            "the note must stop a retry and name another way: {text}"
+        );
+        assert!(
             !serde_json::to_string(&out).unwrap().contains("image_url"),
             "image_url leaked into a no-vision payload: {out:?}"
         );
@@ -4192,6 +4212,43 @@ mod tests {
         assert_eq!(body["messages"][0]["content"][0]["type"], "image_url");
     }
 
+    /// Pictures reach a local model that takes them, both one the person
+    /// attached and one a tool returned; a text-only model gets a note.
+    #[test]
+    fn local_routes_send_pictures_only_to_models_that_take_them() {
+        let image = || Content::Image {
+            data: "AA==".into(),
+            mime_type: "image/png".into(),
+        };
+        for provider in ["ollama", "llama-cpp", "mesh", "openai-compatible"] {
+            for vision in [true, false] {
+                let mut model =
+                    Model::openai_compat(provider, "m", "http://localhost/v1", 32_768, 2_048);
+                model.supports_images = vision;
+                let context = Context {
+                    messages: vec![
+                        Message::User {
+                            content: vec![Content::text("look"), image()],
+                            timestamp: now_ms(),
+                        },
+                        Message::ToolResult(crate::ToolResultMessage {
+                            tool_call_id: "shot".into(),
+                            tool_name: "screenshot".into(),
+                            content: vec![image()],
+                            is_error: false,
+                            timestamp: 0,
+                        }),
+                    ],
+                    ..Default::default()
+                };
+                let body = test_body(&model, &context, &StreamOptions::default()).to_string();
+                let pictures = body.matches("data:image/png;base64,AA==").count();
+                assert_eq!(pictures, if vision { 2 } else { 0 }, "{provider} {vision}");
+                assert_eq!(body.contains("omitted"), !vision, "{provider} {vision}");
+            }
+        }
+    }
+
     // GLM takes a TOP-LEVEL reasoning_effort. The nested DeepSeek shape was
     // accepted with HTTP 200 but changed nothing (Z.AI ignores unknown fields),
     // so a regression back to it would fail open, silently.
@@ -4218,6 +4275,30 @@ mod tests {
                 body.get("thinking").is_none(),
                 "GLM effort must not be nested in a thinking object: {body}"
             );
+        }
+    }
+
+    #[test]
+    fn thinking_off_is_passed_on_to_ollama_only_when_asked_for() {
+        let body = |provider: &str, reasoning| {
+            let mut model = glm_model();
+            model.provider = provider.into();
+            let opts = StreamOptions {
+                reasoning,
+                ..Default::default()
+            };
+            test_body(&model, &Context::default(), &opts)
+        };
+        let off = Some(ThinkingLevel::Off);
+        assert_eq!(body("ollama", off)["reasoning_effort"], "none");
+        for (provider, level) in [
+            ("ollama", None),
+            ("ollama", Some(ThinkingLevel::High)),
+            ("llama-cpp", off),
+            ("mesh", off),
+        ] {
+            let body = body(provider, level);
+            assert!(body.get("reasoning_effort").is_none(), "{provider}: {body}");
         }
     }
 
