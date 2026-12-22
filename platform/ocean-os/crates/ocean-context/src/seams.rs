@@ -1001,4 +1001,49 @@ mod tests {
         ));
         assert!(matches!(r.resolve(&missing, WORKTREE), Resolution::Dead));
     }
+
+    fn basename_resolver() -> FileExistsResolver {
+        FileExistsResolver {
+            repo_root: PathBuf::from("."),
+        }
+    }
+
+    #[test]
+    fn basename_match_exact_top_level_line() {
+        let r = basename_resolver();
+        assert!(r.basename_match("foo.rs\nbar.rs\n", "foo.rs"));
+        assert!(r.basename_match("bar.rs\nfoo.rs", "foo.rs"));
+    }
+
+    #[test]
+    fn basename_match_nested_suffix() {
+        let r = basename_resolver();
+        assert!(r.basename_match("src/a/foo.rs\n", "foo.rs"));
+        assert!(r.basename_match("README.md\nsrc/a/b/foo.rs\n", "foo.rs"));
+        assert!(r.basename_match("src/a/foo.rs\n", "a/foo.rs"));
+    }
+
+    #[test]
+    fn basename_match_rejects_partial_names() {
+        let r = basename_resolver();
+        assert!(!r.basename_match("src/barfoo.rs\n", "foo.rs"));
+        assert!(!r.basename_match("barfoo.rs\n", "foo.rs"));
+        assert!(!r.basename_match("src/foo.rs.bak\n", "foo.rs"));
+        assert!(!r.basename_match("src/foo/bar.rs\n", "foo.rs"));
+    }
+
+    #[test]
+    fn basename_match_empty_listing_is_false() {
+        let r = basename_resolver();
+        assert!(!r.basename_match("", "foo.rs"));
+        assert!(!r.basename_match("\n\n", "foo.rs"));
+    }
+
+    #[test]
+    fn basename_match_rejects_lines_with_trailing_text() {
+        let r = basename_resolver();
+        assert!(!r.basename_match("src/foo.rs extra\n", "foo.rs"));
+        assert!(!r.basename_match("foo.rs\tmodified\n", "foo.rs"));
+        assert!(!r.basename_match("src/foo.rs \n", "foo.rs"));
+    }
 }
