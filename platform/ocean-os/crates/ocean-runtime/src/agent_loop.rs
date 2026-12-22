@@ -1075,7 +1075,15 @@ pub async fn run_agent_with_history(
                     };
                     // Ocean tools run only after Done. Native tools can have
                     // effects while the reply is streaming, so never replay them.
+                    // A busy or silent local model goes to failover at once:
+                    // re-sending queues another copy behind the work already
+                    // on that server.
+                    let local_unavailable = matches!(
+                        &e,
+                        AgentError::Provider(error) if error.is_local_unavailable()
+                    );
                     let retryable = attempt < MAX_ROUND_ATTEMPTS
+                        && !local_unavailable
                         && !native_activity_observed
                         && !interrupted_round_retried
                         && if interruption.is_some() {
@@ -4429,6 +4437,75 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&sent).unwrap(),
             serde_json::to_value(&legacy).unwrap()
+        );
+    }
+
+    /// A provider whose every `stream()` call fails with the given error, as a
+    /// local route does when Ocean's gate reports the model busy or the
+    /// server sends nothing within the first-token window.
+    struct FailingProvider {
+        calls: AtomicUsize,
+        body: String,
+    }
+
+    #[async_trait]
+    impl Provider for FailingProvider {
+        async fn stream(
+            &self,
+            _model: &Model,
+            _context: &Context,
+            _options: &StreamOptions,
+        ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(ocean_protocol::Error::ProviderError {
+                status: 503,
+                body: self.body.clone(),
+            })
+        }
+    }
+
+    async fn calls_until_failure(body: &str) -> (usize, AgentError) {
+        let provider = Arc::new(FailingProvider {
+            calls: AtomicUsize::default(),
+            body: body.into(),
+        });
+        let cfg = AgentConfig::new(Model::anthropic_claude_sonnet_4_6(), "test")
+            .with_session_id("sess-local-unavailable")
+            .with_provider(provider.clone())
+            .with_max_turns(2);
+        let Err(error) = run_agent(&cfg, user("hi"), None).await else {
+            panic!("the turn must fail");
+        };
+        (provider.calls.load(Ordering::SeqCst), error)
+    }
+
+    /// A busy or silent local model is reported once and left to failover:
+    /// the round is not sent again to the same server (each retry would wait
+    /// at the gate, or the whole first-token window, once more). An ordinary
+    /// 503 from a server still gets the round retry.
+    #[tokio::test]
+    async fn a_busy_or_silent_local_model_is_not_retried_by_the_round() {
+        for body in [
+            format!(
+                "{}m is busy: no free slot after 10s",
+                ocean_protocol::error::LOCAL_UNAVAILABLE
+            ),
+            format!(
+                "{}m sent nothing within 600s",
+                ocean_protocol::error::LOCAL_UNAVAILABLE
+            ),
+        ] {
+            let (calls, error) = calls_until_failure(&body).await;
+            assert_eq!(calls, 1, "{body}: sent {calls} times");
+            assert!(
+                matches!(&error, AgentError::Provider(e) if e.is_local_unavailable()),
+                "{error}"
+            );
+        }
+        let (calls, _) = calls_until_failure("upstream overloaded").await;
+        assert_eq!(
+            calls, MAX_ROUND_ATTEMPTS as usize,
+            "a plain 503 still retries"
         );
     }
 
