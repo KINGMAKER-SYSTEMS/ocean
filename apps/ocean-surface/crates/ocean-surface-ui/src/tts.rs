@@ -1,6 +1,7 @@
 //! Text-to-speech playback of assistant replies.
 //!
-//! When an assistant turn finishes, POST `{text}` to the voice transport
+//! While a reply is being written, [`crate::voice::narrator`] picks the finished
+//! sentences and [`say`] queues them. For each line, POST `{text}` to the voice transport
 //! resolved by [`crate::voice::transport`] — the same-origin proxy adapter
 //! (`/api/tts`) on web, or the daemon's `/v1/voice/tts` directly on Tauri and
 //! the extension — receive mp3 bytes, wrap them in a Blob, `URL.createObjectURL`
@@ -41,25 +42,103 @@ thread_local! {
     static PREV_URL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Which spoken reply is the wanted one. Audio takes a while to arrive, and by
-/// then the person may have said stop or a newer reply may have taken over.
-#[derive(Default)]
-struct Wanted(std::cell::Cell<u64>);
+/// A line to say. `audio` is set once its request is under way.
+struct Line<A> {
+    text: String,
+    audio: Option<A>,
+}
 
-impl Wanted {
-    /// Start a new reply; every earlier one is no longer wanted.
-    fn begin(&self) -> u64 {
-        self.0.set(self.0.get() + 1);
-        self.0.get()
+/// The lines of one reply, said one after the other. Audio takes a while to
+/// arrive, and by then the person may have said stop or a newer reply may have
+/// taken over: every step names its reply, and one that is no longer wanted
+/// gets nothing.
+struct Speaker<A> {
+    reply: u64,
+    waiting: std::collections::VecDeque<Line<A>>,
+    /// A line is being fetched or said.
+    busy: bool,
+    /// This reply was given something to say.
+    said_any: bool,
+    /// This reply has been heard.
+    sounded: bool,
+}
+
+impl<A> Speaker<A> {
+    const fn new() -> Self {
+        Self {
+            reply: 0,
+            waiting: std::collections::VecDeque::new(),
+            busy: false,
+            said_any: false,
+            sounded: false,
+        }
     }
 
-    fn is(&self, reply: u64) -> bool {
-        self.0.get() == reply
+    /// Start a new reply; whatever is left of earlier ones is dropped.
+    fn begin(&mut self) -> u64 {
+        let reply = self.reply + 1;
+        *self = Self {
+            reply,
+            ..Self::new()
+        };
+        reply
+    }
+
+    fn push(&mut self, reply: u64, text: String) {
+        if reply == self.reply {
+            self.said_any = true;
+            self.waiting.push_back(Line { text, audio: None });
+        }
+    }
+
+    /// The next line of `reply`, when nothing else is being said.
+    fn next(&mut self, reply: u64) -> Option<Line<A>> {
+        if reply != self.reply || self.busy {
+            return None;
+        }
+        let line = self.waiting.pop_front()?;
+        self.busy = true;
+        Some(line)
+    }
+
+    /// A line of `reply` has been said, or could not be.
+    fn finished(&mut self, reply: u64) {
+        if reply == self.reply {
+            self.busy = false;
+        }
     }
 }
 
 thread_local! {
-    static WANTED: Wanted = Wanted::default();
+    static SPEAKER: std::cell::RefCell<Speaker<js_sys::Promise>> =
+        const { std::cell::RefCell::new(Speaker::new()) };
+    // The "working on it" line is short and always the same: fetched once.
+    static WORKING_AUDIO: std::cell::RefCell<Option<js_sys::Uint8Array>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn wanted(reply: u64) -> bool {
+    SPEAKER.with_borrow(|speaker| speaker.reply == reply)
+}
+
+/// Start a new spoken reply and return its number for [`say`]. What was still
+/// waiting from an earlier one is dropped.
+pub fn begin() -> u64 {
+    SPEAKER.with_borrow_mut(Speaker::begin)
+}
+
+/// Whether `reply` is still wanted and was not given anything to say yet.
+pub fn is_silent(reply: u64) -> bool {
+    SPEAKER.with_borrow(|speaker| speaker.reply == reply && !speaker.said_any)
+}
+
+/// Forget the lines of `reply` that nobody has heard yet.
+pub fn drop_waiting(reply: u64) {
+    SPEAKER.with_borrow_mut(|speaker| {
+        if speaker.reply == reply {
+            speaker.waiting.clear();
+        }
+    });
 }
 
 /// localStorage key for the "on-device voice fallback" setting.
@@ -143,35 +222,42 @@ fn device_speech() -> Option<web_sys::SpeechSynthesis> {
     Some(synth.unchecked_into())
 }
 
-/// Cloud TTS failed for `text`: speak it on-device when the setting and the
-/// platform allow, otherwise keep today's silence. Re-checks `muted`, since the
-/// user may have muted while the cloud request was in flight.
-fn fall_back(text: &str, muted: RwSignal<bool>) {
+/// Speak `text` on-device when the setting and the platform allow, otherwise
+/// keep today's silence. Re-checks `muted`, since the user may have muted while
+/// the cloud request was in flight. Returns whether it speaks; `done` runs when
+/// it has.
+fn fall_back(text: &str, muted: RwSignal<bool>, done: impl Fn() + 'static) -> bool {
     if muted.get_untracked() {
-        return;
+        return false;
     }
     let synth = device_speech();
     match on_cloud_tts_failure(device_fallback_enabled(), synth.is_some()) {
         CloudTtsFailure::SpeakOnDevice => {
-            let Some(synth) = synth else { return };
+            let Some(synth) = synth else { return false };
             match web_sys::SpeechSynthesisUtterance::new_with_text(text) {
                 Ok(utterance) => {
+                    let done = Closure::<dyn Fn()>::new(done).into_js_value();
+                    // One of the two always comes, also after a `cancel()`.
+                    utterance.set_onend(Some(done.unchecked_ref()));
+                    utterance.set_onerror(Some(done.unchecked_ref()));
                     // Drop anything still queued so replies never pile up.
                     synth.cancel();
                     synth.speak(&utterance);
+                    return true;
                 }
                 Err(_) => log::warn!("tts: on-device speech unavailable"),
             }
         }
         CloudTtsFailure::StaySilent => {}
     }
+    false
 }
 
 /// Say a short failure line in the device's own voice. It never calls the cloud
 /// voice, which may be the very thing that just failed, and it obeys `muted` and
 /// the on-device voice setting.
 pub fn say_on_device(line: &str, muted: RwSignal<bool>) {
-    fall_back(line, muted);
+    fall_back(line, muted, || {});
 }
 
 /// Must be called from a user-gesture handler (e.g., VoiceOrb pointer-down).
@@ -203,70 +289,115 @@ pub fn prime() {
     });
 }
 
-/// Speak `text` unless muted. No-ops on empty text.
-pub fn speak(text: String, muted: RwSignal<bool>) {
+/// Say `text` as the next line of `reply` (see [`begin`]), unless muted.
+/// No-ops on empty text and on a reply that is no longer wanted.
+pub fn say(reply: u64, text: String, muted: RwSignal<bool>) {
     if muted.get_untracked() || text.trim().is_empty() {
         return;
     }
-    let reply = WANTED.with(Wanted::begin);
-    let fall_back = move |text: &str, muted| {
-        if WANTED.with(|wanted| wanted.is(reply)) {
-            fall_back(text, muted);
-        }
-    };
-    spawn_local(async move {
-        use crate::voice::transport;
-        let url =
-            transport::voice_transport_url(&transport::daemon_base(), transport::VoiceRoute::Tts);
-        let body = TtsRequest { text: &text };
-        let req = Request::post(&url)
-            .header("content-type", "application/json")
-            .json(&body);
-        let resp = match req {
-            Ok(r) => r.send().await,
-            Err(err) => {
-                log::warn!("tts encode error: {err}");
-                fall_back(&text, muted);
-                return;
-            }
-        };
-        let resp = match resp {
-            Ok(r) => r,
-            Err(err) => {
-                log::warn!("tts request failed: {err}");
-                fall_back(&text, muted);
-                return;
-            }
-        };
-        // Validate status AND content type BEFORE reading the body: a missing
-        // credential (JSON error) or an HTML/SPA fallback from the shell or
-        // extension origin must never be decoded as mp3 and handed to <audio>.
-        let content_type = resp.headers().get("content-type");
-        if !transport::should_play_tts(resp.ok(), content_type.as_deref()) {
-            log::warn!(
-                "tts: non-audio response (status {}, type {:?})",
-                resp.status(),
-                content_type
-            );
-            fall_back(&text, muted);
-            return;
-        }
-        let bytes = match resp.binary().await {
-            Ok(b) => b,
-            Err(err) => {
-                log::warn!("tts body read failed: {err}");
-                fall_back(&text, muted);
-                return;
-            }
-        };
-        // Too late: the person said stop, or a newer reply took over.
-        if !WANTED.with(|wanted| wanted.is(reply)) {
-            return;
-        }
-        if playback_needs_fallback(play_mp3(bytes, &text, muted)) {
-            fall_back(&text, muted);
+    SPEAKER.with_borrow_mut(|speaker| speaker.push(reply, text));
+    say_next(reply, muted);
+}
+
+/// Say the next waiting line, unless one is being said, and fetch the one after
+/// it so there is no gap between them.
+fn say_next(reply: u64, muted: RwSignal<bool>) {
+    let line = SPEAKER.with_borrow_mut(|speaker| speaker.next(reply));
+    let line = line.map(|line| (line.audio.unwrap_or_else(|| fetch(&line.text)), line.text));
+    SPEAKER.with_borrow_mut(|speaker| {
+        if let Some(line) = speaker.waiting.front_mut() {
+            line.audio.get_or_insert_with(|| fetch(&line.text));
         }
     });
+    let Some((audio, text)) = line else { return };
+    spawn_local(async move {
+        let audio = wasm_bindgen_futures::JsFuture::from(audio).await;
+        // Too late: the person said stop, or a newer reply took over.
+        if !wanted(reply) {
+            return;
+        }
+        let audio = audio.ok().and_then(|a| a.dyn_into().ok());
+        let started = !muted.get_untracked()
+            && audio.is_some_and(|audio| {
+                !playback_needs_fallback(play_mp3(&audio, &text, reply, muted))
+            });
+        if started {
+            SPEAKER.with_borrow_mut(|speaker| speaker.sounded = true);
+        } else {
+            say_line_on_device(&text, reply, muted);
+        }
+    });
+}
+
+/// `reply`'s current line is over: go on with the next one.
+fn line_finished(reply: u64, muted: RwSignal<bool>) {
+    SPEAKER.with_borrow_mut(|speaker| speaker.finished(reply));
+    say_next(reply, muted);
+}
+
+/// The cloud voice failed for a line of `reply`.
+fn say_line_on_device(text: &str, reply: u64, muted: RwSignal<bool>) {
+    if !wanted(reply) {
+        return;
+    }
+    if fall_back(text, muted, move || line_finished(reply, muted)) {
+        SPEAKER.with_borrow_mut(|speaker| speaker.sounded = true);
+    } else {
+        line_finished(reply, muted);
+    }
+}
+
+/// Start fetching the audio for `text`. The promise gives the mp3 bytes, or
+/// null when the cloud voice failed (which is only logged).
+fn fetch(text: &str) -> js_sys::Promise {
+    let text = text.to_owned();
+    wasm_bindgen_futures::future_to_promise(async move {
+        let is_working_line = text == crate::voice::narrator::WORKING_LINE;
+        if is_working_line {
+            if let Some(audio) = WORKING_AUDIO.with_borrow(Clone::clone) {
+                return Ok(audio.into());
+            }
+        }
+        let Some(bytes) = fetch_mp3(&text).await else {
+            return Ok(wasm_bindgen::JsValue::NULL);
+        };
+        let audio = js_sys::Uint8Array::from(bytes.as_slice());
+        if is_working_line {
+            WORKING_AUDIO.set(Some(audio.clone()));
+        }
+        Ok(audio.into())
+    })
+}
+
+async fn fetch_mp3(text: &str) -> Option<Vec<u8>> {
+    use crate::voice::transport;
+    let url = transport::voice_transport_url(&transport::daemon_base(), transport::VoiceRoute::Tts);
+    let req = Request::post(&url)
+        .header("content-type", "application/json")
+        .json(&TtsRequest { text })
+        .map_err(|err| log::warn!("tts encode error: {err}"))
+        .ok()?;
+    let resp = req
+        .send()
+        .await
+        .map_err(|err| log::warn!("tts request failed: {err}"))
+        .ok()?;
+    // Validate status AND content type BEFORE reading the body: a missing
+    // credential (JSON error) or an HTML/SPA fallback from the shell or
+    // extension origin must never be decoded as mp3 and handed to <audio>.
+    let content_type = resp.headers().get("content-type");
+    if !transport::should_play_tts(resp.ok(), content_type.as_deref()) {
+        log::warn!(
+            "tts: non-audio response (status {}, type {:?})",
+            resp.status(),
+            content_type
+        );
+        return None;
+    }
+    resp.binary()
+        .await
+        .map_err(|err| log::warn!("tts body read failed: {err}"))
+        .ok()
 }
 
 /// Build a Blob from mp3 bytes, object-URL it, and play through the persistent
@@ -274,11 +405,15 @@ pub fn speak(text: String, muted: RwSignal<bool>) {
 /// so the caller can read the reply on-device if it never started. A later
 /// rejection of the `play()` promise (autoplay blocked, undecodable audio)
 /// falls back here, unless it was a barge-in `stop()`.
-fn play_mp3(bytes: Vec<u8>, text: &str, muted: RwSignal<bool>) -> PlayOutcome {
+fn play_mp3(
+    audio: &js_sys::Uint8Array,
+    text: &str,
+    reply: u64,
+    muted: RwSignal<bool>,
+) -> PlayOutcome {
     // Uint8Array → Blob([..], {type:"audio/mpeg"}).
-    let array = js_sys::Uint8Array::from(bytes.as_slice());
     let parts = js_sys::Array::new();
-    parts.push(&array.buffer());
+    parts.push(&audio.buffer());
     let bag = BlobPropertyBag::new();
     bag.set_type("audio/mpeg");
     let blob = match Blob::new_with_buffer_source_sequence_and_options(&parts, &bag) {
@@ -319,10 +454,12 @@ fn play_mp3(bytes: Vec<u8>, text: &str, muted: RwSignal<bool>) -> PlayOutcome {
             }
         });
 
-        // Revoke the object URL once playback finishes (one-shot).
+        // Revoke the object URL once playback finishes (one-shot), and go on
+        // with the next line.
         let cleanup_url = url.clone();
         let on_ended = Closure::once_into_js(move |_e: wasm_bindgen::JsValue| {
             let _ = Url::revoke_object_url(&cleanup_url);
+            line_finished(reply, muted);
         });
         audio.set_onended(Some(on_ended.unchecked_ref()));
 
@@ -340,7 +477,7 @@ fn play_mp3(bytes: Vec<u8>, text: &str, muted: RwSignal<bool>) -> PlayOutcome {
                         .unwrap_or_default();
                     log::warn!("tts: play() rejected ({name})");
                     if play_rejection_needs_fallback(&name) {
-                        fall_back(&text, muted);
+                        say_line_on_device(&text, reply, muted);
                     }
                 }
             });
@@ -358,14 +495,27 @@ pub fn is_playing() -> bool {
             .map(|audio| !audio.paused() && !audio.ended() && audio.current_time() > 0.0)
             .unwrap_or(false)
     });
-    cloud || device_speech().is_some_and(|synth| synth.speaking())
+    // The short gap between two lines of a reply counts as speaking.
+    cloud
+        || device_speech().is_some_and(|synth| synth.speaking())
+        || SPEAKER.with_borrow(|speaker| speaker.sounded && speaker.busy)
+}
+
+/// The person starts talking between two sentences of a reply: the rest of it
+/// must not talk over them. A reply nobody has heard yet is kept, so a noise in
+/// the room cannot swallow it.
+pub fn stop_heard_reply() {
+    if SPEAKER.with_borrow(|speaker| speaker.sounded) {
+        stop();
+    }
 }
 
 /// Stop playback immediately (barge-in). Pauses the persistent element, rewinds
-/// it, revokes the in-flight blob URL, and drops audio that has not arrived yet.
+/// it, revokes the in-flight blob URL, and drops the rest of the reply, also
+/// what has not been written yet.
 /// Safe to call when nothing is playing.
 pub fn stop() {
-    WANTED.with(Wanted::begin);
+    begin();
     // Barge-in also silences the on-device fallback voice.
     if let Some(synth) = device_speech() {
         synth.cancel();
@@ -401,15 +551,42 @@ mod tests {
     }
 
     #[test]
-    fn late_audio_is_dropped_after_a_stop_or_a_newer_reply() {
-        let wanted = Wanted::default();
-        let first = wanted.begin();
-        assert!(wanted.is(first));
+    fn a_reply_is_said_line_by_line() {
+        let mut speaker = Speaker::<()>::new();
+        let reply = speaker.begin();
+        assert!(!speaker.said_any);
+        speaker.push(reply, "one".into());
+        speaker.push(reply, "two".into());
+        assert!(speaker.said_any);
+        assert_eq!(speaker.next(reply).unwrap().text, "one");
+        // The second one waits until the first is over.
+        assert!(speaker.next(reply).is_none());
+        speaker.finished(reply);
+        assert_eq!(speaker.next(reply).unwrap().text, "two");
+        speaker.finished(reply);
+        assert!(speaker.next(reply).is_none());
+    }
+
+    #[test]
+    fn nothing_of_a_stopped_reply_is_said() {
+        let mut speaker = Speaker::<()>::new();
+        let old = speaker.begin();
+        speaker.push(old, "one".into());
+        speaker.push(old, "two".into());
+        speaker.next(old).unwrap();
         // `stop()` begins again without a reply of its own.
-        wanted.begin();
-        assert!(!wanted.is(first));
-        let second = wanted.begin();
-        assert!(wanted.is(second) && !wanted.is(first));
+        let stopped = speaker.begin();
+        assert!(speaker.next(stopped).is_none(), "the waiting line is gone");
+        // Sentences that are written or arrive later are not taken either.
+        speaker.push(old, "three".into());
+        assert!(speaker.next(old).is_none());
+        // An old line that ends does not start the next reply's second line.
+        let new = speaker.begin();
+        speaker.push(new, "four".into());
+        speaker.push(new, "five".into());
+        assert_eq!(speaker.next(new).unwrap().text, "four");
+        speaker.finished(old);
+        assert!(speaker.next(new).is_none());
     }
 
     #[test]

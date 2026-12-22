@@ -9,7 +9,8 @@ pub const SPEAKABLE_MAX_CHARS: usize = 1_200;
 const CODE: &str = "I put the code on screen.";
 const TABLE: &str = "I put the table on screen.";
 const SECRET: &str = "a hidden secret";
-const REST: &str = " The rest is on screen.";
+/// How a reply that is cut short ends.
+pub const REST_ON_SCREEN: &str = "The rest is on screen.";
 
 /// The spoken version of `text`: no code, tables, markdown marks or long
 /// links, and no longer than [`SPEAKABLE_MAX_CHARS`].
@@ -163,7 +164,7 @@ fn cap(text: String) -> String {
     if text.chars().count() <= SPEAKABLE_MAX_CHARS {
         return text;
     }
-    let room = SPEAKABLE_MAX_CHARS - REST.len();
+    let room = SPEAKABLE_MAX_CHARS - REST_ON_SCREEN.len() - 1;
     let end = text.char_indices().nth(room).map_or(text.len(), |(i, _)| i);
     let head = &text[..end];
     let sentence = head
@@ -173,7 +174,7 @@ fn cap(text: String) -> String {
         .last()
         .map(|((i, _), _)| i + 1);
     let cut = sentence.or_else(|| head.rfind(' ')).unwrap_or(end);
-    format!("{}{REST}", head[..cut].trim_end())
+    format!("{} {REST_ON_SCREEN}", head[..cut].trim_end())
 }
 
 fn has_secret(word: &str) -> bool {
@@ -269,7 +270,7 @@ mod tests {
             let spoken = speakable(&word.repeat(2_000));
             let length = spoken.chars().count();
             assert!((1_100..=SPEAKABLE_MAX_CHARS).contains(&length), "{length}");
-            assert!(spoken.ends_with(REST));
+            assert!(spoken.ends_with(REST_ON_SCREEN));
             assert_eq!(speakable(&spoken), spoken);
         }
         let spoken = speakable(&"One two three. ".repeat(200));

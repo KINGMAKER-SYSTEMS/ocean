@@ -144,6 +144,7 @@ pub async fn start() -> Result<Rc<RefCell<ListenLoop>>, String> {
         match event {
             VadEvent::SpeechStart => {
                 *speech_frames.borrow_mut() = 1;
+                tts::stop_heard_reply();
                 // Streaming feedback: tell the orb we're now capturing speech.
                 super::set_hands_free_status(super::HandsFreeStatus::Listening);
                 segment_recorder_start(&segment, &stream_for_seg);

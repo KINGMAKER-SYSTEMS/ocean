@@ -17,6 +17,7 @@
 pub mod admit;
 pub mod listen;
 pub mod mode;
+pub mod narrator;
 pub mod planner;
 pub mod realtime;
 pub mod transport;

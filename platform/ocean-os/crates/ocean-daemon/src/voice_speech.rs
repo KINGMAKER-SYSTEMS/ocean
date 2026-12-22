@@ -28,6 +28,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 pub(crate) const DEFAULT_VOICE: &str = "leo";
+/// The longest text one speech request may carry. The apps send a sentence or two.
+pub(crate) const MAX_TTS_TEXT_CHARS: usize = 8_000;
 pub(crate) const MAX_STT_AUDIO_BYTES: usize = 12 * 1024 * 1024;
 pub(crate) const XAI_STT_URL: &str = "https://api.x.ai/v1/stt";
 pub(crate) const XAI_TTS_URL: &str = "https://api.x.ai/v1/tts";

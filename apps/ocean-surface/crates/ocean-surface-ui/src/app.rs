@@ -24,6 +24,7 @@ use crate::slash_menu::{
     SlashMenu, SlashRow, SLASH_LISTBOX_ID,
 };
 use crate::transcript::Transcript;
+use crate::voice::narrator::{self, Narrator};
 use crate::voice::planner::{
     reduce as reduce_planner, PlannerAction, PlannerContext, PlannerEffect, PlannerEvent,
     PlannerState, VoicePlannerBrief,
@@ -2147,18 +2148,67 @@ pub fn App(daemon: Daemon) -> impl IntoView {
         });
     });
 
-    // TTS: speak the assistant's final text each time a turn finishes
-    // (streaming flips true→false). Gated by `muted`. We track the previous
-    // streaming value so we only fire on the falling edge, and remember the
-    // last spoken turn so re-renders don't double-speak.
+    // TTS: say each sentence of a reply as soon as it is written (see
+    // `voice::narrator`), and the rest when the turn finishes. Gated by `muted`.
+    // We track the previous streaming value to see a turn start and finish.
     let muted = RwSignal::new(false);
     let prev_streaming = RwSignal::new(false);
-    let last_spoken: RwSignal<Option<String>> = RwSignal::new(None);
+    let narrator = StoredValue::new(Narrator::default());
+    let spoken_reply = StoredValue::new(0);
+    // The person asked aloud, so a slow answer gets a short spoken sign of life.
+    let asked_aloud = StoredValue::new(false);
+    let narrate = move |turn: &Turn, ended: bool| {
+        let reply = spoken_reply.get_value();
+        let speech = narrator.try_update_value(|n| n.follow(turn, ended));
+        let speech = speech.unwrap_or_default();
+        if speech.drop_waiting {
+            crate::tts::drop_waiting(reply);
+        }
+        for line in speech.lines {
+            crate::tts::say(reply, line, muted);
+        }
+    };
+    // Stop means silence too, also for what the turn had written so far.
     let halted_turn = daemon.halted_turn;
+    Effect::new(move |_| {
+        if halted_turn.with(Option::is_some) {
+            crate::tts::stop();
+        }
+    });
+    let active_turn_id = daemon.active_turn_id;
+    Effect::new(move |_| {
+        turns.with(|turns| {
+            let Some(active) = active_turn_id.get_untracked() else {
+                return;
+            };
+            if !streaming.get_untracked() || muted.get_untracked() {
+                return;
+            }
+            let running = turns.iter().rev().find(|turn| {
+                turn.role == Role::Assistant && turn.turn_id.as_deref() == Some(active.as_str())
+            });
+            if let Some(turn) = running {
+                narrate(turn, false);
+            }
+        });
+    });
     Effect::new(move |_| {
         let now = streaming.get();
         let was = prev_streaming.get_untracked();
         prev_streaming.set(now);
+        if now && !was {
+            let reply = crate::tts::begin();
+            spoken_reply.set_value(reply);
+            if asked_aloud.get_value() {
+                asked_aloud.set_value(false);
+                wasm_bindgen_futures::spawn_local(async move {
+                    gloo_timers::future::TimeoutFuture::new(narrator::WORKING_AFTER_MS).await;
+                    if crate::tts::is_silent(reply) && streaming.get_untracked() {
+                        crate::tts::say(reply, narrator::WORKING_LINE.to_string(), muted);
+                    }
+                });
+            }
+        }
         // Falling edge = a turn just completed.
         if was && !now {
             // Native OS notification when a turn finishes off-focus, so the
@@ -2170,14 +2220,12 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                     crate::host::notify(&title, "Turn complete").await;
                 });
             }
-            if let Some((id, text)) = spoken_reply(&turns.get_untracked()) {
-                let id_is = |other: Option<String>| other.as_deref() == Some(id.as_str());
-                // What a stopped turn had written so far is not read aloud.
-                if !id_is(last_spoken.get_untracked()) && !id_is(halted_turn.get_untracked()) {
-                    last_spoken.set(Some(id));
-                    crate::tts::speak(text, muted);
+            turns.with_untracked(|turns| {
+                let last = turns.iter().rev().find(|t| t.role == Role::Assistant);
+                if let Some(turn) = last {
+                    narrate(turn, true);
                 }
-            }
+            });
         }
     });
 
@@ -2194,7 +2242,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             .on_wait(&turn_id, elapsed_s, has_text);
         wait_notice.set(next);
         if let Some(line) = line {
-            crate::tts::speak(line.to_string(), muted);
+            crate::tts::say(spoken_reply.get_value(), line.to_string(), muted);
         }
     });
 
@@ -2455,6 +2503,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                 return;
             }
             input.set(text.clone());
+            asked_aloud.set_value(true);
             daemon.send_voice_prompt(text);
             input.set(String::new());
         })
@@ -3358,43 +3407,6 @@ pub fn App(daemon: Daemon) -> impl IntoView {
     }
 }
 
-/// The one short line spoken when a turn fails before it produced any text.
-const VOICE_FAILURE_LINE: &str = "Sorry, that didn't go through.";
-
-/// What to speak when a turn finishes, paired with the turn id (used to dedupe
-/// TTS):
-/// - the most recent assistant turn's text blocks (thinking and tool output
-///   are skipped), or
-/// - if that turn failed, [`VOICE_FAILURE_LINE`] after any text that arrived
-///   before the failure, so a hands-free user can tell the reply did not
-///   finish. A failed turn is one carrying the `assistant_error` block that
-///   every Surface failure path writes (`daemon::append_turn_error`); the block
-///   itself shows the error.
-///
-/// A turn with neither (a user-cancelled turn, say) speaks nothing.
-fn spoken_reply(turns: &[Turn]) -> Option<(String, String)> {
-    let turn = turns.iter().rev().find(|t| t.role == Role::Assistant)?;
-    let id = turn.turn_id.clone()?;
-    let mut text = String::new();
-    let mut failed = false;
-    for block in &turn.blocks {
-        match block {
-            Block::Text(buf) => text.push_str(buf),
-            Block::ToolCall { name, .. } if name == crate::daemon::TURN_ERROR_BLOCK => {
-                failed = true
-            }
-            _ => {}
-        }
-    }
-    let text = text.trim();
-    match (text.is_empty(), failed) {
-        (false, false) => Some((id, text.to_string())),
-        (false, true) => Some((id, format!("{text} {VOICE_FAILURE_LINE}"))),
-        (true, true) => Some((id, VOICE_FAILURE_LINE.to_string())),
-        (true, false) => None,
-    }
-}
-
 /// Humanize a token count for the header chip: 942 → "942", 12_345 → "12.3k",
 /// 1_580_000 → "1.6M". Keeps the readout compact.
 fn fmt_tokens(n: u64) -> String {
@@ -3497,113 +3509,16 @@ mod tests {
         initial_planner_context, island_open_visibility, parse_deep_link, planner_candidates,
         run_slash, selected_planner_context, should_handle_recall_shortcut,
         should_handle_sessions_shortcut, should_submit_composer_key, slash_takes_arguments,
-        spoken_reply, thinking_arg, thinking_usage_hint, token_footprint_chip, token_usage_label,
-        topmost_reveal, window_escape_should_handle, DeepLinkAction, PlannerAction, PlannerContext,
+        thinking_arg, thinking_usage_hint, token_footprint_chip, token_usage_label, topmost_reveal,
+        window_escape_should_handle, DeepLinkAction, PlannerAction, PlannerContext,
         PlannerWorkflowFailureStage, PlannerWorkflowOps, PlannerWorkflowRequest, RevealSurface,
         RevealVisibility, ThinkingArg, COMPOSER_MAX_HEIGHT_PX, COMPOSER_MIN_HEIGHT_PX,
-        VOICE_FAILURE_LINE,
     };
     use crate::daemon::{Daemon, ProjectInfo, TokenStats, WorktreeInfo};
     use crate::palette::{Command, CommandRegistry, CommandScope};
     use futures_util::future::LocalBoxFuture;
     use futures_util::FutureExt;
     use leptos::prelude::*;
-
-    // ── Spoken reply on turn finish ─────────────────────────────────────
-
-    fn error_block(turn_id: &str) -> crate::model::Block {
-        // The exact block every Surface failure path writes
-        // (`daemon::append_turn_error`).
-        crate::model::Block::ToolCall {
-            call_id: format!("turn-error-{turn_id}"),
-            name: crate::daemon::TURN_ERROR_BLOCK.into(),
-            args_preview: String::new(),
-            output: "local model is busy".into(),
-            status: crate::model::ToolStatus::Err,
-            expanded: true,
-        }
-    }
-
-    fn assistant(turn_id: &str, blocks: Vec<crate::model::Block>) -> crate::model::Turn {
-        let mut turn = crate::model::Turn::assistant(turn_id.into());
-        turn.blocks = blocks;
-        turn
-    }
-
-    #[test]
-    fn spoken_reply_speaks_the_text_of_a_finished_turn() {
-        let turns = vec![
-            crate::model::Turn::user("hi"),
-            assistant(
-                "t1",
-                vec![crate::model::Block::Text("  Hello there. ".into())],
-            ),
-        ];
-        assert_eq!(
-            spoken_reply(&turns),
-            Some(("t1".to_string(), "Hello there.".to_string()))
-        );
-    }
-
-    #[test]
-    fn spoken_reply_speaks_a_short_failure_line_when_a_turn_failed_before_any_text() {
-        // Busy local model, hung model, connect error: the turn ends with only
-        // the error block. A hands-free user must hear that it failed.
-        let turns = vec![
-            crate::model::Turn::user("what's on my calendar"),
-            assistant("t1", vec![error_block("t1")]),
-        ];
-        assert_eq!(
-            spoken_reply(&turns),
-            Some(("t1".to_string(), VOICE_FAILURE_LINE.to_string()))
-        );
-    }
-
-    #[test]
-    fn spoken_reply_prefers_partial_text_over_the_failure_line() {
-        // Some text already streamed before the error: speak that, then the
-        // failure line, so a hands-free user can tell the reply did not finish.
-        let turns = vec![assistant(
-            "t1",
-            vec![
-                crate::model::Block::Text("Here is part".into()),
-                error_block("t1"),
-            ],
-        )];
-        assert_eq!(
-            spoken_reply(&turns),
-            Some((
-                "t1".to_string(),
-                format!("Here is part {VOICE_FAILURE_LINE}")
-            ))
-        );
-    }
-
-    #[test]
-    fn spoken_reply_stays_silent_for_a_turn_with_no_text_and_no_error() {
-        // A user-cancelled turn finishes with no error block: no failure line.
-        let thinking = crate::model::Block::Thinking {
-            content: "hmm".into(),
-            expanded: false,
-        };
-        assert_eq!(spoken_reply(&[assistant("t1", vec![thinking])]), None);
-        assert_eq!(spoken_reply(&[crate::model::Turn::user("hi")]), None);
-    }
-
-    #[test]
-    fn spoken_reply_ignores_tool_errors_that_are_not_the_turn_error() {
-        // An ordinary failed tool call is part of a working turn, not a failed
-        // turn: it must not trigger the failure line.
-        let tool_err = crate::model::Block::ToolCall {
-            call_id: "c1".into(),
-            name: "bash".into(),
-            args_preview: String::new(),
-            output: "exit 1".into(),
-            status: crate::model::ToolStatus::Err,
-            expanded: false,
-        };
-        assert_eq!(spoken_reply(&[assistant("t1", vec![tool_err])]), None);
-    }
 
     // ── Composer slash dispatch ─────────────────────────────────────────
 

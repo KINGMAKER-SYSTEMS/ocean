@@ -10400,6 +10400,11 @@ async fn voice_tts_inner(
     xai_key: Option<String>,
     req: voice_speech::TtsRequest,
 ) -> axum::response::Response {
+    if req.text.chars().count() > voice_speech::MAX_TTS_TEXT_CHARS {
+        let error = "text is too long to read aloud";
+        let body = Json(json!({ "error": error }));
+        return (StatusCode::PAYLOAD_TOO_LARGE, body).into_response();
+    }
     let voice = req
         .voice
         .as_deref()

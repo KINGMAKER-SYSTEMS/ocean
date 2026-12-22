@@ -174,3 +174,17 @@ async fn health_names_the_reply_voice() {
     std::env::set_var("XAI_API_KEY", "synthetic");
     assert_eq!(tts_health(&Default::default()).await.provider, "xai");
 }
+
+#[tokio::test]
+async fn voice_tts_refuses_a_text_that_is_too_long_before_any_provider() {
+    let (local, xai) = (wav().await, xai().await);
+    let limit = voice_speech::MAX_TTS_TEXT_CHARS;
+    // Characters are counted, not bytes.
+    let (status, ..) = say(&local.config(""), &xai, Some("xk"), &"é".repeat(limit)).await;
+    assert_eq!((status, local.hits()), (StatusCode::OK, 1));
+    let (status, _, _, body) =
+        say(&local.config(""), &xai, Some("xk"), &"é".repeat(limit + 1)).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(body.contains("too long"), "{body}");
+    assert_eq!((local.hits(), xai.hits()), (1, 0));
+}
