@@ -104,7 +104,13 @@ type HealthCache = Mutex<BTreeMap<String, (Instant, bool)>>;
 
 pub(crate) fn healthy(base_url: &str) -> bool {
     static CACHE: OnceLock<HealthCache> = OnceLock::new();
-    let mut cache = CACHE.get_or_init(HealthCache::default).lock().unwrap();
+    healthy_with_cache(CACHE.get_or_init(HealthCache::default), base_url)
+}
+
+/// Probe through the given cache. `healthy` shares one process-wide cache;
+/// tests pass their own so one test's result cannot answer another's probe.
+fn healthy_with_cache(cache_store: &HealthCache, base_url: &str) -> bool {
+    let mut cache = cache_store.lock().unwrap();
     if let Some((checked_at, ready)) = cache.get(base_url) {
         if checked_at.elapsed() < HEALTH_TTL {
             return *ready;
@@ -161,7 +167,7 @@ pub(crate) fn healthy(base_url: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::healthy;
+    use super::{healthy_with_cache, HealthCache};
     use std::{
         io::{Read, Write},
         net::TcpListener,
@@ -201,14 +207,14 @@ mod tests {
     #[test]
     fn healthy_true_on_200_and_probes_health_path() {
         let (base_url, server) = serve_once("200 OK");
-        assert!(healthy(&base_url));
+        assert!(healthy_with_cache(&HealthCache::default(), &base_url));
         assert_eq!(server.join().unwrap(), "/health");
     }
 
     #[test]
     fn healthy_false_on_503() {
         let (base_url, server) = serve_once("503 Service Unavailable");
-        assert!(!healthy(&base_url));
+        assert!(!healthy_with_cache(&HealthCache::default(), &base_url));
         assert_eq!(server.join().unwrap(), "/health");
     }
 
@@ -217,15 +223,16 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         drop(listener);
-        assert!(!healthy(&base_url));
+        assert!(!healthy_with_cache(&HealthCache::default(), &base_url));
     }
 
     #[test]
     fn healthy_result_cached_within_ttl() {
         let (base_url, server) = serve_once("200 OK");
-        assert!(healthy(&base_url));
+        let cache = HealthCache::default();
+        assert!(healthy_with_cache(&cache, &base_url));
         server.join().unwrap();
         // The server is gone; a fresh probe would fail, so true means cached.
-        assert!(healthy(&base_url));
+        assert!(healthy_with_cache(&cache, &base_url));
     }
 }
