@@ -2339,6 +2339,11 @@ pub fn known_models() -> Vec<KnownModel> {
         // 4.5 left the menu and stays routable for pinned sessions.
         m("claude-fable-5-2", "claude-code", "Claude Fable 5.2"),
         m("claude-fable-5-1", "claude-code", "Claude Fable 5.1"),
+        // 2026-12-21 refresh (verified live against GET /v1/models and a real
+        // turn on subscription OAuth): Opus 5.6 and Sonnet 5.6 joined, 1M/128K,
+        // adaptive thinking only. The bare aliases now track 5.6.
+        m("claude-opus-5-6", "claude-code", "Claude Opus 5.6"),
+        m("claude-sonnet-5-6", "claude-code", "Claude Sonnet 5.6"),
         m("claude-opus-5-5", "claude-code", "Claude Opus 5.5"),
         m("claude-sonnet-5-5", "claude-code", "Claude Sonnet 5.5"),
         m("claude-haiku-5-5", "claude-code", "Claude Haiku 5.5"),
@@ -2696,6 +2701,8 @@ pub fn model_effort_levels(id: &str) -> &'static [&'static str] {
             | "gpt-6.1-sol"
             | "claude-fable-5-2"
             | "claude-fable-5-1"
+            | "claude-opus-5-6"
+            | "claude-sonnet-5-6"
             | "claude-opus-5-5"
     ) {
         &["low", "medium", "high", "xhigh", "max"]
@@ -2845,7 +2852,7 @@ impl ModelRoute {
             | ("openai" | "openai-chatgpt", "gpt-6.1-sol" | "gpt-6.1-terra")
             | (
                 "claude-code" | "anthropic",
-                "claude-fable-5-2" | "claude-opus-5-5" | "claude-sonnet-5-5",
+                "claude-fable-5-2" | "claude-opus-5-6" | "claude-sonnet-5-6",
             )
             | ("google", "gemini-4-neon" | "gemini-4-hydrogen")
             | ("glm", "glm-5.4")
@@ -3303,12 +3310,19 @@ fn resolve_model_selection_inner(env: &ProviderEnv) -> Result<ModelSelection, Pr
         // x-api-key). The convenience aliases ("sonnet", "opus", "haiku") track
         // the newest ids. Explicit OCEAN_PROVIDER=anthropic selects API-key
         // auth; bare ids retain the Claude Code subscription route.
-        "claude-sonnet-5-5"
-        | "claude-code-sonnet-5-5"
+        "claude-sonnet-5-6"
+        | "claude-code-sonnet-5-6"
         | "claude-sonnet"
         | "sonnet"
         | "claude-code-sonnet"
         | "cc-sonnet" => Ok(model_selection(
+            ProviderId::ClaudeCode,
+            "claude-sonnet-5-6",
+            ANTHROPIC_BASE_URL,
+            1_000_000,
+            128_000,
+        )),
+        "claude-sonnet-5-5" | "claude-code-sonnet-5-5" => Ok(model_selection(
             ProviderId::ClaudeCode,
             "claude-sonnet-5-5",
             ANTHROPIC_BASE_URL,
@@ -3322,12 +3336,19 @@ fn resolve_model_selection_inner(env: &ProviderEnv) -> Result<ModelSelection, Pr
             200_000,
             16_384,
         )),
-        "claude-opus-5-5"
-        | "claude-code-opus-5-5"
+        "claude-opus-5-6"
+        | "claude-code-opus-5-6"
         | "claude-opus"
         | "opus"
         | "claude-code-opus"
         | "cc-opus" => Ok(model_selection(
+            ProviderId::ClaudeCode,
+            "claude-opus-5-6",
+            ANTHROPIC_BASE_URL,
+            1_000_000,
+            128_000,
+        )),
+        "claude-opus-5-5" | "claude-code-opus-5-5" => Ok(model_selection(
             ProviderId::ClaudeCode,
             "claude-opus-5-5",
             ANTHROPIC_BASE_URL,
@@ -3843,7 +3864,8 @@ fn explicit_claude_limits(model: &str) -> (u32, u32) {
         .strip_prefix("claude-code-")
         .unwrap_or(model.strip_prefix("claude-").unwrap_or(model))
     {
-        "fable-5-2" | "fable-5-1" | "opus-5-5" | "sonnet-5-5" | "haiku-5-5" => (1_000_000, 128_000),
+        "fable-5-2" | "fable-5-1" | "opus-5-6" | "sonnet-5-6" | "opus-5-5" | "sonnet-5-5"
+        | "haiku-5-5" => (1_000_000, 128_000),
         _ => (200_000, 16_384),
     }
 }
@@ -4681,7 +4703,9 @@ mod tests {
             ("openai/gpt-6.1-sol", Featured),
             ("openai-chatgpt/gpt-6.1-sol", Featured),
             ("anthropic/claude-fable-5-2", Featured),
-            ("claude-code/claude-sonnet-5-5", Featured),
+            ("claude-code/claude-sonnet-5-6", Featured),
+            ("claude-code/claude-opus-5-6", Featured),
+            ("claude-code/claude-sonnet-5-5", Standard),
             ("google/gemini-4-neon", Featured),
             ("glm/glm-5.4", Featured),
             ("kimi/kimi-k3.1-pro", Featured),
@@ -5018,16 +5042,30 @@ mod tests {
     }
 
     #[test]
-    fn opus_aliases_track_5_5_and_pinned_ids_stay_routable() {
+    fn opus_aliases_track_5_6_and_pinned_ids_stay_routable() {
         // The convenience aliases follow the newest Opus generation.
-        for alias in ["opus", "claude-opus", "claude-opus-5-5"] {
+        for alias in [
+            "opus",
+            "claude-opus",
+            "claude-opus-5-6",
+            "claude-code-opus-5-6",
+        ] {
             let s = resolve_model_selection(&env(&[("OCEAN_MODEL", alias)])).unwrap();
             assert_eq!(s.provider, ProviderId::ClaudeCode, "{alias}");
-            assert_eq!(s.model, "claude-opus-5-5", "{alias}");
+            assert_eq!(s.model, "claude-opus-5-6", "{alias}");
+            assert_eq!(
+                (s.context_window, s.max_output_tokens),
+                (1_000_000, 128_000)
+            );
         }
         for alias in ["claude-code-opus", "cc-opus"] {
             let s = resolve_model_selection(&env(&[("OCEAN_MODEL", alias)])).unwrap();
-            assert_eq!(s.model, "claude-opus-5-5", "{alias}");
+            assert_eq!(s.model, "claude-opus-5-6", "{alias}");
+        }
+        // Opus 5.5 stays selectable by its exact id.
+        for id in ["claude-opus-5-5", "claude-code-opus-5-5"] {
+            let s = resolve_model_selection(&env(&[("OCEAN_MODEL", id)])).unwrap();
+            assert_eq!(s.model, "claude-opus-5-5", "{id}");
         }
         // Pinned sessions on the retired ids keep resolving (off the menu).
         let legacy = resolve_model_selection(&env(&[("OCEAN_MODEL", "claude-opus-4-8")])).unwrap();
@@ -5039,18 +5077,22 @@ mod tests {
     }
 
     #[test]
-    fn sonnet_aliases_track_5_5_and_pinned_ids_stay_routable() {
+    fn sonnet_aliases_track_5_6_and_pinned_ids_stay_routable() {
+        for id in ["claude-sonnet-5-5", "claude-code-sonnet-5-5"] {
+            let selection = resolve_model_selection(&env(&[("OCEAN_MODEL", id)])).unwrap();
+            assert_eq!(selection.model, "claude-sonnet-5-5", "{id}");
+        }
         for alias in [
             "sonnet",
             "claude-sonnet",
-            "claude-sonnet-5-5",
+            "claude-sonnet-5-6",
             "cc-sonnet",
             "claude-code-sonnet",
-            "claude-code-sonnet-5-5",
+            "claude-code-sonnet-5-6",
         ] {
             let selection = resolve_model_selection(&env(&[("OCEAN_MODEL", alias)])).unwrap();
             assert_eq!(selection.provider, ProviderId::ClaudeCode, "{alias}");
-            assert_eq!(selection.model, "claude-sonnet-5-5", "{alias}");
+            assert_eq!(selection.model, "claude-sonnet-5-6", "{alias}");
             assert_eq!(selection.context_window, 1_000_000);
             assert_eq!(selection.max_output_tokens, 128_000);
         }
@@ -6815,6 +6857,8 @@ mod tests {
             // absent here too.
             "claude-fable-5-2",
             "claude-fable-5-1",
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
             "claude-opus-5-5",
             "claude-sonnet-5-5",
             "claude-haiku-5-5",
