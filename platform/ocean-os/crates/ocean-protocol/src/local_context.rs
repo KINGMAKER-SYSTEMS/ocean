@@ -621,8 +621,7 @@ mod tests {
             ("{}".to_owned(), None),
         ] {
             let ps = json!({"models": [{"name": "m", "context_length": 32_768}]}).to_string();
-            let server =
-                Fixture::serve(vec![("POST /api/show", body), ("GET /api/ps", ps)]).await;
+            let server = Fixture::serve(vec![("POST /api/show", body), ("GET /api/ps", ps)]).await;
             for provider in ["ollama", "mesh"] {
                 let expected = BackendServing {
                     context_window: Some(32_768),
@@ -652,10 +651,16 @@ mod tests {
     #[test]
     fn llama_cpp_vision_needs_a_true_flag() {
         for (props, vision) in [
-            (json!({"modalities": {"vision": true, "audio": false}}), true),
+            (
+                json!({"modalities": {"vision": true, "audio": false}}),
+                true,
+            ),
             (json!({"modalities": {"vision": false}}), false),
             (json!({"modalities": {"vision": "true"}}), false),
-            (json!({"default_generation_settings": {"n_ctx": 8192}}), false),
+            (
+                json!({"default_generation_settings": {"n_ctx": 8192}}),
+                false,
+            ),
         ] {
             assert_eq!(llama_cpp_vision(&props), vision, "{props}");
         }

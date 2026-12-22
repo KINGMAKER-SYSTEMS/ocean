@@ -188,7 +188,15 @@ pub(super) async fn models_list(
         .collect();
     let models: Vec<_> = models
         .iter()
-        .map(|model| with_local(&env, &model.model.provider, &model.model.id, json!(model), &local))
+        .map(|model| {
+            with_local(
+                &env,
+                &model.model.provider,
+                &model.model.id,
+                json!(model),
+                &local,
+            )
+        })
         .collect();
     let routes: Vec<_> = routes
         .iter()
@@ -284,8 +292,7 @@ fn with_local(
         } else {
             state.endpoint.or_else(|| Some("local".to_owned()))
         };
-        state.vision =
-            ocean_providers::configured_local_vision(env, provider, id).or(state.vision);
+        state.vision = ocean_providers::configured_local_vision(env, provider, id).or(state.vision);
         entry["local"] = json!(state);
     }
     entry

@@ -27,8 +27,8 @@
 
 use ocean_protocol::local_context::{
     canonical_ollama_name, configured_ollama_context, listed_context, llama_cpp_context,
-    llama_cpp_props, llama_cpp_vision, metadata, ollama_runner_context, ollama_runner_matches, ollama_running_models,
-    served_ollama_quantization, token_count,
+    llama_cpp_props, llama_cpp_vision, metadata, ollama_runner_context, ollama_runner_matches,
+    ollama_running_models, served_ollama_quantization, token_count,
 };
 use ocean_providers::{
     DiscoveredLocalModels, LocalModelSource, LocalModelState, MeshPeer, ProviderId,
@@ -2263,10 +2263,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn listings_say_which_models_take_images() {
-        let shown: &[(&str, &[&str])] = &[
-            ("sees", &["tools", "vision"]),
-            ("reads", &["tools"]),
-        ];
+        let shown: &[(&str, &[&str])] = &[("sees", &["tools", "vision"]), ("reads", &["tools"])];
         let stub = stub_endpoint(&["sees", "reads"], Some(shown)).await;
         for provider in [ProviderId::Ollama, ProviderId::Mesh] {
             let sources = [source(provider, &stub.base_url)];
@@ -2693,6 +2690,7 @@ pub(super) mod tests {
             tools,
             quantization: None,
             context: None,
+            vision: None,
             size: None,
             no_information: false,
         };
@@ -3373,6 +3371,7 @@ pub(super) mod tests {
             tools,
             quantization: None,
             context: Some(8192),
+            vision: None,
             size: None,
             no_information: false,
         };
@@ -3450,6 +3449,7 @@ pub(super) mod tests {
                         tools: None,
                         quantization: None,
                         context: None,
+                        vision: None,
                         size: None,
                         no_information: false,
                     };

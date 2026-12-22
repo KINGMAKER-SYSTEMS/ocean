@@ -584,7 +584,11 @@ mod tests {
     #[test]
     fn a_local_model_that_takes_images_says_so_in_the_list() {
         for (local, ready, expected) in [
-            (serde_json::json!({"loaded":true,"vision":true}), true, "V · vision"),
+            (
+                serde_json::json!({"loaded":true,"vision":true}),
+                true,
+                "V · vision",
+            ),
             (
                 serde_json::json!({"loaded":true,"vision":true}),
                 false,

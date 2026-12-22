@@ -2620,11 +2620,7 @@ fn sent_estimate(message: &Message, image_tokens: usize) -> usize {
 /// instruction and every call/result pair stay. When even the most cut
 /// results would not fit, the request is left alone: the overage is not in the
 /// results, and cutting them would lose them for nothing.
-fn fit_tool_results(
-    messages: &mut [Message],
-    budget: usize,
-    image_tokens: usize,
-) -> Option<usize> {
+fn fit_tool_results(messages: &mut [Message], budget: usize, image_tokens: usize) -> Option<usize> {
     let size = |messages: &[Message]| {
         messages
             .iter()
@@ -3252,7 +3248,8 @@ mod tests {
         };
         assert!(size(&messages) > 5_000);
 
-        let cap = fit_tool_results(&mut messages, 5_000, OMITTED_IMAGE_TOKENS).expect("over budget, so cut");
+        let cap = fit_tool_results(&mut messages, 5_000, OMITTED_IMAGE_TOKENS)
+            .expect("over budget, so cut");
         assert!(size(&messages) <= 5_000, "{}", size(&messages));
         assert!((400..40_000).contains(&cap), "{cap}");
         let texts = texts(&messages);
@@ -3270,7 +3267,10 @@ mod tests {
     fn fitting_leaves_alone_what_fits_and_what_cutting_cannot_fit() {
         let mut fits = vec![user("hi"), call_with(&["one"]), tool_result("one", "ok")];
         let before = texts(&fits);
-        assert_eq!(fit_tool_results(&mut fits, 1_000, OMITTED_IMAGE_TOKENS), None);
+        assert_eq!(
+            fit_tool_results(&mut fits, 1_000, OMITTED_IMAGE_TOKENS),
+            None
+        );
         assert_eq!(texts(&fits), before);
 
         // The overage is in the instruction, not the result: cutting the
@@ -3281,7 +3281,10 @@ mod tests {
             tool_result("one", &"é".repeat(5_000)),
         ];
         let before = texts(&hopeless);
-        assert_eq!(fit_tool_results(&mut hopeless, 1_000, OMITTED_IMAGE_TOKENS), None);
+        assert_eq!(
+            fit_tool_results(&mut hopeless, 1_000, OMITTED_IMAGE_TOKENS),
+            None
+        );
         assert_eq!(texts(&hopeless), before);
     }
 

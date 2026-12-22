@@ -10604,7 +10604,10 @@ mod tests {
                         state.model
                     }
                 };
-                let windows = ("OCEAN_LOCAL_CONTEXT_WINDOWS", format!(r#"{{"{route}":65536}}"#));
+                let windows = (
+                    "OCEAN_LOCAL_CONTEXT_WINDOWS",
+                    format!(r#"{{"{route}":65536}}"#),
+                );
                 let sees = |on: bool| ("OCEAN_LOCAL_VISION", format!(r#"{{"{route}":{on}}}"#));
 
                 let model = refreshed(vec![]).await;

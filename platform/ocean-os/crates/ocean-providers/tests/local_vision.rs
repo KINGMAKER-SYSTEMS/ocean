@@ -25,7 +25,11 @@ fn only_a_true_or_false_for_the_exact_local_route_counts() {
         ("ollama", "one", None),
         ("deepseek", "x", None),
     ] {
-        assert_eq!(vision(Some(json), provider, model), expected, "{provider}/{model}");
+        assert_eq!(
+            vision(Some(json), provider, model),
+            expected,
+            "{provider}/{model}"
+        );
     }
     for json in [None, Some("{"), Some("[]"), Some("true")] {
         assert_eq!(vision(json, "ollama", "Qwen:tag"), None, "{json:?}");
