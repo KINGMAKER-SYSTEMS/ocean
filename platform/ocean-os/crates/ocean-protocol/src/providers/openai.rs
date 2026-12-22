@@ -1897,6 +1897,10 @@ impl Provider for OpenAiProvider {
         // dated/snapshot response model string.
         let preserve_requested_model = model.supports_dynamic_tools();
         let cancel_for_stream = cancel.clone();
+        // Small local models print calls as text; see `text_tool_calls`. Never
+        // read a call out of a round that offered no tools.
+        let reads_text_calls = matches!(provider.as_str(), "ollama" | "llama-cpp" | "mesh")
+            && !context.tools.is_empty();
 
         let s = stream! {
             let _mesh_permit = mesh_permit;
@@ -2245,6 +2249,24 @@ impl Provider for OpenAiProvider {
                 text_buf = merge.cleaned_text;
                 salvaged_calls = merge.surviving;
             }
+            if reads_text_calls
+                && tool_calls.is_empty()
+                && salvaged_calls.is_empty()
+                && matches!(stop, StopReason::Stop | StopReason::ToolUse)
+            {
+                if let Some((cleaned, calls, format)) =
+                    super::text_tool_calls::salvage_local_text_tool_calls(&text_buf)
+                {
+                    tracing::warn!(
+                        format,
+                        count = calls.len(),
+                        "salvaged tool calls a local model wrote as text"
+                    );
+                    stop = StopReason::ToolUse;
+                    text_buf = cleaned;
+                    salvaged_calls = calls;
+                }
+            }
 
             let mut out_content: Vec<Content> = Vec::new();
             if !thinking_buf.is_empty() {
@@ -2313,6 +2335,113 @@ impl Provider for OpenAiProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn local_text_tool_calls_run_only_on_local_routes_with_tools() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let text_call = include_str!("../../tests/fixtures/local_text_tool_call.sse");
+        let with_structured = text_call.replacen(
+            "\"content\":\"Looking up.",
+            concat!(
+                "\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",",
+                "\"function\":{\"name\":\"ls\",\"arguments\":\"{}\"}}],\"content\":\"Looking up."
+            ),
+            1,
+        );
+        assert_ne!(with_structured, text_call);
+        let filtered = text_call.replace("\"stop\"", "\"content_filter\"");
+        let lookup = ("lookup", serde_json::json!({"query": "ocean"}));
+        let ls = ("ls", serde_json::json!({}));
+        for (provider, body, tools, calls, reason) in [
+            (
+                "ollama",
+                text_call,
+                true,
+                vec![&lookup],
+                StopReason::ToolUse,
+            ),
+            ("mesh", text_call, true, vec![&lookup], StopReason::ToolUse),
+            ("ollama", text_call, false, vec![], StopReason::Stop),
+            ("openai", text_call, true, vec![], StopReason::Stop),
+            (
+                "ollama",
+                &with_structured,
+                true,
+                vec![&ls],
+                StopReason::ToolUse,
+            ),
+            ("ollama", &filtered, true, vec![], StopReason::Error),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let server = tokio::spawn(async move {
+                // Any earlier probe connection gets the same answer.
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut buf = [0u8; 64 * 1024];
+                    let _ = socket.read(&mut buf).await;
+                    let _ = socket.write_all(response.as_bytes()).await;
+                }
+            });
+            let mut model = openai_model();
+            model.provider = provider.into();
+            model.base_url = format!("http://{address}/v1");
+            let mut context = Context {
+                messages: vec![Message::user_text("fixture")],
+                ..Default::default()
+            };
+            if tools {
+                context.tools = vec![crate::types::Tool {
+                    name: "lookup".into(),
+                    description: "looks things up".into(),
+                    parameters: serde_json::json!({"type": "object", "properties": {}}),
+                }];
+            }
+            let options = StreamOptions {
+                api_key: Some("synthetic-key".into()),
+                ..Default::default()
+            };
+            let case = format!("{provider}, tools={tools}, {reason:?}");
+            let probe = async {
+                let mut stream = OpenAiProvider::new()
+                    .stream(&model, &context, &options)
+                    .await
+                    .unwrap();
+                while let Some(event) = stream.next().await {
+                    if let AssistantMessageEvent::Done { reason, message } = event.unwrap() {
+                        return (reason, message);
+                    }
+                }
+                panic!("{case}: no final message");
+            };
+            let (got, message) = tokio::time::timeout(std::time::Duration::from_secs(10), probe)
+                .await
+                .unwrap();
+            server.abort();
+            assert_eq!(got, reason, "{case}");
+            let got_calls: Vec<_> = message
+                .content
+                .iter()
+                .filter_map(|c| match c {
+                    Content::ToolCall {
+                        name, arguments, ..
+                    } => Some((name.as_str(), arguments.clone())),
+                    _ => None,
+                })
+                .collect();
+            let want: Vec<_> = calls.into_iter().cloned().collect();
+            assert_eq!(got_calls, want, "{case}");
+            let text: String = message.content.iter().filter_map(|c| c.as_text()).collect();
+            let salvaged = want.iter().any(|(name, _)| *name == "lookup");
+            assert_eq!(text.contains("<tool_call>"), !salvaged, "{case}: {text}");
+            assert!(text.starts_with("Looking up."), "{case}: {text}");
+        }
+    }
 
     #[tokio::test]
     async fn structured_tool_calls_require_explicit_compatible_finish() {
@@ -2847,6 +2976,29 @@ mod tests {
             "dropped duplicate still has its markup stripped: {:?}",
             merge.cleaned_text
         );
+    }
+
+    // The same call sent twice, broken as a structured call and whole as text:
+    // the whole copy runs and the broken copy keeps its marker, so it is refused
+    // with a reason. Deliberately not merged by name, which could hide a second,
+    // different broken call.
+    #[test]
+    fn dsml_mixed_turn_runs_salvaged_copy_and_keeps_marked_structured_copy() {
+        let marked = crate::tool_args::finalize_tool_arguments(r#"{"path": "a"#);
+        assert!(crate::tool_args::invalid_tool_arguments_message(&marked).is_some());
+        let structured = vec![("read".to_string(), marked.clone())];
+        let text = concat!(
+            "<|DSML|tool_calls><|DSML|invoke name=\"read\">",
+            "<|DSML|parameter name=\"path\">a.rs</|DSML|parameter>",
+            "</|DSML|invoke></|DSML|tool_calls>",
+        );
+        let merge = merge_dsml_salvage(true, text, &structured).expect("salvage fires");
+        assert_eq!(
+            merge.surviving,
+            vec![("read".to_string(), serde_json::json!({"path": "a.rs"}))]
+        );
+        assert!(merge.forces_tool_use);
+        assert_eq!(structured, vec![("read".to_string(), marked)]);
     }
 
     // Non-leaker model: DSML-looking text is left entirely untouched (no

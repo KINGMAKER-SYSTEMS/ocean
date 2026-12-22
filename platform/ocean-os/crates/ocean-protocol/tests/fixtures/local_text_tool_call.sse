@@ -1,0 +1,12 @@
+data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"Looking up.\n<tool_"},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{"content":"call>\n{\"name\": \"lookup\", \"arguments\": {\"query\":"},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{"content":" \"ocean\"}}\n</tool_call>"},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}
+
+data: [DONE]
+

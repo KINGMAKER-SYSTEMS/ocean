@@ -454,4 +454,58 @@ mod tests {
         // ready: background titling skips instead of forcing a paid call.
         assert_eq!(cheapest_ready_alias(&ProviderEnv::default()), None);
     }
+
+    fn normalized(raw: &str) -> Option<String> {
+        normalize_generated_title(raw)
+    }
+
+    #[test]
+    fn normalize_takes_first_non_empty_line() {
+        assert_eq!(
+            normalized("\n\n  Fix login bug\nmore"),
+            Some("Fix login bug".to_string())
+        );
+    }
+
+    #[test]
+    fn normalize_strips_surrounding_quotes() {
+        assert_eq!(
+            normalized("\"Quoted title.\""),
+            Some("Quoted title".to_string())
+        );
+        assert_eq!(
+            normalized("'Single quoted'"),
+            Some("Single quoted".to_string())
+        );
+    }
+
+    #[test]
+    fn normalize_drops_trailing_punctuation() {
+        assert_eq!(normalized("Why?!"), Some("Why".to_string()));
+        assert_eq!(normalized("Next steps:;"), Some("Next steps".to_string()));
+    }
+
+    #[test]
+    fn normalize_collapses_whitespace() {
+        assert_eq!(normalized("a   b\tc"), Some("a b c".to_string()));
+    }
+
+    #[test]
+    fn normalize_caps_title_at_seven_words() {
+        assert_eq!(
+            normalized("one two three four five six seven eight nine ten"),
+            Some("one two three four five six seven".to_string())
+        );
+        assert_eq!(
+            normalized("one two three four five six seven"),
+            Some("one two three four five six seven".to_string())
+        );
+    }
+
+    #[test]
+    fn normalize_returns_none_for_blank_or_punctuation_only() {
+        assert_eq!(normalized(""), None);
+        assert_eq!(normalized("  \n "), None);
+        assert_eq!(normalized("\"...\""), None);
+    }
 }
