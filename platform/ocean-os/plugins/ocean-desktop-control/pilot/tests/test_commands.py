@@ -6,6 +6,11 @@ from pilot.model import ActionScanner, LineScanner
 
 
 class CommandLineTests(unittest.TestCase):
+    def test_forms_a_fast_planner_writes(self):
+        got = parse_command_line("click @338,535 ; wait 400ms ; wait 2s ; wait")
+        self.assertEqual(got[0]["target"], {"x": 338, "y": 535})
+        self.assertEqual([a["ms"] for a in got[1:]], [400, 2000, 500])
+
     def test_a_second_thought_after_a_finished_command_is_dropped(self):
         """27 of 430 live replies of one model had one."""
         got = parse_command_line('activate "Finder" ; look "the file list"</br>Actually: activate "Finder" ; key cmd+o')

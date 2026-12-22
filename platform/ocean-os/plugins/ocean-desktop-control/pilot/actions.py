@@ -253,6 +253,7 @@ def _mods_of(tok: str) -> Optional[List[str]]:
 def _cmd_text(toks: List[Tuple[str, Any]]) -> str:
     return " ".join(json.dumps(v) if k == "s" else str(v) for k, v in toks)
 _INT_RE = re.compile(r"^[\[#(]?(-?\d+)[\])]?[,.]?$")
+_DURATION = re.compile(r"^(\d+(?:\.\d+)?)(ms|s|sec|secs|seconds?)$", re.I)
 _POINT_TOK = re.compile(r"^[\[(]?(-?\d+),(-?\d+)[\])]?[,.]?$")
 # The prompt tells the model to join at most this many commands in one reply.
 MAX_COMMANDS_PER_REPLY = 12
@@ -348,7 +349,13 @@ def _one_command(toks: List[Tuple[str, Any]]) -> Dict[str, Any]:
     if do is None:
         raise InvalidAction("not a command")
     args = []  # type: List[Tuple[str, Any]]
+    if do == "wait" and len(toks) == 2 and toks[1][0] == "w":
+        m = _DURATION.match(toks[1][1])         # "wait 400ms", "wait 2s"
+        if m:
+            toks = [toks[0], ("w", str(int(float(m.group(1)) * (1000 if m.group(2).lower().startswith("s") else 1))))]
     for t in toks[1:]:
+        if t[0] == "w" and t[1][:1] == "@" and t[1][1:2].isdigit():
+            t = (t[0], t[1][1:])                # "click @338,535": how its own steps are written back to it
         m = _POINT_TOK.match(t[1]) if t[0] == "w" else None
         if m:                       # "click 467,520": a point written with a comma
             args += [("w", m.group(1)), ("w", m.group(2))]

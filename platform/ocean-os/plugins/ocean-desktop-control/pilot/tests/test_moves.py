@@ -381,13 +381,14 @@ class Stuck(unittest.TestCase):
         self.assertEqual([x["params"].get("combo") for x in h.input_log() if x["method"] == "key"].count("down"), 6)
         self.assertNotIn("not getting you there", last_user_text(h.model.requests[1]["body"]))
 
-    def test_an_impossible_command_sent_twice_ends_the_task(self):
+    def test_an_impossible_command_sent_three_times_ends_the_task(self):
         """Live: a small model sent a number that was not on the list four times, over 20 seconds."""
         h, r = self._editor(["click 977"])
         done = h.wait_done(r["task_id"], timeout=20)
         self.assertFalse(done["ok"])
         self.assertIn("isn't possible here", done["summary"])
-        self.assertEqual(len(h.model.requests), 2)
+        self.assertEqual(len(h.model.requests), 3)
+        self.assertIn("sent that twice", last_user_text(h.model.requests[2]["body"]))
 
     def test_done_before_anything_was_done_is_questioned_once(self):
         """Live: a sum to be worked out in the calculator was done in its head and reported "as shown

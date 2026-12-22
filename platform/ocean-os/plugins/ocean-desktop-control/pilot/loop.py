@@ -290,8 +290,8 @@ class Task(object):
         self.dead_hits = 0         # times one of them was sent again
         self.stepped = 0           # arrow keys and the like that did move something
         self.stuck_key = None      # type: Optional[str]
-        self.skip_think = False     # the last thought used up its room and said nothing: answer plainly now
-        self.rejected = set()       # commands turned down as impossible on the screen they were sent for
+        self.skip_think = 0      # the last thought used up its room and said nothing: answer plainly now
+        self.rejected = {}          # type: Dict[str, int]  # commands turned down as impossible, and how often
         self.last_invalid = None   # type: Optional[str]   # the last reply that had no command, to spot it sent again
         self.unread_reply = None   # type: Optional[str]   # a reply with no command, shown back once so it can be put right
         self.to_write = None       # words the goal asks to have written -> whether they were typed or seen (_wrote)
@@ -1371,7 +1371,8 @@ class Pilot(object):
         # step is itself the escalation
         think = (task.think_next or self.cfg.think_always) and bool(self.cfg.stuck_reasoning) and client is self.planner \
             and not instant and not task.skip_think
-        task.think_next = task.skip_think = False
+        task.think_next = False
+        task.skip_think = max(0, task.skip_think - 1)
         think_extra = {"reasoning_effort": self.cfg.stuck_reasoning} if think else None
         call_tokens = self.cfg.stuck_max_tokens if think else None
         if tars_call:
@@ -1475,8 +1476,9 @@ class Pilot(object):
                                 if think and not val.strip():
                                     # Asked again the same way it thinks itself out of room again: 24 of 430
                                     # replies were blank live, and three in a row ended the task.
-                                    task.skip_think = True
-                                task.invalid += 1
+                                    task.skip_think = 2
+                                else:       # a blank is no wrong turn of its own
+                                    task.invalid += 1
                                 why = why_not_a_command(val)
                                 again = task.last_invalid == val.strip()
                                 task.last_invalid = val.strip()
@@ -3264,12 +3266,18 @@ class Pilot(object):
                       risk="low", ok=False, error="invalid: %s" % one_line(e, 200),
                       ms=_ms(observe_ms, plan_ms, 0, 0, 0), via="key")
             same = json.dumps(raw, sort_keys=True, default=str)
-            if same in task.rejected and raw.get("do") != "_rejected":
-                # Told why it cannot run, the model sent it again. None of 207 recorded tasks did that and
-                # went on to finish; live, a small model did it four times, over 20 s, then asked for help.
-                self._finish(task, False, "I couldn't do that. I kept trying a step that isn't possible here.", "failed")
-                return "end"
-            task.rejected.add(same)
+            times = task.rejected.get(same, 0) + 1
+            if raw.get("do") != "_rejected":
+                task.rejected[same] = times
+                if times == 2:
+                    task.think_next, task.skip_think = True, 0
+                    task.notes.append("You have now sent that twice and it cannot run here: the number is not in the list "
+                                      "below, or the command does not fit. Read the list again and choose something in it.")
+                elif times >= 3:
+                    # Told twice why it cannot run, the model sent it again: live, a small model did that four
+                    # times over 20 s, then asked for help. One more look is worth it, a third is not.
+                    self._finish(task, False, "I couldn't do that. I kept trying a step that isn't possible here.", "failed")
+                    return "end"
             return "stop"
         task.invalid = 0
         task.last_chance = False

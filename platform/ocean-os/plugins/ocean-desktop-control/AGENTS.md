@@ -699,3 +699,11 @@ Still failing: finder-dedupe-photos (passed with other planners) and quicktime-t
 Anything said during a task used to halt it, cost a planner call and start the thinking over, and talk with somebody else in the room did the same. Now (`cfg.steer`, on when served from the command line, voice only): it keeps working while the words are sorted into aside, add, change or replace (0.27 to 0.33 s at the median). An aside is let go; an addition joins the goal without a pause, and a `done` that was already on its way is not taken as the end; a change or a replacement halts it. Words that begin with "no", "wait", "don't" and the like halt it first. A new request is also checked, while the first look is taken, for whether it was meant for the assistant at all; when that is unsure it is.
 
 Checked on made-up phrases with the planner: 15 of 16 sorted as intended (the other was sorted "replace" for "change", with the right goal), 29 of 29 told apart as for the assistant or not, twice. Not yet tried with a live microphone.
+
+### How steady it is (2026-12-22)
+
+Two more rounds of the 14 safe tasks with DeepSeek: **12 and 11**, so the last three rounds are 12, 12 and 11, 35 of 42 (83%). Eleven of the tasks passed all three times; safari-find-reset-code passed two of three, and finder-dedupe-photos and quicktime-trim none. Between the first of the three and the other two only small things changed: `click @338,535` and `wait 400ms` are understood (its own steps are written back to it that way), and a blank reply no longer counts as a wrong turn (39 of 911 were blank) and is followed by two plain ones.
+
+The reset code failure was the rule that ended a task at the second identical impossible command, set from another planner's runs. The second time it is now told to read the list again, and the third ends it. That change has not been through a round.
+
+Hard tier, counted by `bench/tally.py`: 160 passes in 397 runs, 17 of 33 tasks passed at least once, 17 run; without the 32 runs the model server never answered, 160 in 365. These mix planners. No Skydive baseline has been run.
