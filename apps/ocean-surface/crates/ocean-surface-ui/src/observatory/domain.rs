@@ -523,8 +523,10 @@ mod tests {
     }
 
     fn all_terminal_state() -> ObservatoryState {
-        let mut state = ObservatoryState::default();
-        state.integrity = IntegrityState::Live;
+        let mut state = ObservatoryState {
+            integrity: IntegrityState::Live,
+            ..ObservatoryState::default()
+        };
         for (id, phase) in [
             ("finished", ExecutionPhase::Finished),
             ("error", ExecutionPhase::Error),
@@ -537,8 +539,10 @@ mod tests {
     }
 
     fn mixed_state() -> ObservatoryState {
-        let mut state = ObservatoryState::default();
-        state.integrity = IntegrityState::Live;
+        let mut state = ObservatoryState {
+            integrity: IntegrityState::Live,
+            ..ObservatoryState::default()
+        };
         state.nodes.insert(
             "running".to_string(),
             execution("running", ExecutionPhase::Running),

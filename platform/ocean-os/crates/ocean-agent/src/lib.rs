@@ -6227,11 +6227,17 @@ fn model_from_selection(selection: &ocean_providers::ModelSelection) -> anyhow::
             selection.context_window,
             selection.max_output_tokens,
         )),
-        ProviderId::KimiCoding => Ok(Model::kimi_coding_k3(
-            selection.base_url.clone(),
-            selection.context_window,
-            selection.max_output_tokens,
-        )),
+        ProviderId::KimiCoding => {
+            let mut model = Model::kimi_coding_k3(
+                selection.base_url.clone(),
+                selection.context_window,
+                selection.max_output_tokens,
+            );
+            // The constructor defaults to k3.1-pro; keep the selected catalog id
+            // (for example k3.1-pro-highspeed) on the wire model.
+            model.id = selection.model.clone();
+            Ok(model)
+        }
         ProviderId::Anthropic => Ok(match selection.model.as_str() {
             "claude-opus-5-5" => Model::anthropic_claude_opus_5_5(),
             "claude-sonnet-5-5" => Model::anthropic_claude_sonnet_5_5(),

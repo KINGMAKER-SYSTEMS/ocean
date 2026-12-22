@@ -585,6 +585,13 @@ target.
   voice credential (`OCEAN_OPENAI_REALTIME_API_KEY`,
   `OPENAI_REALTIME_API_KEY`, or auth-file `openai-realtime.api_key`). It must
   never inherit the agent `openai` API-key block or `openai-codex` OAuth.
+- `POST /v1/voice/realtime/session` accepts the client-secret fields plus
+  `offer_sdp`, walks `OCEAN_VOICE_REALTIME_PROVIDERS` (default
+  `["codex-plan","openai-api"]`) with optional `OCEAN_VOICE_REALTIME_CODEX_ACCOUNT`
+  resolved via `ocean-providers::provider_accounts`, relays assistant
+  `thread/realtime/transcript/{delta,done}` into the session handoff path, and
+  falls back to `openai-api` on `AuthOrLimit` or unavailable Codex binary.
+  Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon voice_realtime`.
 - The daemon default Realtime model is `gpt-realtime-2.1`; preserve that exact
   ID in the upstream `session.model` body unless a surface explicitly supplies
   a compatible per-request override.
@@ -1506,3 +1513,13 @@ session-scoped `Last-Event-ID` resume, cross-session isolation, `reset_required`
 unknown-anchor gap delivery, and that the Surface product feed never uses
 `?all=1`. Verify with
 `cargo test --locked -p ocean-daemon --test event_resume_proxy_e2e`.
+
+Issue #2218 (part of #2199) adds the soak fault-injection harness core:
+`tests/soak/mod.rs` plus the `tests/soak_faults.rs` target. It spawns the real
+daemon binary against a loopback Chat Completions stub, injects one `Fault`
+(Restart, SleepWake, ModelReload, NetworkLoss; no-op placeholders today) at a
+time on a seeded virtual-second `Schedule` (`OCEAN_SOAK_SECS`, default 120;
+`OCEAN_SOAK_INTERVAL_SECS`, default 30; `OCEAN_SOAK_REPORT_DIR` keeps the JSON
+report), and classifies each result through `/v1/agent/events` `Last-Event-ID`
+replay as `Resumed`, `Escalated`, or `SilentStall`. The soak fails on any
+`SilentStall`. Run it with `cargo test -p ocean-daemon --test soak_faults`.
