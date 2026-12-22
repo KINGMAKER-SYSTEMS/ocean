@@ -55,6 +55,12 @@ impl Clock {
         let at = self.at[mark as usize]?;
         Some(at.duration_since(self.start).as_secs_f64() * 1000.0)
     }
+
+    /// Milliseconds this part took: from the last moment before it that came.
+    pub fn part(&self, mark: Mark) -> Option<f64> {
+        let before = (0..mark as usize).rev().find_map(|i| self.at[i]).unwrap_or(self.start);
+        Some(self.at[mark as usize]?.duration_since(before).as_secs_f64() * 1000.0)
+    }
 }
 
 /// The value a share `q` (0 to 1) of `values` stays under, read between the two
@@ -94,6 +100,11 @@ mod tests {
         clock.mark(Mark::Verified);
         assert!(clock.ms(Mark::Verified).unwrap() >= first + 5.0);
         assert_eq!(clock.ms(Mark::FirstToken), None);
+        assert_eq!(clock.part(Mark::FirstToken), None);
+        // Nothing was looked at or asked, so acting took all of it so far.
+        assert_eq!(clock.part(Mark::Acted), clock.ms(Mark::Acted));
+        let whole = clock.part(Mark::Acted).unwrap() + clock.part(Mark::Verified).unwrap();
+        assert!((whole - clock.ms(Mark::Verified).unwrap()).abs() < 1e-6);
     }
 
     #[test]

@@ -65,4 +65,6 @@ fake screen, a real X11 one (feature `linux`) or a real macOS one (feature `maco
   not run it. Add `--features macos` to the test and clippy lines above too.
 - `cargo bench --locked -p ocean-hands --bench steps` times each part of a step on a
   pretend app; add `-- --model URL=NAME` to time a model. Measured tables are in
-  `benches/results/`.
+  `benches/results/`. `--no-instant` sends plain commands to the model
+  too. It fails when a line in its safety list is judged differently: keep it
+  failing then, a faster step that skips a question is not faster.
