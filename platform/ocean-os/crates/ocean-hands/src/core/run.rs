@@ -89,7 +89,7 @@ impl Interrupt {
     pub fn now(&self) {
         self.0.fetch_add(1, Ordering::SeqCst);
     }
-    fn count(&self) -> u64 {
+    pub(crate) fn count(&self) -> u64 {
         self.0.load(Ordering::SeqCst)
     }
 }
@@ -149,6 +149,14 @@ impl Hands {
 
     pub fn interrupt(&self) -> Interrupt {
         self.interrupt.clone()
+    }
+
+    /// The one app this session is bound to, if it is.
+    pub fn app(&self) -> Option<&String> {
+        match &self.cfg.scope {
+            CaptureScope::Private { name, .. } => Some(name),
+            _ => None,
+        }
     }
 
     pub fn mode(&self) -> Mode {
@@ -226,10 +234,7 @@ impl Hands {
                 frame: size,
             },
             elements: raw,
-            table: table.as_ref().map(|t| Elements {
-                table: t.table.clone().into(),
-                items: t.elements.iter().map(|(n, el)| (*n, el.clone().into())).collect(),
-            }),
+            table: table.as_ref().map(Elements::from),
         });
         Ok(Look {
             seq: self.seq,
@@ -308,7 +313,7 @@ impl Hands {
 
     /// Esc twice stops for good, in every mode. Other input from the user ends
     /// the batch while `busy`, except in the modes where they work elsewhere.
-    fn check_user(&mut self, busy: bool) -> Result<(), String> {
+    pub(crate) fn check_user(&mut self, busy: bool) -> Result<(), String> {
         self.check_stopped()?;
         if self
             .seen
@@ -416,7 +421,7 @@ impl Hands {
         })
     }
 
-    fn wait(&mut self, time: Duration) -> Result<(), String> {
+    pub(crate) fn wait(&mut self, time: Duration) -> Result<(), String> {
         let end = Instant::now() + time;
         loop {
             let left = end.saturating_duration_since(Instant::now());

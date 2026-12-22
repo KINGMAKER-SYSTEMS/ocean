@@ -21,6 +21,7 @@
 //! thinking time is not here either.
 
 use std::process::ExitCode;
+use std::time::Duration;
 
 use futures::StreamExt;
 use ocean_hands::clock::{Clock, Mark, percentile};
@@ -32,6 +33,7 @@ use ocean_hands::core::privacy::{AxNode, CaptureScope, TargetBinding};
 use ocean_hands::core::{Config, Hands, Look, Mode};
 use ocean_hands::gate::Platform;
 use ocean_hands::instant::{self, Intent};
+use ocean_hands::routines::{Recording, Replayed, replay};
 use ocean_protocol::providers::openai::OpenAiProvider;
 use ocean_protocol::{AssistantMessageEvent, Context, Message, Model, Provider, StreamOptions};
 
@@ -434,6 +436,48 @@ fn table(name: &str, asks: bool, runs: &[(&Request, Vec<Run>)]) -> String {
     out
 }
 
+/// Do the first request once with a model that answers at once, save it, and do
+/// it again without any model.
+fn repeated(count: usize) -> Result<String, String> {
+    let request = &REQUESTS[0];
+    let mut recording = Recording::new("Fixture", request.said);
+    let (mut hands, fakes) = session(true);
+    let _app = App::new(fakes, request.query);
+    for line in request.script.lines() {
+        let look = hands.look()?;
+        for done in hands.act(look.seq, line)? {
+            done.result?;
+        }
+        recording.ran(&look, line);
+    }
+    let routine = recording.finish().ok_or("the task was not saved")?;
+    let (mut whole, mut steps) = (Vec::new(), Vec::new());
+    for _ in 0..count {
+        let (mut hands, fakes) = session(true);
+        let mut app = App::new(fakes, request.query);
+        let mut clock = Clock::start();
+        let end = replay(&mut hands, &routine, Duration::ZERO);
+        clock.mark(Mark::Acted);
+        app.react();
+        if end != Replayed::Done || !(request.met)(&app) {
+            return Err(format!("{end:?}"));
+        }
+        let ms = clock.ms(Mark::Acted).expect("just marked");
+        whole.push(ms);
+        steps.push(ms / routine.steps().len() as f64);
+    }
+    let at = |ms: &[f64], q| percentile(ms, q).unwrap_or(f64::NAN);
+    Ok(format!(
+        "\n## {} again, from the saved task\n\n| whole request | one step | model calls | worked |\n\
+         |---:|---:|---:|---:|\n| {:.2} / {:.2} | {:.2} / {:.2} | 0 | {count}/{count} |\n",
+        request.name,
+        at(&whole, 0.5),
+        at(&whole, 0.95),
+        at(&steps, 0.5),
+        at(&steps, 0.95),
+    ))
+}
+
 struct Options {
     runs: usize,
     instant: bool,
@@ -522,6 +566,13 @@ async fn main() -> ExitCode {
             rows.push((request, runs));
         }
         println!("{}", table(name, matches!(planner, Planner::Server { .. }), &rows));
+    }
+    match repeated(count) {
+        Ok(table) => println!("{table}"),
+        Err(why) => {
+            eprintln!("the saved task failed: {why}");
+            all_worked = false;
+        }
     }
     if all_worked {
         ExitCode::SUCCESS

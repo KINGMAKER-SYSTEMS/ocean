@@ -4,7 +4,7 @@
 
 Own the parts Ocean needs to act on a native app: today, the grammar of the
 command lines a model writes, the safety rules for them, short
-commands that need no model, hiding keys in text, running checked lines on a
+commands that need no model, saved tasks, hiding keys in text, running checked lines on a
 fake screen, a real X11 one (feature `linux`) or a real macOS one (feature `macos`), and the four agent tools for that. Web pages stay with `ocean-browser`.
 
 ## Ownership
@@ -44,6 +44,10 @@ fake screen, a real X11 one (feature `linux`) or a real macOS one (feature `maco
   held, and a batch with a line that did not run is returned as an error.
 - `src/instant.rs` only writes a command line. The caller must send it through the
   safety rules like any other line.
+- `src/routines.rs` keeps names and word numbers, never a point, a key press or text a
+  model wrote. One thing that may not be kept means the whole task is not saved. A replay
+  goes through `Hands::act` like any line, never repeats a step that may have been sent,
+  and hands over to a model only when nothing was sent for that step.
 - `src/instant.rs` and `src/redact.rs` are ports of Freefall's Python. In `redact` the caller passes the secrets it
   holds; a pattern that cannot finish hides the rest of the text.
 - `src/pycompat/pyclass.rs` and `src/gate/pypatterns.rs` are generated. Do not edit
