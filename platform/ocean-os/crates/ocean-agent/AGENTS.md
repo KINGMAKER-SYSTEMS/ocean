@@ -22,6 +22,11 @@ transcripts by session id.
 - `src/config.rs` owns daemon TOML configuration, including the optional typed
   `[voice.stt]` surface; validate configuration before runtime consumption.
   Verify focused changes with `cargo test -p ocean-agent config::tests`.
+- `DeleteGuardSection::load` reads `[delete_guard]` from `ocean.toml` on its
+  own, because a mistake elsewhere in that file must not drop protection. It
+  keeps valid entries and describes the rest in `problems` without their
+  values, which `/health` shows. Verify with
+  `cargo test --locked -p ocean-agent --lib delete_guard`.
 
 - Real inference, one-shot summary, and compaction calls attach the canonical
   provider identity and credential-scoped readiness observer.

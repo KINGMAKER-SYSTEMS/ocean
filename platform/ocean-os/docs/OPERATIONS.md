@@ -244,6 +244,175 @@ The CLI's non-interactive default is deny; use an explicit permission mode when
 a scripted run is intended to approve tools. Do not change this posture merely
 to make an automation stop prompting.
 
+### Delete guard
+
+One mistaken `rm`, `mv`, `find` or `rsync` can erase logins, settings and
+tools. In `skip_all` mode nobody is asked first. The delete guard sits below
+the permission check, so it applies in `manual`, `automatic` and `skip_all`
+alike.
+
+**It guards against mistakes. It is not a sandbox or a security boundary.** See
+[What it does not do](#what-it-does-not-do).
+
+The bash tool puts a private folder first on the command search path. It holds
+guard programs named `rm`, `unlink`, `mv`, `find` and `rsync`, which are the
+daemon's own executable. Each one checks its targets after the shell has
+expanded them, then refuses or runs the real program. No setting or approval
+is needed.
+
+#### What is protected
+
+- **Home** is the account's home folder and the daemon's own `HOME`. A `HOME`
+  set inside a command changes nothing.
+- **Kept** items cannot be deleted or moved away themselves: `/` and everything
+  directly in it, the parents of the home folder, the home folder, every folder
+  directly in it, every item directly in it whose name starts with a dot, on
+  macOS everything directly in `~/Library`, and each `keep_children` folder with
+  everything directly in it.
+- **Sealed** folders are `~/.config`, `~/.local`, and `XDG_CONFIG_HOME` and
+  `XDG_STATE_HOME` when the daemon has them.
+- **Locked** folders are `~/.ssh`, Ocean's config and state folders, and the
+  folders in `protect`.
+- The **level** is how many names a path is below a sealed folder.
+  `~/.config/gh` is level 1 and `~/.config/gh/hosts.yml` is level 2.
+
+The first line that matches decides, for each target of `rm` and `unlink` and
+each source of `mv`:
+
+| Target | Result |
+|---|---|
+| Does not exist | the real program runs |
+| `/`, a home folder, a parent of one, or a folder that holds a sealed or locked folder | refused |
+| A locked folder or anything in it | refused |
+| A sealed folder itself | refused |
+| In a sealed folder and in the turn's working folder, when that is at level 3 or deeper | allowed |
+| In a sealed folder, created since this bash call began | allowed |
+| In a sealed folder, level 1 | refused |
+| In a sealed folder, level 5 or deeper | allowed |
+| In a sealed folder, a folder at levels 2 to 4 | refused |
+| In a sealed folder, a file or link at levels 2 to 4 | one per bash call |
+| Kept | refused, except a visible folder in the home folder created since this bash call began |
+| Anything else | allowed |
+
+All targets are checked first, so one refused target means that nothing is
+deleted. A command that names every visible item of a folder directly in the
+home folder is refused too, unless that is the working folder. The same applies
+to a working folder inside a sealed folder.
+
+On macOS, setting an item's date back also sets back the time it was created.
+So a folder that was unpacked or copied with older dates, for example with
+`tar`, `cp -p` or `rsync -a`, does not count as created since the call began.
+
+- `mv` may rename a file in its own folder, move an item at level 2 or deeper
+  within its sealed folder, and put a file into a protected folder or over an
+  existing file. It is refused when an empty file would replace a protected
+  file that has content.
+- `find` is checked when it deletes with `-delete`, or with `-exec` and its
+  variants running `rm`, `unlink` or `mv`. A kept folder needs a filter, such
+  as a name, an age or a size, before the action that deletes.
+- `rsync` is checked with a `--delete` option or `--remove-source-files`, as a
+  `find` without a filter. Remote paths are not checked.
+
+#### What the agent sees
+
+```text
+ocean: refused: this rm would delete /home/me/.config/gh, which Ocean protects. This rm deleted nothing. Leave it in place and tell the owner. If it must go, the owner can run the command in their own terminal.
+```
+
+The refused program exits with 1. The bash result starts with the refusals and
+is a tool error, even when the last command of the call succeeded.
+
+There is no approval that an agent can ask for. To delete a protected item, run
+the command in your own terminal: the guard applies only to commands that Ocean
+starts.
+
+#### Settings
+
+Both lists in the daemon's `<config_dir>/ocean.toml` can only add protection.
+They are read when the daemon starts.
+
+```toml
+[delete_guard]
+protect = ["~/important"]      # locked: nothing in it can be deleted
+keep_children = ["~/projects"] # every item directly in it is kept
+```
+
+Use absolute paths or paths that start with `~/`. An entry that is neither is
+ignored and mentioned in the health reason. When the file cannot be read, the
+built-in protection applies and the reason says so.
+
+To turn the guard off, start the daemon with `OCEAN_DELETE_GUARD=off`. The
+daemon logs a warning, and `/health` reports `off`. Setting it inside a command
+does nothing.
+
+#### Health and record
+
+```bash
+curl -s http://127.0.0.1:4780/health | jq .delete_guard
+# {"state":"active","reason":null,"refusals_since_start":0,"last_refusal_at":null}
+```
+
+| State | Meaning |
+|---|---|
+| `starting` | the self-test has not finished |
+| `active` | the guard works |
+| `off` | it was turned off at startup |
+| `unsupported` | this system has no guard (Windows); bash is unchanged |
+| `broken` | bash refuses every command |
+
+Every refusal, and every file allowed as the one of its call, is a line in
+`delete-guard.jsonl` in Ocean's state folder, `$XDG_STATE_HOME/ocean` or
+`~/.local/state/ocean`. A line has the time, the result, the program, up to 20
+paths, the reason, the working folder, and the session and tool call ids. It
+never has the command text. The daemon also logs refusals as warnings.
+
+#### When it is `broken`
+
+The daemon tests the guard at startup by asking it to delete a test folder of
+its own. If that fails, or the guard's files cannot be created, bash answers
+every command with this:
+
+```text
+ocean: bash is paused because the delete guard is not working: REASON. Other tools still work. Tell the owner to fix this, or to restart the daemon with OCEAN_DELETE_GUARD=off.
+```
+
+1. Read `delete_guard.reason` in `/health` and the daemon log.
+2. Check that Ocean's state folder exists, that the daemon can write to it, and
+   that programs may run from there.
+3. Run any bash command. The daemon repairs the files and tests again, at most
+   once a minute.
+4. If bash has to work before you find the cause, restart the daemon with
+   `OCEAN_DELETE_GUARD=off`.
+
+A damaged guard folder is repaired before the next bash call without any of
+this. On macOS the first bash call after a restart can wait a few seconds while
+the system checks the new program files.
+
+#### Effects on scripts
+
+- Bash also gets functions named `rm`, `unlink` and `mv` that call the guard. A
+  function of yours with one of these names is kept.
+- `bash -x` shows a second line for each of these three commands, with the path
+  of the guard program.
+- After `rm ... &`, `kill $!` stops the shell that waits for `rm`, not `rm`
+  itself. The same is true for `unlink` and `mv`.
+- The daemon keeps its own guard folder and the one before it. A background
+  script that is still running after the daemon has restarted twice gets
+  `No such file or directory` for these commands. Start the script again.
+
+#### What it does not do
+
+- It checks five standard programs when a command or script calls them. It does
+  not stop a program that deletes files itself.
+- It does not stop a file from being overwritten or edited.
+- It allows some deletes in sealed folders: one named file per bash call, and
+  anything at level 5 or deeper.
+- It covers Ocean's bash tool. It does not cover other programs that Ocean
+  starts, or other machines.
+- It does not stop an agent that sets out to get around it. That needs a
+  sandbox.
+- It does not replace backups.
+
 ## Project instructions
 
 Ocean loads native `AGENTS.md` from the turn directory up to the nearest Git
