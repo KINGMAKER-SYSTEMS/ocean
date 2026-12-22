@@ -4,10 +4,13 @@
 <https://github.com/walidboulanouar/freefall>, pinned at commit `67d3757`:
 
 - `src/lines/` and `tests/lines_*.rs` from `clients/brain/lines`
+- `src/gate/` and `tests/gate_*.rs` from `clients/brain/gate`
+- `src/redact.rs`, rewritten in Rust from `src/freefall/redact.py`
 - `src/pycompat/` from `clients/brain/pycompat`
 
 Copyright (c) 2026 Freefall contributors
 
-The copies differ from their source only in module paths, comments, and one
-type name in `src/pycompat/re.rs`, so they build with the `fancy-regex` version
-Ocean already uses. See `LICENSE` for the MIT terms.
+The copies differ from their source only in module paths, comments, and small
+changes that let them build with the `fancy-regex` version Ocean already uses.
+`tests/fixtures/gate_cases.json` keeps an eighth of the source's texts and all of
+its other cases. See `LICENSE` for the MIT terms.

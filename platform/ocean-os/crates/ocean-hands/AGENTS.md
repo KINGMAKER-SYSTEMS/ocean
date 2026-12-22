@@ -2,28 +2,32 @@
 
 ## Purpose
 
-Own the parts Ocean needs to act on a native app: today, only the grammar of the
-command lines a model writes. Web pages stay with `ocean-browser`.
+Own the parts Ocean needs to act on a native app: today, the grammar of the
+command lines a model writes, the safety rules for them, and hiding keys in text. Web pages stay with `ocean-browser`.
 
 ## Ownership
 
 - **Scope:** `crates/ocean-hands/`
 - **Parent contracts:** `../../AGENTS.md` and `../AGENTS.md`
-- **Does not own:** screen reading, mouse or keyboard input, permission prompts,
+- **Does not own:** screen reading, mouse or keyboard input, asking a person,
   model calls or tool wiring. None of those exist here yet.
 
 ## Local Contracts
 
-- `src/lines/` and `src/pycompat/` are copies of Freefall's Rust. Keep them close to
+- `src/gate/`, `src/lines/` and `src/pycompat/` are copies of Freefall's Rust. Keep them close to
   their source (the local `rustfmt.toml` keeps its line length) so a later fix can be
   compared and carried over.
 - A line that does not parse is refused. Never guess or fill in a missing argument.
-- `src/pycompat/pyclass.rs` is generated. Do not edit it by hand.
+- `src/gate/` may only get stricter. A text it cannot finish checking is denied.
+- `src/redact.rs` is a port of Freefall's Python. The caller passes the secrets it
+  holds; a pattern that cannot finish hides the rest of the text.
+- `src/pycompat/pyclass.rs` and `src/gate/pypatterns.rs` are generated. Do not edit
+  them by hand.
 - Keep the MIT notice in `LICENSE` and `NOTICE`.
 - Standalone and outside `default-members` until something in Ocean uses it.
 
 ## Verification
 
-- `cargo test --locked -p ocean-hands` (31 tests; two files replay the answers
-  recorded in `tests/fixtures/lines_cases.json`)
+- `cargo test --locked -p ocean-hands` (three test files replay
+  answers recorded from Freefall in `tests/fixtures/`)
 - `cargo clippy --locked -p ocean-hands --all-targets -- -D warnings`
