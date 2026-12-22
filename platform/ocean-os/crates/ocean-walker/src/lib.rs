@@ -567,6 +567,23 @@ pub struct WalkOutcome {
     pub stats: WalkStats,
 }
 
+/// How ignore files are found and applied when `use_gitignore` is set.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum IgnoreRules {
+    /// The rules this walker was ported with. `.gitignore` also counts outside
+    /// a repository, and a parent rule that covers the root is dropped.
+    #[default]
+    Donor,
+    /// The rules of `ignore::WalkBuilder` with its defaults.
+    ///
+    /// Git's own files count only inside the nearest repository, `.ignore`
+    /// files count in every parent folder, a linked worktree uses the exclude
+    /// file of its main repository, and a rule can bring back a hidden entry.
+    /// Parent folders follow the root as it is spelled, so pass a resolved
+    /// path, as from [`std::fs::canonicalize`].
+    Git,
+}
+
 /// Options shared by native traversal consumers.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct WalkOptions {
@@ -574,6 +591,8 @@ pub struct WalkOptions {
     pub include_hidden: bool,
     /// Honor `.ignore`, `.gitignore`, repository excludes, and global gitignore.
     pub use_gitignore: bool,
+    /// Which ignore rules `use_gitignore` turns on.
+    pub ignore_rules: IgnoreRules,
     /// Prune `.git` directories during traversal.
     pub skip_git: bool,
     /// Prune `node_modules` directories during traversal.
@@ -606,6 +625,7 @@ impl Default for WalkOptions {
         Self {
             include_hidden: true,
             use_gitignore: false,
+            ignore_rules: IgnoreRules::Donor,
             skip_git: false,
             skip_node_modules: false,
             follow_links: FollowLinks::Never,
@@ -684,6 +704,12 @@ impl WalkRequest {
     /// Enable or disable `.ignore`/gitignore matching.
     pub const fn gitignore(mut self, use_gitignore: bool) -> Self {
         self.options.use_gitignore = use_gitignore;
+        self
+    }
+
+    /// Choose the rules that [`Self::gitignore`] turns on.
+    pub const fn ignore_rules(mut self, ignore_rules: IgnoreRules) -> Self {
+        self.options.ignore_rules = ignore_rules;
         self
     }
 
@@ -1426,7 +1452,7 @@ where
         root: request.root.clone(),
         options,
         filter: request.filter.clone(),
-        matcher: FastIgnore::new(options.use_gitignore),
+        matcher: FastIgnore::new(options),
     };
     let root_ignore = context.matcher.root_state(&context.root);
     let shared = ParallelWalkShared::new(sink, heartbeat);
@@ -1637,7 +1663,8 @@ fn walk_parallel_dir<'scope, E, S, H>(
         if is_dot_entry(name) {
             continue;
         }
-        if !context.options.include_hidden && is_hidden_name(name) {
+        let hidden = !context.options.include_hidden && is_hidden_name(name);
+        if hidden && !context.matcher.can_bring_back_hidden() {
             continue;
         }
         if (context.options.skip_git && is_git_name(name))
@@ -1659,7 +1686,10 @@ fn walk_parallel_dir<'scope, E, S, H>(
         absolute.push(name);
         push_relative_name(&mut relative, &name_str);
         let is_dir = entry.file_type == FileType::Dir;
-        if !context.matcher.is_ignored(&dir_ignore, &absolute, is_dir) {
+        if !context
+            .matcher
+            .is_ignored(&dir_ignore, &absolute, is_dir, hidden)
+        {
             let decision = {
                 let meta = EntryMeta {
                     root: &context.root,
@@ -2578,7 +2608,7 @@ where
     }
 
     let root_device = root_device_for_options(root, options);
-    let matcher = FastIgnore::new(options.use_gitignore);
+    let matcher = FastIgnore::new(options);
     let root_ignore = matcher.root_state(root);
 
     let mut context = WalkContext {
@@ -2808,7 +2838,8 @@ impl<H> WalkContext<'_, H> {
             if is_dot_entry(name) {
                 continue;
             }
-            if !self.options.include_hidden && is_hidden_name(name) {
+            let hidden = !self.options.include_hidden && is_hidden_name(name);
+            if hidden && !self.matcher.can_bring_back_hidden() {
                 continue;
             }
             if (self.options.skip_git && is_git_name(name))
@@ -2829,6 +2860,7 @@ impl<H> WalkContext<'_, H> {
             let relative_len = self.push_entry_path(name, &name_str);
             let entry_result = self.walk_current_entry(
                 name,
+                hidden,
                 entry.file_type,
                 entry.mtime,
                 entry.size,
@@ -2851,6 +2883,7 @@ impl<H> WalkContext<'_, H> {
     fn walk_current_entry<V>(
         &mut self,
         name: &OsStr,
+        hidden: bool,
         entry_file_type: FileType,
         entry_mtime: Option<f64>,
         entry_size: Option<f64>,
@@ -2932,7 +2965,7 @@ impl<H> WalkContext<'_, H> {
 
         if self
             .matcher
-            .is_ignored(dir_ignore, &self.absolute_path, is_dir)
+            .is_ignored(dir_ignore, &self.absolute_path, is_dir, hidden)
         {
             return Ok(false);
         }
@@ -3113,6 +3146,7 @@ struct IgnoreState {
 struct FastIgnore {
     global: Option<ignore::gitignore::Gitignore>,
     use_gitignore: bool,
+    rules: IgnoreRules,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -3147,6 +3181,41 @@ impl IgnoreEntryNames {
 
 fn has_repo_marker(dir: &Path) -> bool {
     dir.join(".git").exists() || dir.join(".jj").exists()
+}
+
+/// Path of the private exclude file of the repository in `dir`.
+///
+/// With [`IgnoreRules::Git`] a `.git` pointer file is followed to the shared
+/// folder of its repository. A pointer that leads nowhere gives no file.
+fn git_exclude_file(dir: &Path, rules: IgnoreRules) -> Option<PathBuf> {
+    let dot_git = dir.join(".git");
+    let git_dir = if rules == IgnoreRules::Git && dot_git.is_file() {
+        linked_common_dir(&dot_git)?
+    } else {
+        dot_git
+    };
+    Some(git_dir.join("info/exclude"))
+}
+
+/// Resolve a linked worktree's `.git` file the way the `ignore` library does,
+/// which uses a relative `gitdir:` as it is written.
+fn linked_common_dir(dot_git: &Path) -> Option<PathBuf> {
+    let pointer = first_line(dot_git)?;
+    let git_dir = Path::new(pointer.strip_prefix("gitdir: ")?);
+    let common_dir = first_line(&git_dir.join("commondir"))?;
+    Some(if common_dir.starts_with('.') {
+        git_dir.join(common_dir)
+    } else {
+        PathBuf::from(common_dir)
+    })
+}
+
+fn first_line(file: &Path) -> Option<String> {
+    if !file.is_file() {
+        return None;
+    }
+    let handle = std::fs::File::open(file).ok()?;
+    io::BufReader::new(handle).lines().next()?.ok()
 }
 
 fn ignore_line_covers_root(
@@ -3211,31 +3280,21 @@ fn load_gitignore(
 }
 
 impl IgnoreState {
-    fn build(dir: &Path, parent: Option<Arc<Self>>) -> Arc<Self> {
+    /// Read the ignore files of `dir`, the walk root or one of its parents.
+    fn build(
+        dir: &Path,
+        parent: Option<Arc<Self>>,
+        explicit_root: Option<&Path>,
+        rules: IgnoreRules,
+    ) -> Arc<Self> {
         let has_git = has_repo_marker(dir);
-        let git_exclude = dir.join(".git/info/exclude");
         Self::new(
             parent,
-            load_gitignore(dir, &dir.join(".ignore"), None),
-            load_gitignore(dir, &dir.join(".gitignore"), None),
+            load_gitignore(dir, &dir.join(".ignore"), explicit_root),
+            load_gitignore(dir, &dir.join(".gitignore"), explicit_root),
             if has_git {
-                load_gitignore(dir, &git_exclude, None)
-            } else {
-                None
-            },
-            has_git,
-        )
-    }
-
-    fn build_parent(dir: &Path, parent: Option<Arc<Self>>, explicit_root: &Path) -> Arc<Self> {
-        let has_git = has_repo_marker(dir);
-        let git_exclude = dir.join(".git/info/exclude");
-        Self::new(
-            parent,
-            load_gitignore(dir, &dir.join(".ignore"), Some(explicit_root)),
-            load_gitignore(dir, &dir.join(".gitignore"), Some(explicit_root)),
-            if has_git {
-                load_gitignore(dir, &git_exclude, Some(explicit_root))
+                git_exclude_file(dir, rules)
+                    .and_then(|file| load_gitignore(dir, &file, explicit_root))
             } else {
                 None
             },
@@ -3247,11 +3306,11 @@ impl IgnoreState {
         dir: &Path,
         parent: &Arc<Self>,
         names: IgnoreEntryNames,
+        rules: IgnoreRules,
     ) -> Arc<Self> {
         if !names.has_relevant() {
             return Arc::clone(parent);
         }
-        let git_exclude = dir.join(".git/info/exclude");
         Self::new(
             Some(Arc::clone(parent)),
             if names.ignore_file {
@@ -3265,11 +3324,12 @@ impl IgnoreState {
                 None
             },
             if names.git_dir {
-                load_gitignore(dir, &git_exclude, None)
+                git_exclude_file(dir, rules).and_then(|file| load_gitignore(dir, &file, None))
             } else {
                 None
             },
-            names.repo_marker,
+            // To the library a dangling `.git` link is no repository.
+            names.repo_marker && (rules == IgnoreRules::Donor || has_repo_marker(dir)),
         )
     }
 
@@ -3298,7 +3358,7 @@ impl IgnoreState {
         })
     }
 
-    fn build_parents(root: &Path, use_gitignore: bool) -> Option<Arc<Self>> {
+    fn build_parents(root: &Path, use_gitignore: bool, rules: IgnoreRules) -> Option<Arc<Self>> {
         if !use_gitignore {
             return None;
         }
@@ -3313,17 +3373,21 @@ impl IgnoreState {
             current = path.parent();
         }
 
-        let repo_start = repo_start?;
+        let (ancestors, explicit_root) = match rules {
+            IgnoreRules::Donor => (&ancestors[..=repo_start?], Some(root)),
+            IgnoreRules::Git => (&ancestors[..], None),
+        };
         let mut parent = None;
-        for ancestor in ancestors[..=repo_start].iter().rev() {
-            parent = Some(Self::build_parent(ancestor, parent, root));
+        for ancestor in ancestors.iter().rev() {
+            parent = Some(Self::build(ancestor, parent, explicit_root, rules));
         }
         parent
     }
 }
 
 impl FastIgnore {
-    fn new(use_gitignore: bool) -> Self {
+    fn new(options: WalkOptions) -> Self {
+        let use_gitignore = options.use_gitignore;
         let global = if use_gitignore {
             let (matcher, _err) = ignore::gitignore::Gitignore::global();
             if matcher.is_empty() {
@@ -3337,11 +3401,13 @@ impl FastIgnore {
         Self {
             global,
             use_gitignore,
+            rules: options.ignore_rules,
         }
     }
 
     fn root_state(&self, root: &Path) -> Arc<IgnoreState> {
-        IgnoreState::build(root, IgnoreState::build_parents(root, self.use_gitignore))
+        let parents = IgnoreState::build_parents(root, self.use_gitignore, self.rules);
+        IgnoreState::build(root, parents, None, self.rules)
     }
 
     fn state_from_entries(
@@ -3352,21 +3418,33 @@ impl FastIgnore {
         derive_ignore_from_entries: bool,
     ) -> Arc<IgnoreState> {
         if self.use_gitignore && derive_ignore_from_entries {
-            IgnoreState::build_from_entry_names(dir, parent, names)
+            IgnoreState::build_from_entry_names(dir, parent, names, self.rules)
         } else {
             Arc::clone(parent)
         }
     }
 
-    fn is_ignored(&self, state: &Arc<IgnoreState>, path: &Path, is_dir: bool) -> bool {
+    /// Whether a hidden entry has to be tested against the ignore rules.
+    fn can_bring_back_hidden(&self) -> bool {
+        self.use_gitignore && self.rules == IgnoreRules::Git
+    }
+
+    /// Whether an entry is left out. `hidden` decides when no rule matches.
+    fn is_ignored(
+        &self,
+        state: &Arc<IgnoreState>,
+        path: &Path,
+        is_dir: bool,
+        hidden: bool,
+    ) -> bool {
         if !self.use_gitignore {
-            return false;
+            return hidden;
         }
 
         let any_git = state.any_git;
         let global_matcher_applies = any_git && self.global.is_some();
         if !state.chain_has_matchers && !global_matcher_applies {
-            return false;
+            return hidden;
         }
 
         let mut saw_git = false;
@@ -3382,12 +3460,15 @@ impl FastIgnore {
                         ignore_match = matcher.matched(path, is_dir);
                     }
                 }
-                if gitignore_match.is_none() {
+                let in_nearest_repo = any_git && !saw_git;
+                if (in_nearest_repo || self.rules == IgnoreRules::Donor)
+                    && gitignore_match.is_none()
+                {
                     if let Some(matcher) = &frame.gitignore_matcher {
                         gitignore_match = matcher.matched(path, is_dir);
                     }
                 }
-                if any_git && !saw_git && git_exclude_match.is_none() {
+                if in_nearest_repo && git_exclude_match.is_none() {
                     if let Some(matcher) = &frame.git_exclude_matcher {
                         git_exclude_match = matcher.matched(path, is_dir);
                     }
@@ -3420,7 +3501,7 @@ impl FastIgnore {
                 }
             }
         }
-        false
+        hidden
     }
 }
 
@@ -4479,6 +4560,7 @@ mod tests {
         WalkOptions {
             include_hidden: true,
             use_gitignore: false,
+            ignore_rules: IgnoreRules::Donor,
             skip_git: true,
             skip_node_modules: true,
             follow_links: FollowLinks::Never,
