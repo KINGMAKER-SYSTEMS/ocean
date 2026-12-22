@@ -22,8 +22,8 @@
 //! acquires no Git source; those belong to A3b and A4. Nothing here executes
 //! package code: acquisition copies and hashes bytes only.
 
-// A3a lands the internal authority only. A3b composes it into routes, so
-// outside tests nothing calls it yet.
+// Startup recovery is the only production caller. A3b composes the mutations
+// into routes, so outside tests nothing calls those yet.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::collections::BTreeMap;
@@ -66,6 +66,12 @@ const REVISION_CONFLICT: &str = "state_revision_conflict";
 // Serializes only the absent-registry bootstrap inside this daemon; the
 // cross-process guard is the no-replace directory rename itself.
 static BOOTSTRAP_LOCK: Mutex<()> = Mutex::new(());
+
+/// Production permits are daemon-wide; unrelated fixture roots must not
+/// consume each other's capacity while Cargo runs unit tests in parallel.
+/// A test that also takes the environment lock takes this one first.
+#[cfg(test)]
+pub(crate) static TEST_GATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Named interruption points for crash fixtures. Outside tests every
 /// checkpoint is a no-op.
@@ -627,7 +633,7 @@ impl RegistryWriter {
     }
 
     #[cfg(test)]
-    fn crash_at(&self, point: Option<CrashPoint>) {
+    pub(crate) fn crash_at(&self, point: Option<CrashPoint>) {
         *self.crash_at.lock().unwrap() = point;
     }
 
@@ -1171,11 +1177,8 @@ impl RegistryWriter {
         let mut report = RecoveryReport::default();
         if sweep.is_some() {
             for name in raw_names(&config).map_err(unavailable)? {
-                if name
-                    .to_str()
-                    .ok()
-                    .and_then(|name| name.strip_prefix(BOOTSTRAP_PREFIX))
-                    .is_some_and(canonical_uuid)
+                if name.to_str().is_ok_and(is_bootstrap_name)
+                    && is_dir_at(&config, &name).map_err(unavailable)? == Some(true)
                 {
                     custody.as_ref().expect("sweep owns custody").validate()?;
                     remove_tree_at(&config, &name, 0).map_err(unavailable)?;
@@ -2680,6 +2683,28 @@ fn canonical_uuid(text: &str) -> bool {
     Uuid::parse_str(text).is_ok_and(|uuid| uuid.to_string() == text)
 }
 
+/// The private root of a first install that has not been published. The writer
+/// only makes directories by this name, so callers leave files and links alone.
+fn is_bootstrap_name(name: &str) -> bool {
+    name.strip_prefix(BOOTSTRAP_PREFIX)
+        .is_some_and(canonical_uuid)
+}
+
+/// Whether the config folder holds anything [`RegistryWriter::recover`] could
+/// act on. Recovery creates the acquisition lock file, so a daemon that never
+/// had an extension must not get that far.
+pub(crate) fn recovery_needed(config_dir: &FsPath) -> bool {
+    match fs::read_dir(config_dir) {
+        Ok(entries) => entries.flatten().any(|entry| {
+            let name = entry.file_name();
+            name == "extensions"
+                || name.to_str().is_some_and(is_bootstrap_name)
+                    && entry.file_type().is_ok_and(|kind| kind.is_dir())
+        }),
+        Err(error) => error.kind() != io::ErrorKind::NotFound,
+    }
+}
+
 /// Only names this writer creates are interpreted: `<uuid>.json` journals,
 /// `<uuid>.json.tmp` journal drafts, and `stage-a-publication.json.<uuid>.tmp`
 /// marker drafts.
@@ -3026,12 +3051,9 @@ fn raw_names(directory: &File) -> io::Result<Vec<CString>> {
     Ok(names)
 }
 
-/// Descriptor-relative recursive removal that never follows a symlink: a
-/// non-directory row (including a symlink) is unlinked itself.
-fn remove_tree_at(parent: &File, name: &CStr, depth: usize) -> io::Result<()> {
-    if depth > MAX_REMOVAL_DEPTH {
-        return Err(io::Error::other("removal depth exceeded"));
-    }
+/// Whether an entry is itself a directory, not a link to one. `None` when it
+/// does not exist.
+fn is_dir_at(parent: &File, name: &CStr) -> io::Result<Option<bool>> {
     let mut status = std::mem::MaybeUninit::<libc::stat>::zeroed();
     // SAFETY: parent/name are live; status is writable.
     if unsafe {
@@ -3045,14 +3067,26 @@ fn remove_tree_at(parent: &File, name: &CStr, depth: usize) -> io::Result<()> {
     {
         let error = io::Error::last_os_error();
         return if error.raw_os_error() == Some(libc::ENOENT) {
-            Ok(())
+            Ok(None)
         } else {
             Err(error)
         };
     }
     // SAFETY: fstatat initialized status on success.
     let status = unsafe { status.assume_init() };
-    if status.st_mode & libc::S_IFMT == libc::S_IFDIR {
+    Ok(Some(status.st_mode & libc::S_IFMT == libc::S_IFDIR))
+}
+
+/// Descriptor-relative recursive removal that never follows a symlink: a
+/// non-directory row (including a symlink) is unlinked itself.
+fn remove_tree_at(parent: &File, name: &CStr, depth: usize) -> io::Result<()> {
+    if depth > MAX_REMOVAL_DEPTH {
+        return Err(io::Error::other("removal depth exceeded"));
+    }
+    let Some(is_dir) = is_dir_at(parent, name)? else {
+        return Ok(());
+    };
+    if is_dir {
         let child = open_dir_nofollow(parent, name)?;
         for entry in raw_names(&child)? {
             remove_tree_at(&child, &entry, depth + 1)?;
@@ -3076,10 +3110,6 @@ mod tests {
     use serde_json::{json, Value};
     use std::path::Path;
     use std::sync::atomic::Ordering;
-
-    // Production permits are daemon-wide; unrelated fixture roots must not
-    // consume each other's capacity while Cargo runs unit tests in parallel.
-    static TEST_GATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     const ID: &str = "example.noop";
     const DEFAULT_CAPABILITIES: &str =
