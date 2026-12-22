@@ -2225,6 +2225,15 @@ impl AgentRuntime {
         session::list(&self.config_dir, workspace_root)
     }
 
+    /// Test-only observation: how often the session list and the resume load
+    /// have read each session file in this runtime's store. Compiled only for
+    /// this crate's own tests or under the `test-observe` feature, which
+    /// production builds never enable.
+    #[cfg(any(test, feature = "test-observe"))]
+    pub fn session_file_reads(&self) -> std::collections::BTreeMap<PathBuf, usize> {
+        session::read_observer::under(&session::sessions_dir(&self.config_dir))
+    }
+
     /// Search persisted display transcript text without provider or embedding calls.
     pub fn search_history(
         &self,

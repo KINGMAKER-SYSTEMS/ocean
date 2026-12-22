@@ -13,9 +13,9 @@
 //! Leptos signals; the JS side owns the actual `Room` connection and relays
 //! participant changes back through a callback.
 //!
-//! Deliberately scoped to the JS SDK + this surface. Nothing here touches the
-//! daemon's Rust LiveKit SDK (that lives in the native `ocean-gui` crate) or
-//! cross-surface presence — those remain follow-ups.
+//! Deliberately scoped to the JS SDK + this surface. Nothing here touches a
+//! native Rust LiveKit client or cross-surface presence — those remain
+//! follow-ups.
 
 use leptos::prelude::*;
 use serde::Deserialize;

@@ -4,9 +4,7 @@ The client face of [Ocean OS](../../platform/ocean-os).
 One Rust + Leptos app, built once via Trunk and shipped to two hosts: the
 browser PWA and the Tauri native shell — both load the same `dist/` WASM bundle.
 A Chrome extension wraps that same bundle. Native macOS is delivered by the
-Tauri 2.x shell (`crates/ocean-tauri`), not a separate GPUI app; the GPUI
-desktop app (`crates/ocean-gui`) is ABANDONED (2026-07-21) — dead source, do
-not work on it.
+Tauri 2.x shell (`crates/ocean-tauri`), not a separate native app.
 
 Cross-repo routing and ownership map: [`docs/OCEAN_PROJECT_MAP.md`](docs/OCEAN_PROJECT_MAP.md).
 Ocean Surface requires only the public `ocean-os` daemon. The private
@@ -94,9 +92,6 @@ permission requests, completion). Surfaces must subscribe scoped to their own
 | `crates/ocean-tauri/`           | Tauri 2.x native desktop shell; loads the same `dist/` bundle as the browser PWA. |
 | `crates/ocean-surface-proxy/`   | axum service: forwards voice STT/TTS to the daemon, serves the WASM bundle. |
 | `extension/`                    | Chrome extension wrapper around the Leptos surface.                  |
-| `legacy-voice/`                 | Reference: the JS voice client (PR #22). Deleted once ported.        |
-| `crates/ocean-gui/`             | ABANDONED GPUI desktop app (2026-07-21) — dead, do NOT work on it.   |
-| `crates/ocean-gui/canvas-web/`  | ABANDONED (part of the dead GPUI app) — do NOT work on it.           |
 
 ## Dev loop
 
@@ -148,8 +143,8 @@ when a current root `dist/` already exists. `./run-tauri.sh` is the canonical
 fresh-build path.
 
 Tauri loads the same `dist/` Leptos bundle the browser ships; its Rust backend
-adds native folder dialogs and path watcher (replacing the GPUI crate's `rfd`/
-`notify`). The canvas+LiveKit design intent is documented in
+adds native folder dialogs and path watcher. The canvas+LiveKit design intent
+is documented in
 [`docs/OCEAN_GPUI_CANVAS_LIVEKIT_SPEC.md`](docs/OCEAN_GPUI_CANVAS_LIVEKIT_SPEC.md)
 (now a historical reference; the implementation surface is Leptos+Tauri).
 
@@ -210,7 +205,3 @@ redirect to that machine's `localhost`.
 - Next: reliable canvas IPC for Leptos+Tauri, tldraw render commands, LiveKit
   mic/camera participation, surface-state injection into agent turns, native
   LiveKit Rust client behind a Tauri feature flag.
-
-## Provenance
-
-The voice work in `legacy-voice/` was originally proposed as PR #22 in `ocean-os`. Extracted here so the runtime repo stays Rust-only.

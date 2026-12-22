@@ -3638,56 +3638,43 @@ async fn sessions(
     State(state): State<AppState>,
     Query(q): Query<SessionListQuery>,
 ) -> Json<serde_json::Value> {
-    let scope = q.workspace_filter(&state.runtime);
-    // Bounded + paginated (OCEAN-250): a daemon with thousands of historical
-    // sessions no longer pours every one into a multi-MB response per poll. The
-    // `sessions` array shape is unchanged; `next_cursor`/`has_more` are additive.
-    let page = if q.interactive == Some(true) {
-        state
-            .runtime
-            .list_sessions(scope.as_deref())
-            .map(|sessions| {
-                let filtered = sessions
-                    .into_iter()
-                    .filter(|summary| {
-                        state
-                            .runtime
-                            .session_detail_optional(summary.id)
-                            .is_ok_and(|detail| {
-                                detail.is_some_and(|detail| {
-                                    let user_messages = detail
-                                        .messages
-                                        .iter()
-                                        .filter(|message| {
-                                            message.get("role").and_then(Value::as_str)
-                                                == Some("user")
-                                        })
-                                        .count();
-                                    is_interactive_session(
-                                        detail.client_type.as_deref(),
-                                        user_messages,
-                                        detail.cwd.as_deref().unwrap_or_default(),
-                                    )
-                                })
-                            })
-                    })
-                    .collect::<Vec<_>>();
-                paginate_sessions(filtered, q.cursor.as_deref(), q.limit)
+    let runtime = state.runtime.clone();
+    // The listing reads every session file, so it stays off the async workers.
+    let listing = tokio::task::spawn_blocking(move || {
+        let scope = q.workspace_filter(&runtime);
+        // Bounded + paginated (OCEAN-250): a daemon with thousands of historical
+        // sessions no longer pours every one into a multi-MB response per poll. The
+        // `sessions` array shape is unchanged; `next_cursor`/`has_more` are additive.
+        let page = if q.interactive == Some(true) {
+            runtime.list_sessions(scope.as_deref()).map(|mut sessions| {
+                // The summary carries every field the rule needs. Never load the
+                // session again here: that rereads the file and searches every
+                // workspace folder, once per session.
+                sessions.retain(|summary| {
+                    is_interactive_session(
+                        summary.client_type.as_deref(),
+                        summary.user_messages.unwrap_or(0),
+                        summary.cwd.as_deref().unwrap_or_default(),
+                    )
+                });
+                paginate_sessions(sessions, q.cursor.as_deref(), q.limit)
             })
-    } else {
-        state
-            .runtime
-            .list_sessions_page(scope.as_deref(), q.cursor.as_deref(), q.limit)
-    };
-    match page {
-        Ok(page) => Json(json!({
+        } else {
+            runtime.list_sessions_page(scope.as_deref(), q.cursor.as_deref(), q.limit)
+        };
+        page.map(|page| (scope, page))
+    })
+    .await;
+    match listing {
+        Ok(Ok((scope, page))) => Json(json!({
             "ok": true,
             "sessions": page.items,
             "workspace": scope,
             "next_cursor": page.next_cursor,
             "has_more": page.has_more,
         })),
-        Err(e) => Json(json!({"ok": false, "error": e.to_string()})),
+        Ok(Err(e)) => Json(json!({"ok": false, "error": e.to_string()})),
+        Err(_) => Json(json!({"ok": false, "error": "session list task failed"})),
     }
 }
 
@@ -27983,6 +27970,136 @@ esac
         assert_eq!(filtered["sessions"].as_array().unwrap().len(), 1);
         assert_eq!(filtered["sessions"][0]["id"], json!(expected_tui));
         assert_eq!(filtered["has_more"], json!(false));
+    }
+
+    /// However many workspace folders the store has, one `GET /v1/sessions`
+    /// reads each session file once, filtered or not, and an unreadable file
+    /// only drops out of the list.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sessions_list_reads_each_file_once_per_request() {
+        const SESSIONS: usize = 300;
+        let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let state = fake_convene_state(&tmp);
+        let store = tmp.path().join("sessions");
+        let mut all = Vec::new();
+        let mut interactive = Vec::new();
+        for n in 0..SESSIONS {
+            // One session per folder. The list groups by root path, so the
+            // creation order is also the listed order.
+            let root = format!("/tmp/list-reads/{n:03}");
+            let (client, user_messages, cwd, shown) = match n % 5 {
+                0 => (Some("tui"), 0, root.clone(), true),
+                1 => (Some("factory"), 2, root.clone(), false),
+                2 => (None, 2, root.clone(), true),
+                3 => (None, 1, root.clone(), false),
+                _ => (
+                    Some("tui"),
+                    2,
+                    "/tmp/factory/worktrees/owner/repo".into(),
+                    false,
+                ),
+            };
+            let id = SessionId::new_v4().to_string();
+            let message = json!({
+                "role": "user",
+                "content": [{"type": "text", "text": "a real question"}],
+                "timestamp": 1,
+            });
+            let bucket = store.join(format!("bucket-{n:03}"));
+            std::fs::create_dir_all(&bucket).unwrap();
+            std::fs::write(
+                bucket.join(format!("{id}.json")),
+                json!({
+                    "id": id,
+                    "created_ms": 1,
+                    "updated_ms": 1,
+                    "model": "fake-ok",
+                    "provider": "fake",
+                    "workspace_root": root,
+                    "cwd": cwd,
+                    "client_type": client,
+                    "messages": vec![message; user_messages],
+                })
+                .to_string(),
+            )
+            .unwrap();
+            if shown {
+                interactive.push(id.clone());
+            }
+            all.push(id);
+        }
+        let unreadable = format!("bucket-000/{}.json", SessionId::new_v4());
+        std::fs::write(store.join(unreadable), "not a session").unwrap();
+
+        for (request, (filter, expected)) in [(None, all), (Some(true), interactive)]
+            .into_iter()
+            .enumerate()
+        {
+            let Json(listed) = sessions(
+                State(state.clone()),
+                Query(SessionListQuery {
+                    interactive: filter,
+                    limit: Some(SESSIONS),
+                    ..Default::default()
+                }),
+            )
+            .await;
+            let ids = listed["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|summary| summary["id"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(ids, expected, "interactive={filter:?}");
+            let reads = state.runtime.session_file_reads();
+            assert_eq!(reads.len(), SESSIONS + 1);
+            let most = reads.values().max().unwrap();
+            assert_eq!(
+                *most,
+                request + 1,
+                "interactive={filter:?} read a file twice"
+            );
+        }
+    }
+
+    /// The listing reads the whole store, so it must wait for a blocking
+    /// thread rather than hold the async worker that polls it.
+    #[test]
+    fn sessions_list_runs_on_a_blocking_thread() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+            let tmp = tempfile::tempdir().unwrap();
+            let state = fake_convene_state(&tmp);
+            for interactive in [None, Some(true)] {
+                let (started_tx, started_rx) = std::sync::mpsc::channel();
+                let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+                let blocker = tokio::task::spawn_blocking(move || {
+                    started_tx.send(()).unwrap();
+                    let _ = release_rx.recv();
+                });
+                started_rx.recv().unwrap();
+                let mut listing = Box::pin(sessions(
+                    State(state.clone()),
+                    Query(SessionListQuery {
+                        interactive,
+                        ..Default::default()
+                    }),
+                ));
+                assert!(
+                    futures::poll!(&mut listing).is_pending(),
+                    "interactive={interactive:?} listed on the async worker"
+                );
+                release_tx.send(()).unwrap();
+                assert_eq!(listing.await.0["ok"], json!(true));
+                blocker.await.unwrap();
+            }
+        });
     }
 
     /// `GET /v1/sessions` pages: capped page + cursor, paging covers every

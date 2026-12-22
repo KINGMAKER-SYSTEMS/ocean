@@ -289,9 +289,9 @@ mod tests {
 
     #[test]
     fn unknown_empty_and_missing_clients_retain_cli_fallback() {
-        // `surface-gpui` is the abandoned GPUI desktop (ocean-surface froze
-        // `crates/ocean-gui` on 2026-07-21); it is not a live host and keeps
-        // the fallback rather than being restored as a client identifier.
+        // `surface-gpui` was the GPUI desktop app, since deleted; it is not a
+        // live host and keeps the fallback rather than being restored as a
+        // client identifier.
         for client_type in [
             "surface-gpui",
             "surface-slack",
