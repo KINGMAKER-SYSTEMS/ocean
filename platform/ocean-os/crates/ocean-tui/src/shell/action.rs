@@ -5,7 +5,33 @@
 use std::path::PathBuf;
 
 use ocean_agent_sdk::{AgentSessionId, AgentTurnEvent, ThinkingLevel};
-use ocean_core::RequestId;
+use ocean_core::{RequestId, SessionGoal, SessionGoalUpdate};
+
+/// An operator answer to an interactive component card, posted to the daemon
+/// as a component event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ComponentAnswer {
+    Confirm(bool),
+}
+
+impl ComponentAnswer {
+    /// Component kind this answer targets; also the notice prefix on failure.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Confirm(_) => "confirm",
+        }
+    }
+
+    /// The `event` object for `POST /v1/component/event`.
+    pub fn event(&self) -> serde_json::Value {
+        match self {
+            Self::Confirm(confirmed) => serde_json::json!({
+                "type": "confirm_response",
+                "payload": { "confirmed": confirmed },
+            }),
+        }
+    }
+}
 
 /// A workbench navigation target — a pane or center surface. Emitted by the `/`
 /// palette so chat never reaches into the app's private `Focus`/`Center`.
@@ -146,6 +172,14 @@ pub enum Action {
         workspace: String,
         generation: u64,
         catalog: ocean_agent_sdk::ProjectCommandCatalog,
+    },
+    /// `/goal` — show the bound session's goal (`None`) or change it.
+    Goal(Option<SessionGoalUpdate>),
+    /// The daemon's answer to a [`Action::Goal`]: the goal as now stored.
+    GoalFinished {
+        session_id: AgentSessionId,
+        update: Option<SessionGoalUpdate>,
+        result: Result<Option<SessionGoal>, String>,
     },
     /// `/compact` — ask the daemon to atomically compact the bound session.
     CompactSession,
@@ -454,6 +488,9 @@ pub enum Action {
         include_all: bool,
         title_epoch: u64,
         fell_back_global: bool,
+        /// Non-interactive sessions the default view omits; empty when the
+        /// source cannot count them (daemon list) or show-all is on.
+        hidden: crate::shell::sessions::HiddenCounts,
         sessions: Vec<crate::shell::sessions::Session>,
     },
     /// Blocking session discovery for the left session rail completed.
@@ -480,17 +517,17 @@ pub enum Action {
         permission_id: ocean_core::PermissionId,
         allow: bool,
     },
-    /// The operator answered a confirm. App posts `/v1/component/event` and
-    /// reports [`Action::ComponentConfirmResult`].
-    ComponentConfirm {
+    /// The operator answered a component card. App posts
+    /// `/v1/component/event` and reports [`Action::ComponentAnswerResult`].
+    ComponentAnswer {
         component_id: String,
-        confirmed: bool,
+        answer: ComponentAnswer,
     },
-    /// `Ok` means the daemon accepted the confirm event. `Err` carries the
+    /// `Ok` means the daemon accepted the component event. `Err` carries the
     /// failure string.
-    ComponentConfirmResult {
+    ComponentAnswerResult {
         component_id: String,
-        confirmed: bool,
+        answer: ComponentAnswer,
         result: Result<(), String>,
     },
     /// `/board <room-key>` — open a persistent room's Kanban board projection

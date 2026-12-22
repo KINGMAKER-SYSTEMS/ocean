@@ -25,7 +25,7 @@ All four Kingmaker maintainers work from this repository.
 ## Work Guidance
 
 - In an authorized completion cycle, validate and independently review the exact current head, preserve required builds and explicit holds (including issue #54's current-head independent approval), then merge ready routine repairs without routine reauthorization. Source review comments are not maintainer approval. Never bypass protections. Deployment, paid-provider use, and live posting require their own authority.
-- Automatic Actions are small and build-only: changed-component selection, docs-only compilation skips, development profiles, read-only permissions, timeouts, and same-ref cancellation.
+- Automatic Actions are small: two build jobs that also run their component's test suites, changed-component selection, docs-only compilation skips, development profiles, read-only permissions, timeouts, and same-ref cancellation.
 - Build Ocean daemon, TUI, CLI, ACP, MCP and their dependencies; Surface builds its real web bundle, proxy, Tauri shell, and editor extension. Release packaging keeps release profiles.
 - Run targeted checks for actual changes, not universal test/lint/audit/MSRV matrices.
 - Keep UI minimal: no emoji, sparkle icons, marketing copy, redundant controls, or instructional labels compensating for unclear interaction.

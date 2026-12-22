@@ -1,9 +1,9 @@
 //! Native backend for the ocean-surface Tauri shell.
 //!
 //! Hosts the same Leptos WASM bundle (`../../dist`) the browser PWA loads and
-//! exposes the native affordances GPUI used to provide: a system folder picker
-//! (replaces `rfd`) and recursive path watchers that debounce filesystem events
-//! back to the webview as `path-changed` (replaces `ocean-gui/shell/watcher.rs`).
+//! exposes the native affordances a browser cannot: a system folder picker and
+//! recursive path watchers that debounce filesystem events back to the webview
+//! as `path-changed`.
 
 #[cfg(all(feature = "rooms-acceptance", not(debug_assertions)))]
 compile_error!("the rooms-acceptance feature is debug-only and must never ship in release builds");
@@ -177,7 +177,6 @@ fn kind_str(kind: &EventKind) -> &'static str {
 }
 
 /// System folder picker. Returns the chosen path or `None` if cancelled.
-/// Replaces GPUI's `rfd` flow in `ocean-gui/src/shell/surface.rs`.
 #[tauri::command]
 async fn pick_folder(app: AppHandle) -> Result<Option<String>, String> {
     // tauri-plugin-dialog's picker is callback-based (the native modal loop
@@ -290,7 +289,7 @@ fn admit_watches<H>(
 
 /// Watch the given paths recursively, emitting `path-changed` events to the
 /// webview, coalesced to a 200ms quiet window so editor saves don't fan out
-/// into a burst. Replaces `ocean-gui/src/shell/watcher.rs`.
+/// into a burst.
 ///
 /// Each path is admitted independently (see [`admit_watches`]): a missing or
 /// stale entry is recorded and skipped rather than aborting the batch, so later

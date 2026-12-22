@@ -339,21 +339,25 @@ fn apply_depth(stream_el: &web_sys::Element) {
     }
 }
 
+fn float_mode_from(search: &str, hash: &str) -> bool {
+    if search.contains("float=1") || search.contains("mode=float") {
+        return true;
+    }
+    hash.contains("float")
+}
+
 pub fn float_mode_active() -> bool {
     let Some(window) = web_sys::window() else {
         return false;
     };
     let search = window.location().search().unwrap_or_default();
-    if search.contains("float=1") || search.contains("mode=float") {
-        return true;
-    }
     let hash = window.location().hash().unwrap_or_default();
-    hash.contains("float")
+    float_mode_from(&search, &hash)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::can_submit;
+    use super::{can_submit, float_mode_from};
 
     #[test]
     fn draft_submission_requires_resolved_endpoint_and_idle_turn() {
@@ -362,5 +366,15 @@ mod tests {
         assert!(!can_submit("next task", true, true));
         assert!(!can_submit("next task", false, false));
         assert!(!can_submit("next task", true, false));
+    }
+
+    #[test]
+    fn float_mode_rule_reads_query_and_hash() {
+        assert!(float_mode_from("?float=1", ""));
+        assert!(float_mode_from("?mode=float", ""));
+        assert!(float_mode_from("", "#float"));
+        assert!(!float_mode_from("", ""));
+        assert!(!float_mode_from("?mode=dock", ""));
+        assert!(!float_mode_from("", "#chat"));
     }
 }

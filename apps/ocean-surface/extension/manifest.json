@@ -2,6 +2,7 @@
   "manifest_version": 3,
   "name": "Ocean",
   "version": "0.1.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAx0ZuLHXZjqmQZGYUveJ1RyYIgJwhOxcqRFeDEKH2ThMHRPJ8rsddM0PwWQyWD/8JnldUnQZ9fQYAPP5iB1JYk6qEKFXTJshNtLn625L3t/Qh7sNxeN+WSbqytJjKPNMmXoSVIwyKJ2NB0ov/K3n8P9hnYyjvnwC7WvIShN9U2U7kfREpxp7/0T3216N4cc336lWvyAG8Qi4WBWxWCus7IGhWcGGaOhn+2eldu0r3eqe954tYJTqFWYDHz0ngbAzMPFkPgFxteiSoX/zkN3tr1J4kSLmjUSk2DZtpuXpP9N8DhAw0hDEH0+SF+GInLnejdyzy+lqxr7WrbKb/hLip8wIDAQAB",
   "description": "Ocean cockpit — chat that rides along while Ocean drives this browser.",
   "permissions": ["sidePanel", "tabs", "activeTab"],
   "host_permissions": ["http://127.0.0.1:4780/*"],

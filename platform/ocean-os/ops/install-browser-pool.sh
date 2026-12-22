@@ -85,21 +85,22 @@ VM_HOST_DISK_GIB=$((VM_DISK_GIB + VM_ROOT_DISK_GIB))
 DEFAULT_COLIMA_HOME="$HOME/.local/share/ocean/colima"
 export COLIMA_HOME="${COLIMA_HOME:-$DEFAULT_COLIMA_HOME}"
 POOL_DIR="$HOME/.local/share/ocean/browser-pool"
-# pool_service.py imports gateway.py from its own directory; both are copied
-# out of the checkout and promoted or restored together.
-POOL_FILES=(pool_service.py gateway.py)
+# pool_service.py imports the others from its own directory; all are copied
+# out of the checkout and promoted or restored together. The FILE_* arrays
+# below need one entry per file.
+POOL_FILES=(pool_service.py gateway.py desktop_actions.py)
 LOG_DIR="$HOME/Library/Logs/ocean-browser-pool"
 TOKEN_FILE="$HOME/.config/ocean-rs/browser-pool.env"
 PLIST_DST="$HOME/Library/LaunchAgents/$LABEL.plist"
 LOCK="$HOME/.local/share/ocean/.browser-pool-install-lock"
 PLIST_BACKUP=""
-FILE_BACKUP=("" "")
-FILE_CREATED=(0 0)
+FILE_BACKUP=("" "" "")
+FILE_CREATED=(0 0 0)
 KEEP_BACKUP=0
 PROMOTING=0
 LOCK_HELD=0
 PLIST_TMP=""
-FILE_TMP=("" "")
+FILE_TMP=("" "" "")
 TOKEN_TMP=""
 cleanup() {
   local status=$?
@@ -114,7 +115,7 @@ cleanup() {
     fi
   fi
   [[ -z "$PLIST_TMP" ]] || rm -f "$PLIST_TMP"
-  for i in 0 1; do
+  for i in "${!POOL_FILES[@]}"; do
     [[ -z "${FILE_TMP[i]}" ]] || rm -f "${FILE_TMP[i]}"
     if [[ -n "${FILE_BACKUP[i]}" && "$KEEP_BACKUP" == 0 ]]; then rm -f "${FILE_BACKUP[i]}"; fi
   done
@@ -204,11 +205,37 @@ foreign_profiles() {
   done
 }
 
+# The pool service starts the VM itself, and may force it to stop, in processes
+# that outlive it. Acting on the VM meanwhile would collide with them. For an
+# hour after this script takes its lock the service begins no new one.
+wait_for_vm_start() {
+  local attempt status
+  for ((attempt=0; attempt<=600; attempt++)); do
+    status=0
+    pgrep -f "^([^ ]*/)?(colima start --profile $PROFILE|limactl stop --force $CONTEXT)( |\$)" >/dev/null || status=$?
+    case "$status" in
+      0) ;;
+      1) return 0 ;;
+      *) fail "Cannot tell whether the $PROFILE VM is still starting or stopping." ;;
+    esac
+    [[ "$attempt" != 0 ]] || echo "Waiting for the $PROFILE VM to finish starting or stopping."
+    sleep 1
+  done
+  fail "The $PROFILE VM has been starting or stopping for 10 minutes; end that colima or limactl process, then run this again."
+}
+
+# Kills the VM's own processes and releases its disks. `colima stop --force`
+# is not used: it first runs systemctl in the guest.
+VM_FORCE_STOP=(env "LIMA_HOME=$COLIMA_HOME/_lima" limactl stop --force "$CONTEXT")
+
 if [[ "$UNINSTALL" == 1 ]]; then
   unload_if_loaded
   rm -f "$PLIST_DST"
   echo "Removed $LABEL supervision."
-  if command -v colima >/dev/null; then
+  wait_for_vm_start
+  # Without its COLIMA_HOME colima would act in ~/.colima.
+  [[ -d "$COLIMA_HOME" ]] || echo "No VM was looked for: $COLIMA_HOME does not exist. If you installed with another COLIMA_HOME, set it and run this again."
+  if [[ -d "$COLIMA_HOME" ]] && command -v colima >/dev/null; then
     if colima status --profile "$PROFILE" >/dev/null 2>&1; then
       # A graceful stop runs commands in the guest; if the guest is not provably
       # this VM, stop it without them.
@@ -216,7 +243,10 @@ if [[ "$UNINSTALL" == 1 ]]; then
         colima stop --profile "$PROFILE" || fail "Cannot stop the $PROFILE VM."
       else
         echo "WARNING: cannot prove colima ssh reaches the $PROFILE VM; stopping it without guest commands." >&2
-        colima stop --force --profile "$PROFILE" || fail "Cannot stop the $PROFILE VM."
+        "${VM_FORCE_STOP[@]}" || fail "Cannot stop the $PROFILE VM."
+        # colima stop would remove this; left behind, a reinstall under another
+        # COLIMA_HOME would keep using its dead socket.
+        docker context rm --force "$CONTEXT" >/dev/null 2>&1 || true
       fi
       echo "Stopped the $PROFILE VM."
     fi
@@ -293,6 +323,11 @@ fi
 LAUNCH_PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 PATH="$LAUNCH_PATH" command -v docker >/dev/null || \
   fail "The docker CLI is required on the LaunchAgent PATH; run brew install docker."
+# It starts the VM after a reboot from the same PATH.
+for tool in colima limactl; do
+  PATH="$LAUNCH_PATH" command -v "$tool" >/dev/null || \
+    fail "$tool is required on the LaunchAgent PATH; run brew install colima."
+done
 for file in "${POOL_FILES[@]}" ocean-pool-egress; do
   [[ -f "$REPO/ops/browser-pool/$file" ]] || fail "Missing $REPO/ops/browser-pool/$file."
 done
@@ -327,6 +362,10 @@ if [[ "$NEEDED_KIB" -gt "$FREE_KIB" ]]; then
   fail "The $PROFILE VM can use up to $VM_HOST_DISK_GIB GiB ($VM_DISK_GIB GiB data + $VM_ROOT_DISK_GIB GiB root) and needs $((NEEDED_KIB / 1024 / 1024)) GiB more; only $((FREE_KIB / 1024 / 1024)) GiB is free."
 fi
 mkdir -p "$POOL_DIR/seeds" "$LOG_DIR" "$(dirname "$PLIST_DST")" "$(dirname "$TOKEN_FILE")"
+# Colima silently ignores a COLIMA_HOME that does not exist and uses ~/.colima,
+# next to the operator's other VMs (seen live), so it must exist before any
+# colima command below.
+mkdir -p "$COLIMA_HOME"
 for file in "${POOL_FILES[@]}"; do
   [[ ! -d "$POOL_DIR/$file" ]] || fail "Service destination is a directory: $POOL_DIR/$file"
 done
@@ -387,6 +426,7 @@ for i, line in enumerate(lines):
 sys.exit(1)
 ' "$COLIMA_HOME/_lima/$CONTEXT/lima.yaml"
 }
+wait_for_vm_start
 if colima status --profile "$PROFILE" >/dev/null 2>&1; then
   vm_status=0
   vm_matches || vm_status=$?
@@ -400,10 +440,12 @@ if colima status --profile "$PROFILE" >/dev/null 2>&1; then
     *) fail "Cannot read the $PROFILE VM shape from colima list." ;;
   esac
 fi
+# The pool service runs this same command when it finds the VM down (after a
+# reboot). Every flag matters: without --mount none Colima mounts the home.
+VM_START=(colima start --profile "$PROFILE" --runtime docker --cpu "$VM_CPUS" --memory "$VM_MEMORY_GIB"
+  --disk "$VM_DISK_GIB" --root-disk "$VM_ROOT_DISK_GIB" --mount none --activate=false)
 if ! colima status --profile "$PROFILE" >/dev/null 2>&1; then
-  colima start --profile "$PROFILE" --runtime docker --cpu "$VM_CPUS" --memory "$VM_MEMORY_GIB" \
-    --disk "$VM_DISK_GIB" --root-disk "$VM_ROOT_DISK_GIB" --mount none --activate=false || \
-    fail "Cannot start the $PROFILE VM."
+  "${VM_START[@]}" || fail "Cannot start the $PROFILE VM."
 fi
 mount_status=0
 vm_mounts_host || mount_status=$?
@@ -504,6 +546,8 @@ RENDER_HOME="$(render_value "$HOME")"
 RENDER_PYTHON="$(render_value "$PYTHON_BIN")"
 RENDER_TOKEN="$(render_value "$TOKEN")"
 RENDER_COLIMA_HOME="$(render_value "$COLIMA_HOME")"
+# pool_service.py shlex-splits this one; it holds a path.
+RENDER_FORCE_STOP="$(render_value "$(python3 -c 'import shlex, sys; print(shlex.join(sys.argv[1:]))' "${VM_FORCE_STOP[@]}")")"
 PLIST_TMP="$(mktemp "$(dirname "$PLIST_DST")/.ocean-browser-pool.XXXXXX")"
 sed -e "s|__OCEAN_HOME__|$RENDER_HOME|g" \
   -e "s|__PYTHON3_BIN__|$RENDER_PYTHON|g" \
@@ -513,12 +557,14 @@ sed -e "s|__OCEAN_HOME__|$RENDER_HOME|g" \
   -e "s|__POOL_ADVERTISE_HOST__|$ADVERTISE|g" \
   -e "s|__POOL_TOKEN__|$RENDER_TOKEN|g" \
   -e "s|__COLIMA_HOME__|$RENDER_COLIMA_HOME|g" \
+  -e "s|__VM_START_COMMAND__|${VM_START[*]}|g" \
+  -e "s|__VM_FORCE_STOP_COMMAND__|$RENDER_FORCE_STOP|g" \
   "$REPO/deploy/$LABEL.plist" > "$PLIST_TMP"
 plutil -lint "$PLIST_TMP" >/dev/null || fail "Rendered LaunchAgent is not a valid plist."
 if grep -Eq '__[[:alnum:]_]+__' "$PLIST_TMP"; then
   fail "Unresolved placeholders in rendered LaunchAgent."
 fi
-for i in 0 1; do
+for i in "${!POOL_FILES[@]}"; do
   FILE_TMP[i]="$(mktemp "$POOL_DIR/.pool_service.XXXXXX")"
   cp "$REPO/ops/browser-pool/${POOL_FILES[i]}" "${FILE_TMP[i]}"
 done
@@ -536,7 +582,7 @@ if [[ -e "$PLIST_DST" ]]; then
 elif [[ "$WAS_LOADED" == 1 ]]; then
   fail "Cannot safely reload a loaded job without its previous plist."
 fi
-for i in 0 1; do
+for i in "${!POOL_FILES[@]}"; do
   if [[ -e "$POOL_DIR/${POOL_FILES[i]}" ]]; then
     FILE_BACKUP[i]="$(mktemp "$POOL_DIR/.pool_service.backup.XXXXXX")"
     cp -p "$POOL_DIR/${POOL_FILES[i]}" "${FILE_BACKUP[i]}"
@@ -548,7 +594,7 @@ done
 restore_previous() {
   # Restore disk state even if launchd observation/recovery is unavailable.
   local i
-  for i in 0 1; do
+  for i in "${!POOL_FILES[@]}"; do
     if [[ -n "${FILE_BACKUP[i]}" ]]; then
       mv -f "${FILE_BACKUP[i]}" "$POOL_DIR/${POOL_FILES[i]}" || return 1
       FILE_BACKUP[i]=""
@@ -634,7 +680,7 @@ if unload_if_loaded; then
       exit 1
     fi
   done
-  for i in 0 1; do
+  for i in "${!POOL_FILES[@]}"; do
     mv -f "${FILE_TMP[i]}" "$POOL_DIR/${POOL_FILES[i]}" || exit 1
     FILE_TMP[i]=""
   done

@@ -5,11 +5,13 @@ Colima, docker, tailscale, openssl, launchd, lsof and curl are mocked; no VM,
 image, token or LaunchAgent is ever created for real. Filesystem operations run
 in a private temporary tree; plutil lint uses the real tool when available.
 """
+import ast
 import hashlib
 import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shlex
 import shutil
 import stat
@@ -65,6 +67,10 @@ if name == "uname":
     end(text=state.get("platform", "Darwin"))
 if name == "brew":
     end(98)
+if name == "pgrep":
+    starting = state.get("vm_starting", 0)  # how many more checks find the service's own colima start
+    state["vm_starting"] = max(0, starting - 1)
+    end(state.get("pgrep_status", 0 if starting else 1))
 if name == "openssl":
     assert args == ["rand", "-hex", "32"], args
     end(text=state.get("generated_token", "ab" * 32))
@@ -84,6 +90,10 @@ if name == "colima":
     vm = state.get("vm")
     if args == ["start", "--help"]:
         end(0, state.get("help", os.environ["POOL_COLIMA_HELP"]))
+    if not os.path.isdir(os.environ["COLIMA_HOME"]):
+        # Colima 0.10.3 ignores a COLIMA_HOME that does not exist and silently
+        # uses ~/.colima, where the operator's other VMs live.
+        end(97, "COLIMA_HOME is missing: this would act in ~/.colima")
     if args[0] == "status":
         end(0 if vm and vm["status"] == "Running" else 1)
     if args == ["list", "--json"]:
@@ -150,6 +160,12 @@ if name == "colima":
         state["vm"] = None
         end()
     end(98)
+if name == "limactl":
+    assert args == ["stop", "--force", "colima-ocean-browsers"], args
+    assert os.environ["LIMA_HOME"] == os.path.join(os.environ["COLIMA_HOME"], "_lima")
+    if state.get("vm"):
+        state["vm"]["status"] = "Stopped"
+    end()
 if name == "docker":
     if args[:3] == ["--context", "colima-ocean-browsers", "build"]:
         end(1 if state.get("build_failure") else 0)
@@ -234,6 +250,7 @@ class BrowserPoolInstaller(unittest.TestCase):
         (self.repo / "deploy").mkdir()
         (self.repo / "ops/browser-pool/pool_service.py").write_text("# fixture service v1\n")
         (self.repo / "ops/browser-pool/gateway.py").write_text("# fixture gateway v1\n")
+        (self.repo / "ops/browser-pool/desktop_actions.py").write_text("# fixture desktop v1\n")
         shutil.copyfile(EGRESS, self.repo / "ops/browser-pool/ocean-pool-egress")
         self.script = self.repo / "ops" / SOURCE.name
         self.script.write_text(SOURCE.read_text().replace(
@@ -251,11 +268,12 @@ class BrowserPoolInstaller(unittest.TestCase):
         mock.write_text(f"#!{sys.executable}\n" + MOCK)
         mock.chmod(0o755)
         for name in ("uname", "brew", "openssl", "tailscale", "colima", "docker",
-                     "launchctl", "lsof", "curl", "sleep", "plutil", "df", "du"):
+                     "launchctl", "lsof", "curl", "sleep", "plutil", "df", "du", "pgrep", "limactl"):
             (self.bin / name).symlink_to(mock)
         launch_docker = self.root / "homebrew/bin/docker"
         launch_docker.parent.mkdir(parents=True)
-        launch_docker.symlink_to(mock)
+        for tool in ("docker", "colima", "limactl"):
+            launch_docker.with_name(tool).symlink_to(mock)
         self.env = {k: v for k, v in os.environ.items() if k != "COLIMA_HOME"}
         self.env.update(PATH=f"{self.bin}:/usr/bin:/bin:/usr/sbin:/sbin",
                         POOL_FIXTURE_ROOT=str(self.root),
@@ -272,6 +290,7 @@ class BrowserPoolInstaller(unittest.TestCase):
         self.pool = self.home / ".local/share/ocean/browser-pool"
         self.service = self.pool / "pool_service.py"
         self.gateway = self.pool / "gateway.py"
+        self.desktop = self.pool / "desktop_actions.py"
         self.token_file = self.home / ".config/ocean-rs/browser-pool.env"
         # The installer's default COLIMA_HOME: one of its own, next to the pool files.
         self.colima = self.home / ".local/share/ocean/colima"
@@ -349,7 +368,12 @@ class BrowserPoolInstaller(unittest.TestCase):
             "--image", "ocean-browser:latest", "--seed-root", str(self.pool / "seeds"),
             "--gateway-host", TAILNET, "--gateway-port", "8768", "--min-free-gb", "5",
             "--egress-fix-command",
-            "colima ssh --profile ocean-browsers -- sudo /usr/local/sbin/ocean-pool-egress apply"])
+            "colima ssh --profile ocean-browsers -- sudo /usr/local/sbin/ocean-pool-egress apply",
+            "--runtime-start-command", shlex.join(["colima", *VM_START]),
+            "--runtime-stop-command", shlex.join(["env", f"LIMA_HOME={self.colima}/_lima", "limactl", "stop",
+                                                  "--force", "colima-ocean-browsers"])])
+        # After a reboot the service must start the VM exactly as the installer did (no host mounts).
+        self.assertEqual(self.calls("colima", "start"), [VM_START])
         # pool_service.py shlex-splits --docker; it must stay one argv string.
         docker = plist["ProgramArguments"][plist["ProgramArguments"].index("--docker") + 1]
         self.assertEqual(shlex.split(docker), ["docker", "--context", "colima-ocean-browsers"])
@@ -361,6 +385,7 @@ class BrowserPoolInstaller(unittest.TestCase):
             self.assertEqual(plist[key], str(self.home / "Library/Logs/ocean-browser-pool" / filename))
         self.assertEqual(self.service.read_text(), "# fixture service v1\n")
         self.assertEqual(self.gateway.read_text(), "# fixture gateway v1\n")
+        self.assertEqual(self.desktop.read_text(), "# fixture desktop v1\n")
         self.assertIn(f"session gateway listens on {TAILNET}:8768", result.stdout)
         for path in (self.plist, self.token_file, self.service, self.gateway):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600, path)
@@ -464,12 +489,13 @@ class BrowserPoolInstaller(unittest.TestCase):
         self.assertIn("needs", self.run_script(ok=False).stderr)
 
     def test_internal_colima_home_override_is_accepted(self):
-        colima_home = self.root / "colima-internal"
+        colima_home = self.root / "colima & internal"  # the stop command must survive sed, XML and shlex
         env = dict(self.env, COLIMA_HOME=str(colima_home))
         self.run_script(env=env)
         self.assertEqual(self.calls("colima", "start"), [VM_START])
         self.assertTrue((colima_home / "ocean-browsers/colima.yaml").exists())
         self.assertEqual(self.rendered()["EnvironmentVariables"]["COLIMA_HOME"], str(colima_home))
+        self.assertIn(f"LIMA_HOME={colima_home}/_lima", shlex.split(self.rendered()["ProgramArguments"][-1]))
         self.assertFalse(self.colima.exists())
         # --purge with an override deletes the VM but leaves the operator's directory.
         self.run_script("--uninstall", "--purge", env=env)
@@ -480,6 +506,29 @@ class BrowserPoolInstaller(unittest.TestCase):
         self.assertTrue((self.colima / "ocean-browsers/colima.yaml").exists())
         self.assertEqual(self.rendered()["EnvironmentVariables"]["COLIMA_HOME"], str(self.colima))
         self.assertIn(f"under {self.colima}", result.stdout)
+
+    def test_uninstall_without_a_colima_home_never_calls_colima(self):
+        self.assertFalse(self.colima.exists())
+        result = self.run_script("--uninstall", "--purge")
+        self.assertEqual(self.calls("colima"), [])
+        self.assertIn("If you installed with another COLIMA_HOME", result.stdout)
+
+    def test_install_and_uninstall_wait_for_a_vm_start_the_service_began(self):
+        for args in ((), ("--uninstall",)):
+            with self.subTest(args=args):
+                self.configure(vm_starting=3, calls=[])
+                self.assertIn("Waiting for the ocean-browsers VM", self.run_script(*args).stdout)
+                calls = [c for c in self.state()["calls"] if c[0] in ("pgrep", "colima") and "--help" not in c]
+                self.assertEqual([c[0] for c in calls[:5]], ["pgrep"] * 4 + ["colima"])
+        self.configure(pgrep_status=3, calls=[])
+        self.assertIn("still starting", self.run_script("--uninstall", ok=False).stderr)
+        self.assertEqual(self.calls("colima"), [])
+
+    def test_colima_and_limactl_are_required_on_the_launch_agent_path(self):
+        for tool in ("limactl", "colima"):
+            (self.root / "homebrew/bin" / tool).unlink()
+            self.assertIn(f"{tool} is required on the LaunchAgent PATH", self.run_script(ok=False).stderr)
+        self.assertEqual(self.calls("colima", "start"), [])
 
     def test_colima_home_with_other_profiles_is_refused(self):
         shared = self.root / "shared-colima"
@@ -577,6 +626,7 @@ class BrowserPoolInstaller(unittest.TestCase):
         self.assertFalse(self.plist.exists())
         self.assertFalse(self.service.exists())
         self.assertFalse(self.gateway.exists())
+        self.assertFalse(self.desktop.exists())
         self.assertFalse(self.state()["loaded"])
         self.assert_no_staging()
 
@@ -585,11 +635,13 @@ class BrowserPoolInstaller(unittest.TestCase):
         previous = self.plist.read_bytes()
         (self.repo / "ops/browser-pool/pool_service.py").write_text("# fixture service v2\n")
         (self.repo / "ops/browser-pool/gateway.py").write_text("# fixture gateway v2\n")
+        (self.repo / "ops/browser-pool/desktop_actions.py").write_text("# fixture desktop v2\n")
         self.configure(health_status=503)
         self.run_script("--port", "8799", ok=False)
         self.assertEqual(self.plist.read_bytes(), previous)
         self.assertEqual(self.service.read_text(), "# fixture service v1\n")
         self.assertEqual(self.gateway.read_text(), "# fixture gateway v1\n")
+        self.assertEqual(self.desktop.read_text(), "# fixture desktop v1\n")
         self.assertTrue(self.state()["loaded"])
         self.assertEqual(self.state()["active_port"], "8765")
         self.assert_no_staging()
@@ -606,6 +658,23 @@ class BrowserPoolInstaller(unittest.TestCase):
         self.assertEqual(self.plist.read_bytes(), previous)
         self.assertEqual(self.state()["active_gateway_port"], "9001")
         self.assert_no_staging()
+
+    def test_every_pool_module_the_service_imports_is_installed(self):
+        # The real sources: an import the installer does not copy works in the
+        # checkout and fails only on an installed pool.
+        installed = set(re.search(r"^POOL_FILES=\((.*)\)$", SOURCE.read_text(), re.M).group(1).split())
+        needed, queue = set(), ["pool_service.py"]
+        while queue:
+            name = queue.pop()
+            if name in needed:
+                continue
+            needed.add(name)
+            for node in ast.walk(ast.parse((EGRESS.parent / name).read_text())):
+                modules = ([alias.name for alias in node.names] if isinstance(node, ast.Import)
+                           else [node.module or ""] if isinstance(node, ast.ImportFrom) else [])
+                queue += [f"{module}.py" for module in modules if (EGRESS.parent / f"{module}.py").exists()]
+        self.assertIn("desktop_actions.py", needed)
+        self.assertEqual(installed, needed)
 
     def test_missing_gateway_source_is_refused_before_changes(self):
         (self.repo / "ops/browser-pool/gateway.py").unlink()
@@ -772,7 +841,9 @@ class BrowserPoolInstaller(unittest.TestCase):
         self.configure(guest_hostname="colima-ci2")
         result = self.run_script("--uninstall")
         self.assertIn("without guest commands", result.stderr)
-        self.assertEqual(self.calls("colima", "stop"), [["stop", "--force", "--profile", "ocean-browsers"]])
+        self.assertEqual(self.calls("limactl"), [["stop", "--force", "colima-ocean-browsers"]])
+        self.assertIn(["context", "rm", "--force", "colima-ocean-browsers"], self.calls("docker"))
+        self.assertEqual(self.calls("colima", "stop"), [])  # it runs systemctl in the guest, even with --force
 
     def test_uninstall_unloads_agent_and_stops_vm_but_keeps_token(self):
         self.run_script()

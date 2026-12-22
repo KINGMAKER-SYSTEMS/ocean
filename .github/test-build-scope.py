@@ -17,6 +17,11 @@ class BuildScopeTests(unittest.TestCase):
         self.assertEqual(scope.build_scope(['platform/ocean-os/crates/ocean-providers/src/lib.rs']), (True, False))
         self.assertEqual(scope.build_scope(['apps/ocean-surface/vscode-extension/package-lock.json']), (False, True))
 
+    def test_daemon_sources_surface_tests_read_select_only_the_linux_build(self):
+        # Build Ocean runs Surface's native tests, so these need no macOS build.
+        for path in ['src/event_adapter.rs', 'src/browser_stream.rs', 'tests/fixtures/room-wire/room_access.json']:
+            self.assertEqual(scope.build_scope([f'platform/ocean-os/crates/ocean-daemon/{path}']), (True, False), path)
+
     def test_workflow_and_shared_inputs_build_both(self):
         for path in ['.github/workflows/ci.yml', '.github/build-scope.py', '.cargo/config.toml', 'Cargo.lock', 'rust-toolchain.toml']:
             self.assertEqual(scope.build_scope([path]), (True, True), path)

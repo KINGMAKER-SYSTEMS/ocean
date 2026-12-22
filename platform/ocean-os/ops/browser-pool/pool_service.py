@@ -23,6 +23,7 @@ import os
 import re
 import secrets
 import shlex
+import shutil
 import signal
 import socket
 import string
@@ -35,7 +36,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 # Image and container contract. Every value the browser image and the daemon
 # rely on is pinned here; change the image and these together.
@@ -87,6 +88,16 @@ LIMA_HOST_GATEWAY = "192.168.5.2"  # Lima's host.lima.internal: the pool host's 
 ISOLATION_CHECK_SECONDS = 600
 PROBE_CONNECT_SECONDS = 2
 EGRESS_FIX_TIMEOUT_SECONDS = 60
+# A cold VM boot takes about a minute; the limit only stops a hung start from blocking the pool forever.
+RUNTIME_START_TIMEOUT_SECONDS = 600
+RUNTIME_FAILURES_BEFORE_START = 3  # sweeps in a row the runtime did not answer
+ANSWER_WAIT_SECONDS = 30  # how long Docker may take to answer once the VM is up
+FORCE_STOP_SECONDS = 3600
+# Touched at each forced stop. A file, because launchd restarts a service whose runtime stays down.
+FORCE_STOP_STAMP = Path(__file__).resolve().parent / ".last-force-stop"
+# The installer's lock: it sits next to the installed pool directory. An older one was left by a crash.
+INSTALL_LOCK = Path(__file__).resolve().parent.parent / ".browser-pool-install-lock"
+INSTALL_LOCK_STALE_SECONDS = 3600
 EGRESS_CHECK_TARGET = "example.com:443"  # a public name a working box must resolve and reach
 EGRESS_DNS_SECONDS = 8
 # argv: <egress host:port> <target>...; prints "OPEN <target>" per reachable target, then one
@@ -123,6 +134,7 @@ else:
         print("EGRESS connect_failed", type(exc).__name__, flush=True)
 """ % {"connect": PROBE_CONNECT_SECONDS, "egress": PROBE_CONNECT_SECONDS + 3, "dns": EGRESS_DNS_SECONDS}
 DEFAULT_READY_SECONDS = 90.0
+EXEC_HOST_GRACE_SECONDS = 5.0  # host-side kill of a `docker exec` this long after its in-box timeout
 
 # HTTP layer defaults.
 DEFAULT_HOST = "127.0.0.1"
@@ -191,6 +203,8 @@ class Lease:
     # a view-only link never carries the key to the unauthenticated CDP.
     cdp_cap: str = field(default="", repr=False)
     vnc_cap: str = field(default="", repr=False)
+    # Held while one desktop or phone action runs, so two actions never interleave on one box.
+    actions: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
 
 def volume_for(session_id):
@@ -309,6 +323,18 @@ def _host_ports(ports):
     return {int(container): int(host) for _, host, container in PORT_MAPPING.findall(ports)}
 
 
+def parse_probe_output(output, targets):
+    """``(leaks, egress_error)`` from PROBE_SCRIPT's output; no egress line counts as an egress failure."""
+    leaks, egress_error = [], "probe printed no egress result"
+    for line in output.splitlines():
+        word, _, rest = line.strip().partition(" ")
+        if word == "OPEN" and rest in targets:
+            leaks.append(rest)
+        elif word == "EGRESS":
+            egress_error = None if rest == "ok" else rest
+    return leaks, egress_error
+
+
 class DockerRuntime:
     """Runs the ``docker`` command line; the pool's only I/O boundary.
 
@@ -320,7 +346,8 @@ class DockerRuntime:
     """
 
     def __init__(self, command=("docker",), image=DEFAULT_IMAGE, job=DEFAULT_JOB, timeout=120.0,
-                 ready_seconds=DEFAULT_READY_SECONDS, egress_fix_command=None):
+                 ready_seconds=DEFAULT_READY_SECONDS, egress_fix_command=None, start_command=None,
+                 stop_command=None):
         self.command = tuple(command)
         self.image = image
         self.job = job
@@ -328,6 +355,10 @@ class DockerRuntime:
         self.ready_seconds = ready_seconds
         # argv run (not through docker) to (re)apply the VM egress firewall; None = cannot self-fix.
         self.egress_fix_command = tuple(egress_fix_command) if egress_fix_command else None
+        # argv that starts the VM Docker runs in, e.g. after a host reboot; None = cannot self-start.
+        self.start_command = tuple(start_command) if start_command else None
+        # argv that stops that VM by force when starting it did not bring Docker back.
+        self.stop_command = tuple(stop_command) if stop_command else None
         self._disk_cache = None  # (monotonic time, free GiB) of the last successful measurement
 
     def run(self, *args, check=True, input=None):
@@ -490,14 +521,7 @@ class DockerRuntime:
             ).stdout
         finally:
             self.run("network", "rm", network_for(probe_id), check=False)
-        leaks, egress_error = [], "probe printed no egress result"
-        for line in output.splitlines():
-            word, _, rest = line.strip().partition(" ")
-            if word == "OPEN" and rest in targets:
-                leaks.append(rest)
-            elif word == "EGRESS":
-                egress_error = None if rest == "ok" else rest
-        return leaks, egress_error
+        return parse_probe_output(output, targets)
 
     def ensure_egress_rules(self):
         """Run the configured egress-firewall command; True when it exited 0, False when none is set or it failed."""
@@ -508,6 +532,81 @@ class DockerRuntime:
         except (OSError, subprocess.TimeoutExpired):
             return False
         return result.returncode == 0
+
+    def answers(self):
+        """True when Docker lists this pool's containers."""
+        try:
+            self.list_containers()
+        except PoolError:
+            return False
+        return True
+
+    def start_engine(self):
+        """Start the VM Docker runs in; True once Docker answers, None when no start command is set.
+
+        A start command can exit 0 while Docker stays down (Colima does nothing
+        when the VM is already running). The VM is then forced to stop and
+        started once more, at most once per FORCE_STOP_SECONDS, because that
+        ends every box, and never when the docker program itself is missing. No
+        command is begun while the installer holds a fresh lock. No start is
+        begun while an earlier one is still running, nor without COLIMA_HOME:
+        Colima ignores a missing one and would create the VM beside the
+        operator's own.
+        """
+        if self.start_command is None:
+            return None
+        home = os.environ.get("COLIMA_HOME")
+        if home and not os.path.isdir(home):
+            _log("not starting the runtime: COLIMA_HOME does not exist; run the installer again")
+            return False
+        if _install_running():
+            _log("not starting the runtime: the installer is running")
+            return False
+        if _command_running(self.start_command):
+            _log("not starting the runtime: an earlier start is still running")
+            return False
+        self._run_engine_command(self.start_command)
+        if self._answers_soon():
+            return True
+        if self.stop_command is None or _fresh(FORCE_STOP_STAMP, FORCE_STOP_SECONDS):
+            return False
+        if shutil.which(self.command[0]) is None:
+            _log(f"not forcing the runtime to stop: {self.command[0]} is not installed")
+            return False
+        if _install_running():
+            return False
+        try:
+            FORCE_STOP_STAMP.touch()
+        except OSError as exc:
+            _log(f"not forcing the runtime to stop: cannot record it ({type(exc).__name__})")
+            return False
+        _log("the runtime still does not answer; forcing it to stop and starting it again")
+        self._run_engine_command(self.stop_command)
+        if _install_running():
+            return False  # the installer starts the VM itself
+        self._run_engine_command(self.start_command)
+        return self._answers_soon()
+
+    def _answers_soon(self):
+        """True once Docker answers, asking again for ANSWER_WAIT_SECONDS: it may still be coming up."""
+        deadline = time.monotonic() + ANSWER_WAIT_SECONDS
+        while not self.answers():
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(2)
+        return True
+
+    @staticmethod
+    def _run_engine_command(command):
+        """Run a VM start or stop command to its end, in its own session: the VM must outlive this service."""
+        try:
+            code = subprocess.run(command, stdin=subprocess.DEVNULL, start_new_session=True,
+                                  timeout=RUNTIME_START_TIMEOUT_SECONDS).returncode
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            _log(f"{command[0]} did not run to the end: {type(exc).__name__}")
+        else:
+            if code != 0:
+                _log(f"{command[0]} exited {code}")
 
     def _deliver_vnc_secrets(self, container_id, vnc_passwords):
         """Write the x11vnc password file into the container's tmpfs over stdin, atomically.
@@ -520,6 +619,53 @@ class DockerRuntime:
             "sh", "-c", 'umask 077 && cat > "$1.part" && mv "$1.part" "$1"', "sh", VNC_SECRETS_PATH,
             input=vnc_passfile(*vnc_passwords),
         )
+
+    def exec_args(self, container_id, argv, timeout_seconds):
+        """Exact ``docker`` arguments that run ``argv`` inside a box, bounded by coreutils ``timeout``."""
+        return ["exec", container_id, "timeout", "--kill-after=2", str(max(1, int(timeout_seconds))), *argv]
+
+    def exec_box(self, container_id, argv, timeout_seconds, max_output_bytes):
+        """Run ``argv`` inside a running box and return its stdout as bytes.
+
+        ``argv`` is passed to ``docker exec`` as a list: no shell parses it.
+        Bounded twice: ``timeout`` inside the box kills the command, and a
+        host-side timer kills ``docker exec`` a little later in case the
+        engine itself hangs. stdout is read up to the cap plus one byte;
+        anything larger is killed and refused, never buffered whole. stderr
+        is discarded, so no box text reaches an error message.
+        """
+        command = [*self.command, *self.exec_args(container_id, argv, timeout_seconds)]
+        try:
+            proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL)
+        except (OSError, ValueError) as exc:
+            raise RuntimeUnavailable("docker exec could not run") from exc
+        timed_out = threading.Event()
+
+        def expire():
+            timed_out.set()
+            proc.kill()
+
+        timer = threading.Timer(timeout_seconds + EXEC_HOST_GRACE_SECONDS, expire)
+        timer.start()
+        try:
+            data = proc.stdout.read(max_output_bytes + 1)
+            if len(data) > max_output_bytes:
+                proc.kill()
+                raise PoolError(502, "output_too_large", f"action output exceeded {max_output_bytes} bytes")
+            returncode = proc.wait()
+        finally:
+            timer.cancel()
+            proc.stdout.close()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        # coreutils timeout exits 124 (TERM) or 137 (KILL) when the in-box limit fires.
+        if timed_out.is_set() or returncode in (124, 137):
+            raise PoolError(504, "action_timeout", "the action timed out")
+        if returncode != 0:
+            raise PoolError(502, "action_failed", f"the action exited {returncode}")
+        return data
 
     def _get_json(self, url):
         """GET ``url`` without any environment proxy and decode the JSON body."""
@@ -723,6 +869,7 @@ class PoolService:
         self._isolation_targets = None  # None: no isolation check configured (unit tests, standalone use)
         self._isolation = None  # {"ok": bool, "detail": str} once configured
         self._isolation_checked = None  # monotonic time of the last probe
+        self._runtime_failures = 0  # sweeps in a row the runtime did not answer (sweeper thread only)
         self._draining = False
         self.gateway_port = None  # set by gateway.start_gateway; documents then route through it
 
@@ -834,8 +981,15 @@ class PoolService:
             if isinstance(exc, PoolError):
                 raise
             raise RuntimeUnavailable("browser launch failed") from exc
+        unproven = None
         with self._lock:
-            if self._leases.get(session_id) is reservation and not reservation.ended:
+            if self._isolation is not None and not self._isolation["ok"]:
+                # Isolation was lost during the launch: this box must not be handed out.
+                unproven = PoolError(503, self._isolation["code"], self._isolation["detail"])
+                if self._leases.get(session_id) is reservation:
+                    del self._leases[session_id]
+                reservation.ended = True
+            elif self._leases.get(session_id) is reservation and not reservation.ended:
                 reservation.container = container
                 reservation.vnc_password, reservation.view_password = vnc_passwords
                 reservation.cdp_cap, reservation.vnc_cap = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
@@ -844,11 +998,11 @@ class PoolService:
                 self._busy.discard(session_id)
                 return reservation
         try:
-            self._remove(container)  # released mid-launch: the session stays busy until this is gone
+            self._remove(container)  # not handed out: the session stays busy until this is gone
         finally:
             with self._lock:
                 self._busy.discard(session_id)
-        raise PoolError(503, "launch_aborted", "session was released during launch")
+        raise unproven or PoolError(503, "launch_aborted", "session was released during launch")
 
     def renew(self, session_id):
         """Extend the session's lease by the TTL from now; 404 once it has lapsed."""
@@ -951,6 +1105,68 @@ class PoolService:
             pass  # what failed is an orphan now: reconcile below retries it and raises if it stays
         return len(leases) + self.reconcile()
 
+    # Actions ----------------------------------------------------------------
+
+    def action_lease(self, session_id):
+        """The session's launched, unexpired lease, for running an action in its box.
+
+        Refuses exactly like ``acquire`` while the pool is draining or the
+        isolation check is failing: a box that may reach the pool host is not
+        driven any further.
+        """
+        require_session_id(session_id)
+        with self._lock:
+            self._require_serving_locked()
+            lease = self._leases.get(session_id)
+            if lease is None or lease.container is None or lease.expires_at <= self._clock():
+                raise PoolError(404, "not_found", "no live lease for session")
+            return lease
+
+    def _require_serving_locked(self):
+        if self._draining:
+            raise PoolError(503, "draining", "pool is draining")
+        if self._isolation is not None and not self._isolation["ok"]:
+            raise PoolError(503, self._isolation["code"], self._isolation["detail"])
+
+    def require_action_allowed(self, lease):
+        """Called holding ``lease.actions``, right before an action touches the box.
+
+        The wait for the box can be long (one action at a time), so the checks
+        ``action_lease`` made are made again: the lease may have ended, the
+        pool may be draining, or the isolation check may have failed meanwhile.
+        """
+        with self._lock:
+            self._require_serving_locked()
+        if lease.ended:
+            raise PoolError(404, "not_found", "the lease ended while the action waited")
+
+    def desktop_action(self, session_id, action, params=None):
+        """Run one allow-listed desktop action in the session's box (see ``desktop_actions``).
+
+        Returns None, a small JSON-ready value, or PNG bytes for a
+        screenshot. One action runs at a time per box.
+        """
+        _alias_module()
+        import desktop_actions
+
+        lease = self.action_lease(session_id)
+        container_id = lease.container.container_id
+
+        def execute(argv, timeout_seconds, max_output_bytes):
+            if lease.ended:
+                raise PoolError(404, "not_found", "the lease ended while the action ran")
+            try:
+                return self._runtime.exec_box(container_id, argv, timeout_seconds, max_output_bytes)
+            except PoolError:
+                raise
+            except Exception as exc:
+                raise RuntimeUnavailable("the action could not run") from exc
+
+        desktop_actions.build_plan(action, params)  # refuse a bad request before waiting for the box
+        with lease.actions:
+            self.require_action_allowed(lease)
+            return desktop_actions.perform(execute, action, params)
+
     # Isolation (B1) -----------------------------------------------------------
 
     def configure_isolation(self, targets):
@@ -1011,6 +1227,31 @@ class PoolService:
                 self._isolation_checked is None or not self._isolation["ok"]
                 or time.monotonic() - self._isolation_checked >= ISOLATION_CHECK_SECONDS)
         return self.check_isolation() if due else None
+
+    def recover_runtime(self):
+        """Start the runtime once it has failed to answer RUNTIME_FAILURES_BEFORE_START sweeps in a row.
+
+        True when it answers again. After any failure leases wait for a fresh
+        isolation proof: whoever brings the VM back, its firewall is rebuilt.
+        """
+        try:
+            self._runtime.list_containers()
+        except PoolError:
+            self._runtime_failures += 1
+        else:
+            self._runtime_failures = 0
+            return False
+        with self._lock:
+            if self._isolation_targets is not None:
+                self._isolation = {"ok": False, "code": "isolation_failed", "detail": "the runtime did not answer"}
+                self._isolation_checked = None
+            if self._draining or self._runtime_failures < RUNTIME_FAILURES_BEFORE_START:
+                return False
+        self._runtime_failures = 0
+        started = self._runtime.start_engine()
+        if started is not None:
+            _log("runtime was down: " + ("it answers again" if started else "it still does not answer, will try again"))
+        return bool(started)
 
     def health(self):
         """Capacity and runtime summary; never raises."""
@@ -1275,6 +1516,22 @@ class PoolHandler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(payload)
 
+    def send_png(self, payload):
+        """Write one PNG response."""
+        self.send_response(200)
+        self.send_header("Content-Type", "image/png")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def send_action_result(self, result):
+        """An action's answer: PNG bytes as ``image/png``, anything else as ``{"result": ...}``."""
+        if isinstance(result, (bytes, bytearray)):
+            self.send_png(bytes(result))
+        else:
+            self.send_json(200, {"result": result})
+
     def send_error_json(self, status, code, message, close=False, headers=()):
         self.send_json(status, {"error": code, "message": message}, close=close, headers=headers)
 
@@ -1326,25 +1583,41 @@ class PoolHandler(BaseHTTPRequestHandler):
         if not self._request_received() or body is None:
             return
         try:
-            parts = urlsplit(self.path).path.split("/")[1:]
+            url = urlsplit(self.path)
+            parts = url.path.split("/")[1:]
+            phones = self.server.phone_service
             if parts == ["health"]:
                 self.allow(method, "GET")
-                self.send_json(200, service.health())
+                self.send_json(200, {**service.health(), "phone": None if phones is None else phones.summary()})
             elif parts == ["sessions"]:
                 if method == "GET":
-                    self.send_json(200, service.list_sessions(self.server.advertise_host))
+                    sessions = [{"kind": "desktop", **item}
+                                for item in service.list_sessions(self.server.advertise_host)["sessions"]]
+                    if phones is not None:
+                        sessions += phones.list_sessions(self.server.advertise_host)["sessions"]
+                    self.send_json(200, {"sessions": sessions})
                 elif method == "POST":
-                    self.create_session(service, body)
+                    self.create_session(body)
                 else:
                     raise MethodNotAllowed("GET, POST")
             elif len(parts) == 2 and parts[0] == "sessions":
                 self.allow(method, "DELETE")
-                service.release(require_session_id(parts[1]))
+                self.service_for(self.query_kind(url)).release(require_session_id(parts[1]))
                 self.send_json(200, {"session_id": parts[1], "status": "released"})
             elif len(parts) == 3 and parts[0] == "sessions" and parts[2] == "renew":
                 self.allow(method, "POST")
-                lease = service.renew(require_session_id(parts[1]))
-                self.send_json(200, service.session_document(lease, self.server.advertise_host))
+                chosen = self.service_for(self.query_kind(url))
+                lease = chosen.renew(require_session_id(parts[1]))
+                self.send_json(200, chosen.session_document(lease, self.server.advertise_host))
+            elif len(parts) == 3 and parts[0] == "sessions" and parts[2] == "phone":
+                self.allow(method, "POST")
+                action, params = self.action_request(body)
+                self.send_action_result(
+                    self.service_for("phone").phone_action(require_session_id(parts[1]), action, params))
+            elif len(parts) == 3 and parts[0] == "sessions" and parts[2] == "desktop":
+                self.allow(method, "POST")
+                action, params = self.action_request(body)
+                self.send_action_result(service.desktop_action(require_session_id(parts[1]), action, params))
             else:
                 raise PoolError(404, "not_found", "no such endpoint")
         except PoolError as exc:
@@ -1363,13 +1636,42 @@ class PoolHandler(BaseHTTPRequestHandler):
         if method != allowed:
             raise MethodNotAllowed(allowed)
 
-    def create_session(self, service, body):
+    @staticmethod
+    def json_object(body):
         try:
             request = json.loads(body.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError) as exc:
+        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
             raise PoolError(400, "invalid_json", "body must be a JSON object") from exc
         if not isinstance(request, dict):
             raise PoolError(400, "invalid_json", "body must be a JSON object")
+        return request
+
+    def action_request(self, body):
+        """Split an action body ``{"action": name, ...parameters}`` into (name, parameters)."""
+        request = self.json_object(body)
+        return request.pop("action", None), request
+
+    def service_for(self, kind):
+        """The lease service for ``kind``: desktops (the default) or phones."""
+        if kind is None or kind == "desktop":
+            return self.server.service
+        if kind == "phone":
+            if self.server.phone_service is None:
+                raise PoolError(503, "phone_unavailable", "this pool has no phone runtime configured")
+            return self.server.phone_service
+        raise PoolError(400, "invalid_kind", 'kind must be "desktop" or "phone"')
+
+    @staticmethod
+    def query_kind(url):
+        """The ``kind`` query parameter (None when absent); more than one value is refused."""
+        kinds = parse_qs(url.query, keep_blank_values=True).get("kind", [])
+        if len(kinds) > 1:
+            raise PoolError(400, "invalid_kind", "kind may be given once")
+        return kinds[0] if kinds else None
+
+    def create_session(self, body):
+        request = self.json_object(body)
+        service = self.service_for(request.get("kind"))
         session_id = require_session_id(request.get("session_id"))
         headful = request.get("headful", False)
         if not isinstance(headful, bool):
@@ -1396,8 +1698,9 @@ class PoolHTTPServer(CappedConnections, ThreadingHTTPServer):
         sock.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
                      b"Content-Length: %d\r\nRetry-After: 1\r\nConnection: close\r\n\r\n%s" % (len(body), body))
 
-    def __init__(self, address, service, advertise_host=None, log_requests=True):
+    def __init__(self, address, service, advertise_host=None, log_requests=True, phone_service=None):
         self.service = service
+        self.phone_service = phone_service  # leases phones when configured (ops/phone-pool/phone_service.py)
         self.log_requests = log_requests
         host = address[0]
         if ":" in host:
@@ -1411,16 +1714,27 @@ def _log(message):
     print(f"ocean-browser-pool: {message}", file=sys.stderr, flush=True)
 
 
+def _alias_module():
+    """Make ``import pool_service`` name this module even when it runs as a script.
+
+    The sibling modules (gateway, desktop_actions, the phone pool) import it by
+    name; without this a script run would load a second copy with its own
+    ``PoolError`` class, and refusals raised there would not be caught here.
+    """
+    sys.modules.setdefault("pool_service", sys.modules[__name__])
+
+
 def _sweep(service, stop, interval):
     """Every ``interval`` seconds until ``stop`` is set: expire idle leases, then reconcile; never dies on a failure.
 
+    ``recover_runtime`` comes first: with the runtime down the rest can only fail.
     ``reconcile`` removes orphans and ends leases whose box exited or
     vanished, and retries anything an earlier removal left behind.
     ``check_isolation_if_due`` re-proves box isolation every
     ISOLATION_CHECK_SECONDS, and every pass while it is failing.
     """
     while not stop.wait(interval):
-        for step in ("expire_idle", "reconcile", "check_isolation_if_due"):
+        for step in ("recover_runtime", "expire_idle", "reconcile", "check_isolation_if_due"):
             try:
                 getattr(service, step)()
             except PoolError as exc:
@@ -1432,7 +1746,9 @@ def _sweep(service, stop, interval):
 def serve(server, sweep_seconds=60, gateway=None):
     """Serve until SIGINT or SIGTERM, then stop the sweeper and gateway and drain the pool; returns an exit code."""
     stop = threading.Event()
-    sweeper = threading.Thread(target=_sweep, args=(server.service, stop, sweep_seconds), daemon=True)
+    services = [server.service] + ([server.phone_service] if server.phone_service is not None else [])
+    sweepers = [threading.Thread(target=_sweep, args=(service, stop, sweep_seconds), daemon=True)
+                for service in services]
 
     def on_signal(signum, _frame):
         _log(f"signal {signum}: draining")
@@ -1441,25 +1757,62 @@ def serve(server, sweep_seconds=60, gateway=None):
     previous = {sig: signal.signal(sig, on_signal) for sig in (signal.SIGINT, signal.SIGTERM)}
     status = 0
     try:
-        sweeper.start()
+        for sweeper in sweepers:
+            sweeper.start()
         server.serve_forever()
     finally:
         stop.set()
         # Bounded: a sweep stuck on a hung runtime must not push the drain past launchd's exit timeout.
         # drain() is safe alongside a late sweep step (busy sessions and identity checks).
-        sweeper.join(SWEEP_JOIN_SECONDS)
+        join_by = time.monotonic() + SWEEP_JOIN_SECONDS
+        for sweeper in sweepers:
+            sweeper.join(max(0.0, join_by - time.monotonic()))
         if gateway is not None:
             gateway.shutdown()
             gateway.server_close()
-        try:
-            server.service.drain()
-        except PoolError as exc:
-            _log(f"drain failed: {exc.message}")
-            status = 1
+        for service in services:
+            try:
+                service.drain()
+            except PoolError as exc:
+                _log(f"drain failed: {exc.message}")
+                status = 1
         server.server_close()
         for sig, handler in previous.items():
             signal.signal(sig, handler)
     return status
+
+
+def _fresh(path, seconds):
+    """True when ``path`` exists and was modified less than ``seconds`` ago."""
+    try:
+        return 0 <= time.time() - path.stat().st_mtime < seconds
+    except OSError:
+        return False
+
+
+def _install_running():
+    """True while the installer holds its lock; a lock older than INSTALL_LOCK_STALE_SECONDS does not count."""
+    return _fresh(INSTALL_LOCK, INSTALL_LOCK_STALE_SECONDS)
+
+
+def _command_running(command):
+    """True when a process with exactly this command line runs (the service's own line only contains it)."""
+    pattern = "^([^ ]*/)?" + re.sub(r"([][.*^$()+?{}|\\])", r"\\\1", " ".join(command)) + "$"
+    try:
+        return subprocess.run(["pgrep", "-f", pattern], capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def reconcile_or_start(service, runtime):
+    """``service.reconcile()``, starting the runtime if it does not answer (the host may have just booted)."""
+    try:
+        return service.reconcile()
+    except PoolError:
+        if runtime.answers() or not runtime.start_engine():
+            raise
+    _log("runtime was down: it answers again")
+    return service.reconcile()
 
 
 def primary_ipv4():
@@ -1546,8 +1899,22 @@ def main(argv=None):
                         help="no session gateway: lease links point at the pool host's loopback ports")
     parser.add_argument("--egress-fix-command", default=env.get("OCEAN_BROWSER_POOL_EGRESS_FIX"),
                         help="command that (re)applies the VM egress firewall when the isolation probe finds a leak")
+    parser.add_argument("--runtime-start-command", default=env.get("OCEAN_BROWSER_POOL_RUNTIME_START"),
+                        help="command that starts the VM Docker runs in when the runtime does not answer")
+    parser.add_argument("--runtime-stop-command", default=env.get("OCEAN_BROWSER_POOL_RUNTIME_STOP"),
+                        help="command that stops that VM by force when starting it did not bring Docker back")
     parser.add_argument("--no-isolation-check", action="store_true",
                         help="lease without proving that boxes cannot reach the pool host (development only)")
+    parser.add_argument("--phone-docker", default=env.get("OCEAN_PHONE_POOL_DOCKER"),
+                        help="docker command prefix of the phone runtime, e.g. 'docker --context colima-ocean-phones'; "
+                             "without it the pool leases no phones (kind=phone answers 503 phone_unavailable)")
+    parser.add_argument("--phone-max-sessions", type=int, default=None, help="phones leased at once (default 4)")
+    parser.add_argument("--phone-min-free-gb", type=float, default=None,
+                        help="free-disk floor of the phone runtime in GB (default 10)")
+    parser.add_argument("--phone-apk-root", default=env.get("OCEAN_PHONE_POOL_APK_ROOT"),
+                        help="the only directory install_apk installs from (default: installs are refused)")
+    parser.add_argument("--phone-egress-fix-command", default=env.get("OCEAN_PHONE_POOL_EGRESS_FIX"),
+                        help="command that (re)applies the phone VM's egress firewall when its probe finds a leak")
     args = parser.parse_args(argv)
     try:
         token = require_token(args.token)
@@ -1560,11 +1927,24 @@ def main(argv=None):
         parser.error("--docker must name a command")
 
     runtime = DockerRuntime(docker, image=args.image, job=args.job_label,
-                            egress_fix_command=shlex.split(args.egress_fix_command or ""))
+                            egress_fix_command=shlex.split(args.egress_fix_command or ""),
+                            start_command=shlex.split(args.runtime_start_command or ""),
+                            stop_command=shlex.split(args.runtime_stop_command or ""))
     service = PoolService(runtime, token, args.seed_root, max_sessions=args.max_sessions,
                           ttl_seconds=args.ttl_seconds, min_free_gb=args.min_free_gb)
+    phones = None
+    phone_docker = shlex.split(args.phone_docker or "")
+    if phone_docker:
+        _alias_module()  # the phone modules import this module by name
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "phone-pool"))
+        import phone_service
+        limits = {name: value for name, value in (("max_sessions", args.phone_max_sessions),
+                                                  ("min_free_gb", args.phone_min_free_gb)) if value is not None}
+        phones = phone_service.build(phone_docker, token, apk_root=args.phone_apk_root,
+                                     egress_fix_command=shlex.split(args.phone_egress_fix_command or ""),
+                                     ttl_seconds=args.ttl_seconds, **limits)
     try:
-        server = PoolHTTPServer((args.host, args.port), service, args.advertise_host)
+        server = PoolHTTPServer((args.host, args.port), service, args.advertise_host, phone_service=phones)
     except PoolError as exc:
         parser.error(f"--advertise-host / OCEAN_BROWSER_POOL_ADVERTISE_HOST: {exc.message}")
     except OSError as exc:
@@ -1573,8 +1953,7 @@ def main(argv=None):
     gateway = None
     if not args.no_gateway:
         gateway_host = args.gateway_host or server.advertise_host
-        # gateway.py imports this module by name; when run as a script make that the same module.
-        sys.modules.setdefault("pool_service", sys.modules[__name__])
+        _alias_module()  # gateway.py imports this module by name
         from gateway import start_gateway
         try:
             gateway = start_gateway(service, require_advertise_host(gateway_host), args.gateway_port)
@@ -1585,8 +1964,11 @@ def main(argv=None):
             _log(f"cannot bind the gateway on {gateway_host}:{args.gateway_port}: {exc.strerror or exc}")
             server.server_close()
             return 1
+        if phones is not None:
+            gateway.phone_service = phones
+            phones.gateway_port = service.gateway_port
     try:
-        removed = service.reconcile()
+        removed = reconcile_or_start(service, runtime)
     except PoolError as exc:
         _log(f"runtime unreachable: {exc.message}")
         if gateway is not None:
@@ -1594,14 +1976,24 @@ def main(argv=None):
             gateway.server_close()
         server.server_close()
         return 1
+    if phones is not None:
+        # A phone runtime that is down must not stop desktops: phones refuse closed (503) and every
+        # sweep retries the reconcile until the runtime answers again.
+        try:
+            _log(f"phone runtime ready (removed {phones.reconcile()} orphaned phone sessions)")
+        except PoolError as exc:
+            _log(f"phone runtime unreachable, refusing phone leases until it answers: {exc.message}")
     host, port = server.server_address[:2]
     canaries = []
     try:
         if not args.no_isolation_check:
             targets, canaries = isolation_targets(server, gateway)
-            service.configure_isolation(targets)
-            result = service.check_isolation()
-            _log(f"isolation {'ok' if result['ok'] else 'FAILED, refusing leases'}: {result['detail']}")
+            for name, checked in (("isolation", service), ("phone isolation", phones)):
+                if checked is None:
+                    continue
+                checked.configure_isolation(targets)
+                result = checked.check_isolation()
+                _log(f"{name} {'ok' if result['ok'] else 'FAILED, refusing leases'}: {result['detail']}")
         via = f"; gateway on {_url_host(gateway.server_address[0])}:{gateway.server_address[1]}" if gateway else ""
         _log(f"listening on {_url_host(host)}:{port}{via} (removed {removed} orphaned containers)")
         return serve(server, gateway=gateway)

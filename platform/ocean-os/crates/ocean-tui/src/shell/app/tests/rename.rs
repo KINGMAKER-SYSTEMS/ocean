@@ -235,6 +235,7 @@ async fn stale_resume_discovery_reconciles_confirmed_rename_without_overwriting_
         include_all: false,
         title_epoch: 0,
         fell_back_global: false,
+        hidden: Default::default(),
         sessions: vec![session.clone()],
     });
     assert!(!app.resume_loading);
@@ -248,6 +249,7 @@ async fn stale_resume_discovery_reconciles_confirmed_rename_without_overwriting_
         include_all: false,
         title_epoch: 1,
         fell_back_global: false,
+        hidden: Default::default(),
         sessions: vec![external],
     });
     assert_eq!(app.resume_sessions[0].title, "External rename");

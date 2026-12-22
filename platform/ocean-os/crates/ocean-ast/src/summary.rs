@@ -722,6 +722,87 @@ mod tests {
         assert!(s.segments[0].text.starts_with("import a from"));
     }
 
+    /// Asserts every Kept segment is the verbatim source lines it claims.
+    fn assert_kept_verbatim(src: &str, summary: &Summary) {
+        let lines: Vec<&str> = src.lines().collect();
+        for seg in summary
+            .segments
+            .iter()
+            .filter(|seg| seg.kind == SegmentKind::Kept)
+        {
+            assert_eq!(
+                seg.text,
+                lines[seg.start_line - 1..seg.end_line].join("\n"),
+                "kept segment {}..={} not verbatim",
+                seg.start_line,
+                seg.end_line
+            );
+        }
+    }
+
+    #[test]
+    fn single_use_line_is_never_folded_as_imports() {
+        let src = "use std::fs;\n\nfn main() {}\n";
+        let s = summarize_code(src, Lang::Rust, &fold_opts());
+        assert!(
+            s.segments
+                .iter()
+                .filter(|seg| seg.kind == SegmentKind::Elided)
+                .all(|seg| !seg.text.contains("(imports)")),
+            "single use line must not be folded: {:?}",
+            s.segments
+        );
+        assert!(s.segments[0].text.starts_with("use std::fs;"));
+        assert_kept_verbatim(src, &s);
+    }
+
+    #[test]
+    fn short_import_run_below_min_body_lines_stays_kept() {
+        // Two `use` lines span 2 lines, below `min_body_lines: 4`.
+        let src = "use std::fs;\nuse std::io;\n\nfn main() {}\n";
+        let s = summarize_code(src, Lang::Rust, &fold_opts());
+        for line in 1..=2 {
+            let seg = s
+                .segments
+                .iter()
+                .find(|seg| seg.start_line <= line && line <= seg.end_line)
+                .expect("every line is covered by a segment");
+            assert_eq!(seg.kind, SegmentKind::Kept, "import line {line} folded");
+        }
+        assert!(s.segments.iter().all(|seg| seg.kind == SegmentKind::Kept));
+        assert_kept_verbatim(src, &s);
+    }
+
+    #[test]
+    fn import_run_at_min_body_lines_folds_with_imports_label() {
+        // Four `use` lines span 4 lines, meeting the default `min_body_lines: 4`.
+        // Lines 2..=3 are elided; line 1 and line 4 onward stay byte-identical.
+        let src = "use a::a;\nuse b::b;\nuse c::c;\nuse d::d;\n\nfn main() {}\n";
+        let opts = SummaryOptions {
+            unfold_until_lines: 0,
+            ..SummaryOptions::default()
+        };
+        let s = summarize_code(src, Lang::Rust, &opts);
+        let elided: Vec<&SummarySegment> = s
+            .segments
+            .iter()
+            .filter(|seg| seg.kind == SegmentKind::Elided)
+            .collect();
+        assert_eq!(elided.len(), 1, "segments: {:?}", s.segments);
+        assert_eq!(elided[0].start_line, 2);
+        assert_eq!(elided[0].end_line, 3);
+        assert_eq!(elided[0].text, "… 2 lines elided (imports) …");
+        assert_eq!(s.segments[0].kind, SegmentKind::Kept);
+        assert_eq!(s.segments[0].text, "use a::a;");
+        let after = s
+            .segments
+            .iter()
+            .find(|seg| seg.kind == SegmentKind::Kept && seg.start_line == 4)
+            .expect("kept segment after the elided imports");
+        assert!(after.text.starts_with("use d::d;"));
+        assert_kept_verbatim(src, &s);
+    }
+
     // ---- thresholds & fallbacks ----------------------------------------
 
     #[test]

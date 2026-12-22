@@ -481,6 +481,53 @@ mod tests {
     }
 
     #[test]
+    fn adopt_activity_from_default_reports_working() {
+        let mut reporter = Reporter::default();
+
+        reporter.adopt_activity();
+        assert_eq!(reporter.state, Some(State::Working));
+        assert!(reporter.turn_active);
+    }
+
+    #[test]
+    fn adopt_activity_clears_pending_permission_and_reports_working() {
+        let sid = session(3);
+        let mut reporter = Reporter::default();
+
+        reporter.observe(&started(sid), Some(sid));
+        reporter.observe(
+            &permission(
+                sid,
+                OceanEvent::PermissionRequest {
+                    tool: "bash".into(),
+                    reason: "mutating".into(),
+                    args: serde_json::json!({}),
+                },
+            ),
+            Some(sid),
+        );
+        assert_eq!(reporter.state, Some(State::Blocked));
+        assert_eq!(reporter.pending_permissions.len(), 1);
+
+        reporter.adopt_activity();
+        assert!(reporter.pending_permissions.is_empty());
+        assert_eq!(reporter.state, Some(State::Working));
+        assert!(reporter.turn_active);
+    }
+
+    #[test]
+    fn adopt_activity_then_resolve_returns_to_idle() {
+        let mut reporter = Reporter::default();
+
+        reporter.adopt_activity();
+        assert_eq!(reporter.state, Some(State::Working));
+
+        reporter.resolve_activity();
+        assert_eq!(reporter.state, Some(State::Idle));
+        assert!(!reporter.turn_active);
+    }
+
+    #[test]
     fn global_permission_snapshot_and_replay_track_one_blocker() {
         let sid = session(1);
         let mut reporter = Reporter::default();
