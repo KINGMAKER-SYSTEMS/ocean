@@ -11,7 +11,7 @@
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use crate::types::{AgentTool, AgentToolResult, ToolSideEffect};
@@ -20,6 +20,59 @@ use crate::types::{AgentTool, AgentToolResult, ToolSideEffect};
 /// daemon's HTTP route without plumbing through `AgentRuntime`.
 pub static COMPONENT_WAIT_REGISTRY: std::sync::LazyLock<ComponentWaitRegistry> =
     std::sync::LazyLock::new(ComponentWaitRegistry::new);
+
+/// Checks the props of a `choice` component. Only `choice` validates props;
+/// other kinds are forwarded as-is.
+fn validate_choice_props(props: &Value) -> Result<(), String> {
+    let question = props
+        .get("question")
+        .and_then(Value::as_str)
+        .ok_or("choice: 'question' must be a string")?;
+    if question.trim().is_empty() {
+        return Err("choice: 'question' must not be empty".to_string());
+    }
+
+    let options = props
+        .get("options")
+        .and_then(Value::as_array)
+        .ok_or("choice: 'options' must be an array")?;
+    if options.is_empty() {
+        return Err("choice: 'options' needs at least one entry".to_string());
+    }
+
+    let mut seen_ids = HashSet::new();
+    for (index, option) in options.iter().enumerate() {
+        let id = option
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| format!("choice: options[{index}].id must be a non-empty string"))?;
+        if !seen_ids.insert(id) {
+            return Err(format!("choice: duplicate option id '{id}'"));
+        }
+        let label_ok = option
+            .get("label")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if !label_ok {
+            return Err(format!(
+                "choice: options[{index}].label must be a non-empty string"
+            ));
+        }
+        if option.get("description").is_some_and(|d| !d.is_string()) {
+            return Err(format!(
+                "choice: options[{index}].description must be a string"
+            ));
+        }
+    }
+
+    for flag in ["multi", "allow_other"] {
+        if props.get(flag).is_some_and(|v| !v.is_boolean()) {
+            return Err(format!("choice: '{flag}' must be a boolean"));
+        }
+    }
+    Ok(())
+}
 
 /// A set of known component kinds the agent can render. Used to validate
 /// the `kind` parameter before emitting the render event. Unknown kinds are
@@ -44,6 +97,7 @@ const VALID_KINDS: &[&str] = &[
     "map",
     "video",
     "deck",
+    "choice",
 ];
 
 // ---------------------------------------------------------------------------
@@ -119,6 +173,12 @@ impl AgentTool for ComponentRenderTool {
          card_expanded { card_id }, and deck_drained { judged: [{card_id, direction}] } when every \
          card is judged — component_wait for deck_drained to collect the batch verdict.\n\
          \
+         • choice — { question, options: [{id, label, description?}], multi?, allow_other? }. \
+         Use this instead of listing numbered options in prose, and pair it with component_wait \
+         so the turn waits for the user's pick. `question` is required and non-empty; `options` \
+         is required with at least one entry, each with a unique non-empty `id` and non-empty \
+         `label`. `multi` allows several picks; `allow_other` lets the user type their own answer.\n\
+         \
          Set replace:true to overwrite an existing component with the same id. \
          Full reference: docs/AGENT_RENDER_PROTOCOL.md."
     }
@@ -136,7 +196,7 @@ impl AgentTool for ComponentRenderTool {
                     "enum": [
                         "kanban", "form", "table", "progress", "markdown", "dashboard",
                         "chart", "interactive_plot", "timeline", "stat", "file_tree", "diff", "code",
-                        "callout", "gallery", "confirm", "map", "video", "deck"
+                        "callout", "gallery", "confirm", "map", "video", "deck", "choice"
                     ],
                     "description": "Component type. Defines the shape of `props`."
                 },
@@ -154,7 +214,8 @@ impl AgentTool for ComponentRenderTool {
                         diff: {filename?, lines:[{kind,text}]} or {filename?, unified:str}. \
                         code: {language?, filename?, code}. callout: {variant,title?,body?}. \
                         gallery: {images:[{src,caption?}]}. confirm: {title,body?,confirm_label?,cancel_label?,variant?}. \
-                        deck: {title?, actions:{left:{label,variant?},right:{label,variant?}}, cards:[{id,title,badge?,summary?,detail_md?,suggested?}]}."
+                        deck: {title?, actions:{left:{label,variant?},right:{label,variant?}}, cards:[{id,title,badge?,summary?,detail_md?,suggested?}]}. \
+                        choice: {question, options:[{id,label,description?}], multi?:bool, allow_other?:bool}; ids unique, question/labels non-empty."
                 },
                 "replace": {
                     "type": "boolean",
@@ -196,6 +257,10 @@ impl AgentTool for ComponentRenderTool {
         if !VALID_KINDS.contains(&kind.as_str()) {
             warnings =
                 format!(" (warning: unknown component kind '{kind}', clients may ignore it)");
+        }
+
+        if kind == "choice" {
+            validate_choice_props(&props)?;
         }
 
         let summary = format!("rendered component '{component_id}' of kind '{kind}'{warnings}",);
@@ -493,10 +558,15 @@ mod tests {
     async fn all_known_kinds_render_successfully() {
         for kind in VALID_KINDS {
             let tool = ComponentRenderTool;
+            let props = if *kind == "choice" {
+                valid_choice_props()
+            } else {
+                json!({})
+            };
             let args = json!({
                 "id": format!("comp-{kind}"),
                 "kind": kind,
-                "props": {}
+                "props": props
             });
             let res = tool
                 .execute("call-1", args)
@@ -643,6 +713,99 @@ mod tests {
             }
             other => panic!("expected Render, got {other:?}"),
         }
+    }
+
+    /// Props that `validate_choice_props` accepts.
+    fn valid_choice_props() -> Value {
+        json!({
+            "question": "Which mix?",
+            "options": [
+                {"id": "dry", "label": "Dry", "description": "Less reverb"},
+                {"id": "wet", "label": "Wet"}
+            ]
+        })
+    }
+
+    async fn render_choice(props: Value) -> Result<AgentToolResult, String> {
+        let args = json!({ "id": "choice-1", "kind": "choice", "props": props });
+        ComponentRenderTool.execute("call-1", args).await
+    }
+
+    /// Valid choice props produce a Render side effect with kind `choice`.
+    #[tokio::test]
+    async fn choice_valid_props_render() {
+        let res = render_choice(valid_choice_props())
+            .await
+            .expect("valid choice must render");
+        assert_eq!(res.side_effects.len(), 1);
+        match &res.side_effects[0] {
+            ToolSideEffect::Render { id, kind, .. } => {
+                assert_eq!(id, "choice-1");
+                assert_eq!(kind, "choice");
+            }
+            other => panic!("expected Render, got {other:?}"),
+        }
+    }
+
+    /// Missing `question` is rejected with a message naming it.
+    #[tokio::test]
+    async fn choice_missing_question_is_rejected() {
+        let props = json!({ "options": [{"id": "a", "label": "A"}] });
+        let err = render_choice(props)
+            .await
+            .expect_err("missing question must be rejected");
+        assert!(err.contains("question"), "unexpected error: {err}");
+    }
+
+    /// An empty `options` array is rejected.
+    #[tokio::test]
+    async fn choice_empty_options_is_rejected() {
+        let props = json!({ "question": "Pick one", "options": [] });
+        let err = render_choice(props)
+            .await
+            .expect_err("empty options must be rejected");
+        assert!(err.contains("options"), "unexpected error: {err}");
+    }
+
+    /// Two options sharing an id are rejected.
+    #[tokio::test]
+    async fn choice_duplicate_option_ids_are_rejected() {
+        let props = json!({
+            "question": "Pick one",
+            "options": [{"id": "a", "label": "A"}, {"id": "a", "label": "Again"}]
+        });
+        let err = render_choice(props)
+            .await
+            .expect_err("duplicate ids must be rejected");
+        assert!(err.contains("duplicate"), "unexpected error: {err}");
+    }
+
+    /// A non-bool `multi` is rejected.
+    #[tokio::test]
+    async fn choice_non_bool_multi_is_rejected() {
+        let props = json!({
+            "question": "Pick some",
+            "options": [{"id": "a", "label": "A"}],
+            "multi": "yes"
+        });
+        let err = render_choice(props)
+            .await
+            .expect_err("non-bool multi must be rejected");
+        assert!(err.contains("multi"), "unexpected error: {err}");
+    }
+
+    /// A non-bool `allow_other` is rejected.
+    #[tokio::test]
+    async fn choice_non_bool_allow_other_is_rejected() {
+        let props = json!({
+            "question": "Pick one",
+            "options": [{"id": "a", "label": "A"}],
+            "allow_other": 1
+        });
+        let err = render_choice(props)
+            .await
+            .expect_err("non-bool allow_other must be rejected");
+        assert!(err.contains("allow_other"), "unexpected error: {err}");
     }
 
     /// The details field in the tool result carries `component_id` and `kind`.
