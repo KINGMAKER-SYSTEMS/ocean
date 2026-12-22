@@ -11392,6 +11392,8 @@ env = { FIXTURE = "1" }
         assert!(!dispatch_data_only_agent("").await.tools_disabled);
     }
 
+    include!("persistent_rooms_unknown_tool_tests.rs");
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn explicit_empty_tools_agent_is_dispatched_without_tools() {
         assert!(

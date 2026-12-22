@@ -2607,6 +2607,7 @@ pub(super) fn apply_admission_to_control(
         None => control,
     };
     control = control
+        .with_agent_name(&admission.package.package_id)
         .with_agent_fallback(admission.package.fallback.clone())
         .with_agent_model(
             admission
@@ -2769,7 +2770,8 @@ mod tests {
 
     #[test]
     fn api_error_constructors_map_status_and_code() {
-        let table: [(fn(&'static str) -> ApiError, StatusCode); 6] = [
+        type ErrorConstructor = fn(&'static str) -> ApiError;
+        let table: [(ErrorConstructor, StatusCode); 6] = [
             (ApiError::bad_request, StatusCode::BAD_REQUEST),
             (ApiError::forbidden, StatusCode::FORBIDDEN),
             (ApiError::not_found, StatusCode::NOT_FOUND),
