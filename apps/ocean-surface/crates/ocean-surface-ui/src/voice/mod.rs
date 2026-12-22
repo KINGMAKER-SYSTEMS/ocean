@@ -318,12 +318,18 @@ pub fn VoiceOrb(
     let rt_stage_for_label = rt_stage.clone();
     let rt_stage_for_class = rt_stage.clone();
     let rt_stage_for_title = rt_stage.clone();
+    // The live chat's provider (codex-plan or openai-api), shown in the
+    // existing voice status line only.
+    let rt_provider_for_label = realtime::live_provider();
     let hf_status_for_label = hf_status.clone();
     let hf_status_for_class = hf_status;
 
     let rt_label = move || match rt_stage_for_label.get() {
         realtime::RealtimeStage::Connecting => Some("connecting voice chat…".to_string()),
-        realtime::RealtimeStage::Live => Some("voice chat live — speak naturally".to_string()),
+        realtime::RealtimeStage::Live => match rt_provider_for_label.get() {
+            Some(provider) => Some(format!("voice chat live via {provider} — speak naturally")),
+            None => Some("voice chat live — speak naturally".to_string()),
+        },
         realtime::RealtimeStage::Off => None,
     };
     let label = move || {

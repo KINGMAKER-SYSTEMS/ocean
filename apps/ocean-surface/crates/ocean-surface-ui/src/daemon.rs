@@ -6318,6 +6318,35 @@ impl Daemon {
         self.post_realtime_secret(&body).await
     }
 
+    /// Hand the browser's SDP offer to the daemon's provider-ordered realtime
+    /// session route (`POST /v1/voice/realtime/session`). The daemon either
+    /// starts a codex-plan realtime thread and returns its answer SDP, or falls
+    /// back to minting an OpenAI API client secret; the response names whichever
+    /// provider is live. Planner stays on the secret-only flow: codex-plan
+    /// cannot serve the planner purpose yet.
+    pub async fn realtime_session(
+        &self,
+        session_id: Option<String>,
+        offer_sdp: &str,
+    ) -> Result<RealtimeSessionAnswer, String> {
+        let url = self.url.get_untracked();
+        let post_url = format!("{}/v1/voice/realtime/session", url.trim_end_matches('/'));
+        let resp = Request::post(&post_url)
+            .header("content-type", "application/json")
+            .json(&json!({ "session_id": session_id, "offer_sdp": offer_sdp }))
+            .map_err(|e| format!("session offer encode failed: {e}"))?
+            .send()
+            .await
+            .map_err(|e| format!("session offer failed: {e}"))?;
+        if !resp.ok() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!("session offer rejected: {}", concise_error(&text)));
+        }
+        resp.json::<RealtimeSessionAnswer>()
+            .await
+            .map_err(|e| format!("session answer decode failed: {e}"))
+    }
+
     async fn post_realtime_secret(&self, body: &impl Serialize) -> Result<RealtimeSecret, String> {
         let url = self.url.get_untracked();
         let post_url = format!(
@@ -6619,6 +6648,149 @@ pub struct RealtimeSecret {
     /// project-less, and older-daemon responses.
     #[serde(default)]
     pub workspace_root: Option<String>,
+}
+
+/// The daemon's `POST /v1/voice/realtime/session` answer, branched on the
+/// provider it names. `codex-plan` returns the answer SDP for the peer
+/// connection and relays assistant speech into the chat session itself; the
+/// daemon's `openai-api` fallback returns the client-secret shape above (the
+/// browser then completes the direct SDP round-trip with OpenAI).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum RealtimeSessionAnswer {
+    CodexPlan {
+        provider: String,
+        answer_sdp: String,
+    },
+    /// The openai-api fallback: the daemon already minted the secret in step 1,
+    /// so the payload itself is not consumed here.
+    OpenAiApi(#[allow(dead_code)] RealtimeSecret),
+}
+
+impl RealtimeSessionAnswer {
+    /// Split the decoded answer into (live provider, optional answer SDP).
+    /// Untagged decoding is by shape: an `answer_sdp` means the daemon answered
+    /// the offer itself, anything else is the openai-api client-secret fallback.
+    /// The named `provider` wins over the shape when it says `openai-api`.
+    pub fn split(self) -> (&'static str, Option<String>) {
+        match self {
+            Self::CodexPlan {
+                provider,
+                answer_sdp,
+            } => {
+                if provider == "openai-api" {
+                    ("openai-api", None)
+                } else {
+                    ("codex-plan", Some(answer_sdp))
+                }
+            }
+            Self::OpenAiApi(_) => ("openai-api", None),
+        }
+    }
+}
+
+/// The daemon relays codex-plan assistant speech into the chat session as a
+/// user-role `[voice handoff]` note. While a codex-plan voice chat is live the
+/// surface projects those notes as the assistant speech they are: each one
+/// upserts a single local assistant turn, exactly as the data-channel transcript
+/// events do, and leaves every other snapshot turn alone. A later reload
+/// remains authoritative (the note stays a handoff the next text turn can act on).
+fn apply_voice_relay_notes(
+    daemon: &Daemon,
+    session_id: &str,
+    transcript: &[SessionTranscriptEntry],
+) -> usize {
+    if daemon.session_id.get_untracked().as_deref() != Some(session_id) {
+        return 0;
+    }
+    let notes: Vec<String> = transcript
+        .iter()
+        .filter(|entry| entry.role == "user")
+        .filter_map(|entry| voice_relay_note_text(&entry.text))
+        .collect();
+    if notes.is_empty() {
+        return 0;
+    }
+    daemon.turns.update(|turns| {
+        for note in &notes {
+            let reply_id = voice_relay_reply_id(note);
+            if turns
+                .iter()
+                .any(|turn| turn.turn_id.as_deref() == Some(reply_id.as_str()))
+            {
+                continue;
+            }
+            crate::voice::realtime::apply_realtime_reply_text(turns, &reply_id, note, true);
+        }
+    });
+    daemon.turns.with_untracked(|turns| {
+        turns
+            .iter()
+            .filter(|turn| {
+                turn.turn_id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with(VOICE_RELAY_TURN_PREFIX))
+            })
+            .count()
+    })
+}
+
+/// Reply-id prefix for a relayed codex-plan voice note (the turn id is then
+/// `voice-realtime:codex-relay-<hash>`).
+const VOICE_RELAY_ID_PREFIX: &str = "codex-relay-";
+const VOICE_RELAY_TURN_PREFIX: &str = "voice-realtime:codex-relay-";
+
+/// Strip the daemon's `[voice handoff]` marker. Only that exact prefix marks a
+/// relayed voice note; any other user text is left alone. Pure, so it is
+/// unit-tested off the browser.
+pub(crate) fn voice_relay_note_text(text: &str) -> Option<String> {
+    let rest = text.trim().strip_prefix("[voice handoff]")?.trim();
+    (!rest.is_empty()).then(|| rest.to_string())
+}
+
+/// Stable identity for one relayed voice note, so repeated or replayed relays
+/// of the same reply upsert one bubble instead of duplicating it. The realtime
+/// projection adds its own `voice-realtime:` turn prefix; the relay marker
+/// keeps these turns tellable from data-channel replies.
+pub(crate) fn voice_relay_reply_id(note: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    note.hash(&mut hasher);
+    format!("{VOICE_RELAY_ID_PREFIX}{:x}", hasher.finish())
+}
+
+/// Re-read the focused session's transcript and fold any relayed codex-plan
+/// voice notes into the live projection. Returns how many relayed assistant
+/// turns the projection now holds. Transcript-only: the live turn, permissions
+/// and streaming state are not touched, so a text turn running beside the voice
+/// chat is never disturbed.
+pub(crate) async fn refresh_voice_relay_notes(daemon: &Daemon, session_id: &str) -> Option<usize> {
+    if daemon.session_id.get_untracked().as_deref() != Some(session_id) {
+        return None;
+    }
+    let get_url = format!(
+        "{}/v1/sessions/{}",
+        daemon.url.get_untracked().trim_end_matches('/'),
+        encode_path_segment(session_id)
+    );
+    let resp = Request::get(&get_url)
+        .send()
+        .await
+        .ok()
+        .filter(|resp| resp.ok())?;
+    let response = resp.json::<SessionDetailResponse>().await.ok()?;
+    if !response.ok {
+        return None;
+    }
+    let detail = response.session?;
+    if detail.id != session_id {
+        return None;
+    }
+    Some(apply_voice_relay_notes(
+        daemon,
+        session_id,
+        &detail.transcript,
+    ))
 }
 
 /// Whether a `TurnFinished` frame may clear the session's live turn state
@@ -14680,6 +14852,102 @@ mod tests {
             after, before,
             "ToolCallStarted suppressed during sync_pending"
         );
+    }
+
+    fn relay_note_tests_daemon(session_id: &str) -> Daemon {
+        daemon_with_session(session_id)
+    }
+
+    fn relay_note(role: &str, text: &str) -> SessionTranscriptEntry {
+        SessionTranscriptEntry {
+            role: role.to_string(),
+            text: text.to_string(),
+            tool_call_id: None,
+            tool_name: None,
+            is_error: None,
+        }
+    }
+
+    #[test]
+    fn voice_relay_note_text_strips_only_the_exact_handoff_marker() {
+        assert_eq!(
+            voice_relay_note_text("[voice handoff] Hello Ocean").as_deref(),
+            Some("Hello Ocean")
+        );
+        assert_eq!(
+            voice_relay_note_text("  [voice handoff]\n  spaced reply  ").as_deref(),
+            Some("spaced reply")
+        );
+        // Empty and unrelated user text is not a relay note.
+        assert_eq!(voice_relay_note_text("[voice handoff]   "), None);
+        assert_eq!(voice_relay_note_text("remember the lanterns"), None);
+        // The planner marker is a different note kind.
+        assert_eq!(
+            voice_relay_note_text("[voice planner handoff]\n\n# brief"),
+            None
+        );
+    }
+
+    #[test]
+    fn relayed_codex_plan_notes_fold_into_one_assistant_turn_each() {
+        let daemon = relay_note_tests_daemon("s-relay");
+        let transcript = vec![
+            relay_note("user", "what is the status?"),
+            relay_note("user", "[voice handoff] All systems are green."),
+            relay_note("user", "[voice handoff] Second reply."),
+        ];
+
+        assert_eq!(apply_voice_relay_notes(&daemon, "s-relay", &transcript), 2);
+        let turns = daemon.turns.get_untracked();
+        assert_eq!(turns.len(), 2);
+        for (turn, expected) in turns
+            .iter()
+            .zip(["All systems are green.", "Second reply."])
+        {
+            assert_eq!(turn.role, Role::Assistant);
+            assert!(
+                turn.turn_id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("voice-realtime:codex-relay-")),
+                "relayed reply must key off the relay prefix"
+            );
+            let Block::Text(text) = &turn.blocks[0] else {
+                panic!("relayed reply must render as text");
+            };
+            assert_eq!(text, expected);
+        }
+
+        // A replay of the same notes upserts nothing new: no duplicate bubbles.
+        assert_eq!(apply_voice_relay_notes(&daemon, "s-relay", &transcript), 2);
+        assert_eq!(daemon.turns.get_untracked().len(), 2);
+
+        // A note for another session never touches this projection.
+        let other = relay_note_tests_daemon("s-other");
+        apply_voice_relay_notes(&other, "s-relay", &transcript);
+        assert!(other.turns.get_untracked().is_empty());
+    }
+
+    #[test]
+    fn realtime_session_answer_splits_on_the_named_provider() {
+        let codex: RealtimeSessionAnswer =
+            serde_json::from_str(r#"{"provider":"codex-plan","answer_sdp":"v=0 answer"}"#)
+                .expect("codex-plan answer decodes");
+        assert_eq!(
+            codex.split(),
+            ("codex-plan", Some("v=0 answer".to_string()))
+        );
+
+        let api: RealtimeSessionAnswer = serde_json::from_str(
+            r#"{"provider":"openai-api","client_secret":"ephemeral","model":"gpt-realtime"}"#,
+        )
+        .expect("openai-api fallback decodes");
+        assert_eq!(api.split(), ("openai-api", None));
+
+        // An older daemon's secret response (no provider) is the API fallback.
+        let legacy: RealtimeSessionAnswer =
+            serde_json::from_str(r#"{"client_secret":"ephemeral","model":"gpt-realtime"}"#)
+                .expect("legacy secret decodes");
+        assert_eq!(legacy.split(), ("openai-api", None));
     }
 
     #[test]
