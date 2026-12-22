@@ -1523,6 +1523,7 @@ time on a seeded virtual-second `Schedule` (`OCEAN_SOAK_SECS`, default 120;
 report), and classifies each result through `/v1/agent/events` `Last-Event-ID`
 replay as `Resumed`, `Escalated`, or `SilentStall`. The soak fails on any
 `SilentStall`. Run it with `cargo test -p ocean-daemon --test soak_faults`.
+The `#[ignore]`d `long_soak` test reuses the same schedule and all four faults for 8h or more; see `docs/RELIABILITY_SOAK.md`.
 
 Issue #2219 adds the real `Restart` and `NetworkLoss` faults to that harness
 (`RestartFault`, `NetworkLossFault`). The model stub sits behind a controllable

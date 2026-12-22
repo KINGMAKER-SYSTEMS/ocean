@@ -222,7 +222,7 @@ async fn agent_turn_honours_max_turns_and_reports_stop_reason_and_true_rounds() 
         // true round count.
         (Mode::ObeyNoTools, 105u32, 105u32, "max_turns"),
         // Six identical rounds in a row, then the no-tools summary round.
-        (Mode::RepeatSameCall, 105u32, 7u32, "max_turns"),
+        (Mode::RepeatSameCall, 105u32, 7u32, "repeat"),
     ] {
         calls.store(0, Ordering::SeqCst);
         saw_empty_tools.store(0, Ordering::SeqCst);
@@ -259,7 +259,7 @@ async fn agent_turn_honours_max_turns_and_reports_stop_reason_and_true_rounds() 
         }
         assert_eq!(finished["stop_reason"], expected_stop_reason, "{finished}");
         assert_eq!(finished["model_rounds"], expected_rounds, "{finished}");
-        if expected_stop_reason == "max_turns" {
+        if matches!(expected_stop_reason, "max_turns" | "repeat") {
             assert!(
                 saw_empty_tools.load(Ordering::SeqCst) >= 1,
                 "max_turns cap must run a no-tools summary round"

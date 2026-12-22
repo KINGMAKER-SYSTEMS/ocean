@@ -1,34 +1,30 @@
 //! Legacy typed async handle to a Chrome instance over the DevTools Protocol.
 //!
 //! **Quarantine:** this crate is the legacy Chromium backend and is scheduled
-//! for replacement by the OceanWebKit browser host. It compiles to an inert
-//! stub unless the default-off `legacy-chromium` feature is enabled (via
+//! for replacement by the OceanWebKit browser host. Apart from the pure page
+//! scripts and checks in [`perception`], it compiles to an inert stub unless the default-off `legacy-chromium` feature is enabled (via
 //! `ocean-daemon --features legacy-chromium`); without it, no chromiumoxide
 //! enters the build graph.
 
 #[cfg(feature = "legacy-chromium")]
 pub mod downloads;
-#[cfg(feature = "legacy-chromium")]
 pub mod error;
 #[cfg(feature = "legacy-chromium")]
 pub mod launch;
 #[cfg(feature = "legacy-chromium")]
 pub mod netcap;
-#[cfg(feature = "legacy-chromium")]
 pub mod perception;
 #[cfg(feature = "legacy-chromium")]
 pub mod shell;
 
 #[cfg(feature = "legacy-chromium")]
 pub use downloads::{DownloadInfo, DownloadState};
-#[cfg(feature = "legacy-chromium")]
 pub use error::BrowserError;
 #[cfg(feature = "legacy-chromium")]
 pub use launch::{launch, prepare_isolated_profile, LaunchConfig, LaunchedChrome, TempProfileDir};
 #[cfg(feature = "legacy-chromium")]
 pub use netcap::{CapturedResponse, NetCapture};
-#[cfg(feature = "legacy-chromium")]
-pub use perception::{ElementRef, PageRead};
+pub use perception::{read_budget, ElementRef, PageRead, ReadBudget, Screenshot};
 #[cfg(feature = "legacy-chromium")]
 pub use shell::{BrowserContext, TabId, TabInfo};
 
@@ -194,22 +190,83 @@ impl BrowserHandle {
         Ok(title)
     }
 
-    /// PNG screenshot, base64-encoded (ready for Content::Image).
-    pub async fn screenshot(&self, full_page: bool) -> Result<String> {
+    /// JPEG screenshot whose base64 is at most `max_bytes` long: a picture over
+    /// the limit is taken once more, smaller, before this gives up.
+    pub async fn screenshot(&self, full_page: bool, max_bytes: usize) -> Result<Screenshot> {
         use base64::Engine;
-        use chromiumoxide::page::ScreenshotParams;
+        use chromiumoxide::cdp::browser_protocol::page::{
+            CaptureScreenshotFormat, CaptureScreenshotParams, Viewport,
+        };
+        #[derive(serde::Deserialize)]
+        struct Layout {
+            x: f64,
+            y: f64,
+            width: f64,
+            height: f64,
+            dpr: f64,
+        }
         let page = self.active_page().await?;
-        let params = ScreenshotParams::builder().full_page(full_page).build();
-        let bytes = page
-            .screenshot(params)
+        let cdp = |e: chromiumoxide::error::CdpError| BrowserError::Cdp(e.to_string());
+        let area = if full_page {
+            "x:0,y:0,width:document.documentElement.scrollWidth,height:document.documentElement.scrollHeight"
+        } else {
+            "x:scrollX,y:scrollY,width:innerWidth,height:innerHeight"
+        };
+        let layout: String = page
+            .evaluate(format!("JSON.stringify({{{area},dpr:devicePixelRatio}})"))
             .await
+            .map_err(cdp)?
+            .into_value()
             .map_err(|e| BrowserError::Cdp(e.to_string()))?;
-        Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+        let layout: Layout =
+            serde_json::from_str(&layout).map_err(|e| BrowserError::Cdp(e.to_string()))?;
+        let mut size = 0;
+        for (quality, max_width) in [(60, 1280.0), (40, 960.0)] {
+            let clip = Viewport {
+                x: layout.x,
+                y: layout.y,
+                width: layout.width,
+                height: layout.height,
+                scale: perception::capture_scale(layout.width, layout.dpr, max_width),
+            };
+            let params = CaptureScreenshotParams::builder()
+                .format(CaptureScreenshotFormat::Jpeg)
+                .quality(quality)
+                .clip(clip)
+                .capture_beyond_viewport(full_page)
+                .build();
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(page.execute(params).await.map_err(cdp)?.result.data)
+                .map_err(|e| BrowserError::Cdp(e.to_string()))?;
+            let (width, height) = perception::jpeg_size(&bytes)
+                .ok_or_else(|| BrowserError::Cdp("the screenshot is not a JPEG".into()))?;
+            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+            if data.len() <= max_bytes {
+                return Ok(Screenshot {
+                    data,
+                    width,
+                    height,
+                    css_width: layout.width,
+                    css_height: layout.height,
+                });
+            }
+            size = data.len();
+        }
+        Err(BrowserError::ScreenshotTooLarge(size))
     }
 
-    /// Click an element by CSS selector (precise path).
+    /// Click the one element a CSS selector matches (precise path). Clicks
+    /// nothing when it matches none or several; see
+    /// [`perception::click_decision`].
     pub async fn click_selector(&self, selector: &str) -> Result<()> {
         let page = self.active_page().await?;
+        let matches: i64 = page
+            .evaluate(perception::count_matches_js(selector))
+            .await
+            .map_err(|e| BrowserError::Cdp(e.to_string()))?
+            .into_value()
+            .map_err(|e| BrowserError::Cdp(e.to_string()))?;
+        perception::click_decision(selector, matches)?;
         let el = page
             .find_element(selector)
             .await
@@ -277,11 +334,11 @@ impl BrowserHandle {
         Ok(())
     }
 
-    /// Hybrid structured read of the page.
-    pub async fn read_page(&self) -> Result<perception::PageRead> {
+    /// Hybrid structured read of the page, no larger than `budget`.
+    pub async fn read_page(&self, budget: &ReadBudget) -> Result<perception::PageRead> {
         let page = self.active_page().await?;
         let val = page
-            .evaluate(perception::READ_PAGE_JS)
+            .evaluate(perception::read_page_js(budget))
             .await
             .map_err(|e| BrowserError::Cdp(e.to_string()))?;
         let json: String = val

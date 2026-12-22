@@ -917,6 +917,17 @@ pub enum AgentEvent {
         #[serde(default)]
         reason: String,
     },
+    /// A local-route turn is waiting at the model gate. Transient status, not
+    /// transcript content: the reducer shows a short "Waiting for local model…"
+    /// line for the live turn and clears it on the next progress, and voice says
+    /// one line after a grace period (see `wait_notice`).
+    ProviderWaiting {
+        #[serde(default)]
+        session_id: String,
+        turn_id: String,
+        #[serde(default)]
+        elapsed_s: u64,
+    },
     #[serde(other)]
     Other,
 }
@@ -935,9 +946,12 @@ pub enum AgentEvent {
 /// and permission events (OCEAN-64), each needing a manual addition here.
 ///
 /// Adding a daemon event is therefore a ONE-LINE change in this file: add its
-/// snake_case name below. The `agent_event_names_cover_all_variants` test fails
-/// the build if an `AgentEvent` variant has no matching entry here, so drift
-/// surfaces at `cargo test` rather than as a silent runtime drop.
+/// snake_case name below. The `agent_event_names_map_to_real_variants` test
+/// reads `agent_event_type_name` from the daemon's `event_adapter.rs` and fails
+/// if any daemon-emitted event is missing from both `AGENT_EVENT_NAMES` and the
+/// explicit unsubscribed list, or if an entry here matches no `AgentEvent`
+/// variant — so drift surfaces at `cargo test` rather than as a silent runtime
+/// drop.
 ///
 /// NOTE: the daemon also emits an out-of-band `event: error` RESET frame
 /// (published `agent_events_error`: `live_lag`, `anchor_unavailable`,
@@ -969,6 +983,7 @@ pub(crate) const AGENT_EVENT_NAMES: &[&str] = &[
     "model_rerouted",
     "account_switched",
     "provider_retrying",
+    "provider_waiting",
 ];
 
 /// Status-line infix for a `model_rerouted` notice. The notice text starts with
@@ -985,6 +1000,7 @@ const ACCOUNT_STATUS_MARKER: &str = " → ";
 fn clear_transient_status(status: RwSignal<String>) {
     let stale = status.with_untracked(|s| {
         s.starts_with(RETRY_STATUS_PREFIX)
+            || s.as_str() == WAITING_STATUS
             || s.contains(REROUTE_STATUS_MARKER)
             || s.contains(ACCOUNT_STATUS_MARKER)
     });
@@ -996,6 +1012,10 @@ fn clear_transient_status(status: RwSignal<String>) {
 /// Prefix of the transient retry line in the status chip, matched by
 /// [`clear_transient_status`].
 const RETRY_STATUS_PREFIX: &str = "Retrying…";
+
+/// The status line shown while a local-route turn waits at the model gate.
+/// Matched exactly by [`clear_transient_status`].
+const WAITING_STATUS: &str = "Waiting for local model…";
 
 /// The short status line shown while a provider call is retried, e.g.
 /// `Retrying… (connection failed, attempt 1 of 4)`. Shown, never spoken: a
@@ -1036,7 +1056,8 @@ impl AgentEvent {
             | AgentEvent::SteeringDelivered { session_id, .. }
             | AgentEvent::ModelRerouted { session_id, .. }
             | AgentEvent::AccountSwitched { session_id, .. }
-            | AgentEvent::ProviderRetrying { session_id, .. } => session_id.as_str(),
+            | AgentEvent::ProviderRetrying { session_id, .. }
+            | AgentEvent::ProviderWaiting { session_id, .. } => session_id.as_str(),
             // An extension event's scope (when set) is its session id; a
             // council-wide one has no scope and is treated as unscoped.
             AgentEvent::Extension { scope, .. } => scope.as_deref().unwrap_or(""),
@@ -2335,6 +2356,9 @@ pub struct Daemon {
     /// turn_id of the in-flight turn, captured from TurnStarted — the halt
     /// button cancels this via POST /v1/requests/{id}/cancel.
     pub active_turn_id: RwSignal<Option<String>>,
+    /// Latest `provider_waiting` report as (turn_id, elapsed_s). The voice path
+    /// in `app.rs` turns it into at most one spoken notice per turn.
+    pub provider_wait: RwSignal<Option<(String, u64)>>,
     /// True while Ocean is actively driving the browser. Set from the daemon's
     /// `browser_activity` SSE event. The extension side panel uses this to take
     /// focus during browser work and release afterward; other surfaces can show
@@ -2914,6 +2938,7 @@ impl Daemon {
             project: RwSignal::new(load_persisted_project()),
             projects: RwSignal::new(Vec::new()),
             active_turn_id: RwSignal::new(None),
+            provider_wait: RwSignal::new(None),
             browser_active: RwSignal::new(false),
             browser_last_action: RwSignal::new(None),
             permission_view: RwSignal::new(PermissionView::default()),
@@ -3014,6 +3039,7 @@ impl Daemon {
             project: RwSignal::new(None),
             projects: RwSignal::new(Vec::new()),
             active_turn_id: RwSignal::new(None),
+            provider_wait: RwSignal::new(None),
             browser_active: RwSignal::new(false),
             browser_last_action: RwSignal::new(None),
             permission_view: RwSignal::new(PermissionView::default()),
@@ -3529,6 +3555,14 @@ impl Daemon {
                     if let AgentEvent::SteeringDelivered { steer_id, text, .. } = &evt {
                         daemon.deliver_steering(steer_id, text);
                         continue;
+                    }
+                    if let AgentEvent::ProviderWaiting {
+                        turn_id, elapsed_s, ..
+                    } = &evt
+                    {
+                        daemon
+                            .provider_wait
+                            .set(Some((turn_id.clone(), *elapsed_s)));
                     }
                     if let AgentEvent::TurnFinished { turn_id, .. } = &evt {
                         if active_turn_id.get_untracked().as_deref() == Some(turn_id.as_str()) {
@@ -7901,6 +7935,13 @@ fn apply_event(
                 status.set(retry_status_line(*attempt, *max_attempts, reason));
             }
         }
+        AgentEvent::ProviderWaiting { turn_id, .. } => {
+            // Same live-turn gate as `ProviderRetrying`: a stale frame from an
+            // older turn must not overwrite the current status line.
+            if active_turn_id.get_untracked().as_deref() == Some(turn_id.as_str()) {
+                status.set(WAITING_STATUS.into());
+            }
+        }
         AgentEvent::Other => {
             // An event whose `type` tag this surface doesn't model fell into the
             // serde catch-all. We can't render it, but log it so a newly-added
@@ -10238,6 +10279,79 @@ mod tests {
         assert_eq!(daemon.status.get_untracked(), "connected");
     }
 
+    /// The daemon's `provider_waiting` frame (wire shape pinned by
+    /// `ocean-agent-sdk`'s `captured_provider_waiting_frame_decodes`), with the
+    /// ids swapped for this test's session and turn.
+    fn provider_waiting_frame(session_id: &str, turn_id: &str) -> AgentEvent {
+        let raw = serde_json::json!({
+            "type": "provider_waiting",
+            "session_id": session_id,
+            "turn_id": turn_id,
+            "phase": "gate",
+            "elapsed_s": 30,
+            "ahead": "several",
+        });
+        serde_json::from_value(raw).expect("provider_waiting frame decodes")
+    }
+
+    #[test]
+    fn provider_waiting_shows_a_local_model_status_for_the_active_turn() {
+        let daemon = daemon_with_session("s1");
+        daemon.active_turn_id.set(Some("t1".into()));
+        daemon.streaming.set(true);
+        daemon.status.set("connected".into());
+        let turns_before = daemon.turns.get_untracked().len();
+
+        apply_test_event(&daemon, provider_waiting_frame("s1", "t1"));
+
+        assert_eq!(daemon.status.get_untracked(), WAITING_STATUS);
+        // Non-blocking: no transcript block, the turn keeps running.
+        assert_eq!(daemon.turns.get_untracked().len(), turns_before);
+        assert!(daemon.streaming.get_untracked());
+        assert_eq!(daemon.active_turn_id.get_untracked().as_deref(), Some("t1"));
+    }
+
+    #[test]
+    fn provider_waiting_status_clears_when_the_turn_makes_progress() {
+        let daemon = daemon_with_session("s1");
+        daemon.active_turn_id.set(Some("t1".into()));
+        daemon.streaming.set(true);
+        daemon.status.set("connected".into());
+
+        apply_test_event(&daemon, provider_waiting_frame("s1", "t1"));
+        assert_eq!(daemon.status.get_untracked(), WAITING_STATUS);
+
+        apply_test_event(
+            &daemon,
+            AgentEvent::AssistantTextDelta {
+                session_id: "s1".into(),
+                turn_id: "t1".into(),
+                delta: "hi".into(),
+            },
+        );
+        assert_eq!(daemon.status.get_untracked(), "connected");
+    }
+
+    #[test]
+    fn provider_waiting_for_another_turn_leaves_the_status_alone() {
+        let daemon = daemon_with_session("s1");
+        daemon.active_turn_id.set(Some("t-live".into()));
+        daemon.status.set("connected".into());
+
+        apply_test_event(&daemon, provider_waiting_frame("s1", "t-old"));
+
+        assert_eq!(daemon.status.get_untracked(), "connected");
+    }
+
+    #[test]
+    fn provider_waiting_and_retrying_are_subscribed_on_the_sse_stream() {
+        // gloo's EventSource drops any frame whose name was not subscribed, so
+        // both provider status events must be in the allow-list. The drift test
+        // `agent_event_names_map_to_real_variants` covers every daemon name.
+        assert!(AGENT_EVENT_NAMES.contains(&"provider_waiting"));
+        assert!(AGENT_EVENT_NAMES.contains(&"provider_retrying"));
+    }
+
     fn start_running_tool(daemon: &Daemon, session_id: &str, turn_id: &str, call_id: &str) {
         apply_test_event(
             daemon,
@@ -11703,6 +11817,245 @@ mod tests {
         assert_eq!(resp.error.as_deref(), Some("workspace not found"));
     }
 
+    const DAEMON_EVENT_ADAPTER_PATH: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../../platform/ocean-os/crates/ocean-daemon/src/event_adapter.rs"
+    );
+
+    /// Daemon-emitted `AgentTurnEvent` SSE names that the Surface does not
+    /// subscribe to, each paired with a one-line reason.
+    ///
+    /// Every name returned by `agent_event_type_name` in
+    /// `platform/ocean-os/crates/ocean-daemon/src/event_adapter.rs` must appear
+    /// in either `AGENT_EVENT_NAMES` or this list (never both).
+    const DELIBERATELY_UNSUBSCRIBED_DAEMON_EVENTS: &[(&str, &str)] = &[
+        (
+            "session_config_changed",
+            "session config pins are read from daemon snapshots/RPC rather than streamed over Surface SSE",
+        ),
+        (
+            "slack_canvas",
+            "Slack canvas fulfillment events are consumed by the Slack bridge, not rendered by the Surface UI",
+        ),
+    ];
+
+    /// Extracts every SSE event name literal returned by `fn agent_event_type_name`
+    /// in `platform/ocean-os/crates/ocean-daemon/src/event_adapter.rs`.
+    fn extract_daemon_event_type_names(src: &str) -> Vec<&str> {
+        let fn_start = src
+            .find("fn agent_event_type_name(")
+            .expect("agent_event_type_name exists in event_adapter.rs");
+        let after_sig = &src[fn_start..];
+        let open_rel = after_sig
+            .find('{')
+            .expect("agent_event_type_name has an opening brace");
+        let body_start = fn_start + open_rel + 1;
+
+        let bytes = src.as_bytes();
+        let mut i = body_start;
+        let mut depth: usize = 1;
+        let mut body_end = None;
+        while i < bytes.len() {
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if bytes[i] == b'"' {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            match bytes[i] {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        body_end = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let body_end = body_end.expect("agent_event_type_name has a closing brace");
+        let body = &src[body_start..body_end];
+        let body_bytes = body.as_bytes();
+
+        let mut names = Vec::new();
+        let mut j = 0;
+        while j < body_bytes.len() {
+            if body_bytes[j] == b'/' && j + 1 < body_bytes.len() && body_bytes[j + 1] == b'/' {
+                j += 2;
+                while j < body_bytes.len() && body_bytes[j] != b'\n' {
+                    j += 1;
+                }
+                continue;
+            }
+            if body_bytes[j] == b'/' && j + 1 < body_bytes.len() && body_bytes[j + 1] == b'*' {
+                j += 2;
+                while j + 1 < body_bytes.len()
+                    && !(body_bytes[j] == b'*' && body_bytes[j + 1] == b'/')
+                {
+                    j += 1;
+                }
+                j = (j + 2).min(body_bytes.len());
+                continue;
+            }
+            if body_bytes[j] == b'"' {
+                j += 1;
+                while j < body_bytes.len() {
+                    if body_bytes[j] == b'\\' {
+                        j = (j + 2).min(body_bytes.len());
+                    } else if body_bytes[j] == b'"' {
+                        j += 1;
+                        break;
+                    } else {
+                        j += 1;
+                    }
+                }
+                continue;
+            }
+            if body_bytes[j] == b'=' && j + 1 < body_bytes.len() && body_bytes[j + 1] == b'>' {
+                j += 2;
+                while j < body_bytes.len() && body_bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                assert!(
+                    j < body_bytes.len() && body_bytes[j] == b'"',
+                    "expected string literal after `=>` in agent_event_type_name near: {:?}",
+                    &body[j..body.len().min(j + 40)]
+                );
+                j += 1;
+                let str_start = j;
+                while j < body_bytes.len() && body_bytes[j] != b'"' {
+                    assert!(
+                        body_bytes[j] != b'\\',
+                        "unexpected escape in event name literal in agent_event_type_name"
+                    );
+                    j += 1;
+                }
+                assert!(
+                    j < body_bytes.len() && body_bytes[j] == b'"',
+                    "unterminated string literal in agent_event_type_name"
+                );
+                names.push(&body[str_start..j]);
+                j += 1;
+                continue;
+            }
+            j += 1;
+        }
+        assert!(
+            !names.is_empty(),
+            "parsed zero event names from agent_event_type_name in event_adapter.rs"
+        );
+        names
+    }
+
+    fn verify_agent_event_allow_list(
+        daemon_names: &[&str],
+        subscribed: &[&str],
+        unsubscribed: &[(&str, &str)],
+    ) -> Result<(), String> {
+        use std::collections::BTreeSet;
+
+        let mut daemon_set = BTreeSet::new();
+        for &name in daemon_names {
+            if !daemon_set.insert(name) {
+                return Err(format!(
+                    "duplicate event name \"{name}\" returned by agent_event_type_name"
+                ));
+            }
+        }
+
+        let mut subscribed_set = BTreeSet::new();
+        for &name in subscribed {
+            if !subscribed_set.insert(name) {
+                return Err(format!(
+                    "duplicate event name \"{name}\" in AGENT_EVENT_NAMES"
+                ));
+            }
+        }
+
+        let mut unsubscribed_set = BTreeSet::new();
+        for &(name, reason) in unsubscribed {
+            if reason.trim().is_empty() || reason.contains('\n') {
+                return Err(format!(
+                    "DELIBERATELY_UNSUBSCRIBED_DAEMON_EVENTS entry \"{name}\" must have a non-empty one-line reason"
+                ));
+            }
+            if !unsubscribed_set.insert(name) {
+                return Err(format!(
+                    "duplicate event name \"{name}\" in DELIBERATELY_UNSUBSCRIBED_DAEMON_EVENTS"
+                ));
+            }
+        }
+
+        let overlap: Vec<&str> = subscribed_set
+            .intersection(&unsubscribed_set)
+            .copied()
+            .collect();
+        if !overlap.is_empty() {
+            return Err(format!(
+                "event name(s) listed in BOTH AGENT_EVENT_NAMES and DELIBERATELY_UNSUBSCRIBED_DAEMON_EVENTS: {overlap:?}"
+            ));
+        }
+
+        let missing: Vec<&str> = daemon_set
+            .iter()
+            .copied()
+            .filter(|name| !subscribed_set.contains(name) && !unsubscribed_set.contains(name))
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "daemon emits SSE event(s) not listed in AGENT_EVENT_NAMES or \
+                 DELIBERATELY_UNSUBSCRIBED_DAEMON_EVENTS: {missing:?}. Add each to \
+                 AGENT_EVENT_NAMES (with an AgentEvent variant) so EventSource does \
+                 not silently drop it, or add it to DELIBERATELY_UNSUBSCRIBED_DAEMON_EVENTS \
+                 with a one-line reason."
+            ));
+        }
+
+        let dead_subscribed: Vec<&str> = subscribed_set.difference(&daemon_set).copied().collect();
+        if !dead_subscribed.is_empty() {
+            return Err(format!(
+                "AGENT_EVENT_NAMES contains name(s) not emitted by daemon agent_event_type_name: \
+                 {dead_subscribed:?} (dead SSE subscription)."
+            ));
+        }
+
+        let stale_unsubscribed: Vec<&str> =
+            unsubscribed_set.difference(&daemon_set).copied().collect();
+        if !stale_unsubscribed.is_empty() {
+            return Err(format!(
+                "DELIBERATELY_UNSUBSCRIBED_DAEMON_EVENTS contains stale name(s) not emitted by \
+                 daemon agent_event_type_name: {stale_unsubscribed:?}."
+            ));
+        }
+
+        Ok(())
+    }
+
     #[test]
     fn agent_event_names_map_to_real_variants() {
         // Drift guard for the per-name SSE subscription. gloo-net's EventSource
@@ -11712,8 +12065,9 @@ mod tests {
         // help. This test deserializes a minimal frame for each subscribed name
         // and asserts it lands on a concrete variant, NOT `AgentEvent::Other`.
         // A dead/typo'd name in the list would deserialize to `Other` and fail
-        // here; a daemon-emitted name missing from the list is caught by the
-        // exact-set check below paired with `expected_daemon_names`.
+        // here; a daemon-emitted name missing from both `AGENT_EVENT_NAMES` and
+        // `DELIBERATELY_UNSUBSCRIBED_DAEMON_EVENTS` is caught by reading the
+        // daemon's real `agent_event_type_name` match below.
         for name in AGENT_EVENT_NAMES {
             let frame = serde_json::json!({ "type": name }).to_string();
             // Per-variant required fields differ, but the `type` tag alone is
@@ -11738,42 +12092,60 @@ mod tests {
             }
         }
 
-        // Exact-set lock against the daemon's authoritative emitted names (the
-        // `agent_event_type_name` match in
-        // ocean-os/crates/ocean-daemon/src/main.rs:3782). Update BOTH lists in
-        // lockstep when the daemon gains/loses an event — that is the whole
-        // contract this ticket (OCEAN-102) makes drift-proof.
-        let expected_daemon_names = [
-            "turn_started",
-            "assistant_text_delta",
-            "thinking_delta",
-            "tool_call_started",
-            "tool_call_chunk",
-            "tool_call_finished",
-            "turn_finished",
-            "session_created",
-            "extension",
-            "component_render",
-            "component_unmount",
-            "browser_activity",
-            "surface_patch",
-            "steering_delivered",
-            "model_rerouted",
-            "account_switched",
-            // Retry notices: the daemon has emitted these all along, but the
-            // Surface never subscribed, so voice users heard nothing while a
-            // provider call was being retried.
-            "provider_retrying",
-        ];
-        let mut expected = expected_daemon_names.to_vec();
-        expected.sort_unstable();
-        let mut subscribed = AGENT_EVENT_NAMES.to_vec();
-        subscribed.sort_unstable();
-        assert_eq!(
-            subscribed, expected,
-            "AGENT_EVENT_NAMES must exactly match the daemon's emitted SSE event \
-             names. A name only the daemon has = a SILENT transport-layer drop; a \
-             name only the surface has = a dead subscription.",
+        let src = std::fs::read_to_string(DAEMON_EVENT_ADAPTER_PATH)
+            .unwrap_or_else(|e| panic!("read {DAEMON_EVENT_ADAPTER_PATH}: {e}"));
+        let daemon_names = extract_daemon_event_type_names(&src);
+        verify_agent_event_allow_list(
+            &daemon_names,
+            AGENT_EVENT_NAMES,
+            DELIBERATELY_UNSUBSCRIBED_DAEMON_EVENTS,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    #[test]
+    fn daemon_event_allow_list_rejects_unlisted_daemon_arm() {
+        let src = std::fs::read_to_string(DAEMON_EVENT_ADAPTER_PATH)
+            .unwrap_or_else(|e| panic!("read {DAEMON_EVENT_ADAPTER_PATH}: {e}"));
+        let anchor = "AgentTurnEvent::SteeringDelivered { .. } => \"steering_delivered\",";
+        assert!(
+            src.contains(anchor),
+            "expected anchor arm in {DAEMON_EVENT_ADAPTER_PATH}"
+        );
+        let with_fake_arm = src.replacen(
+            anchor,
+            &format!(
+                "{anchor}\n        AgentTurnEvent::FakeDriftEvent {{ .. }} => \"fake_drift_event\","
+            ),
+            1,
+        );
+        let daemon_names = extract_daemon_event_type_names(&with_fake_arm);
+        let err = verify_agent_event_allow_list(
+            &daemon_names,
+            AGENT_EVENT_NAMES,
+            DELIBERATELY_UNSUBSCRIBED_DAEMON_EVENTS,
+        )
+        .expect_err("adding an unlisted arm to agent_event_type_name must fail coverage");
+        assert!(
+            err.contains("fake_drift_event"),
+            "error must name the unlisted event, got: {err}"
+        );
+
+        // Also guard against overlapping lists or blank reasons.
+        let real_names = extract_daemon_event_type_names(&src);
+        let mut overlapping = DELIBERATELY_UNSUBSCRIBED_DAEMON_EVENTS.to_vec();
+        overlapping.push(("turn_started", "duplicate of subscribed event"));
+        let overlap_err =
+            verify_agent_event_allow_list(&real_names, AGENT_EVENT_NAMES, &overlapping)
+                .expect_err("overlapping subscribed/unsubscribed entry must fail");
+        assert!(overlap_err.contains("turn_started"), "{overlap_err}");
+
+        let bad_reason = [("session_config_changed", ""), ("slack_canvas", "valid")];
+        let reason_err = verify_agent_event_allow_list(&real_names, AGENT_EVENT_NAMES, &bad_reason)
+            .expect_err("empty reason must fail");
+        assert!(
+            reason_err.contains("session_config_changed"),
+            "{reason_err}"
         );
     }
 

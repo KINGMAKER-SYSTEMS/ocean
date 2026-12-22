@@ -683,6 +683,24 @@ impl RetryScope {
     }
 }
 
+/// What a local-route turn is waiting on, for [`AgentEvent::ProviderWaiting`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitPhase {
+    /// Queued at the local model gate for a free slot.
+    Gate,
+    /// Admitted and sent, waiting for the model's first token.
+    FirstToken,
+}
+
+impl WaitPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Gate => "gate",
+            Self::FirstToken => "first_token",
+        }
+    }
+}
+
 /// Events emitted by the agent loop, mirroring `AgentEvent` in TS.
 ///
 /// Every variant carries a `session_id: Option<String>` — the session the run
@@ -811,6 +829,17 @@ pub enum AgentEvent {
         reason: String,
         scope: RetryScope,
     },
+    /// A local-route turn is waiting at the gate or for its first token. Sent
+    /// when the wait starts and again on an interval while it lasts. Transient
+    /// status: never written to the durable session log.
+    ProviderWaiting {
+        session_id: Option<String>,
+        phase: WaitPhase,
+        elapsed_s: u64,
+        /// Rough queue bucket (`"0"`, `"1"`, `"several"`); `None` when unknown
+        /// or the queue folder is shared across users.
+        ahead: Option<String>,
+    },
     /// The agent wants the client to mount or update an interactive component.
     /// Clients maintain a component registry per session.
     Render {
@@ -876,6 +905,7 @@ impl AgentEvent {
             | AgentEvent::ModelRerouted { .. }
             | AgentEvent::AccountSwitched { .. }
             | AgentEvent::ProviderRetrying { .. }
+            | AgentEvent::ProviderWaiting { .. }
             | AgentEvent::Render { .. }
             | AgentEvent::Unmount { .. }
             | AgentEvent::BrowserActivity { .. }
@@ -913,6 +943,7 @@ impl AgentEvent {
             | AgentEvent::ModelRerouted { session_id, .. }
             | AgentEvent::AccountSwitched { session_id, .. }
             | AgentEvent::ProviderRetrying { session_id, .. }
+            | AgentEvent::ProviderWaiting { session_id, .. }
             | AgentEvent::Render { session_id, .. }
             | AgentEvent::Unmount { session_id, .. }
             | AgentEvent::BrowserActivity { session_id, .. }

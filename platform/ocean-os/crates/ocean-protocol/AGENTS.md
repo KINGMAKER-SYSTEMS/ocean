@@ -46,7 +46,16 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   and optional `--model <id>` for non-`auto` models. Remove `GEMINI_API_KEY`,
   `GOOGLE_API_KEY`, and `OCEAN_GOOGLE_API_KEY` from the child environment.
   Pipe one newline-terminated `{"event":"user","message":{"role":"user","content":"<prompt>"}}`
-  and close stdin. Parse step events until the terminal result, then give the
+  and close stdin. `agy` replaces the tail of a user message with `<truncated N bytes>`
+  near 200,000 characters, which lost the newest turn on long chats, so the prompt
+  stays under `ANTIGRAVITY_PROMPT_LIMIT` (150,000 UTF-8 bytes): the system prompt,
+  the instruction and everything from the newest user message on are never cut; older
+  tool results over 8,000 bytes are shortened to their first 2,000 characters first,
+  then the oldest messages are dropped together with their tool results and a `note`
+  entry marks the removal. A call whose result follows the newest message stays. A
+  prompt that still does not fit is an error, never a cut prompt. Native CLI providers
+  have no user notice path, so trimming is logged (`tracing::warn`). Grok and Cursor
+  prompts are not trimmed. Verify with `cargo test --locked -p ocean-protocol --lib antigravity_prompt`. Parse step events until the terminal result, then give the
   process up to five seconds to exit before process-group cleanup.
   Short standalone quota and sign-in notices yield `antigravity quota exhausted`
   (with `; resets in <interval>` when reported) and
@@ -68,7 +77,7 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   removed every user message.
 - Ollama and llama.cpp reuse OpenAI Chat Completions streaming and can send keyless requests. These routes never inherit the OpenAI API key.
 - `mesh` routes (models on another machine's endpoint) are keyless the same way and hold a process-wide one-permit gate per `(base_url, model)` for the whole stream, so one daemon sends a peer model one request at a time; waiting honors turn cancellation. `local_context` probes mesh endpoints the Ollama way. Verify with `cargo test -p ocean-protocol --lib -- mesh keyless`.
-- `ollama`, `llama-cpp` and loopback `openai-compatible` routes also wait in one machine-wide first-come-first-served line per `(base_url, model)`: ticket and slot lock files in `OCEAN_LOCAL_GATE_DIR` (default `ocean-model-gate` under the temp dir), count from `OCEAN_LOCAL_PARALLEL` (default 1). A dead waiter's ticket is skipped, a gate-dir error shorter than 5s keeps the waiter in line, and Unix only. Cloud providers and mesh are not host-gated. Verify with `cargo test -p ocean-protocol --lib -- gate slot ticket waiting_turn` and `--test local_contention --test local_contention_processes`.
+- `ollama`, `llama-cpp` and loopback `openai-compatible` routes also wait in one machine-wide first-come-first-served line per `(base_url, model)`: ticket and slot lock files in `OCEAN_LOCAL_GATE_DIR` (default `ocean-model-gate` under the temp dir), count from `OCEAN_LOCAL_PARALLEL` (default 1). `OCEAN_LOCAL_GATE_WAIT_SECS` bounds a wait: past it the turn errors with `LOCAL_UNAVAILABLE` (a cancelled wait stays `Cancelled`) so provider fallback to `OCEAN_LOCAL_FALLBACK` can act. A dead waiter's ticket is skipped, a gate-dir error shorter than 5s keeps the waiter in line, and Unix only. Cloud providers and mesh are not host-gated. Verify with `cargo test -p ocean-protocol --lib -- gate slot ticket waiting_turn` and `--test local_contention --test local_contention_processes`.
 - When neither Ollama endpoint reports a context for an Ollama or mesh route
   (an MLX or vLLM server answers both with 404), `local_context` reads the
   route's `{base_url}/models` entry for exactly the wire id through `listed_context`.
@@ -118,6 +127,12 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   markers; preserve known-leaker gating, structured-call deduplication,
   surrounding prose, truncation recovery and string/JSON argument semantics.
   Empty or structurally broken blocks remain visible text, never tool calls.
+- `src/providers/text_tool_calls.rs` reads tool calls a local model wrote as
+  plain text (`<tool_call>`, `<function=NAME>`, `[TOOL_CALLS]`), only for
+  `ollama`, `llama-cpp` and `mesh`, only when tools were offered, the round
+  finished normally and there were no structured calls. A broken wrapper stays
+  text; broken arguments carry the invalid-arguments marker. Verify with
+  `cargo test --locked -p ocean-protocol --lib text_tool_calls`.
 - Direct OpenAI API-key GPT-6/5.6 uses `openai-responses` with the shared
   Responses request/stream collector. Bearer API-key requests omit Codex
   originator, beta, version, session and account headers. The API-key route

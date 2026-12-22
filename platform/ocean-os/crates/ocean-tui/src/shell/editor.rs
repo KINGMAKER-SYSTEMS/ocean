@@ -770,4 +770,36 @@ mod tests {
         assert_eq!(EditorTab::byte_idx("", 0), 0);
         assert_eq!(EditorTab::byte_idx("", 3), 0);
     }
+
+    #[test]
+    fn ext_and_language_map_known_extensions() {
+        let dir = TestDir::new();
+        let cases = [
+            ("main.rs", "rs", "Rust"),
+            ("x.tsx", "tsx", "TypeScript"),
+            ("x.mjs", "mjs", "JavaScript"),
+            ("x.yml", "yml", "YAML"),
+        ];
+        for (name, ext, language) in cases {
+            let tab = open_tab(&dir, name, "");
+            assert_eq!(tab.ext(), ext, "ext of {name}");
+            assert_eq!(tab.language(), language, "language of {name}");
+        }
+    }
+
+    #[test]
+    fn ext_is_empty_and_language_falls_back_without_extension() {
+        let dir = TestDir::new();
+        let tab = open_tab(&dir, "Makefile", "all:\n");
+        assert_eq!(tab.ext(), "");
+        assert_eq!(tab.language(), "Text");
+    }
+
+    #[test]
+    fn language_falls_back_for_unknown_extension() {
+        let dir = TestDir::new();
+        let tab = open_tab(&dir, "data.qqzz", "");
+        assert_eq!(tab.ext(), "qqzz");
+        assert_eq!(tab.language(), "Text");
+    }
 }

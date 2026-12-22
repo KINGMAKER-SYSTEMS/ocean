@@ -7336,6 +7336,20 @@ pub(crate) async fn agent_turn_admission(
                         scope: scope.as_str().to_string(),
                     });
                 }
+                AgentEvent::ProviderWaiting {
+                    phase,
+                    elapsed_s,
+                    ahead,
+                    ..
+                } => {
+                    bridge_bus.emit(AgentTurnEvent::ProviderWaiting {
+                        session_id: bridge_session_id,
+                        turn_id: bridge_turn_id,
+                        phase: phase.as_str().to_string(),
+                        elapsed_s,
+                        ahead,
+                    });
+                }
                 AgentEvent::ThinkingDelta { delta, .. } => {
                     if delta.is_empty() {
                         continue;
@@ -10362,7 +10376,7 @@ fn durable_terminal_status(session: &SessionDetail) -> Option<AgentTurnStatus> {
             Some(AgentTurnStatus::Cancelled)
         }
         "cancelled" => Some(AgentTurnStatus::Cancelled),
-        "failed" | "max_turns" | "interrupted" => Some(AgentTurnStatus::Failed),
+        "failed" | "max_turns" | "repeat" | "interrupted" => Some(AgentTurnStatus::Failed),
         _ => None,
     }
 }
@@ -11316,6 +11330,7 @@ mod tests {
             | AgentEvent::ModelRerouted { .. }
             | AgentEvent::AccountSwitched { .. }
             | AgentEvent::ProviderRetrying { .. }
+            | AgentEvent::ProviderWaiting { .. }
             | AgentEvent::ThinkingDelta { .. }
             | AgentEvent::ToolExecutionStart { .. }
             | AgentEvent::ToolExecutionEnd { .. }
@@ -14560,6 +14575,7 @@ mod tests {
             ("failed", AgentTurnStatus::Failed, Some("provider_rejected")),
             ("failed", AgentTurnStatus::Cancelled, Some("cancelled")),
             ("max_turns", AgentTurnStatus::Failed, Some("max_turns")),
+            ("repeat", AgentTurnStatus::Failed, Some("repeat")),
         ] {
             let mut detail = interrupted_detail_fixture();
             detail.last_turn_status = Some(status.into());

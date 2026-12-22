@@ -86,6 +86,10 @@ if name == "colima":
     vm = state.get("vm")
     if args == ["start", "--help"]:
         end(0, state.get("help", os.environ["POOL_COLIMA_HELP"]))
+    if not os.path.isdir(os.environ["COLIMA_HOME"]):
+        # Colima 0.10.3 ignores a COLIMA_HOME that does not exist and silently
+        # uses ~/.colima, where the operator's other VMs live.
+        end(97, "COLIMA_HOME is missing: this would act in ~/.colima")
     if args[0] == "status":
         end(0 if vm and vm["status"] == "Running" else 1)
     if args == ["list", "--json"]:
@@ -485,6 +489,11 @@ class BrowserPoolInstaller(unittest.TestCase):
         self.assertTrue((self.colima / "ocean-browsers/colima.yaml").exists())
         self.assertEqual(self.rendered()["EnvironmentVariables"]["COLIMA_HOME"], str(self.colima))
         self.assertIn(f"under {self.colima}", result.stdout)
+
+    def test_uninstall_without_a_colima_home_never_calls_colima(self):
+        self.assertFalse(self.colima.exists())
+        self.run_script("--uninstall", "--purge")
+        self.assertEqual(self.calls("colima"), [])
 
     def test_colima_home_with_other_profiles_is_refused(self):
         shared = self.root / "shared-colima"

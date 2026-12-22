@@ -2171,6 +2171,23 @@ pub fn App(daemon: Daemon) -> impl IntoView {
         }
     });
 
+    // Voice notice for a long provider wait: one short spoken line per turn once
+    // the wait passes the grace period and no text has arrived (see wait_notice).
+    let wait_notice = RwSignal::new(crate::wait_notice::WaitNotice::default());
+    Effect::new(move |_| {
+        let Some((turn_id, elapsed_s)) = daemon.provider_wait.get() else {
+            return;
+        };
+        let has_text = crate::wait_notice::turn_has_text(&turns.get_untracked(), &turn_id);
+        let (next, line) = wait_notice
+            .get_untracked()
+            .on_wait(&turn_id, elapsed_s, has_text);
+        wait_notice.set(next);
+        if let Some(line) = line {
+            crate::tts::speak(line.to_string(), muted);
+        }
+    });
+
     // Dock/taskbar badge mirrors the pending permission-prompt count: a
     // non-zero count sets the macOS dock badge so a blocked tool decision is
     // noticed; zero clears it. No-op off the Tauri shell (host::set_badge
@@ -3329,10 +3346,11 @@ const VOICE_FAILURE_LINE: &str = "Sorry, that didn't go through.";
 /// TTS):
 /// - the most recent assistant turn's text blocks (thinking and tool output
 ///   are skipped), or
-/// - if that turn failed before producing any text, [`VOICE_FAILURE_LINE`], so
-///   a hands-free user is not left in silence. A failed turn is one carrying
-///   the `assistant_error` block that every Surface failure path writes
-///   (`daemon::append_turn_error`); the block itself shows the error.
+/// - if that turn failed, [`VOICE_FAILURE_LINE`] after any text that arrived
+///   before the failure, so a hands-free user can tell the reply did not
+///   finish. A failed turn is one carrying the `assistant_error` block that
+///   every Surface failure path writes (`daemon::append_turn_error`); the block
+///   itself shows the error.
 ///
 /// A turn with neither (a user-cancelled turn, say) speaks nothing.
 fn spoken_reply(turns: &[Turn]) -> Option<(String, String)> {
@@ -3350,12 +3368,11 @@ fn spoken_reply(turns: &[Turn]) -> Option<(String, String)> {
         }
     }
     let text = text.trim();
-    if !text.is_empty() {
-        Some((id, text.to_string()))
-    } else if failed {
-        Some((id, VOICE_FAILURE_LINE.to_string()))
-    } else {
-        None
+    match (text.is_empty(), failed) {
+        (false, false) => Some((id, text.to_string())),
+        (false, true) => Some((id, format!("{text} {VOICE_FAILURE_LINE}"))),
+        (true, true) => Some((id, VOICE_FAILURE_LINE.to_string())),
+        (true, false) => None,
     }
 }
 
@@ -3525,8 +3542,8 @@ mod tests {
 
     #[test]
     fn spoken_reply_prefers_partial_text_over_the_failure_line() {
-        // Some text already streamed before the error: speak that, not the
-        // failure line (the visible error block still shows what went wrong).
+        // Some text already streamed before the error: speak that, then the
+        // failure line, so a hands-free user can tell the reply did not finish.
         let turns = vec![assistant(
             "t1",
             vec![
@@ -3536,7 +3553,10 @@ mod tests {
         )];
         assert_eq!(
             spoken_reply(&turns),
-            Some(("t1".to_string(), "Here is part".to_string()))
+            Some((
+                "t1".to_string(),
+                format!("Here is part {VOICE_FAILURE_LINE}")
+            ))
         );
     }
 

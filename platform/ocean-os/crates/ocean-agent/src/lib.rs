@@ -653,6 +653,9 @@ pub struct AgentRuntime {
     /// Owner of every session's browser (see [`Self::browser`]). `None` until
     /// capabilities are assembled.
     browser: Option<Arc<ocean_runtime::tools::browser::BrowserProvider>>,
+    /// `[browser] idle_secs` from ocean.toml: how long a session's browser may
+    /// sit unused before the daemon's reaper closes it.
+    browser_idle_secs: u64,
     /// The same memory-store authority backing the registry's ordinary
     /// operator provider. It alone can mint opaque Room handles from final
     /// admission evidence, so room tools can never be redirected by a raw key.
@@ -762,6 +765,7 @@ impl AgentRuntime {
             )])),
             owned_plugins: Arc::new(OwnedPlugins::default()),
             browser: None,
+            browser_idle_secs: config::BrowserSection::default().idle_secs,
             memory_factory: None,
             startup_native_mcp: Default::default(),
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -884,6 +888,7 @@ impl AgentRuntime {
             build_capability_registry(&self.config_dir, longhouse, &self.owned_plugins).await;
         self.capabilities = Arc::new(built.registry);
         self.browser = built.browser;
+        self.browser_idle_secs = built.browser_idle_secs;
         self.memory_factory = built.memory_factory;
         self.startup_native_mcp = built.startup_native_mcp;
         self
@@ -893,6 +898,40 @@ impl AgentRuntime {
     /// [`Self::with_extensions`] has assembled capabilities.
     pub fn browser(&self) -> Option<Arc<ocean_runtime::tools::browser::BrowserProvider>> {
         self.browser.clone()
+    }
+
+    /// Close one session's browser and free its slot. False when the session
+    /// had none (or the browser is shared, which no session owns).
+    pub async fn close_browser_session(&self, session_id: &str) -> bool {
+        match &self.browser {
+            Some(browser) => browser.close_session(session_id).await,
+            None => false,
+        }
+    }
+
+    /// Close every browser idle longer than [`Self::browser_idle_secs`];
+    /// returns how many were closed.
+    pub async fn reap_idle_browsers(&self) -> usize {
+        match &self.browser {
+            Some(browser) => browser.reap_idle().await,
+            None => 0,
+        }
+    }
+
+    /// The live private profile directory of `session_id`'s browser.
+    pub async fn browser_session_profile_dir(&self, session_id: &str) -> Option<PathBuf> {
+        self.browser.as_ref()?.session_profile_dir(session_id).await
+    }
+
+    /// The most recently used session with a live browser, as
+    /// `(session_id, profile_dir)`.
+    pub async fn active_browser_session(&self) -> Option<(String, PathBuf)> {
+        self.browser.as_ref()?.active_session().await
+    }
+
+    /// `[browser] idle_secs` from ocean.toml (default 900).
+    pub fn browser_idle_secs(&self) -> u64 {
+        self.browser_idle_secs
     }
 
     /// Close every per-session browser and give every pool lease back. Called
@@ -1463,8 +1502,8 @@ impl AgentRuntime {
         // otherwise send (see `refreshed_global_snapshot`).
         let global_snapshot = self.refreshed_global_snapshot(&env);
         let mut turn_snapshot: RuntimeState = turn_state.unwrap_or_else(|| global_snapshot.clone());
-        let primary = &turn_snapshot.provider_config.selection.provider;
-        if *primary == ProviderId::ClaudeCode
+        let primary = &turn_snapshot.provider_config.selection;
+        if primary.provider == ProviderId::ClaudeCode
             || (!turn_snapshot.provider_config.readiness().ok
                 && ocean_providers::has_claude_fallback_matching(&env, primary, |selection| {
                     control.permits_fallback(selection)
@@ -1833,7 +1872,7 @@ impl AgentRuntime {
                 // A ready unrelated primary never waits on Claude's issuer.
                 if ocean_providers::has_claude_fallback_matching(
                     env,
-                    &attempted_provider,
+                    &state.provider_config.selection,
                     |selection| control.permits_fallback(selection),
                 ) && !self
                     .provider_quarantine
@@ -2036,14 +2075,16 @@ impl AgentRuntime {
                 HookOutcome::Block { reason } => reason,
             };
             let remaining = turn_budget.saturating_sub(model_rounds);
-            if stop_reason == "max_turns" || remaining == 0 {
+            if matches!(stop_reason, "max_turns" | "repeat") || remaining == 0 {
                 tracing::info!(
                     %session_id,
                     model_rounds,
                     turn_budget,
                     "stop hook blocked turn release, but max_turns budget is exhausted"
                 );
-                stop_reason = "max_turns";
+                if stop_reason != "repeat" {
+                    stop_reason = "max_turns";
+                }
                 break;
             }
             tracing::info!(
@@ -2903,6 +2944,7 @@ impl AgentRuntime {
         session.last_turn_status = Some(
             match (result.stop_reason.as_str(), result.ok) {
                 ("max_turns", _) => "max_turns",
+                ("repeat", _) => "repeat",
                 (_, true) => "completed",
                 (_, false) => "failed",
             }
@@ -3841,11 +3883,19 @@ impl AgentRuntime {
             code_intelligence,
             structural_edits,
             command_output_minimization,
+            context_window: Some(snapshot.model.context_window),
             // IDE01: deferred LSP diagnostics are not yet bound to a daemon
             // turn; `None` keeps every code tool's result byte-identical.
             mutation_sink: None,
         };
         let mut tools = self.capabilities.tools_for_session(&tool_ctx).await;
+        if lean_tool_route(
+            &snapshot.provider_config.selection,
+            snapshot.model.context_window,
+        ) {
+            let dead = self.capabilities.unavailable_tool_names(&tool_ctx).await;
+            tools.retain(|tool| !dead.contains(tool.name()));
+        }
         // From here until this turn ends (finished, failed or cancelled) the
         // session's browser counts as in use; see `BrowserTurn`.
         let _browser_turn = BrowserTurn::start(self.browser.clone(), session_id.to_string());
@@ -4299,7 +4349,11 @@ impl AgentRuntime {
             }
         }
         if run.stopped_at_turn_limit {
-            stderr.push_str("stopped at max turns\n");
+            stderr.push_str(if run.stop_reason == "repeat" {
+                "stopped after repeating the same step\n"
+            } else {
+                "stopped at max turns\n"
+            });
         }
 
         let usage = TokenUsage {
@@ -4518,6 +4572,9 @@ fn failover_eligible(err: &anyhow::Error) -> bool {
 fn reroute_reason_for(err: &anyhow::Error) -> &'static str {
     fn classify(e: &ocean_protocol::Error) -> &'static str {
         match e {
+            ocean_protocol::Error::ProviderError { .. } if e.is_local_unavailable() => {
+                "local model busy"
+            }
             ocean_protocol::Error::ProviderError { status, .. } => {
                 if *status == 429 {
                     "rate limited"
@@ -4696,6 +4753,15 @@ fn positive_env_u32(name: &str) -> Option<u32> {
         .ok()
         .and_then(|raw| raw.trim().parse().ok())
         .filter(|value| *value > 0)
+}
+
+/// Below this many tokens of context, tools that cannot work are left out.
+const LEAN_TOOL_CONTEXT_WINDOW: u32 = 65_536;
+
+/// Whether a turn on this route should not spend its room on tools that cannot
+/// work right now: anything served locally, and small-context hosted models.
+fn lean_tool_route(selection: &ocean_providers::ModelSelection, context_window: u32) -> bool {
+    ocean_providers::is_local_selection(selection) || context_window < LEAN_TOOL_CONTEXT_WINDOW
 }
 
 fn effective_max_turns(requested: Option<u32>) -> u32 {
@@ -5371,6 +5437,7 @@ struct BuiltCapabilities {
     /// The same provider the registry serves browser tools from, kept so the
     /// daemon can close, list and take over session browsers.
     browser: Option<Arc<ocean_runtime::tools::browser::BrowserProvider>>,
+    browser_idle_secs: u64,
     memory_factory: Option<memory_tools::MemoryToolsFactory>,
     startup_native_mcp: std::collections::HashSet<String>,
 }
@@ -5528,6 +5595,7 @@ async fn build_capability_registry(
             return BuiltCapabilities {
                 registry: CapabilityRegistry::new(providers),
                 browser: Some(browser),
+                browser_idle_secs: browser_section.idle_secs,
                 memory_factory,
                 startup_native_mcp: Default::default(),
             };
@@ -5625,6 +5693,7 @@ async fn build_capability_registry(
     BuiltCapabilities {
         registry: CapabilityRegistry::new(providers),
         browser: Some(browser),
+        browser_idle_secs: browser_section.idle_secs,
         memory_factory,
         startup_native_mcp: cfg
             .mcp
@@ -9062,7 +9131,20 @@ mod tests {
         use std::os::unix::fs::symlink;
         let fixture = tempfile::tempdir().unwrap();
         let config_dir = fixture.path().to_path_buf();
-        let rt = AgentRuntime::with_config_dir(config_dir.clone()).unwrap();
+        // Hermetic stand-in for `AgentRuntime::with_config_dir`: that constructor
+        // resolves model/credentials from the real process env (and the auth files
+        // under the real home). Build with an empty injected env instead, then run
+        // the same boot migration the constructor runs before recovery.
+        let boot_runtime = || {
+            let rt = runtime_with_env(
+                config_dir.clone(),
+                provider_config(ProviderId::Fake, "fake-ok", false),
+                Some(provider_env(&[])),
+            );
+            rt.migrate_legacy_sessions();
+            rt
+        };
+        let rt = boot_runtime();
         let root = session::sessions_dir(&config_dir);
         let mut fixtures = Vec::new();
         for status in ["running", "completed", "legacy"] {
@@ -9145,7 +9227,7 @@ mod tests {
             std::fs::write(&stale, original).unwrap();
             std::fs::write(&latest, &bytes).unwrap();
             // Seed conflicts BEFORE the production constructor runs migration.
-            let boot = AgentRuntime::with_config_dir(config_dir.clone()).unwrap();
+            let boot = boot_runtime();
             assert!(boot.interrupt_unfinished_turns().is_empty());
             assert_eq!(std::fs::read(&latest).unwrap(), bytes);
             assert_eq!(std::fs::read(&stale).unwrap(), *original);
@@ -9169,6 +9251,75 @@ mod tests {
         assert_eq!(after.last_turn_status.as_deref(), Some("interrupted"));
         std::fs::remove_file(broken).unwrap();
         assert!(rt.interrupt_unfinished_turns().is_empty());
+    }
+
+    /// Child half of [`production_constructor_migrates_before_recovery`]. It
+    /// does nothing unless the parent spawned it with a scrubbed env, because
+    /// the production constructor reads the process env and home.
+    #[test]
+    fn production_constructor_migrates_before_recovery_child() {
+        let Some(config_dir) = std::env::var_os("OCEAN_AGENT_CONSTRUCTOR_PROBE_DIR") else {
+            return;
+        };
+        let config_dir = PathBuf::from(config_dir);
+        let mut stored =
+            session::Session::new_with_route(SessionId::new_v4(), "fake-ok".into(), "fake".into());
+        AgentRuntime::mark_turn_started(
+            &mut stored,
+            RequestId::new_v4(),
+            "prompt",
+            None,
+            None,
+            false,
+            None,
+        );
+        // A loose pre-bucket file: recovery only sees it once migration moves it.
+        let root = session::sessions_dir(&config_dir);
+        std::fs::create_dir_all(&root).unwrap();
+        let loose = root.join(format!("{}.json", stored.id));
+        std::fs::write(&loose, serde_json::to_vec(&stored).unwrap()).unwrap();
+        let rt = AgentRuntime::with_config_dir(config_dir.clone()).unwrap();
+        assert!(!loose.exists(), "the constructor migrates loose sessions");
+        assert!(rt.interrupt_unfinished_turns().is_empty());
+        let after = session::load(&config_dir, stored.id).unwrap();
+        assert_eq!(after.last_turn_status.as_deref(), Some("interrupted"));
+    }
+
+    /// The production constructor runs legacy migration before boot recovery.
+    /// It runs in a child process with a cleared env and a temp HOME, so the
+    /// constructor never reads real credentials or the real home.
+    #[cfg(unix)]
+    #[test]
+    fn production_constructor_migrates_before_recovery() {
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path().join("home");
+        let config_dir = fixture.path().join("config");
+        std::fs::create_dir_all(&home).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::production_constructor_migrates_before_recovery_child",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &home)
+            .env("TMPDIR", fixture.path())
+            .env("OCEAN_MODEL", "fake-ok")
+            .env("OCEAN_AGENT_CONSTRUCTOR_PROBE_DIR", &config_dir)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "child failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_dir(&home).unwrap().count(),
+            0,
+            "temp HOME untouched"
+        );
     }
 
     #[test]
@@ -9237,12 +9388,25 @@ mod tests {
         let cases = [
             (vec![tool.clone()], "max_turns", note, true),
             (vec![tool.clone(), reply("")], "max_turns", note, false),
-            (vec![tool, reply("Summary.")], "max_turns", note, false),
+            (
+                vec![tool.clone(), reply("Summary.")],
+                "max_turns",
+                note,
+                false,
+            ),
             (vec![reply("Done.")], "completed", "Done.", false),
+            (
+                [vec![tool; 6], vec![reply("Stuck on this step.")]].concat(),
+                "repeat",
+                "Stuck on this step.",
+                false,
+            ),
         ];
 
         for (rounds, status, expected_text, context_is_floor) in cases {
-            let max_turns = rounds.len();
+            let model_rounds = rounds.len();
+            // A repeat stop is only a repeat stop with rounds left to spend.
+            let max_turns = model_rounds + if status == "repeat" { 5 } else { 0 };
             let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             runtime.test_turn_provider =
                 Some(TestCompactProvider(Arc::new(ScriptedTurnProvider {
@@ -9273,9 +9437,12 @@ mod tests {
 
             assert!(res.ok, "{}", res.stderr);
             assert_eq!(res.stop_reason, status);
-            assert_eq!(res.model_rounds, max_turns as u32);
+            assert_eq!(res.model_rounds, model_rounds as u32);
             assert!(res.stdout.contains(expected_text), "{}", res.stdout);
-            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), max_turns);
+            assert_eq!(
+                calls.load(std::sync::atomic::Ordering::SeqCst),
+                model_rounds
+            );
             assert_eq!(res.usage.context_is_floor, context_is_floor);
             if context_is_floor {
                 assert_eq!(res.usage.context_tokens, 40_000);
@@ -9283,8 +9450,8 @@ mod tests {
             let detail = runtime.session_detail(session_id).unwrap();
             assert_eq!(detail.last_turn_status.as_deref(), Some(status));
             assert_eq!(detail.last_turn_error, None);
-            assert_eq!(detail.model_rounds, max_turns as u32);
-            assert_eq!(detail.last_turn_model_rounds, Some(max_turns as u32));
+            assert_eq!(detail.model_rounds, model_rounds as u32);
+            assert_eq!(detail.last_turn_model_rounds, Some(model_rounds as u32));
             let turn = detail.durable_turn.as_ref().unwrap();
             assert_eq!(Some(turn.request_id), res.request_id);
             assert_eq!(turn.accepted_user_boundary, Some(1));
@@ -9294,6 +9461,40 @@ mod tests {
             assert!(last.text.contains(expected_text), "{}", last.text);
         }
         let _ = std::fs::remove_dir_all(config_dir);
+    }
+
+    #[test]
+    fn lean_tool_route_is_local_or_small() {
+        for (provider, base_url, context_window, lean) in [
+            (ProviderId::Ollama, "http://127.0.0.1:1", 200_000, true),
+            (ProviderId::LlamaCpp, "http://127.0.0.1:1", 200_000, true),
+            (ProviderId::Mesh, "http://127.0.0.1:1", 200_000, true),
+            (
+                ProviderId::OpenAi,
+                "https://api.openai.com/v1",
+                32_000,
+                true,
+            ),
+            (
+                ProviderId::OpenAi,
+                "https://api.openai.com/v1",
+                200_000,
+                false,
+            ),
+        ] {
+            let selection = ocean_providers::ModelSelection {
+                provider: provider.clone(),
+                model: "fixture".into(),
+                base_url: base_url.into(),
+                context_window,
+                max_output_tokens: 1_024,
+            };
+            assert_eq!(
+                lean_tool_route(&selection, context_window),
+                lean,
+                "{provider:?} {context_window}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -11020,9 +11221,11 @@ done
                         .registry,
                 )
             } else {
-                AgentRuntime::with_config_dir(state.path().to_path_buf())
-                    .unwrap()
-                    .capabilities
+                // The production constructor's registry, built without its
+                // process-env model/credential read (`build_state_from_env`).
+                Arc::new(CapabilityRegistry::new(vec![Arc::new(
+                    BuiltinProvider::with_artifact_state(state.path()),
+                )]))
             };
             let read = registry
                 .tools_for_session(&ctx)
@@ -11107,6 +11310,49 @@ done
                 format!("artifact not found: {path}")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn runtime_wires_the_browser_from_ocean_toml_and_exposes_lifecycle_hooks() {
+        let dir = std::env::temp_dir().join(format!("ocean-browser-rt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // No ocean.toml: built-in defaults, and the hooks work with no sessions.
+        let runtime = AgentRuntime::with_config_dir(dir.clone())
+            .unwrap()
+            .with_extensions(None)
+            .await;
+        assert!(runtime.browser().is_some());
+        assert_eq!(runtime.browser_idle_secs(), 900);
+        assert!(!runtime.close_browser_session("none").await);
+        assert_eq!(runtime.reap_idle_browsers().await, 0);
+        assert_eq!(runtime.browser_session_profile_dir("none").await, None);
+        assert_eq!(runtime.active_browser_session().await, None);
+        runtime.shutdown_browsers().await;
+
+        // `[browser]` in ocean.toml reaches the runtime.
+        std::fs::write(
+            dir.join("ocean.toml"),
+            "[browser]\nlocal_mode = \"per_session\"\nmax_sessions = 2\nidle_secs = 60\n",
+        )
+        .unwrap();
+        let runtime = AgentRuntime::with_config_dir(dir.clone())
+            .unwrap()
+            .with_extensions(None)
+            .await;
+        assert_eq!(runtime.browser_idle_secs(), 60);
+        assert!(!runtime.browser().expect("browser provider").is_shared());
+
+        // A malformed ocean.toml falls back to the default section.
+        std::fs::write(dir.join("ocean.toml"), "[browser]\nmax_sessions = 0\n").unwrap();
+        let runtime = AgentRuntime::with_config_dir(dir.clone())
+            .unwrap()
+            .with_extensions(None)
+            .await;
+        assert_eq!(runtime.browser_idle_secs(), 900);
+        assert!(runtime.browser().is_some());
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -11658,7 +11904,7 @@ done
     }
 
     fn runtime(config_dir: PathBuf, provider_config: ProviderConfig) -> AgentRuntime {
-        runtime_with_env(config_dir, provider_config, None)
+        runtime_with_env(config_dir, provider_config, Some(provider_env(&[])))
     }
 
     /// Like [`runtime`] but injects a deterministic [`ProviderEnv`] used by the
@@ -11677,6 +11923,7 @@ done
             capabilities: Arc::new(CapabilityRegistry::builtin_only()),
             owned_plugins: Arc::new(OwnedPlugins::default()),
             browser: None,
+            browser_idle_secs: config::BrowserSection::default().idle_secs,
             memory_factory: None,
             startup_native_mcp: Default::default(),
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -13805,7 +14052,7 @@ done
         let runtime2 = runtime_with_env(
             config_dir.clone(),
             provider_config(ProviderId::Fake, "fake-ok", false),
-            None,
+            Some(provider_env(&[])),
         );
         let res2 = runtime2
             .prompt(
@@ -13839,7 +14086,7 @@ done
         let runtime = runtime_with_env(
             config_dir.clone(),
             provider_config(ProviderId::Fake, "deepseek-v4-pro", false),
-            None,
+            Some(provider_env(&[])),
         );
         let (session_id, _, _) = runtime
             .create_session_with_model(
@@ -13963,7 +14210,7 @@ done
         let mut runtime2 = runtime_with_env(
             config_dir.clone(),
             provider_config(ProviderId::Fake, "fake-ok", false),
-            None,
+            Some(provider_env(&[("OCEAN_DEEPSEEK_API_KEY", "test-secret")])),
         );
         let completion = scripted_assistant("done");
         runtime2.test_turn_provider = Some(TestCompactProvider(Arc::new(ScriptedTurnProvider {
@@ -14399,10 +14646,14 @@ done
         .await
         .unwrap();
         assert!(unrelated.ok, "{}", unrelated.stderr);
-        assert!(!ocean_providers::has_claude_fallback(
-            &env,
-            &ProviderId::Ollama
-        ));
+        let local = ocean_providers::ModelSelection {
+            provider: ProviderId::Ollama,
+            model: "local".into(),
+            base_url: "http://127.0.0.1:11434".into(),
+            context_window: 8192,
+            max_output_tokens: 1024,
+        };
+        assert!(!ocean_providers::has_claude_fallback(&env, &local));
         release.send(()).unwrap();
         let (response, ()) = tokio::join!(
             runtime.prompt(prompt_req("hello", None), PromptControl::yolo(false)),
@@ -15271,6 +15522,36 @@ done
         assert!(
             !failover_eligible(&err),
             "a turn that already streamed must never fail over"
+        );
+    }
+
+    // A reroute caused by a busy or silent local model reads "local model busy";
+    // any other 503 keeps "server error".
+    #[test]
+    fn reroute_reason_names_a_busy_local_model() {
+        let failure = |status: u16, body: &str| -> anyhow::Error {
+            TurnFailure {
+                stdout: String::new(),
+                stderr: String::new(),
+                streamed_output: false,
+                usage: TokenUsage::default(),
+                model_rounds: 0,
+                error: anyhow::Error::new(AgentError::Provider(
+                    ocean_protocol::Error::ProviderError {
+                        status,
+                        body: body.into(),
+                    },
+                )),
+            }
+            .into()
+        };
+        assert_eq!(
+            reroute_reason_for(&failure(503, "local model unavailable: qwen is busy")),
+            "local model busy"
+        );
+        assert_eq!(
+            reroute_reason_for(&failure(503, "upstream overloaded")),
+            "server error"
         );
     }
 
