@@ -2771,3 +2771,177 @@ async fn a_cloud_route_sends_an_oversized_batch_as_before() {
         }
     }
 }
+
+// ===========================================================================
+// Malformed tool-call arguments fail closed.
+// The OpenAI-compatible finalizer turns argument text that is not a JSON object
+// into the invalid-arguments marker. The loop must answer that call with a
+// bounded, content-free error BEFORE the permission gate and never run the tool,
+// while a valid or repaired call in the same batch still goes through the
+// existing permission check and runs.
+// ===========================================================================
+#[tokio::test]
+async fn malformed_tool_arguments_never_run_and_valid_calls_keep_the_permission_gate() {
+    use ocean_protocol::tool_args::finalize_tool_arguments;
+    const SECRET: &str = "sk-live-DO-NOT-ECHO";
+
+    let ran = Arc::new(AtomicUsize::new(0));
+    // Ask the policy about EVERY call, so a malformed call reaching the gate
+    // would show up as an extra check.
+    let (policy, checks) = ScriptedPolicy::always_check(PermissionDecision::Allow);
+
+    let malformed = finalize_tool_arguments(&format!("{{\"token\": \"{SECRET}"));
+    let repaired = finalize_tool_arguments("{\"x\": 1,}");
+    assert_eq!(
+        repaired,
+        serde_json::json!({ "x": 1 }),
+        "trailing comma repaired"
+    );
+
+    let provider = Arc::new(MockProvider::new(vec![
+        vec![done(
+            vec![
+                tool_call("call-bad", "gated", malformed),
+                tool_call("call-ok", "gated", repaired),
+            ],
+            StopReason::ToolUse,
+        )],
+        vec![done(vec![Content::text("done")], StopReason::Stop)],
+    ]));
+    let cfg = base_config(provider.clone())
+        .with_tools(vec![Arc::new(GatedTool { ran: ran.clone() })])
+        .with_permission(policy);
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let run = ocean_runtime::run_agent(&cfg, user("call the gated tool twice"), Some(tx))
+        .await
+        .expect("a malformed call does not error the run");
+
+    assert_eq!(
+        checks.load(Ordering::SeqCst),
+        1,
+        "only the valid call reaches the permission gate"
+    );
+    assert_eq!(
+        ran.load(Ordering::SeqCst),
+        1,
+        "only the valid call executes"
+    );
+    assert_no_orphan_tool_use(&run.messages);
+
+    let result_text = |id: &str| {
+        run.messages
+            .iter()
+            .find_map(|m| match m {
+                Message::ToolResult(tr) if tr.tool_call_id == id => Some((
+                    tr.is_error,
+                    tr.content
+                        .iter()
+                        .filter_map(|c| c.as_text())
+                        .collect::<String>(),
+                )),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{id} must have a paired tool_result"))
+    };
+    let (bad_is_error, bad_text) = result_text("call-bad");
+    assert!(bad_is_error, "the refused call is an error result");
+    assert!(
+        bad_text.starts_with("tool not run: the JSON ended early (truncated)"),
+        "{bad_text}"
+    );
+    assert!(
+        !bad_text.contains(SECRET),
+        "feedback must not echo argument text: {bad_text}"
+    );
+    assert!(
+        bad_text.len() < 256,
+        "feedback is bounded: {} bytes",
+        bad_text.len()
+    );
+    let (ok_is_error, ok_text) = result_text("call-ok");
+    assert!(!ok_is_error, "the valid call succeeds: {ok_text}");
+
+    let events = collect_events(&mut rx);
+    let started = |id: &str| {
+        events.iter().any(|e| {
+            matches!(e, AgentEvent::ToolExecutionStart { tool_call_id, .. } if tool_call_id == id)
+        })
+    };
+    assert!(
+        !started("call-bad"),
+        "a refused call never starts executing"
+    );
+    assert!(started("call-ok"), "the valid call starts executing");
+}
+
+/// Records the arguments every permission check is asked about.
+struct RecordingPolicy {
+    seen: std::sync::Mutex<Vec<(String, Value)>>,
+}
+
+#[async_trait]
+impl PermissionPolicy for RecordingPolicy {
+    fn should_check(
+        &self,
+        _tool_name: &str,
+        _args: &Value,
+        tool_requires_permission: bool,
+    ) -> bool {
+        tool_requires_permission
+    }
+
+    async fn check(&self, tool_name: &str, args: &Value) -> PermissionDecision {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((tool_name.to_string(), args.clone()));
+        PermissionDecision::Allow
+    }
+}
+
+#[tokio::test]
+async fn repaired_arguments_reach_the_normal_permission_check_with_values_unchanged() {
+    use ocean_protocol::tool_args::finalize_tool_arguments;
+
+    // Trailing commas outside strings; comma-bracket text and an escaped quote
+    // inside strings that must arrive verbatim.
+    let sloppy = r#"{"cmd": "echo \",}\" [a,]", "paths": ["a,]", "b",], "n": 2,}"#;
+    let expected = serde_json::json!({ "cmd": "echo \",}\" [a,]", "paths": ["a,]", "b"], "n": 2 });
+    let repaired = finalize_tool_arguments(sloppy);
+    assert_eq!(repaired, expected);
+
+    let ran = Arc::new(AtomicUsize::new(0));
+    let policy = Arc::new(RecordingPolicy {
+        seen: std::sync::Mutex::new(Vec::new()),
+    });
+    let provider = Arc::new(MockProvider::new(vec![
+        vec![done(
+            vec![tool_call("call-fixed", "gated", repaired)],
+            StopReason::ToolUse,
+        )],
+        vec![done(vec![Content::text("done")], StopReason::Stop)],
+    ]));
+    let cfg = base_config(provider)
+        .with_tools(vec![Arc::new(GatedTool { ran: ran.clone() })])
+        .with_permission(policy.clone());
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    ocean_runtime::run_agent(&cfg, user("run it"), Some(tx))
+        .await
+        .expect("repaired call runs");
+
+    let seen = policy.seen.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec![("gated".to_string(), expected.clone())],
+        "permission saw exact values"
+    );
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+    let events = collect_events(&mut rx);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::ToolExecutionStart { tool_call_id, args, .. }
+            if tool_call_id == "call-fixed" && *args == expected
+    )));
+}

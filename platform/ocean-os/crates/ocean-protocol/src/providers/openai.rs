@@ -1773,11 +1773,9 @@ impl Provider for OpenAiProvider {
             let structured_pairs: Vec<(String, Value)> = tool_calls
                 .values()
                 .map(|tc| {
-                    let args = if tc.args.is_empty() {
-                        Value::Object(Default::default())
-                    } else {
-                        serde_json::from_str(&tc.args).unwrap_or(Value::Object(Default::default()))
-                    };
+                    // Fail closed on malformed text: a marker the
+                    // runtime refuses, never a silent `{}`.
+                    let args = crate::tool_args::finalize_tool_arguments(&tc.args);
                     (tc.name.clone(), args)
                 })
                 .collect();
@@ -1806,11 +1804,7 @@ impl Provider for OpenAiProvider {
                 out_content.push(Content::Text { text: text_buf.clone() });
             }
             for (i, tc) in tool_calls {
-                let args: Value = if tc.args.is_empty() {
-                    Value::Object(Default::default())
-                } else {
-                    serde_json::from_str(&tc.args).unwrap_or(Value::Object(Default::default()))
-                };
+                let args: Value = crate::tool_args::finalize_tool_arguments(&tc.args);
                 let block_index = tool_block_indexes
                     .get(&i)
                     .copied()
@@ -4397,26 +4391,27 @@ mod tests {
         assert_eq!(acc[&1].args, "{\"tz\":\"UTC\"}");
     }
 
-    // OCEAN-198: a tool call whose args never streamed must finalize to `{}`, and
-    // a malformed/truncated arg buffer must degrade to `{}` via unwrap_or — never
-    // panic the turn. This mirrors the loop's finalize-args fallback.
+    // OCEAN-198: a tool call whose args never streamed finalizes to `{}`, and a
+    // malformed/truncated arg buffer never panics the turn. It now fails closed:
+    // it becomes the invalid-arguments marker the runtime refuses, never `{}`.
     #[test]
-    fn tool_call_empty_and_malformed_args_default_to_empty_object() {
-        let empty = String::new();
-        let args: Value = if empty.is_empty() {
-            Value::Object(Default::default())
-        } else {
-            serde_json::from_str(&empty).unwrap_or(Value::Object(Default::default()))
-        };
-        assert_eq!(args, json!({}), "empty args finalize to an empty object");
-
-        let truncated = "{\"q\": \"ru".to_string();
-        let args2: Value =
-            serde_json::from_str(&truncated).unwrap_or(Value::Object(Default::default()));
+    fn tool_call_empty_args_default_to_empty_object_and_malformed_args_fail_closed() {
+        use crate::tool_args::{finalize_tool_arguments, invalid_tool_arguments_message};
         assert_eq!(
+            finalize_tool_arguments(""),
+            json!({}),
+            "empty args finalize to an empty object"
+        );
+
+        let args2 = finalize_tool_arguments("{\"q\": \"ru");
+        assert_ne!(
             args2,
             json!({}),
-            "malformed args fall back to an empty object, not panic"
+            "malformed args are not coerced to an empty object"
+        );
+        assert!(
+            invalid_tool_arguments_message(&args2).is_some(),
+            "malformed args are marked"
         );
     }
 
