@@ -8370,6 +8370,7 @@ impl App {
                 client_type: Some("tui".into()),
                 agent: None,
                 require_named_agent: false,
+                exact_model: false,
                 role: None,
                 thinking_level: thinking,
                 model_id,
