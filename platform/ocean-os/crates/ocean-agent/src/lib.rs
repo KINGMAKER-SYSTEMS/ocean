@@ -1937,6 +1937,7 @@ impl AgentRuntime {
                     fallback_provider =
                         alt_state.provider_config.selection.provider.as_str(),
                     fallback_model = %alt_state.provider_config.selection.model,
+                    reason = reroute_reason_for(&e),
                     error = %e,
                     "provider call failed before streaming; failing over to ready alternate"
                 );
@@ -4663,9 +4664,10 @@ impl std::error::Error for TurnFailure {
 ///    A bare `anyhow::Error` that isn't a [`TurnFailure`] is treated as
 ///    "streamed/unknown" → not eligible, the conservative default.
 /// 2. **Availability error.** The underlying failure must be transient/
-///    availability (connect/timeout, 429, 5xx, missing credential, or an
-///    exhausted-retry wrapping one of those) — not a user/content error that
-///    would fail identically on any provider.
+///    availability (connect/timeout, 429, 5xx, a spent quota or balance, a
+///    model outside the plan, missing credential, or an exhausted-retry
+///    wrapping one of those) — not a user/content error that would fail
+///    identically on any provider.
 ///
 /// Returns `None` when not eligible, otherwise `Some(())` (the caller already
 /// holds the context it needs to pick the alternate).
@@ -4697,31 +4699,29 @@ fn failover_eligible(err: &anyhow::Error) -> bool {
 /// sensitive data near its start) into durable session storage.
 fn reroute_reason_for(err: &anyhow::Error) -> &'static str {
     fn classify(e: &ocean_protocol::Error) -> &'static str {
-        match e {
-            ocean_protocol::Error::ProviderError { .. } if e.is_local_unavailable() => {
-                "local model busy"
+        use ocean_protocol::{Error, FailureClass};
+        let e = e.root();
+        if e.is_local_unavailable() {
+            return "local model busy";
+        }
+        match e.failure().class {
+            FailureClass::RateLimited => "rate limited",
+            FailureClass::QuotaSpent => "usage limit reached",
+            FailureClass::NoBalance => "no balance",
+            FailureClass::ModelUnavailable => "model unavailable",
+            FailureClass::Overloaded => "server error",
+            FailureClass::Interrupted | FailureClass::Unreachable => "connection failed",
+            FailureClass::Cancelled => "cancelled",
+            FailureClass::LoginRejected | FailureClass::Declined | FailureClass::BadRequest => {
+                "provider error"
             }
-            ocean_protocol::Error::ProviderError { status, .. } => {
-                if *status == 429 {
-                    "rate limited"
-                } else if (500..=599).contains(status) {
-                    "server error"
-                } else {
-                    "provider error"
-                }
-            }
-            ocean_protocol::Error::MissingApiKey(_) => "missing credential",
-            ocean_protocol::Error::Http(_)
-            | ocean_protocol::Error::Io(_)
-            | ocean_protocol::Error::StreamDropped(_) => "connection failed",
-            ocean_protocol::Error::RetryExhausted { source, .. } => classify(source),
-            ocean_protocol::Error::Cancelled => "cancelled",
-            ocean_protocol::Error::InvalidResponse(_) | ocean_protocol::Error::Json(_) => {
-                "invalid response"
-            }
-            ocean_protocol::Error::UnsupportedProvider(_) | ocean_protocol::Error::Other(_) => {
-                "provider unavailable"
-            }
+            FailureClass::Other => match e {
+                Error::ProviderError { .. } => "provider error",
+                Error::MissingApiKey(_) => "missing credential",
+                Error::Io(_) => "connection failed",
+                Error::InvalidResponse(_) | Error::Json(_) => "invalid response",
+                _ => "provider unavailable",
+            },
         }
     }
     let Some(turn) = err.downcast_ref::<TurnFailure>() else {
@@ -15735,6 +15735,65 @@ done
         }
     }
 
+    /// A native CLI can have changed files before it reports a spent account.
+    /// Its launch counts as output, so the turn stays on that provider.
+    #[tokio::test]
+    async fn a_spent_native_cli_does_not_fail_over_after_its_launch() {
+        struct SpentCli {
+            error: &'static str,
+            launched: bool,
+        }
+        #[async_trait]
+        impl ocean_protocol::Provider for SpentCli {
+            async fn stream(
+                &self,
+                _model: &ocean_protocol::Model,
+                _ctx: &ocean_protocol::Context,
+                _options: &ocean_protocol::StreamOptions,
+            ) -> ocean_protocol::Result<ocean_protocol::AssistantMessageEventStream> {
+                let error = ocean_protocol::Error::Other(self.error.into());
+                if !self.launched {
+                    return Err(error);
+                }
+                Ok(Box::pin(futures::stream::iter(vec![
+                    Ok(ocean_protocol::AssistantMessageEvent::NativeToolStart {
+                        id: "native-cli".into(),
+                        name: "delegation".into(),
+                        arguments: serde_json::json!({}),
+                    }),
+                    Err(error),
+                ])))
+            }
+        }
+
+        for error in [
+            "native CLI usage balance exhausted (status 402 Payment Required)",
+            "antigravity quota exhausted; resets in 4h",
+        ] {
+            for (launched, attempts) in [(false, 2), (true, 1)] {
+                let mut runtime = provider_refusal_runtime(
+                    "spent-native-cli",
+                    provider_env(&[("OCEAN_PROVIDER_FALLBACK", "fake-ok")]),
+                );
+                runtime.test_turn_provider =
+                    Some(TestCompactProvider(Arc::new(SpentCli { error, launched })));
+                let result = runtime
+                    .prompt(
+                        provider_refusal_prompt(&runtime),
+                        PromptControl::yolo(false),
+                    )
+                    .await;
+                assert_eq!(result.ok, !launched, "{}", result.stderr);
+                assert_eq!(
+                    runtime.test_dispatch_attempts.lock().unwrap().len(),
+                    attempts,
+                    "{error}"
+                );
+                std::fs::remove_dir_all(&runtime.config_dir).unwrap();
+            }
+        }
+    }
+
     #[tokio::test]
     async fn provider_refusal_primary_dispatch_is_excluded_from_later_availability_fallback() {
         for status in [401, 403] {
@@ -16021,6 +16080,43 @@ done
             reroute_reason_for(&failure(503, "upstream overloaded")),
             "server error"
         );
+    }
+
+    // A spent account or a model outside the plan moves the turn to another
+    // provider, and the announced reason is a fixed word, never the body.
+    #[test]
+    fn a_spent_account_fails_over_with_a_fixed_reason() {
+        for (status, body, reason) in [
+            (429, "slow down", "rate limited"),
+            (
+                429,
+                r#"{"error":{"type":"usage_limit_reached"}}"#,
+                "usage limit reached",
+            ),
+            (402, "upstream text", "no balance"),
+            (
+                429,
+                r#"{"error":{"type":"usage_not_included"}}"#,
+                "model unavailable",
+            ),
+        ] {
+            let err: anyhow::Error = TurnFailure {
+                stdout: String::new(),
+                stderr: String::new(),
+                streamed_output: false,
+                usage: TokenUsage::default(),
+                model_rounds: 0,
+                error: anyhow::Error::new(AgentError::Provider(
+                    ocean_protocol::Error::ProviderError {
+                        status,
+                        body: body.into(),
+                    },
+                )),
+            }
+            .into();
+            assert!(failover_eligible(&err), "{status} {body}");
+            assert_eq!(reroute_reason_for(&err), reason, "{status} {body}");
+        }
     }
 
     // `failover_eligible`: a user/content error (4xx other than 429) is NOT

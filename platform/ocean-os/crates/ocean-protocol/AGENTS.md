@@ -28,9 +28,35 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   is left out, and no message is dropped to make room for it. Verify
   `cargo test --locked -p ocean-protocol --lib goal`.
 
+- `failure.rs` is the one table of what a provider failure means.
+  `Error::failure()` reads the error behind an exhausted request retry and
+  returns a `FailureClass`, the stated reset and `wait_helps`. It looks at the
+  documented codes in the JSON body (`error.code`, `error.type`,
+  `error.details.error_code`, `error.metadata.error_type`, MiniMax
+  `base_resp.status_code`, Google `QuotaFailure`), matched exactly, then at the
+  HTTP status. A final refusal wins over a rate limit named before it. A named
+  rate limit or overload counts only for a 429 or 5xx, because waiting does not
+  repair a request refused with another 4xx. Text markers apply to a 429 that
+  names no known code, and the login markers to any 400 or 403. The words of any
+  other 403 decide nothing here, since it can quote the prompt; only
+  `readiness.rs` reads them.
+  Request retry, `account_limit`, `is_retryable_availability`, `RetryReason`,
+  the agent's account pool and reroute reason, and the runtime's round retry
+  read this table: add a new provider code here, with a row in its test, and
+  nowhere else. A spent quota or balance and a model outside the plan are not
+  retried on the same account. `wait_helps` is false for Z.AI 1313, a
+  fair-use restriction, which still gets the short request retries of a rate
+  limit. `is_local_unavailable` stays a separate check ahead of the table. Log
+  lines carry `FailureClass::as_str()`; error display text does not change.
+  Verify with `cargo test --locked -p ocean-protocol --lib failure`.
+
 - `readiness.rs` classifies only observed real-turn failures and completed
   success through the optional `StreamOptions` observer; it never probes or
-  owns provider persistence.
+  owns provider persistence. It has its own rules for 401, 402, 403 and 404 and
+  reads the failure table for a 429: a spent quota or balance rests the account
+  until its stated reset or for 30 minutes (Gemini per-model quotas rest only
+  that model), a model outside the plan rests only that model, and a rate limit
+  that outlasted the request retry rests the account for 90 seconds.
 
 - `tool_args.rs` finalizes streamed tool-call argument text for the
   OpenAI-compatible (`providers/openai.rs`, which serves Ollama, llama.cpp and
@@ -130,8 +156,9 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   Unsigned calls omit the field. Verify with `cargo test --locked -p ocean-protocol --lib providers::google::tests`.
   Direct helper tests pin recursive schema projection and thinking-level mapping
   for Gemini 2.5, 3, and `models/`-prefixed Gemini 4 IDs.
-- Gemini HTTP 429 responses with a structured daily request or input-token
-  quota violation return the original provider error for pre-stream handling.
+- Gemini HTTP 429 responses with a structured daily quota violation (a
+  `quotaId` that starts with `Generate` and contains `PerDay`) return the
+  original provider error for pre-stream handling.
   This decision applies to the current request and model.
 - Keep provider-specific behavior isolated behind protocol abstractions.
 - Do not leak provider quirks into shared `ocean-core` types unless the shared contract intentionally changes.
