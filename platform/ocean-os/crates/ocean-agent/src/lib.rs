@@ -1502,8 +1502,8 @@ impl AgentRuntime {
         // otherwise send (see `refreshed_global_snapshot`).
         let global_snapshot = self.refreshed_global_snapshot(&env);
         let mut turn_snapshot: RuntimeState = turn_state.unwrap_or_else(|| global_snapshot.clone());
-        let primary = &turn_snapshot.provider_config.selection.provider;
-        if *primary == ProviderId::ClaudeCode
+        let primary = &turn_snapshot.provider_config.selection;
+        if primary.provider == ProviderId::ClaudeCode
             || (!turn_snapshot.provider_config.readiness().ok
                 && ocean_providers::has_claude_fallback_matching(&env, primary, |selection| {
                     control.permits_fallback(selection)
@@ -1872,7 +1872,7 @@ impl AgentRuntime {
                 // A ready unrelated primary never waits on Claude's issuer.
                 if ocean_providers::has_claude_fallback_matching(
                     env,
-                    &attempted_provider,
+                    &state.provider_config.selection,
                     |selection| control.permits_fallback(selection),
                 ) && !self
                     .provider_quarantine
@@ -2075,14 +2075,16 @@ impl AgentRuntime {
                 HookOutcome::Block { reason } => reason,
             };
             let remaining = turn_budget.saturating_sub(model_rounds);
-            if stop_reason == "max_turns" || remaining == 0 {
+            if matches!(stop_reason, "max_turns" | "repeat") || remaining == 0 {
                 tracing::info!(
                     %session_id,
                     model_rounds,
                     turn_budget,
                     "stop hook blocked turn release, but max_turns budget is exhausted"
                 );
-                stop_reason = "max_turns";
+                if stop_reason != "repeat" {
+                    stop_reason = "max_turns";
+                }
                 break;
             }
             tracing::info!(
@@ -2942,6 +2944,7 @@ impl AgentRuntime {
         session.last_turn_status = Some(
             match (result.stop_reason.as_str(), result.ok) {
                 ("max_turns", _) => "max_turns",
+                ("repeat", _) => "repeat",
                 (_, true) => "completed",
                 (_, false) => "failed",
             }
@@ -3880,11 +3883,19 @@ impl AgentRuntime {
             code_intelligence,
             structural_edits,
             command_output_minimization,
+            context_window: Some(snapshot.model.context_window),
             // IDE01: deferred LSP diagnostics are not yet bound to a daemon
             // turn; `None` keeps every code tool's result byte-identical.
             mutation_sink: None,
         };
         let mut tools = self.capabilities.tools_for_session(&tool_ctx).await;
+        if lean_tool_route(
+            &snapshot.provider_config.selection,
+            snapshot.model.context_window,
+        ) {
+            let dead = self.capabilities.unavailable_tool_names(&tool_ctx).await;
+            tools.retain(|tool| !dead.contains(tool.name()));
+        }
         // From here until this turn ends (finished, failed or cancelled) the
         // session's browser counts as in use; see `BrowserTurn`.
         let _browser_turn = BrowserTurn::start(self.browser.clone(), session_id.to_string());
@@ -4338,7 +4349,11 @@ impl AgentRuntime {
             }
         }
         if run.stopped_at_turn_limit {
-            stderr.push_str("stopped at max turns\n");
+            stderr.push_str(if run.stop_reason == "repeat" {
+                "stopped after repeating the same step\n"
+            } else {
+                "stopped at max turns\n"
+            });
         }
 
         let usage = TokenUsage {
@@ -4738,6 +4753,15 @@ fn positive_env_u32(name: &str) -> Option<u32> {
         .ok()
         .and_then(|raw| raw.trim().parse().ok())
         .filter(|value| *value > 0)
+}
+
+/// Below this many tokens of context, tools that cannot work are left out.
+const LEAN_TOOL_CONTEXT_WINDOW: u32 = 65_536;
+
+/// Whether a turn on this route should not spend its room on tools that cannot
+/// work right now: anything served locally, and small-context hosted models.
+fn lean_tool_route(selection: &ocean_providers::ModelSelection, context_window: u32) -> bool {
+    ocean_providers::is_local_selection(selection) || context_window < LEAN_TOOL_CONTEXT_WINDOW
 }
 
 fn effective_max_turns(requested: Option<u32>) -> u32 {
@@ -6284,6 +6308,8 @@ fn model_from_selection(selection: &ocean_providers::ModelSelection) -> anyhow::
             Ok(model)
         }
         ProviderId::Anthropic => Ok(match selection.model.as_str() {
+            "claude-opus-5-6" => Model::anthropic_claude_opus_5_6(),
+            "claude-sonnet-5-6" => Model::anthropic_claude_sonnet_5_6(),
             "claude-opus-5-5" => Model::anthropic_claude_opus_5_5(),
             "claude-sonnet-5-5" => Model::anthropic_claude_sonnet_5_5(),
             "claude-opus-5" => Model::anthropic_claude_opus_5(),
@@ -6311,6 +6337,8 @@ fn model_from_selection(selection: &ocean_providers::ModelSelection) -> anyhow::
             }
         }),
         ProviderId::ClaudeCode => Ok(match selection.model.as_str() {
+            "claude-code-opus-5-6" | "claude-opus-5-6" => Model::anthropic_claude_opus_5_6(),
+            "claude-code-sonnet-5-6" | "claude-sonnet-5-6" => Model::anthropic_claude_sonnet_5_6(),
             "claude-code-opus-5-5" | "claude-opus-5-5" => Model::anthropic_claude_opus_5_5(),
             "claude-code-sonnet-5-5" | "claude-sonnet-5-5" => Model::anthropic_claude_sonnet_5_5(),
             // The claude-code alias maps to the REAL Anthropic API model id on
@@ -9287,7 +9315,11 @@ mod tests {
             "child failed:\n{stdout}\n{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0, "temp HOME untouched");
+        assert_eq!(
+            std::fs::read_dir(&home).unwrap().count(),
+            0,
+            "temp HOME untouched"
+        );
     }
 
     #[test]
@@ -9356,12 +9388,25 @@ mod tests {
         let cases = [
             (vec![tool.clone()], "max_turns", note, true),
             (vec![tool.clone(), reply("")], "max_turns", note, false),
-            (vec![tool, reply("Summary.")], "max_turns", note, false),
+            (
+                vec![tool.clone(), reply("Summary.")],
+                "max_turns",
+                note,
+                false,
+            ),
             (vec![reply("Done.")], "completed", "Done.", false),
+            (
+                [vec![tool; 6], vec![reply("Stuck on this step.")]].concat(),
+                "repeat",
+                "Stuck on this step.",
+                false,
+            ),
         ];
 
         for (rounds, status, expected_text, context_is_floor) in cases {
-            let max_turns = rounds.len();
+            let model_rounds = rounds.len();
+            // A repeat stop is only a repeat stop with rounds left to spend.
+            let max_turns = model_rounds + if status == "repeat" { 5 } else { 0 };
             let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             runtime.test_turn_provider =
                 Some(TestCompactProvider(Arc::new(ScriptedTurnProvider {
@@ -9392,9 +9437,12 @@ mod tests {
 
             assert!(res.ok, "{}", res.stderr);
             assert_eq!(res.stop_reason, status);
-            assert_eq!(res.model_rounds, max_turns as u32);
+            assert_eq!(res.model_rounds, model_rounds as u32);
             assert!(res.stdout.contains(expected_text), "{}", res.stdout);
-            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), max_turns);
+            assert_eq!(
+                calls.load(std::sync::atomic::Ordering::SeqCst),
+                model_rounds
+            );
             assert_eq!(res.usage.context_is_floor, context_is_floor);
             if context_is_floor {
                 assert_eq!(res.usage.context_tokens, 40_000);
@@ -9402,8 +9450,8 @@ mod tests {
             let detail = runtime.session_detail(session_id).unwrap();
             assert_eq!(detail.last_turn_status.as_deref(), Some(status));
             assert_eq!(detail.last_turn_error, None);
-            assert_eq!(detail.model_rounds, max_turns as u32);
-            assert_eq!(detail.last_turn_model_rounds, Some(max_turns as u32));
+            assert_eq!(detail.model_rounds, model_rounds as u32);
+            assert_eq!(detail.last_turn_model_rounds, Some(model_rounds as u32));
             let turn = detail.durable_turn.as_ref().unwrap();
             assert_eq!(Some(turn.request_id), res.request_id);
             assert_eq!(turn.accepted_user_boundary, Some(1));
@@ -9413,6 +9461,40 @@ mod tests {
             assert!(last.text.contains(expected_text), "{}", last.text);
         }
         let _ = std::fs::remove_dir_all(config_dir);
+    }
+
+    #[test]
+    fn lean_tool_route_is_local_or_small() {
+        for (provider, base_url, context_window, lean) in [
+            (ProviderId::Ollama, "http://127.0.0.1:1", 200_000, true),
+            (ProviderId::LlamaCpp, "http://127.0.0.1:1", 200_000, true),
+            (ProviderId::Mesh, "http://127.0.0.1:1", 200_000, true),
+            (
+                ProviderId::OpenAi,
+                "https://api.openai.com/v1",
+                32_000,
+                true,
+            ),
+            (
+                ProviderId::OpenAi,
+                "https://api.openai.com/v1",
+                200_000,
+                false,
+            ),
+        ] {
+            let selection = ocean_providers::ModelSelection {
+                provider: provider.clone(),
+                model: "fixture".into(),
+                base_url: base_url.into(),
+                context_window,
+                max_output_tokens: 1_024,
+            };
+            assert_eq!(
+                lean_tool_route(&selection, context_window),
+                lean,
+                "{provider:?} {context_window}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -14564,10 +14646,14 @@ done
         .await
         .unwrap();
         assert!(unrelated.ok, "{}", unrelated.stderr);
-        assert!(!ocean_providers::has_claude_fallback(
-            &env,
-            &ProviderId::Ollama
-        ));
+        let local = ocean_providers::ModelSelection {
+            provider: ProviderId::Ollama,
+            model: "local".into(),
+            base_url: "http://127.0.0.1:11434".into(),
+            context_window: 8192,
+            max_output_tokens: 1024,
+        };
+        assert!(!ocean_providers::has_claude_fallback(&env, &local));
         release.send(()).unwrap();
         let (response, ()) = tokio::join!(
             runtime.prompt(prompt_req("hello", None), PromptControl::yolo(false)),

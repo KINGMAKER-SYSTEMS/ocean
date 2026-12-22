@@ -1034,4 +1034,40 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "abcdef\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    fn tool_in(cwd: &Path) -> LspTool {
+        LspTool::new(cwd.to_path_buf(), None)
+    }
+
+    #[test]
+    fn resolve_file_keeps_absolute_path() {
+        let cwd = std::env::temp_dir().join("ocean-lsp-cwd");
+        let abs = std::env::temp_dir().join("elsewhere").join("a.rs");
+        let got = tool_in(&cwd)
+            .resolve_file(&json!({ "file": abs.to_str().unwrap() }))
+            .unwrap();
+        assert_eq!(got, abs);
+    }
+
+    #[test]
+    fn resolve_file_joins_relative_path_to_cwd() {
+        let cwd = std::env::temp_dir().join("ocean-lsp-cwd");
+        let got = tool_in(&cwd)
+            .resolve_file(&json!({ "file": "src/a.rs" }))
+            .unwrap();
+        assert_eq!(got, cwd.join("src/a.rs"));
+    }
+
+    #[test]
+    fn resolve_file_errors_when_file_missing_or_not_a_string() {
+        let tool = tool_in(&std::env::temp_dir());
+        assert_eq!(
+            tool.resolve_file(&json!({})),
+            Err("missing 'file'".to_string())
+        );
+        assert_eq!(
+            tool.resolve_file(&json!({ "file": 42 })),
+            Err("missing 'file'".to_string())
+        );
+    }
 }

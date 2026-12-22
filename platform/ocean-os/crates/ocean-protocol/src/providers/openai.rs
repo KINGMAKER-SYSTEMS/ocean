@@ -1608,6 +1608,40 @@ fn tickets_ahead(
 #[cfg(unix)]
 const GATE_RECOVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How often a waiting turn logs the status of its line.
+#[cfg(unix)]
+const GATE_STATUS_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether a waiting turn should log its line now: when the wait starts, then
+/// once per [`GATE_STATUS_LOG_EVERY`].
+#[cfg(unix)]
+struct GateStatusLog {
+    last: Option<std::time::Instant>,
+}
+
+#[cfg(unix)]
+impl GateStatusLog {
+    fn due(&mut self, now: std::time::Instant) -> bool {
+        let due = self
+            .last
+            .is_none_or(|last| now.saturating_duration_since(last) >= GATE_STATUS_LOG_EVERY);
+        if due {
+            self.last = Some(now);
+        }
+        due
+    }
+}
+
+/// The status line for the queue `key` in `dir`, if it can be read.
+#[cfg(unix)]
+fn gate_status_line(dir: &std::path::Path, key: u64) -> Option<String> {
+    gate_status(dir)
+        .ok()?
+        .into_iter()
+        .find(|status| status.key == key)
+        .map(|status| status.to_string())
+}
+
 /// One look at the line: the slot file this turn now holds, or `None` to wait.
 #[cfg(unix)]
 fn poll_host_slot(
@@ -1683,10 +1717,18 @@ async fn acquire_host_key(
     // letting the turn in would run it beside the slot's holder. Only an error
     // that lasts GATE_RECOVERY falls back to the per-process gate.
     let mut failing_since: Option<std::time::Instant> = None;
+    let mut status_log = GateStatusLog { last: None };
     loop {
         match poll_host_slot(dir, key, slots, &ticket.path) {
             Ok(Some(file)) => return Ok(Some(file)),
-            Ok(None) => failing_since = None,
+            Ok(None) => {
+                failing_since = None;
+                if status_log.due(std::time::Instant::now()) {
+                    if let Some(line) = gate_status_line(dir, key) {
+                        tracing::info!("{line}");
+                    }
+                }
+            }
             Err(error) => {
                 let since = *failing_since.get_or_insert_with(std::time::Instant::now);
                 if since.elapsed() >= GATE_RECOVERY {
@@ -1855,6 +1897,10 @@ impl Provider for OpenAiProvider {
         // dated/snapshot response model string.
         let preserve_requested_model = model.supports_dynamic_tools();
         let cancel_for_stream = cancel.clone();
+        // Small local models print calls as text; see `text_tool_calls`. Never
+        // read a call out of a round that offered no tools.
+        let reads_text_calls = matches!(provider.as_str(), "ollama" | "llama-cpp" | "mesh")
+            && !context.tools.is_empty();
 
         let s = stream! {
             let _mesh_permit = mesh_permit;
@@ -2203,6 +2249,24 @@ impl Provider for OpenAiProvider {
                 text_buf = merge.cleaned_text;
                 salvaged_calls = merge.surviving;
             }
+            if reads_text_calls
+                && tool_calls.is_empty()
+                && salvaged_calls.is_empty()
+                && matches!(stop, StopReason::Stop | StopReason::ToolUse)
+            {
+                if let Some((cleaned, calls, format)) =
+                    super::text_tool_calls::salvage_local_text_tool_calls(&text_buf)
+                {
+                    tracing::warn!(
+                        format,
+                        count = calls.len(),
+                        "salvaged tool calls a local model wrote as text"
+                    );
+                    stop = StopReason::ToolUse;
+                    text_buf = cleaned;
+                    salvaged_calls = calls;
+                }
+            }
 
             let mut out_content: Vec<Content> = Vec::new();
             if !thinking_buf.is_empty() {
@@ -2271,6 +2335,113 @@ impl Provider for OpenAiProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn local_text_tool_calls_run_only_on_local_routes_with_tools() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let text_call = include_str!("../../tests/fixtures/local_text_tool_call.sse");
+        let with_structured = text_call.replacen(
+            "\"content\":\"Looking up.",
+            concat!(
+                "\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",",
+                "\"function\":{\"name\":\"ls\",\"arguments\":\"{}\"}}],\"content\":\"Looking up."
+            ),
+            1,
+        );
+        assert_ne!(with_structured, text_call);
+        let filtered = text_call.replace("\"stop\"", "\"content_filter\"");
+        let lookup = ("lookup", serde_json::json!({"query": "ocean"}));
+        let ls = ("ls", serde_json::json!({}));
+        for (provider, body, tools, calls, reason) in [
+            (
+                "ollama",
+                text_call,
+                true,
+                vec![&lookup],
+                StopReason::ToolUse,
+            ),
+            ("mesh", text_call, true, vec![&lookup], StopReason::ToolUse),
+            ("ollama", text_call, false, vec![], StopReason::Stop),
+            ("openai", text_call, true, vec![], StopReason::Stop),
+            (
+                "ollama",
+                &with_structured,
+                true,
+                vec![&ls],
+                StopReason::ToolUse,
+            ),
+            ("ollama", &filtered, true, vec![], StopReason::Error),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let server = tokio::spawn(async move {
+                // Any earlier probe connection gets the same answer.
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut buf = [0u8; 64 * 1024];
+                    let _ = socket.read(&mut buf).await;
+                    let _ = socket.write_all(response.as_bytes()).await;
+                }
+            });
+            let mut model = openai_model();
+            model.provider = provider.into();
+            model.base_url = format!("http://{address}/v1");
+            let mut context = Context {
+                messages: vec![Message::user_text("fixture")],
+                ..Default::default()
+            };
+            if tools {
+                context.tools = vec![crate::types::Tool {
+                    name: "lookup".into(),
+                    description: "looks things up".into(),
+                    parameters: serde_json::json!({"type": "object", "properties": {}}),
+                }];
+            }
+            let options = StreamOptions {
+                api_key: Some("synthetic-key".into()),
+                ..Default::default()
+            };
+            let case = format!("{provider}, tools={tools}, {reason:?}");
+            let probe = async {
+                let mut stream = OpenAiProvider::new()
+                    .stream(&model, &context, &options)
+                    .await
+                    .unwrap();
+                while let Some(event) = stream.next().await {
+                    if let AssistantMessageEvent::Done { reason, message } = event.unwrap() {
+                        return (reason, message);
+                    }
+                }
+                panic!("{case}: no final message");
+            };
+            let (got, message) = tokio::time::timeout(std::time::Duration::from_secs(10), probe)
+                .await
+                .unwrap();
+            server.abort();
+            assert_eq!(got, reason, "{case}");
+            let got_calls: Vec<_> = message
+                .content
+                .iter()
+                .filter_map(|c| match c {
+                    Content::ToolCall {
+                        name, arguments, ..
+                    } => Some((name.as_str(), arguments.clone())),
+                    _ => None,
+                })
+                .collect();
+            let want: Vec<_> = calls.into_iter().cloned().collect();
+            assert_eq!(got_calls, want, "{case}");
+            let text: String = message.content.iter().filter_map(|c| c.as_text()).collect();
+            let salvaged = want.iter().any(|(name, _)| *name == "lookup");
+            assert_eq!(text.contains("<tool_call>"), !salvaged, "{case}: {text}");
+            assert!(text.starts_with("Looking up."), "{case}: {text}");
+        }
+    }
 
     #[tokio::test]
     async fn structured_tool_calls_require_explicit_compatible_finish() {
@@ -2805,6 +2976,29 @@ mod tests {
             "dropped duplicate still has its markup stripped: {:?}",
             merge.cleaned_text
         );
+    }
+
+    // The same call sent twice, broken as a structured call and whole as text:
+    // the whole copy runs and the broken copy keeps its marker, so it is refused
+    // with a reason. Deliberately not merged by name, which could hide a second,
+    // different broken call.
+    #[test]
+    fn dsml_mixed_turn_runs_salvaged_copy_and_keeps_marked_structured_copy() {
+        let marked = crate::tool_args::finalize_tool_arguments(r#"{"path": "a"#);
+        assert!(crate::tool_args::invalid_tool_arguments_message(&marked).is_some());
+        let structured = vec![("read".to_string(), marked.clone())];
+        let text = concat!(
+            "<|DSML|tool_calls><|DSML|invoke name=\"read\">",
+            "<|DSML|parameter name=\"path\">a.rs</|DSML|parameter>",
+            "</|DSML|invoke></|DSML|tool_calls>",
+        );
+        let merge = merge_dsml_salvage(true, text, &structured).expect("salvage fires");
+        assert_eq!(
+            merge.surviving,
+            vec![("read".to_string(), serde_json::json!({"path": "a.rs"}))]
+        );
+        assert!(merge.forces_tool_use);
+        assert_eq!(structured, vec![("read".to_string(), marked)]);
     }
 
     // Non-leaker model: DSML-looking text is left entirely untouched (no
@@ -4465,6 +4659,32 @@ mod tests {
         assert_eq!(tickets_ahead(&dir, key, &mine).unwrap(), 0);
         assert!(!stale.exists(), "an old orphan is swept");
         assert!(fresh.exists(), "a fresh pending ticket is left alone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A waiting turn logs its line when the wait starts and once a minute
+    /// after, and the line it logs is the one for its own queue.
+    #[cfg(unix)]
+    #[test]
+    fn a_wait_logs_the_gate_status_at_the_start_and_each_minute() {
+        let start = std::time::Instant::now();
+        let mut log = GateStatusLog { last: None };
+        assert!(log.due(start), "the wait starts with a line");
+        assert!(!log.due(start + std::time::Duration::from_secs(59)));
+        assert!(log.due(start + GATE_STATUS_LOG_EVERY));
+        assert!(!log.due(start + GATE_STATUS_LOG_EVERY + std::time::Duration::from_secs(1)));
+        assert!(log.due(start + GATE_STATUS_LOG_EVERY * 2));
+
+        let dir = std::env::temp_dir().join(format!("ocean-gate-line-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let key = gate_key("http://127.0.0.1:9/v1", "m");
+        assert_eq!(gate_status_line(&dir, key), None);
+        std::fs::create_dir_all(&dir).unwrap();
+        let waiting = take_ticket(&dir, key).unwrap();
+        let line = gate_status_line(&dir, key).unwrap();
+        assert!(line.starts_with(&format!("model-gate {key:016x} live 0/0, queued 1")));
+        assert_eq!(gate_status_line(&dir, key ^ 1), None);
+        drop(waiting);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

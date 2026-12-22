@@ -3229,6 +3229,47 @@ mod tests {
         drop(guard);
     }
 
+    fn workflow_guard_brief(cwd: Option<&str>) -> TurnBrief {
+        TurnBrief {
+            session_id: "workflow-guard".to_string(),
+            prompt: "review the pull request workflow".to_string(),
+            cwd: cwd.map(str::to_string),
+            client_type: None,
+        }
+    }
+
+    fn assert_empty_inspection(inspection: &WorkflowInspection) {
+        assert_eq!(inspection.indexed, 0);
+        assert_eq!(inspection.candidates, 0);
+        assert!(inspection.selected.is_empty());
+    }
+
+    #[test]
+    fn workflows_for_brief_returns_empty_without_cwd() {
+        let brief = workflow_guard_brief(None);
+        assert!(workflows_for_brief(&brief, 5).is_empty());
+        assert_empty_inspection(&workflows_inspection_for_brief(&brief, 5));
+    }
+
+    #[test]
+    fn workflows_for_brief_returns_empty_for_blank_cwd() {
+        let brief = workflow_guard_brief(Some("   "));
+        assert!(workflows_for_brief(&brief, 5).is_empty());
+        assert_empty_inspection(&workflows_inspection_for_brief(&brief, 5));
+    }
+
+    #[test]
+    fn workflows_for_brief_returns_empty_when_workflow_dir_is_missing() {
+        // A fresh tempdir per test gives a unique cache key, so no other test's
+        // cached index can leak in.
+        let tmp = TempDir::new().unwrap();
+        let cwd = tmp.path().to_str().unwrap().to_string();
+        let brief = workflow_guard_brief(Some(&cwd));
+        assert!(!tmp.path().join("docs/orchestrator/workflows").exists());
+        assert!(workflows_for_brief(&brief, 5).is_empty());
+        assert_empty_inspection(&workflows_inspection_for_brief(&brief, 5));
+    }
+
     // ---- per-turn consult selection: real Foreman turns (2026-12-10) ----
     //
     // The operator's chat with the factory console ("the Foreman") got a

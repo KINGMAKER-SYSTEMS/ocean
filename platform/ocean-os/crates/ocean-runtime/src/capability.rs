@@ -247,6 +247,9 @@ pub struct SessionContext {
     /// Live events, checkpoints, and saved session history always keep the raw
     /// tool text.
     pub command_output_minimization: bool,
+    /// The model's context window in tokens, when known. Tools with elastic
+    /// output (browser page reads) size it to this.
+    pub context_window: Option<u32>,
     /// Deferred consumer of committed code-tool writes (IDE01). When set, the
     /// built-in `write`, `edit` and `hashline_edit` report each committed file
     /// to it; `None` (the default) leaves their results unchanged.
@@ -268,6 +271,7 @@ impl std::fmt::Debug for SessionContext {
                 "command_output_minimization",
                 &self.command_output_minimization,
             )
+            .field("context_window", &self.context_window)
             .field("mutation_sink", &self.mutation_sink.is_some())
             .finish()
     }
@@ -298,6 +302,7 @@ impl Default for SessionContext {
             artifacts: false,
             structural_edits: false,
             command_output_minimization: false,
+            context_window: None,
             mutation_sink: None,
         }
     }
@@ -338,6 +343,13 @@ pub trait CapabilityProvider: Send + Sync {
     /// Coarse health for diagnostics. Defaults to [`ProviderHealth::Ready`].
     async fn health(&self) -> ProviderHealth {
         ProviderHealth::Ready
+    }
+
+    /// Whether this provider's tools may be left out of the request, on routes
+    /// with little room, while it reports [`ProviderHealth::Unavailable`]. Off by
+    /// default: a server that is down for a moment must not lose its tools.
+    fn omit_when_unavailable(&self) -> bool {
+        false
     }
 
     /// The session-scoped artifact store this provider owns, if any (W3). The
@@ -653,6 +665,22 @@ impl CapabilityRegistry {
     /// The registered providers, in order.
     pub fn providers(&self) -> &[Arc<dyn CapabilityProvider>] {
         &self.providers
+    }
+
+    /// Names of tools that cannot work right now and whose provider agrees to
+    /// leave them out ([`CapabilityProvider::omit_when_unavailable`]). They stay
+    /// registered; the caller decides whether to send them.
+    pub async fn unavailable_tool_names(&self, ctx: &SessionContext) -> HashSet<String> {
+        let mut names = HashSet::new();
+        for provider in &self.providers {
+            if provider.omit_when_unavailable()
+                && provider.health().await == ProviderHealth::Unavailable
+            {
+                let tools = provider.tools(ctx).await;
+                names.extend(tools.iter().map(|tool| tool.name().to_string()));
+            }
+        }
+        names
     }
 
     /// Flatten all providers' tools for this session, deduped by name
@@ -1045,6 +1073,7 @@ mod tests {
             code_intelligence: true,
             structural_edits: false,
             command_output_minimization: false,
+            context_window: None,
             mutation_sink: None,
         }
     }
@@ -1087,6 +1116,53 @@ mod tests {
 
     fn names(tools: &[SharedTool]) -> Vec<String> {
         tools.iter().map(|t| t.name().to_string()).collect()
+    }
+
+    /// Unavailable, and never said its tools may be left out.
+    struct DownProvider;
+    #[async_trait]
+    impl CapabilityProvider for DownProvider {
+        fn id(&self) -> &str {
+            "down"
+        }
+        async fn tools(&self, _ctx: &SessionContext) -> Vec<SharedTool> {
+            vec![Arc::new(FakeTool {
+                name: "down_tool".into(),
+                desc: "fake".into(),
+            })]
+        }
+        async fn health(&self) -> ProviderHealth {
+            ProviderHealth::Unavailable
+        }
+    }
+
+    #[tokio::test]
+    async fn only_opted_in_unavailable_tools_may_be_left_out() {
+        use crate::tools::browser::BrowserProvider;
+        let browser = Arc::new(BrowserProvider::new(
+            PathBuf::from("/unused"),
+            None,
+            None,
+            None,
+        ));
+        let offered: HashSet<String> = names(&browser.tools(&ctx()).await).into_iter().collect();
+        assert_eq!(offered.len(), 19);
+        let registry = CapabilityRegistry::new(vec![
+            Arc::new(BuiltinProvider::new()),
+            browser,
+            Arc::new(DownProvider),
+        ]);
+        let left_out = registry.unavailable_tool_names(&ctx()).await;
+        if cfg!(feature = "legacy-chromium") {
+            assert!(left_out.is_empty(), "a working browser keeps its tools");
+        } else {
+            assert_eq!(left_out, offered);
+        }
+        // Still registered either way.
+        let all: HashSet<String> = names(&registry.tools_for_session(&ctx()).await)
+            .into_iter()
+            .collect();
+        assert!(offered.is_subset(&all) && all.contains("down_tool"));
     }
 
     #[tokio::test]
@@ -1445,6 +1521,7 @@ mod tests {
             code_intelligence: true,
             structural_edits: false,
             command_output_minimization: false,
+            context_window: None,
             mutation_sink: None,
         };
         let got = provider.tools(&no_sess).await;
@@ -1508,6 +1585,7 @@ mod tests {
             code_intelligence: true,
             structural_edits: false,
             command_output_minimization: false,
+            context_window: None,
             mutation_sink: None,
         };
         let got = provider.tools(&no_sess).await;
