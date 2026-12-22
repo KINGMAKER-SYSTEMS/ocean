@@ -22269,18 +22269,20 @@ esac
         assert_eq!(renamed["title_source"], "user");
         assert_eq!(renamed["model"], other.id);
         assert_eq!(renamed["config_revision"].as_u64(), revision_before);
-        let history = state.agent_events.history.lock().unwrap();
-        let new_events: Vec<_> = history.iter().skip(events_before).collect();
-        assert_eq!(new_events.len(), 1);
-        assert!(matches!(
-            &new_events[0].event,
-            AgentTurnEvent::Extension { extension, payload, scope }
-                if extension == "ocean.session_title_changed"
-                    && *scope == Some(AgentSessionId(core_id))
-                    && payload["title"] == "renamed once more"
-                    && payload["title_source"] == "user"
-        ));
-        drop(history);
+        {
+            // Scope the std lock so the guard is released before the next `.await`.
+            let history = state.agent_events.history.lock().unwrap();
+            let new_events: Vec<_> = history.iter().skip(events_before).collect();
+            assert_eq!(new_events.len(), 1);
+            assert!(matches!(
+                &new_events[0].event,
+                AgentTurnEvent::Extension { extension, payload, scope }
+                    if extension == "ocean.session_title_changed"
+                        && *scope == Some(AgentSessionId(core_id))
+                        && payload["title"] == "renamed once more"
+                        && payload["title_source"] == "user"
+            ));
+        }
 
         // Positional arrays (e.g. `[null, "Renamed"]`) and empty `{}` bodies
         // must be rejected as invalid_request without mutating the session.
