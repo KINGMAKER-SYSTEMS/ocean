@@ -7,6 +7,8 @@
 //! the backend. The first line that does not run ends the batch, because the
 //! lines after it were written for a screen that never came.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -78,8 +80,24 @@ pub struct Outcome {
     pub asks: Option<String>,
 }
 
+/// Ends the batch that runs now, from any thread. Lines written for an earlier
+/// look are refused after it, so going on takes a new look.
+#[derive(Debug, Clone, Default)]
+pub struct Interrupt(Arc<AtomicU64>);
+
+impl Interrupt {
+    pub fn now(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+    fn count(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
 struct Seen {
     seq: u32,
+    /// The interrupts so far when the look began.
+    interrupts: u64,
     map: Mapping,
     elements: Vec<AxElement>,
     table: Option<Elements>,
@@ -104,6 +122,9 @@ pub struct Hands {
     arbiter: InputArbiter,
     rules: Rules,
     typed: TypedLine,
+    interrupt: Interrupt,
+    /// Only saying what each line would do ([`Self::decide`]).
+    deciding: bool,
 }
 
 impl Hands {
@@ -121,7 +142,17 @@ impl Hands {
             seen: None,
             arbiter: InputArbiter::new(),
             typed: TypedLine::default(),
+            interrupt: Interrupt::default(),
+            deciding: false,
         }
+    }
+
+    pub fn interrupt(&self) -> Interrupt {
+        self.interrupt.clone()
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.cfg.mode
     }
 
     pub fn on_confirm(&mut self, confirm: Confirm) {
@@ -154,6 +185,7 @@ impl Hands {
     pub fn look(&mut self) -> Result<Look, String> {
         // A failed look leaves nothing to act on.
         self.seen = None;
+        let interrupts = self.interrupt.count();
         self.check_stopped()?;
         if !self.may_look {
             return Err("no screen: the user has not accepted who receives it".into());
@@ -188,6 +220,7 @@ impl Hands {
         }
         self.seen = Some(Seen {
             seq: self.seq,
+            interrupts,
             map: Mapping {
                 region: plan.region,
                 frame: size,
@@ -209,7 +242,8 @@ impl Hands {
     /// blank lines are left out of the answer. Blocks until the last line ran.
     pub fn act(&mut self, seq: u32, text: &str) -> Result<Vec<Outcome>, String> {
         self.check_stopped()?;
-        let Some(seen) = self.seen.as_ref().filter(|s| s.seq == seq) else {
+        let now = self.interrupt.count();
+        let Some(seen) = self.seen.as_ref().filter(|s| s.seq == seq && s.interrupts == now) else {
             return Err("stale_look: look at the screen again before acting".into());
         };
         let [w, h] = seen.map.frame.map(i64::from);
@@ -245,6 +279,26 @@ impl Hands {
         Ok(out)
     }
 
+    /// What [`Self::act`] would do with `text`, without doing any of it: which
+    /// lines are refused, which ask a person, and the input each would post.
+    pub fn decide(&mut self, seq: u32, text: &str) -> Result<Vec<Outcome>, String> {
+        let before = (self.rules.clone(), self.typed.clone());
+        self.deciding = true;
+        let out = self.act(seq, text);
+        self.deciding = false;
+        (self.rules, self.typed) = before;
+        // The user may have taken over meanwhile, and everything was let go.
+        if !self.cfg.mode.posts_nothing() && self.b.input.held().is_empty() {
+            self.rules.held.clear();
+        }
+        out
+    }
+
+    /// Nothing is posted, only planned.
+    fn dry(&self) -> bool {
+        self.deciding || self.cfg.mode == Mode::DryRun
+    }
+
     fn check_stopped(&self) -> Result<(), String> {
         match self.arbiter.kill.reason() {
             Some(why) => Err(format!("stopped: {why}")),
@@ -256,6 +310,14 @@ impl Hands {
     /// the batch while `busy`, except in the modes where they work elsewhere.
     fn check_user(&mut self, busy: bool) -> Result<(), String> {
         self.check_stopped()?;
+        if self
+            .seen
+            .as_ref()
+            .is_some_and(|s| s.interrupts != self.interrupt.count())
+        {
+            self.let_go();
+            return Err("interrupted: look at the screen again before acting".into());
+        }
         let busy = busy && !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
         let events = self.monitor.as_mut().map(|m| m()).unwrap_or_default();
         let mut took_over = false;
@@ -272,7 +334,7 @@ impl Hands {
 
     /// Let go of every key and button the agent holds. A held mouse button goes
     /// back to where it went down first, so nothing is dropped by accident.
-    fn let_go(&mut self) {
+    pub fn let_go(&mut self) {
         if self.cfg.mode.posts_nothing() || self.b.input.let_go().is_ok() {
             self.rules.held.clear();
         }
@@ -309,7 +371,7 @@ impl Hands {
     fn run(&mut self, c: &Command) -> Result<Ran, String> {
         self.check_user(true)?;
         let line = from_command(c)?;
-        let dry = self.cfg.mode == Mode::DryRun;
+        let dry = self.dry();
         if let Line::Wait { ms } = line {
             if !dry {
                 self.wait(Duration::from_millis(ms))?;
@@ -382,7 +444,7 @@ impl Hands {
     }
 
     fn post(&mut self, line: &Line, target: Option<TargetBinding>) -> Result<Ran, String> {
-        let dry = self.cfg.mode == Mode::DryRun;
+        let dry = self.dry();
         let planned = |planned: Vec<String>| Ran {
             via: "dry-run",
             planned,
@@ -451,7 +513,7 @@ impl Hands {
         if self.cfg.mode == Mode::Background && focuses {
             return Err("background_focus: this would bring the app to the front; use a point on the screen".into());
         }
-        if self.cfg.mode == Mode::DryRun {
+        if self.dry() {
             let verb = match action {
                 AxAction::Press => "press",
                 AxAction::Focus => "focus",

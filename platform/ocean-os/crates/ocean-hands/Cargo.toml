@@ -19,6 +19,12 @@ manual_is_multiple_of = "allow"
 manual_pop_if = "allow"
 
 [dependencies]
+# The tool seam `src/tools.rs` implements. Ocean's runtime never depends back.
+ocean-protocol.workspace = true
+ocean-runtime.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+tokio.workspace = true
 # Freefall's rules use look-around, which `regex` does not have. This is the
 # version they were measured with: on 0.16 two rules slow down faster than the
 # text grows (`tests/gate_backtracking.rs`).
@@ -28,5 +34,6 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+futures = "0.3"
 # The fixture's floats must parse to the exact doubles Python wrote.
 serde_json = { workspace = true, features = ["float_roundtrip"] }

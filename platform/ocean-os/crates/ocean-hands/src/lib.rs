@@ -14,3 +14,4 @@ pub mod instant;
 pub mod lines;
 pub mod pycompat;
 pub mod redact;
+pub mod tools;

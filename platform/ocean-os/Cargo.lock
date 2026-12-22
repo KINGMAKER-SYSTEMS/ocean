@@ -3606,10 +3606,16 @@ dependencies = [
 name = "ocean-hands"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "base64 0.22.1",
  "fancy-regex 0.20.2",
+ "futures",
+ "ocean-protocol",
+ "ocean-runtime",
  "regex",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

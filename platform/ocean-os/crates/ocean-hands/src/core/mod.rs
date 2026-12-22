@@ -16,5 +16,5 @@ pub mod run;
 pub mod safety;
 pub mod types;
 
-pub use run::{Config, Hands, Look, Outcome};
+pub use run::{Config, Hands, Interrupt, Look, Outcome};
 pub use types::Mode;
