@@ -193,6 +193,22 @@ fn project_session_cwd(root: &str) -> Option<String> {
     }
 }
 
+/// Resolve the `workspace_root` sent to `POST /v1/agent/sessions`.
+///
+/// A fresh launch or `⌘N` / `/new` leaves `cwd` empty when no project is
+/// selected, whereas the daemon refuses to guess a directory when both `cwd`
+/// and `project_id` are empty. Fall back to [`CHAT_WORKSPACE_ROOT`] (`/tmp`)
+/// for projectless chats while preserving explicit workspace roots and
+/// project-backed sessions verbatim.
+fn effective_session_create_cwd<'a>(cwd: &'a str, project_id: Option<&str>) -> &'a str {
+    let trimmed = cwd.trim();
+    if trimmed.is_empty() && project_id.is_none() {
+        CHAT_WORKSPACE_ROOT
+    } else {
+        trimmed
+    }
+}
+
 /// Default LiveKit room the header "Join room call" entry targets when no
 /// proxy config seeded one (native shell has no proxy in front). Mirrors the
 /// proxy's `DEFAULT_LIVEKIT_ROOM_ID`.
@@ -3120,6 +3136,7 @@ impl Daemon {
                     if restore_session_or_clear(&daemon, id, boot_intent).await
                         != SessionRestore::Missing
                     {
+                        daemon.fetch_sessions();
                         daemon.fetch_models();
                         daemon.fetch_projects();
                         return;
@@ -3128,6 +3145,7 @@ impl Daemon {
                 if daemon.session_id.get_untracked().is_none() {
                     daemon.connect();
                 }
+                daemon.fetch_sessions();
                 daemon.fetch_models();
                 daemon.fetch_projects();
                 return;
@@ -3171,6 +3189,7 @@ impl Daemon {
                         // their own: either way it is connected, and a fresh
                         // `connect()` below would reset its stream.
                         SessionRestore::Restored | SessionRestore::Superseded => {
+                            daemon.fetch_sessions();
                             daemon.fetch_models();
                             daemon.fetch_projects();
                             return;
@@ -3193,6 +3212,7 @@ impl Daemon {
                 if restore_session_or_clear(&daemon, id, boot_intent).await
                     != SessionRestore::Missing
                 {
+                    daemon.fetch_sessions();
                     daemon.fetch_models();
                     daemon.fetch_projects();
                     return;
@@ -3203,12 +3223,12 @@ impl Daemon {
             if daemon.session_id.get_untracked().is_none() {
                 daemon.connect();
             }
-            // Re-fetch the model catalogue now that the daemon URL is resolved.
-            // The eager fetch_models() at startup runs BEFORE bootstrap learns
-            // the real origin, so remotely (phone via tunnel) it hits the wrong
-            // URL and the picker ends up with an empty list (only the current
-            // model, learned later from the turn stream). Fetching here, against
-            // the now-correct origin, populates the full catalogue.
+            // Re-fetch the session list and model catalogue now that the daemon
+            // URL is resolved. The eager fetches at startup run BEFORE bootstrap
+            // learns the real origin, so remotely (phone via tunnel) they hit
+            // the wrong URL and leave the session/model pickers empty. Fetching
+            // here, against the now-correct origin, populates them reliably.
+            daemon.fetch_sessions();
             daemon.fetch_models();
             // Same rule as fetch_models: only after the origin is resolved.
             daemon.fetch_projects();
@@ -4436,9 +4456,10 @@ impl Daemon {
         spawn_local(async move {
             if session_id.is_none() {
                 let title_hint = session_title_hint(&prompt);
+                let workspace_root = effective_session_create_cwd(&cwd, project.as_deref());
                 let body = AgentSessionCreateRequest {
                     title: title_hint.as_deref(),
-                    workspace_root: &cwd,
+                    workspace_root,
                     project_id: project.as_deref(),
                     // A session's `client_type` is the stable surface MEDIUM
                     // (surface-web / surface-extension / surface-tauri), per the AGENTS.md session
@@ -13214,6 +13235,21 @@ mod tests {
         project.new_session();
         assert_eq!(project.project.get_untracked(), Some("p1".to_string()));
         assert_eq!(project.cwd.get_untracked(), "/srv/p1");
+    }
+
+    #[test]
+    fn effective_session_create_cwd_falls_back_to_tmp_only_for_empty_projectless_chat() {
+        assert_eq!(effective_session_create_cwd("", None), CHAT_WORKSPACE_ROOT);
+        assert_eq!(
+            effective_session_create_cwd("   ", None),
+            CHAT_WORKSPACE_ROOT
+        );
+        assert_eq!(effective_session_create_cwd("/repo/app", None), "/repo/app");
+        assert_eq!(effective_session_create_cwd("", Some("proj-1")), "");
+        assert_eq!(
+            effective_session_create_cwd(" /repo/proj ", Some("proj-1")),
+            "/repo/proj"
+        );
     }
 
     #[test]
