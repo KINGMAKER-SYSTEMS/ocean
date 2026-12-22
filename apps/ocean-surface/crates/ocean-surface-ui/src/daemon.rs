@@ -2369,6 +2369,8 @@ pub struct Daemon {
     /// turn_id of the in-flight turn, captured from TurnStarted — the halt
     /// button cancels this via POST /v1/requests/{id}/cancel.
     pub active_turn_id: RwSignal<Option<String>>,
+    /// The last turn the person stopped, so its partial reply stays unspoken.
+    pub halted_turn: RwSignal<Option<String>>,
     /// Latest `provider_waiting` report as (turn_id, elapsed_s). The voice path
     /// in `app.rs` turns it into at most one spoken notice per turn.
     pub provider_wait: RwSignal<Option<(String, u64)>>,
@@ -2949,6 +2951,7 @@ impl Daemon {
             project: RwSignal::new(load_persisted_project()),
             projects: RwSignal::new(Vec::new()),
             active_turn_id: RwSignal::new(None),
+            halted_turn: RwSignal::new(None),
             provider_wait: RwSignal::new(None),
             browser_active: RwSignal::new(false),
             browser_last_action: RwSignal::new(None),
@@ -3050,6 +3053,7 @@ impl Daemon {
             project: RwSignal::new(None),
             projects: RwSignal::new(Vec::new()),
             active_turn_id: RwSignal::new(None),
+            halted_turn: RwSignal::new(None),
             provider_wait: RwSignal::new(None),
             browser_active: RwSignal::new(false),
             browser_last_action: RwSignal::new(None),
@@ -5265,6 +5269,7 @@ impl Daemon {
         let Some(turn_id) = self.active_turn_id.get_untracked() else {
             return;
         };
+        self.halted_turn.set(Some(turn_id.clone()));
         self.cancel_request(turn_id);
     }
 

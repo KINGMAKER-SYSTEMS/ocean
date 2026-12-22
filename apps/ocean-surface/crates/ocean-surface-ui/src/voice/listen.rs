@@ -6,9 +6,10 @@
 //!
 //! 1. Acquire the mic once and route it through an `AnalyserNode`.
 //! 2. On every animation frame, read the time-domain samples, compute
-//!    [`vad::rms`], and feed it to a [`vad::VadCore`].
-//! 3. On `SpeechStart`, barge in (stop any TTS) and begin a `MediaRecorder`
-//!    segment. On `SpeechEnd`, stop the segment — its `onstop` uploads to STT,
+//!    [`vad::rms`], and feed it through a [`vad::SelfSpeechGuard`] to a
+//!    [`vad::VadCore`]. The guard holds back Ocean's own voice, and stops
+//!    playback when the person talks over it.
+//! 3. On `SpeechStart`, begin a `MediaRecorder` segment. On `SpeechEnd`, stop the segment — its `onstop` uploads to STT,
 //!    and the transcript flows through the same [`super::deliver_transcript`]
 //!    path, which routes it through the active hands-free state machine.
 //!
@@ -25,7 +26,7 @@ use web_sys::{
     AnalyserNode, AudioContext, MediaStream, MediaStreamAudioSourceNode, MediaStreamConstraints,
 };
 
-use super::vad::{self, VadCore, VadEvent};
+use super::vad::{self, GuardVerdict, SelfSpeechGuard, VadCore, VadEvent};
 use super::{
     segment_recorder_start, segment_recorder_stop, segment_recorder_stop_discard, SegmentRecorder,
 };
@@ -68,8 +69,8 @@ pub async fn start() -> Result<Rc<RefCell<ListenLoop>>, String> {
 
     // Request browser-level acoustic echo cancellation so the mic doesn't pick
     // up Ocean's own TTS coming out of the speakers. This is the first line of
-    // defense against the self-trigger loop; the software suppression window
-    // below (SELF_SPEAKING) is the second.
+    // defense against the self-trigger loop; `vad::SelfSpeechGuard`, which raises
+    // the bar while Ocean talks, is the second.
     let constraints = MediaStreamConstraints::new();
     let audio_opts = js_sys::Object::new();
     let set = |k: &str, v: bool| {
@@ -113,6 +114,7 @@ pub async fn start() -> Result<Rc<RefCell<ListenLoop>>, String> {
     // The per-frame VAD + segment driver. Reschedules itself via rAF until the
     // loop's `running` flag is cleared.
     let vad = Rc::new(RefCell::new(VadCore::new(SPEAK_THRESHOLD, HANGOVER_FRAMES)));
+    let mut guard = SelfSpeechGuard::default();
     let speech_frames = Rc::new(RefCell::new(0u32));
     let buf_len = analyser.fft_size() as usize;
     let segment = loop_state.borrow().segment.clone();
@@ -130,16 +132,18 @@ pub async fn start() -> Result<Rc<RefCell<ListenLoop>>, String> {
         }
         let mut samples = vec![0.0f32; buf_len];
         analyser.get_float_time_domain_data(&mut samples);
-        let energy = vad::rms(&samples);
+        let mut energy = vad::rms(&samples);
+        match guard.frame(energy, SPEAK_THRESHOLD, tts::is_playing()) {
+            GuardVerdict::Open => {}
+            // Silence, so words begun before the reply can still end.
+            GuardVerdict::Hold => energy = 0.0,
+            GuardVerdict::BargeIn => tts::stop(),
+        }
         let event = vad.borrow_mut().push(energy);
 
         match event {
             VadEvent::SpeechStart => {
                 *speech_frames.borrow_mut() = 1;
-                // Barge-in: if Ocean is talking, cut it off so we hear the user.
-                if tts::is_playing() {
-                    tts::stop();
-                }
                 // Streaming feedback: tell the orb we're now capturing speech.
                 super::set_hands_free_status(super::HandsFreeStatus::Listening);
                 segment_recorder_start(&segment, &stream_for_seg);

@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+pub mod speech;
+
 /// Stable identifier for a streamed event.
 pub type EventId = Uuid;
 

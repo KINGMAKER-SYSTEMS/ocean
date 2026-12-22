@@ -222,7 +222,8 @@ pub(super) async fn room_livekit_token(
 /// are deliberately fail-closed: Voice profile, `yolo: false`, and zero tools.
 /// The turn lives in its own throwaway session per call (`call:<room>`), tagged `client_type =
 /// "call-voice"`, so a call never pollutes a user's chat session. The reply is
-/// `res.stdout`, the full assistant text the runtime already streamed.
+/// `res.stdout`, the full assistant text the runtime already streamed, cleaned
+/// up for speech.
 ///
 /// Only constructed in the live (`livekit-tap`) build — the wake/answer lane is
 /// part of the live audio loop — so the default build allows it as dead code.
@@ -314,7 +315,7 @@ impl ocean_call::TurnRunner for DaemonTurnRunner {
             .await;
         emit_session_changed(&self.state.agent_events, AgentSessionId(session_id));
         if res.ok {
-            Ok(res.stdout)
+            Ok(ocean_core::speech::speakable(&res.stdout))
         } else {
             anyhow::bail!("agent turn failed: {}", res.stderr)
         }

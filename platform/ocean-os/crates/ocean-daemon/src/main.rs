@@ -10405,7 +10405,8 @@ async fn voice_tts_inner(
         .as_deref()
         .filter(|v| !v.trim().is_empty())
         .unwrap_or(voice_speech::DEFAULT_VOICE);
-    match voice_speech::speak(cfg, xai_url, xai_key, req.text.trim(), voice).await {
+    let text = ocean_core::speech::speakable(&req.text);
+    match voice_speech::speak(cfg, xai_url, xai_key, &text, voice).await {
         Ok(speech) => (
             StatusCode::OK,
             [

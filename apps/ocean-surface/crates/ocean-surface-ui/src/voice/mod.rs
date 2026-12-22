@@ -87,6 +87,8 @@ pub fn VoiceOrb(
     on_transcript: Callback<String>,
     /// Surface STT / mic errors to the shell (reuses the status line).
     on_status: Callback<String>,
+    /// Stop the running turn: the person said "stop".
+    on_cancel: Callback<()>,
     /// Gates spoken (TTS) replies; wired to the menu's "Spoken replies" row.
     muted: RwSignal<bool>,
     /// Dictation mode callback — if set, transcripts are handed off here instead
@@ -440,6 +442,7 @@ pub fn VoiceOrb(
     // grab them. All three are stable component-scoped handles; routing between
     // them is decided by each capture's stamped mode, not by swapping these.
     provide_voice_callback(on_transcript, on_status);
+    CANCEL_CB.with(|c| c.set(Some(on_cancel)));
     SPOKEN_MUTED.with(|c| c.set(Some(muted)));
     DICTATE_CB.with(|c| *c.borrow_mut() = on_dictate);
 
@@ -699,6 +702,31 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
+// Stops the running turn, the same way the Stop button does.
+thread_local! {
+    static CANCEL_CB: Cell<Option<Callback<()>>> = const { Cell::new(None) };
+}
+
+/// localStorage key for a person's own stop words, separated by commas.
+const CANCEL_PHRASES_KEY: &str = "ocean-voice-cancel-phrases";
+
+/// Whether `text` asks to stop the running turn (see [`mode::is_cancel_phrase`]).
+fn asks_to_stop(text: &str) -> bool {
+    let stored = web_sys::window()
+        .and_then(|w| w.local_storage().ok().flatten())
+        .and_then(|s| s.get_item(CANCEL_PHRASES_KEY).ok().flatten());
+    mode::is_cancel_phrase(text, stored.as_deref())
+}
+
+/// Silence Ocean and stop the running turn. Nothing is sent as a prompt, also
+/// when no turn is running.
+fn cancel_turn() {
+    tts::stop();
+    if let Some(cb) = CANCEL_CB.with(Cell::get) {
+        cb.run(());
+    }
+}
+
 fn provide_voice_callback(on_transcript: Callback<String>, on_status: Callback<String>) {
     VOICE_CB.with(|c| *c.borrow_mut() = Some((on_transcript, on_status)));
 }
@@ -852,12 +880,21 @@ fn submit_transcript(text: String) {
 /// from submitting after Off. When admitted, the route is chosen by
 /// `capture.mode`, not by whichever thread-local callback happens to be
 /// installed now: HandsFree runs the utterance decision and submits, Dictate
-/// appends to the composer for review, and push-to-talk auto-sends.
+/// appends to the composer for review, and push-to-talk auto-sends. In the two
+/// modes that send, a bare "stop" cancels the running turn instead.
 fn deliver_transcript(text: String, capture: admit::CaptureId) {
     if !admit::admit(capture, current_voice_gen()).is_admitted() {
         return;
     }
     match capture.mode {
+        mode::VoiceMode::HandsFree if asks_to_stop(&text) => {
+            cancel_turn();
+            set_hands_free_status(HandsFreeStatus::Final("stopped".into()));
+        }
+        mode::VoiceMode::PushToTalk if asks_to_stop(&text) => {
+            cancel_turn();
+            report_status("stopped".into());
+        }
         mode::VoiceMode::HandsFree => {
             // Surface what STT heard so the user gets a final-text confirmation
             // (closes the listening→transcribing→final loop); an ignored empty

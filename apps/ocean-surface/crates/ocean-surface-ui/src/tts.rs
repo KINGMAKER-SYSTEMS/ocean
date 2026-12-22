@@ -41,6 +41,27 @@ thread_local! {
     static PREV_URL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Which spoken reply is the wanted one. Audio takes a while to arrive, and by
+/// then the person may have said stop or a newer reply may have taken over.
+#[derive(Default)]
+struct Wanted(std::cell::Cell<u64>);
+
+impl Wanted {
+    /// Start a new reply; every earlier one is no longer wanted.
+    fn begin(&self) -> u64 {
+        self.0.set(self.0.get() + 1);
+        self.0.get()
+    }
+
+    fn is(&self, reply: u64) -> bool {
+        self.0.get() == reply
+    }
+}
+
+thread_local! {
+    static WANTED: Wanted = Wanted::default();
+}
+
 /// localStorage key for the "on-device voice fallback" setting.
 const DEVICE_FALLBACK_KEY: &str = "ocean-tts-device-fallback";
 
@@ -187,6 +208,12 @@ pub fn speak(text: String, muted: RwSignal<bool>) {
     if muted.get_untracked() || text.trim().is_empty() {
         return;
     }
+    let reply = WANTED.with(Wanted::begin);
+    let fall_back = move |text: &str, muted| {
+        if WANTED.with(|wanted| wanted.is(reply)) {
+            fall_back(text, muted);
+        }
+    };
     spawn_local(async move {
         use crate::voice::transport;
         let url =
@@ -232,6 +259,10 @@ pub fn speak(text: String, muted: RwSignal<bool>) {
                 return;
             }
         };
+        // Too late: the person said stop, or a newer reply took over.
+        if !WANTED.with(|wanted| wanted.is(reply)) {
+            return;
+        }
         if playback_needs_fallback(play_mp3(bytes, &text, muted)) {
             fall_back(&text, muted);
         }
@@ -331,9 +362,10 @@ pub fn is_playing() -> bool {
 }
 
 /// Stop playback immediately (barge-in). Pauses the persistent element, rewinds
-/// it, and revokes the in-flight blob URL. Safe to call when nothing is
-/// playing — it simply no-ops.
+/// it, revokes the in-flight blob URL, and drops audio that has not arrived yet.
+/// Safe to call when nothing is playing.
 pub fn stop() {
+    WANTED.with(Wanted::begin);
     // Barge-in also silences the on-device fallback voice.
     if let Some(synth) = device_speech() {
         synth.cancel();
@@ -366,6 +398,18 @@ mod tests {
         let obj = json.as_object().expect("tts body is an object");
         assert_eq!(obj.len(), 1);
         assert!(obj.contains_key("text"));
+    }
+
+    #[test]
+    fn late_audio_is_dropped_after_a_stop_or_a_newer_reply() {
+        let wanted = Wanted::default();
+        let first = wanted.begin();
+        assert!(wanted.is(first));
+        // `stop()` begins again without a reply of its own.
+        wanted.begin();
+        assert!(!wanted.is(first));
+        let second = wanted.begin();
+        assert!(wanted.is(second) && !wanted.is(first));
     }
 
     #[test]

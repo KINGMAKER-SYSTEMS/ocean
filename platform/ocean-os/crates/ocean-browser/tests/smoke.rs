@@ -176,3 +176,33 @@ async fn a_screenshot_fits_and_shows_the_scrolled_view() {
     );
     h.close().await;
 }
+
+#[tokio::test]
+#[ignore]
+async fn a_key_press_never_types_its_name() {
+    let h = open("keys", "<input id=f value=abc>").await;
+    h.eval_js("document.getElementById('f').focus()")
+        .await
+        .unwrap();
+    let value = "document.getElementById('f').value";
+    for unknown in ["Foo", "Ctrl+Foo"] {
+        let refused = h.press_key(unknown).await;
+        assert!(
+            matches!(refused, Err(BrowserError::InvalidKey(_))),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(h.eval_js(value).await.unwrap(), "\"abc\"");
+    let all = if cfg!(target_os = "macos") {
+        "cmd+a"
+    } else {
+        "ctrl+a"
+    };
+    h.press_key(all).await.unwrap();
+    h.press_key("backspace").await.unwrap();
+    assert_eq!(h.eval_js(value).await.unwrap(), "\"\"");
+    h.type_text("caf\u{e9}").await.unwrap();
+    h.press_key("Shift+1").await.unwrap();
+    assert_eq!(h.eval_js(value).await.unwrap(), "\"caf\u{e9}!\"");
+    h.close().await;
+}

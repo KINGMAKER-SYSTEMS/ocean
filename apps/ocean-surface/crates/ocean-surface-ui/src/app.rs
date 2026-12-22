@@ -2154,6 +2154,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
     let muted = RwSignal::new(false);
     let prev_streaming = RwSignal::new(false);
     let last_spoken: RwSignal<Option<String>> = RwSignal::new(None);
+    let halted_turn = daemon.halted_turn;
     Effect::new(move |_| {
         let now = streaming.get();
         let was = prev_streaming.get_untracked();
@@ -2170,7 +2171,9 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                 });
             }
             if let Some((id, text)) = spoken_reply(&turns.get_untracked()) {
-                if last_spoken.get_untracked().as_deref() != Some(id.as_str()) {
+                let id_is = |other: Option<String>| other.as_deref() == Some(id.as_str());
+                // What a stopped turn had written so far is not read aloud.
+                if !id_is(last_spoken.get_untracked()) && !id_is(halted_turn.get_untracked()) {
                     last_spoken.set(Some(id));
                     crate::tts::speak(text, muted);
                 }
@@ -2457,6 +2460,10 @@ pub fn App(daemon: Daemon) -> impl IntoView {
         })
     };
     let on_voice_status = Callback::new(move |msg: String| status.set(msg));
+    let on_voice_cancel = {
+        let daemon = daemon.clone();
+        Callback::new(move |()| daemon.halt())
+    };
 
     let daemon_for_plan_open = daemon.clone();
     let on_plan = Callback::new(move |()| {
@@ -3009,7 +3016,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                             </Show>
                             // Render voice only when the host offers a usable transport.
                             <Show when=move || voice_ready.get()>
-                                <VoiceOrb on_transcript=on_transcript on_status=on_voice_status muted=muted on_dictate=on_dictate on_plan=on_plan />
+                                <VoiceOrb on_transcript=on_transcript on_status=on_voice_status on_cancel=on_voice_cancel muted=muted on_dictate=on_dictate on_plan=on_plan />
                             </Show>
                             <div class="ocean-turn-controls">
                                 <crate::model_control::ModelControl daemon=daemon_model_control.clone() />
