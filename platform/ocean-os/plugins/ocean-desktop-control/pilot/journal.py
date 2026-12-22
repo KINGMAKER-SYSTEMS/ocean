@@ -218,7 +218,7 @@ class Journal(object):
         out = ctx.get("outcome")
         if out:
             lines.append("Outcome: %s - %s" % ("done" if out.get("ok") else "not finished",
-                                                one_line(out.get("summary"), 300)))
+                                                one_line(out.get("summary"), 1200)))
         lo = ctx.get("last_observation")
         if lo:
             lines.append("Screen at the end: app %s, window %s; %s" % (

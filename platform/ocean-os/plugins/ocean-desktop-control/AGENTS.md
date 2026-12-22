@@ -656,3 +656,16 @@ The owner ran it by voice on a MacBook Air (M4), microphone and speakers both th
 - Second try, still with the 2B model as planner: "Can you open Chrome?" went to the planner, because only "Google Chrome" was known; the planner sent an element number that was not on the list four times in 28 s; the pilot asked what to do, and a noise heard as "you" was taken as the answer. Now an app is found by the words people use for it when only one installed app has them (and the risk gate also rates the app the short name opens); a command turned down as impossible and sent again ends the task (none of 207 recorded tasks repeated one, so nothing recorded is lost); and noise is never an answer.
 - The planner's API key is sent only to the planner's own server, not to a different one used for looks.
 - None of this has been spoken to yet. The owner has asked for no more hand-written phrases: understanding what is said is the model's job.
+
+### A hosted planner, by the owner's choice (2026-12-21, evening)
+
+The shared Studio stopped answering, and the owner chose a hosted model over staying local: Qwen 3.8 27B on Cerebras, with their own key. Pictures and text of the screen now leave the machine when it is used. This departs from the local-model goal; the local paths are unchanged and still work. The 2B local model is no longer used for looks.
+
+- **Speed.** Planner replies took 0.3 to 0.7 s at the median across the live tasks, against 2 to 6 s on a quiet Studio and 13 to 58 s on a busy one.
+- **Batch 60** (all 14 safe tasks once, on the test Mac, no thinking, one earlier request remembered): **7 of 14** in 12 minutes. Passed: activity-monitor-pid 12 s, calculator-hex-colours 56 s, combine-memos 33 s, dedupe-photos 23 s, tidy-downloads 18 s, fontbook-styles 10 s, dictionary-definition 11 s. Of the seven failures, four said they were done and were not (collect 1/4, crop 2/4, form 0/1, reset code 0/1) and three stopped to ask (merge, trim, font sample). The best single round so far is still batch 56, 9 of 14 on a quiet Studio.
+- **By voice on the laptop** the owner had it open an app, move around a web site and search, mostly in 1 to 4 s a request. What failed: only the last request was remembered, so "the spreadsheet" made four requests earlier was not known; apps that are not installed were asked for again and again; and it reported things done without doing them.
+- **Fixed since:** the next request is told about the last 8 of the session; a missing app is answered with what is installed; a "done" before any command has run is questioned once; `--think-always` is used with this model; and a connection for the next request is opened ahead of time (208 to 153 ms at the median on small requests).
+- Thinking, replayed on nine moments of that session: 0.42 s a reply against 0.30 s without. With it and the longer memory, the three follow-ups that had failed all started with a sensible first command. First commands only; not whole tasks.
+- The other two models there: gpt-oss-120b takes no pictures; inkling-2-small answered five of nine with a sentence and no command.
+
+Hard tier, counted by `bench/tally.py`: 95 passes in 309 runs, 17 of 33 tasks passed at least once, 17 run; without the 32 runs the model server never answered, 95 in 277. These mix planners. No Skydive baseline has been run.

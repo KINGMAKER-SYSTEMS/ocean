@@ -21,6 +21,7 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 from . import prompts
 from . import owl, tars
+from .actions import installed_app_names
 from .actions import (Action, InvalidAction, execute, ground, parse_reply, parse_uitars,
                       split_reply, validate, why_not_a_command, working_of)
 from . import discover
@@ -63,6 +64,7 @@ _EDIT_KEYS = frozenset(canon_combo(k) for k in ("delete", "forward_delete", "cmd
 _ASKED_PANEL = re.compile(r"^key cmd\+(?:shift\+|alt\+)*[so] -> ok")
 # After select-all, these replace or remove everything selected.
 REPLACE_KEYS = frozenset(canon_combo(k) for k in ("delete", "forwarddelete", "forward_delete", "cmd+x", "cmd+v"))
+TALK_KEPT = 8          # requests of this conversation the next one is told about
 OVERHEAD_KEEP = 1000   # cycle overhead samples kept for the session (500 per task)
 
 STOP_WORDS = {"stop", "stop it", "stop now", "halt", "abort", "emergency stop", "stop stop"}
@@ -276,6 +278,7 @@ class Task(object):
         self.to_write = None       # words the goal asks to have written -> whether they were typed or seen (_wrote)
         self.done_checked = False  # a long task's "done" is checked against the goal once
         self.done_unwritten = False  # told once that words it was asked to write were never typed
+        self.done_untouched = False    # a "done" sent before anything was done has been questioned
         self.done_missing = 0      # times a "done" was refused for naming a file that is not there
         self.last_look = ""        # the look the planner was last shown, for the second pass on a reply with no command
         self.restated = 0
@@ -352,6 +355,7 @@ class Pilot(object):
         self._inbox = collections.deque()  # type: Deque[Dict[str, Any]]
         self.task = None  # type: Optional[Task]
         self._last_task = None  # type: Optional[Task]
+        self._talk = collections.deque(maxlen=TALK_KEPT)   # what was asked in this session and how each ended
         self._last_task_end = 0.0
         self.stopped = False
         self.stopped_by = None
@@ -844,6 +848,14 @@ class Pilot(object):
             ctx = self.journal.context_for(self._last_task.id)
             if ctx:
                 context = Journal.context_text(ctx)
+                # "Put them in the spreadsheet" meant the one made four requests before, and only the last
+                # request was known: another app was opened to make a new one.
+                now = time.monotonic()
+                before = [line for ended, tid, line in self._talk
+                          if tid != self._last_task.id and now - ended < self.cfg.auto_context_s]
+                if before:
+                    context = "Earlier requests, oldest first:\n%s\nThe last request, in full:\n%s" % (
+                        "\n".join(before), context)
         return Task(text, source, turn_id, t_heard, parent=parent, context=context)
 
     def _new_task(self, text, source, turn_id, t_heard, parent=None, context=None) -> Task:
@@ -877,6 +889,11 @@ class Pilot(object):
                 self.task = None
             self._last_task = task
             self._last_task_end = time.monotonic()
+            seen = task.last_obs_summary or {}
+            where = " (in %s, %s)" % (one_line(seen.get("app"), 60), one_line(seen.get("window"), 120)) \
+                if seen.get("app") else ""
+            self._talk.append((self._last_task_end, task.id, '- "%s" -> %s: %s%s' % (
+                one_line(task.goal, 200), "done" if ok else "not finished", one_line(summary, 400), where)))
         self.emit("task_done", task=task, ok=ok, summary=summary, steps=task.steps, ms=ms,
                   first_action_ms=task.first_action_ms, ack_ms=task.ack_ms,
                   overhead_ms_per_cycle=_median(task.overhead_ms), declined=list(task.declined_what))
@@ -2599,6 +2616,15 @@ class Pilot(object):
         Replayed on real endings, the planner then confirms a finished task
         and goes to look at an unfinished one; asked without time to think
         it does neither. True when the check was started: the done waits."""
+        if self.cfg.done_untouched_check and task.steps == 0 and not task.instant and not task.done_untouched:
+            # Asked to work out a sum in the calculator, a planner did it in its head and reported it
+            # "as shown in the Calculator", which nothing had been typed into.
+            task.done_untouched = True
+            task.unread_reply = "done \"%s\"" % one_line(a.summary or "", 400).replace('"', "'")
+            task.notes.append(prompts.DONE_UNTOUCHED)
+            self.journal.write(task.id, "done_check", {"summary": one_line(a.summary, 200), "steps": 0,
+                                                       "why": "untouched", "missing": []})
+            return True
         n = self.cfg.done_check_after
         if not n:
             return False
@@ -3387,7 +3413,14 @@ class Pilot(object):
                               "Do not type there.")
         except NotFound:
             err, outcome = "not_found", "stop"
-            task.notes.append("The element you chose no longer exists; here is a fresh view.")
+            if a.do in ("open", "activate") and a.app and "/" not in a.app and "." not in a.app:
+                # Told that "the element no longer exists", it asked for the same missing app three times.
+                have = sorted(set(installed_app_names()), key=str.lower)
+                task.notes.append('There is no app called "%s" on this Mac. Opening it again or searching for it will not '
+                                  "find it. Use a website instead, or one of the apps it has: %s." %
+                                  (one_line(a.app, 60), one_line(", ".join(have[:90]), 1800)))
+            else:
+                task.notes.append("The element you chose no longer exists; here is a fresh view.")
         except NotPermitted as e:
             err = "not_permitted"
             if a.do in ("open", "activate"):

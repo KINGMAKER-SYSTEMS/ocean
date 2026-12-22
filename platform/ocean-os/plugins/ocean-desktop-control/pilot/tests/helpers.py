@@ -180,6 +180,7 @@ class Harness(object):
         cfg.restate = False          # one model call per look unless a test asks for the second pass
         cfg.plan_first = False       # nor a planning call before the first look's reply
         cfg.place_index = False
+        cfg.done_untouched_check = False   # most tests end with a bare done
         cfg.goto_panel_wait_ms = 300
         cfg.goto_field_wait_ms = 10
         for k, v in cfg_over.items():

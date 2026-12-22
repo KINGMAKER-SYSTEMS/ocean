@@ -76,6 +76,11 @@ key cmd+space ; type "disk util"
 key cmd+n ; type "Milk and eggs." ; key cmd+s ; type "Shopping" ; goto "Lists" ; key return"""
 
 
+DONE_UNTOUCHED = ("You said this is done, but no command has run in this task: nothing on the Mac was touched. If the goal "
+                  "asks for something to be done, or worked out or looked up in an app, do it there now. If it only asks "
+                  "about what is already on the screen, send the same done again. Never say an app shows something it was "
+                  "not used for.")
+
 DONE_CHECK = ("Before this is finished: go through the goal part by part. For each part, name what in this look's element "
               "list, or in \"What changed\", shows it is finished. If every part is shown finished, send the same done line "
               "again. If a part is not shown finished, or you cannot tell from this look, do not send done: send the "
@@ -173,7 +178,10 @@ def goal_message(goal, corrections, context, guides=None, manual=False, plan=Non
         parts.append("Corrections from the user (latest wins):")
         parts.extend("- " + one_line(c, 1000) for c in corrections)
     if context:
-        parts.append("Context from an earlier task the user may refer to:")
+        parts.append("The conversation so far. The goal may go on from it: \"it\", \"them\", \"the spreadsheet\" mean "
+                     "what was made or found here, and \"keep going\" means more of the last request. Then go back to that "
+                     "same window, tab or file, do not start a new one, and do what is asked now even if an earlier part "
+                     "was reported done:")
         parts.append(context)
     if guides:
         parts.append(GUIDES)

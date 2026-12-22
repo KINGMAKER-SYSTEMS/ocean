@@ -231,6 +231,33 @@ class Config(unittest.TestCase):
         self.assertEqual(os.stat(p).st_mtime, before)
 
 
+class WaitingConnection(unittest.TestCase):
+    def test_one_the_server_has_dropped_is_replaced_and_the_request_still_answered(self):
+        import http.client
+        import socket
+        import time as _time
+        from pilot.model import SPARE_S, ModelCall, ModelClient
+        from pilot.tests.helpers import FakeModel, chunks
+        srv = FakeModel(lambda body, idx, s: chunks("ready"))
+        dead = socket.socket()
+        dead.bind(("127.0.0.1", 0))
+        dead.listen(1)
+        try:
+            c = ModelClient(srv.url, "m", None, 3.0, 10.0, 50)
+            conn = http.client.HTTPConnection("127.0.0.1", dead.getsockname()[1], timeout=3)
+            conn.connect()
+            dead.accept()[0].close()                    # hung up while it waited
+            c._spare = (conn, _time.monotonic())
+            call = ModelCall()
+            self.assertEqual("".join(c.stream([{"role": "user", "content": "hi"}], call)), "ready")
+            self.assertEqual(len(srv.requests), 1)      # asked once, not twice
+            c._spare = (http.client.HTTPConnection("127.0.0.1", 1), _time.monotonic() - SPARE_S - 1)
+            self.assertIsNone(c._take_spare())          # too old to trust
+        finally:
+            dead.close()
+            srv.close()
+
+
 class NoPrivateHosts(unittest.TestCase):
     def test_no_hardcoded_hosts(self):
         import re

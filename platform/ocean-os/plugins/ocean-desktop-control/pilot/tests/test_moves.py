@@ -389,6 +389,39 @@ class Stuck(unittest.TestCase):
         self.assertIn("isn't possible here", done["summary"])
         self.assertEqual(len(h.model.requests), 2)
 
+    def test_done_before_anything_was_done_is_questioned_once(self):
+        """Live: a sum to be worked out in the calculator was done in its head and reported "as shown
+        in the Calculator"."""
+        def run(replies):
+            def rule(body, idx, srv):
+                n = srv.state["n"] = srv.state.get("n", 0) + 1
+                return chunks(replies[min(n, len(replies)) - 1])
+            self.h = h = Harness(rule, done_untouched_check=True)
+            h.fake("_fake.front", {"app": "Editor", "focus": "text"})
+            return h, h.wait_done(h.pilot.say("work it out in the editor")["task_id"], timeout=20)
+        h, done = run(['done "391, as shown."', "key cmd+c", 'done "391."'])
+        self.assertIn("no command has run in this task", last_user_text(h.model.requests[1]["body"]))
+        self.assertEqual((done["ok"], done["summary"], done["steps"]), (True, "391.", 1))
+        h.close()
+        h, done = run(['done "Two windows are open."'])       # a question about the screen: said again, it stands
+        self.assertEqual((done["ok"], len(h.model.requests)), (True, 2))
+
+    def test_a_request_knows_the_ones_before_the_last(self):
+        """Live: "put them in the spreadsheet" meant one made four requests before."""
+        self.h = h = Harness(lambda b, i, s: chunks('done "Made Book.xlsx."' if i == 0 else 'done "Looked."'), auto_context_s=900)
+        for said in ("make a spreadsheet", "look up the scores", "put them in the spreadsheet"):
+            h.wait_done(h.pilot.say(said)["task_id"], timeout=20)
+        goal = goal_text(h.model.requests[-1]["body"])
+        self.assertIn('"make a spreadsheet" -> done: Made Book.xlsx.', goal)
+        self.assertEqual(goal.count("look up the scores"), 1)       # the last one is told in full, once
+
+    def test_a_missing_app_is_named_with_what_there_is_instead(self):
+        h, r = self._editor(['open "Numberz"', 'done "It is not here."'])
+        h.wait_done(r["task_id"], timeout=20)
+        said = last_user_text(h.model.requests[1]["body"])
+        self.assertIn('no app called "Numberz"', said)
+        self.assertIn("one of the apps it has", said)
+
     def test_the_same_step_alone_three_times_is(self):
         h, r = self._editor(["key cmd+left"])
         h.wait_event(lambda e: e.get("event") == "caption" and "I'm stuck: key cmd+left" in (e.get("text") or ""), timeout=20)
