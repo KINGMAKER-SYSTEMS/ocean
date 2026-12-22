@@ -732,13 +732,14 @@ async fn hashline_commit_failure_still_reports_the_files_it_wrote() {
     // Force the second commit to fail: `second.txt` stays a readable regular
     // file, but read-only, so preflight passes and only its write is refused.
     let second = dir.join("second.txt");
+    use std::os::unix::fs::PermissionsExt;
     let mut permissions = std::fs::metadata(&second).unwrap().permissions();
     permissions.set_readonly(true);
     std::fs::set_permissions(&second, permissions.clone()).unwrap();
     if running_as_root() {
         // Root writes through mode bits, so this failure cannot be induced
         // here; the scenario needs an ordinary user.
-        permissions.set_readonly(false);
+        permissions.set_mode(0o644);
         std::fs::set_permissions(&second, permissions).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         return;
@@ -768,11 +769,11 @@ async fn hashline_commit_failure_still_reports_the_files_it_wrote() {
     );
     assert_eq!(
         sink.seen.lock().unwrap().as_slice(),
-        [dir.join("first.txt")],
+        [dir.canonicalize().unwrap().join("first.txt")],
         "the file committed before the failure reaches the mutation sink; the \
          failing file and the never-attempted one do not"
     );
-    permissions.set_readonly(false);
+    permissions.set_mode(0o644);
     std::fs::set_permissions(&second, permissions).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }

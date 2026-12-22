@@ -372,6 +372,7 @@ struct RevealVisibility {
     rooms: bool,
     sessions: bool,
     floor: bool,
+    computers: bool,
     phone_dialer: bool,
     livekit: bool,
 }
@@ -383,6 +384,7 @@ enum RevealSurface {
     Rooms,
     Sessions,
     Floor,
+    Computers,
     PhoneDialer,
     LiveKit,
 }
@@ -415,6 +417,7 @@ fn competing_reveal_open(visibility: RevealVisibility) -> bool {
         || visibility.rooms
         || visibility.sessions
         || visibility.floor
+        || visibility.computers
         || visibility.phone_dialer
         || visibility.livekit
 }
@@ -432,6 +435,8 @@ fn topmost_reveal(visibility: RevealVisibility) -> Option<RevealSurface> {
         Some(RevealSurface::Sessions)
     } else if visibility.floor {
         Some(RevealSurface::Floor)
+    } else if visibility.computers {
+        Some(RevealSurface::Computers)
     } else if visibility.phone_dialer {
         Some(RevealSurface::PhoneDialer)
     } else if visibility.livekit {
@@ -1670,6 +1675,9 @@ pub fn App(daemon: Daemon) -> impl IntoView {
     // durable snapshot/live/replay contract. It is mounted only while open so
     // its single SSE connection and renderer loop tear down deterministically.
     let show_floor = RwSignal::new(false);
+    // Computers: every agent's browser-pool box at once (noVNC frames),
+    // mounted only while open so its list poll ends with it.
+    let show_computers = RwSignal::new(false);
     // Call controls — created early so reveal ordering and Rooms share the
     // same signals. They remain absent while false.
     let show_livekit_controls = RwSignal::new(false);
@@ -1706,6 +1714,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
         show_rooms.set(next.rooms);
         show_sessions.set(next.sessions);
         show_floor.set(next.floor);
+        show_computers.set(next.computers);
         show_phone_dialer.set(next.phone_dialer);
         show_livekit_controls.set(next.livekit);
     });
@@ -1729,6 +1738,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
         let r = show_rooms;
         let s = show_sessions;
         let f = show_floor;
+        let m = show_computers;
         let p = show_phone_dialer;
         let l = show_livekit_controls;
         move |vis: RevealVisibility| {
@@ -1736,6 +1746,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             r.set(vis.rooms);
             s.set(vis.sessions);
             f.set(vis.floor);
+            m.set(vis.computers);
             p.set(vis.phone_dialer);
             l.set(vis.livekit);
         }
@@ -1759,6 +1770,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             rooms: show_rooms.get(),
             sessions: show_sessions.get(),
             floor: show_floor.get(),
+            computers: show_computers.get(),
             phone_dialer: show_phone_dialer.get(),
             livekit: show_livekit_controls.get(),
         };
@@ -1826,6 +1838,20 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             slash: Some("/floor"),
             enabled: always,
             run: Callback::new(move |_| show_floor.set(true)),
+        });
+        registry.register(Command {
+            id: "open-computers",
+            title: "Open Computers".into(),
+            hint: Some("every agent's computer".into()),
+            scope: CommandScope::App,
+            slash: None,
+            enabled: always,
+            run: Callback::new(move |_| {
+                show_sessions.set(false);
+                show_rooms.set(false);
+                show_floor.set(false);
+                show_computers.set(true);
+            }),
         });
         registry.register(Command {
             id: "new-session",
@@ -2278,6 +2304,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             rooms: show_rooms.get(),
             sessions: show_sessions.get(),
             floor: show_floor.get(),
+            computers: show_computers.get(),
             phone_dialer: show_phone_dialer.get(),
             livekit: show_livekit_controls.get(),
         });
@@ -2287,6 +2314,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             Some(RevealSurface::Rooms) => show_rooms.set(false),
             Some(RevealSurface::Sessions) => show_sessions.set(false),
             Some(RevealSurface::Floor) => show_floor.set(false),
+            Some(RevealSurface::Computers) => show_computers.set(false),
             Some(RevealSurface::PhoneDialer) => show_phone_dialer.set(false),
             Some(RevealSurface::LiveKit) => show_livekit_controls.set(false),
             None => {
@@ -2713,10 +2741,25 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                                     if let Some(d) = more_ref.get() { let _ = d.remove_attribute("open"); }
                                     show_sessions.set(false);
                                     show_rooms.set(false);
+                                    show_computers.set(false);
                                     show_floor.set(true);
                                 }
                             >
                                 "Ocean Floor"
+                            </button>
+                            <button
+                                class="ocean-more__item"
+                                type="button"
+                                role="menuitem"
+                                on:click=move |_| {
+                                    if let Some(d) = more_ref.get() { let _ = d.remove_attribute("open"); }
+                                    show_sessions.set(false);
+                                    show_rooms.set(false);
+                                    show_floor.set(false);
+                                    show_computers.set(true);
+                                }
+                            >
+                                "Computers"
                             </button>
                             <button
                                 class="ocean-more__item"
@@ -3179,6 +3222,13 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                 <crate::observatory::OceanFloor
                     daemon=daemon_for_floor.get_value()
                     open=show_floor
+                />
+            </Show>
+
+            <Show when=move || show_computers.get()>
+                <crate::computers::Computers
+                    daemon=daemon_for_floor.get_value()
+                    open=show_computers
                 />
             </Show>
 
@@ -3939,6 +3989,7 @@ mod tests {
         assert!(!vis.rooms, "Rooms must be false");
         assert!(!vis.sessions, "Sessions must be false");
         assert!(!vis.floor, "Floor must be false");
+        assert!(!vis.computers, "Computers must be false");
         assert!(!vis.phone_dialer, "Phone must be false");
         assert!(!vis.livekit, "LiveKit must be false");
     }
@@ -3974,6 +4025,13 @@ mod tests {
                 ..RevealVisibility::default()
             }),
             "Floor must be detected"
+        );
+        assert!(
+            competing_reveal_open(RevealVisibility {
+                computers: true,
+                ..RevealVisibility::default()
+            }),
+            "Computers must be detected"
         );
         assert!(
             competing_reveal_open(RevealVisibility {
@@ -4016,6 +4074,7 @@ mod tests {
             rooms: true,
             sessions: true,
             floor: true,
+            computers: true,
             phone_dialer: true,
             livekit: true,
         };
@@ -4063,6 +4122,18 @@ mod tests {
                 floor: false,
                 ..all
             }),
+            Some(RevealSurface::Computers)
+        );
+        assert_eq!(
+            topmost_reveal(RevealVisibility {
+                council: false,
+                island: false,
+                rooms: false,
+                sessions: false,
+                floor: false,
+                computers: false,
+                ..all
+            }),
             Some(RevealSurface::PhoneDialer)
         );
         assert_eq!(
@@ -4072,6 +4143,7 @@ mod tests {
                 rooms: false,
                 sessions: false,
                 floor: false,
+                computers: false,
                 phone_dialer: false,
                 ..all
             }),

@@ -45,6 +45,11 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
   native CLIs never use the hub and need their own local login. Operator
   setup is in `../../docs/OPERATIONS.md#login-hub`.
 
+- `resolve_browser_pool_token` returns the bearer token for the browser pool:
+  env `OCEAN_BROWSER_POOL_TOKEN`, then the auth-file `browser-pool` block
+  (`api_key` or `key`). It is resolved on every call, is not a model
+  credential and never takes part in routing.
+
 - `provider_accounts` lists one provider's usable logins in failover order:
   the normal resolver's credential labeled `main`, then auth-file blocks named
   `<account_block>#<label>` (numeric labels first), then for Codex the
@@ -218,8 +223,10 @@ auth-file write custody. Provider wire encoding remains in `ocean-protocol`.
 
 ## Verification
 
+- Configured picker readiness: `cargo test -p ocean-providers --test configured_catalog_readiness`.
 - Run `cargo test -p ocean-providers operator_key` for Unix operator key reads and file validation.
 - Run `cargo test -p ocean-providers --test login_hub` for bearer key validation and URL rejection without echoing input.
+- Run `cargo test -p ocean-providers --test claude_fallback_matching` for Claude subscription fallback eligibility and policy vetoes using an explicit, credential-free environment.
 - Local model tags and endpoint matching: `cargo test --locked -p ocean-providers --lib local_model_tag_tests`.
 - `cargo test -p ocean-providers auth_file --locked -- --test-threads=1`
 - `cargo test -p ocean-providers --locked`
