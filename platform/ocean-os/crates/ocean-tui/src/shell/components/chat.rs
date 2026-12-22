@@ -8354,8 +8354,8 @@ mod tests {
             AgentTurnEvent::ToolCallStarted {
                 session_id: AgentSessionId(Uuid::nil()),
                 turn_id: AgentTurnId(Uuid::nil()),
-                call: ToolCall {
-                    id: "call-1".into(),
+                call: ocean_agent_sdk::ToolCall {
+                    id: ocean_agent_sdk::ToolCallId::new_v4(),
                     name: "bash".to_string(),
                     args_json: serde_json::Value::Null,
                 },
