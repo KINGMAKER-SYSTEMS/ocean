@@ -2162,7 +2162,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                     crate::host::notify(&title, "Turn complete").await;
                 });
             }
-            if let Some((id, text)) = latest_assistant_text(&turns.get_untracked()) {
+            if let Some((id, text)) = spoken_reply(&turns.get_untracked()) {
                 if last_spoken.get_untracked().as_deref() != Some(id.as_str()) {
                     last_spoken.set(Some(id));
                     crate::tts::speak(text, muted);
@@ -3322,22 +3322,40 @@ pub fn App(daemon: Daemon) -> impl IntoView {
     }
 }
 
-/// Pull the most recent assistant turn's concatenated text blocks, paired
-/// with its turn id (used to dedupe TTS). Skips thinking + tool output.
-fn latest_assistant_text(turns: &[Turn]) -> Option<(String, String)> {
+/// The one short line spoken when a turn fails before it produced any text.
+const VOICE_FAILURE_LINE: &str = "Sorry, that didn't go through.";
+
+/// What to speak when a turn finishes, paired with the turn id (used to dedupe
+/// TTS):
+/// - the most recent assistant turn's text blocks (thinking and tool output
+///   are skipped), or
+/// - if that turn failed before producing any text, [`VOICE_FAILURE_LINE`], so
+///   a hands-free user is not left in silence. A failed turn is one carrying
+///   the `assistant_error` block that every Surface failure path writes
+///   (`daemon::append_turn_error`); the block itself shows the error.
+///
+/// A turn with neither (a user-cancelled turn, say) speaks nothing.
+fn spoken_reply(turns: &[Turn]) -> Option<(String, String)> {
     let turn = turns.iter().rev().find(|t| t.role == Role::Assistant)?;
     let id = turn.turn_id.clone()?;
     let mut text = String::new();
+    let mut failed = false;
     for block in &turn.blocks {
-        if let Block::Text(buf) = block {
-            text.push_str(buf);
+        match block {
+            Block::Text(buf) => text.push_str(buf),
+            Block::ToolCall { name, .. } if name == crate::daemon::TURN_ERROR_BLOCK => {
+                failed = true
+            }
+            _ => {}
         }
     }
-    let text = text.trim().to_string();
-    if text.is_empty() {
-        None
+    let text = text.trim();
+    if !text.is_empty() {
+        Some((id, text.to_string()))
+    } else if failed {
+        Some((id, VOICE_FAILURE_LINE.to_string()))
     } else {
-        Some((id, text))
+        None
     }
 }
 
@@ -3443,16 +3461,110 @@ mod tests {
         initial_planner_context, island_open_visibility, parse_deep_link, planner_candidates,
         run_slash, selected_planner_context, should_handle_recall_shortcut,
         should_handle_sessions_shortcut, should_submit_composer_key, slash_takes_arguments,
-        thinking_arg, thinking_usage_hint, token_footprint_chip, token_usage_label, topmost_reveal,
-        window_escape_should_handle, DeepLinkAction, PlannerAction, PlannerContext,
+        spoken_reply, thinking_arg, thinking_usage_hint, token_footprint_chip, token_usage_label,
+        topmost_reveal, window_escape_should_handle, DeepLinkAction, PlannerAction, PlannerContext,
         PlannerWorkflowFailureStage, PlannerWorkflowOps, PlannerWorkflowRequest, RevealSurface,
         RevealVisibility, ThinkingArg, COMPOSER_MAX_HEIGHT_PX, COMPOSER_MIN_HEIGHT_PX,
+        VOICE_FAILURE_LINE,
     };
     use crate::daemon::{Daemon, ProjectInfo, TokenStats, WorktreeInfo};
     use crate::palette::{Command, CommandRegistry, CommandScope};
     use futures_util::future::LocalBoxFuture;
     use futures_util::FutureExt;
     use leptos::prelude::*;
+
+    // ── Spoken reply on turn finish ─────────────────────────────────────
+
+    fn error_block(turn_id: &str) -> crate::model::Block {
+        // The exact block every Surface failure path writes
+        // (`daemon::append_turn_error`).
+        crate::model::Block::ToolCall {
+            call_id: format!("turn-error-{turn_id}"),
+            name: crate::daemon::TURN_ERROR_BLOCK.into(),
+            args_preview: String::new(),
+            output: "local model is busy".into(),
+            status: crate::model::ToolStatus::Err,
+            expanded: true,
+        }
+    }
+
+    fn assistant(turn_id: &str, blocks: Vec<crate::model::Block>) -> crate::model::Turn {
+        let mut turn = crate::model::Turn::assistant(turn_id.into());
+        turn.blocks = blocks;
+        turn
+    }
+
+    #[test]
+    fn spoken_reply_speaks_the_text_of_a_finished_turn() {
+        let turns = vec![
+            crate::model::Turn::user("hi"),
+            assistant(
+                "t1",
+                vec![crate::model::Block::Text("  Hello there. ".into())],
+            ),
+        ];
+        assert_eq!(
+            spoken_reply(&turns),
+            Some(("t1".to_string(), "Hello there.".to_string()))
+        );
+    }
+
+    #[test]
+    fn spoken_reply_speaks_a_short_failure_line_when_a_turn_failed_before_any_text() {
+        // Busy local model, hung model, connect error: the turn ends with only
+        // the error block. A hands-free user must hear that it failed.
+        let turns = vec![
+            crate::model::Turn::user("what's on my calendar"),
+            assistant("t1", vec![error_block("t1")]),
+        ];
+        assert_eq!(
+            spoken_reply(&turns),
+            Some(("t1".to_string(), VOICE_FAILURE_LINE.to_string()))
+        );
+    }
+
+    #[test]
+    fn spoken_reply_prefers_partial_text_over_the_failure_line() {
+        // Some text already streamed before the error: speak that, not the
+        // failure line (the visible error block still shows what went wrong).
+        let turns = vec![assistant(
+            "t1",
+            vec![
+                crate::model::Block::Text("Here is part".into()),
+                error_block("t1"),
+            ],
+        )];
+        assert_eq!(
+            spoken_reply(&turns),
+            Some(("t1".to_string(), "Here is part".to_string()))
+        );
+    }
+
+    #[test]
+    fn spoken_reply_stays_silent_for_a_turn_with_no_text_and_no_error() {
+        // A user-cancelled turn finishes with no error block: no failure line.
+        let thinking = crate::model::Block::Thinking {
+            content: "hmm".into(),
+            expanded: false,
+        };
+        assert_eq!(spoken_reply(&[assistant("t1", vec![thinking])]), None);
+        assert_eq!(spoken_reply(&[crate::model::Turn::user("hi")]), None);
+    }
+
+    #[test]
+    fn spoken_reply_ignores_tool_errors_that_are_not_the_turn_error() {
+        // An ordinary failed tool call is part of a working turn, not a failed
+        // turn: it must not trigger the failure line.
+        let tool_err = crate::model::Block::ToolCall {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            args_preview: String::new(),
+            output: "exit 1".into(),
+            status: crate::model::ToolStatus::Err,
+            expanded: false,
+        };
+        assert_eq!(spoken_reply(&[assistant("t1", vec![tool_err])]), None);
+    }
 
     // ── Composer slash dispatch ─────────────────────────────────────────
 

@@ -454,6 +454,16 @@ pub fn VoiceOrb(
             "voice-menu__toggle is-on"
         }
     };
+    // "On-device voice fallback" (default on): when cloud TTS fails, speak the
+    // reply with the device's own speech engine instead of staying silent.
+    let device_fallback = RwSignal::new(crate::tts::device_fallback_enabled());
+    let fallback_class = move || {
+        if device_fallback.get() {
+            "voice-menu__toggle is-on"
+        } else {
+            "voice-menu__toggle"
+        }
+    };
     let toggle_icon = move || {
         if muted.get() {
             view! { <crate::icons::SoundOff /> }.into_any()
@@ -652,7 +662,21 @@ pub fn VoiceOrb(
                         <span class="voice-menu__item-icon">{toggle_icon}</span>
                         <span class="voice-menu__item-label">"Spoken replies"</span>
                     </button>
-                    <p class="voice-menu__note">"Hands-free streams mic audio to xAI. Voice replies use xAI TTS."</p>
+                    <button
+                        class=fallback_class
+                        type="button"
+                        role="menuitemcheckbox"
+                        aria-checked=move || if device_fallback.get() { "true" } else { "false" }
+                        on:click=move |_| {
+                            let on = !device_fallback.get_untracked();
+                            crate::tts::set_device_fallback_enabled(on);
+                            device_fallback.set(on);
+                        }
+                    >
+                        <span class="voice-menu__item-icon"><crate::icons::SoundOn /></span>
+                        <span class="voice-menu__item-label">"On-device voice fallback"</span>
+                    </button>
+                    <p class="voice-menu__note">"Hands-free streams mic audio to xAI. Voice replies use xAI TTS; if that fails, this device's own voice reads them (when the fallback is on)."</p>
                 </div>
             </Show>
 

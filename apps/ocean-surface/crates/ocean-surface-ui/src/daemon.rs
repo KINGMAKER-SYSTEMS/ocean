@@ -901,6 +901,22 @@ pub enum AgentEvent {
         #[serde(default)]
         resets_in_secs: Option<u64>,
     },
+    /// A provider call failed and is being retried (rate limit, connection
+    /// drop, server error). Transient status, not transcript content: the
+    /// reducer shows a short "Retrying…" line and clears it when the turn makes
+    /// progress again. `reason` is a short fixed phrase, never raw provider text.
+    ProviderRetrying {
+        #[serde(default)]
+        session_id: String,
+        turn_id: String,
+        /// The attempt that just failed (1-based).
+        #[serde(default)]
+        attempt: u32,
+        #[serde(default)]
+        max_attempts: u32,
+        #[serde(default)]
+        reason: String,
+    },
     #[serde(other)]
     Other,
 }
@@ -952,6 +968,7 @@ pub(crate) const AGENT_EVENT_NAMES: &[&str] = &[
     "steering_delivered",
     "model_rerouted",
     "account_switched",
+    "provider_retrying",
 ];
 
 /// Status-line infix for a `model_rerouted` notice. The notice text starts with
@@ -960,13 +977,40 @@ const REROUTE_STATUS_MARKER: &str = " unavailable — running on ";
 /// Status-line infix for an `account_switched` notice (`{provider}: {from} → {to}`).
 const ACCOUNT_STATUS_MARKER: &str = " → ";
 
-/// Clears a reroute or account notice from the status line. Called on the next
-/// progress, turn start or turn finish so a stale notice never outlives its turn.
-fn clear_notice_status(status: RwSignal<String>) {
-    let stale = status
-        .with_untracked(|s| s.contains(REROUTE_STATUS_MARKER) || s.contains(ACCOUNT_STATUS_MARKER));
+/// Clears a transient status notice (a retry line, or a reroute/account
+/// notice) from the status line. Called on the next progress, turn start or
+/// turn finish, so a stale notice never outlives its turn. An admitted finish
+/// then writes its own result status; a stale one never owns the status line,
+/// so without this the notice would stay stuck.
+fn clear_transient_status(status: RwSignal<String>) {
+    let stale = status.with_untracked(|s| {
+        s.starts_with(RETRY_STATUS_PREFIX)
+            || s.contains(REROUTE_STATUS_MARKER)
+            || s.contains(ACCOUNT_STATUS_MARKER)
+    });
     if stale {
         status.set("connected".into());
+    }
+}
+
+/// Prefix of the transient retry line in the status chip, matched by
+/// [`clear_transient_status`].
+const RETRY_STATUS_PREFIX: &str = "Retrying…";
+
+/// The short status line shown while a provider call is retried, e.g.
+/// `Retrying… (connection failed, attempt 1 of 4)`. Shown, never spoken: a
+/// voice user hears the reply or the failure line, not every retry.
+fn retry_status_line(attempt: u32, max_attempts: u32, reason: &str) -> String {
+    let reason = reason.trim();
+    let attempt = if max_attempts > 0 {
+        format!("attempt {attempt} of {max_attempts}")
+    } else {
+        format!("attempt {attempt}")
+    };
+    if reason.is_empty() {
+        format!("{RETRY_STATUS_PREFIX} ({attempt})")
+    } else {
+        format!("{RETRY_STATUS_PREFIX} ({reason}, {attempt})")
     }
 }
 
@@ -991,7 +1035,8 @@ impl AgentEvent {
             | AgentEvent::SurfacePatch { session_id, .. }
             | AgentEvent::SteeringDelivered { session_id, .. }
             | AgentEvent::ModelRerouted { session_id, .. }
-            | AgentEvent::AccountSwitched { session_id, .. } => session_id.as_str(),
+            | AgentEvent::AccountSwitched { session_id, .. }
+            | AgentEvent::ProviderRetrying { session_id, .. } => session_id.as_str(),
             // An extension event's scope (when set) is its session id; a
             // council-wide one has no scope and is treated as unscoped.
             AgentEvent::Extension { scope, .. } => scope.as_deref().unwrap_or(""),
@@ -7386,6 +7431,22 @@ fn apply_event(
         return;
     }
 
+    // Transient notices (retry, reroute, account switch) clear on the next
+    // progress, turn start or finish. This runs before the legacy sync_pending
+    // gate below, so a suppressed content event still clears a stale notice.
+    if matches!(
+        event,
+        AgentEvent::TurnStarted { .. }
+            | AgentEvent::TurnFinished { .. }
+            | AgentEvent::AssistantTextDelta { .. }
+            | AgentEvent::ThinkingDelta { .. }
+            | AgentEvent::ToolCallStarted { .. }
+            | AgentEvent::ToolCallChunk { .. }
+            | AgentEvent::ToolCallFinished { .. }
+    ) {
+        clear_transient_status(status);
+    }
+
     // Retired TASK-46 compatibility guard. New session projections never enable
     // sync_pending, but an already-running legacy poll still suppresses content
     // until its replacement bundle reloads. State/Stop/permissions/SurfacePatch
@@ -7422,20 +7483,6 @@ fn apply_event(
             | AgentEvent::ComponentUnmount { .. }
     ) {
         activity_revision.update(|revision| *revision = revision.wrapping_add(1));
-    }
-
-    // A stale reroute/account notice clears on the next progress, turn start or finish.
-    if matches!(
-        event,
-        AgentEvent::TurnStarted { .. }
-            | AgentEvent::TurnFinished { .. }
-            | AgentEvent::AssistantTextDelta { .. }
-            | AgentEvent::ThinkingDelta { .. }
-            | AgentEvent::ToolCallStarted { .. }
-            | AgentEvent::ToolCallChunk { .. }
-            | AgentEvent::ToolCallFinished { .. }
-    ) {
-        clear_notice_status(status);
     }
 
     match event {
@@ -7840,6 +7887,19 @@ fn apply_event(
         AgentEvent::SteeringDelivered { .. } => {
             // Handled before `apply_event` at the stream call site, which has
             // the steering rows it must resolve (`Daemon::deliver_steering`).
+        }
+        AgentEvent::ProviderRetrying {
+            turn_id,
+            attempt,
+            max_attempts,
+            reason,
+            ..
+        } => {
+            // Status only, and only for the live turn: a stale retry from an
+            // older turn must not overwrite the current turn's status line.
+            if active_turn_id.get_untracked().as_deref() == Some(turn_id.as_str()) {
+                status.set(retry_status_line(*attempt, *max_attempts, reason));
+            }
         }
         AgentEvent::Other => {
             // An event whose `type` tag this surface doesn't model fell into the
@@ -8455,6 +8515,11 @@ fn take_echoed_user_turn(turns: &mut Vec<Turn>) -> Option<String> {
 
 /// Append an expanded error tool block to the transcript for a failed turn.
 /// Attaches to the existing assistant turn for `turn_id` when present.
+/// Block name of the transcript's turn-error card. Every failure path writes it
+/// (see [`append_turn_error`]); the spoken-reply rule in `app.rs` reads it to
+/// tell a failed turn from a silent one.
+pub(crate) const TURN_ERROR_BLOCK: &str = "assistant_error";
+
 fn append_turn_error(turns: RwSignal<Vec<Turn>>, turn_id: &str, raw_err: &str) {
     let err = raw_err.to_string();
     turns.update(|t| {
@@ -8467,7 +8532,7 @@ fn append_turn_error(turns: RwSignal<Vec<Turn>>, turn_id: &str, raw_err: &str) {
         }) = turn
             .blocks
             .iter_mut()
-            .find(|b| matches!(b, Block::ToolCall { name, .. } if name == "assistant_error"))
+            .find(|b| matches!(b, Block::ToolCall { name, .. } if name == TURN_ERROR_BLOCK))
         {
             *output = err;
             *expanded = true;
@@ -8475,7 +8540,7 @@ fn append_turn_error(turns: RwSignal<Vec<Turn>>, turn_id: &str, raw_err: &str) {
         }
         turn.blocks.push(Block::ToolCall {
             call_id: format!("turn-error-{turn_id}"),
-            name: "assistant_error".into(),
+            name: TURN_ERROR_BLOCK.into(),
             args_preview: String::new(),
             output: err,
             status: ToolStatus::Err,
@@ -8621,7 +8686,7 @@ fn turns_from_session_transcript(
                 if entry.is_error.unwrap_or(false) {
                     turn.blocks.push(Block::ToolCall {
                         call_id: format!("snapshot-error-{}", turns.len()),
-                        name: "assistant_error".into(),
+                        name: TURN_ERROR_BLOCK.into(),
                         args_preview: String::new(),
                         output: entry.text,
                         status: ToolStatus::Err,
@@ -9997,6 +10062,180 @@ mod tests {
         let daemon = Daemon::dummy();
         daemon.session_id.set(Some(session_id.to_string()));
         daemon
+    }
+
+    /// The daemon's exact `provider_retrying` frame (captured in
+    /// `ocean-agent-sdk`'s `captured_provider_retrying_frame_decodes`), with the
+    /// ids swapped for this test's session and turn.
+    fn provider_retrying_frame(session_id: &str, turn_id: &str) -> AgentEvent {
+        let raw = serde_json::json!({
+            "type": "provider_retrying",
+            "session_id": session_id,
+            "turn_id": turn_id,
+            "attempt": 1,
+            "max_attempts": 4,
+            "delay_ms": 400,
+            "reason": "connection failed",
+            "scope": "request",
+        });
+        serde_json::from_value(raw).expect("provider_retrying frame decodes")
+    }
+
+    #[test]
+    fn provider_retrying_shows_a_short_retry_status_for_the_active_turn() {
+        let daemon = daemon_with_session("s1");
+        daemon.active_turn_id.set(Some("t1".into()));
+        daemon.streaming.set(true);
+        daemon.status.set("connected".into());
+        let turns_before = daemon.turns.get_untracked().len();
+
+        apply_test_event(&daemon, provider_retrying_frame("s1", "t1"));
+
+        let status = daemon.status.get_untracked();
+        assert!(
+            status.starts_with("Retrying…"),
+            "a retry must be visible in the status line, got {status:?}"
+        );
+        assert!(status.contains("connection failed"), "{status:?}");
+        // Non-blocking: no transcript block, the turn keeps running.
+        assert_eq!(daemon.turns.get_untracked().len(), turns_before);
+        assert!(daemon.streaming.get_untracked());
+        assert_eq!(daemon.active_turn_id.get_untracked().as_deref(), Some("t1"));
+    }
+
+    #[test]
+    fn provider_retrying_status_clears_when_the_turn_makes_progress() {
+        let daemon = daemon_with_session("s1");
+        daemon.active_turn_id.set(Some("t1".into()));
+        daemon.streaming.set(true);
+        daemon.status.set("connected".into());
+
+        apply_test_event(&daemon, provider_retrying_frame("s1", "t1"));
+        assert!(daemon.status.get_untracked().starts_with("Retrying…"));
+
+        apply_test_event(
+            &daemon,
+            AgentEvent::AssistantTextDelta {
+                session_id: "s1".into(),
+                turn_id: "t1".into(),
+                delta: "hi".into(),
+            },
+        );
+        assert_eq!(daemon.status.get_untracked(), "connected");
+    }
+
+    fn turn_finished(
+        session_id: &str,
+        turn_id: &str,
+        status: &str,
+        error: Option<&str>,
+    ) -> AgentEvent {
+        AgentEvent::TurnFinished {
+            session_id: session_id.into(),
+            turn_id: turn_id.into(),
+            status: status.into(),
+            error: error.map(Into::into),
+            wall_ms: None,
+            output_tokens: None,
+            input_tokens: None,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            total_tokens: None,
+            tokens_per_second: None,
+        }
+    }
+
+    #[test]
+    fn retry_status_does_not_survive_a_failed_finish_of_the_active_turn() {
+        // Retries used up, then the turn fails with no text: the failure, not
+        // "Retrying… attempt 4 of 4", must be what the status line shows.
+        let daemon = daemon_with_session("s1");
+        daemon.active_turn_id.set(Some("t1".into()));
+        daemon.streaming.set(true);
+
+        apply_test_event(&daemon, provider_retrying_frame("s1", "t1"));
+        apply_test_event(
+            &daemon,
+            turn_finished("s1", "t1", "failed", Some("local model is busy")),
+        );
+
+        let status = daemon.status.get_untracked();
+        assert!(!status.starts_with("Retrying…"), "{status:?}");
+        assert!(status.starts_with("turn failed"), "{status:?}");
+    }
+
+    #[test]
+    fn retry_status_clears_when_the_next_turn_starts() {
+        // A queued prompt can start a new turn before the old one made any
+        // progress; the old turn's retry line must not hang over the new turn.
+        let daemon = daemon_with_session("s1");
+        daemon.active_turn_id.set(Some("t1".into()));
+        daemon.status.set("connected".into());
+
+        apply_test_event(&daemon, provider_retrying_frame("s1", "t1"));
+        apply_test_event(
+            &daemon,
+            AgentEvent::TurnStarted {
+                session_id: "s1".into(),
+                turn_id: "t2".into(),
+                model: None,
+            },
+        );
+
+        assert_eq!(daemon.status.get_untracked(), "connected");
+    }
+
+    #[test]
+    fn retry_status_clears_on_a_finish_that_no_longer_owns_the_status_line() {
+        // A finish that is not admitted as the live turn's terminal (its live
+        // id was already cleared or replaced) never writes the status line, so
+        // it must still take the stale retry line down.
+        let daemon = daemon_with_session("s1");
+        daemon.active_turn_id.set(Some("t1".into()));
+        daemon.status.set("connected".into());
+
+        apply_test_event(&daemon, provider_retrying_frame("s1", "t1"));
+        daemon.active_turn_id.set(None);
+        apply_test_event(&daemon, turn_finished("s1", "t1", "cancelled", None));
+
+        assert_eq!(daemon.status.get_untracked(), "connected");
+    }
+
+    #[test]
+    fn retry_status_clears_when_a_tool_call_finishes() {
+        // One transient-status reset covers the retry line and main's
+        // reroute/account notices, on the same events.
+        let daemon = daemon_with_session("s1");
+        daemon.active_turn_id.set(Some("t1".into()));
+        daemon.turns.set(vec![Turn::assistant("t1".into())]);
+        daemon.status.set("connected".into());
+
+        apply_test_event(&daemon, provider_retrying_frame("s1", "t1"));
+        apply_test_event(
+            &daemon,
+            AgentEvent::ToolCallFinished {
+                session_id: "s1".into(),
+                turn_id: "t1".into(),
+                call_id: "c1".into(),
+                result: ToolResult {
+                    ok: true,
+                    output: "done".into(),
+                },
+            },
+        );
+
+        assert_eq!(daemon.status.get_untracked(), "connected");
+    }
+
+    #[test]
+    fn provider_retrying_for_another_turn_leaves_the_status_alone() {
+        let daemon = daemon_with_session("s1");
+        daemon.active_turn_id.set(Some("t-live".into()));
+        daemon.status.set("connected".into());
+
+        apply_test_event(&daemon, provider_retrying_frame("s1", "t-old"));
+
+        assert_eq!(daemon.status.get_untracked(), "connected");
     }
 
     fn start_running_tool(daemon: &Daemon, session_id: &str, turn_id: &str, call_id: &str) {
@@ -11521,6 +11760,10 @@ mod tests {
             "steering_delivered",
             "model_rerouted",
             "account_switched",
+            // Retry notices: the daemon has emitted these all along, but the
+            // Surface never subscribed, so voice users heard nothing while a
+            // provider call was being retried.
+            "provider_retrying",
         ];
         let mut expected = expected_daemon_names.to_vec();
         expected.sort_unstable();
