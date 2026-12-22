@@ -316,6 +316,23 @@ fn escape_twice_while_a_person_is_asked_beats_the_yes() {
 }
 
 #[test]
+fn a_takeover_while_deciding_lets_go_of_what_is_held() {
+    let (mut hands, fakes) = hands(Mode::Drive, full_screen());
+    let asked = say_yes(&mut hands);
+    act(&mut hands, "hold cmd");
+    let input: Shared<Vec<Vec<UserEvent>>> = Shared::default();
+    let next = input.clone();
+    hands.set_user_monitor(Box::new(move || next.get().pop().unwrap_or_default()));
+    let seq = hands.look().unwrap().seq;
+    input.get().push(vec![event(UserEventKind::MouseDown, 0, 1.0)]);
+    assert_eq!(hands.decide(seq, "move 1 1").unwrap_err(), "interrupted by the user");
+    assert_eq!(posted(&fakes), ["key_down cmd", "key_up cmd"]);
+    // A "w" is a letter again, not Cmd+W.
+    act(&mut hands, r#"type "w""#);
+    assert_eq!(asked.get().last().unwrap().1, UNSCORED);
+}
+
+#[test]
 fn a_session_bound_to_an_app_opens_no_other() {
     let (mut hands, _) = hands(Mode::DryRun, one_app());
     let out = act(&mut hands, "open \"notes\"\nopen \"Mail\"");

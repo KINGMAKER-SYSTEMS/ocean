@@ -206,7 +206,7 @@ async fn deciding_does_nothing_and_leaves_nothing_behind() {
     let (hands, fakes) = driving();
     let tools = tools(hands).await;
     let n = look(&tools).await;
-    let lines = json!({"look": n, "lines": ["hold cmd", "type \"su\"", "click 5 5"]});
+    let lines = json!({"look": n, "lines": ["type \"su\"", "hold cmd", "click 5 5"]});
     let said = call(&tools, "hands_decide", lines).await.unwrap();
     assert!(text(&said).contains(r#""would_ask""#) && text(&said).contains("mouse_down left"));
     let refused = json!({"look": n, "lines": ["type \"sudo rm -rf /\""]});

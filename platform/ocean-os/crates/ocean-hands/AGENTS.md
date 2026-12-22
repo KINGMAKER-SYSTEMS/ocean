@@ -4,15 +4,16 @@
 
 Own the parts Ocean needs to act on a native app: today, the grammar of the
 command lines a model writes, the safety rules for them, short
-commands that need no model, hiding keys in text, and running checked lines on a
-fake screen. Web pages stay with `ocean-browser`.
+commands that need no model, hiding keys in text, running checked lines on a
+fake screen, and the four agent tools for that. Web pages stay with `ocean-browser`.
 
 ## Ownership
 
 - **Scope:** `crates/ocean-hands/`
 - **Parent contracts:** `../../AGENTS.md` and `../AGENTS.md`
 - **Does not own:** a real screen, mouse or keyboard, the window that asks a
-  person, model calls or tool wiring. None of those exist here yet;
+  person, or model calls. None of those exist here yet, and nothing registers
+  `src/tools.rs::HandsProvider`;
   `src/core/backend.rs` and the callbacks in `src/core/run.rs` are where they join.
 
 ## Local Contracts
@@ -27,6 +28,11 @@ fake screen. Web pages stay with `ocean-browser`.
   With no one to ask, the answer is no. The first line that does not run ends the batch.
 - No frame is captured before the user accepted who receives it, and a session bound to
   one app never falls back to the whole screen.
+- `src/tools.rs` implements the `ocean-runtime` capability seam; the runtime never
+  depends back. A tool cannot change the mode, the app, the consent or who is asked:
+  the code that builds `Hands` sets those. Looking and acting need permission,
+  stopping never does. A dropped call interrupts the batch, a call ends with nothing
+  held, and a batch with a line that did not run is returned as an error.
 - `src/instant.rs` only writes a command line. The caller must send it through the
   safety rules like any other line.
 - `src/instant.rs` and `src/redact.rs` are ports of Freefall's Python. In `redact` the caller passes the secrets it
