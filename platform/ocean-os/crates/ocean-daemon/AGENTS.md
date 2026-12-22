@@ -204,13 +204,15 @@ target.
   queues on `turn_limiter` and holds the session operation lease from the
   interrupted-marker and owed-record recheck through durable admission.
   Admission uses the marker cwd and the current model, permission and named-agent
-  policy. An unavailable named agent or model refuses admission. Admission
-  stamps `TURN_ORIGIN_CONTINUATION` so an interrupted continuation is settled
-  without scheduling another. Room work cards are excluded. The continuation
-  quotes the original request as fenced context. Refusals clear the matching
-  owed record. Only admitted continuations emit session-scoped
-  `ocean.turn_continued`. Verify with the daemon binary's `turn_continuation`
-  and `interrupted_turn` test filters.
+  policy. An `exact_model` turn is continued on the model its marker stores, and
+  again as an exact-model turn. An unavailable named agent or model refuses
+  admission. Admission stamps `TURN_ORIGIN_CONTINUATION` so an interrupted
+  continuation is settled without scheduling another. Room work cards are
+  excluded. The continuation quotes the original request as fenced context.
+  Refusals clear the matching owed record. Only admitted continuations emit
+  session-scoped `ocean.turn_continued`. Verify with the daemon binary's
+  `turn_continuation`, `interrupted_turn` and `interrupted_exact_model_turn` test
+  filters.
 - Startup holds the primary listener before runtime/store initialization or any
   restart sweep. Exclusive file custody inside the resolved session store lasts
   until process exit (including runtime teardown), so distinct config roots or
@@ -224,7 +226,7 @@ target.
 
 - `/v1/models` includes Grok Build, Cursor and Antigravity CLI models/routes plus additive `native_cli_status` metadata (`signed in`, `not signed in`, `out of credit`, `CLI unavailable`) and `native_cli_sandbox` (`{"grok": "enabled"}`; a provider absent there runs unrestricted, and AgentsWorld starts `grok/*` factory turns only when it says `enabled`). The isolated HTTP test `model_catalog_reports_grok_out_of_credit` covers an exhausted Grok Build balance. Safe bounded CLI status probes run on the existing blocking catalog worker. Antigravity readiness may run only the bounded `agy login --status` probe, and no provider auth files are imported. For signed-in Antigravity discovery the blocking catalog worker may run only bounded, cached `agy models`. Discovered qualified IDs appear in the picker and in valid-ID errors. Native Cursor/Antigravity turns require skip-all; sandboxed Grok asks one `native_cli` decision per launch; all native turns reject Room contexts. Isolated smoke validation must use a fresh HOME/config/database, neutral cwd and a non-4780 port; never restart the operated daemon.
 
-- `/v1/models` also carries `agent_fallback: true`: this daemon enforces an agent package's `fallback` allowlist (#952). AgentsWorld runs Foreman only through a daemon that reports it, since an older build ignores the key and could run a turn on a model the package forbids.
+- `/v1/models` also carries `agent_fallback: true`: this daemon enforces an agent package's `fallback` allowlist (#952). AgentsWorld runs Foreman only through a daemon that reports it, since an older build ignores the key and could run a turn on a model the package forbids. `exact_model: true` beside it says that this daemon honors `AgentTurnRequest::exact_model`; admission refuses such a turn when its `role` is unknown (`unknown_model_role`), its `model_id` is blank (`model_unavailable`) or, with neither, its `agent` does not resolve (`named_agent_unavailable`).
 
 - Structural edits are offered on token-bound Surface turns that advertise
   preview support. The shared Surface
