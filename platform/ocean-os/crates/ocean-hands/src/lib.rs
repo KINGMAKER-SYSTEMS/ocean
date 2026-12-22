@@ -9,6 +9,7 @@
 //! Nothing in Ocean calls this crate yet, and the only screen it has is a fake
 //! one: it cannot move a real mouse, press a key or see a window.
 
+pub mod clock;
 pub mod core;
 pub mod gate;
 pub mod instant;

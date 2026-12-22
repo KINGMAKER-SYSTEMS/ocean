@@ -37,3 +37,7 @@ serde_json.workspace = true
 futures = "0.3"
 # The fixture's floats must parse to the exact doubles Python wrote.
 serde_json = { workspace = true, features = ["float_roundtrip"] }
+
+[[bench]]
+name = "steps"
+harness = false
