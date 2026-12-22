@@ -15380,6 +15380,65 @@ done
         }
     }
 
+    /// A native CLI can have changed files before it reports a spent account.
+    /// Its launch counts as output, so the turn stays on that provider.
+    #[tokio::test]
+    async fn a_spent_native_cli_does_not_fail_over_after_its_launch() {
+        struct SpentCli {
+            error: &'static str,
+            launched: bool,
+        }
+        #[async_trait]
+        impl ocean_protocol::Provider for SpentCli {
+            async fn stream(
+                &self,
+                _model: &ocean_protocol::Model,
+                _ctx: &ocean_protocol::Context,
+                _options: &ocean_protocol::StreamOptions,
+            ) -> ocean_protocol::Result<ocean_protocol::AssistantMessageEventStream> {
+                let error = ocean_protocol::Error::Other(self.error.into());
+                if !self.launched {
+                    return Err(error);
+                }
+                Ok(Box::pin(futures::stream::iter(vec![
+                    Ok(ocean_protocol::AssistantMessageEvent::NativeToolStart {
+                        id: "native-cli".into(),
+                        name: "delegation".into(),
+                        arguments: serde_json::json!({}),
+                    }),
+                    Err(error),
+                ])))
+            }
+        }
+
+        for error in [
+            "native CLI usage balance exhausted (status 402 Payment Required)",
+            "antigravity quota exhausted; resets in 4h",
+        ] {
+            for (launched, attempts) in [(false, 2), (true, 1)] {
+                let mut runtime = provider_refusal_runtime(
+                    "spent-native-cli",
+                    provider_env(&[("OCEAN_PROVIDER_FALLBACK", "fake-ok")]),
+                );
+                runtime.test_turn_provider =
+                    Some(TestCompactProvider(Arc::new(SpentCli { error, launched })));
+                let result = runtime
+                    .prompt(
+                        provider_refusal_prompt(&runtime),
+                        PromptControl::yolo(false),
+                    )
+                    .await;
+                assert_eq!(result.ok, !launched, "{}", result.stderr);
+                assert_eq!(
+                    runtime.test_dispatch_attempts.lock().unwrap().len(),
+                    attempts,
+                    "{error}"
+                );
+                std::fs::remove_dir_all(&runtime.config_dir).unwrap();
+            }
+        }
+    }
+
     #[tokio::test]
     async fn provider_refusal_primary_dispatch_is_excluded_from_later_availability_fallback() {
         for status in [401, 403] {

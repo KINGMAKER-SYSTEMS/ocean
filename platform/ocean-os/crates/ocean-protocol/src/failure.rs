@@ -100,11 +100,11 @@ impl Error {
 /// [`Error::failure`] for an HTTP error response.
 pub(crate) fn classify(status: u16, body: &str) -> Failure {
     let json = serde_json::from_str::<Value>(body).ok();
-    let named = match &json {
-        Some(json) => named_class(status, json),
-        None => marked_class(status, body),
-    };
-    let class = named.unwrap_or_else(|| status_class(status, body));
+    let class = json
+        .as_ref()
+        .and_then(|json| named_class(status, json))
+        .or_else(|| marked_class(status, body))
+        .unwrap_or_else(|| status_class(status, body));
     let fair_use = json
         .as_ref()
         .and_then(|json| code(&json["error"]["code"]))
@@ -129,7 +129,9 @@ fn code(value: &Value) -> Option<String> {
 /// The class a JSON body names. The first code wins, except that a final
 /// refusal wins over a rate limit or overload named before it: Anthropic sends
 /// a spent spend limit as type `rate_limit_error` with the real cause in
-/// `details.error_code`.
+/// `details.error_code`. A rate limit or overload counts only for a 429 or 5xx:
+/// waiting does not repair a request refused with another 4xx, such as a 413
+/// for one that is larger than the limit.
 fn named_class(status: u16, json: &Value) -> Option<FailureClass> {
     let error = &json["error"];
     let named: Vec<FailureClass> = [
@@ -151,7 +153,7 @@ fn named_class(status: u16, json: &Value) -> Option<FailureClass> {
     named
         .iter()
         .find(|class| !matches!(class, FailureClass::RateLimited | FailureClass::Overloaded))
-        .or(named.first())
+        .or(named.first().filter(|_| status == 429 || status >= 500))
         .copied()
 }
 
@@ -225,7 +227,8 @@ fn gemini_day_spent(error: &Value) -> bool {
         .any(|id| id.starts_with("Generate") && id.contains("PerDay"))
 }
 
-/// Text markers for a 429 whose body is not JSON.
+/// Text markers for a 429 that names no known code: its body is not JSON, or a
+/// gateway wrapped or moved the code.
 fn marked_class(status: u16, body: &str) -> Option<FailureClass> {
     if status != 429 {
         return None;
@@ -270,7 +273,6 @@ fn status_class(status: u16, body: &str) -> FailureClass {
             FailureClass::LoginRejected
         }
         402 => FailureClass::NoBalance,
-        403 if mentions(&["balance", "billing", "payment", "credit"]) => FailureClass::NoBalance,
         429 => FailureClass::RateLimited,
         400..=499 => FailureClass::BadRequest,
         500..=599 => FailureClass::Overloaded,
@@ -388,9 +390,14 @@ mod tests {
                     json!({"details": {"error_code": code}}),
                     json!({"metadata": {"error_type": code}}),
                 ] {
-                    // A named code decides, whatever the status.
-                    for status in [400, 429, 503] {
+                    for status in [429, 503] {
                         assert_failure(status, json!({"error": error}), class, wait_helps);
+                    }
+                    // Waiting does not repair a request refused for itself, such
+                    // as one that is too large. A final refusal needs no status.
+                    let class = if wait_helps { BadRequest } else { class };
+                    for status in [400, 413] {
+                        assert_failure(status, json!({"error": error}), class, false);
                     }
                 }
             }
@@ -426,8 +433,6 @@ mod tests {
     fn unknown_codes_fall_back_to_the_http_status() {
         for body in [
             json!({"error": {"code": 13100}}),
-            json!({"error": {"code": "not_insufficient_quota"}}),
-            json!({"error": {"message": "insufficient_quota"}}),
             json!({"error": {"code": 1008}}),
             json!({"error": {"code": 1001}}),
             json!({"base_resp": {"status_code": 1310}}),
@@ -475,10 +480,19 @@ mod tests {
             (429, "", RateLimited),
             (402, "", NoBalance),
             (402, r#"{"error":{"type":"billing_error"}}"#, NoBalance),
-            (403, "check your Billing page", NoBalance),
-            (403, "payment required", NoBalance),
-            (403, "no credit left", NoBalance),
-            (403, r#"{"error":{"message":"balance too low"}}"#, NoBalance),
+            (
+                403,
+                r#"{"error":{"code":"insufficient_balance"}}"#,
+                NoBalance,
+            ),
+            // A 403 can quote the prompt or come from a proxy, so its words do
+            // not make it an empty balance.
+            (
+                403,
+                r#"{"error":{"code":403,"message":"Your input was flagged","metadata":{"flagged_input":"my credit card payment"}}}"#,
+                BadRequest,
+            ),
+            (403, "<html>blocked by load balancer</html>", BadRequest),
             (401, "", LoginRejected),
             (403, r#"{"error":{"code":"token_revoked"}}"#, LoginRejected),
             (400, "invalid_token", LoginRejected),
@@ -499,6 +513,37 @@ mod tests {
                 wait_helps: matches!(class, RateLimited | Overloaded),
             };
             assert_eq!(refused(status, body).failure(), expected, "{status} {body}");
+        }
+    }
+
+    /// A gateway can wrap or move the code of the refusal it passes on.
+    #[test]
+    fn a_429_with_its_code_in_another_place_is_still_a_spent_account() {
+        for (body, class) in [
+            (
+                json!({"error": {"code": 429, "message": "Provider returned error", "metadata": {
+                    "raw": r#"{"error":{"code":"insufficient_quota"}}"#,
+                }}}),
+                QuotaSpent,
+            ),
+            (json!({"error": "insufficient_quota"}), QuotaSpent),
+            (json!({"code": "1310", "msg": "limit"}), QuotaSpent),
+            (
+                json!({"detail": {"code": "usage_limit_reached"}}),
+                QuotaSpent,
+            ),
+            (
+                json!([{"error": {"code": "insufficient_quota"}}]),
+                QuotaSpent,
+            ),
+            (json!({"message": "insufficient_balance"}), NoBalance),
+            // A known code in its own field decides before any text.
+            (
+                json!({"error": {"type": "rate_limit_error", "message": "insufficient_quota"}}),
+                RateLimited,
+            ),
+        ] {
+            assert_eq!(refused(429, &body).failure().class, class, "{body}");
         }
     }
 

@@ -34,9 +34,12 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   documented codes in the JSON body (`error.code`, `error.type`,
   `error.details.error_code`, `error.metadata.error_type`, MiniMax
   `base_resp.status_code`, Google `QuotaFailure`), matched exactly, then at the
-  HTTP status. A final refusal wins over a rate limit named before it. Text
-  markers apply to a 429 whose body is not JSON, and the login and 403 balance
-  words to any body.
+  HTTP status. A final refusal wins over a rate limit named before it. A named
+  rate limit or overload counts only for a 429 or 5xx, because waiting does not
+  repair a request refused with another 4xx. Text markers apply to a 429 that
+  names no known code, and the login markers to any 400 or 403. The words of any
+  other 403 decide nothing here, since it can quote the prompt; only
+  `readiness.rs` reads them.
   Request retry, `account_limit`, `is_retryable_availability`, `RetryReason`,
   the agent's account pool and reroute reason, and the runtime's round retry
   read this table: add a new provider code here, with a row in its test, and

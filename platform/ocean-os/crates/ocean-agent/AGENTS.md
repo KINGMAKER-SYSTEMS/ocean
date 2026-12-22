@@ -338,7 +338,8 @@ transcripts by session id.
 - Failover reads `ocean_protocol`'s failure table (`Error::failure`). Besides
   rate limits, server errors and transport failures, a spent quota, an empty
   balance (HTTP 402) and a model outside the plan move a turn that has shown no
-  output to another provider. A rejected login or request does not.
+  output to another provider. A rejected login or request does not, and a native
+  CLI stays on its provider once it was launched.
 - Automatic failover skips native CLI candidates that would reject the turn's
   controls. A mesh turn uses the local API routes in `OCEAN_LOCAL_FALLBACK`.
   With the default policy, a mesh attempt that fails before output and has no
@@ -539,12 +540,13 @@ transcripts by session id.
 - `src/account_pool.rs` wraps a turn's HTTP provider route when
   `ocean_providers::provider_accounts` returns more than one login. A request
   refused before streaming with a rate limit, a spent quota or balance (HTTP
-  402 included), or a rejected credential moves to the next login with the
-  same model and context. Limited logins rest in daemon-wide memory until a
-  bounded reset. Rejected credentials are skipped for the daemon's lifetime and
-  appear as rejected in login status. A fresh
-  token under the same label is eligible again. Each turn starts in priority
-  order by default.
+  402 included), a model outside the login's plan, or a rejected credential
+  moves to the next login with the same model and context. Limited logins rest
+  in daemon-wide memory until a bounded reset. A login that lacks the model does
+  not rest; the turn only stops asking it for that model. Rejected credentials
+  are skipped for the daemon's lifetime and appear as rejected in login status.
+  A fresh token under the same label is eligible again. Each turn starts in
+  priority order by default.
   `OCEAN_ACCOUNT_SPREAD=1` instead rotates each new turn's fixed start across
   ready logins, daemon-wide per provider; later rounds retain that start unless
   it is refused. Every switch emits `AgentEvent::AccountSwitched` (labels only) and a
