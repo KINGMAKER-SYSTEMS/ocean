@@ -160,6 +160,12 @@ if name == "colima":
         state["vm"] = None
         end()
     end(98)
+if name == "limactl":
+    assert args == ["stop", "--force", "colima-ocean-browsers"], args
+    assert os.environ["LIMA_HOME"] == os.path.join(os.environ["COLIMA_HOME"], "_lima")
+    if state.get("vm"):
+        state["vm"]["status"] = "Stopped"
+    end()
 if name == "docker":
     if args[:3] == ["--context", "colima-ocean-browsers", "build"]:
         end(1 if state.get("build_failure") else 0)
@@ -262,7 +268,7 @@ class BrowserPoolInstaller(unittest.TestCase):
         mock.write_text(f"#!{sys.executable}\n" + MOCK)
         mock.chmod(0o755)
         for name in ("uname", "brew", "openssl", "tailscale", "colima", "docker",
-                     "launchctl", "lsof", "curl", "sleep", "plutil", "df", "du", "pgrep"):
+                     "launchctl", "lsof", "curl", "sleep", "plutil", "df", "du", "pgrep", "limactl"):
             (self.bin / name).symlink_to(mock)
         launch_docker = self.root / "homebrew/bin/docker"
         launch_docker.parent.mkdir(parents=True)
@@ -364,7 +370,8 @@ class BrowserPoolInstaller(unittest.TestCase):
             "--egress-fix-command",
             "colima ssh --profile ocean-browsers -- sudo /usr/local/sbin/ocean-pool-egress apply",
             "--runtime-start-command", shlex.join(["colima", *VM_START]),
-            "--runtime-stop-command", "colima stop --force --profile ocean-browsers"])
+            "--runtime-stop-command", shlex.join(["env", f"LIMA_HOME={self.colima}/_lima", "limactl", "stop",
+                                                  "--force", "colima-ocean-browsers"])])
         # After a reboot the service must start the VM exactly as the installer did (no host mounts).
         self.assertEqual(self.calls("colima", "start"), [VM_START])
         # pool_service.py shlex-splits --docker; it must stay one argv string.
@@ -482,12 +489,13 @@ class BrowserPoolInstaller(unittest.TestCase):
         self.assertIn("needs", self.run_script(ok=False).stderr)
 
     def test_internal_colima_home_override_is_accepted(self):
-        colima_home = self.root / "colima-internal"
+        colima_home = self.root / "colima & internal"  # the stop command must survive sed, XML and shlex
         env = dict(self.env, COLIMA_HOME=str(colima_home))
         self.run_script(env=env)
         self.assertEqual(self.calls("colima", "start"), [VM_START])
         self.assertTrue((colima_home / "ocean-browsers/colima.yaml").exists())
         self.assertEqual(self.rendered()["EnvironmentVariables"]["COLIMA_HOME"], str(colima_home))
+        self.assertIn(f"LIMA_HOME={colima_home}/_lima", shlex.split(self.rendered()["ProgramArguments"][-1]))
         self.assertFalse(self.colima.exists())
         # --purge with an override deletes the VM but leaves the operator's directory.
         self.run_script("--uninstall", "--purge", env=env)
@@ -833,7 +841,8 @@ class BrowserPoolInstaller(unittest.TestCase):
         self.configure(guest_hostname="colima-ci2")
         result = self.run_script("--uninstall")
         self.assertIn("without guest commands", result.stderr)
-        self.assertEqual(self.calls("colima", "stop"), [["stop", "--force", "--profile", "ocean-browsers"]])
+        self.assertEqual(self.calls("limactl"), [["stop", "--force", "colima-ocean-browsers"]])
+        self.assertEqual(self.calls("colima", "stop"), [])  # it runs systemctl in the guest, even with --force
 
     def test_uninstall_unloads_agent_and_stops_vm_but_keeps_token(self):
         self.run_script()

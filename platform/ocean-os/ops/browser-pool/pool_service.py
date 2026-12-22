@@ -23,6 +23,7 @@ import os
 import re
 import secrets
 import shlex
+import shutil
 import signal
 import socket
 import string
@@ -90,7 +91,10 @@ EGRESS_FIX_TIMEOUT_SECONDS = 60
 # A cold VM boot takes about a minute; the limit only stops a hung start from blocking the pool forever.
 RUNTIME_START_TIMEOUT_SECONDS = 600
 RUNTIME_FAILURES_BEFORE_START = 3  # sweeps in a row the runtime did not answer
+ANSWER_WAIT_SECONDS = 30  # how long Docker may take to answer once the VM is up
 FORCE_STOP_SECONDS = 3600
+# Touched at each forced stop. A file, because launchd restarts a service whose runtime stays down.
+FORCE_STOP_STAMP = Path(__file__).resolve().parent / ".last-force-stop"
 # The installer's lock: it sits next to the installed pool directory. An older one was left by a crash.
 INSTALL_LOCK = Path(__file__).resolve().parent.parent / ".browser-pool-install-lock"
 INSTALL_LOCK_STALE_SECONDS = 3600
@@ -355,7 +359,6 @@ class DockerRuntime:
         self.start_command = tuple(start_command) if start_command else None
         # argv that stops that VM by force when starting it did not bring Docker back.
         self.stop_command = tuple(stop_command) if stop_command else None
-        self._force_stopped = None  # monotonic time of the last forced stop
         self._disk_cache = None  # (monotonic time, free GiB) of the last successful measurement
 
     def run(self, *args, check=True, input=None):
@@ -544,9 +547,11 @@ class DockerRuntime:
         A start command can exit 0 while Docker stays down (Colima does nothing
         when the VM is already running). The VM is then forced to stop and
         started once more, at most once per FORCE_STOP_SECONDS, because that
-        ends every box. Nothing is run while the installer is at work or an
-        earlier start is still running, nor without COLIMA_HOME: Colima ignores
-        a missing one and would create the VM beside the operator's own.
+        ends every box, and never when the docker program itself is missing. No
+        command is begun while the installer holds a fresh lock. No start is
+        begun while an earlier one is still running, nor without COLIMA_HOME:
+        Colima ignores a missing one and would create the VM beside the
+        operator's own.
         """
         if self.start_command is None:
             return None
@@ -561,17 +566,35 @@ class DockerRuntime:
             _log("not starting the runtime: an earlier start is still running")
             return False
         self._run_engine_command(self.start_command)
-        if self.answers():
+        if self._answers_soon():
             return True
-        now = time.monotonic()
-        if self.stop_command is None or (
-                self._force_stopped is not None and now - self._force_stopped < FORCE_STOP_SECONDS):
+        if self.stop_command is None or _fresh(FORCE_STOP_STAMP, FORCE_STOP_SECONDS):
             return False
-        self._force_stopped = now
+        if shutil.which(self.command[0]) is None:
+            _log(f"not forcing the runtime to stop: {self.command[0]} is not installed")
+            return False
+        if _install_running():
+            return False
+        try:
+            FORCE_STOP_STAMP.touch()
+        except OSError as exc:
+            _log(f"not forcing the runtime to stop: cannot record it ({type(exc).__name__})")
+            return False
         _log("the runtime still does not answer; forcing it to stop and starting it again")
         self._run_engine_command(self.stop_command)
+        if _install_running():
+            return False  # the installer starts the VM itself
         self._run_engine_command(self.start_command)
-        return self.answers()
+        return self._answers_soon()
+
+    def _answers_soon(self):
+        """True once Docker answers, asking again for ANSWER_WAIT_SECONDS: it may still be coming up."""
+        deadline = time.monotonic() + ANSWER_WAIT_SECONDS
+        while not self.answers():
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(2)
+        return True
 
     @staticmethod
     def _run_engine_command(command):
@@ -1759,12 +1782,17 @@ def serve(server, sweep_seconds=60, gateway=None):
     return status
 
 
-def _install_running():
-    """True while the installer holds its lock; a lock older than INSTALL_LOCK_STALE_SECONDS does not count."""
+def _fresh(path, seconds):
+    """True when ``path`` exists and was modified less than ``seconds`` ago."""
     try:
-        return time.time() - INSTALL_LOCK.stat().st_mtime < INSTALL_LOCK_STALE_SECONDS
+        return 0 <= time.time() - path.stat().st_mtime < seconds
     except OSError:
         return False
+
+
+def _install_running():
+    """True while the installer holds its lock; a lock older than INSTALL_LOCK_STALE_SECONDS does not count."""
+    return _fresh(INSTALL_LOCK, INSTALL_LOCK_STALE_SECONDS)
 
 
 def _command_running(command):

@@ -40,9 +40,11 @@
          `colima start` would mount the operator's home. -->
     <string>--runtime-start-command</string>
     <string>__VM_START_COMMAND__</string>
-    <!-- Run when the VM is up but its Docker does not answer. -->
+    <!-- Run when the VM is up but its Docker does not answer. Lima's own stop:
+         colima's forced stop first runs commands in the guest,
+         which may hang. -->
     <string>--runtime-stop-command</string>
-    <string>colima stop --force --profile ocean-browsers</string>
+    <string>__VM_FORCE_STOP_COMMAND__</string>
   </array>
   <key>WorkingDirectory</key>
   <string>__OCEAN_HOME__/.local/share/ocean/browser-pool</string>

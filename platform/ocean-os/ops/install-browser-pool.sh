@@ -205,30 +205,34 @@ foreign_profiles() {
   done
 }
 
-# The pool service starts the VM itself, in a process that outlives it. Acting
-# on a VM that is still booting would collide with that start. While this script
-# holds its lock the service begins no new one.
+# The pool service starts the VM itself, and may force it to stop, in processes
+# that outlive it. Acting on the VM meanwhile would collide with them. For an
+# hour after this script takes its lock the service begins no new one.
 wait_for_vm_start() {
   local attempt status
   for ((attempt=0; attempt<=600; attempt++)); do
     status=0
-    pgrep -f "^([^ ]*/)?colima start --profile $PROFILE( |\$)" >/dev/null || status=$?
+    pgrep -f "^([^ ]*/)?(colima start --profile $PROFILE|limactl stop --force $CONTEXT)( |\$)" >/dev/null || status=$?
     case "$status" in
       0) ;;
       1) return 0 ;;
-      *) fail "Cannot tell whether the $PROFILE VM is still starting." ;;
+      *) fail "Cannot tell whether the $PROFILE VM is still starting or stopping." ;;
     esac
-    [[ "$attempt" != 0 ]] || echo "Waiting for the $PROFILE VM to finish starting."
+    [[ "$attempt" != 0 ]] || echo "Waiting for the $PROFILE VM to finish starting or stopping."
     sleep 1
   done
-  fail "The $PROFILE VM has been starting for 10 minutes; end that colima start, then run this again."
+  fail "The $PROFILE VM has been starting or stopping for 10 minutes; end that colima or limactl process, then run this again."
 }
+
+# Kills the VM's own processes and releases its disks. `colima stop --force`
+# is not used: it first runs systemctl in the guest.
+VM_FORCE_STOP=(env "LIMA_HOME=$COLIMA_HOME/_lima" limactl stop --force "$CONTEXT")
 
 if [[ "$UNINSTALL" == 1 ]]; then
   unload_if_loaded
-  wait_for_vm_start
   rm -f "$PLIST_DST"
   echo "Removed $LABEL supervision."
+  wait_for_vm_start
   # Without its COLIMA_HOME colima would act in ~/.colima.
   [[ -d "$COLIMA_HOME" ]] || echo "No VM was looked for: $COLIMA_HOME does not exist. If you installed with another COLIMA_HOME, set it and run this again."
   if [[ -d "$COLIMA_HOME" ]] && command -v colima >/dev/null; then
@@ -239,7 +243,7 @@ if [[ "$UNINSTALL" == 1 ]]; then
         colima stop --profile "$PROFILE" || fail "Cannot stop the $PROFILE VM."
       else
         echo "WARNING: cannot prove colima ssh reaches the $PROFILE VM; stopping it without guest commands." >&2
-        colima stop --force --profile "$PROFILE" || fail "Cannot stop the $PROFILE VM."
+        "${VM_FORCE_STOP[@]}" || fail "Cannot stop the $PROFILE VM."
       fi
       echo "Stopped the $PROFILE VM."
     fi
@@ -539,6 +543,8 @@ RENDER_HOME="$(render_value "$HOME")"
 RENDER_PYTHON="$(render_value "$PYTHON_BIN")"
 RENDER_TOKEN="$(render_value "$TOKEN")"
 RENDER_COLIMA_HOME="$(render_value "$COLIMA_HOME")"
+# pool_service.py shlex-splits this one; it holds a path.
+RENDER_FORCE_STOP="$(render_value "$(python3 -c 'import shlex, sys; print(shlex.join(sys.argv[1:]))' "${VM_FORCE_STOP[@]}")")"
 PLIST_TMP="$(mktemp "$(dirname "$PLIST_DST")/.ocean-browser-pool.XXXXXX")"
 sed -e "s|__OCEAN_HOME__|$RENDER_HOME|g" \
   -e "s|__PYTHON3_BIN__|$RENDER_PYTHON|g" \
@@ -549,6 +555,7 @@ sed -e "s|__OCEAN_HOME__|$RENDER_HOME|g" \
   -e "s|__POOL_TOKEN__|$RENDER_TOKEN|g" \
   -e "s|__COLIMA_HOME__|$RENDER_COLIMA_HOME|g" \
   -e "s|__VM_START_COMMAND__|${VM_START[*]}|g" \
+  -e "s|__VM_FORCE_STOP_COMMAND__|$RENDER_FORCE_STOP|g" \
   "$REPO/deploy/$LABEL.plist" > "$PLIST_TMP"
 plutil -lint "$PLIST_TMP" >/dev/null || fail "Rendered LaunchAgent is not a valid plist."
 if grep -Eq '__[[:alnum:]_]+__' "$PLIST_TMP"; then

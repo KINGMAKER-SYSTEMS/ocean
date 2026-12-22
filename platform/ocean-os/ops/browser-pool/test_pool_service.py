@@ -1161,12 +1161,12 @@ class DockerRuntimeContractTests(unittest.TestCase):
 
     START, STOP = ["colima", "start", "--profile", "p"], ["colima", "stop", "--force"]
 
-    def start_runtime(self, docker, start=0, running=1, home=None):
+    def start_runtime(self, docker, start=0, running=1, home=None, which="/bin/docker"):
         """start_engine with scripted ``docker ps`` exit codes; returns (result, the colima verbs run)."""
         runtime = pool.DockerRuntime(start_command=self.START, stop_command=self.STOP)
-        return runtime, self.start_again(runtime, docker, start, running, home)
+        return runtime, self.start_again(runtime, docker, start, running, home, which)
 
-    def start_again(self, runtime, docker, start=0, running=1, home=None):
+    def start_again(self, runtime, docker, start=0, running=1, home=None, which="/bin/docker"):
         docker, verbs = iter(docker), []
 
         def run(command, **kwargs):
@@ -1181,6 +1181,8 @@ class DockerRuntimeContractTests(unittest.TestCase):
             return subprocess.CompletedProcess(command, next(docker), "", "")
 
         with tempfile.TemporaryDirectory() as real, patch.dict(os.environ, {"COLIMA_HOME": home or real}), \
+                patch.object(pool.shutil, "which", return_value=which), \
+                patch.object(pool, "ANSWER_WAIT_SECONDS", 0), \
                 patch.object(pool.subprocess, "run", side_effect=run), patch.object(pool, "_log"):
             return runtime.start_engine(), verbs
 
@@ -1188,15 +1190,45 @@ class DockerRuntimeContractTests(unittest.TestCase):
         self.assertIsNone(pool.DockerRuntime().start_engine())
         self.assertEqual(self.start_runtime([0])[1], (True, ["start"]))
 
+    def stamp(self):
+        """A forced-stop stamp of this test's own that does not exist yet."""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name) / "stamp"
+        patcher = patch.object(pool, "FORCE_STOP_STAMP", path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return path
+
     def test_a_wedged_vm_is_forced_to_stop_and_started_again_once_an_hour(self):
-        runtime, outcome = self.start_runtime([1, 0])  # colima exits 0 for a running VM whose Docker is dead
-        self.assertEqual(outcome, (True, ["start", "stop", "start"]))
-        self.assertEqual(self.start_again(runtime, [1]), (False, ["start"]))
-        runtime._force_stopped -= pool.FORCE_STOP_SECONDS
-        self.assertEqual(self.start_again(runtime, [1, 1]), (False, ["start", "stop", "start"]))
+        stamp = self.stamp()
+        # colima exits 0 for a running VM whose Docker is dead
+        self.assertEqual(self.start_runtime([1, 0])[1], (True, ["start", "stop", "start"]))
+        self.assertEqual(self.start_runtime([1])[1], (False, ["start"]))  # a new service: launchd restarted it
+        old = time.time() - pool.FORCE_STOP_SECONDS - 1
+        os.utime(stamp, (old, old))
+        self.assertEqual(self.start_runtime([1, 1])[1], (False, ["start", "stop", "start"]))
+
+    def test_docker_gets_time_to_come_up_before_anything_is_forced(self):
+        runtime = pool.DockerRuntime(start_command=self.START, stop_command=self.STOP)
+        with patch.object(runtime, "answers", side_effect=[False, False, True]) as asked, \
+                patch.object(pool.time, "sleep"):
+            self.assertTrue(runtime._answers_soon())
+        self.assertEqual(asked.call_count, 3)
+
+    def test_nothing_is_forced_without_docker_a_stamp_or_while_the_installer_runs(self):
+        stamp = self.stamp()
+        self.assertEqual(self.start_runtime([1], which=None)[1], (False, ["start"]))
+        for answers, verbs in (([False, True], ["start"]), ([False, False, True], ["start", "stop"])):
+            with patch.object(pool, "_install_running", side_effect=answers):
+                self.assertEqual(self.start_runtime([1])[1], (False, verbs))
+            stamp.unlink(missing_ok=True)
+        with patch.object(pool, "FORCE_STOP_STAMP", stamp / "missing" / "stamp"):
+            self.assertEqual(self.start_runtime([1])[1], (False, ["start"]))
 
     def test_a_start_that_fails_or_hangs_is_reported_not_raised(self):
         for start in (1, FileNotFoundError("colima"), subprocess.TimeoutExpired("colima", 600)):
+            self.stamp()
             self.assertEqual(self.start_runtime([1, 1], start=start)[1], (False, ["start", "stop", "start"]))
 
     def test_start_engine_runs_nothing_during_another_start_an_install_or_without_colima_home(self):

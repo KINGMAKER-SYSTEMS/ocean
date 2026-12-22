@@ -473,8 +473,8 @@ the VM boots (under a minute) the API accepts connections but does not answer.
 The service does the same when Docker stops answering for three sweeps (about 3
 minutes), so a VM you stop by hand comes back; unload the LaunchAgent first to
 keep it down. If Docker is still silent after the start, the service forces the
-VM to stop and starts it once more. That ends every box, so a running service
-does it at most once an hour. Do not start the VM by hand with a plain
+VM to stop and starts it once more. That ends every box, so it happens at most
+once an hour, also across restarts of the service. Do not start the VM by hand with a plain
 `colima start`: without `--mount none` Colima mounts the home folder.
 
 **What the installer sets.** It copies `pool_service.py`, `gateway.py` and `desktop_actions.py` to
