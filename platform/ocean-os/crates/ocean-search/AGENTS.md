@@ -34,6 +34,10 @@ engine over `ocean-walker`.
 - This trusted-root path engine is not confinement. Runtime adoption requires a
   separately accepted descriptor/handle-relative authorization design covering
   every supported OS and all root/intermediate/candidate swaps.
+- The only allowed use outside this crate is the dev-dependency of
+  `ocean-runtime` for `tests/search_parity.rs`, which compares this engine with
+  the live `grep` tool. It is no runtime adoption. A change here that alters a
+  recorded result updates that case in the same pull request.
 - Keep Rust 2021 / Rust 1.88, standalone, outside `default-members`, and retain
   pinned donor attribution in `LICENSE`, `NOTICE`, tests, and README.
 
@@ -50,6 +54,7 @@ PCRE2, regex repair, auto-multiline, oversized-prefix search, or runtime policy.
   `path_output_saturated` limit boundaries, `content_text_bytes` context
   byte sums, and `display_path` unix projections.
 - `cargo test -p ocean-search`
+- `cargo test -p ocean-runtime --test search_parity`
 - `cargo clippy -p ocean-search --all-targets -- -D warnings`
 - `cargo +1.88.0 test -p ocean-search`
 - `cargo check --workspace --tests`
