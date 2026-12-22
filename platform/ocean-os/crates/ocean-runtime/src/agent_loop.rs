@@ -446,9 +446,9 @@ fn search_dynamic_tools(
         Some(Value::String(query)) => query.trim(),
         Some(_) => return Err(NEEDS_QUERY.into()),
     };
-    // Some local models leave `query` out call after call, whatever the error
-    // says. Search for what the user asked instead of failing the turn: the
-    // catalog holds only tools this turn may already use.
+    // A local model's server can lose `query` call after call, whatever the
+    // error says. Search for what the user asked instead of failing the turn:
+    // the catalog holds only tools this turn may already use.
     let blank = query.is_empty();
 
     if query.chars().count() > MAX_DYNAMIC_SEARCH_QUERY_CHARS {

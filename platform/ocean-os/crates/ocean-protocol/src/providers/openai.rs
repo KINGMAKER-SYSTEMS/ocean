@@ -905,6 +905,38 @@ fn apply_reasoning(body: &mut Value, model: &Model, level: ThinkingLevel) {
     }
 }
 
+/// The one way of writing a tool call that Ollama reads from MiMo V2.
+///
+/// Ollama's prompt for this model never names a format, so the model also
+/// writes its arguments as JSON inside the function tag. Ollama's parser drops
+/// those without an error and the call arrives as `{}`. Measured on Ollama
+/// 0.40.24 with mimo-v2.6, 20 replies each over text, list and object
+/// arguments: 10 were right without this text and 20 with it.
+const MIMO_TOOL_CALL_FORMAT: &str = "Write every tool call exactly like this, with one <parameter> \
+tag per argument and never a JSON object in place of the tags. Write a list or object value as JSON \
+inside its tag:\n<tool_call><function=NAME><parameter=ARG>value</parameter></function></tool_call>";
+
+/// Adds [`MIMO_TOOL_CALL_FORMAT`] to the system message of a request that needs it.
+/// A mesh peer is usually another machine's Ollama; the tags are MiMo's own, so
+/// they are right for a peer on another server too.
+fn name_tool_call_format(messages: &mut Vec<Value>, model: &Model, has_tools: bool) {
+    let name = model.id.rsplit('/').next().unwrap_or_default();
+    let ollama = matches!(model.provider.as_str(), "ollama" | "mesh");
+    if !ollama || !has_tools || !name.starts_with("mimo-v2") {
+        return;
+    }
+    match messages.first_mut() {
+        Some(first) if first["role"] == "system" && first["content"].is_string() => {
+            let text = first["content"].as_str().unwrap_or_default();
+            first["content"] = json!(format!("{text}\n\n{MIMO_TOOL_CALL_FORMAT}"));
+        }
+        _ => messages.insert(
+            0,
+            json!({"role": "system", "content": MIMO_TOOL_CALL_FORMAT}),
+        ),
+    }
+}
+
 fn build_body(model: &Model, context: &Context, options: &StreamOptions) -> Result<Value> {
     if !context.dynamic_tool_declarations.is_empty() && !model.supports_dynamic_tools() {
         return Err(Error::UnsupportedProvider(format!(
@@ -952,6 +984,7 @@ fn build_body(model: &Model, context: &Context, options: &StreamOptions) -> Resu
     if model.provider == "glm" {
         normalize_glm_messages(&mut messages);
     }
+    name_tool_call_format(&mut messages, model, !context.tools.is_empty());
     let mut body = json!({
         "model": model.id,
         "messages": messages,
@@ -4299,6 +4332,55 @@ mod tests {
         ] {
             let body = body(provider, level);
             assert!(body.get("reasoning_effort").is_none(), "{provider}: {body}");
+        }
+    }
+
+    #[test]
+    fn mimo_on_ollama_is_told_which_tool_call_format_is_read() {
+        let system = |provider: &str, id: &str, prompt: Option<&str>, tools: bool| {
+            let mut model = glm_model();
+            model.provider = provider.into();
+            model.id = id.into();
+            let tool = crate::types::Tool {
+                name: "open".into(),
+                description: "Open a page".into(),
+                parameters: json!({"type": "object", "properties": {}}),
+            };
+            let context = Context {
+                system_prompt: prompt.map(Into::into),
+                messages: vec![Message::user_text("hi")],
+                tools: if tools { vec![tool] } else { Vec::new() },
+                ..Default::default()
+            };
+            let body = test_body(&model, &context, &StreamOptions::default());
+            let messages = body["messages"].as_array().unwrap().clone();
+            assert_eq!(messages.last().unwrap()["role"], "user");
+            let system: Vec<_> = messages.iter().filter(|m| m["role"] == "system").collect();
+            assert!(system.len() <= 1, "{messages:?}");
+            system
+                .first()
+                .map(|m| m["content"].as_str().unwrap().to_string())
+        };
+        let mimo = "mimo-v2.6:9b-nvfp4";
+        let told = system("ollama", mimo, Some("Be kind."), true).unwrap();
+        assert!(told.starts_with("Be kind.\n\n"), "{told}");
+        assert!(told.contains("<parameter=ARG>value</parameter>"), "{told}");
+        // Without a system prompt the format still goes first.
+        let alone = system("ollama", mimo, None, true).unwrap();
+        assert_eq!(alone, MIMO_TOOL_CALL_FORMAT);
+        // A namespaced id and a mesh peer are the same model.
+        for (provider, id) in [("ollama", "someone/mimo-v2.6:9b"), ("mesh", mimo)] {
+            let same = system(provider, id, Some("Be kind."), true).unwrap();
+            assert_eq!(same, told, "{provider} {id}");
+        }
+        // No tools, another model or another server: nothing is added.
+        for (provider, id, tools) in [
+            ("ollama", mimo, false),
+            ("ollama", "qwen3.8:27b-nvfp4", true),
+            ("llama-cpp", mimo, true),
+        ] {
+            let kept = system(provider, id, Some("Be kind."), tools);
+            assert_eq!(kept.as_deref(), Some("Be kind."), "{provider} {id}");
         }
     }
 
