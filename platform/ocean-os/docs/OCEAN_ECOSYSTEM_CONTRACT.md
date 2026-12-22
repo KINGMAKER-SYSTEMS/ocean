@@ -136,8 +136,6 @@ again, also after a daemon restart:
   order, null fields, `decision_token` and `client_context` do not count as a
   difference. The first `decision_token` stays in force.
 - A refused turn leaves its id unused, so the same request can be sent again.
-  The one exception is a refusal after the session had recorded the turn: it is
-  repeated as it was, with `"repeated": true`.
 - `503` `message_not_saved` means that Ocean could not save the id. Nothing ran.
 - `503` `message_lookup_failed` means that Ocean could not look the id up, so it
   does not know whether the turn has run. Send the same request with the same id

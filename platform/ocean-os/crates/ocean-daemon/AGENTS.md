@@ -252,10 +252,10 @@ target.
   holds a per-id lock through admission, so a repeat gets the first answer. The
   id is the turn id. The row is written under the session lease before
   `DurableTurnGuard` records the turn, and settled under the same lease through
-  `DurableTurnGuard::finish_message` or its abandoned path. A refusal before
-  the session file recorded the turn deletes the row; `lifecycle_unavailable`
-  comes after it and is repeated. Failed writes stay in memory, are retried
-  after 1 to 60 seconds and count as `message_writes_pending` in `/health`.
+  `DurableTurnGuard::finish_message` or its abandoned path. Admission refuses
+  only before the session file records the turn, and a refusal deletes the row.
+  Failed writes stay in memory, are retried after 1 to 60 seconds and count as
+  `message_writes_pending` in `/health`.
   A row whose admission unwound is settled as failed when `RunningMessage` is
   dropped. `message_not_saved` promises that nothing ran; an id that cannot be
   looked up answers `message_lookup_failed` instead.
@@ -711,9 +711,13 @@ target.
   request, mints terminal authority, and constructs/captures the orphan guard
   before lifecycle admission; abort-before-first-poll therefore still settles
   exactly one terminal fact. The configured turn permit pool is clamped below
-  terminal-authority capacity, and authority-mint failure rejects admission
-  rather than running a turn without exactly-once terminal bookkeeping. Explicit project identity must match the resolved
-  workspace/session scope; mismatches fail before lifecycle publication. Every
+  terminal-authority capacity. A turn that still gets no authority runs and
+  logs one warning: it publishes no turn, tool or permission fact, and a new
+  session is announced through `ExplicitSessionCreated` without the turn's ids.
+  Verify with
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon lifecycle_bookkeeping`.
+  Explicit project identity must match the resolved workspace/session scope;
+  mismatches fail before lifecycle publication. Every
   mutation path emits a scoped agent-rail lifecycle event or
   `ocean.session_changed` invalidation while leased, making synchronized
   snapshots replay-safe even if execution aborts.
