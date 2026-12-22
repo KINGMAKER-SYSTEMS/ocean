@@ -83,6 +83,21 @@ or after six hours, whichever comes first. A new credential has its own
 availability. Explicit turns still use configuration readiness, so a success
 can clear the account-wide refusal and any refusal for that model.
 
+### Local model first token
+
+A local route (`mesh`, `ollama`, `llama-cpp`, and `openai-compatible` on a
+loopback URL) waits longer for its first token than for later ones: a long
+prompt's prefill or a model loading its weights can outlast the 120s stall
+window (`OCEAN_PROVIDER_STALL_SECS`). `OCEAN_LOCAL_FIRST_TOKEN_SECS` (default
+600; unset, empty, zero or invalid means the default; never below the stall
+window) is how long such a route may stay silent before its first token. After
+that the normal stall window applies between tokens. A local server that stays
+silent for the whole first-token window is not sent the request again, since
+that would queue a second copy behind the first: the turn fails once with a 503
+"local model unavailable" error. A reply that has already sent its
+`finish_reason` is kept even if the closing `[DONE]` comes late. Cloud routes
+keep their current timeouts and retries.
+
 ### Backup accounts for one provider
 
 Someone with two Codex (or Claude, GLM, Kimi, ...) plans can give Ocean both.

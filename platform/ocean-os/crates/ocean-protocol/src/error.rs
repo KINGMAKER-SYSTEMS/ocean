@@ -85,7 +85,8 @@ impl From<reqwest::Error> for Error {
 }
 
 /// Body prefix of the 503 Ocean itself reports for a local model that is
-/// busy or silent (see [`Error::is_local_unavailable`]).
+/// busy, or silent past its first-token window (see
+/// [`Error::is_local_unavailable`]).
 pub const LOCAL_UNAVAILABLE: &str = "local model unavailable: ";
 
 impl Error {
