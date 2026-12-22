@@ -128,10 +128,12 @@ pub enum Action {
         text: String,
     },
     /// Async completion of a steer request for `session_id` under
-    /// `binding_generation`: the daemon's `steer_id`, or why it did not land.
+    /// `binding_generation` and `turn_generation`: the daemon's `steer_id`,
+    /// or why it did not land.
     SteerFinished {
         session_id: AgentSessionId,
         binding_generation: u64,
+        turn_generation: u64,
         text: String,
         result: Result<String, super::client::SteerError>,
     },
@@ -452,6 +454,9 @@ pub enum Action {
         include_all: bool,
         title_epoch: u64,
         fell_back_global: bool,
+        /// Non-interactive sessions the default view omits; empty when the
+        /// source cannot count them (daemon list) or show-all is on.
+        hidden: crate::shell::sessions::HiddenCounts,
         sessions: Vec<crate::shell::sessions::Session>,
     },
     /// Blocking session discovery for the left session rail completed.

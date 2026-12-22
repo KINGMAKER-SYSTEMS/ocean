@@ -805,4 +805,60 @@ mod tests {
             "file:///tmp/Ocean%20GUI/canvas-web/index.html?session_id=surface%3Amain&pane_id=pane%3A1&canvas_id=canvas%3Amain&tldraw_room_id=ocean-surface-main&sync_uri=http%3A%2F%2F127.0.0.1%3A5858%2Fconnect"
         );
     }
+
+    #[test]
+    fn detach_then_attach_default_pane_updates_flags_and_dock() {
+        let mut state = SurfaceState::default();
+        assert!(state.panes()[0].attached);
+        assert_eq!(state.panes()[0].dock, PaneDock::Full);
+
+        assert!(state.detach_pane("pane:1"));
+        assert!(!state.panes()[0].attached);
+        assert_eq!(state.panes()[0].dock, PaneDock::Detached);
+
+        assert!(state.attach_pane("pane:1", PaneDock::Right));
+        assert!(state.panes()[0].attached);
+        assert_eq!(state.panes()[0].dock, PaneDock::Right);
+    }
+
+    #[test]
+    fn detach_and_attach_unknown_pane_return_false_and_leave_panes_untouched() {
+        let mut state = SurfaceState::default();
+        state.open_canvas_pane("Storyboard", SurfaceMode::Storyboard);
+        let before = state.clone();
+
+        assert!(!state.detach_pane("pane:missing"));
+        assert!(!state.attach_pane("pane:missing", PaneDock::Left));
+        assert_eq!(state, before);
+    }
+
+    #[test]
+    fn detach_pane_leaves_other_panes_untouched() {
+        let mut state = SurfaceState::default();
+        state.open_canvas_pane("Storyboard", SurfaceMode::Storyboard);
+        let other_before = state.panes()[1].clone();
+
+        assert!(state.detach_pane("pane:1"));
+        assert!(state.attach_pane("pane:1", PaneDock::Left));
+        assert_eq!(state.panes()[1], other_before);
+    }
+
+    #[test]
+    fn tldraw_canvas_constructor_fills_every_field() {
+        let pane = SurfacePane::tldraw_canvas(
+            "pane:9",
+            "Sketch",
+            "canvas:9",
+            "ocean-surface-9",
+            PaneDock::Left,
+        );
+
+        assert_eq!(pane.pane_id, "pane:9");
+        assert_eq!(pane.title, "Sketch");
+        assert_eq!(pane.kind, SurfacePaneKind::TldrawCanvas);
+        assert_eq!(pane.canvas_id.as_deref(), Some("canvas:9"));
+        assert_eq!(pane.tldraw_room_id.as_deref(), Some("ocean-surface-9"));
+        assert!(pane.attached);
+        assert_eq!(pane.dock, PaneDock::Left);
+    }
 }

@@ -90,8 +90,18 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   plan OAuth does not accept backup labels; reject invalid requests before
   starting the browser flow.
 - While a turn runs, Enter steers it through `POST /v1/agent/sessions/{id}/steer`
-  and Alt+Enter or Tab queues a follow-up. An accepted steer adds a pending
-  `↳ steering: <text>` line keyed by the daemon's `steer_id`. When steering is
+  (passing the known active turn ID in `expected_turn_id`, and falling back to
+  the follow-up queue before an active turn ID is known so a late request cannot
+  land in a successor turn's inbox) and Alt+Enter or Tab queues a
+  follow-up. An accepted steer adds a pending `↳ steering: <text>` line keyed
+  by the daemon's `steer_id`. `AgentTurnEvent::SteeringDelivered` clears the
+  pending state of the matching `steer_id` (reconciling deliveries that arrive
+  before `SteerFinished` within the same session binding and ignoring unknown
+  ids). Only authoritative turn settlement (checking the accepted or observed
+  active turn ID, including finish-before-ACK without disturbing a newer active
+  observed turn) settles remaining pending
+  steers, and turn-generation correlation prevents a late `SteerFinished` from
+  marking pending against a successor turn. When steering is
   unavailable (older daemon, no open turn, full inbox, transport failure) the
   text joins the follow-up queue, or runs at once if the turn already ended. A
   refused or oversized steer goes back to the composer. Results for a session
@@ -166,7 +176,12 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   picker is discarded. Rows are sanitized `title`, `short_cwd`, and age,
   title first. The overlay title adds `all` and/or `recent` when show-all
   or a global fallback is active, and an empty fallback does not claim
-  a session. `latest_interactive` classifies through
+  a session. The default view also appends hidden counts from the disk scan
+  (`13 foreman threads, 2,187 factory runs hidden`; `HiddenCounts` in
+  `ResumeDiscovery`, empty for the daemon list, which cannot count them).
+  Show-all orders rows chats, foreman, factory (by `owner/repo`), headless via
+  `ocean_core::classify_session` (`group_sessions`) and tags each row
+  (`[factory owner/repo]`). Display only. `latest_interactive` classifies through
   `ocean_core::is_interactive_session` with `Session.user_messages`
   (legacy `None` records need 2+ real user messages; any cwd under
   `*/factory/worktrees/*` is headless regardless of client type).
@@ -432,7 +447,13 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   without draining the visible FIFO. First-session binding re-fences pre-ACK
   intent; plain interrupt, `/new`, session switches, and nonterminal cancel
   failures discard the replacement. Overlays and dictation retain first claim
-  on `Esc`. Verify: `cargo test --locked -p ocean-tui shell::app`.
+  on `Esc`. While busy, the chat panel footer (above the composer) shows a
+  plain `ctrl+enter interrupt & send · esc stop` key hint beside steer/queue
+  (`esc` reads `interrupt & send` when the composer holds a draft; narrow
+  panes fall back to the interrupt shortcuts alone, never clipping a label;
+  the hint is hidden while an overlay or dictation owns the keys);
+  idle and scrolled-idle footers stay blank and the bottom status bar is
+  untouched. Verify: `cargo test --locked -p ocean-tui shell::app`.
   Detached scrollback keeps
   its viewport anchored when live content grows. `/compact` is an idle, bound-session action over the daemon-owned
   atomic compaction route. Replace chat only from the response's bounded public
@@ -611,7 +632,12 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   as Confirmed or Declined only on `ComponentConfirmResult` `Ok` for the same
   mount (a re-rendered confirm gets a new mount sequence). A duplicate `Y`/`N`
   during the POST is ignored. A failed post or no bound session surfaces
-  `confirm: …` and leaves the card answerable.
+  `confirm: …` and leaves the card answerable. With an idle, empty composer
+  (no dictation), unmodified `←`/`→` toggle focus between `[Y]` (default, reset
+  on re-render) and `[N]` on that confirm, and `Enter` submits the focused
+  choice through the same in-flight path; the focused button renders reversed
+  inline and pinned. Once answered or while in flight these keys keep their
+  normal meaning. Verify: `cargo test --locked -p ocean-tui confirm_`.
 
 - Normal launch (2026-07-13, owner-directed) opens a centered OCEAN chooser
   over a clean chat-only workspace: `+ new in <cwd>`, `resume session`, blank
@@ -673,8 +699,11 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   frames, preserving UTF-8 characters split across network chunks.
 - Daemon health/autostart policy: `cargo test --locked -p ocean-tui --bin ocean-tui shell::daemon_boot::tests`.
 - Git status polling: `cargo test --locked -p ocean-tui --bin ocean-tui git_status`.
+- Editor tab peek transition and git gutter loading: `cargo test -p ocean-tui commit_peek` and `cargo test -p ocean-tui load_git`.
 - File tree selection, directory toggling, activation, and rescan: `cargo test --locked -p ocean-tui shell::tree::tests`.
+- @-mention file index scan (gitignore, hidden files and directories excluded): `cargo test --locked -p ocean-tui mentions::`.
 - Kanban board replay, transcript-row clock choice (`BoardRow::from_message`), selection clamping, and move actions: `cargo test --locked -p ocean-tui --bin ocean-tui shell::components::board::tests`.
+- Workflow node activity across all execution phases: `cargo test -p ocean-tui workflow_node_is_active`.
 - Repaint pacing (idle, busy, live shell, dictation, FLOW rail, polls): `cargo test --locked -p ocean-tui --bin ocean-tui repaint`.
 - `cargo build -p ocean-tui --release`
 - `cargo test -p ocean-tui`

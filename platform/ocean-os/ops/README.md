@@ -130,6 +130,7 @@ including unignored new files, and test output.
   an outstanding turn or verifier at interruption is reported as interrupted
   and the remaining cases continue without resubmitting that work. To retry
   an interrupted case, create a fresh run.
+- `eval-fixtures/computer-use/tasks.json` is the fixed 20-task computer-use set (browser pages under `pages/`, file tasks with seeded files); `validate_computer_use_tasks` in `ocean_eval.py` enforces its schema. `classify`, `summarize` and `render_table` in the same module are the pure scoring layer (failure classes, success rate, per-task table). `check_task` evaluates a task check inside a working directory (traversal raises `EvalError`); `run_task(task, agent, environment, seconds)` drives an `Agent` (`step(observation) -> action`) under the step budget and a wall-clock `deadline` and returns the outcome dict `classify` consumes. `StubAgent` replays scripted actions per task ID against the in-memory `StubEnvironment`, so CI needs no daemon, browser or network; the real-daemon agent adapter is not built yet.
 
 ```sh
 python3 -B -m unittest discover -s ops -p test_ocean_eval.py
@@ -139,9 +140,9 @@ OCEAN_EVAL_TEST_DAEMON="$PWD/target/debug/ocean-daemon" \
 
 ## Browser pool
 
-`ops/browser-pool/pool_service.py` holds the runtime abstraction and the
-in-memory lease model the daemon's remote-browser backend will lease from.
-Python std-lib only; there is no HTTP layer yet, so nothing serves the pool.
+`ops/browser-pool/pool_service.py` holds the runtime abstraction, the
+in-memory lease model and the bearer-authenticated HTTP lease API the daemon's
+remote-browser backend leases from. Python std-lib only.
 
 `DockerRuntime` is the only code that talks to Docker. It runs the `docker`
 command line through a configurable argv prefix, so `DockerRuntime(("docker",
@@ -171,13 +172,16 @@ is what keeps the model testable without a daemon.
   lies inside `--seed-root`, resolving symlinks first; anything else is 400 or
   403.
 - `acquire(session_id, seed_profile=None, headful=False)` reserves the slot,
-  then launches. It refuses when the pool is draining (503), the session
-  already holds a lease (409), `max_sessions` is reached (429), or free disk
-  is below `min_free_gb` (507). If `disk_free_gb()` itself fails the pool
+  then launches. It refuses when the pool is draining (503), the isolation
+  check is failing (503 `isolation_failed` or `egress_broken`), the session
+  already holds a lease (409 `session_exists`) or has a launch or removal
+  still running (409 `session_busy`), `max_sessions` is reached (429
+  `capacity_reached`), or free disk is below `min_free_gb` (507 `low_disk`). If `disk_free_gb()` itself fails the pool
   refuses closed with 503 rather than leasing blind. A failed launch frees the
   reservation. A lease is a `Lease` (session id, `created_at`, `expires_at`,
-  `Container` with its CDP and VNC host ports, `headful`) that expires
-  `ttl_seconds` after it is granted.
+  `Container` with its CDP and VNC host ports, `headful`, and a fresh random
+  capability for CDP, one for VNC, a control VNC password and a view-only VNC
+  password) that expires `ttl_seconds` after it is granted.
 - `renew(session_id)` extends `expires_at` by the TTL from now; once the
   lease has lapsed it is 404.
 - `release(session_id)` ends the lease and removes the container.
@@ -186,11 +190,319 @@ is what keeps the model testable without a daemon.
   leases and tears everything down. `health()` reports status, session count,
   the disk floor and free space without raising.
 
+### Lease API
+
+`PoolHandler` serves HTTP/1.1 with keep-alive. Every endpoint, `/health`
+included, requires `Authorization: Bearer <token>` (compared in constant time)
+and answers 401 otherwise, so the endpoint never leaks the host's Docker state.
+Bodies are capped at 64 KiB (`MAX_BODY_BYTES`): a larger `Content-Length` is
+413, a malformed one or a chunked body is 400, and both close the connection.
+Errors are `{"error": <code>, "message": <text>}`; a `PoolError` keeps its own
+status (409 `session_exists` or `session_busy`, 429 `capacity_reached`, 503
+draining, runtime unavailable, `isolation_failed` or `egress_broken`, 507
+`low_disk`, 403 `seed_outside_root`). More than 64 open API connections get
+503 `busy`. A request must arrive within 30 seconds or the socket is closed.
+
+| Method and path | Body | Success |
+| --- | --- | --- |
+| `POST /sessions` | `{session_id, seed_profile?, headful?}` | 201, the lease document |
+| `GET /sessions` | none | 200 `{sessions: [{session_id, vnc_url, vnc_view_url, expires_at, headful}]}` |
+| `POST /sessions/{id}/renew` | none | 200, the lease document |
+| `DELETE /sessions/{id}` | none | 200 `{session_id, status: "released"}` |
+| `GET /health` | none | 200, the `PoolService.health()` document |
+
+`GET /sessions` lists every launched lease, oldest first, with its noVNC
+links. It is what an operator grid reads. Leases still being launched are
+left out.
+
+An invalid session id, bad JSON or a non-boolean `headful` is 400 and never
+reaches the runtime. Unknown paths are 404; a known path with the wrong method
+is 405 with an `Allow` header (`GET, POST` on `/sessions`).
+
+#### Lease document
+
+| Field | Meaning |
+| --- | --- |
+| `cdp_ws_url` | The browser's CDP websocket. Connect to it directly; do not read `/json/version`. |
+| `vnc_url` | noVNC page with control. Opens with the control password in the URL fragment. |
+| `vnc_view_url` | The same page with `view_only=1` and the view-only password. Keys and clicks sent through it are ignored by the server. |
+| `expires_at` | RFC 3339 UTC. `renew` pushes it out by the TTL from now. |
+
+Each lease gets its own random control and view-only passwords (8 letters and
+digits). They sit in the URL fragment, which browsers never send to a server,
+so they stay out of access logs. Give the operator `vnc_view_url` to watch and
+`vnc_url` only to take over.
+
+#### Session gateway
+
+The box ports are published on the pool host's loopback only, because CDP has
+no authentication. A gateway makes them reachable from another machine. It
+listens on `--gateway-host` (default: the advertise host) and `--gateway-port`
+(default 8766 when run by hand; the macOS installer passes 8768, because 8766
+was already taken on the Studio). Lease links look like:
+
+- `ws://<advertise>:<gateway port>/b/<session>/<cdp capability>/cdp/devtools/browser/<id>`
+- `http://<advertise>:<gateway port>/b/<session>/<vnc capability>/vnc/vnc.html#...`
+
+Each lease has one random capability per kind. An unknown session and a wrong
+capability both get 404. The gateway sets the `Host` header the box's
+DevTools needs, pipes bytes both ways, and closes a tunnel when its lease ends
+or expires (checked once a second). It allows 128 tunnels at once (503 past
+that), waits 10 seconds in total for a request head (408), and ends a tunnel
+idle for 30 minutes. A response from `/json` inside a box still names
+`127.0.0.1` URLs; use the lease document's URL instead. All sessions share the
+gateway's one web origin. `--no-gateway` turns it off, and links then point at
+the pool host's loopback ports (useful only on the pool host itself).
+
+Start the pool with `python3 platform/ocean-os/ops/browser-pool/pool_service.py`.
+It binds the API and gateway sockets before touching Docker, removes
+containers no lease owns, and exits 1 when the runtime is unreachable or a
+port cannot be bound. `--advertise-host` and `--gateway-host` must be an IP
+address or `localhost`, because Chromium DevTools refuses DNS names; anything
+else is a usage error (exit 2). A background sweep runs every 60 seconds: it
+expires idle leases, removes containers, volumes and networks no lease owns,
+and re-runs the isolation check when due. SIGINT or SIGTERM stops the gateway
+and the API, then drains the pool.
+
+| Flag | Default |
+| --- | --- |
+| `--host` | `$OCEAN_BROWSER_POOL_HOST`, else `127.0.0.1` |
+| `--port` | `$OCEAN_BROWSER_POOL_PORT`, else `8765` |
+| `--token` | `$OCEAN_BROWSER_POOL_TOKEN`; required, at least 16 bearer characters |
+| `--max-sessions` | `20` |
+| `--ttl-seconds` | `1800` |
+| `--min-free-gb` | `30` |
+| `--image` | `ocean-browser:latest` |
+| `--docker` | `docker`; a command prefix such as `docker --context colima` |
+| `--advertise-host` | `$OCEAN_BROWSER_POOL_ADVERTISE_HOST`, else the bind host (`127.0.0.1` for a wildcard bind) |
+| `--seed-root` | `$OCEAN_BROWSER_POOL_SEED_ROOT`, else `~/.ocean/browser-pool/seeds` |
+| `--job-label` | `$AGENTSWORLD_JOB`, else `ocean-browser-pool` |
+| `--gateway-host` | `$OCEAN_BROWSER_POOL_GATEWAY_HOST`, else the advertise host |
+| `--gateway-port` | `$OCEAN_BROWSER_POOL_GATEWAY_PORT`, else `8766`; `0` picks a free port |
+| `--no-gateway` | off by default; lease links then use the pool host's loopback ports |
+| `--egress-fix-command` | `$OCEAN_BROWSER_POOL_EGRESS_FIX`; command that re-applies the VM firewall when the isolation check fails |
+| `--no-isolation-check` | off by default; development only |
+
+The pool removes `OCEAN_BROWSER_POOL_TOKEN` from its own environment after
+reading it, so child processes never see it.
+
+### Desktop actions
+
+Agents can use the whole computer in their box, not only the browser. The pool
+runs a fixed list of actions inside the box with `docker exec` (argv only, no
+shell): `screenshot`, `screen_size`, `move`, `click`, `drag`, `type`, `key` and
+`scroll`. Send `POST /sessions/{id}/desktop` with a body such as
+`{"action": "click", "x": 100, "y": 200}`. A screenshot answers `image/png`;
+everything else answers `{"result": ...}`.
+
+Coordinates must be inside the 1280x800 screen, `type` takes at most 2000
+characters, and `key` takes a name from a fixed list with optional modifiers
+(for example `ctrl+c` or `alt+f4`). An unknown action or parameter is 400
+`invalid_action`. One action runs at a time per box. Each has a timeout and an
+output cap (504 `action_timeout`, 502 `output_too_large`). Actions are refused
+with 503 while the pool is draining or the isolation check is failing, and
+with 404 `not_found` when the session holds no live lease.
+
+Input uses `xdotool`, the one package this adds to the box image (under 1 MB,
+estimated). Screenshots need no package: Xvfb keeps the screen in a file on
+the box's tmpfs (`/tmp/ocean-screen`) and the pool turns it into a PNG. Rebuild
+the box image after updating; an older image has no `xdotool`.
+
+### Isolation
+
+Session networks use `10.213.0.0/16` (one /24 each, bridges named `obp-*`).
+The VM firewall installed by `ocean-pool-egress apply` blocks boxes from the
+pool host, the tailnet and private ranges, and from the VM's own services on
+the bridge gateway. Internet egress stays open. The pool proves this at
+startup and every 10 minutes, and after a lease ends by reconcile. A
+throwaway container of the pool image on a fresh pool-style network tries to
+connect to the pool host's canary port, the API and gateway ports, the host
+LAN address and the bridge gateway's port 22, and to resolve and reach
+`example.com:443`.
+
+- A box can reach the pool host: the pool runs `--egress-fix-command`, probes
+  again, and if it still leaks refuses new leases with 503
+  `isolation_failed`.
+- A box cannot reach the internet: same steps, 503 `egress_broken`. A leak
+  wins over broken egress.
+- The probe cannot run: 503 `isolation_failed`.
+
+`GET /health` reports the result in `isolation` (`ok`, `isolation_failed`,
+`egress_broken`, or `null` when no check is configured), with the reason in
+`isolation_detail`. `status` carries the same code while it fails. Leases
+resume once a later probe passes. This fails closed: no probe result, no
+leases. The probe was exercised against fakes only; it has not yet run
+against a real Docker VM.
+
+### Box hardening
+
+Each box runs with `--memory 2g --cpus 1.5`, `--pids-limit 512`,
+`--cap-drop ALL` with nothing added back, `no-new-privileges`, and a
+read-only root filesystem. `/tmp` and `/home/browser` (256 MiB, owned by uid
+1000, mode 0700) are tmpfs; everything the box writes goes there. The
+profile volume is mounted read-only and copied into the tmpfs profile at
+start. Helper containers (seed copy, disk check, isolation probe) are
+hardened the same way with a 16-task limit. In the first live test
+(2026-12-21) the read-only root held, and a box used 142-214 tasks of its 512
+with up to three real sites open.
+
+### Seed profiles
+
+`seed_profile` in `POST /sessions` is a directory path on the pool host. It
+must exist and resolve (after symlinks) to a directory strictly inside
+`--seed-root`. Missing or not a directory is 400 `invalid_seed`; outside the
+root, or the root itself, is 403 `seed_outside_root`. The directory is copied
+into the session's volume with `docker cp`; it is never mounted writable. Seed
+profiles hold logged-in cookies, so keep the root private to the pool user.
+
+### Headful and disk floor
+
+Every box runs headful on its own Xvfb display, whatever `headful` says, so an
+operator can always watch and take over. The `headful` field is recorded and
+shown in `GET /sessions`.
+
+The disk floor (`--min-free-gb`, default 30) is measured on the disk that backs
+the containers: a throwaway container runs `df` on its own root, so under
+Colima this is the VM's data disk, not the host's. The result is cached for 30
+seconds. If it cannot be read, leases are refused (503). Below the floor,
+leases get 507 `low_disk` and `/health` reports `low_disk`. A small VM disk
+needs a lower floor: with a 40 GiB data disk and a 1.7 GiB image, the default
+leaves about 8 GiB for containers.
+
+### Live smoke test
+
+`ops/browser-pool/smoke_live.sh` checks a running pool end to end. Run it on
+the pool host after every install or image change:
+
+```sh
+OCEAN_BROWSER_POOL_URL=http://<advertise-ip>:8765 \
+OCEAN_BROWSER_POOL_TOKEN=<token> \
+DOCKER='docker --context colima-ocean-browsers' \
+platform/ocean-os/ops/browser-pool/smoke_live.sh
+```
+
+Optional: `LIMA_HOST_GATEWAY` (default `192.168.5.2`) and `SMOKE_INTERNET_URL`
+(default `https://example.com/`). It leases one session and checks: CDP works
+through the gateway; an https page loads by name from the box; the view-only
+password cannot type or click (the control password can, as a positive
+control); the box cannot reach the pool host; the root is read-only, no IPv6,
+and tasks stay under 80% of the limit; after release nothing of the session is
+left. Exit 0 means every check passed. It uses the standard library only and
+needs a non-loopback pool URL. It has not been run yet.
+
 Run the checks from `platform/ocean-os`; no Docker is required:
 
 ```sh
-python3 -B -m unittest discover -s ops/browser-pool -p test_pool_service.py
+python3 -B -m unittest discover -s ops/browser-pool -p 'test_*.py'
 ```
+
+### Install on macOS
+
+`ops/install-browser-pool.sh` sets up the whole pool on a Mac: a Colima VM, the
+`ocean-browser` image, an egress firewall inside the VM, and a LaunchAgent that
+runs `pool_service.py` and the session gateway. Run it from a checkout:
+
+```sh
+platform/ocean-os/ops/install-browser-pool.sh
+```
+
+Installing on a shared host, such as the Studio, needs the host owner's OK
+first. It starts a 48 GiB VM and can use 60 GiB of disk.
+
+| Flag | Meaning |
+| --- | --- |
+| `--bind ADDRESS` | IPv4 address to listen on. Default: the Mac's `tailscale ip -4`. `0.0.0.0` is accepted only when given here; the pool then advertises the Tailscale address and prints a warning. |
+| `--port PORT` | Pool API port, 1-65535. Default `8765`. |
+| `--gateway-port PORT` | Session gateway port on the advertised address, 1-65535. Default `8768`. Must differ from `--port`. |
+| `--uninstall` | Unload the LaunchAgent and stop the VM. Keeps the token, the pool files, seed profiles and the VM disks. |
+| `--purge` | With `--uninstall` only. Also deletes the VM, the pool files, logs, seed profiles and the token. |
+
+There is no `--dry-run`. Without `--bind`, the installer stops if it cannot read
+a Tailscale address. If another program holds either port, it stops and keeps
+the previous pool running. Installing needs Homebrew only when `colima` or
+`docker` is missing.
+
+**VM size.** The VM is the Colima profile `ocean-browsers` (docker context
+`colima-ocean-browsers`) with 12 CPUs, 48 GiB of memory, a 40 GiB data disk and
+a 20 GiB root disk. That is 60 GiB of host disk at most. Before it touches
+anything, the installer checks the host has room for all of it and that
+`COLIMA_HOME` does not resolve under `/Volumes`.
+
+The VM lives in a Colima home of its own, `~/.local/share/ocean/colima`, not
+in `~/.colima`. Every VM in one Colima home shares one virtual network, and on
+a Mac that already runs Colima VMs that sharing let the new VM's address land
+on another VM during the first live test. Setting `COLIMA_HOME` picks another
+directory, but the installer refuses any home that holds a profile other than
+`ocean-browsers`. `--uninstall` and `--purge` use the same home, and `--purge`
+deletes the default one. It starts the VM with
+`--mount none`, so the VM sees none of your files, and refuses a Colima that
+lacks that option or `--root-disk`. It does not switch your active docker
+context. A running VM with the wrong size or any mount is restarted with the
+right ones.
+
+**Egress firewall.** `ops/browser-pool/ocean-pool-egress` runs as root inside
+the VM and is installed at `/usr/local/sbin/ocean-pool-egress`. It drops
+traffic from session networks (`obp-*` bridges, `10.213.0.0/16`) to the Mac's
+loopback, the tailnet, private and link-local ranges and the VM's own
+services. It keeps internet access and DNS to the resolvers Docker uses.
+
+- `ocean-pool-egress apply` installs the rules. It does nothing when they are
+  already in place, so it is safe to repeat. The installer adds it to the VM's
+  Colima provision list so it runs on every VM start. The pool also runs it
+  as `--egress-fix-command` when its isolation check finds a leak.
+- `ocean-pool-egress check [HOST]` exits 0 only when every rule is in place
+  and a throwaway box can reach `HOST` (default `example.com`) on port 443.
+
+The installer runs `apply` and then `check` before it loads the LaunchAgent,
+and stops if either fails. It edits only its own marked provision block in
+`$COLIMA_HOME/ocean-browsers/colima.yaml` and refuses to touch provision
+entries it did not write.
+
+**Token.** The installer creates `OCEAN_BROWSER_POOL_TOKEN` in
+`~/.config/ocean-rs/browser-pool.env` (owner-only) and reuses it on later runs.
+It never prints the token. The service gets it through the LaunchAgent
+environment, not on its command line. Put the same token in the daemon's auth
+file as `{"browser-pool": {"key": "<token>"}}`, or in its environment as
+`OCEAN_BROWSER_POOL_TOKEN`.
+
+**What the installer sets.** It copies `pool_service.py`, `gateway.py` and `desktop_actions.py` to
+`~/.local/share/ocean/browser-pool/` (seed profiles go in `seeds/` there), builds
+the image from the checkout, and loads the LaunchAgent
+`dev.risingtides.ocean-browser-pool`. It passes `--min-free-gb 5`, because the
+VM's data disk is small and already holds the image. The health check needs
+the job to own both the API and the gateway port. Re-running is safe: a failed
+health check restores the previous LaunchAgent and files. Logs are in
+`~/Library/Logs/ocean-browser-pool/stderr.log`.
+
+**Measured** (2026-12-21, Mac Studio M5 Ultra, Colima 0.10.3, Chromium 156):
+
+| What | Result |
+| --- | --- |
+| First install (VM create, image build, firewall, LaunchAgent) | 1 min 42 s |
+| Re-install with nothing changed | 15.8 s |
+| `--uninstall --purge` | 8.2 s |
+| Image | 1.74 GB on disk, 459 MB of content |
+| Box cold start (lease request to Chromium answering CDP) | about 1 s |
+| Box memory, idle | 258 MiB |
+| Box memory, 3 real sites open | 576 MiB |
+| Box memory cap | 2 GiB |
+
+At about 0.6 GiB a busy box, the default 20 sessions fit the 48 GiB VM.
+
+When it finishes it prints the daemon's pool address. Paste this into the
+daemon's `ocean.toml`, using the printed address:
+
+```toml
+[browser]
+backend = "remote"
+pool_url = "http://<pool-host>:8765"
+```
+
+Then run `ops/browser-pool/smoke_live.sh` on the pool host (see the live smoke test in the Browser pool section).
+
+Remove everything with `ops/install-browser-pool.sh --uninstall --purge`.
+Checks that need no Docker or Colima: `bash -n ops/install-browser-pool.sh` and
+`python3 -B ops/test_install_browser_pool.py`.
 
 ## Local model sessions
 Configure local models in the **Ocean daemon** environment. Each list takes
@@ -364,6 +676,78 @@ docker network rm ocean-browser-pool-session-1
   with about 90 MB of resources) and its Mesa and GTK stack are most of it.
   The amd64 build was not run on this host.
 - Contract checks: `cd platform/ocean-os/ops && python3 -B -m unittest test_browser_pool_image`.
+
+## Phone pool (prototype)
+
+Status: a design and an offline prototype. Nothing is deployed, no phone has
+ever been started, and no Docker image has been built. The design is in
+[`docs/specs/2026-12-21-ocean-vm-phone-box.md`](../docs/specs/2026-12-21-ocean-vm-phone-box.md).
+
+`ops/phone-pool/` holds code for a disposable Android phone per agent session.
+`PooledPhoneRuntime` extends the browser pool's `DockerRuntime` and
+`PhonePoolService` extends its `PoolService`, so phones get the same lease
+cap, disk floor, idle expiry, restart reconcile and isolation check as
+desktops. Each session is two containers on its own Docker network:
+
+- The phone: a privileged redroid container (`redroid/redroid:14.0.0_64only-240527`)
+  with `/data` on a named volume.
+- The viewer: an unprivileged sidecar (`ocean-phone-viewer`) that shares the
+  phone's network namespace. It runs adb, scrcpy on Xvfb, x11vnc and noVNC
+  (port 6080). The phone's adb port 5555 is never published. Only noVNC is
+  published, on `127.0.0.1`.
+
+The viewer has a control VNC password and a separate view-only one, so x11vnc
+itself enforces view-only. Agent actions run adb inside the viewer from a
+closed list: `tap`, `swipe`, `type`, `key`, `open_url`, `launch`,
+`install_apk`, `screenshot`, `ui_dump`, `list_packages` and `screen_size`.
+Arguments are checked and shell-quoted first. Apps that need Google Play
+services do not work, and nothing here passes Play Integrity.
+
+The browser pool serves phones when it is started with
+`--phone-docker "<docker command for the phone VM>"` (or
+`OCEAN_PHONE_POOL_DOCKER`). Related flags: `--phone-max-sessions` (default 4),
+`--phone-min-free-gb` (default 10), `--phone-apk-root` and
+`--phone-egress-fix-command`. Without `--phone-docker` a phone request answers
+503 `phone_unavailable` and desktops work as before.
+
+- `POST /sessions` takes `"kind": "phone"` (default `"desktop"`; anything else
+  is 400 `invalid_kind`). A phone takes no seed profile (400
+  `seed_unsupported`). The lease is handed out once Android has booted.
+- `DELETE /sessions/{id}?kind=phone` and `POST /sessions/{id}/renew?kind=phone`
+  address the phone. A session can hold a desktop and a phone at once.
+- `POST /sessions/{id}/phone` runs one action from the list above, with the
+  same answers and refusals as a desktop action.
+- `GET /sessions` shows each lease's `kind`. `GET /health` has a `phone` block
+  (`null` without a phone runtime) with `status`, `sessions` and
+  `max_sessions`.
+- Phone watch and control links go through the same gateway port as desktops,
+  under `/p/`.
+
+In `ocean.toml`, `[browser] backend = "remote"` gives agents the `desktop_*`
+tools; add `phones = true` for the `phone_*` tools. The operator's Computers
+grid shows each phone as its own tile beside the session's computer.
+
+Stage 0 is the one-time operator step on the host that will run phones. Do it
+before anything else. It needs the host owner's OK on a shared machine.
+
+1. Create a dedicated VM with no host mounts:
+   `colima start --profile ocean-phones --vm-type vz --arch aarch64 --cpus 8 --memory 16 --disk 40 --mount none --runtime docker`.
+2. Install `linux-modules-extra-$(uname -r)` in the VM, make `binder_linux`
+   load at boot with `devices=binder,hwbinder,vndbinder`, and load it now.
+3. Pull the pinned redroid image and build `ocean-phone-viewer` from
+   `ops/phone-pool` (it needs the `SCRCPY_SERVER_SHA256` build argument).
+4. Run the proof commands in section 7 of the spec (`uname -r`, `dpkg -s`,
+   `modprobe`, `ls /dev/binder*`, `getconf PAGESIZE`, `/proc/filesystems`,
+   `docker images`). If the page size is not 4096 or the binder devices are
+   missing, stop: the design does not hold on that host.
+
+The exact commands are in section 8 of the spec. Checks run offline, with no
+Docker:
+
+```sh
+cd platform/ocean-os
+python3 -B -m unittest discover -s ops/phone-pool -p 'test_*.py'
+```
 
 ## Run from source
 

@@ -8021,10 +8021,16 @@ mod tests {
         // A request id this page never received is foreign, even though the
         // legacy session/seq/package triple would have matched.
         let foreign = own_run("r2", "sess-1", 4, Some("req-other"));
-        assert_eq!(own_match(&invocations, &[foreign.clone()], &foreign), None);
+        assert_eq!(
+            own_match(&invocations, std::slice::from_ref(&foreign), &foreign),
+            None
+        );
         // The acknowledged session must agree with the run's.
         let crossed = own_run("r3", "sess-2", 4, Some("req-1"));
-        assert_eq!(own_match(&invocations, &[crossed.clone()], &crossed), None);
+        assert_eq!(
+            own_match(&invocations, std::slice::from_ref(&crossed), &crossed),
+            None
+        );
     }
 
     #[test]
@@ -8032,13 +8038,18 @@ mod tests {
         let invocations = vec![invocation("agent-x", 4, acked("req-1", "sess-1"))];
         let run = own_run("r1", "sess-1", 4, None);
         assert_eq!(
-            own_match(&invocations, &[run.clone()], &run).map(|i| i.agent_member_id.as_str()),
+            own_match(&invocations, std::slice::from_ref(&run), &run)
+                .map(|i| i.agent_member_id.as_str()),
             Some("agent-x")
         );
         let mut other_agent = run.clone();
         other_agent.agent_id = "helper".into();
         assert_eq!(
-            own_match(&invocations, &[other_agent.clone()], &other_agent),
+            own_match(
+                &invocations,
+                std::slice::from_ref(&other_agent),
+                &other_agent
+            ),
             None,
             "a run of another package is not ours"
         );
@@ -8055,7 +8066,11 @@ mod tests {
             let mut foreign_room = run.clone();
             foreign_room.room_id = "room-2".into();
             assert_eq!(
-                own_match(&invocations, &[foreign_room.clone()], &foreign_room),
+                own_match(
+                    &invocations,
+                    std::slice::from_ref(&foreign_room),
+                    &foreign_room
+                ),
                 None
             );
             assert_eq!(
@@ -8073,7 +8088,11 @@ mod tests {
             // Other session.
             let other_session = own_run("r1", "sess-9", 4, request);
             assert_eq!(
-                own_match(&invocations, &[other_session.clone()], &other_session),
+                own_match(
+                    &invocations,
+                    std::slice::from_ref(&other_session),
+                    &other_session
+                ),
                 None
             );
         }
@@ -8081,7 +8100,7 @@ mod tests {
         // consult the seq, so it is pinned by the request id instead).
         let other_seq = own_run("r1", "sess-1", 5, None);
         assert_eq!(
-            own_match(&invocations, &[other_seq.clone()], &other_seq),
+            own_match(&invocations, std::slice::from_ref(&other_seq), &other_seq),
             None
         );
     }
@@ -8096,9 +8115,12 @@ mod tests {
                 InvocationState::Refused("invoke_refused".into()),
             ] {
                 let invocations = vec![invocation("agent-x", 4, state)];
-                assert_eq!(own_match(&invocations, &[run.clone()], &run), None);
+                assert_eq!(
+                    own_match(&invocations, std::slice::from_ref(&run), &run),
+                    None
+                );
             }
-            assert_eq!(own_match(&[], &[run.clone()], &run), None);
+            assert_eq!(own_match(&[], std::slice::from_ref(&run), &run), None);
         }
     }
 
@@ -8195,13 +8217,21 @@ mod tests {
         // The run's own request id, never another invocation's or the session.
         let run = own_run("r1", "sess-1", 4, Some("req-1"));
         assert_eq!(
-            own_run_cancel_target(&invocations, &[run.clone()], &run, "room-1", 7).as_deref(),
+            own_run_cancel_target(&invocations, std::slice::from_ref(&run), &run, "room-1", 7)
+                .as_deref(),
             Some("req-1")
         );
         // A legacy run cancels the exact request its invocation acknowledged.
         let legacy = own_run("r2", "sess-1", 4, None);
         assert_eq!(
-            own_run_cancel_target(&invocations, &[legacy.clone()], &legacy, "room-1", 7).as_deref(),
+            own_run_cancel_target(
+                &invocations,
+                std::slice::from_ref(&legacy),
+                &legacy,
+                "room-1",
+                7
+            )
+            .as_deref(),
             Some("req-1")
         );
         let rooms = cancel_rooms(invocations, vec![run]);
@@ -8230,7 +8260,7 @@ mod tests {
         };
         // Foreign: a request id this page never received.
         let foreign = own_run("f", "sess-1", 4, Some("req-other"));
-        assert_eq!(target(&[foreign.clone()], &foreign), None);
+        assert_eq!(target(std::slice::from_ref(&foreign), &foreign), None);
         // Terminal: done, failed and cancelled runs have nothing to cancel.
         for state in [
             RoomAgentRunState::Done,
@@ -8241,7 +8271,7 @@ mod tests {
         ] {
             let mut finished = own_run("t", "sess-1", 4, Some("req-1"));
             finished.state = state;
-            assert_eq!(target(&[finished.clone()], &finished), None);
+            assert_eq!(target(std::slice::from_ref(&finished), &finished), None);
         }
         // Ambiguous: two legacy runs share session and trigger seq.
         let a = own_run("a", "sess-1", 4, None);
@@ -8257,12 +8287,12 @@ mod tests {
         ] {
             let pending = vec![invocation("agent-x", 4, state)];
             assert_eq!(
-                own_run_cancel_target(&pending, &[run.clone()], &run, "room-1", 7),
+                own_run_cancel_target(&pending, std::slice::from_ref(&run), &run, "room-1", 7),
                 None
             );
         }
         assert_eq!(
-            own_run_cancel_target(&invocations, &[run.clone()], &run, "room-1", 8),
+            own_run_cancel_target(&invocations, std::slice::from_ref(&run), &run, "room-1", 8),
             None
         );
 
@@ -8442,7 +8472,13 @@ mod tests {
             None
         );
         assert_eq!(
-            run_for_invocation(&invocations, &[a.clone()], &invocations[0], "room-1", 7),
+            run_for_invocation(
+                &invocations,
+                std::slice::from_ref(&a),
+                &invocations[0],
+                "room-1",
+                7
+            ),
             Some(&a)
         );
 

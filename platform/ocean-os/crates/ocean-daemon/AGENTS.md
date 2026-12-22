@@ -231,6 +231,8 @@ target.
   UI displays the runtime-owned preview and requires a click on its permission
   card. Apply asks for a decision in every mode, scoped to the offered preview.
   Verify the gate with `cargo test --locked -p ocean-daemon --bin ocean-daemon structural_edits_require_the_surface_permission_ui`.
+- `browser_boxes.rs` serves operator watch and take-over of leased browser computers: `GET /v1/browser/boxes` (read like `GET /v1/sessions`, so it carries the watch link `vnc_view_url` and never the control link `vnc_url`; empty for the local backend) and `POST`/`DELETE /v1/browser/boxes/{session_id}/takeover` (operator mutations: `X-Ocean-Operator`, fail-closed through `room_operator`, unknown session `404 browser_box_not_found`). `POST` alone returns `vnc_url` and is idempotent: a takeover ends `[browser] takeover_ttl_secs` (default 120) after the last `POST` and is dropped lazily on the next tool call or listing, so no timer exists for it. Heartbeats use the refresh form, body `{"refresh": true}`, which only extends a running takeover and answers `409 takeover_lapsed` otherwise; any other non-empty body is `400 invalid_takeover_body`. A takeover stops tool calls that start, or are still waiting for the browser, while it runs; an action already running in the browser finishes. The state lives in the one `BrowserProvider` from `AgentRuntime::browser()`; the daemon holds none. Daemon shutdown reaps plugins first and then calls the bounded `shutdown_browsers`. `/v1/browser/screencast` and `/v1/browser/input` attach to the shared-profile Chrome only while agents use it (`BrowserProvider::is_shared`); with `backend = "remote"` or `local_mode = "per_session"` they answer `no-browser`. Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon browser_boxes` and the `router_contract` filter.
+- Boxes have an `id` and a `kind` (`desktop` or `phone`). The takeover routes take the box `id`: the session id for the desktop box, `phone:<session_id>` for the session's phone (leased by the `phone_*` tools). Each box has its own takeover with the same rules, including the refresh form and `409 takeover_lapsed` (a phone heartbeat must never start a takeover); the desktop one is shared by the `browser_*` and `desktop_*` tools. The listing is still built field by field and must never carry `vnc_url` for either kind; `BrowserBox` has no control link for either.
 - The room board endpoint projects card envelopes from the existing transcript on a blocking worker. It uses the same read authority as the transcript and introduces no board write route.
 - Legacy `/v1/prompt` and `/v1/requests` capture a fresh internal registration
   UUID and arm a registry-only terminal guard before advisory preparation.
@@ -583,6 +585,13 @@ target.
   voice credential (`OCEAN_OPENAI_REALTIME_API_KEY`,
   `OPENAI_REALTIME_API_KEY`, or auth-file `openai-realtime.api_key`). It must
   never inherit the agent `openai` API-key block or `openai-codex` OAuth.
+- `POST /v1/voice/realtime/session` accepts the client-secret fields plus
+  `offer_sdp`, walks `OCEAN_VOICE_REALTIME_PROVIDERS` (default
+  `["codex-plan","openai-api"]`) with optional `OCEAN_VOICE_REALTIME_CODEX_ACCOUNT`
+  resolved via `ocean-providers::provider_accounts`, relays assistant
+  `thread/realtime/transcript/{delta,done}` into the session handoff path, and
+  falls back to `openai-api` on `AuthOrLimit` or unavailable Codex binary.
+  Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon voice_realtime`.
 - The daemon default Realtime model is `gpt-realtime-2.1`; preserve that exact
   ID in the upstream `session.model` body unless a surface explicitly supplies
   a compatible per-request override.
@@ -782,6 +791,7 @@ target.
 - `POST /v1/rooms/persistent/{key}/outbox/retry` is the strict retry adapter: accepts `{ "client_event_id": "<id>" }`, returns 202 on durable requeue, 403 revoked, 404 for an unknown room or item, 409 pending/local, 400 for malformed or non-object body, or sanitized store 500 on internal error. No network or provider calls; the adapter owns only HTTP validation, store lookup, and wake publication.
 - `longhouse_preparation.rs` owns only the directory-scoped prepare/inspect/workflow HTTP request/projection adapters; its state projection carries no runtime execution handle. Preserve Axum methods/default envelopes, PR #292 exact-token evidence and redaction, cwd roots/cache choice, and all three `spawn_blocking` fail-open lanes. Keep route composition, librarian query/fetch, compatibility subagent spec, and all governance/title/escrow/recall state in `main.rs`; ranking/cache algorithms remain in `ocean-longhouse`. The deferred cached skill-path symlink-retarget finding must be resolved separately before any librarian extraction.
 - `longhouse_turn_preparation.rs` owns only the fresh default-on opt-out gate, deterministic advisory rendering/application, fixed 250 ms deadline, and cached read-only `TurnPrep` selection inside one blocking closure. Keep all three call sites in `main.rs` with exact caller-cwd, request/permit/acknowledgement, event/runtime, raw-versus-guided prompt, and browser-layer order. The exact call-site guard counts production preparation/application calls only; it pins the legacy registration-aware handlers and the agent turn’s resolved cwd, session lease, lifecycle scope, and raw-prompt title before runtime execution. Verify with `cargo test --locked -p ocean-daemon tests::longhouse_turn_preparation_call_sites_and_order_are_exact`. Helper-owned warnings remain fixed-field, while delegated loader path logs, unsanitized advisory names/descriptions, and uncancelled timed-out work behind the process-wide cache lock remain documented separate risks rather than extraction scope.
+  Run `cargo test -p ocean-daemon longhouse_turn_preparation::` for missing and empty cwd defaults, checkout grants, and project skill source mappings.
 - `longhouse_topics.rs` owns only the detached scripted demo producer and read-only topic list/detail HTTP adapters over the existing `AppState::{agent_events,longhouse}` handles. Preserve the immediate acknowledgement, exact 17-event/delay/content/ID/tally sequence, projection-before-publication with no lock across publish/await, demo skip-on-poison/live-publication asymmetry, list/detail poison recovery, and exact UUID/error/envelope behavior. Keep `longhouse_routes()`, `AppState`, startup's one registry shared with runtime extensions, HTTP/SSE composition, and every title/escrow/revoker/recall/breach/board control path in `main.rs`; do not add a helper, registry, service seam, or broader governance authority here.
 - `longhouse_governance_control.rs` owns only the exact 13-definition claim/revoke/recall/breach/board HTTP adapter boundary. Revoke/recall/breach/board have no caller-authentication extractor: Host/browser-write guards and CORS are the current deployment posture, not authentication. Recall deduplicates caller-supplied voter UUIDs and omitted/zero threshold clamps to one; accepted live-title breach reports accrue persisted strikes, while a post-close report returns 200 with zero strikes rather than 409; board state is an in-memory projection whose poisoned second lock can skip mutation while still publishing and returning success. Preserve these characterized behaviors without endorsing them; keep `AppState`, route composition, Revoker/recall construction, and title storage in composition.
 - `longhouse_convene.rs` owns only the real convene HTTP handler, its request type, and the federation parser: ready-model admission against `known_models_with_readiness` (audit-grade rosters, never silent fallback), the awaited `ocean_longhouse::convene` council over the production provider wire with the `SystemClock`, registry-first projection (`ingest` before `bus.emit`, std Mutex guard dropped before any await), the durable firekeeper grant plus `bind_decision` into `AppState.titles`, and one-time raw-token delivery in the direct HTTP response only — the token and durable title id never appear on any bus frame, event, or projection. `converged` reflects grant success (grant failure maps a converged council to `converged: false`); grant-success/bind-failure still delivers the token. The deterministic characterization (`convene_converged_council_grants_binds_and_delivers_the_raw_token`) uses only the production GLM configuration seam (`OCEAN_GLM_BASE_URL` + `OCEAN_GLM_API_KEY`) against a loopback OpenAI-compatible endpoint; do not add a resolver, clock, or handle seam. Keep `longhouse_routes()`, both convene mounts, `AppState`, startup registry/title construction, and SSE/bus policy in `main.rs`; council/quorum/title algorithms remain in `ocean-longhouse`.
@@ -1448,6 +1458,10 @@ Verify with `cargo test --locked -p ocean-daemon room_tools::tests::outbound_url
 Issue #1238 adds direct, network-free tests for `bounded_text`, `url_ip_host`,
 and `is_loopback_host`. Verify with `cargo test -p ocean-daemon room_tools`.
 
+Issue #1986 directly tests `RoomTurnBinding::require_grant` for granted and
+ungranted capabilities and cancellation overriding a grant. Verify with
+`cargo test -p ocean-daemon room_tools::`.
+
 Issue #692: outbound Room tool fixtures must persist the Human owner, bootstrap
 the package-derived Agent and its attribution, then authorize the explicit
 capability grants against the package declarations. Memory and bootstrap-route
@@ -1499,3 +1513,23 @@ session-scoped `Last-Event-ID` resume, cross-session isolation, `reset_required`
 unknown-anchor gap delivery, and that the Surface product feed never uses
 `?all=1`. Verify with
 `cargo test --locked -p ocean-daemon --test event_resume_proxy_e2e`.
+
+Issue #2218 (part of #2199) adds the soak fault-injection harness core:
+`tests/soak/mod.rs` plus the `tests/soak_faults.rs` target. It spawns the real
+daemon binary against a loopback Chat Completions stub, injects one `Fault`
+(Restart, SleepWake, ModelReload, NetworkLoss; no-op placeholders today) at a
+time on a seeded virtual-second `Schedule` (`OCEAN_SOAK_SECS`, default 120;
+`OCEAN_SOAK_INTERVAL_SECS`, default 30; `OCEAN_SOAK_REPORT_DIR` keeps the JSON
+report), and classifies each result through `/v1/agent/events` `Last-Event-ID`
+replay as `Resumed`, `Escalated`, or `SilentStall`. The soak fails on any
+`SilentStall`. Run it with `cargo test -p ocean-daemon --test soak_faults`.
+
+Issue #2219 adds the real `Restart` and `NetworkLoss` faults to that harness
+(`RestartFault`, `NetworkLossFault`). The model stub sits behind a controllable
+loopback `Proxy`; `DaemonControl` SIGKILLs the daemon child by PID and respawns
+it on the same state dir and port. Restart is `Resumed` when the one
+`ocean.turn_continued` continuation streams the reply once, `Escalated` when the
+interrupted turn shows `daemon_restarted` on the session. Network loss is
+`Resumed` when the turn after an idle outage completes, `Escalated` when an
+in-flight turn ends with a visible provider failure and the next turn completes.
+Run them with `cargo test -p ocean-daemon --test soak_faults -- restart network`.

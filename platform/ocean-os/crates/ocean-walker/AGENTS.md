@@ -52,12 +52,18 @@ single-threaded measurement only.
 
 ## Verification
 
+- For owned collection heartbeat callbacks and interruption, run
+  `cargo test -p ocean-walker --test collect_heartbeat`.
+- For directory, file size, and `node_modules` filters, run
+  `cargo test -p ocean-walker --test walk_filter`.
 - For filtered request limits, run `cargo test -p ocean-walker --test request_limit`.
 
 - For closure-based traversal decisions, run
   `cargo test -p ocean-walker --test for_each_entry`.
 - For direct candidate execution, run
   `cargo test -p ocean-walker --test execute_candidates`.
+- For per-worker init-state candidate execution, run
+  `cargo test -p ocean-walker --test execute_candidates_init`.
 - For glob and path helpers, run `cargo test -p ocean-walker --test path_helpers`.
 - For same-filesystem helpers, run `cargo test -p ocean-walker --test root_fs`.
 - For collected and streaming metadata projections, run

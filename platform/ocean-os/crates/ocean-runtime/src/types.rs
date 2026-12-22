@@ -1139,6 +1139,94 @@ mod tests {
         assert!(taken.terminate);
     }
 
+    /// Builds a projected result whose lease pins `raw_text` in a fresh store.
+    /// The store is returned so the pinned artifact outlives the assertions.
+    fn projected(
+        raw_text: &str,
+        projected_text: &str,
+    ) -> (ToolExecutionResult, crate::artifacts::SharedArtifacts) {
+        let store = crate::artifacts::new_shared();
+        let lease = crate::artifacts::PinBudget::default()
+            .pin(&store, "bash", raw_text.to_string())
+            .expect("pin");
+        let wrapped = ToolExecutionResult::with_projection(
+            AgentToolResult::text(raw_text),
+            ProviderProjection {
+                content: vec![Content::text(projected_text)],
+                lease,
+            },
+        );
+        (wrapped, store)
+    }
+
+    #[test]
+    fn projected_result_reports_projection_and_the_lease_id() {
+        let (wrapped, _store) = projected("RAW-BODY", "PROJECTED-BODY");
+
+        assert!(
+            wrapped.has_provider_projection(),
+            "with_projection() must attach a provider projection"
+        );
+        let id = wrapped
+            .recovery_artifact_id()
+            .expect("projection pins a recovery artifact");
+        assert!(!id.is_empty(), "lease id must be a real artifact id");
+        let projection = wrapped.projection.as_ref().expect("projection");
+        assert_eq!(id, projection.lease.id(), "id must be the lease id");
+        assert_eq!(
+            wrapped.provider_content().expect("provider content"),
+            [Content::text("PROJECTED-BODY")].as_slice()
+        );
+        assert_eq!(
+            wrapped.result().content,
+            vec![Content::text("RAW-BODY")],
+            "the raw result stays the authority"
+        );
+    }
+
+    #[test]
+    fn into_parts_returns_the_raw_result_and_the_projection() {
+        let (wrapped, _store) = projected("RAW-BODY", "PROJECTED-BODY");
+        let lease_id = wrapped.recovery_artifact_id().expect("id").to_string();
+
+        let (result, projection) = wrapped.into_parts();
+
+        assert_eq!(result.content, vec![Content::text("RAW-BODY")]);
+        let projection = projection.expect("projected result yields Some(projection)");
+        assert_eq!(projection.content, vec![Content::text("PROJECTED-BODY")]);
+        assert_eq!(projection.lease.id(), lease_id);
+    }
+
+    #[test]
+    fn into_parts_on_a_plain_result_has_no_projection() {
+        let wrapped = ToolExecutionResult::plain(AgentToolResult::text("plain body"));
+
+        let (result, projection) = wrapped.into_parts();
+
+        assert_eq!(result.content, vec![Content::text("plain body")]);
+        assert!(projection.is_none(), "plain() must yield no projection");
+    }
+
+    #[test]
+    fn debug_output_flags_the_projection_but_never_prints_content() {
+        let (wrapped, _store) = projected("RAW-SECRET-TEXT", "PROJECTED-SECRET-TEXT");
+
+        let debug = format!("{wrapped:?}");
+
+        assert!(
+            debug.contains("has_provider_projection: true"),
+            "debug must report the projection flag: {debug}"
+        );
+        assert!(
+            !debug.contains("RAW-SECRET-TEXT"),
+            "raw text leaked: {debug}"
+        );
+        assert!(
+            !debug.contains("PROJECTED-SECRET-TEXT"),
+            "projected text leaked: {debug}"
+        );
+    }
+
     /// The JSON Schema `tool_def` must copy from the tool verbatim.
     fn echo_schema() -> Value {
         serde_json::json!({

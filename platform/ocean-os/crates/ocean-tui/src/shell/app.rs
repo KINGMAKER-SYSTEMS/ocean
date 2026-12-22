@@ -882,6 +882,8 @@ pub struct App {
     resume_show_all: bool,
     /// Last applied discovery searched outside this workspace.
     resume_fallback_global: bool,
+    /// Hidden non-interactive counts from the last default-view discovery.
+    resume_hidden: crate::shell::sessions::HiddenCounts,
     resume_sel: usize,
     /// Type-to-filter query. Empty matches every loaded session.
     resume_query: String,
@@ -1117,6 +1119,7 @@ impl App {
             resume_inflight_include_all: false,
             resume_show_all: false,
             resume_fallback_global: false,
+            resume_hidden: Default::default(),
             resume_sel: 0,
             resume_query: String::new(),
             resume_sessions: Vec::new(),
@@ -2788,19 +2791,21 @@ impl App {
                     .chat
                     .acceptance_already_finished(*submission_id, *turn_id);
                 if already_finished {
-                    settle_interrupt_send_after_update = true;
-                    // The terminal event won the race; do not resurrect its id
-                    // as a live cancellation target after it already settled.
-                    self.active_request_id = None;
-                    self.pending_permission_submit = None;
-                    self.interrupt_pending = false;
-                    self.herdr.resolve_activity();
-                    if let Some(pending) = self.pending_new_session.as_mut() {
-                        if pending.session_id == self.session_id
-                            && pending.binding_generation == self.session_binding_generation
-                        {
-                            pending.request_id = Some(turn_id.0);
-                            settle_new_session_after_update = true;
+                    if !self.chat.has_newer_active_observed_turn(*turn_id) {
+                        settle_interrupt_send_after_update = true;
+                        // The terminal event won the race; do not resurrect its id
+                        // as a live cancellation target after it already settled.
+                        self.active_request_id = None;
+                        self.pending_permission_submit = None;
+                        self.interrupt_pending = false;
+                        self.herdr.resolve_activity();
+                        if let Some(pending) = self.pending_new_session.as_mut() {
+                            if pending.session_id == self.session_id
+                                && pending.binding_generation == self.session_binding_generation
+                            {
+                                pending.request_id = Some(turn_id.0);
+                                settle_new_session_after_update = true;
+                            }
                         }
                     }
                 } else {
@@ -3679,28 +3684,37 @@ impl App {
                     self.submit_turn(*submission_id, prompt.clone(), intent);
                 }
             }
-            Action::Steer { text } => match self.session_id {
-                Some(session_id) => {
+            Action::Steer { text } => match (self.session_id, self.active_request_id) {
+                (Some(session_id), Some(expected_turn_id)) => {
                     let client = self.client.clone();
                     let tx = self.actions_tx.clone();
                     let binding_generation = self.session_binding_generation;
+                    let turn_generation = self.chat.steer_turn_generation();
                     let text = text.clone();
                     tokio::spawn(async move {
-                        let result = client.steer_session(&session_id.to_string(), &text).await;
+                        let result = client
+                            .steer_session(&session_id.to_string(), &text, Some(expected_turn_id))
+                            .await;
                         let _ = tx.send(Action::SteerFinished {
                             session_id,
                             binding_generation,
+                            turn_generation,
                             text,
                             result,
                         });
                     });
                 }
-                // The first turn is still minting its session, so there is no
-                // open turn the daemon could steer yet: run it next instead.
-                None => {
-                    let (status, submit) = self
-                        .chat
-                        .apply_steer_result(text.clone(), &Err(SteerError::NoActiveTurn));
+                // Either the first turn is still minting its session or no
+                // active turn id has been acknowledged/observed yet: queue as
+                // a follow-up (or run immediately if idle) rather than sending
+                // an unscoped steer that could land in a successor turn's inbox.
+                _ => {
+                    let turn_generation = self.chat.steer_turn_generation();
+                    let (status, submit) = self.chat.apply_steer_result(
+                        text.clone(),
+                        &Err(SteerError::NoActiveTurn),
+                        turn_generation,
+                    );
                     self.set_notice(status);
                     follow_up = submit;
                 }
@@ -3708,6 +3722,7 @@ impl App {
             Action::SteerFinished {
                 session_id,
                 binding_generation,
+                turn_generation,
                 text,
                 result,
             } => {
@@ -3716,7 +3731,9 @@ impl App {
                 if self.session_id == Some(*session_id)
                     && self.session_binding_generation == *binding_generation
                 {
-                    let (status, submit) = self.chat.apply_steer_result(text.clone(), result);
+                    let (status, submit) =
+                        self.chat
+                            .apply_steer_result(text.clone(), result, *turn_generation);
                     self.set_notice(status);
                     follow_up = submit;
                 }
@@ -3737,15 +3754,21 @@ impl App {
                 include_all,
                 title_epoch,
                 fell_back_global,
+                hidden,
                 sessions,
             } => {
                 if *workspace_root == self.workspace_root && *include_all == self.resume_show_all {
                     self.resume_loading = false;
                     self.resume_fallback_global = *fell_back_global;
+                    self.resume_hidden = *hidden;
                     if self.resume_open {
                         let mut sessions = sessions.clone();
                         let missing = self.reconcile_confirmed_titles(&mut sessions, *title_epoch);
-                        self.resume_sessions = sessions;
+                        self.resume_sessions = if self.resume_show_all {
+                            crate::shell::sessions::group_sessions(sessions)
+                        } else {
+                            sessions
+                        };
                         let visible = self.resume_filtered().len();
                         self.resume_sel = self.resume_sel.min(visible.saturating_sub(1));
                         if missing {
@@ -5285,6 +5308,7 @@ impl App {
         let replaces_loaded_history = !replay_first;
         if self.session_id != Some(id) || replaces_loaded_history {
             self.chat.reset_session_usage();
+            self.chat.reset_session_steer_state();
             // Switching/resuming replaces visible history. Increment even for
             // A→B→A or an explicit A→A resume so queued old envelopes cannot
             // become current merely because the UUID matches.
@@ -5693,6 +5717,7 @@ impl App {
         self.resume_query.clear();
         self.resume_show_all = false;
         self.resume_fallback_global = false;
+        self.resume_hidden = Default::default();
         self.resume_sessions.clear();
         self.resume_open = true;
         self.request_resume_sessions();
@@ -5715,6 +5740,7 @@ impl App {
         let client = self.client.clone();
         tokio::spawn(async move {
             let remote = client.resume_sessions(&workspace_root, show_all).await;
+            let mut hidden = crate::shell::sessions::HiddenCounts::default();
             let (sessions, fell_back_global) = match remote {
                 Ok(sessions) => {
                     let scoped = sessions
@@ -5738,7 +5764,10 @@ impl App {
                     })
                     .await;
                     match found {
-                        Ok(found) => (found.sessions, found.fell_back_global),
+                        Ok(found) => {
+                            hidden = found.hidden;
+                            (found.sessions, found.fell_back_global)
+                        }
                         Err(_) => (Vec::new(), false),
                     }
                 }
@@ -5748,6 +5777,7 @@ impl App {
                 include_all: show_all,
                 title_epoch,
                 fell_back_global,
+                hidden,
                 sessions,
             });
         });
@@ -7588,6 +7618,12 @@ impl App {
         if self.resume_fallback_global {
             title.push_str(" / recent");
         }
+        if !self.resume_show_all {
+            if let Some(hidden) = self.resume_hidden.summary() {
+                title.push_str(" / ");
+                title.push_str(&hidden);
+            }
+        }
         title.push(' ');
         title
     }
@@ -7655,7 +7691,8 @@ impl App {
             let visible = inner.height.saturating_sub(2) as usize;
             // Own the painted rows before touching `resume_hit`. `resume_filtered`
             // borrows `self`, so the hit list cannot be filled inside that loop.
-            let rows: Vec<(usize, String, String, String)> = {
+            let show_all = self.resume_show_all;
+            let rows: Vec<(usize, String, String, String, String)> = {
                 let filtered = self.resume_filtered();
                 if filtered.is_empty() || visible == 0 {
                     Vec::new()
@@ -7671,6 +7708,11 @@ impl App {
                             (
                                 index,
                                 sanitize_line(&session.title),
+                                if show_all {
+                                    sanitize_line(&crate::shell::sessions::session_row_tag(session))
+                                } else {
+                                    String::new()
+                                },
                                 sanitize_line(&crate::shell::sessions::short_cwd(
                                     &session.cwd,
                                     Some(home.as_path()),
@@ -7693,12 +7735,17 @@ impl App {
                     );
                 }
             } else {
-                for (slot, (index, title, cwd, age)) in rows.into_iter().enumerate() {
+                for (slot, (index, title, tag, cwd, age)) in rows.into_iter().enumerate() {
                     let selected = index == self.resume_sel;
                     let marker = if selected { g("▎", ">") } else { " " };
                     // Title stays first so a narrow terminal still shows it after truncation.
+                    let tag = if tag.is_empty() {
+                        String::new()
+                    } else {
+                        format!("[{tag}]  ")
+                    };
                     let label = truncate_cells(
-                        &format!("{marker} {title}  {cwd}  {age}"),
+                        &format!("{marker} {title}  {tag}{cwd}  {age}"),
                         inner.width as usize,
                     );
                     let rect = Rect::new(inner.x, list_top + slot as u16, inner.width, 1);
@@ -12067,6 +12114,54 @@ mod tests {
     }
 
     #[test]
+    fn resume_title_shows_hidden_counts_and_show_all_rows_carry_kind_tags() {
+        let mut app = launch_app();
+        app.launch_open = false;
+        app.resume_open = true;
+        // Fixed cwd: the host temp dir may itself sit under `factory/worktrees`.
+        let mut plain_chat = resumable_session(1, "plain chat");
+        plain_chat.cwd = PathBuf::from("/home/u/proj");
+        let hidden = crate::shell::sessions::HiddenCounts {
+            foreman: 13,
+            factory: 2187,
+            headless: 0,
+        };
+        app.dispatch(Action::ResumeSessionsLoaded {
+            workspace_root: app.workspace_root.clone(),
+            include_all: false,
+            title_epoch: 0,
+            fell_back_global: false,
+            hidden,
+            sessions: vec![plain_chat.clone()],
+        });
+        let default_view = render_app_to_string(&mut app, 120, 24);
+        assert!(
+            default_view.contains("13 foreman threads, 2,187 factory runs hidden"),
+            "{default_view}"
+        );
+        assert!(!default_view.contains("[chat]"), "{default_view}");
+
+        app.resume_show_all = true;
+        let mut worker = resumable_session(2, "worker run");
+        worker.client_type = Some("factory".into());
+        worker.cwd = PathBuf::from("/x/factory/worktrees/acme/app");
+        app.dispatch(Action::ResumeSessionsLoaded {
+            workspace_root: app.workspace_root.clone(),
+            include_all: true,
+            title_epoch: 0,
+            fell_back_global: false,
+            hidden: Default::default(),
+            sessions: vec![worker, plain_chat],
+        });
+        assert_eq!(app.resume_sessions[0].title, "plain chat");
+        assert_eq!(app.resume_sessions[1].title, "worker run");
+        let all_view = render_app_to_string(&mut app, 120, 24);
+        assert!(!all_view.contains("hidden"), "{all_view}");
+        assert!(all_view.contains("[chat]"), "{all_view}");
+        assert!(all_view.contains("[factory acme/app]"), "{all_view}");
+    }
+
+    #[test]
     fn resume_rows_show_title_age_and_short_cwd_sanitized() {
         let mut app = launch_app();
         app.launch_open = false;
@@ -12129,6 +12224,7 @@ mod tests {
             include_all: false,
             title_epoch: 0,
             fell_back_global: false,
+            hidden: Default::default(),
             sessions: vec![resumable_session(7, "stale-hidden")],
         });
         app.dispatch(Action::ResumeSessionsLoaded {
@@ -12136,6 +12232,7 @@ mod tests {
             include_all: true,
             title_epoch: 0,
             fell_back_global: true,
+            hidden: Default::default(),
             sessions: vec![resumable_session(8, "wrong-root")],
         });
         assert!(
@@ -12165,6 +12262,7 @@ mod tests {
             include_all: true,
             title_epoch: 0,
             fell_back_global: false,
+            hidden: Default::default(),
             sessions: vec![resumable_session(9, "shown-all")],
         });
         assert_eq!(app.resume_sessions[0].title, "shown-all");
@@ -12203,6 +12301,7 @@ mod tests {
             include_all: false,
             title_epoch: 0,
             fell_back_global: true,
+            hidden: Default::default(),
             sessions: vec![resumable_session(5, "from-elsewhere")],
         });
         assert!(app.resume_fallback_global);
@@ -12277,6 +12376,7 @@ mod tests {
             include_all: false,
             title_epoch: 0,
             fell_back_global: false,
+            hidden: Default::default(),
             sessions: vec![alpha.clone(), beta.clone(), gamma.clone()],
         });
         assert_eq!(app.resume_sel, 0, "selection clamps to the filtered list");
@@ -15044,10 +15144,12 @@ mod tests {
         let bound = AgentSessionId::new_v4();
         app.session_id = Some(bound);
         let generation = app.session_binding_generation;
+        let turn_generation = app.chat.steer_turn_generation();
 
         app.dispatch(Action::SteerFinished {
             session_id: AgentSessionId::new_v4(),
             binding_generation: generation,
+            turn_generation,
             text: "other session".into(),
             result: Ok("st-1".into()),
         });
@@ -15060,6 +15162,7 @@ mod tests {
         app.dispatch(Action::SteerFinished {
             session_id: bound,
             binding_generation: generation.wrapping_add(1),
+            turn_generation,
             text: "old binding".into(),
             result: Err(SteerError::Full),
         });
@@ -15072,6 +15175,7 @@ mod tests {
         app.dispatch(Action::SteerFinished {
             session_id: bound,
             binding_generation: generation,
+            turn_generation,
             text: "focus".into(),
             result: Ok("st-2".into()),
         });
@@ -15080,11 +15184,14 @@ mod tests {
         app.dispatch(Action::SteerFinished {
             session_id: bound,
             binding_generation: generation,
+            turn_generation,
             text: "focus again".into(),
             result: Err(SteerError::Unsupported),
         });
         assert_eq!(app.status, "steer unavailable · queued for after the turn");
     }
+
+    mod steering_delivered;
 
     #[tokio::test]
     async fn failed_first_session_mint_abandons_unbound_model_barrier_and_restores_root() {

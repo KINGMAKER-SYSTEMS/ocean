@@ -777,6 +777,15 @@ fn build_app(state: Arc<AppState>, dist: &std::path::Path) -> Router {
         // daemon forwarder.
         .route("/v1/browser/screencast", get(proxy_browser_screencast))
         .route("/v1/browser/input", post(proxy_browser_input))
+        // Computers view: the browser-pool box list and operator takeover of
+        // one box. The list carries each box's noVNC URLs (secret in the
+        // fragment), so it stays behind the same session gate; takeover
+        // carries the operator key like the owner mutations.
+        .route("/v1/browser/boxes", get(proxy_browser_boxes))
+        .route(
+            "/v1/browser/boxes/{session_id}/takeover",
+            post(proxy_browser_takeover).delete(proxy_browser_takeover),
+        )
         // Component interaction events (kanban click / form submit) flow from a
         // remote surface back to the daemon through this origin too, so a phone
         // via the tunnel can drive interactive components (OCEAN-62c).
@@ -1853,6 +1862,54 @@ async fn proxy_browser_screencast(State(state): State<Arc<AppState>>, _req: Requ
 /// Forward one browser input event through the authenticated PWA origin.
 async fn proxy_browser_input(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     proxy_post_json(&state, "/v1/browser/input", body).await
+}
+
+/// Reverse-proxy GET /v1/browser/boxes (live browser-pool boxes).
+async fn proxy_browser_boxes(State(state): State<Arc<AppState>>) -> Response {
+    proxy_get_json(&state, "/v1/browser/boxes", None).await
+}
+
+/// The only body a takeover may carry: the refresh-only heartbeat, which the
+/// daemon refuses with 409 instead of starting a new takeover.
+const TAKEOVER_REFRESH_BODY: &[u8] = br#"{"refresh":true}"#;
+
+/// Reverse-proxy POST (take over, or refresh with `{"refresh":true}`) /
+/// DELETE (hand back) /v1/browser/boxes/{session_id}/takeover. Pausing an
+/// agent and driving its computer is operator authority: like the owner
+/// mutations, the proxy attaches the daemon's operator key for its logged-in
+/// session (nothing with login off, so the daemon keeps refusing). The path
+/// and body are checked before the key is read. The body is not relayed: an
+/// empty body or `{}` forwards empty, the refresh object (POST only) forwards
+/// as the fixed bytes, anything else is refused.
+async fn proxy_browser_takeover(
+    State(state): State<Arc<AppState>>,
+    method: axum::http::Method,
+    Path(session_id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let Some(path) = daemon_path_with_segment("/v1/browser/boxes/", &session_id, "/takeover")
+    else {
+        return invalid_path();
+    };
+    let is_delete = method == axum::http::Method::DELETE;
+    let parsed = serde_json::from_slice::<Value>(&body).ok();
+    let forwarded = if body.iter().all(u8::is_ascii_whitespace) || parsed == Some(json!({})) {
+        Bytes::new()
+    } else if !is_delete && parsed == Some(json!({ "refresh": true })) {
+        Bytes::from_static(TAKEOVER_REFRESH_BODY)
+    } else {
+        return (StatusCode::BAD_REQUEST, "invalid takeover body").into_response();
+    };
+    let method = if is_delete {
+        reqwest::Method::DELETE
+    } else {
+        reqwest::Method::POST
+    };
+    let operator_key = match owner_operator_key(&state) {
+        Ok(key) => key,
+        Err(unavailable) => return unavailable.into_response(),
+    };
+    proxy_send_json_as(&state, method, &path, forwarded, operator_key).await
 }
 
 /// Reverse-proxy POST /v1/requests/{id}/cancel (halt a running turn).

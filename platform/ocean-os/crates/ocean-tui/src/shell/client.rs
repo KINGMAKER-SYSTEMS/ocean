@@ -702,7 +702,10 @@ impl DaemonClient {
                     title,
                     mtime,
                     branch: None,
-                    client_type: None,
+                    client_type: item
+                        .get("client_type")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string),
                     user_messages: 0,
                     path: crate::shell::sessions::find_session_path(id),
                 });
@@ -1733,8 +1736,14 @@ impl DaemonClient {
     /// daemon's `steer_id` on acceptance. Callers queue the text as a
     /// follow-up turn when steering is unavailable and keep it in the composer
     /// when the daemon refuses it; `Unsupported` means the daemon predates the
-    /// steer route.
-    pub async fn steer_session(&self, session_id: &str, text: &str) -> Result<String, SteerError> {
+    /// steer route. Passing `expected_turn_id` prevents a late request from
+    /// being accepted into a successor turn's inbox.
+    pub async fn steer_session(
+        &self,
+        session_id: &str,
+        text: &str,
+        expected_turn_id: Option<RequestId>,
+    ) -> Result<String, SteerError> {
         let response = self
             .http
             .post(format!(
@@ -1742,7 +1751,7 @@ impl DaemonClient {
                 self.base, session_id
             ))
             .timeout(Duration::from_secs(10))
-            .json(&serde_json::json!({ "text": text }))
+            .json(&steer_request_body(text, expected_turn_id))
             .send()
             .await
             .map_err(|_| SteerError::Transport)?;
@@ -2406,6 +2415,14 @@ pub enum SteerError {
     Transport,
 }
 
+fn steer_request_body(text: &str, expected_turn_id: Option<RequestId>) -> serde_json::Value {
+    let mut body = serde_json::json!({ "text": text });
+    if let Some(turn_id) = expected_turn_id {
+        body["expected_turn_id"] = serde_json::json!(turn_id);
+    }
+    body
+}
+
 /// Map a steer response to its `steer_id` or a typed refusal. Pure so the
 /// status and body contract is testable without a daemon.
 pub(crate) fn classify_steer_response(
@@ -2533,11 +2550,24 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn steer_request_body_includes_expected_turn_id_only_when_known() {
+        assert_eq!(
+            steer_request_body("use tabs", None),
+            serde_json::json!({ "text": "use tabs" })
+        );
+        let turn_id = RequestId::new_v4();
+        assert_eq!(
+            steer_request_body("use tabs", Some(turn_id)),
+            serde_json::json!({ "text": "use tabs", "expected_turn_id": turn_id })
+        );
+    }
+
     #[tokio::test]
     async fn steer_unreachable_daemon_is_transport() {
         let client = DaemonClient::new("http://127.0.0.1:1").expect("client");
         assert_eq!(
-            client.steer_session("session-1", "use tabs").await,
+            client.steer_session("session-1", "use tabs", None).await,
             Err(SteerError::Transport)
         );
     }
@@ -3759,5 +3789,69 @@ pub(crate) mod tests {
             "{cleaned}"
         );
         assert!(cleaned.contains("https://example.com/upload"), "{cleaned}");
+    }
+
+    #[test]
+    fn component_event_body_has_exact_keys_and_passes_event_through() {
+        let session_id = AgentSessionId(uuid::Uuid::from_u128(0x2025));
+        let event = serde_json::json!({"kind": "select", "value": 3, "nested": {"ok": true}});
+
+        let body = component_event_body(session_id, "cmp-select-1", event.clone());
+
+        let obj = body.as_object().expect("body is a JSON object");
+        let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["component_id", "event", "session_id"]);
+        assert_eq!(body["session_id"], session_id.to_string());
+        assert_eq!(body["component_id"], "cmp-select-1");
+        assert_eq!(body["event"], event);
+    }
+
+    fn model_with_levels(levels: &[&str]) -> ModelEntry {
+        serde_json::from_value(serde_json::json!({
+            "id": "route-model",
+            "provider": "test-provider",
+            "label": "Route Model",
+            "effort_levels": levels,
+        }))
+        .expect("valid model entry")
+    }
+
+    #[test]
+    fn offers_thinking_level_matches_only_listed_levels() {
+        let model = model_with_levels(&["low", "high"]);
+
+        assert!(model.offers_thinking_level(ThinkingLevel::High));
+        assert!(model.offers_thinking_level(ThinkingLevel::Low));
+        assert!(!model.offers_thinking_level(ThinkingLevel::Medium));
+        assert!(!model.offers_thinking_level(ThinkingLevel::Max));
+    }
+
+    #[test]
+    fn offers_thinking_level_is_false_for_every_level_when_catalog_is_empty() {
+        let model = model_with_levels(&[]);
+
+        for level in [
+            ThinkingLevel::Off,
+            ThinkingLevel::Minimal,
+            ThinkingLevel::Low,
+            ThinkingLevel::Medium,
+            ThinkingLevel::High,
+            ThinkingLevel::Xhigh,
+            ThinkingLevel::Max,
+        ] {
+            assert!(!model.offers_thinking_level(level), "{level:?}");
+        }
+    }
+
+    #[test]
+    fn offers_thinking_level_ignores_unknown_catalog_names() {
+        let only_unknown = model_with_levels(&["turbo"]);
+        assert!(!only_unknown.offers_thinking_level(ThinkingLevel::High));
+        assert!(!only_unknown.offers_thinking_level(ThinkingLevel::Max));
+
+        let mixed = model_with_levels(&["turbo", "high"]);
+        assert!(mixed.offers_thinking_level(ThinkingLevel::High));
+        assert!(!mixed.offers_thinking_level(ThinkingLevel::Max));
     }
 }

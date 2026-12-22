@@ -109,6 +109,27 @@ fn state() -> Arc<Mutex<StreamState>> {
     STATE.clone()
 }
 
+/// Whether these routes may attach to the Chrome on the shared profile. Only
+/// true while the agents actually use that shared browser. With per-session or
+/// leased (remote) browsers, a Chrome left running on the shared profile is not
+/// what any agent is driving, so streaming or steering it would show and move
+/// the wrong browser: the routes answer `no-browser` instead.
+static SHARED_BROWSER_IN_USE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+/// A runtime without a browser provider (embedders, tests) keeps the original
+/// behaviour; otherwise only shared mode uses the shared profile.
+fn shared_browser_in_use(browser: Option<&ocean_runtime::tools::browser::BrowserProvider>) -> bool {
+    browser.is_none_or(|browser| browser.is_shared())
+}
+
+fn note_browser_mode(app: &crate::AppState) {
+    SHARED_BROWSER_IN_USE.store(
+        shared_browser_in_use(app.runtime.browser().as_deref()),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
 // ── public API (thin axum handlers in main.rs delegate here) ────────────────
 
 /// SSE stream for `GET /v1/browser/screencast`.
@@ -120,6 +141,7 @@ fn state() -> Arc<Mutex<StreamState>> {
 pub async fn screencast_stream(
     axum::extract::State(app): axum::extract::State<crate::AppState>,
 ) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+    note_browser_mode(&app);
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(CLIENT_CHANNEL_DEPTH);
     let state = state();
     // Share daemon cancellation with the producer and HTTP stream so shutdown
@@ -132,9 +154,14 @@ pub async fn screencast_stream(
 }
 
 /// `POST /v1/browser/input`. Dispatches the parsed event to the agent's page.
-/// `200 {"error":"no-browser"}` when no Chrome is reachable; `200 {}` on
-/// dispatch; `500 {"error": ".."}` on a CDP failure.
-pub async fn input(Json(req): Json<BrowserInputRequest>) -> (StatusCode, Json<Value>) {
+/// `200 {"error":"no-browser"}` when no Chrome is reachable (or the agents do
+/// not use the shared browser); `200 {}` on dispatch; `500 {"error": ".."}` on
+/// a CDP failure.
+pub async fn input(
+    axum::extract::State(app): axum::extract::State<crate::AppState>,
+    Json(req): Json<BrowserInputRequest>,
+) -> (StatusCode, Json<Value>) {
+    note_browser_mode(&app);
     let page = {
         let st = state();
         let mut s = st.lock().await;
@@ -324,6 +351,14 @@ async fn stop_cast_locked(s: &mut StreamState) {
 /// Resolve (or re-use) the agent's Chrome + a castable page. Re-attaches on
 /// connection drop or endpoint change. Caller holds the state lock.
 async fn ensure_page_locked(s: &mut StreamState) -> Option<Page> {
+    if !SHARED_BROWSER_IN_USE.load(std::sync::atomic::Ordering::Relaxed) {
+        // Let go of anything attached before the mode was known.
+        if s.attach.is_some() || s.cast.is_some() {
+            stop_cast_locked(s).await;
+            s.attach = None;
+        }
+        return None;
+    }
     if let Some(a) = s.attach.as_ref() {
         if attach_alive(&a.page).await {
             return Some(a.page.clone());
@@ -804,6 +839,44 @@ mod tests {
         assert_eq!(p["ts"], 12.5);
         // No extra fields beyond the frozen contract.
         assert_eq!(p.as_object().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn shared_profile_is_streamed_only_while_agents_use_the_shared_browser() {
+        use ocean_runtime::tools::browser::{
+            BrowserProvider, BrowserProviderConfig, RemoteBrowserConfig, DEFAULT_TAKEOVER_TTL,
+        };
+        // No provider (embedders): unchanged behaviour.
+        assert!(shared_browser_in_use(None));
+        let shared = BrowserProvider::new("state/chrome-profile".into(), None, None, None);
+        assert!(shared_browser_in_use(Some(&shared)));
+        let per_session = BrowserProvider::with_config(BrowserProviderConfig::default());
+        assert!(!shared_browser_in_use(Some(&per_session)));
+        let remote = BrowserProvider::with_config(BrowserProviderConfig {
+            shared_profile: Some("state/chrome-profile".into()),
+            remote: Some(RemoteBrowserConfig {
+                pool_url: "http://pool.test".into(),
+                token: Arc::new(|| None),
+                fallback_local: false,
+                seed_profile: None,
+                takeover_ttl: DEFAULT_TAKEOVER_TTL,
+            }),
+            ..BrowserProviderConfig::default()
+        });
+        assert!(
+            !shared_browser_in_use(Some(&remote)),
+            "a leftover shared Chrome is never streamed while agents work remotely"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_page_is_attached_when_the_shared_browser_is_not_in_use() {
+        SHARED_BROWSER_IN_USE.store(false, std::sync::atomic::Ordering::Relaxed);
+        let mut state = StreamState::default();
+        let page = ensure_page_locked(&mut state).await;
+        SHARED_BROWSER_IN_USE.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(page.is_none());
+        assert!(state.attach.is_none() && state.cast.is_none());
     }
 
     #[test]

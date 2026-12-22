@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -216,6 +217,290 @@ class EvaluationTest(unittest.TestCase):
             self.assertEqual([result["ok"] for result in tool_results], [True])
             self.assertEqual(trace[-1]["type"], "turn_finished")
             self.assertIn(f"+{expected}\n", paths["patch.diff"].read_text())
+
+
+class ComputerUseTasksTest(unittest.TestCase):
+    def setUp(self):
+        self.doc = runner.read_json(runner.FIXTURES / "computer-use" / "tasks.json")
+
+    def reject(self, mutate, message):
+        doc = copy.deepcopy(self.doc)
+        mutate(doc)
+        with self.assertRaisesRegex(runner.EvalError, message):
+            runner.validate_computer_use_tasks(doc)
+
+    def test_committed_tasks_validate(self):
+        runner.validate_computer_use_tasks(self.doc)
+        ids = [task["id"] for task in self.doc["tasks"]]
+        self.assertGreaterEqual(len(ids), 20)
+        self.assertTrue(any(task["start"].get("page") for task in self.doc["tasks"]))
+        self.assertTrue(any(task["start"].get("files") for task in self.doc["tasks"]))
+
+    def test_duplicate_id_rejected(self):
+        self.reject(lambda d: d["tasks"][1].update(id=d["tasks"][0]["id"]), "duplicate task ID")
+
+    def test_invalid_id_rejected(self):
+        self.reject(lambda d: d["tasks"][0].update(id="Bad_ID"), "invalid or duplicate")
+
+    def test_missing_check_rejected(self):
+        self.reject(lambda d: d["tasks"][0].pop("check"), "exactly id, start")
+
+    def test_unknown_check_type_rejected(self):
+        self.reject(lambda d: d["tasks"][0]["check"].update(type="shell"), "known type")
+
+    def test_check_needs_exactly_one_matcher(self):
+        def both(doc):
+            task = next(t for t in doc["tasks"] if t["check"]["type"] == "file_text")
+            task["check"].update(equals="a", contains="a")
+
+        self.reject(both, "exactly one")
+
+    def test_budget_bounds_rejected(self):
+        for value in (0, 51, True, "5"):
+            with self.subTest(value=value):
+                self.reject(lambda d: d["tasks"][0].update(step_budget=value), "step_budget")
+
+    def test_traversing_paths_rejected(self):
+        def check_path(doc):
+            task = next(t for t in doc["tasks"] if t["check"]["type"] == "file_exists")
+            task["check"]["path"] = "../escape.txt"
+
+        def start_file(doc):
+            task = next(t for t in doc["tasks"] if t["start"].get("files"))
+            task["start"]["files"]["a/../../x"] = ""
+
+        self.reject(check_path, "must not traverse")
+        self.reject(start_file, "must not traverse")
+        self.reject(lambda d: d["tasks"][0]["start"].update(page="/etc/passwd"), "must not traverse|nonempty")
+
+    def test_missing_fixture_page_rejected(self):
+        self.reject(lambda d: d["tasks"][0]["start"].update(page="pages/missing.html"), "not found")
+
+    def test_too_few_tasks_rejected(self):
+        self.reject(lambda d: d["tasks"].pop(), "at least 20")
+
+
+class ComputerUseDriverTest(unittest.TestCase):
+    def setUp(self):
+        doc = runner.read_json(runner.FIXTURES / "computer-use" / "tasks.json")
+        self.tasks = {task["id"]: task for task in doc["tasks"]}
+
+    def run_one(self, name, script, elements=None, **options):
+        task = self.tasks[name]
+        env = runner.StubEnvironment(task, elements)
+        outcome = runner.run_task(task, runner.StubAgent({name: script}), env, **options)
+        return outcome, runner.classify(outcome)
+
+    def test_check_task_each_type(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            (Path(scratch) / "sub").mkdir()
+            (Path(scratch) / "sub" / "a.txt").write_text("alpha beta")
+            page = {"url": "pages/about.html?x=1", "text": "Hello page"}
+            cases = [
+                ({"type": "file_exists", "path": "sub/a.txt"}, True),
+                ({"type": "file_exists", "path": "sub/missing.txt"}, False),
+                ({"type": "file_exists", "path": "sub"}, False),
+                ({"type": "file_text", "path": "sub/a.txt", "equals": "alpha beta"}, True),
+                ({"type": "file_text", "path": "sub/a.txt", "equals": "alpha"}, False),
+                ({"type": "file_text", "path": "sub/a.txt", "contains": "beta"}, True),
+                ({"type": "file_text", "path": "sub/missing.txt", "contains": "x"}, False),
+                ({"type": "page_text", "contains": "Hello"}, True),
+                ({"type": "page_text", "contains": "Bye"}, False),
+                ({"type": "page_url", "equals": "pages/about.html?x=1"}, True),
+                ({"type": "page_url", "equals": "about.html"}, False),
+                ({"type": "page_url", "contains": "about.html"}, True),
+            ]
+            for check, expected in cases:
+                with self.subTest(check=check):
+                    self.assertIs(runner.check_task(check, scratch, page), expected)
+
+    def test_check_task_rejects_traversal(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            outside = Path(scratch) / "outside.txt"
+            outside.write_text("secret")
+            work = Path(scratch) / "work"
+            work.mkdir()
+            (work / "link.txt").symlink_to(outside)
+            for path in ("../outside.txt", "/etc/passwd", "a/../../outside.txt", "link.txt"):
+                with self.subTest(path=path), self.assertRaises(runner.EvalError):
+                    runner.check_task({"type": "file_exists", "path": path}, work, {})
+
+    def test_success_browser_and_file(self):
+        outcome, failure = self.run_one(
+            "browse-open-about",
+            [{"tool": "click", "target": "About"}],
+            {"About": {"url": "pages/about.html", "text": "About us"}},
+        )
+        self.assertEqual((outcome["check_passed"], outcome["steps"], failure), (True, 1, "none"))
+        self.assertIsInstance(outcome["seconds"], float)
+        outcome, failure = self.run_one("file-rename", [
+            {"tool": "move_file", "path": "old-name.txt", "to": "new-name.txt"}])
+        self.assertEqual((outcome["check_passed"], outcome["steps"], failure), (True, 1, "none"))
+        outcome, failure = self.run_one("file-create-hello", [
+            {"tool": "write_file", "path": "hello.txt", "text": "Hello, Ocean"}])
+        self.assertEqual((outcome["check_passed"], failure), (True, "none"))
+
+    def test_wrong_click(self):
+        outcome, failure = self.run_one(
+            "browse-click-button",
+            [{"tool": "click", "target": "decoy"}, {"tool": "done"}],
+            {"decoy": {}, "Press": {"text": "Button clicked"}},
+        )
+        self.assertEqual((outcome["check_passed"], outcome["steps"], failure), (False, 2, "wrong_click"))
+
+    def test_target_not_visible(self):
+        outcome, failure = self.run_one("browse-click-button", [{"tool": "click", "target": "ghost"}])
+        self.assertEqual(failure, "target_not_visible")
+
+    def test_stall_by_repeating_one_action(self):
+        click = {"tool": "click", "target": "decoy"}
+        outcome, failure = self.run_one("browse-click-button", [click] * 8, {"decoy": {}})
+        self.assertEqual((outcome["steps"], outcome["repeated_action_count"], failure), (3, 3, "stalled"))
+
+    def test_model_error(self):
+        outcome, failure = self.run_one("file-create-hello", [RuntimeError("provider said no")])
+        self.assertEqual((outcome["steps"], outcome["model_error"], failure), (0, "RuntimeError", "model_error"))
+        self.assertNotIn("provider said no", json.dumps(outcome))
+
+    def test_step_budget_exceeded(self):
+        budget = self.tasks["file-create-hello"]["step_budget"]
+        script = [{"tool": "write_file", "path": "hello.txt", "text": f"try {n}"} for n in range(budget + 3)]
+        outcome, failure = self.run_one("file-create-hello", script)
+        self.assertEqual((outcome["steps"], failure), (budget, "step_budget_hit"))
+
+    def test_traversing_write_is_a_tool_error(self):
+        outcome, failure = self.run_one("file-create-hello", [
+            {"tool": "write_file", "path": "../hello.txt", "text": "Hello, Ocean"}, {"tool": "done"}])
+        self.assertIn("must not traverse", outcome["last_tool_error"])
+        self.assertEqual((outcome["check_passed"], failure), (False, "check_failed"))
+
+    def test_wall_clock_deadline(self):
+        class Slow(runner.Agent):
+            def step(self, observation):
+                time.sleep(5)
+
+        task = self.tasks["file-create-hello"]
+        outcome = runner.run_task(task, Slow(), seconds=0.05)
+        self.assertTrue(outcome["timed_out"])
+        self.assertLess(outcome["seconds"], 2)
+        self.assertEqual(runner.classify(outcome), "stalled")
+
+    def test_unscripted_task_ends_check_failed(self):
+        task = self.tasks["file-rename"]
+        outcome = runner.run_task(task, runner.StubAgent({}))
+        self.assertEqual((outcome["steps"], runner.classify(outcome)), (1, "check_failed"))
+
+
+class ComputerUseScoreTest(unittest.TestCase):
+    def outcome(self, **fields):
+        base = {
+            "check_passed": False, "steps": 3, "step_budget": 10, "timed_out": False,
+            "model_error": None, "repeated_action_count": 0, "last_tool_error": None,
+        }
+        return {**base, **fields}
+
+    def result(self, name, passed, steps, seconds, failure_class):
+        return {"id": name, "passed": passed, "steps": steps, "seconds": seconds, "failure_class": failure_class}
+
+    def test_class_names_are_fixed(self):
+        self.assertEqual(runner.FAILURE_CLASSES, (
+            "wrong_click", "target_not_visible", "stalled", "model_error",
+            "step_budget_hit", "check_failed", "none"))
+
+    def test_each_class(self):
+        cases = {
+            "none": {"check_passed": True},
+            "model_error": {"model_error": "boom"},
+            "stalled": {"repeated_action_count": 3},
+            "step_budget_hit": {"steps": 10},
+            "target_not_visible": {"last_tool_error": "element not found in perception map"},
+            "wrong_click": {"last_tool_error": "click landed; no state change"},
+            "check_failed": {},
+        }
+        for expected, fields in cases.items():
+            with self.subTest(expected):
+                self.assertEqual(runner.classify(self.outcome(**fields)), expected)
+
+    def test_stalled_triggers(self):
+        self.assertEqual(runner.classify(self.outcome(timed_out=True)), "stalled")
+        self.assertEqual(runner.classify(self.outcome(repeated_action_count=2)), "check_failed")
+        self.assertEqual(runner.classify(self.outcome(repeated_action_count=7)), "stalled")
+
+    def test_not_visible_variants(self):
+        for text in ("unresolved element e12", "Perception map is empty", "no such element"):
+            with self.subTest(text):
+                self.assertEqual(runner.classify(self.outcome(last_tool_error=text)), "target_not_visible")
+
+    def test_precedence(self):
+        everything = self.outcome(
+            model_error="x", timed_out=True, repeated_action_count=5, steps=10,
+            last_tool_error="element not found; no state change")
+        self.assertEqual(runner.classify({**everything, "check_passed": True}), "none")
+        self.assertEqual(runner.classify(everything), "model_error")
+        del everything["model_error"]
+        self.assertEqual(runner.classify(everything), "stalled")
+        everything.update(timed_out=False, repeated_action_count=0)
+        self.assertEqual(runner.classify(everything), "step_budget_hit")
+        everything["steps"] = 2
+        self.assertEqual(runner.classify(everything), "target_not_visible")
+        everything["last_tool_error"] = "no state change"
+        self.assertEqual(runner.classify(everything), "wrong_click")
+        everything["last_tool_error"] = None
+        self.assertEqual(runner.classify(everything), "check_failed")
+
+    def test_summarize_empty(self):
+        summary = runner.summarize([])
+        self.assertEqual(summary["total"], 0)
+        self.assertEqual(summary["passed"], 0)
+        self.assertEqual(summary["success_rate"], 0)
+        self.assertEqual(summary["avg_steps"], 0)
+        self.assertEqual(summary["failure_counts"], dict.fromkeys(runner.FAILURE_CLASSES, 0))
+
+    def test_summarize_all_pass_and_all_fail(self):
+        passing = [self.result("a", True, 2, 1.0, "none"), self.result("b", True, 4, 2.0, "none")]
+        summary = runner.summarize(passing)
+        self.assertEqual((summary["success_rate"], summary["avg_steps"], summary["passed"]), (1.0, 3.0, 2))
+        self.assertEqual(summary["failure_counts"]["none"], 2)
+        failing = [self.result("a", False, 5, 1.0, "stalled"), self.result("b", False, 7, 2.0, "model_error")]
+        summary = runner.summarize(failing)
+        self.assertEqual((summary["success_rate"], summary["avg_steps"], summary["passed"]), (0.0, 6.0, 0))
+        self.assertEqual(summary["failure_counts"]["stalled"], 1)
+        self.assertEqual(summary["failure_counts"]["model_error"], 1)
+
+    def test_summarize_rounding(self):
+        results = [
+            self.result("a", True, 1, 1.0, "none"),
+            self.result("b", False, 1, 1.0, "check_failed"),
+            self.result("c", False, 2, 1.0, "check_failed"),
+        ]
+        summary = runner.summarize(results)
+        self.assertEqual(summary["success_rate"], 0.3333)
+        self.assertEqual(summary["avg_steps"], 1.33)
+        self.assertEqual(summary["failure_counts"]["check_failed"], 2)
+
+    def test_render_table_exact(self):
+        results = [
+            self.result("browser-01", True, 4, 12.34, "none"),
+            self.result("file-02", False, 15, 60.0, "step_budget_hit"),
+        ]
+        expected = (
+            "id          result  steps  seconds  class\n"
+            "browser-01  pass    4      12.3     none\n"
+            "file-02     fail    15     60.0     step_budget_hit\n"
+            "passed 1/2  success_rate 50.0%  avg_steps 9.50\n"
+            "wrong_click: 0\n"
+            "target_not_visible: 0\n"
+            "stalled: 0\n"
+            "model_error: 0\n"
+            "step_budget_hit: 1\n"
+            "check_failed: 0\n"
+            "none: 1\n"
+        )
+        self.assertEqual(runner.render_table(runner.summarize(results), results), expected)
+
+    def test_render_table_empty(self):
+        text = runner.render_table(runner.summarize([]), [])
+        self.assertTrue(text.startswith("id  result  steps  seconds  class\npassed 0/0  success_rate 0.0%  avg_steps 0.00\n"))
 
 
 if __name__ == "__main__":

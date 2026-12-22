@@ -323,8 +323,8 @@ impl Model {
         max_tokens: u32,
     ) -> Self {
         Self {
-            id: "k3".into(),
-            name: "Kimi K3 (coding plan)".into(),
+            id: "k3.1-pro".into(),
+            name: "Kimi K3.1 Pro (coding plan)".into(),
             api: "anthropic-messages".into(),
             provider: "kimi-coding".into(),
             base_url: base_url.into(),
@@ -887,7 +887,7 @@ mod tests {
                 kimi_coding.max_tokens,
             ),
             (
-                "k3",
+                "k3.1-pro",
                 "kimi-coding",
                 "anthropic-messages",
                 "https://example.com/coding",
