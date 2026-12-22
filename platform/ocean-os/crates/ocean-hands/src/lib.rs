@@ -7,6 +7,7 @@
 //! must confirm, and it hides keys and tokens in text.
 
 pub mod gate;
+pub mod instant;
 pub mod lines;
 pub mod pycompat;
 pub mod redact;

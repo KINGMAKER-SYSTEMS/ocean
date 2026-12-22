@@ -5,7 +5,8 @@
 
 - `src/lines/` and `tests/lines_*.rs` from `clients/brain/lines`
 - `src/gate/` and `tests/gate_*.rs` from `clients/brain/gate`
-- `src/redact.rs`, rewritten in Rust from `src/freefall/redact.py`
+- `src/redact.rs` and `src/instant.rs`, rewritten in Rust from
+  `src/freefall/redact.py`, `instant.py` and `open_links.py`
 - `src/pycompat/` from `clients/brain/pycompat`
 
 Copyright (c) 2026 Freefall contributors

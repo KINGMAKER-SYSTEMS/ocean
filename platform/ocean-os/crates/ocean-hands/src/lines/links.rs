@@ -34,7 +34,7 @@ pub fn link_error(name: &str) -> Option<&'static str> {
 }
 
 /// `^[a-zA-Z][a-zA-Z0-9+.-]*:`: the index of the colon.
-fn scheme_end(name: &str) -> Option<usize> {
+pub(crate) fn scheme_end(name: &str) -> Option<usize> {
     let b = name.as_bytes();
     if !b.first()?.is_ascii_alphabetic() {
         return None;
