@@ -633,8 +633,21 @@ pub async fn run_agent_with_history(
     // (the transcript still shows tools being used). That call is refused, and
     // the model gets exactly one more tools-off round to write its summary.
     let mut extra_synthesis_rounds: u32 = 0;
+    // Repeated identical tool rounds: note at NOTE_AFTER, then the tools-off
+    // synthesis round for the rest of the turn (sticky) at SYNTHESIZE_AFTER.
+    let mut repeat_guard = crate::repeat_guard::RepeatGuard::default();
+    let mut forced_synthesis = false;
+    // Once the guard trips, the turn gets the same budget as at the real step
+    // limit: one synthesis round plus at most MAX_EXTRA_SYNTHESIS_ROUNDS more if
+    // the model answers it with another (refused) tool call.
+    let mut forced_round_limit = u32::MAX;
 
-    'outer: while turn < config.max_turns.saturating_add(extra_synthesis_rounds) {
+    'outer: while turn
+        < config
+            .max_turns
+            .saturating_add(extra_synthesis_rounds)
+            .min(forced_round_limit)
+    {
         // Honor a cancellation request before starting another round. The daemon
         // signals `StreamOptions::cancel` from POST /v1/requests/{id}/cancel; the
         // provider stream also observes it mid-flight, but checking here stops the
@@ -676,11 +689,15 @@ pub async fn run_agent_with_history(
         // return no user-visible reply. On the last round we hide tools and make
         // the instruction explicit so the provider must answer from the results
         // it already has.
-        let final_answer_round = turn >= config.max_turns
+        let final_answer_round = (turn >= config.max_turns || forced_synthesis)
             && matches!(
                 messages[..round_message_end].last(),
                 Some(Message::ToolResult(_))
             );
+        let loop_note =
+            !final_answer_round && repeat_guard.count() >= crate::repeat_guard::NOTE_AFTER;
+        // The synthesis round was reached by the repeat guard, not the step limit.
+        let loop_synthesis = final_answer_round && forced_synthesis && turn < config.max_turns;
         let can_discover = turn < config.max_turns.saturating_sub(1);
         let system_prompt = if final_answer_round {
             format!(
@@ -704,6 +721,11 @@ pub async fn run_agent_with_history(
             )
         } else {
             config.system_prompt.clone()
+        };
+        let system_prompt = if loop_note {
+            format!("{system_prompt}\n\n{}", crate::repeat_guard::LOOP_NOTE)
+        } else {
+            system_prompt
         };
         let mut round_tools = if final_answer_round {
             Vec::new()
@@ -1168,10 +1190,15 @@ pub async fn run_agent_with_history(
             );
         }
         if final_answer_round && ends_without_tools {
-            let note = if has_text {
-                format!("\n\n{TURN_LIMIT_NOTE}")
+            let limit_note = if loop_synthesis {
+                crate::repeat_guard::LOOP_STOP_NOTE
             } else {
-                TURN_LIMIT_NOTE.to_string()
+                TURN_LIMIT_NOTE
+            };
+            let note = if has_text {
+                format!("\n\n{limit_note}")
+            } else {
+                limit_note.to_string()
             };
             emit(
                 &events,
@@ -1424,6 +1451,8 @@ pub async fn run_agent_with_history(
 
         // Phase 2 — execute in original order, fanning out consecutive Shared
         // runs into one concurrent segment each.
+        // Time spent running tools; a slow round is waiting, not looping.
+        let tools_started = tokio::time::Instant::now();
         let mut any_terminate = false;
         let mut context_change = None;
         let mut i = 0usize;
@@ -1703,6 +1732,14 @@ pub async fn run_agent_with_history(
             context_history.record_rewind(rewind.clone());
         }
         round_message_end = messages.len();
+        let waited = tools_started.elapsed() >= crate::repeat_guard::WAITING_ROUND;
+        if !forced_synthesis
+            && repeat_guard.observe(&messages[..round_message_end], waited)
+                >= crate::repeat_guard::SYNTHESIZE_AFTER
+        {
+            forced_synthesis = true;
+            forced_round_limit = turn.saturating_add(1 + MAX_EXTRA_SYNTHESIS_ROUNDS);
+        }
         if drain_mutations(
             config,
             &events,
@@ -1764,7 +1801,15 @@ pub async fn run_agent_with_history(
     let stopped_at_turn_limit =
         stop_reason.is_none() && matches!(last_round_message, Some(Message::ToolResult(_)));
     if stop_reason.is_none() {
-        let reply = tool_limit_fallback_reply();
+        let reply = if forced_synthesis && turn < config.max_turns {
+            format!(
+                "{} {}",
+                crate::repeat_guard::LOOP_STOP_NOTE,
+                TURN_SAVED_NOTE
+            )
+        } else {
+            tool_limit_fallback_reply()
+        };
         emit(
             &events,
             AgentEvent::TextDelta {
@@ -2207,8 +2252,11 @@ const BUDGET_EXHAUSTED_TOOL_RESULT: &str = "not executed: the tool-call budget f
 /// Last-resort reply for a turn that used every round and still produced no
 /// summary. A plain sentence: tool output is never echoed into the chat, where
 /// it reads as the model's answer.
+const TURN_SAVED_NOTE: &str =
+    "The work so far is saved in this session; send \"continue\" to pick it up.";
+
 fn tool_limit_fallback_reply() -> String {
-    format!("{TURN_LIMIT_NOTE} The work so far is saved in this session; send \"continue\" to pick it up.")
+    format!("{TURN_LIMIT_NOTE} {TURN_SAVED_NOTE}")
 }
 
 fn assistant_text(message: &AssistantMessage) -> String {

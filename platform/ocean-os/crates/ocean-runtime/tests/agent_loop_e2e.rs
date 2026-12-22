@@ -3152,3 +3152,242 @@ async fn component_render_without_props_runs_through_the_loop() {
         .collect::<String>();
     assert!(!text.contains("missing required"), "{text}");
 }
+
+// ===========================================================================
+// Repeated identical tool rounds: an advisory system note after 3 in a row,
+// then the existing tools-off synthesis round after 6. Every call the model
+// made before that still ran normally; the guard never skips or rewrites one.
+// ===========================================================================
+#[tokio::test]
+async fn repeated_identical_tool_rounds_get_a_note_then_the_synthesis_round() {
+    let ran = Arc::new(AtomicUsize::new(0));
+    let same_call = || {
+        vec![done(
+            vec![tool_call(
+                "call-loop",
+                "echo",
+                serde_json::json!({ "msg": "again" }),
+            )],
+            StopReason::ToolUse,
+        )]
+    };
+    let mut turns: Vec<Turn> = (0..6).map(|_| same_call()).collect();
+    turns.push(vec![done(vec![Content::text("summary")], StopReason::Stop)]);
+    let provider = Arc::new(MockProvider::new(turns));
+    let cfg =
+        base_config(provider.clone()).with_tools(vec![Arc::new(EchoTool { ran: ran.clone() })]);
+
+    let run = ocean_runtime::run_agent(&cfg, user("loop"), None)
+        .await
+        .expect("the guarded loop completes");
+
+    assert_eq!(
+        ran.load(Ordering::SeqCst),
+        6,
+        "every requested call still ran"
+    );
+    assert_eq!(
+        provider.call_count(),
+        7,
+        "stopped after six repeats, not at max_turns"
+    );
+    assert!(!run.stopped_at_turn_limit);
+    let contexts = provider.contexts();
+    let prompt = |i: usize| contexts[i].system_prompt.clone().unwrap_or_default();
+    for i in 0..3 {
+        assert!(
+            !prompt(i).contains("repeated the same calls"),
+            "no note before 3 repeats (request {i})"
+        );
+    }
+    for (i, context) in contexts.iter().enumerate().take(6).skip(3) {
+        assert!(
+            prompt(i).contains("repeated the same calls"),
+            "note after 3 repeats (request {i})"
+        );
+        assert!(
+            !context.tools.is_empty(),
+            "tools stay available with the note (request {i})"
+        );
+    }
+    assert!(
+        contexts[6].tools.is_empty(),
+        "tools hidden on the synthesis round"
+    );
+    assert!(prompt(6).contains("tool-call budget is exhausted"));
+    assert_eq!(
+        last_assistant_text(&run.messages),
+        "summary\n\nI stopped because the same step kept repeating."
+    );
+}
+
+// A status-check tool that takes real time (a build or subagent poll).
+struct SlowPollTool {
+    ran: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl AgentTool for SlowPollTool {
+    fn name(&self) -> &str {
+        "poll"
+    }
+    fn description(&self) -> &str {
+        "waits, then reports status"
+    }
+    fn parameters(&self) -> Value {
+        serde_json::json!({ "type": "object", "properties": {} })
+    }
+    fn requires_permission(&self) -> bool {
+        false
+    }
+    async fn execute(&self, _id: &str, _args: Value) -> Result<AgentToolResult, String> {
+        self.ran.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+        Ok(AgentToolResult::text("still running"))
+    }
+}
+
+// Waiting is not looping: seven identical polls that each take real time keep
+// their tools and get no note, and the model finishes normally. Paused clock:
+// the 15 s waits advance virtual time only (no provider round is idle).
+#[tokio::test(start_paused = true)]
+async fn slow_identical_polls_are_waiting_not_a_loop() {
+    let ran = Arc::new(AtomicUsize::new(0));
+    let mut turns: Vec<Turn> = (0..7)
+        .map(|_| {
+            vec![done(
+                vec![tool_call("call-poll", "poll", serde_json::json!({}))],
+                StopReason::ToolUse,
+            )]
+        })
+        .collect();
+    turns.push(vec![done(
+        vec![Content::text("build finished")],
+        StopReason::Stop,
+    )]);
+    let provider = Arc::new(MockProvider::new(turns));
+    let cfg =
+        base_config(provider.clone()).with_tools(vec![Arc::new(SlowPollTool { ran: ran.clone() })]);
+
+    let run = ocean_runtime::run_agent(&cfg, user("wait for the build"), None)
+        .await
+        .expect("the polling turn completes");
+
+    assert_eq!(ran.load(Ordering::SeqCst), 7);
+    assert_eq!(provider.call_count(), 8);
+    for (i, context) in provider.contexts().iter().enumerate() {
+        let prompt = context.system_prompt.clone().unwrap_or_default();
+        assert!(
+            !prompt.contains("repeated the same calls"),
+            "no note on request {i}"
+        );
+        assert!(!context.tools.is_empty(), "tools kept on request {i}");
+    }
+    assert_eq!(last_assistant_text(&run.messages), "build finished");
+}
+
+// After the guard trips, a model that keeps calling tools gets the same budget
+// as at the step limit: the synthesis round plus one more, then the turn ends.
+// Calls on those rounds are refused, never run.
+#[tokio::test]
+async fn forced_synthesis_is_capped_when_the_model_keeps_calling_tools() {
+    let ran = Arc::new(AtomicUsize::new(0));
+    let call = || {
+        vec![done(
+            vec![tool_call(
+                "call-loop",
+                "echo",
+                serde_json::json!({ "msg": "again" }),
+            )],
+            StopReason::ToolUse,
+        )]
+    };
+    let turns: Vec<Turn> = (0..12).map(|_| call()).collect();
+    let provider = Arc::new(MockProvider::new(turns));
+    let cfg =
+        base_config(provider.clone()).with_tools(vec![Arc::new(EchoTool { ran: ran.clone() })]);
+
+    let run = ocean_runtime::run_agent(&cfg, user("loop"), None)
+        .await
+        .expect("the capped turn completes");
+
+    assert_eq!(
+        ran.load(Ordering::SeqCst),
+        6,
+        "only the six pre-guard calls ran"
+    );
+    assert_eq!(
+        provider.call_count(),
+        8,
+        "six rounds, the synthesis round, one more"
+    );
+    assert!(run.stopped_at_turn_limit);
+    assert_eq!(
+        last_assistant_text(&run.messages),
+        "I stopped because the same step kept repeating. The work so far is saved in \
+         this session; send \"continue\" to pick it up."
+    );
+}
+
+// A call that fails slowly the same way every time (a dead host, a hung
+// server) is not waiting on progress: the guard still notes it at 3 and
+// stops it at 6, as for fast repeats.
+struct SlowFailTool {
+    ran: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl AgentTool for SlowFailTool {
+    fn name(&self) -> &str {
+        "fetch"
+    }
+    fn description(&self) -> &str {
+        "fetches after a long timeout"
+    }
+    fn parameters(&self) -> Value {
+        serde_json::json!({ "type": "object", "properties": {} })
+    }
+    fn requires_permission(&self) -> bool {
+        false
+    }
+    async fn execute(&self, _id: &str, _args: Value) -> Result<AgentToolResult, String> {
+        self.ran.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+        Err("connection timed out".into())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_identical_failures_still_trip_the_guard() {
+    let ran = Arc::new(AtomicUsize::new(0));
+    let mut turns: Vec<Turn> = (0..6)
+        .map(|_| {
+            vec![done(
+                vec![tool_call("call-fetch", "fetch", serde_json::json!({}))],
+                StopReason::ToolUse,
+            )]
+        })
+        .collect();
+    turns.push(vec![done(
+        vec![Content::text("host is down")],
+        StopReason::Stop,
+    )]);
+    let provider = Arc::new(MockProvider::new(turns));
+    let cfg =
+        base_config(provider.clone()).with_tools(vec![Arc::new(SlowFailTool { ran: ran.clone() })]);
+
+    let run = ocean_runtime::run_agent(&cfg, user("fetch it"), None)
+        .await
+        .expect("the guarded turn completes");
+
+    assert_eq!(ran.load(Ordering::SeqCst), 6);
+    let contexts = provider.contexts();
+    assert_eq!(contexts.len(), 7, "stopped after six repeats");
+    assert!(contexts[3]
+        .system_prompt
+        .clone()
+        .unwrap_or_default()
+        .contains("repeated the same calls"));
+    assert!(contexts[6].tools.is_empty(), "summary round has no tools");
+    assert!(last_assistant_text(&run.messages).starts_with("host is down"));
+}

@@ -15,6 +15,7 @@ pub mod capability;
 pub mod context_checkpoint;
 pub mod error;
 pub mod fake_tool_provider;
+mod repeat_guard;
 mod tool_hints;
 pub mod tools;
 pub mod types;
