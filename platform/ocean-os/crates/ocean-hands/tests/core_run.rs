@@ -292,14 +292,49 @@ fn the_user_moves_first_and_escape_twice_stops_for_good() {
 }
 
 #[test]
+fn escape_twice_while_a_person_is_asked_beats_the_yes() {
+    let (mut hands, fakes) = hands(Mode::Drive, full_screen());
+    let input: Shared<Vec<UserEvent>> = Shared::default();
+    let (typed, next) = (input.clone(), input.clone());
+    hands.set_user_monitor(Box::new(move || std::mem::take(&mut *next.get())));
+    hands.on_confirm(Box::new(move |_, _| {
+        // Clicking "yes" is the user's input too, and does not take over.
+        typed.get().push(event(UserEventKind::MouseDown, 0, 1.0));
+        true
+    }));
+    assert!(act(&mut hands, "click 5 5")[0].result.is_ok());
+    let typed = input.clone();
+    hands.on_confirm(Box::new(move |_, _| {
+        for t in [2.0, 2.3] {
+            typed.get().push(event(UserEventKind::KeyDown { escape: true }, 0, t));
+        }
+        true
+    }));
+    let before = posted(&fakes);
+    assert_eq!(error(&act(&mut hands, "click 9 9")[0]), "stopped: Esc pressed twice");
+    assert_eq!(posted(&fakes), before);
+}
+
+#[test]
+fn a_session_bound_to_an_app_opens_no_other() {
+    let (mut hands, _) = hands(Mode::DryRun, one_app());
+    let out = act(&mut hands, "open \"notes\"\nopen \"Mail\"");
+    assert_eq!(out[0].planned, ["open"]);
+    assert_eq!(error(&out[1]), "off_target_app");
+}
+
+#[test]
 fn nothing_stays_held_after_a_failed_post_or_at_the_end() {
     let (mut first, fakes) = hands(Mode::Drive, full_screen());
-    say_yes(&mut first);
-    act(&mut first, "hold shift");
+    let asked = say_yes(&mut first);
+    act(&mut first, "hold cmd");
     *fakes.fail_after.get() = Some(1);
     let out = act(&mut first, "drag 10 10 50 50");
     assert!(error(&out[0]).contains("blocked part way"));
     assert!(fakes.held.get().is_empty());
+    // The rules know it too: a "w" is a letter again, not Cmd+W.
+    act(&mut first, r#"type "w""#);
+    assert_eq!(asked.get().last().unwrap().1, UNSCORED);
 
     let (mut second, fakes) = hands(Mode::Drive, full_screen());
     say_yes(&mut second);
