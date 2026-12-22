@@ -72,39 +72,44 @@ fn build_within(provider: &str, context: &Context, limit: usize) -> Result<Strin
 
     let groups = groups(messages);
     let needed: HashSet<usize> = groups[newest..].iter().copied().collect();
-    let mut kept = vec![true; messages.len()];
-    let mut removed = 0;
-    let mut note_at = None;
-    let mut note_size = 0;
+    // Drops the oldest messages until the rest fits together with the note about
+    // them, which states `goal` once the message with the goal is dropped.
+    let drop_oldest = |goal: Option<(usize, &str)>| {
+        let mut bytes = bytes;
+        let mut kept = vec![true; messages.len()];
+        let mut removed = 0;
+        let mut note: Option<(usize, Value)> = None;
+        let mut note_size = 0;
+        for group in 0..newest {
+            if bytes + note_size <= limit {
+                break;
+            }
+            if groups[group] != group || needed.contains(&group) {
+                continue;
+            }
+            for index in (group..newest).filter(|index| groups[*index] == group) {
+                kept[index] = false;
+                bytes -= sizes[index];
+                removed += 1;
+            }
+            let removed_goal = goal
+                .filter(|(index, _)| !kept[*index])
+                .map(|(_, block)| block);
+            let text = removed_note(removed, removed_goal);
+            note_size = size_with_comma(&text);
+            note = Some((note.map_or(group, |(at, _)| at), text));
+        }
+        (kept, removed, note, bytes + note_size)
+    };
     // Each turn's own message states the goal. Only a message sent into a running
     // turn can leave the current statement in the part that is removed, and then
     // the note states it.
     let goal = session_goal::newest(messages).filter(|(_, block)| session_goal::is_active(block));
-    let mut noted_goal = None;
-    for group in 0..newest {
-        if bytes + note_size <= limit {
-            break;
-        }
-        if groups[group] != group || needed.contains(&group) {
-            continue;
-        }
-        for index in (group..newest).filter(|index| groups[*index] == group) {
-            kept[index] = false;
-            bytes -= sizes[index];
-            removed += 1;
-        }
-        note_at.get_or_insert(group);
-        noted_goal = goal
-            .filter(|(index, _)| !kept[*index])
-            .map(|(_, block)| block);
-        note_size = size_with_comma(&removed_note(removed, noted_goal));
+    let (mut kept, mut removed, mut note, mut bytes) = drop_oldest(goal);
+    if goal.is_some() && bytes > limit {
+        // The goal does not fit, so no message is dropped to make room for it.
+        (kept, removed, note, bytes) = drop_oldest(None);
     }
-    if noted_goal.is_some() && bytes + note_size > limit {
-        // The newest request comes before the goal.
-        noted_goal = None;
-        note_size = size_with_comma(&removed_note(removed, None));
-    }
-    bytes += note_size;
 
     let fits = bytes <= limit;
     if !fits && provider == "antigravity" {
@@ -132,8 +137,8 @@ fn build_within(provider: &str, context: &Context, limit: usize) -> Result<Strin
     }
     let mut sent = Vec::with_capacity(messages.len() - removed + 1);
     for (index, message) in conversation.into_iter().enumerate() {
-        if note_at == Some(index) {
-            sent.push(removed_note(removed, noted_goal));
+        if let Some((_, note)) = note.take_if(|(at, _)| *at == index) {
+            sent.push(note);
         }
         if kept[index] {
             sent.push(message);
@@ -770,6 +775,36 @@ mod tests {
                     "Ocean removed 1 older message to fit this provider's prompt limit",
                     steer.as_str()
                 ],
+                "{provider}"
+            );
+        }
+    }
+
+    /// A goal that does not fit even alone is left out, and no message that does
+    /// fit is dropped to make room for it.
+    #[test]
+    fn a_goal_that_does_not_fit_costs_no_recent_message() {
+        let goal = with_goal(&active_goal(&"g".repeat(3_900)), "start");
+        let replies: Vec<String> = (0..5).map(|i| format!("{i:<500}")).collect();
+        let steer = "also run the tests";
+        for (provider, limit) in [
+            ("antigravity", ANTIGRAVITY_LIMIT),
+            ("grok", GROK_LIMIT),
+            ("cursor", CURSOR_LIMIT),
+        ] {
+            let mut messages = vec![goal.clone()];
+            messages.extend(replies.iter().map(|reply| assistant(reply)));
+            messages.push(Message::user_text(steer));
+            let context = context(&"s".repeat(limit - 4_000), messages);
+            let prompt = build(provider, &context).unwrap();
+            assert!(prompt.len() <= limit, "{provider}: {}", prompt.len());
+            let mut expected =
+                vec!["Ocean removed 1 older message to fit this provider's prompt limit"];
+            expected.extend(replies.iter().map(String::as_str));
+            expected.push(steer);
+            assert_eq!(
+                conversation(&prompt).iter().map(text).collect::<Vec<_>>(),
+                expected,
                 "{provider}"
             );
         }

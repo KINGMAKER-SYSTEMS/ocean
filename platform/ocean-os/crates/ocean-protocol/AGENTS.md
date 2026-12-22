@@ -24,7 +24,8 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   measures old messages. `providers/native_prompt.rs` (Antigravity, Grok and
   Cursor) uses it when only a removed message states the current goal, which
   takes a message sent into a running turn: its note about the removed messages
-  then ends with that block, unless the newest request needs the room. Verify
+  then ends with that block. A block that does not fit beside the newest request
+  is left out, and no message is dropped to make room for it. Verify
   `cargo test --locked -p ocean-protocol --lib goal`.
 
 - `readiness.rs` classifies only observed real-turn failures and completed
