@@ -12,7 +12,7 @@ use crate::components::{PermissionPrompts, PinnedRail};
 use crate::daemon::{Daemon, ProjectInfo, TokenStats, TurnImage};
 use crate::host::DaemonStatus;
 use crate::island_dynamic::{DynamicIsland, IslandMode};
-use crate::model::{Block, Role, Turn};
+use crate::model::{Role, Turn};
 use crate::palette::{
     Command, CommandRegistry, CommandScope, PaletteView, SlashInput, SlashLine, SlashName,
 };

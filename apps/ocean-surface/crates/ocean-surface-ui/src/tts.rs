@@ -462,6 +462,15 @@ fn play_mp3(
             line_finished(reply, muted);
         });
         audio.set_onended(Some(on_ended.unchecked_ref()));
+        // Audio that breaks off halfway counts as said. Audio that never starts
+        // is handled below, by the rejected `play()`.
+        let broken = audio.clone();
+        let on_error = Closure::once_into_js(move || {
+            if broken.current_time() > 0.0 {
+                line_finished(reply, muted);
+            }
+        });
+        audio.set_onerror(Some(on_error.unchecked_ref()));
 
         // play() returns a promise that rejects if autoplay is blocked. With a
         // primed element this should succeed even on mobile. If it still fails,
