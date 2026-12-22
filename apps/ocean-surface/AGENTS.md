@@ -4,9 +4,8 @@ Ocean Surface is the product-surface repo. The canonical UI is one Leptos/WASM
 app (`crates/ocean-surface-ui`) built once via Trunk and shipped to two hosts:
 the browser PWA (served by `crates/ocean-surface-proxy`) and the Tauri native
 shell (`crates/ocean-tauri`, macOS first). A Chrome extension wraps the same
-bundle. The GPUI desktop app (`crates/ocean-gui`) is ABANDONED (2026-07-21) —
-DO NOT work on it: no fixes, no features, no scouting for bugs, no tickets. It
-is dead source, frozen for reference only; touching it is wasted effort.
+bundle. The GPUI desktop app and the JavaScript voice client were deleted on
+2026-12-22; Tauri is the only native app.
 
 The monorepo component `../../platform/ocean-os` owns runtime authority: daemon, agent loop,
 tools, providers, permissions, projects, workspaces, sessions, and events.
@@ -163,8 +162,8 @@ Native surface direction:
   same Trunk-built Leptos WASM bundle the browser PWA ships.
   Windows release builds use the GUI subsystem so app launch opens no console;
   the native probe checks that setting in the built PE executable.
-- Rust commands in the Tauri backend replace the GPUI crate's `rfd` (folder
-  dialogs) and `notify` (path watcher) native bits.
+- Rust commands in the Tauri backend own the native folder dialogs and path
+  watcher.
 - Native LiveKit Rust client is a later phase behind a feature flag, not part
   of this batch.
 - Ocean daemon stays the session/runtime authority.
@@ -1533,9 +1532,6 @@ ships today and are updated slice by slice.
 | `crates/ocean-surface-proxy/` | axum proxy for web bundle, STT/TTS relay to the daemon, config, daemon reverse proxy |
 | `extension/` | Chrome extension wrapper around the Leptos surface |
 | `vscode-extension/` | Cursor/VS Code ACP client surface with sidebar, bottom-panel, editor-tab, and status-bar launch modes |
-| `legacy-voice/` | reference voice code only; do not build new architecture here |
-| `crates/ocean-gui/` | ABANDONED GPUI desktop app (2026-07-21) — dead, do NOT work on it |
-| `crates/ocean-gui/canvas-web/` | ABANDONED (part of the dead GPUI app) — do NOT work on it |
 
 The proxy holds no provider credentials. `/api/stt` and `/api/tts` forward to
 the daemon's `/v1/voice/stt` and `/v1/voice/tts`, where `ocean-os` resolves the
@@ -1712,8 +1708,6 @@ cargo check -p ocean-surface-ui --target wasm32-unknown-unknown
 cargo check -p ocean-surface-proxy
 cd crates/ocean-tauri && cargo check   # native shell (standalone, not a workspace member)
 ```
-
-The GPUI crate is ABANDONED — do not work on it, do not scout it for fixes.
 
 For local web/proxy work:
 

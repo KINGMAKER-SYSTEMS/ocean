@@ -28,8 +28,6 @@ and [`run-tauri.sh`](../run-tauri.sh).
   daemon and curl; uses the Ocean CLI when available (`OCEAN_CLI_PATH`), otherwise
   falls back to HTTP. `OCEAN_DAEMON_URL` overrides the daemon URL. This starts a
   real agent turn, not an offline test.
-- [`bundle-ocean-gui-macos-app.sh`](bundle-ocean-gui-macos-app.sh) — retained
-  historical GPUI bundler. GPUI is abandoned; do not use it for current builds.
 
 ## Verification
 

@@ -200,7 +200,7 @@ mod tests {
         let extra: Vec<String> = vec![];
         for o in [
             "http://localhost:8080",  // trunk serve (PWA)
-            "http://localhost:5173",  // vite (canvas-web)
+            "http://localhost:5173",  // vite dev server
             "http://127.0.0.1:8790",  // surface proxy
             "http://127.0.0.1:4780",  // daemon itself
             "https://localhost:3000", // https loopback

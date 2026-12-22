@@ -1,16 +1,17 @@
 > **Status (2026-07-07): historical reference.** The canvas + LiveKit collaboration
 > design described below is being implemented on the Leptos web surface
 > (`crates/ocean-surface-ui/src/canvas.rs`, `src/livekit.rs`, `src/call.rs`) and
-> the Tauri native shell (`crates/ocean-tauri/`), NOT the GPUI crate. The GPUI
-> crate (`crates/ocean-gui/`) is soft-deprecated; this spec is retained as the
+> the Tauri native shell (`crates/ocean-tauri/`). The GPUI desktop app it was
+> written for was deleted on 2026-12-22; this spec is retained as the
 > design-intent anchor for the canvas ledger + LiveKit data-channel co-editing
-> model that the Leptos+Tauri surfaces inherit.
+> model that the Leptos+Tauri surfaces inherit. Where it says "the GPUI app",
+> read it as history, not as code in this repository.
 
 # Ocean GPUI Canvas + LiveKit Spec
 
-Status: active GPUI product direction.
+Status when written: active GPUI product direction.
 
-This is the collaboration-surface spec for `crates/ocean-gui`. It is not the
+This is the collaboration-surface spec for the GPUI desktop app. It is not the
 old TUI room system, not a Papyrus note app, and not a wrapper around the web
 chat. It is the native desktop space where humans and agents share a live
 canvas, voice/video presence, and one Ocean session context.
@@ -40,9 +41,8 @@ Use the native `CanvasLedger` for the multiplayer canvas.
 - Agents render through structured canvas commands that become ledger patches.
 - Convergence is owned by the OCEAN-270 merge state (`LamportClock`,
   `ComponentVersion`, `CanvasMergeState`), not by LiveKit or tldraw.
-- Eligible `SurfacePatchEnvelope`s are encoded by
-  `crates/ocean-gui/src/shell/canvas_sync.rs` and broadcast as reliable LiveKit
-  data packets on topic `ocean.canvas.v1`.
+- Eligible `SurfacePatchEnvelope`s are encoded by the app's `canvas_sync.rs`
+  and broadcast as reliable LiveKit data packets on topic `ocean.canvas.v1`.
 - Late joiners request a targeted chunked snapshot, reassemble it, and merge the
   bulk state through `CanvasLedger::merge_snapshot`.
 - tldraw remains the optional demoted sketch/import adapter from OCEAN-168, not
