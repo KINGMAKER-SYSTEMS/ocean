@@ -236,6 +236,7 @@ async fn a_look_is_the_list_of_controls_with_keys_hidden() {
     assert!(text(&seen).contains("\n#3 button ") && text(&seen).contains("@140,170"));
     assert!(!text(&seen).contains("abcdefghijklmnop"), "{}", text(&seen));
     assert_eq!(seen.content.len(), 1, "no picture is sent unless it is asked for");
+    assert_eq!(*fakes.grabs.get(), 0, "and none is taken");
 
     let picture = |r: &AgentToolResult| matches!(r.content.get(1), Some(Content::Image { data, mime_type }) if data == "/9j/2Q==" && mime_type == "image/jpeg");
     let seen = call(&tools, "hands_observe", json!({"picture": true})).await.unwrap();

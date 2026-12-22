@@ -9,6 +9,7 @@ use crate::core::types::{AxElement, DisplayInfo, Mode};
 /// One encoded frame.
 #[derive(Debug, Clone)]
 pub struct Frame {
+    /// Empty when nobody asked for the picture (`Hands::glance`).
     pub jpeg: Vec<u8>,
     pub width: u32,
     pub height: u32,
@@ -28,6 +29,10 @@ pub trait Capture: Send {
     fn display_bounds(&self, display: u32) -> Option<[f64; 4]>;
     /// Top-level windows with their owning process (for Private mode).
     fn windows(&self) -> Vec<WindowInfo>;
+    /// The size `grab` would give, when it is known without taking the picture.
+    fn frame_size(&self, _display: u32, _plan: &CapturePlan) -> Option<[u32; 2]> {
+        None
+    }
     /// Capture what `plan` allows: its region, masked to `plan.keep` when set.
     /// Windows: Windows.Graphics.Capture (per window in Private mode).
     /// Linux: X11 per-window capture, or the ScreenCast portal on Wayland.

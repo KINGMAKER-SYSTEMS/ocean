@@ -43,7 +43,8 @@ fake screen, a real X11 one (feature `linux`) or a real macOS one (feature `maco
   stopping never does. A dropped call interrupts the batch, a call ends with nothing
   held, and a batch with a line that did not run is returned as an error.
 - A look sends the list of controls; a picture goes only to a model that asked for one, or
-  when there is no list. A batch that ran in full ends with a new look. That look must never undo
+  when there is no list. On macOS it is not even taken otherwise (`Hands::glance`): it is
+  nine tenths of the time a look needs. A batch that ran in full ends with a new look. That look must never undo
   a stop, and when it fails the answer still says the lines ran, or an agent does them twice.
 - `src/instant.rs` only writes a command line. The caller must send it through the
   safety rules like any other line.
@@ -70,6 +71,7 @@ fake screen, a real X11 one (feature `linux`) or a real macOS one (feature `maco
   with two AppKit windows. It takes over the mouse and keyboard, so it refuses to run
   outside CI unless `OCEAN_HANDS_E2E_THIS_MAC=1` is set on a Mac nobody is using. CI does
   not run it. Add `--features macos` to the test and clippy lines above too.
+  `scripts/macos-e2e.sh --ignored` prints how long each part of a step takes there.
 - `cargo bench --locked -p ocean-hands --bench steps` times each part of a step on a
   pretend app; add `-- --model URL=NAME` to time a model. Measured tables are in
   `benches/results/`. `--no-instant` sends plain commands to the model
