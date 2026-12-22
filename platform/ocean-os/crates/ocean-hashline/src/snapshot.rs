@@ -424,4 +424,41 @@ mod tests {
         assert_eq!(canonical_key(raw), PathBuf::from(raw));
         let _ = fs::remove_dir_all(&dir);
     }
+
+    fn lru_order(names: &[&str]) -> std::collections::VecDeque<PathBuf> {
+        names.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn touch_recency_retouch_moves_path_to_front_without_duplicates() {
+        let mut store = SnapshotStore::new(2, 4);
+        store.touch_recency(Path::new("lru-a.rs"));
+        store.touch_recency(Path::new("lru-b.rs"));
+        store.touch_recency(Path::new("lru-a.rs"));
+        assert_eq!(store.recency, lru_order(&["lru-a.rs", "lru-b.rs"]));
+    }
+
+    #[test]
+    fn touch_recency_past_max_paths_evicts_oldest_path_versions() {
+        let mut store = SnapshotStore::new(2, 4);
+        store.record("lru-a.rs", "a", []);
+        store.record("lru-b.rs", "b", []);
+        store.touch_recency(Path::new("lru-a.rs"));
+        assert_eq!(store.recency, lru_order(&["lru-a.rs", "lru-b.rs"]));
+
+        store.touch_recency(Path::new("lru-c.rs"));
+        assert_eq!(store.recency, lru_order(&["lru-c.rs", "lru-a.rs"]));
+        assert!(store.versions.contains_key(Path::new("lru-a.rs")));
+        assert!(!store.versions.contains_key(Path::new("lru-b.rs")));
+    }
+
+    #[test]
+    fn touch_recency_zero_max_paths_clamps_to_one_surviving_path() {
+        let mut store = SnapshotStore::new(0, 4);
+        store.record("lru-a.rs", "a", []);
+        store.record("lru-b.rs", "b", []);
+        assert_eq!(store.recency, lru_order(&["lru-b.rs"]));
+        assert_eq!(store.versions.len(), 1);
+        assert!(store.versions.contains_key(Path::new("lru-b.rs")));
+    }
 }

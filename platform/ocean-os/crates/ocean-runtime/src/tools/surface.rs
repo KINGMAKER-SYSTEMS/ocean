@@ -170,6 +170,74 @@ mod tests {
     use super::*;
     use crate::types::ToolSideEffect;
 
+    /// Build a `SurfacePatch` from its wire JSON (the same shape the tool accepts).
+    fn patch_from(value: Value) -> SurfacePatch {
+        serde_json::from_value(value).expect("valid SurfacePatch JSON")
+    }
+
+    /// Per-component patches (upsert/move/resize/delete) contribute their component id.
+    #[test]
+    fn component_id_of_returns_component_id_for_per_component_patches() {
+        let upsert = patch_from(json!({
+            "op": "upsert_component",
+            "component": { "id": "brief-1", "kind": "brief_card" }
+        }));
+        let moved = patch_from(json!({
+            "op": "move_component",
+            "component_id": "card-2",
+            "x": 10.0,
+            "y": 20.0
+        }));
+        let resized = patch_from(json!({
+            "op": "resize_component",
+            "component_id": "card-3",
+            "width": 320.0,
+            "height": 220.0
+        }));
+        let deleted = patch_from(json!({
+            "op": "delete_component",
+            "component_id": "card-4"
+        }));
+
+        assert_eq!(component_id_of(&upsert), Some("brief-1".to_string()));
+        assert_eq!(component_id_of(&moved), Some("card-2".to_string()));
+        assert_eq!(component_id_of(&resized), Some("card-3".to_string()));
+        assert_eq!(component_id_of(&deleted), Some("card-4".to_string()));
+    }
+
+    /// A group contributes its frame id, not its children.
+    #[test]
+    fn component_id_of_returns_frame_id_for_group() {
+        let group = patch_from(json!({
+            "op": "group",
+            "frame_id": "frame-1",
+            "children": ["card-1", "card-2"]
+        }));
+
+        assert_eq!(component_id_of(&group), Some("frame-1".to_string()));
+    }
+
+    /// Non-component ops (viewport, select, focus) contribute no component id.
+    #[test]
+    fn component_id_of_returns_none_for_non_component_patches() {
+        let viewport = patch_from(json!({
+            "op": "set_viewport",
+            "viewport": { "x": 0.0, "y": 0.0, "zoom": 1.0 }
+        }));
+        let select = patch_from(json!({
+            "op": "select",
+            "ids": ["card-1"]
+        }));
+        let focus = patch_from(json!({
+            "op": "focus",
+            "target": "canvas"
+        }));
+
+        assert_eq!(component_id_of(&viewport), None);
+        assert_eq!(component_id_of(&select), None);
+        assert_eq!(component_id_of(&focus), None);
+    }
+
     /// A valid multi-patch payload is accepted, the §7 result references every
     /// touched component id, and the side effect carries the parsed patches.
     #[tokio::test]

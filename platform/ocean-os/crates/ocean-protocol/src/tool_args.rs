@@ -304,4 +304,66 @@ mod tests {
         assert!(!is_marked(&json!({"error": "truncated"})));
         assert!(!is_marked(&json!("x")));
     }
+
+    #[test]
+    fn strip_trailing_commas_returns_none_when_nothing_changes() {
+        for raw in [
+            "",
+            "{}",
+            "[]",
+            r#"{"a":1,"b":[1,2]}"#,
+            r#"{"s":"a,}"}"#,
+            "{,}",
+            "[,,]",
+        ] {
+            assert_eq!(strip_trailing_commas(raw), None, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn strip_trailing_commas_drops_commas_before_closers() {
+        let strip = |raw: &str| strip_trailing_commas(raw);
+        assert_eq!(strip(r#"{"a":1,}"#).as_deref(), Some(r#"{"a":1}"#));
+        assert_eq!(strip("[1,]").as_deref(), Some("[1]"));
+        assert_eq!(strip("[1 , \n\t ]").as_deref(), Some("[1  \n\t ]"));
+        assert_eq!(strip(r#"{"a":[1,],}"#).as_deref(), Some(r#"{"a":[1]}"#));
+    }
+
+    #[test]
+    fn strip_trailing_commas_keeps_commas_inside_strings() {
+        assert_eq!(strip_trailing_commas(r#"{"s":"a,}","t":"b,]"}"#), None);
+        // Escaped quote does not end the string, so the later `,}` stays text.
+        assert_eq!(
+            strip_trailing_commas(r#"{"s":"q\",}","a":1,}"#).as_deref(),
+            Some(r#"{"s":"q\",}","a":1}"#)
+        );
+    }
+
+    #[test]
+    fn strip_trailing_commas_leaves_leading_and_repeated_commas() {
+        assert_eq!(strip_trailing_commas("{,}"), None);
+        assert_eq!(strip_trailing_commas("[,,]"), None);
+        // A comma after another comma is not a trailing comma either.
+        assert_eq!(strip_trailing_commas("[1,,]"), None);
+    }
+
+    #[test]
+    fn category_separates_truncated_from_syntax() {
+        let eof = serde_json::from_str::<Value>(r#"{"a":"#).unwrap_err();
+        assert_eq!(category(&eof), "truncated");
+        let syntax = serde_json::from_str::<Value>("{a: 1}").unwrap_err();
+        assert_eq!(category(&syntax), "syntax");
+    }
+
+    #[test]
+    fn object_or_marker_passes_objects_and_marks_other_values() {
+        let object = json!({"a": 1});
+        assert_eq!(object_or_marker(object.clone(), "{\"a\":1}"), object);
+
+        let marked = object_or_marker(json!([1, 2]), "[1, 2]");
+        let detail = &marked[INVALID_TOOL_ARGUMENTS_KEY];
+        assert_eq!(detail["error"], "not_an_object");
+        assert_eq!(detail["received_chars"], 6);
+        assert!(detail.get("line").is_none());
+    }
 }

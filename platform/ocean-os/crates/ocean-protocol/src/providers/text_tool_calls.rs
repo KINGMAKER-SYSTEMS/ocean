@@ -266,4 +266,117 @@ mod tests {
         assert_eq!(cleaned, "<tool_call>oops</tool_call>");
         assert_eq!(calls, vec![call("ls", json!({}))]);
     }
+
+    #[test]
+    fn next_hermes_reads_one_block_with_its_offsets() {
+        assert_eq!(next_hermes("no tag at all"), None);
+
+        let block = "<tool_call>{\"name\":\"ls\",\"arguments\":{\"path\":\".\"}}</tool_call>";
+        let text = format!("Hi. {block} bye");
+        assert_eq!(
+            next_hermes(&text),
+            Some((
+                4,
+                4 + block.len(),
+                Some(vec![call("ls", json!({"path": "."}))])
+            ))
+        );
+
+        // Broken: the end is just past the opening tag.
+        let text = "Hi. <tool_call>{\"name\": \"read\", \"arguments\": {\"path\": \"a";
+        assert_eq!(next_hermes(text), Some((4, 4 + "<tool_call>".len(), None)));
+    }
+
+    #[test]
+    fn next_hermes_takes_quoted_closing_tags_and_a_bare_object() {
+        let text =
+            "<tool_call>{\"name\":\"write\",\"arguments\":{\"content\":\"a</tool_call>b\"}}</tool_call>";
+        assert_eq!(
+            next_hermes(text),
+            Some((
+                0,
+                text.len(),
+                Some(vec![call("write", json!({"content": "a</tool_call>b"}))])
+            ))
+        );
+
+        // No closing tag and nothing after the object: the call is accepted.
+        let text = "<tool_call>{\"name\":\"ls\"}";
+        assert_eq!(
+            next_hermes(text),
+            Some((0, text.len(), Some(vec![call("ls", json!({}))])))
+        );
+
+        // No closing tag and prose after the object: broken.
+        let text = "<tool_call>{\"name\":\"ls\"} and more";
+        assert_eq!(next_hermes(text), Some((0, "<tool_call>".len(), None)));
+    }
+
+    #[test]
+    fn next_llama_reads_one_block_with_its_offsets() {
+        assert_eq!(next_llama("no tag at all"), None);
+
+        let block = "<function=ls>{\"path\": \".\"}</function>";
+        let text = format!("Hi. {block} bye");
+        assert_eq!(
+            next_llama(&text),
+            Some((
+                4,
+                4 + block.len(),
+                Some(vec![call("ls", json!({"path": "."}))])
+            ))
+        );
+
+        // Broken: no closing tag, so the end is just past "<function=".
+        let text = "Hi. <function=read>{\"path\": \"a.txt\"}";
+        assert_eq!(next_llama(text), Some((4, 4 + "<function=".len(), None)));
+    }
+
+    #[test]
+    fn next_mistral_reads_one_block_with_its_offsets() {
+        assert_eq!(next_mistral("no tag at all"), None);
+
+        let body = r#"[{"name":"ls","arguments":{"path":"."}}]"#;
+        let text = format!("Hi [TOOL_CALLS]{body} bye");
+        let start = 3;
+        let end = start + "[TOOL_CALLS]".len() + body.len();
+        assert_eq!(
+            next_mistral(&text),
+            Some((start, end, Some(vec![call("ls", json!({"path": "."}))])))
+        );
+
+        // Broken: an entry without a name, so the end is just past the tag.
+        let text = "Hi [TOOL_CALLS] [{\"arguments\":{}}] bye";
+        assert_eq!(
+            next_mistral(text),
+            Some((3, 3 + "[TOOL_CALLS]".len(), None))
+        );
+    }
+
+    #[test]
+    fn named_call_normalises_the_name_and_arguments() {
+        assert_eq!(named_call(&json!({"name": "  ", "arguments": {}})), None);
+        assert_eq!(named_call(&json!({"name": ""})), None);
+        assert_eq!(named_call(&json!({"arguments": {}})), None);
+
+        assert_eq!(
+            named_call(&json!({"name": " ls "})),
+            Some(call("ls", json!({})))
+        );
+        assert_eq!(
+            named_call(&json!({"name": "ls", "arguments": null})),
+            Some(call("ls", json!({})))
+        );
+
+        assert_eq!(
+            named_call(&json!({"name": "read", "arguments": "{\"path\": \"a.txt\"}"})),
+            Some(call("read", json!({"path": "a.txt"})))
+        );
+
+        let object = json!({"path": "a.txt", "lines": 2});
+        assert_eq!(
+            named_call(&json!({"name": "read", "arguments": object.clone()})),
+            Some(call("read", object))
+        );
+    }
 }
