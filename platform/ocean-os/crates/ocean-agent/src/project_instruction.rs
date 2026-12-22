@@ -583,6 +583,87 @@ mod project_skill_tests {
         );
     }
 
+    fn grant_config(f: &Fixture, sources: &[&str]) -> PathBuf {
+        let config = f.root.parent().unwrap().join("config");
+        let sources = sources
+            .iter()
+            .map(|source| format!("{source:?}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        fs::write(
+            config.join("ocean.toml"),
+            format!(
+                "[[project_compatibility]]\nroot = {:?}\nsources = [{sources}]\n",
+                f.root.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        config
+    }
+
+    #[test]
+    fn project_skill_markdown_empty_without_config_or_grants() {
+        let f = Fixture::new();
+        f.write(".agents/skills/example/SKILL.md", "# Advisory");
+        let missing = f.root.parent().unwrap().join("no-config");
+        assert!(project_skill_markdown(&f.root, &missing).is_empty());
+        let config = grant_config(&f, &[]);
+        assert!(project_skill_markdown(&f.root, &config).is_empty());
+        let config = grant_config(&f, &["codex"]);
+        assert_eq!(project_skill_markdown(&f.root, &config).len(), 1);
+    }
+
+    #[test]
+    fn project_skill_markdown_returns_only_granted_sources() {
+        let f = Fixture::new();
+        let codex = f.write(".agents/skills/one/SKILL.md", "# Codex skill\n");
+        f.write(".claude/skills/two/SKILL.md", "# Claude skill");
+        f.write(".opencode/skills/three/SKILL.md", "# OpenCode skill");
+        let config = grant_config(&f, &["codex"]);
+        let skills = project_skill_markdown(&f.root, &config);
+        assert_eq!(
+            skills,
+            vec![(ProjectSource::Codex, codex, "# Codex skill\n".to_owned())]
+        );
+        let config = grant_config(&f, &["claude", "opencode"]);
+        let skills = project_skill_markdown(&f.root, &config);
+        let sources: Vec<_> = skills.iter().map(|skill| skill.0).collect();
+        assert_eq!(skills.len(), 2);
+        assert!(sources.contains(&ProjectSource::Claude));
+        assert!(sources.contains(&ProjectSource::Opencode));
+        assert!(!sources.contains(&ProjectSource::Codex));
+    }
+
+    #[test]
+    fn project_skill_markdown_skips_missing_skill_dirs() {
+        let f = Fixture::new();
+        let claude = f.write(".claude/skills/only/SKILL.md", "# Only");
+        let config = grant_config(&f, &["codex", "opencode", "claude"]);
+        let skills = project_skill_markdown(&f.root, &config);
+        assert_eq!(
+            skills,
+            vec![(ProjectSource::Claude, claude, "# Only".to_owned())]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_skill_markdown_refuses_symlinked_skill_root() {
+        let f = Fixture::new();
+        let external = f.root.parent().unwrap().join("elsewhere");
+        fs::create_dir_all(external.join("stolen")).unwrap();
+        fs::write(external.join("stolen/SKILL.md"), "secret").unwrap();
+        fs::create_dir_all(f.root.join(".agents")).unwrap();
+        std::os::unix::fs::symlink(&external, f.root.join(".agents/skills")).unwrap();
+        let claude = f.write(".claude/skills/real/SKILL.md", "# Real");
+        let config = grant_config(&f, &["codex", "claude"]);
+        let skills = project_skill_markdown(&f.root, &config);
+        assert_eq!(
+            skills,
+            vec![(ProjectSource::Claude, claude, "# Real".to_owned())]
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn project_skill_leaf_and_ancestor_links() {
