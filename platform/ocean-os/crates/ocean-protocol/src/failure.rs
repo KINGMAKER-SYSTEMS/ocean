@@ -1,0 +1,551 @@
+//! The one table that says what a provider failure means.
+//!
+//! The request retry, the round retry, the account pool, the readiness record
+//! and provider failover all read it through [`Error::failure`], so they cannot
+//! disagree about the same refusal.
+
+use std::time::Duration;
+
+use serde_json::Value;
+
+use crate::error::{reset_secs, Error};
+use crate::providers::native_cli::{ANTIGRAVITY_QUOTA_SPENT, ANTIGRAVITY_SIGN_IN, OUT_OF_CREDIT};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureClass {
+    /// Too many requests for now.
+    RateLimited,
+    /// The provider or the model is short of capacity, or broke.
+    Overloaded,
+    /// The plan's usage allowance is spent until it resets.
+    QuotaSpent,
+    /// The account has no money or no valid plan.
+    NoBalance,
+    LoginRejected,
+    /// The account cannot use this model.
+    ModelUnavailable,
+    /// The provider refused the content.
+    Declined,
+    BadRequest,
+    /// The reply was cut off.
+    Interrupted,
+    /// No connection to the provider, or a failed one.
+    Unreachable,
+    Cancelled,
+    Other,
+}
+
+impl FailureClass {
+    /// Fixed words for log lines, never the provider's own text.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RateLimited => "rate limited",
+            Self::Overloaded => "overloaded",
+            Self::QuotaSpent => "quota spent",
+            Self::NoBalance => "no balance",
+            Self::LoginRejected => "login rejected",
+            Self::ModelUnavailable => "model unavailable",
+            Self::Declined => "declined",
+            Self::BadRequest => "bad request",
+            Self::Interrupted => "interrupted",
+            Self::Unreachable => "unreachable",
+            Self::Cancelled => "cancelled",
+            Self::Other => "other",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Failure {
+    pub class: FailureClass,
+    /// Time until the limit resets, when the body stated it.
+    pub resets_in: Option<Duration>,
+    /// Waiting and sending again can work. True for RateLimited and Overloaded,
+    /// except Z.AI 1313, a fair-use restriction that waiting does not lift.
+    pub wait_helps: bool,
+}
+
+impl Error {
+    /// The error itself, or the last one behind an exhausted request retry.
+    pub fn root(&self) -> &Error {
+        match self {
+            Self::RetryExhausted { source, .. } => source.root(),
+            error => error,
+        }
+    }
+
+    /// What this failure means. An exhausted request retry reads as the refusal
+    /// it ended on.
+    pub fn failure(&self) -> Failure {
+        let class = match self.root() {
+            Self::ProviderError { status, body } => return classify(*status, body),
+            Self::StreamDropped(_) => FailureClass::Interrupted,
+            Self::Http(_) => FailureClass::Unreachable,
+            Self::Cancelled => FailureClass::Cancelled,
+            Self::Other(text) if text.starts_with(ANTIGRAVITY_QUOTA_SPENT) => {
+                FailureClass::QuotaSpent
+            }
+            Self::Other(text) if text == OUT_OF_CREDIT => FailureClass::NoBalance,
+            Self::Other(text) if text == ANTIGRAVITY_SIGN_IN => FailureClass::LoginRejected,
+            _ => FailureClass::Other,
+        };
+        Failure {
+            class,
+            resets_in: None,
+            wait_helps: false,
+        }
+    }
+}
+
+/// [`Error::failure`] for an HTTP error response.
+pub(crate) fn classify(status: u16, body: &str) -> Failure {
+    let json = serde_json::from_str::<Value>(body).ok();
+    let named = match &json {
+        Some(json) => named_class(status, json),
+        None => marked_class(status, body),
+    };
+    let class = named.unwrap_or_else(|| status_class(status, body));
+    let fair_use = json
+        .as_ref()
+        .and_then(|json| code(&json["error"]["code"]))
+        .is_some_and(|code| code == "1313");
+    Failure {
+        class,
+        resets_in: json.as_ref().and_then(reset_secs).map(Duration::from_secs),
+        wait_helps: matches!(class, FailureClass::RateLimited | FailureClass::Overloaded)
+            && !fair_use,
+    }
+}
+
+/// An error code sent as a string or as a number.
+fn code(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+/// The class a JSON body names. The first code wins, except that a final
+/// refusal wins over a rate limit or overload named before it: Anthropic sends
+/// a spent spend limit as type `rate_limit_error` with the real cause in
+/// `details.error_code`.
+fn named_class(status: u16, json: &Value) -> Option<FailureClass> {
+    let error = &json["error"];
+    let named: Vec<FailureClass> = [
+        code(&error["code"]),
+        code(&error["type"]),
+        code(&error["details"]["error_code"]),
+        code(&error["metadata"]["error_type"]),
+    ]
+    .iter()
+    .flatten()
+    .filter_map(|code| code_class(code))
+    .chain(
+        json["base_resp"]["status_code"]
+            .as_u64()
+            .and_then(minimax_class),
+    )
+    .chain((status == 429 && gemini_day_spent(error)).then_some(FailureClass::QuotaSpent))
+    .collect();
+    named
+        .iter()
+        .find(|class| !matches!(class, FailureClass::RateLimited | FailureClass::Overloaded))
+        .or(named.first())
+        .copied()
+}
+
+/// Documented error codes, matched exactly. The numbers are Z.AI's. Its
+/// 1000-1005 are left out: MiniMax uses 1000 and 1001 for other things, and the
+/// HTTP status covers them.
+fn code_class(code: &str) -> Option<FailureClass> {
+    Some(match code {
+        "1308"
+        | "1310"
+        | "1316"
+        | "1317"
+        | "1318"
+        | "1319"
+        | "1320"
+        | "1321"
+        | "usage_limit_reached"
+        | "insufficient_quota"
+        | "organization_spend_limit_exceeded"
+        | "project_spend_limit_exceeded"
+        | "api_key_spend_limit_exceeded"
+        | "organization_usage_limit_exceeded"
+        | "enforced_spend_limit_reached"
+        | "exceeded_current_quota_error" => FailureClass::QuotaSpent,
+        "1113"
+        | "1309"
+        | "1314"
+        | "credit_balance_exhausted"
+        | "insufficient_balance"
+        | "insufficient_balance_error" => FailureClass::NoBalance,
+        "1311" | "1315" | "usage_not_included" => FailureClass::ModelUnavailable,
+        "1302"
+        | "1313"
+        | "rate_limit_reached_error"
+        | "rate_limit_exceeded"
+        | "slow_down"
+        | "rate_limit_error" => FailureClass::RateLimited,
+        "1305"
+        | "engine_overloaded_error"
+        | "server_is_overloaded"
+        | "service_unavailable_error"
+        | "policy_capacity_unavailable"
+        | "overloaded_error" => FailureClass::Overloaded,
+        _ => return None,
+    })
+}
+
+/// MiniMax `base_resp.status_code`.
+fn minimax_class(code: u64) -> Option<FailureClass> {
+    Some(match code {
+        2056 => FailureClass::QuotaSpent,
+        1008 | 2053 | 2067 => FailureClass::NoBalance,
+        2061 | 2068 => FailureClass::ModelUnavailable,
+        1002 | 1041 | 2045..=2047 | 2062 => FailureClass::RateLimited,
+        2064 => FailureClass::Overloaded,
+        _ => return None,
+    })
+}
+
+/// Whether Google's structured detail names a spent daily quota. The ids of
+/// the calls Ocean makes start with `Generate`; any other id is not known.
+fn gemini_day_spent(error: &Value) -> bool {
+    error["details"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|detail| detail["@type"] == "type.googleapis.com/google.rpc.QuotaFailure")
+        .filter_map(|detail| detail["violations"].as_array())
+        .flatten()
+        .filter_map(|violation| violation["quotaId"].as_str())
+        .any(|id| id.starts_with("Generate") && id.contains("PerDay"))
+}
+
+/// Text markers for a 429 whose body is not JSON.
+fn marked_class(status: u16, body: &str) -> Option<FailureClass> {
+    if status != 429 {
+        return None;
+    }
+    let compact: String = body
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let marked = |markers: &[&str]| markers.iter().any(|marker| compact.contains(marker));
+    if marked(&[
+        "usage_limit_reached",
+        "insufficient_quota",
+        "\"code\":\"1310\"",
+        "\"code\":1310,",
+        "\"code\":1310}",
+    ]) {
+        Some(FailureClass::QuotaSpent)
+    } else if marked(&["insufficient_balance"]) {
+        Some(FailureClass::NoBalance)
+    } else {
+        None
+    }
+}
+
+/// The class of the HTTP status, for a body that names nothing in the table.
+fn status_class(status: u16, body: &str) -> FailureClass {
+    let mentions = |words: &[&str]| {
+        let body = body.to_ascii_lowercase();
+        words.iter().any(|word| body.contains(word))
+    };
+    match status {
+        401 => FailureClass::LoginRejected,
+        400 | 403
+            if mentions(&[
+                "token_revoked",
+                "invalid_token",
+                "invalidated oauth token",
+                "oauth token has been invalidated",
+            ]) =>
+        {
+            FailureClass::LoginRejected
+        }
+        402 => FailureClass::NoBalance,
+        403 if mentions(&["balance", "billing", "payment", "credit"]) => FailureClass::NoBalance,
+        429 => FailureClass::RateLimited,
+        400..=499 => FailureClass::BadRequest,
+        500..=599 => FailureClass::Overloaded,
+        _ => FailureClass::Other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use FailureClass::*;
+
+    fn refused(status: u16, body: impl ToString) -> Error {
+        Error::ProviderError {
+            status,
+            body: body.to_string(),
+        }
+    }
+
+    /// The class of `body`, the same once it states a reset, and whether
+    /// waiting helps.
+    fn assert_failure(status: u16, body: Value, class: FailureClass, wait_helps: bool) {
+        let mut expected = Failure {
+            class,
+            resets_in: None,
+            wait_helps,
+        };
+        assert_eq!(
+            refused(status, &body).failure(),
+            expected,
+            "{status} {body}"
+        );
+        let mut body = body;
+        body["error"]["resets_in_seconds"] = json!(90);
+        expected.resets_in = Some(Duration::from_secs(90));
+        assert_eq!(
+            refused(status, &body).failure(),
+            expected,
+            "{status} {body}"
+        );
+    }
+
+    #[test]
+    fn every_documented_code_has_its_class() {
+        let zai: [(&[u64], FailureClass); 5] = [
+            (
+                &[1308, 1310, 1316, 1317, 1318, 1319, 1320, 1321],
+                QuotaSpent,
+            ),
+            (&[1113, 1309, 1314], NoBalance),
+            (&[1311, 1315], ModelUnavailable),
+            (&[1302, 1313], RateLimited),
+            (&[1305], Overloaded),
+        ];
+        for (codes, class) in zai {
+            for code in codes {
+                // 1313 is a fair-use restriction, which waiting does not lift.
+                let wait_helps = matches!(class, RateLimited | Overloaded) && *code != 1313;
+                assert_failure(429, json!({"error": {"code": code}}), class, wait_helps);
+                let text = json!({"error": {"code": code.to_string()}});
+                assert_failure(429, text, class, wait_helps);
+            }
+        }
+
+        let words: [(&[&str], FailureClass); 5] = [
+            (
+                &[
+                    "usage_limit_reached",
+                    "insufficient_quota",
+                    "organization_spend_limit_exceeded",
+                    "project_spend_limit_exceeded",
+                    "api_key_spend_limit_exceeded",
+                    "organization_usage_limit_exceeded",
+                    "enforced_spend_limit_reached",
+                    "exceeded_current_quota_error",
+                ],
+                QuotaSpent,
+            ),
+            (
+                &[
+                    "credit_balance_exhausted",
+                    "insufficient_balance",
+                    "insufficient_balance_error",
+                ],
+                NoBalance,
+            ),
+            (&["usage_not_included"], ModelUnavailable),
+            (
+                &[
+                    "rate_limit_reached_error",
+                    "rate_limit_exceeded",
+                    "slow_down",
+                    "rate_limit_error",
+                ],
+                RateLimited,
+            ),
+            (
+                &[
+                    "engine_overloaded_error",
+                    "server_is_overloaded",
+                    "service_unavailable_error",
+                    "policy_capacity_unavailable",
+                    "overloaded_error",
+                ],
+                Overloaded,
+            ),
+        ];
+        for (codes, class) in words {
+            let wait_helps = matches!(class, RateLimited | Overloaded);
+            for code in codes {
+                for error in [
+                    json!({"code": code}),
+                    json!({"type": code}),
+                    json!({"details": {"error_code": code}}),
+                    json!({"metadata": {"error_type": code}}),
+                ] {
+                    // A named code decides, whatever the status.
+                    for status in [400, 429, 503] {
+                        assert_failure(status, json!({"error": error}), class, wait_helps);
+                    }
+                }
+            }
+        }
+
+        let minimax: [(&[u64], FailureClass); 5] = [
+            (&[2056], QuotaSpent),
+            (&[1008, 2053, 2067], NoBalance),
+            (&[2061, 2068], ModelUnavailable),
+            (&[1002, 1041, 2045, 2046, 2047, 2062], RateLimited),
+            (&[2064], Overloaded),
+        ];
+        for (codes, class) in minimax {
+            for code in codes {
+                let body = json!({"base_resp": {"status_code": code}});
+                assert_failure(429, body, class, matches!(class, RateLimited | Overloaded));
+            }
+        }
+    }
+
+    #[test]
+    fn a_final_refusal_wins_over_a_rate_limit_named_before_it() {
+        let body = json!({"type": "error", "error": {
+            "type": "rate_limit_error",
+            "details": {"error_code": "enforced_spend_limit_reached"},
+        }});
+        assert_failure(429, body, QuotaSpent, false);
+    }
+
+    /// Codes match whole and in their own field only. The numbers that mean
+    /// different things at Z.AI and MiniMax are read by the HTTP status.
+    #[test]
+    fn unknown_codes_fall_back_to_the_http_status() {
+        for body in [
+            json!({"error": {"code": 13100}}),
+            json!({"error": {"code": "not_insufficient_quota"}}),
+            json!({"error": {"message": "insufficient_quota"}}),
+            json!({"error": {"code": 1008}}),
+            json!({"error": {"code": 1001}}),
+            json!({"base_resp": {"status_code": 1310}}),
+            json!({"base_resp": {"status_code": 1000}}),
+        ] {
+            assert_failure(429, body.clone(), RateLimited, true);
+            assert_failure(400, body.clone(), BadRequest, false);
+            assert_failure(500, body, Overloaded, true);
+        }
+    }
+
+    #[test]
+    fn gemini_daily_quota_ids_are_a_spent_quota() {
+        let quota = |detail_type: &str, id: &str| {
+            json!({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "details": [
+                {"@type": detail_type, "violations": [{"quotaId": id}]}
+            ]}})
+        };
+        let typed = "type.googleapis.com/google.rpc.QuotaFailure";
+        let daily = "GenerateRequestsPerDayPerProjectPerModel-FreeTier";
+        for id in [
+            daily,
+            "GenerateRequestsPerDayPerProjectPerModel",
+            "GenerateContentInputTokensPerModelPerDay-FreeTier",
+        ] {
+            assert_failure(429, quota(typed, id), QuotaSpent, false);
+        }
+        let minute = "GenerateRequestsPerMinutePerProjectPerModel-FreeTier";
+        assert_failure(429, quota(typed, minute), RateLimited, true);
+        let retry_info = "type.googleapis.com/google.rpc.RetryInfo";
+        assert_failure(429, quota(retry_info, daily), RateLimited, true);
+        assert_failure(503, quota(typed, daily), Overloaded, true);
+        let bare = json!({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED"}});
+        assert_failure(429, bare, RateLimited, true);
+    }
+
+    #[test]
+    fn a_body_without_a_known_code_reads_by_status_and_text() {
+        for (status, body, class) in [
+            (429, "Usage_Limit_Reached", QuotaSpent),
+            (429, "insufficient_quota", QuotaSpent),
+            (429, r#"data: {"error":{"code": 1310}}"#, QuotaSpent),
+            (429, "insufficient_balance", NoBalance),
+            (429, "slow down", RateLimited),
+            (429, "", RateLimited),
+            (402, "", NoBalance),
+            (402, r#"{"error":{"type":"billing_error"}}"#, NoBalance),
+            (403, "check your Billing page", NoBalance),
+            (403, "payment required", NoBalance),
+            (403, "no credit left", NoBalance),
+            (403, r#"{"error":{"message":"balance too low"}}"#, NoBalance),
+            (401, "", LoginRejected),
+            (403, r#"{"error":{"code":"token_revoked"}}"#, LoginRejected),
+            (400, "invalid_token", LoginRejected),
+            (403, "Encountered invalidated OAuth token", LoginRejected),
+            (403, "OAuth token has been invalidated", LoginRejected),
+            (400, "bad request", BadRequest),
+            (403, "forbidden", BadRequest),
+            (404, "invalid_token", BadRequest),
+            (499, "", BadRequest),
+            (500, "insufficient_quota", Overloaded),
+            (529, "overloaded", Overloaded),
+            (302, "", Other),
+            (600, "", Other),
+        ] {
+            let expected = Failure {
+                class,
+                resets_in: None,
+                wait_helps: matches!(class, RateLimited | Overloaded),
+            };
+            assert_eq!(refused(status, body).failure(), expected, "{status} {body}");
+        }
+    }
+
+    #[test]
+    fn errors_without_a_response_have_a_class() {
+        for (error, class) in [
+            (Error::StreamDropped("cut".into()), Interrupted),
+            (Error::Cancelled, Cancelled),
+            (
+                Error::Other("antigravity quota exhausted; resets in 4h12m3s".into()),
+                QuotaSpent,
+            ),
+            (Error::Other(OUT_OF_CREDIT.into()), NoBalance),
+            (Error::Other(ANTIGRAVITY_SIGN_IN.into()), LoginRejected),
+            (Error::Other("boom".into()), Other),
+            (Error::MissingApiKey("p".into()), Other),
+            (Error::InvalidResponse("garbage".into()), Other),
+        ] {
+            let expected = Failure {
+                class,
+                resets_in: None,
+                wait_helps: false,
+            };
+            assert_eq!(error.failure(), expected, "{error}");
+        }
+    }
+
+    /// An exhausted request retry is read by the refusal it ended on.
+    #[test]
+    fn an_exhausted_retry_reads_as_its_last_error() {
+        let exhausted = |source| Error::RetryExhausted {
+            attempts: 3,
+            source: Box::new(source),
+        };
+        let error = exhausted(exhausted(refused(429, "slow down")));
+        assert_eq!(error.failure().class, RateLimited);
+        assert!(error.failure().wait_helps);
+        assert_eq!(exhausted(Error::Cancelled).failure().class, Cancelled);
+    }
+
+    #[tokio::test]
+    async fn a_failed_connection_is_unreachable() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let error = Error::from(reqwest::get(url).await.unwrap_err());
+        assert_eq!(error.failure().class, Unreachable);
+        assert!(!error.failure().wait_helps);
+    }
+}

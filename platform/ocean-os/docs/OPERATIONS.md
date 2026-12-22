@@ -101,13 +101,14 @@ keep their current timeouts and retries.
 ### Backup accounts for one provider
 
 Someone with two Codex (or Claude, GLM, Kimi, ...) plans can give Ocean both.
-When the main login is refused with HTTP 429 (a spent plan or a rate limit),
-the same request moves to the next login for that provider with the same model
-and context, at any round of a turn. The refused login rests until the reset
-the provider gave (30 minutes when it gave none, 60 seconds for a plain rate
-limit), and every later request tries the main login first again, so work
-returns to it on its own. Only when every login is refused does the turn fall
-through to cross-provider failover (`OCEAN_PROVIDER_FALLBACK`).
+When the main login is refused for a rate limit, a spent plan or an empty
+balance (HTTP 429 or 402), the same request moves to the next login for that
+provider with the same model and context, at any round of a turn. The refused
+login rests until the reset the provider gave (30 minutes when it gave none, 60
+seconds for a plain rate limit), and every later request tries the main login
+first again, so work returns to it on its own. Only when every login is refused
+does the turn fall through to cross-provider failover
+(`OCEAN_PROVIDER_FALLBACK`).
 
 Set `OCEAN_ACCOUNT_SPREAD=1` to rotate new turns across the provider's ready
 logins instead. The rotation is daemon-wide per provider, skips resting logins,

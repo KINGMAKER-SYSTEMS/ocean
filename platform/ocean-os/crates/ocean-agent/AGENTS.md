@@ -335,6 +335,10 @@ transcripts by session id.
   local account pool applies only to direct routes. Verify with
   `cargo test -p ocean-agent hub_route`.
 - Pre-stream provider failover must pin one session id and hold one per-session turn lock across the complete primary/fallback transaction, reusing the primary attempt's durable accepted-user row; never allow an intervening turn, append the operator prompt twice, or orphan an acceptance-only session.
+- Failover reads `ocean_protocol`'s failure table (`Error::failure`). Besides
+  rate limits, server errors and transport failures, a spent quota, an empty
+  balance (HTTP 402) and a model outside the plan move a turn that has shown no
+  output to another provider. A rejected login or request does not.
 - Automatic failover skips native CLI candidates that would reject the turn's
   controls. A mesh turn uses the local API routes in `OCEAN_LOCAL_FALLBACK`.
   With the default policy, a mesh attempt that fails before output and has no
@@ -363,8 +367,9 @@ transcripts by session id.
   being PRESENT, not by `requested_model != model`: when a rerouted turn
   CREATES the session, the pin is the requested route
   (`Session::new_with_route`), so `requested_model` EQUALS `model`.
-  `reroute_reason` is a fixed typed class (`rate limited`, `server error`,
-  `connection failed`, `timed out`, `missing credential`, …), never a raw
+  `reroute_reason` is a fixed typed class (`rate limited`, `usage limit
+  reached`, `no balance`, `model unavailable`, `server error`, `connection
+  failed`, `timed out`, `missing credential`, …), never a raw
   provider error body; the operator's ORIGINAL requested model is preserved
   across a second-stage (pre-stream) reroute. A failover substitution must
   never become a durable selection change: the next turn re-selects the
@@ -533,10 +538,11 @@ transcripts by session id.
 
 - `src/account_pool.rs` wraps a turn's HTTP provider route when
   `ocean_providers::provider_accounts` returns more than one login. A request
-  refused before streaming with HTTP 429 or a rejected credential moves to
-  the next login with the same model and context. Rate-limited logins rest in
-  daemon-wide memory until a bounded reset. Rejected credentials are skipped
-  for the daemon's lifetime and appear as rejected in login status. A fresh
+  refused before streaming with a rate limit, a spent quota or balance (HTTP
+  402 included), or a rejected credential moves to the next login with the
+  same model and context. Limited logins rest in daemon-wide memory until a
+  bounded reset. Rejected credentials are skipped for the daemon's lifetime and
+  appear as rejected in login status. A fresh
   token under the same label is eligible again. Each turn starts in priority
   order by default.
   `OCEAN_ACCOUNT_SPREAD=1` instead rotates each new turn's fixed start across

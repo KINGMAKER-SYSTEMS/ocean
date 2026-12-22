@@ -1,9 +1,10 @@
 //! Failover between one operator's own logins for the same provider.
 //!
 //! [`ocean_providers::provider_accounts`] lists logins in priority order. A
-//! request refused before streaming with a rate limit or credential rejection
-//! moves to the next login with the same model and context. The switch is safe
-//! at any round of a turn because the refused request produced no output.
+//! request refused before streaming with a rate limit, a spent quota or balance,
+//! or a credential rejection moves to the next login with the same model and
+//! context. The switch is safe at any round of a turn because the refused
+//! request produced no output.
 //!
 //! A rate-limited login cools down until the provider's reset (or a short
 //! default). A rejected credential stays out of rotation for the daemon's
@@ -22,13 +23,13 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use ocean_protocol::error::AccountLimit;
 use ocean_protocol::types::AuthMethod;
-use ocean_protocol::{AssistantMessageEventStream, Context, Model, StreamOptions};
+use ocean_protocol::{AssistantMessageEventStream, Context, FailureClass, Model, StreamOptions};
 use ocean_providers::{CredentialKind, ProviderAccount};
 use ocean_runtime::types::AgentEvent;
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc::WeakUnboundedSender;
 
-/// Cooldown for a burst rate limit (429 without a spent-plan marker).
+/// Cooldown for a burst rate limit (a limit that is not a spent plan).
 const BURST_COOLDOWN: Duration = Duration::from_secs(60);
 /// Cooldown for a spent plan whose reset the provider did not state. Short
 /// enough that a wrong guess costs one refused request, not a lost day.
@@ -259,13 +260,22 @@ impl AccountPoolProvider {
         }
     }
 
-    fn switched(&self, from: &str, to: &str, reason: &str, resets_in: Option<Duration>) {
+    /// `class` is what the refused request ran into, when one was sent.
+    fn switched(
+        &self,
+        from: &str,
+        to: &str,
+        reason: &str,
+        class: Option<FailureClass>,
+        resets_in: Option<Duration>,
+    ) {
         let resets_in_secs = resets_in.map(|d| d.as_secs().max(1));
         tracing::warn!(
             provider = %self.provider,
             from_account = from,
             to_account = to,
             reason,
+            class = class.map(FailureClass::as_str),
             resets_in_secs,
             "continuing on the next provider account"
         );
@@ -317,27 +327,7 @@ fn limit_reason(limit: &AccountLimit) -> &'static str {
 const REJECTED_REASON: &str = "login rejected";
 
 fn credential_rejected(error: &ocean_protocol::Error) -> bool {
-    if error.http_status() == Some(401) {
-        return true;
-    }
-    match error {
-        ocean_protocol::Error::ProviderError {
-            status: 400 | 403,
-            body,
-        } => {
-            let body = body.to_ascii_lowercase();
-            [
-                "token_revoked",
-                "invalid_token",
-                "invalidated oauth token",
-                "oauth token has been invalidated",
-            ]
-            .iter()
-            .any(|marker| body.contains(marker))
-        }
-        ocean_protocol::Error::RetryExhausted { source, .. } => credential_rejected(source),
-        _ => false,
-    }
+    error.failure().class == FailureClass::LoginRejected
 }
 
 fn rejected_error() -> ocean_protocol::Error {
@@ -392,7 +382,7 @@ impl ocean_protocol::Provider for AccountPoolProvider {
                         .cooling_for(&self.provider, &preferred.label, now),
                 )
             };
-            self.switched(&preferred.label, &order[0].label, reason, resets_in);
+            self.switched(&preferred.label, &order[0].label, reason, None, resets_in);
         }
 
         let mut last_error = None;
@@ -412,12 +402,20 @@ impl ocean_protocol::Provider for AccountPoolProvider {
                 Err(error) if credential_rejected(&error) => {
                     self.cooldowns
                         .note_rejected(&self.provider, account.fingerprint);
+                    let class = FailureClass::LoginRejected;
                     if let Some(next) = order.iter().skip(index + 1).find(|next| !rejected(next)) {
-                        self.switched(&account.label, &next.label, REJECTED_REASON, None);
+                        self.switched(
+                            &account.label,
+                            &next.label,
+                            REJECTED_REASON,
+                            Some(class),
+                            None,
+                        );
                     } else {
                         tracing::warn!(
                             provider = %self.provider,
                             account = %account.label,
+                            class = class.as_str(),
                             "provider rejected login"
                         );
                     }
@@ -433,17 +431,25 @@ impl ocean_protocol::Provider for AccountPoolProvider {
                         limit,
                         (self.now)(),
                     );
+                    let class = error.failure().class;
                     if let Some(next) = order.get(index + 1) {
                         let stated = limit
                             .resets_in_secs
                             .map(|_| wait)
                             .or(limit.quota_exhausted.then_some(wait));
-                        self.switched(&account.label, &next.label, limit_reason(&limit), stated);
+                        self.switched(
+                            &account.label,
+                            &next.label,
+                            limit_reason(&limit),
+                            Some(class),
+                            stated,
+                        );
                     } else {
                         tracing::warn!(
                             provider = %self.provider,
                             account = %account.label,
                             reason = limit_reason(&limit),
+                            class = class.as_str(),
                             "every account for this provider has hit its limit"
                         );
                     }
@@ -686,6 +692,45 @@ mod tests {
         let cooling = cooldowns.cooling(Instant::now());
         assert_eq!(cooling.len(), 1);
         assert_eq!(cooling[0].account, "main");
+        test_stub::set(None);
+    }
+
+    /// An empty balance is a limit of one login: the next one takes the
+    /// request, and the refused login rests as long as a spent plan.
+    #[tokio::test]
+    async fn an_empty_balance_moves_to_the_next_login() {
+        fn main_empty(
+            _: &Model,
+            options: &StreamOptions,
+        ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+            record(options);
+            if options.api_key.as_deref() == Some("main-token") {
+                Err(ocean_protocol::Error::ProviderError {
+                    status: 402,
+                    body: "payment required".into(),
+                })
+            } else {
+                ok_stream()
+            }
+        }
+
+        take_seen();
+        test_stub::set(Some(main_empty));
+        let (pool, mut rx, _tx) = pool(Arc::new(AccountCooldowns::default()));
+        assert!(pool
+            .stream(&model(), &Context::default(), &StreamOptions::default())
+            .await
+            .is_ok());
+        assert_eq!(take_seen().len(), 2);
+        assert_eq!(
+            switches(&mut rx),
+            [(
+                "main".into(),
+                "2".into(),
+                "usage limit reached".into(),
+                Some(SPENT_DEFAULT_COOLDOWN.as_secs())
+            )]
+        );
         test_stub::set(None);
     }
 
