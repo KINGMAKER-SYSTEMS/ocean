@@ -708,8 +708,11 @@ GET    /v1/agent/project-commands         trusted project command metadata (?cwd
 POST   /v1/agent/sessions                 create a session before the first turn
 GET    /v1/agent/sessions                 list agent sessions
 GET    /v1/agent/sessions/{id}            agent session detail
-GET    /v1/agent/sessions/{id}/config     session config: model/provider, permission projection, model_source
-PATCH  /v1/agent/sessions/{id}/config     repin the session's model { model } (catalog-validated; emits session_config_changed)
+GET    /v1/agent/sessions/{id}/config     session config: model/provider, permission projection, model_source, title, goal (null when none)
+PATCH  /v1/agent/sessions/{id}/config     repin the session's model { model } (catalog-validated; emits session_config_changed),
+                                          or change its goal { goal: { action: "set", text } | { action: "complete" } | { action: "clear" } }
+                                          (text up to 4000 bytes, line breaks and quotes count double; 409 while a turn runs,
+                                          403 once a room has used the session; emits ocean.session_goal_changed)
 GET    /v1/agent/history/search            bounded persisted display-transcript search (?q=<query>&limit=<1..50>, default 20)
 POST   /v1/agent/sessions/{id}/messages   append an out-of-turn user message to an existing session
 POST   /v1/agent/sessions/{id}/steer      steer { text } into the running turn at its next tool boundary (202 steer_id, 409 no_active_turn)

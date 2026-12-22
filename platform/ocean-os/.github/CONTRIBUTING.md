@@ -68,8 +68,9 @@ CI-only lanes. Run `cargo xtask ci --compatibility` locally for relevant
 feature/build changes, or `cargo +1.88.0 xtask ci --msrv` for MSRV changes.
 
 Automatic monorepo PR checks are only `Build Ocean` and `Build Surface`, owned by
-the repository-root `.github/workflows/ci.yml`. Routine CI does not run tests,
-Clippy, compatibility/MSRV matrices, or `cargo deny`. The component-local
+the repository-root `.github/workflows/ci.yml`. `Build Ocean` tests the TUI,
+daemon, agent, runtime, protocol and provider crates; routine CI does not test
+the other crates or run Clippy, compatibility/MSRV matrices, or `cargo deny`. The component-local
 `.github/workflows/ci.yml` is a historical standalone-repository config; GitHub
 does not load nested workflows. Run the relevant local checks for your change;
 the broad sweep above is not a universal merge prerequisite.

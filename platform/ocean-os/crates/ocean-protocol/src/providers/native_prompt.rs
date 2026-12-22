@@ -8,8 +8,9 @@
 //! and older messages are replaced by a short extractive summary. Messages are
 //! dropped whole, never cut in the middle, and the newest message is never
 //! dropped even when it alone exceeds the budget.
-use crate::{types::*, Result};
+use crate::{session_goal, types::*, Result};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 
 /// Largest prompt document sent unchanged. Hosts were seen cutting at ~46 KB.
 pub(super) const PROMPT_BUDGET: usize = 40_000;
@@ -70,9 +71,14 @@ fn build_with_budget(context: &Context, budget: usize) -> Result<String> {
     if start == 0 {
         return Ok(full);
     }
+    // The goal is stated again in every turn's own message. Only a message sent
+    // into a running turn can leave the current statement in the dropped part.
+    let goal = session_goal::newest(messages)
+        .filter(|&(index, block)| index < start && session_goal::is_active(block))
+        .map(|(_, block)| block.trim_end());
     let compaction = json!({
         "dropped_messages": start,
-        "summary": summarize(&messages[..start]),
+        "summary": summarize(&messages[..start], goal),
     });
     render(&context.system_prompt, &messages[start..], Some(compaction))
 }
@@ -132,14 +138,25 @@ const SECTIONS: [(&str, &[&str]); 4] = [
     ),
 ];
 
+/// `text` without its session goal block. An old block says nothing about the
+/// goal now: read line by line, a finished goal looks like an open task, and the
+/// frame hides the first line of the user's own request.
+fn without_goal(text: &str) -> Cow<'_, str> {
+    match session_goal::split(text) {
+        Some((before, _, after)) => Cow::Owned([before, after].concat()),
+        None => Cow::Borrowed(text),
+    }
+}
+
 /// Deterministic extractive digest of the dropped messages, at most
 /// `SUMMARY_BUDGET` bytes. Lines carrying a hard-failure marker are skipped.
-fn summarize(dropped: &[Message]) -> String {
+/// `goal` is the current goal block when no kept message carries it.
+fn summarize(dropped: &[Message], goal: Option<&str>) -> String {
     let mut sections: Vec<Vec<String>> = vec![Vec::new(); SECTIONS.len()];
     let mut requests: Vec<String> = Vec::new();
     for message in dropped {
         for (n, text) in texts(message).into_iter().enumerate() {
-            for (i, raw) in text.lines().enumerate() {
+            for (i, raw) in without_goal(text).lines().enumerate() {
                 let line = raw.trim();
                 if line.is_empty() || line.contains("<truncated") {
                     continue;
@@ -163,6 +180,10 @@ fn summarize(dropped: &[Message]) -> String {
         "{} earlier messages were dropped from this prompt to stay within the provider input limit.",
         dropped.len()
     );
+    if let Some(goal) = goal {
+        out.push('\n');
+        out.push_str(goal);
+    }
     let mut blocks: Vec<(&str, Vec<String>)> = SECTIONS
         .iter()
         .zip(sections)
@@ -293,6 +314,79 @@ mod tests {
         assert!(summary.contains("re-enable the nightly digest"));
         assert!(summary.contains("waiting on the dispatcher restart"));
         assert!(summary.len() <= SUMMARY_BUDGET);
+    }
+
+    /// A user message as ocean-agent composes it: flag, goal block, own words.
+    fn with_goal(body: &str, prompt: &str) -> Message {
+        let (header, footer) = (session_goal::HEADER, session_goal::FOOTER);
+        Message::user_text(format!("[TUI] {header}{body}{footer}{prompt}"))
+    }
+
+    fn active_goal(text: &str) -> String {
+        format!(
+            "Keep working toward it.{}\"{text}\"",
+            session_goal::ACTIVE_LINE
+        )
+    }
+
+    fn built(messages: Vec<Message>) -> Value {
+        let context = Context {
+            messages,
+            ..Default::default()
+        };
+        doc(&build(&context).unwrap())
+    }
+
+    #[test]
+    fn dropped_goal_blocks_leave_the_users_requests_and_no_open_task() {
+        let goal = active_goal("we still need to ship the parser");
+        let mut messages: Vec<Message> = (0..6)
+            .map(|i| with_goal(&goal, &format!("request {i}\n{}", "x ".repeat(2_000))))
+            .collect();
+        messages.push(with_goal("The earlier goal has ended.", "request 6"));
+        for i in 7..14 {
+            messages.push(Message::user_text(format!(
+                "[TUI] request {i}\n{}",
+                "x ".repeat(2_000)
+            )));
+        }
+        messages.push(Message::user_text("[TUI] latest"));
+
+        let doc = built(messages);
+        assert_eq!(doc["compaction"]["dropped_messages"], 9);
+        let summary = doc["compaction"]["summary"].as_str().unwrap();
+        for i in 1..9 {
+            assert!(
+                summary.contains(&format!("\n- [TUI] request {i}")),
+                "{summary}"
+            );
+        }
+        assert!(!summary.contains("goal"), "{summary}");
+        assert!(!summary.contains("ship the parser"), "{summary}");
+        assert!(!summary.contains("Open tasks"), "{summary}");
+    }
+
+    /// A message sent into a running turn carries no goal, so the turn's own
+    /// message, dropped here for its size, is the only one that states it.
+    #[test]
+    fn a_goal_only_a_dropped_message_states_moves_to_the_summary() {
+        let old = with_goal(&active_goal("the old one"), "first");
+        let goal = active_goal("ship the parser");
+        let turn = with_goal(&goal, &"x ".repeat(PROMPT_BUDGET));
+        let steer = Message::user_text("also run the tests");
+
+        let doc = built(vec![old.clone(), turn, assistant("working"), steer.clone()]);
+        assert_eq!(doc["compaction"]["dropped_messages"], 2);
+        let summary = doc["compaction"]["summary"].as_str().unwrap();
+        assert!(summary.contains(&goal), "{summary}");
+        assert!(!summary.contains("the old one"), "{summary}");
+
+        // The same turn after the goal ended: nothing is presented as active.
+        let ended = with_goal("The earlier goal has ended.", &"x ".repeat(PROMPT_BUDGET));
+        let doc = built(vec![old, ended, assistant("working"), steer]);
+        assert_eq!(doc["compaction"]["dropped_messages"], 2);
+        let summary = doc["compaction"]["summary"].as_str().unwrap();
+        assert!(!summary.contains("goal"), "{summary}");
     }
 
     #[test]

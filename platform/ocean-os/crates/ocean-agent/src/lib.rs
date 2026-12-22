@@ -9,9 +9,9 @@ use anyhow::Context;
 use async_trait::async_trait;
 use ocean_core::{
     ImageMeta, PendingContinuation, PermissionMode, Project, ProjectId, PromptImage, PromptRequest,
-    PromptResponse, RequestId, SessionDetail, SessionId, SessionRunState, SessionSummary,
-    SessionToolContext, SessionTranscriptEntry, TokenUsage, TURN_ORIGIN_CONTINUATION,
-    TURN_ORIGIN_ROOM,
+    PromptResponse, RequestId, SessionDetail, SessionGoal, SessionGoalUpdate, SessionId,
+    SessionRunState, SessionSummary, SessionToolContext, SessionTranscriptEntry, TokenUsage,
+    TURN_ORIGIN_CONTINUATION, TURN_ORIGIN_ROOM,
 };
 use ocean_protocol::{AssistantMessage, Content, Message, Model, StopReason, Usage};
 use ocean_providers::{
@@ -34,7 +34,9 @@ use serde_json::Value;
 /// The stored session record, re-exported so callers of
 /// [`AgentRuntime::interrupted_turn_sessions`] can read a candidate without a
 /// dependency on the private `session` module.
-pub use session::{Session as StoredSession, TitleSource};
+pub use session::{
+    Session as StoredSession, SessionGoalError, TitleSource, SESSION_GOAL_MAX_BYTES,
+};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
@@ -259,6 +261,8 @@ pub struct SessionModelConfig {
     /// Provenance of `title`: `auto` when derived from a turn prompt, `user`
     /// when set explicitly. `None` when the session has no title yet.
     pub title_source: Option<TitleSource>,
+    /// The session goal, active or done. `None` when there is none.
+    pub goal: Option<SessionGoal>,
 }
 
 impl SessionModelConfig {
@@ -270,6 +274,7 @@ impl SessionModelConfig {
             client_type: session.client_type,
             title: session.title,
             title_source: session.title_source,
+            goal: session.goal,
         }
     }
 
@@ -2594,6 +2599,26 @@ impl AgentRuntime {
         Ok(true)
     }
 
+    /// Set, complete or clear a persisted session's goal (session-config RPC v1).
+    /// Holds the same per-session lease as the run path and leaves the model pin
+    /// and `config_revision` alone. Returns the stored config and whether the
+    /// goal changed, `Ok(None)` when no such session exists, and a
+    /// [`SessionGoalError`] when the update is refused.
+    pub fn update_session_goal_with_lease(
+        &self,
+        lease: &SessionOperationLease,
+        update: SessionGoalUpdate,
+    ) -> anyhow::Result<Option<(SessionModelConfig, bool)>> {
+        let Some(mut session) = session::load_resumable(&self.config_dir, lease.id)? else {
+            return Ok(None);
+        };
+        let changed = session.update_goal(update)?;
+        if changed {
+            session::save(&self.config_dir, &session)?;
+        }
+        Ok(Some((SessionModelConfig::from_session(session), changed)))
+    }
+
     /// Read the authoritative public session projection under the same mutation
     /// lane as turns/compact/config/message append. This is refresh-only: it
     /// performs no provider call and never changes persistence.
@@ -3724,6 +3749,14 @@ impl AgentRuntime {
         // arrived on — robust to session reuse across surfaces (the system
         // prompt alone isn't, since a resumed session can switch surfaces).
         // On a detected surface switch (Fix 3), lead with a one-line notice.
+        // The session goal follows the flag: it changes between turns, so it
+        // belongs in the new message, not in the cached system prompt. A replay
+        // keeps the message, and the goal in it, that was already accepted.
+        let goal_block = if reuse_accepted_user {
+            String::new()
+        } else {
+            session.next_goal_block()
+        };
         let user_text = {
             let flag = system_prompt::surface_flag(req.client_type.as_deref());
             let mut out = String::new();
@@ -3732,6 +3765,7 @@ impl AgentRuntime {
                 out.push_str(&compose_surface_switch_notice(flag, from));
             }
             out.push_str(&format!("[{flag}] "));
+            out.push_str(&goal_block);
             out.push_str(&req.prompt);
             out
         };
@@ -3865,6 +3899,7 @@ impl AgentRuntime {
             agent_fallback: _,
             tool_allowlist,
             strict_tool_allowlist,
+            agent_name,
             agent_capabilities,
             authorized_capabilities,
             memory,
@@ -3933,14 +3968,18 @@ impl AgentRuntime {
         } else {
             None
         };
-        // `tools_disabled` is a fail-closed authorization boundary. Unlike an
-        // empty/unmatched allowlist, it clears every registered capability and
-        // prevents folder-agent subprocess capabilities from being added later.
+        // Every name this turn assembles, collected before anything narrows it:
+        // an allowlisted name absent from all of them refuses the turn.
+        let mut known_tools: std::collections::HashSet<String> =
+            tools.iter().map(|tool| tool.name().to_owned()).collect();
+        // `tools_disabled` is a fail-closed authorization boundary. It clears
+        // every registered capability and prevents folder-agent subprocess
+        // capabilities from being added later.
         let mut tools = if tools_disabled {
             Vec::new()
         } else {
-            // Folder-as-agent tool narrowing is intentionally fail-open for bad
-            // configuration and is not a security control.
+            // Folder-as-agent tool narrowing never widens; unknown names are
+            // refused below, once every tool source has been assembled.
             narrow_tools(tools, tool_allowlist.as_deref())
         };
         // A2 — folder-as-agent capability binding. When the turn's agent declares
@@ -3993,6 +4032,10 @@ impl AgentRuntime {
             }
         }
 
+        // Includes appended subprocess and extra tools, and must precede room
+        // authority so a tool it removes is not mistaken for an unknown one.
+        known_tools.extend(tools.iter().map(|tool| tool.name().to_owned()));
+
         // Room authority is evaluated after every provider is assembled. This
         // ordering is load-bearing: applying the snapshot before dynamic or
         // subprocess providers would let a later provider widen the turn.
@@ -4013,6 +4056,31 @@ impl AgentRuntime {
         if let PromptMemory::Room(room) = &memory {
             if !tools_disabled {
                 tools.extend(room.tools(session_id));
+            }
+        }
+
+        if !tools_disabled {
+            known_tools.extend(tools.iter().map(|tool| tool.name().to_owned()));
+            // Offered by the runtime loop itself rather than assembled here.
+            known_tools.insert("search_tools".to_owned());
+            if checkpoint_tools {
+                use ocean_runtime::context_checkpoint::{CHECKPOINT, REWIND};
+                known_tools.extend([CHECKPOINT, REWIND].map(str::to_owned));
+            }
+            // Built-ins that only some surfaces or workspaces offer are real
+            // tools: absent here, but not typos.
+            known_tools.extend(TURN_GATED_TOOL_NAMES.map(str::to_owned));
+            // Room-owned names this turn's room did not admit are still real.
+            if matches!(memory, PromptMemory::Room(_)) || authorized_capabilities.is_some() {
+                known_tools.extend(room_owned_tool_names().map(str::to_owned));
+            }
+            if let Err(error) = refuse_unknown_tools(
+                agent_name.as_deref(),
+                [tool_allowlist.as_deref(), strict_tool_allowlist.as_deref()],
+                &known_tools,
+            ) {
+                project_mcp::close(project_mcp_leases).await;
+                return Err(error);
             }
         }
 
@@ -4815,13 +4883,14 @@ pub struct PromptControl {
     /// Per-turn tool allowlist (folder-as-agent). When `Some` and non-empty, the
     /// turn's toolset is narrowed to tools whose `name()` is in the list — a
     /// named agent's declared `agent.toml` `tools`/`capabilities`. `None` (every
-    /// non-folder turn) leaves the full registry toolset in force. Fail-safe: if
-    /// the allowlist matches NO available tool (e.g. a typo), narrowing is
-    /// skipped and a warning logged rather than running the agent toolless.
+    /// non-folder turn) leaves the full registry toolset in force. A name no
+    /// tool source of the turn provides refuses the turn; it never widens.
     pub tool_allowlist: Option<Vec<String>>,
     /// Optional exact tool ceiling captured by daemon strict named-agent admission.
     /// Unlike the legacy allowlist, empty or zero-match policies fail closed.
     strict_tool_allowlist: Option<Vec<String>>,
+    /// Named agent whose allowlist this is, for the unknown-tool refusal.
+    agent_name: Option<String>,
     /// Per-turn model declared by a folder-as-agent (`agent.toml` `model`). Used
     /// ONLY when `model_id` (an explicit per-request override) is unset. Unlike
     /// `model_id` it can fail soft to the global model when the agent
@@ -4938,11 +5007,6 @@ pub struct PromptControl {
     pub steering: Option<Arc<ocean_runtime::SteeringInbox>>,
 }
 
-/// Narrow a turn's toolset to `allowlist` (folder-as-agent tool restriction).
-/// Keeps the tools whose `name()` is in the list. Fail-safe: an allowlist that
-/// matches NOTHING (every entry a typo / renamed tool) returns the FULL set plus
-/// a warning, so a named agent is never left toolless by a bad config. `None` or
-/// an empty list means no narrowing.
 fn checkpoint_tools_allowed(control: &PromptControl) -> bool {
     use ocean_runtime::context_checkpoint::{CHECKPOINT, REWIND};
     !control.tools_disabled
@@ -4965,30 +5029,49 @@ fn checkpoint_tools_allowed(control: &PromptControl) -> bool {
         })
 }
 
-fn narrow_tools(tools: Vec<SharedTool>, allowlist: Option<&[String]>) -> Vec<SharedTool> {
-    let Some(allow) = allowlist else {
-        return tools;
-    };
-    if allow.is_empty() {
-        return tools;
+/// Narrow a turn's toolset to `allowlist` (folder-as-agent tool restriction).
+/// Keeps the tools whose `name()` is in the list, possibly none: it never
+/// widens. `None` or an empty list means no narrowing. Unknown names are
+/// refused by [`refuse_unknown_tools`].
+fn narrow_tools(mut tools: Vec<SharedTool>, allowlist: Option<&[String]>) -> Vec<SharedTool> {
+    if let Some(allow) = allowlist.filter(|allow| !allow.is_empty()) {
+        tools.retain(|tool| allow.iter().any(|name| name == tool.name()));
     }
-    let narrowed: Vec<SharedTool> = tools
-        .iter()
-        .filter(|t| allow.iter().any(|a| a == t.name()))
-        .cloned()
-        .collect();
-    if narrowed.is_empty() {
-        tracing::warn!(
-            ?allow,
-            "agent tool allowlist matched no available tool; keeping the full toolset"
-        );
-        tools
-    } else {
-        narrowed
-    }
+    tools
 }
 
-/// Strict named-agent policy is separate from the legacy fail-open narrowing.
+/// Built-in tools a turn offers only under its harness profile or workspace.
+const TURN_GATED_TOOL_NAMES: [&str; 5] = [
+    "lsp",
+    "hashline_edit",
+    "ast_grep",
+    "ast_edit",
+    "ast_edit_apply",
+];
+
+/// Refuse a turn whose tool list names anything outside `known`.
+fn refuse_unknown_tools(
+    agent: Option<&str>,
+    allowlists: [Option<&[String]>; 2],
+    known: &std::collections::HashSet<String>,
+) -> anyhow::Result<()> {
+    let unknown: std::collections::BTreeSet<&String> = allowlists
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|name| !known.contains(*name))
+        .collect();
+    anyhow::ensure!(
+        unknown.is_empty(),
+        "unknown_agent_tools: agent {:?} names unknown or unavailable tool(s) {:?}",
+        agent.unwrap_or("unnamed"),
+        unknown
+    );
+    Ok(())
+}
+
+/// Strict named-agent policy is separate from the legacy narrowing: a list
+/// that leaves no tool at all also refuses.
 fn apply_strict_tool_allowlist(
     mut tools: Vec<SharedTool>,
     allowlist: Option<&[String]>,
@@ -5003,6 +5086,23 @@ fn apply_strict_tool_allowlist(
     }
     Ok(tools)
 }
+
+/// Every tool name only a Room can supply.
+fn room_owned_tool_names() -> impl Iterator<Item = &'static str> {
+    ROOM_RESERVED_TOOL_NAMES
+        .into_iter()
+        .chain(ROOM_TURN_TOOL_NAMES)
+        .chain(["retain", "recall", "memory_edit"])
+}
+
+const ROOM_RESERVED_TOOL_NAMES: [&str; 6] = [
+    "room_history",
+    room_resources::ROOM_LIST_TOOL,
+    room_resources::ROOM_READ_TOOL,
+    room_mail::MAIL_LIST_TOOL,
+    room_mail::MAIL_READ_TOOL,
+    room_mail::MAIL_SEARCH_TOOL,
+];
 
 /// Whether one immutable admission capability permits a concrete runtime tool.
 ///
@@ -5047,16 +5147,9 @@ fn apply_admitted_room_tools(
     if tools_disabled {
         return Vec::new();
     }
-    let reserved = [
-        "room_history",
-        room_resources::ROOM_LIST_TOOL,
-        room_resources::ROOM_READ_TOOL,
-        room_mail::MAIL_LIST_TOOL,
-        room_mail::MAIL_READ_TOOL,
-        room_mail::MAIL_SEARCH_TOOL,
-    ];
     tools.retain(|tool| {
-        !reserved.contains(&tool.name()) && !ROOM_TURN_TOOL_NAMES.contains(&tool.name())
+        !ROOM_RESERVED_TOOL_NAMES.contains(&tool.name())
+            && !ROOM_TURN_TOOL_NAMES.contains(&tool.name())
     });
     if !matches!(memory, PromptMemory::Operator) {
         tools.retain(|tool| !memory_tools::is_memory_tool(tool.name()));
@@ -5193,6 +5286,7 @@ impl PromptControl {
             model_id: None,
             tool_allowlist: None,
             strict_tool_allowlist: None,
+            agent_name: None,
             agent_model: None,
             agent_fallback: None,
             agent_capabilities: None,
@@ -5235,7 +5329,7 @@ impl PromptControl {
 
     /// Disable every tool for this turn. This is the fail-closed control for
     /// contexts that must never execute capabilities; do not substitute an
-    /// empty allowlist, whose semantics intentionally remain fail-open.
+    /// empty allowlist, which `with_tool_allowlist` treats as no narrowing.
     pub fn without_tools(mut self) -> Self {
         self.tools_disabled = true;
         self
@@ -5279,6 +5373,12 @@ impl PromptControl {
     /// Narrow this turn's toolset to the named tools (folder-as-agent allowlist).
     pub fn with_tool_allowlist(mut self, tools: Vec<String>) -> Self {
         self.tool_allowlist = (!tools.is_empty()).then_some(tools);
+        self
+    }
+
+    /// Name the agent that declared this turn's allowlist.
+    pub fn with_agent_name(mut self, name: impl Into<String>) -> Self {
+        self.agent_name = Some(name.into());
         self
     }
 
@@ -6781,6 +6881,7 @@ mod session;
 #[cfg(test)]
 mod tests {
     mod context_checkpoint;
+    mod session_goal;
     #[cfg(unix)]
     mod web_search;
 
@@ -6898,7 +6999,7 @@ mod tests {
     }
 
     #[test]
-    fn narrow_tools_filters_and_is_fail_safe() {
+    fn narrow_tools_filters_and_refuses_unknown_names() {
         let all = || vec![tool("read"), tool("write"), tool("bash")];
         let names = |v: Vec<SharedTool>| -> Vec<String> {
             v.iter().map(|t| t.name().to_string()).collect()
@@ -6913,14 +7014,19 @@ mod tests {
             names(narrow_tools(all(), Some(&["read".into(), "bash".into()]))),
             vec!["read", "bash"]
         );
+        // No match never widens.
+        assert!(narrow_tools(all(), Some(&["nonexistent".into()])).is_empty());
 
-        // FAIL-SAFE: an allowlist that matches NOTHING keeps the full set rather
-        // than running the agent toolless.
-        assert_eq!(
-            narrow_tools(all(), Some(&["nonexistent".into()])).len(),
-            3,
-            "no match must fail safe to the full toolset"
-        );
+        let known = names(all()).into_iter().collect();
+        let list = ["read".to_string(), "raed".to_string()];
+        for allowlists in [[Some(&list[..]), None], [None, Some(&list[..])]] {
+            let error = refuse_unknown_tools(Some("reader"), allowlists, &known).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                r#"unknown_agent_tools: agent "reader" names unknown or unavailable tool(s) {"raed"}"#
+            );
+            assert!(!failover_eligible(&error));
+        }
     }
 
     #[test]
@@ -6995,6 +7101,7 @@ mod tests {
                 Some(vec!["late_allowed".to_string()]),
             ),
             (vec!["missing".to_string()], false, None),
+            (vec!["read".to_string(), "missing".to_string()], false, None),
             (vec!["read".to_string()], true, Some(vec![])),
         ] {
             let config_dir = temp_config_dir("strict-named-agent-loop");
@@ -7009,6 +7116,7 @@ mod tests {
             )));
             let mut control = PromptControl::yolo(true)
                 .with_strict_tool_allowlist(allow)
+                .with_agent_name("reader")
                 .with_extra_tools(vec![tool("late_allowed"), tool("late_forbidden")]);
             if disabled {
                 control = control.without_tools();
@@ -7038,9 +7146,12 @@ mod tests {
                 }
                 None => {
                     assert!(!result.ok);
-                    assert!(result
-                        .stderr
-                        .contains("required_named_agent_tools_unavailable"));
+                    assert!(
+                        result.stderr.contains(r#"agent "reader""#)
+                            && result.stderr.contains(r#"{"missing"}"#),
+                        "{}",
+                        result.stderr
+                    );
                     assert!(
                         seen.lock().unwrap().is_empty(),
                         "policy refusal must precede inference"
@@ -8318,6 +8429,23 @@ mod tests {
         path
     }
 
+    /// A Stop hook that runs `script` through `/bin/sh`. Running a script this
+    /// process has just written directly can fail with ETXTBSY on Linux while
+    /// another test forks, and a hook that fails to start is ignored.
+    fn stop_hook(script: &Path, args: &[&Path]) -> ocean_hooks::HooksConfig {
+        ocean_hooks::HooksConfig {
+            stop: vec![ocean_hooks::HookCommand {
+                command: "/bin/sh".into(),
+                args: std::iter::once(&script)
+                    .chain(args)
+                    .map(|path| path.display().to_string())
+                    .collect(),
+                timeout_secs: 10,
+                enabled: true,
+            }],
+        }
+    }
+
     /// Build a `Some(ttl)` from a day count for the GC tests. The GC takes its
     /// TTL as a parameter now (OCEAN-211), so tests pass it explicitly and never
     /// touch the process-global env — no env races, no EnvVarGuard needed.
@@ -9517,7 +9645,6 @@ mod tests {
     #[tokio::test]
     async fn stop_hook_continuations_share_max_turns_budget() {
         use ocean_protocol::{AssistantMessageEvent, StopReason};
-        use std::os::unix::fs::PermissionsExt;
 
         let config_dir = temp_config_dir("stop-hook-max-turns-budget");
         std::fs::create_dir_all(&config_dir).unwrap();
@@ -9528,7 +9655,6 @@ mod tests {
             "#!/bin/sh\ncat >/dev/null\nprintf 'hit\\n' >> \"$1\"\nprintf '{\"decision\":\"block\",\"reason\":\"keep going\"}\\n'\n",
         )
         .unwrap();
-        std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut tool_round = scripted_assistant("");
         tool_round.content = vec![Content::ToolCall {
             id: "call-hook".into(),
@@ -9595,14 +9721,7 @@ mod tests {
                 config_dir.clone(),
                 provider_config(ProviderId::Fake, ocean_runtime::FAKE_TOOL_MODEL, false),
             );
-            runtime.hooks = ocean_hooks::HooksConfig {
-                stop: vec![ocean_hooks::HookCommand {
-                    command: hook_path.display().to_string(),
-                    args: vec![hook_log.display().to_string()],
-                    timeout_secs: 10,
-                    enabled: true,
-                }],
-            };
+            runtime.hooks = stop_hook(&hook_path, &[&hook_log]);
             let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             runtime.test_turn_provider =
                 Some(TestCompactProvider(Arc::new(ScriptedTurnProvider {
@@ -9900,23 +10019,11 @@ mod tests {
             "#!/bin/sh\ninput=$(cat)\ncase \"$input\" in\n  *'\"stop_hook_active\":true'*) exit 0 ;;\nesac\nprintf '{\"decision\":\"block\",\"reason\":\"hook continuation ping\"}\\n'\n",
         )
         .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
         let mut runtime = runtime(
             config_dir.clone(),
             provider_config(ProviderId::Fake, ocean_runtime::FAKE_TOOL_MODEL, false),
         );
-        runtime.hooks = ocean_hooks::HooksConfig {
-            stop: vec![ocean_hooks::HookCommand {
-                command: hook_path.display().to_string(),
-                args: vec![],
-                timeout_secs: 10,
-                enabled: true,
-            }],
-        };
+        runtime.hooks = stop_hook(&hook_path, &[]);
 
         let round = |content: Vec<Content>, stop_reason, total_tokens: u64| {
             ocean_protocol::AssistantMessage {
@@ -11332,12 +11439,18 @@ done
     async fn runtime_wires_the_browser_from_ocean_toml_and_exposes_lifecycle_hooks() {
         let dir = std::env::temp_dir().join(format!("ocean-browser-rt-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
+        // Hermetic stand-in for `AgentRuntime::with_config_dir`, which resolves
+        // the model from the real process env and refuses to start without one.
+        let boot_runtime = || {
+            runtime_with_env(
+                dir.clone(),
+                provider_config(ProviderId::Fake, "fake-ok", false),
+                Some(provider_env(&[])),
+            )
+        };
 
         // No ocean.toml: built-in defaults, and the hooks work with no sessions.
-        let runtime = AgentRuntime::with_config_dir(dir.clone())
-            .unwrap()
-            .with_extensions(None)
-            .await;
+        let runtime = boot_runtime().with_extensions(None).await;
         assert!(runtime.browser().is_some());
         assert_eq!(runtime.browser_idle_secs(), 900);
         assert!(!runtime.close_browser_session("none").await);
@@ -11352,19 +11465,13 @@ done
             "[browser]\nlocal_mode = \"per_session\"\nmax_sessions = 2\nidle_secs = 60\n",
         )
         .unwrap();
-        let runtime = AgentRuntime::with_config_dir(dir.clone())
-            .unwrap()
-            .with_extensions(None)
-            .await;
+        let runtime = boot_runtime().with_extensions(None).await;
         assert_eq!(runtime.browser_idle_secs(), 60);
         assert!(!runtime.browser().expect("browser provider").is_shared());
 
         // A malformed ocean.toml falls back to the default section.
         std::fs::write(dir.join("ocean.toml"), "[browser]\nmax_sessions = 0\n").unwrap();
-        let runtime = AgentRuntime::with_config_dir(dir.clone())
-            .unwrap()
-            .with_extensions(None)
-            .await;
+        let runtime = boot_runtime().with_extensions(None).await;
         assert_eq!(runtime.browser_idle_secs(), 900);
         assert!(runtime.browser().is_some());
 
@@ -12597,6 +12704,7 @@ done
             client_type: Some("test".into()),
             title: None,
             title_source: None,
+            goal: None,
         };
 
         assert!(config(1).is_session_pinned("fake-ok"));
@@ -12615,6 +12723,7 @@ done
                 client_type: None,
                 title: None,
                 title_source: None,
+                goal: None,
             };
             assert_eq!(config.model_spec(), route.id);
             let selection = ocean_providers::resolve_model_selection(&ProviderEnv {
@@ -13443,24 +13552,12 @@ done
             "#!/bin/sh\ninput=$(cat)\ncase \"$input\" in\n  *'\"stop_hook_active\":true'*) exit 0 ;;\nesac\nprintf '{\"decision\":\"block\",\"reason\":\"hook continuation ping\"}\\n'\n",
         )
         .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
 
         let mut runtime = runtime(
             config_dir.clone(),
             provider_config(ProviderId::Fake, "fake-ok", false),
         );
-        runtime.hooks = ocean_hooks::HooksConfig {
-            stop: vec![ocean_hooks::HookCommand {
-                command: hook_path.display().to_string(),
-                args: vec![],
-                timeout_secs: 10,
-                enabled: true,
-            }],
-        };
+        runtime.hooks = stop_hook(&hook_path, &[]);
 
         let res = runtime
             .prompt(
