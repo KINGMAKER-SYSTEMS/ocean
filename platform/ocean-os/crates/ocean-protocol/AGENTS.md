@@ -23,6 +23,20 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   success through the optional `StreamOptions` observer; it never probes or
   owns provider persistence.
 
+- `tool_args.rs` finalizes streamed tool-call argument text for the
+  OpenAI-compatible (`providers/openai.rs`, which serves Ollama, llama.cpp and
+  mesh routes), Anthropic and Codex providers. It accepts only a JSON object, repairs only a
+  trailing comma that follows a value (outside strings, string contents kept
+  verbatim), and otherwise returns the `INVALID_TOOL_ARGUMENTS_KEY` marker,
+  never `{}`. The marker and `invalid_tool_arguments_message` carry only the
+  error category, line, column and input length, never argument text. The
+  runtime refuses marked calls before the permission gate (`ocean-runtime`
+  `agent_loop.rs`, Phase 1). Provider logs name the tool and input size only,
+  never raw argument text. Google receives structured arguments and needs no
+  finalizing. Verify with `cargo test -p ocean-protocol tool_args`,
+  `... malformed_args_fail_closed`, `... malformed_tool_arguments_fail_closed` and
+  `cargo test -p ocean-runtime --test agent_loop_e2e arguments`.
+
 - `providers/native_cli.rs` implements Unix-only Grok Build, Cursor, and Antigravity headless delegation (`native-cli`). Authorization and absolute turn cwd must be supplied by Agent. Grok always launches with `--permission-mode bypassPermissions --sandbox enabled` (never `--always-approve`); `native_cli_sandbox()` reports that profile. Grok input uses a private temporary prompt file; Cursor input uses stdin. Cancellation/drop kills the owned process group; stderr/provider error bodies are not published. Native activity is observational, never Ocean tool-call content. Grok parsing is verified against a real `streaming-json` capture (grok 1.0.97: `text`/`thought`/`tool_call`/`tool_call_update`/`usage`/`end`/`error`; fixture `tests/fixtures/grok_streaming_json.jsonl`, live Ocean turns verified 2026-12-02). The prompt file must not end in `.json` (grok parses those as ACP blocks). Cursor fixtures are still built from its documented stream-json, and its stdin behavior hasn't been checked live because it isn't signed in; when its `result` summary differs from the streamed chunks, the summary becomes the final text. Native chat-ID resume is deferred in favor of Ocean history replay. Verify with `cargo test -p ocean-protocol native_cli`.
 
 - Antigravity delegation uses only the unmodified `agy` executable, found on

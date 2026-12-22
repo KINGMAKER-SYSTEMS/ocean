@@ -1284,6 +1284,21 @@ pub async fn run_agent_with_history(
                 });
                 continue;
             }
+            // Fail closed on argument text the provider could not parse into a
+            // JSON object: answer with a bounded, content-free error and never
+            // reach the permission gate or the tool. Valid and repaired calls
+            // fall through to the checks below unchanged.
+            if let Some(content) = ocean_protocol::tool_args::invalid_tool_arguments_message(&args)
+            {
+                tracing::warn!(tool_name = %name, tool_call_id = %id, "tool call refused: invalid arguments");
+                gated.push(Gated::ReadyResult {
+                    id,
+                    name,
+                    content,
+                    is_error: true,
+                });
+                continue;
+            }
             if discovery && !offered_this_round.contains(&name) {
                 gated.push(Gated::ReadyResult {
                     id,
