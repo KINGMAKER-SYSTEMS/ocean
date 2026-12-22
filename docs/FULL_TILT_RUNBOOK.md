@@ -69,7 +69,7 @@ The floor's steady-state backlog is small, single-function test issues, titled
 - Do not read the root `events.md` or the `events/` history beyond one entry
   for its form.
 
-## CI seats and the build-only contract
+## CI seats and the CI contract
 
 Routine CI is `.github/workflows/ci.yml`; `.github/AGENTS.md` owns it. A pull
 request occupies at most three seats:
@@ -77,22 +77,22 @@ request occupies at most three seats:
 | Seat | Check name | Runner | Timeout | Runs |
 | --- | --- | --- | --- | --- |
 | Scope | `Build scope` | `ubuntu-latest` | 5 min | `build-scope.py` selects changed components. |
-| Ocean | `Build Ocean` | `ubuntu-latest` | 60 min | `cargo build --locked -p ocean-daemon -p ocean-tui -p ocean-cli -p ocean-acp -p ocean-mcp`, then `cargo test --locked -p ocean-tui` and the `ocean-daemon` suite. |
-| Surface | `Build Surface` | `macos-latest` | 60 min | Trunk web bundle, proxy, Tauri shell and VSCode extension builds. |
+| Ocean | `Build Ocean` | `ubuntu-latest` | 60 min | `cargo build --locked -p ocean-daemon -p ocean-tui -p ocean-cli -p ocean-acp -p ocean-mcp`, then the `ocean-tui`, `ocean-daemon`, `ocean-agent`, `ocean-runtime`, `ocean-protocol`, `ocean-providers` and `ocean-surface-ui` test suites. |
+| Surface | `Build Surface` | `macos-latest` | 60 min | Trunk web bundle, proxy, Tauri shell and VSCode extension builds, and the `ocean-surface-ui` and `ocean-surface-proxy` test suites. |
 
 Contract:
 
-- Build-only: development profiles, locked dependencies, read-only
+- Small: development profiles, locked dependencies, read-only
   permissions, bounded jobs, and same-ref cancellation (a newer push cancels
   the older run). No separate test, lint, audit, MSRV or feature-matrix jobs.
-  The only tests are the TUI and daemon suites inside `Build Ocean`.
+  The only tests are the suites listed above, inside the two build jobs.
 - Scope selection: changes under `platform/ocean-os/` build Ocean; under
   `apps/ocean-surface/` build Surface; `.github/`, `.cargo/` and non-Markdown
   root files build both. Documentation-only changes (repository docs, `AGENTS.md`,
   `events.md`) skip both build jobs but keep the required status names.
   Markdown embedded under source directories counts as code.
-- The daemon step skips by exact name only tests that already failed on
-  `main` (issue #687). A name leaves the list when its test is fixed and is
+- The daemon step skips by exact name only tests that failed on its Linux
+  runner (issue #687). A name leaves the list when its test passes there and is
   never added to make a pull request pass.
 - Release packaging, signing and publishing are separate manual workflows
   (`release.yml`), outside this runbook.

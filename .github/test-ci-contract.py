@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-"""Offline contract checks for automatic root workflows (issue #712).
+"""Offline contract checks for automatic root workflows.
 
-Automatic (event-triggered) CI is build-only: the Build workflow selects
-changed components and runs the two named build jobs, nothing else. The
+Automatic (event-triggered) CI stays small: the Build workflow selects
+changed components and runs the two named build jobs, each of which builds
+its component and then runs the test suites listed here, nothing else. The
 AUTOMATIC_TRIGGERS allowlist below is the single authorization source for
 automatic triggers. It encodes the root AGENTS.md "Automatic Actions"
-contract (small and build-only: changed-component selection, development
-profiles, read-only permissions, bounded timeouts, same-ref cancellation)
-and john's console decision on issue #712. Release workflows keep their own
+contract (changed-component selection, development profiles, read-only
+permissions, bounded timeouts, same-ref cancellation) and the trigger
+allowlist decided on issue #712. Release workflows keep their own
 manual/tag/schedule authority documented in .github/AGENTS.md Ownership.
 Add an entry only with a recorded authorization decision.
 """
 
+import importlib.util
 import pathlib
 import re
 import unittest
@@ -28,6 +30,18 @@ AUTOMATIC_TRIGGERS = {
     "release.yml": {"push"},
     "auto-release.yml": {"schedule"},
 }
+
+# The test commands each build job runs, exactly and in order. None filters or
+# skips a test: fix a failing test instead.
+OCEAN_SUITES = [
+    "cargo test --locked -p ocean-tui",
+    "cargo test --locked -p ocean-daemon",
+    "cargo test --locked -p ocean-agent -p ocean-runtime -p ocean-protocol -p ocean-providers",
+    "cargo test --locked -p ocean-surface-ui",
+]
+SURFACE_SUITES = [
+    "cargo test --locked -p ocean-surface-ui -p ocean-surface-proxy",
+]
 
 
 def source(name: str) -> str:
@@ -73,6 +87,20 @@ def job_blocks(text: str) -> dict:
         elif current is not None:
             jobs[current].append(line)
     return {name: "\n".join(body) for name, body in jobs.items()}
+
+
+def cargo_tests(job: str) -> list:
+    """Every `cargo test` command in a job, with continued lines joined."""
+    joined = re.sub(r"\\\n\s*", "", job)
+    return [m.group(1).strip()
+            for m in re.finditer(r"^\s*(?:- )?(?:run: )?(cargo test\b.*)$", joined, re.M)]
+
+
+def load_scope():
+    spec = importlib.util.spec_from_file_location("scope", HERE / "build-scope.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 class AutomaticTriggerAllowlist(unittest.TestCase):
@@ -126,17 +154,40 @@ class BuildWorkflowContract(unittest.TestCase):
         self.assertIn("needs.scope.result != 'success' || needs.scope.outputs.surface == 'true'",
                       self.jobs["ocean-surface"])
 
-    def test_build_ocean_is_one_locked_build_step_without_test_steps(self):
+    def test_build_ocean_builds_once_then_runs_the_listed_suites(self):
         runs = [line.strip() for line in self.jobs["ocean-os"].splitlines()
                 if line.strip().startswith("- run:")]
         self.assertEqual(runs, [
             "- run: cargo build --locked -p ocean-daemon -p ocean-tui -p ocean-cli "
             "-p ocean-acp -p ocean-mcp",
         ], "Build Ocean must stay a single locked build step")
-        self.assertNotIn("cargo test", self.text)
-        self.assertNotIn("--skip", self.text)
+        self.assertEqual(cargo_tests(self.jobs["ocean-os"]), OCEAN_SUITES)
 
-    def test_build_surface_keeps_only_real_artifact_builds(self):
+    def test_no_step_is_conditional_or_allowed_to_fail(self):
+        for name, job in self.jobs.items():
+            # Steps sit at six spaces; the job's own `if:` is at four.
+            self.assertIsNone(re.search(r"^ {6,}(?:- )?if:", job, re.M), name)
+        self.assertNotIn("continue-on-error", self.text)
+        self.assertNotIn("|| true", self.text)
+
+    def test_surface_tests_run_whichever_side_changes(self):
+        """Surface's native tests read the daemon's source, so a change on
+        either side must select a job that runs them, and a daemon change must
+        not wait for the macOS build."""
+        build_scope = load_scope().build_scope
+        for path, job, runner in (
+            ("platform/ocean-os/crates/ocean-daemon/src/event_adapter.rs", "ocean-os", "ubuntu-latest"),
+            ("apps/ocean-surface/crates/ocean-surface-ui/src/daemon.rs", "ocean-surface", "macos-latest"),
+        ):
+            with self.subTest(path=path):
+                selected = [name for name, chosen
+                            in zip(("ocean-os", "ocean-surface"), build_scope([path])) if chosen]
+                self.assertEqual(selected, [job])
+                self.assertIn(f"runs-on: {runner}", self.jobs[job])
+                self.assertTrue(any("-p ocean-surface-ui" in command
+                                    for command in cargo_tests(self.jobs[job])))
+
+    def test_build_surface_builds_real_artifacts_and_runs_the_listed_suites(self):
         surface = self.jobs["ocean-surface"]
         for command in (
             "trunk build --locked",
@@ -146,13 +197,13 @@ class BuildWorkflowContract(unittest.TestCase):
             "npm run package",
         ):
             self.assertIn(command, surface, command)
+        self.assertEqual(cargo_tests(surface), SURFACE_SUITES)
         self.assertNotIn("npm test", self.text)
         self.assertNotIn("npm run test", self.text)
 
     def test_timeouts_keep_the_authorized_bounds(self):
         self.assertTrue(re.search(r"^\s*timeout-minutes: 5$", self.jobs["scope"], re.M))
-        self.assertTrue(re.search(r"^\s*timeout-minutes: 40$", self.jobs["ocean-os"], re.M),
-                        "Build Ocean keeps its 40-minute build timeout")
+        self.assertTrue(re.search(r"^\s*timeout-minutes: 60$", self.jobs["ocean-os"], re.M))
         self.assertTrue(re.search(r"^\s*timeout-minutes: 60$", self.jobs["ocean-surface"], re.M))
 
     def test_read_only_permissions_and_same_ref_cancellation(self):
@@ -164,17 +215,15 @@ class BuildWorkflowContract(unittest.TestCase):
 
 
 class DevlogAlignment(unittest.TestCase):
-    def test_github_devlog_states_the_build_only_contract(self):
+    def test_github_devlog_states_the_build_and_test_contract(self):
         agents = (HERE / "AGENTS.md").read_text()
         normalized = " ".join(agents.split())
         self.assertIn(
             "one inexpensive scope job plus the two conditional build jobs",
             normalized,
         )
-        self.assertIn("without test suites inside the build jobs", normalized)
-        self.assertNotIn("test suites as steps", agents)
-        self.assertNotIn("added 2026-12-11", agents)
-        self.assertNotIn("cargo test", agents)
+        for suite in OCEAN_SUITES + SURFACE_SUITES:
+            self.assertIn(f"`{suite}`", normalized)
         self.assertIn("test-ci-contract.py", agents)
 
 
