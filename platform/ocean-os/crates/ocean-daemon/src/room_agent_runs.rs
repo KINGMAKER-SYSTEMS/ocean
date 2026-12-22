@@ -503,6 +503,50 @@ mod tests {
     }
 
     #[test]
+    fn arg_path_reads_each_known_key_alone() {
+        assert_eq!(arg_path(&json!({"path": "a.rs"})), Some("a.rs"));
+        assert_eq!(arg_path(&json!({"file_path": "b.rs"})), Some("b.rs"));
+        assert_eq!(arg_path(&json!({"filePath": "c.rs"})), Some("c.rs"));
+        assert_eq!(arg_path(&json!({"file": "d.rs"})), Some("d.rs"));
+    }
+
+    #[test]
+    fn arg_path_prefers_path_over_other_keys() {
+        let args = json!({"file": "d.rs", "filePath": "c.rs", "file_path": "b.rs", "path": "a.rs"});
+        assert_eq!(arg_path(&args), Some("a.rs"));
+        let args = json!({"file": "d.rs", "filePath": "c.rs", "file_path": "b.rs"});
+        assert_eq!(arg_path(&args), Some("b.rs"));
+    }
+
+    #[test]
+    fn arg_path_skips_non_string_values_for_later_keys() {
+        assert_eq!(
+            arg_path(&json!({"path": 42, "file_path": "b.rs"})),
+            Some("b.rs")
+        );
+        assert_eq!(
+            arg_path(&json!({"path": null, "file": "d.rs"})),
+            Some("d.rs")
+        );
+    }
+
+    #[test]
+    fn arg_path_blank_first_string_yields_none() {
+        // The blank filter applies to the first string found, not to the
+        // next candidate key, so a whitespace-only "path" hides "file_path".
+        assert_eq!(arg_path(&json!({"path": "   "})), None);
+        assert_eq!(
+            arg_path(&json!({"path": " \t ", "file_path": "b.rs"})),
+            None
+        );
+    }
+
+    #[test]
+    fn arg_path_empty_object_is_none() {
+        assert_eq!(arg_path(&json!({})), None);
+    }
+
+    #[test]
     fn summarize_takes_first_paragraph() {
         assert_eq!(
             summarize("\n\nFixed the bug.\nDetails.\n\nMore."),
