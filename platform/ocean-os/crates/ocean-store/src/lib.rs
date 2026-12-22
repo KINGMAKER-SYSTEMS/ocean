@@ -102,6 +102,7 @@ mod room_mail_drafts;
 mod room_profile;
 mod room_resources;
 mod room_retirement;
+mod session_messages;
 pub use room_connection::{InitialRoomConnection, RoomConnectionState};
 pub use room_mail_drafts::{
     card_of as room_mail_draft_card_of, MailDispatchReservation, MailDraftDecisionOutcome,
@@ -119,6 +120,7 @@ pub use room_resources::{
 pub use room_retirement::{
     ParticipantAlias, ParticipantAliasPage, RetireParticipantInput, RetiredParticipant,
 };
+pub use session_messages::{SessionMessage, SessionMessageState, SessionMessageStore};
 
 /// A persistent room plus the OLDEST bounded page of its transcript.
 ///

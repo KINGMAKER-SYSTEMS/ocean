@@ -16072,6 +16072,7 @@ argv = ["status", "--requester", "{requester}"]
             include_str!("../../ocean-store/src/room_profile.rs"),
             include_str!("../../ocean-store/src/room_resources.rs"),
             include_str!("../../ocean-store/src/room_retirement.rs"),
+            include_str!("../../ocean-store/src/session_messages.rs"),
         ];
         let store_modules =
             std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../ocean-store/src"))
