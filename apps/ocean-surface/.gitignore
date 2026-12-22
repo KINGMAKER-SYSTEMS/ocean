@@ -16,14 +16,13 @@
 *.key
 xai.key
 
-# Node (legacy-voice runs from here only)
+# Node
 node_modules/
 
 # Rust + Trunk artifacts
 /target/
 **/target/
 /dist/
-crates/ocean-gui/canvas-web/dist/
 
 # Tauri build output (standalone ocean-tauri shell). target/ is covered by
 # **/target/ above; gen/ holds tauri-build's regenerated capability schemas.

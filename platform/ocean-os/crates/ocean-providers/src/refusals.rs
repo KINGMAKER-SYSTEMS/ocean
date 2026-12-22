@@ -308,6 +308,7 @@ mod tests {
     use std::sync::{Mutex, MutexGuard};
 
     use super::*;
+    use crate::{CredentialKind, CredentialSource, ResolvedCredential};
 
     const NOW: i64 = 1_000;
     const MODEL: &str = "model-a";
@@ -356,6 +357,27 @@ mod tests {
                 .into_iter()
                 .collect(),
             ..ProviderEnv::default()
+        }
+    }
+
+    fn provider_config(provider: ProviderId, model: &str, secret: Option<&str>) -> ProviderConfig {
+        ProviderConfig {
+            selection: ModelSelection {
+                provider,
+                model: model.to_owned(),
+                base_url: String::new(),
+                context_window: 0,
+                max_output_tokens: 0,
+            },
+            credential: secret.map(|value| ResolvedCredential {
+                secret: credential(value),
+                source: CredentialSource::Env {
+                    name: "OCEAN_TEST_KEY".to_owned(),
+                },
+                kind: CredentialKind::ApiKey,
+            }),
+            hub: None,
+            account_id: None,
         }
     }
 
@@ -411,6 +433,65 @@ mod tests {
         let projection = RefusalProjection::for_env(&env_with("OCEAN_CONFIG_DIR", dir.path()));
 
         assert!(projection.lookup(&account, MODEL).is_none());
+    }
+
+    #[test]
+    fn projection_for_config_is_none_without_refusals() {
+        let (_dir, store, _fixture) = new_store();
+        let config = provider_config(ProviderId::OpenAi, MODEL, Some("abc"));
+
+        assert!(store.projection_at(NOW).for_config(&config).is_none());
+    }
+
+    #[test]
+    fn projection_for_config_surfaces_a_recorded_refusal() {
+        let (_dir, store, _fixture) = new_store();
+        let account = account_key(&ProviderId::OpenAi, Some(&credential("abc")));
+        write(
+            &store,
+            &account,
+            Some(MODEL),
+            refused(UnreadyReason::QuotaExhausted, Some(NOW + 100)),
+        );
+
+        let details = store.projection_at(NOW).for_config(&provider_config(
+            ProviderId::OpenAi,
+            MODEL,
+            Some("abc"),
+        ));
+
+        assert_eq!(
+            details,
+            Some(UnreadyDetails {
+                unready_reason: Some(UnreadyReason::QuotaExhausted),
+                ready_again_at: Some(NOW + 100),
+            })
+        );
+    }
+
+    #[test]
+    fn projection_for_config_ignores_other_credentials_and_models() {
+        let (_dir, store, _fixture) = new_store();
+        let account = account_key(&ProviderId::OpenAi, Some(&credential("abc")));
+        write(
+            &store,
+            &account,
+            Some(MODEL),
+            refused(UnreadyReason::QuotaExhausted, Some(NOW + 100)),
+        );
+
+        assert!(store
+            .projection_at(NOW)
+            .for_config(&provider_config(ProviderId::OpenAi, MODEL, Some("xyz")))
+            .is_none());
+        assert!(store
+            .projection_at(NOW)
+            .for_config(&provider_config(
+                ProviderId::OpenAi,
+                OTHER_MODEL,
+                Some("abc")
+            ))
+            .is_none());
     }
 
     #[test]

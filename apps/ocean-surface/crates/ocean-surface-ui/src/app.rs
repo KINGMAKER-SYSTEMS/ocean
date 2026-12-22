@@ -1594,6 +1594,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             sig.set(Some(s));
             if became_available {
                 reconnect.reconnect_session();
+                reconnect.fetch_sessions();
                 reconnect.fetch_models();
                 reconnect.fetch_projects();
             }
@@ -1643,9 +1644,8 @@ pub fn App(daemon: Daemon) -> impl IntoView {
     let browser_last_action = daemon.browser_last_action;
     let permission_view = daemon.permission_view;
     // Canvas patch stream (OCEAN-178): patches the agent applied this session,
-    // streamed over the daemon's `surface_patch` SSE event. The GPUI native
-    // shell renders these on a full canvas; the web surface renders a basic
-    // representation so the data is no longer dropped at the transport layer.
+    // streamed over the daemon's `surface_patch` SSE event and drawn by
+    // `crate::canvas::CanvasRender` below.
     let canvas_patches = daemon.canvas_patches;
     // Per-turn overrides (OCEAN-79): reasoning effort + model. Both ride on the
     // next turn's request; `None` leaves the daemon defaults untouched.
@@ -1682,10 +1682,9 @@ pub fn App(daemon: Daemon) -> impl IntoView {
     // same signals. They remain absent while false.
     let show_livekit_controls = RwSignal::new(false);
     let show_phone_dialer = RwSignal::new(false);
-    // Rooms is the primary product workspace in web and Tauri. Start there;
-    // the legacy one-to-one session transcript remains reachable as Direct
-    // messages, rather than making Rooms a slide-over browser or room stage.
-    let show_rooms = RwSignal::new(true);
+    // Direct messages / chat is the default landing view; Rooms remains
+    // reachable explicitly from the app menu and room invite links.
+    let show_rooms = RwSignal::new(false);
     let toggle_sessions = move || {
         let opening = !show_sessions.get_untracked();
         if opening {
@@ -1860,7 +1859,15 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             scope: CommandScope::Session,
             slash: Some("/new"),
             enabled: always,
-            run: Callback::new(move |_| daemon_new_session.new_session()),
+            run: Callback::new(move |_| {
+                show_rooms.set(false);
+                show_sessions.set(false);
+                show_floor.set(false);
+                show_computers.set(false);
+                show_council.set(false);
+                island_mode.set(IslandMode::Closed);
+                daemon_new_session.new_session();
+            }),
         });
         registry.register(Command {
             id: "toggle-files",
@@ -2162,12 +2169,29 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                     crate::host::notify(&title, "Turn complete").await;
                 });
             }
-            if let Some((id, text)) = latest_assistant_text(&turns.get_untracked()) {
+            if let Some((id, text)) = spoken_reply(&turns.get_untracked()) {
                 if last_spoken.get_untracked().as_deref() != Some(id.as_str()) {
                     last_spoken.set(Some(id));
                     crate::tts::speak(text, muted);
                 }
             }
+        }
+    });
+
+    // Voice notice for a long provider wait: one short spoken line per turn once
+    // the wait passes the grace period and no text has arrived (see wait_notice).
+    let wait_notice = RwSignal::new(crate::wait_notice::WaitNotice::default());
+    Effect::new(move |_| {
+        let Some((turn_id, elapsed_s)) = daemon.provider_wait.get() else {
+            return;
+        };
+        let has_text = crate::wait_notice::turn_has_text(&turns.get_untracked(), &turn_id);
+        let (next, line) = wait_notice
+            .get_untracked()
+            .on_wait(&turn_id, elapsed_s, has_text);
+        wait_notice.set(next);
+        if let Some(line) = line {
+            crate::tts::speak(line.to_string(), muted);
         }
     });
 
@@ -2194,6 +2218,12 @@ pub fn App(daemon: Daemon) -> impl IntoView {
         let daemon = daemon_for_deeplink.clone();
         crate::host::on_deep_link(move |raw| match parse_deep_link(&raw) {
             Some(DeepLinkAction::SelectSession(id)) => {
+                show_rooms.set(false);
+                show_sessions.set(false);
+                show_floor.set(false);
+                show_computers.set(false);
+                show_council.set(false);
+                island_mode.set(IslandMode::Closed);
                 daemon.switch_session(id, String::new());
             }
             Some(DeepLinkAction::RedeemRoomInvite { room_key, code }) => {
@@ -2891,8 +2921,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
                         // Agent canvas (OCEAN-178 → OCEAN-248). Folds the
                         // daemon's `surface_patch` stream into a client-side
                         // ledger and renders it spatially — positioned cards +
-                        // SVG edges — instead of a text changelog. The GPUI
-                        // native shell renders the full interactive canvas.
+                        // SVG edges — instead of a text changelog.
                         <crate::canvas::CanvasRender canvas_patches=canvas_patches />
 
                         // Voice Planner is pre-session and mounts directly above
@@ -3322,22 +3351,40 @@ pub fn App(daemon: Daemon) -> impl IntoView {
     }
 }
 
-/// Pull the most recent assistant turn's concatenated text blocks, paired
-/// with its turn id (used to dedupe TTS). Skips thinking + tool output.
-fn latest_assistant_text(turns: &[Turn]) -> Option<(String, String)> {
+/// The one short line spoken when a turn fails before it produced any text.
+const VOICE_FAILURE_LINE: &str = "Sorry, that didn't go through.";
+
+/// What to speak when a turn finishes, paired with the turn id (used to dedupe
+/// TTS):
+/// - the most recent assistant turn's text blocks (thinking and tool output
+///   are skipped), or
+/// - if that turn failed, [`VOICE_FAILURE_LINE`] after any text that arrived
+///   before the failure, so a hands-free user can tell the reply did not
+///   finish. A failed turn is one carrying the `assistant_error` block that
+///   every Surface failure path writes (`daemon::append_turn_error`); the block
+///   itself shows the error.
+///
+/// A turn with neither (a user-cancelled turn, say) speaks nothing.
+fn spoken_reply(turns: &[Turn]) -> Option<(String, String)> {
     let turn = turns.iter().rev().find(|t| t.role == Role::Assistant)?;
     let id = turn.turn_id.clone()?;
     let mut text = String::new();
+    let mut failed = false;
     for block in &turn.blocks {
-        if let Block::Text(buf) = block {
-            text.push_str(buf);
+        match block {
+            Block::Text(buf) => text.push_str(buf),
+            Block::ToolCall { name, .. } if name == crate::daemon::TURN_ERROR_BLOCK => {
+                failed = true
+            }
+            _ => {}
         }
     }
-    let text = text.trim().to_string();
-    if text.is_empty() {
-        None
-    } else {
-        Some((id, text))
+    let text = text.trim();
+    match (text.is_empty(), failed) {
+        (false, false) => Some((id, text.to_string())),
+        (false, true) => Some((id, format!("{text} {VOICE_FAILURE_LINE}"))),
+        (true, true) => Some((id, VOICE_FAILURE_LINE.to_string())),
+        (true, false) => None,
     }
 }
 
@@ -3443,16 +3490,113 @@ mod tests {
         initial_planner_context, island_open_visibility, parse_deep_link, planner_candidates,
         run_slash, selected_planner_context, should_handle_recall_shortcut,
         should_handle_sessions_shortcut, should_submit_composer_key, slash_takes_arguments,
-        thinking_arg, thinking_usage_hint, token_footprint_chip, token_usage_label, topmost_reveal,
-        window_escape_should_handle, DeepLinkAction, PlannerAction, PlannerContext,
+        spoken_reply, thinking_arg, thinking_usage_hint, token_footprint_chip, token_usage_label,
+        topmost_reveal, window_escape_should_handle, DeepLinkAction, PlannerAction, PlannerContext,
         PlannerWorkflowFailureStage, PlannerWorkflowOps, PlannerWorkflowRequest, RevealSurface,
         RevealVisibility, ThinkingArg, COMPOSER_MAX_HEIGHT_PX, COMPOSER_MIN_HEIGHT_PX,
+        VOICE_FAILURE_LINE,
     };
     use crate::daemon::{Daemon, ProjectInfo, TokenStats, WorktreeInfo};
     use crate::palette::{Command, CommandRegistry, CommandScope};
     use futures_util::future::LocalBoxFuture;
     use futures_util::FutureExt;
     use leptos::prelude::*;
+
+    // ── Spoken reply on turn finish ─────────────────────────────────────
+
+    fn error_block(turn_id: &str) -> crate::model::Block {
+        // The exact block every Surface failure path writes
+        // (`daemon::append_turn_error`).
+        crate::model::Block::ToolCall {
+            call_id: format!("turn-error-{turn_id}"),
+            name: crate::daemon::TURN_ERROR_BLOCK.into(),
+            args_preview: String::new(),
+            output: "local model is busy".into(),
+            status: crate::model::ToolStatus::Err,
+            expanded: true,
+        }
+    }
+
+    fn assistant(turn_id: &str, blocks: Vec<crate::model::Block>) -> crate::model::Turn {
+        let mut turn = crate::model::Turn::assistant(turn_id.into());
+        turn.blocks = blocks;
+        turn
+    }
+
+    #[test]
+    fn spoken_reply_speaks_the_text_of_a_finished_turn() {
+        let turns = vec![
+            crate::model::Turn::user("hi"),
+            assistant(
+                "t1",
+                vec![crate::model::Block::Text("  Hello there. ".into())],
+            ),
+        ];
+        assert_eq!(
+            spoken_reply(&turns),
+            Some(("t1".to_string(), "Hello there.".to_string()))
+        );
+    }
+
+    #[test]
+    fn spoken_reply_speaks_a_short_failure_line_when_a_turn_failed_before_any_text() {
+        // Busy local model, hung model, connect error: the turn ends with only
+        // the error block. A hands-free user must hear that it failed.
+        let turns = vec![
+            crate::model::Turn::user("what's on my calendar"),
+            assistant("t1", vec![error_block("t1")]),
+        ];
+        assert_eq!(
+            spoken_reply(&turns),
+            Some(("t1".to_string(), VOICE_FAILURE_LINE.to_string()))
+        );
+    }
+
+    #[test]
+    fn spoken_reply_prefers_partial_text_over_the_failure_line() {
+        // Some text already streamed before the error: speak that, then the
+        // failure line, so a hands-free user can tell the reply did not finish.
+        let turns = vec![assistant(
+            "t1",
+            vec![
+                crate::model::Block::Text("Here is part".into()),
+                error_block("t1"),
+            ],
+        )];
+        assert_eq!(
+            spoken_reply(&turns),
+            Some((
+                "t1".to_string(),
+                format!("Here is part {VOICE_FAILURE_LINE}")
+            ))
+        );
+    }
+
+    #[test]
+    fn spoken_reply_stays_silent_for_a_turn_with_no_text_and_no_error() {
+        // A user-cancelled turn finishes with no error block: no failure line.
+        let thinking = crate::model::Block::Thinking {
+            content: "hmm".into(),
+            expanded: false,
+        };
+        assert_eq!(spoken_reply(&[assistant("t1", vec![thinking])]), None);
+        assert_eq!(spoken_reply(&[crate::model::Turn::user("hi")]), None);
+    }
+
+    #[test]
+    fn spoken_reply_ignores_tool_errors_that_are_not_the_turn_error() {
+        // An ordinary failed tool call is part of a working turn, not a failed
+        // turn: it must not trigger the failure line.
+        let tool_err = crate::model::Block::ToolCall {
+            call_id: "c1".into(),
+            name: "bash".into(),
+            args_preview: String::new(),
+            output: "exit 1".into(),
+            status: crate::model::ToolStatus::Err,
+            expanded: false,
+        };
+        assert_eq!(spoken_reply(&[assistant("t1", vec![tool_err])]), None);
+    }
 
     // ── Composer slash dispatch ─────────────────────────────────────────
 

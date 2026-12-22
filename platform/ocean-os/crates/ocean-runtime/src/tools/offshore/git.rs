@@ -505,6 +505,45 @@ mod tests {
     }
 
     #[test]
+    fn job_repo_args_rejects_missing_or_mistyped_fields() {
+        assert_eq!(job_repo_args(&json!({})).unwrap_err(), "missing 'job'");
+        assert_eq!(
+            job_repo_args(&json!({"job": "j1"})).unwrap_err(),
+            "missing 'repo'"
+        );
+        assert_eq!(
+            job_repo_args(&json!({"job": 5, "repo": "r"})).unwrap_err(),
+            "missing 'job'"
+        );
+        assert_eq!(
+            job_repo_args(&json!({"job": "j1", "repo": 7})).unwrap_err(),
+            "missing 'repo'"
+        );
+    }
+
+    #[test]
+    fn job_repo_args_refuses_unsafe_job_ids() {
+        for job in ["../x", "a;b", "-j", "a b", ""] {
+            let err = job_repo_args(&json!({"job": job, "repo": "r"})).unwrap_err();
+            assert!(err.contains("invalid job id"), "{job}: {err}");
+        }
+    }
+
+    #[test]
+    fn job_repo_args_accepts_clone_urls_and_rejects_bad_repo_names() {
+        for repo in [
+            "git@github.com:me/ocean-os.git",
+            "https://github.com/me/ocean-os",
+        ] {
+            let args = json!({"job": "j1", "repo": repo});
+            let (job, out) = job_repo_args(&args).unwrap();
+            assert_eq!((job, out), ("j1", repo));
+        }
+        let err = job_repo_args(&json!({"job": "j1", "repo": "bad name"})).unwrap_err();
+        assert!(err.contains("invalid repo name"), "{err}");
+    }
+
+    #[test]
     fn resolve_dest_pins_the_cwd_contract() {
         // Absolute paths pass through untouched, whatever the binding.
         assert_eq!(

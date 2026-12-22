@@ -1,17 +1,16 @@
 //! Spatial render of the agent's canvas patch stream on the **web** surface
 //! (OCEAN-248).
 //!
-//! The GPUI native shell (`ocean-gui`) applies each `surface_patch` envelope to a
-//! full `CanvasLedger` and draws a real canvas; before this module the web surface
-//! only listed `"N patch(es)"` + raw ids — the agent drew a picture and the human
-//! got a changelog. This is the web's own (Leptos/WASM) port of that idea:
+//! Each `surface_patch` envelope is applied to a ledger and drawn as a real
+//! canvas; before this module the web surface only listed `"N patch(es)"` + raw
+//! ids — the agent drew a picture and the human got a changelog.
 //!
 //! - [`WebCanvasLedger`] is a client-side ledger that folds the
 //!   [`SurfacePatch`](crate::daemon::SurfacePatch) op stream into a live
-//!   `id → component` map plus an edge list. It mirrors the *data* decisions of
-//!   the native `CanvasLedger` (placement allocation for rect-less upserts, move /
-//!   resize / delete / connect / disconnect / group, edge cleanup on delete) so
-//!   the same patch stream yields the same spatial layout on both surfaces.
+//!   `id → component` map plus an edge list. It owns the *data* decisions
+//!   (placement allocation for rect-less upserts, move / resize / delete /
+//!   connect / disconnect / group, edge cleanup on delete) so the same patch
+//!   stream always yields the same spatial layout.
 //! - [`CanvasRender`] turns that ledger into a positioned scene: each component is
 //!   an absolutely-positioned card at its canvas `x/y`, edges are SVG lines
 //!   underneath. The whole scene is wrapped in a transform that fits all content
@@ -32,9 +31,9 @@ use crate::daemon::{
     LamportClock, MergeDecision, SurfacePatch, SurfacePatchEnvelope,
 };
 
-/// The canvas an agent draws to when it names no other. Mirrors the native
-/// `DEFAULT_CANVAS_ID` and the `canvas:main` default used across the surface
-/// protocol — the tab strip selects this canvas first when it is present.
+/// The canvas an agent draws to when it names no other. Mirrors the
+/// `canvas:main` default used across the surface protocol — the tab strip
+/// selects this canvas first when it is present.
 pub const DEFAULT_CANVAS_ID: &str = "canvas:main";
 
 /// A rendered edge line segment: `(x1, y1, x2, y2, kind_class, label)` in scene
@@ -42,8 +41,8 @@ pub const DEFAULT_CANVAS_ID: &str = "canvas:main";
 type EdgeLine = (f32, f32, f32, f32, &'static str, Option<String>);
 
 // ===========================================================================
-// Placement constants (mirror ocean-gui canvas/layout.rs so rect-less upserts
-// land in the same grid the native surface uses).
+// Placement constants. Rect-less upserts land in this grid; keep the values
+// stable so a replayed patch stream lays out the same way.
 // ===========================================================================
 
 const DEFAULT_COMPONENT_WIDTH: f32 = 320.0;
@@ -95,10 +94,8 @@ pub struct LedgerComponent {
 }
 
 /// Semantic of an edge between two components. The web wire mirror carries the
-/// edge kind as a bare `Option<String>` (unlike the native `ocean-gui` ledger,
-/// which resolves it to an enum); this is the web renderer's own resolution of
-/// that string, matching the native `EdgeKind` variants so a flow / dependency /
-/// reference edge reads the same on both surfaces.
+/// edge kind as a bare `Option<String>`; this is the web renderer's own
+/// resolution of that string into flow / dependency / reference.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EdgeKind {
     Flow,
@@ -120,7 +117,7 @@ pub struct LedgerEdge {
 
 /// The client-side canvas state, folded from the patch stream. Insertion order is
 /// preserved (a `Vec` keyed by id) so the same patch sequence always renders the
-/// same scene — matching the native ledger's `IndexMap` ordering guarantee.
+/// same scene.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WebCanvasLedger {
     pub canvas_id: String,
@@ -195,9 +192,8 @@ impl WebCanvasLedger {
         self.components.iter_mut().find(|c| c.id == id)
     }
 
-    /// Fold one patch op into the ledger. Mirrors the native
-    /// `CanvasLedger::apply_inner` decisions (sans provenance/revision, which the
-    /// web render doesn't surface).
+    /// Fold one patch op into the ledger (sans provenance/revision, which the web
+    /// render doesn't surface).
     ///
     /// This is the raw apply; the convergent-merge gate lives in
     /// [`apply_envelope`](Self::apply_envelope), which is what
@@ -249,7 +245,7 @@ impl WebCanvasLedger {
             // Selection / focus / viewport / layout / group don't change the
             // spatial scene this renderer draws (no selection chrome, no
             // interactive viewport yet — see the progressive-scope note). They're
-            // valid no-ops here; the native shell honors them fully.
+            // valid no-ops here.
             SurfacePatch::Focus { .. }
             | SurfacePatch::Select { .. }
             | SurfacePatch::SetViewport { .. }
@@ -295,8 +291,7 @@ impl WebCanvasLedger {
     }
 
     /// Find the first grid slot of `width`×`height` that doesn't overlap any
-    /// existing component. Mirrors `ocean-gui`'s `next_available_slot` so rect-less
-    /// components land in the same predictable grid on both surfaces.
+    /// existing component, so rect-less components land in a predictable grid.
     fn allocate_slot(&self, width: f32, height: f32) -> Rect {
         for row in 0..SLOT_SCAN_ROWS {
             for column in 0..SLOT_SCAN_COLUMNS {
@@ -343,9 +338,8 @@ impl WebCanvasLedger {
 // Multi-canvas ledger (OCEAN-257)
 // ===========================================================================
 
-/// Maximum number of canvases the web multi-ledger retains (OCEAN-278). Mirrors
-/// the native [`MAX_CANVASES`](../../ocean_gui/shell/canvas/ledger_set/constant.MAX_CANVASES.html)
-/// intent: a real session holds a handful of canvases at once; past this the
+/// Maximum number of canvases the web multi-ledger retains (OCEAN-278). A real
+/// session holds a handful of canvases at once; past this the
 /// least-recently-active ones are dropped so a session that keeps naming fresh
 /// canvas ids can't grow the rendered set without bound. Eviction is a backstop —
 /// sized so ordinary multi-canvas work never trips it.
@@ -721,8 +715,8 @@ fn clip(s: &str) -> String {
     out
 }
 
-/// Resolve an optional edge-kind string into [`EdgeKind`], matching the native
-/// `EdgeKind::from_opt` (a missing kind reads as `reference`).
+/// Resolve an optional edge-kind string into [`EdgeKind`] (a missing kind reads
+/// as `reference`).
 fn edge_kind_from_opt(kind: Option<&str>) -> EdgeKind {
     match kind {
         None => EdgeKind::Reference,
@@ -739,7 +733,7 @@ fn edge_kind_from_opt(kind: Option<&str>) -> EdgeKind {
 
 /// The coarse visual family a component kind reads as. Drives the card's CSS
 /// modifier class so a workflow node, a brief, and a stat look distinct without
-/// porting the native per-template pixel layout (progressive scope).
+/// a per-template pixel layout (progressive scope).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CardFamily {
     /// brief_card / proposal / generic card.
@@ -767,9 +761,9 @@ impl CardFamily {
     }
 }
 
-/// Map an agent `kind`/template string onto a [`CardFamily`]. Mirrors the native
-/// `ComponentKind::from_patch_kind` collapse rules (exact primitives first, then
-/// the `_card`/`_node`/`_column`/`_frame` suffix families), defaulting to a card.
+/// Map an agent `kind`/template string onto a [`CardFamily`]: exact primitives
+/// first, then the `_card`/`_node`/`_column`/`_frame` suffix families, defaulting
+/// to a card.
 pub fn card_family(kind: &str) -> CardFamily {
     match kind {
         "card" => CardFamily::Card,
@@ -799,7 +793,7 @@ pub fn card_body(component: &LedgerComponent) -> Option<String> {
     Some(raw.lines().next().unwrap_or(&raw).to_string())
 }
 
-/// A non-empty string field on a JSON object (mirrors the native `str_slot`).
+/// A non-empty string field on a JSON object.
 fn str_slot(content: &Value, key: &str) -> Option<String> {
     content
         .get(key)
@@ -833,8 +827,7 @@ pub fn node_status(component: &LedgerComponent) -> Option<(String, &'static str)
 }
 
 /// The two screen-space points an edge connects: the pair of edge-midpoint
-/// anchors (one per rect) closest to each other. Mirrors the native
-/// `edge_endpoints` so the web edges route like the native ones.
+/// anchors (one per rect) closest to each other.
 pub fn edge_endpoints(from: &Rect, to: &Rect) -> ((f32, f32), (f32, f32)) {
     let anchors = |r: &Rect| {
         [
@@ -875,7 +868,7 @@ fn edge_kind_class(kind: &EdgeKind) -> &'static str {
 // ===========================================================================
 
 /// Outer padding (canvas units) left around the component bbox so cards don't sit
-/// flush against the panel edge — the web analogue of the native `FIT_PADDING`.
+/// flush against the panel edge.
 const FIT_PADDING: f32 = 40.0;
 
 /// Fixed height (CSS px) of the spatial canvas viewport in the surface. The scene
@@ -895,8 +888,8 @@ const VIEWPORT_HEIGHT_PX: f32 = 340.0;
 ///
 /// **Progressive scope (intentionally deferred, see ticket):** interactive
 /// pan/zoom, selection/focus chrome, drag-to-move, and pixel-exact per-template
-/// layouts (port chips, tally rows, etc.) are *not* ported — the native GPUI shell
-/// owns the rich editor. This delivers the core deliverable: patches route to the
+/// layouts (port chips, tally rows, etc.) are *not* implemented. This delivers
+/// the core deliverable: patches route to the
 /// canvas they name, multiple canvases coexist, and each renders as positioned
 /// visual components+edges instead of a count. The scene auto-fits, so it stays
 /// readable as the agent adds cards; a "fit to content" static camera stands in
@@ -1682,7 +1675,7 @@ mod tests {
     }
 
     // ----- Convergent merge (OCEAN-270) ------------------------------------
-    // The web ledger applies the same per-component LWW as the SDK/native: two
+    // The web ledger applies the same per-component LWW as the SDK: two
     // concurrent edits to the same component converge to a deterministic winner
     // regardless of arrival order; edits to different components both land; a
     // stale/superseded patch can't stomp a newer one; a replay is a no-op.
@@ -1692,8 +1685,8 @@ mod tests {
     }
 
     /// Seed a component with a versioned upsert at rev 0, so a subsequent
-    /// versioned move at rev ≥ 1 cleanly supersedes it (mirrors the native
-    /// `seed_component`). Without a version the seed would be clock-assigned a rev
+    /// versioned move at rev ≥ 1 cleanly supersedes it.
+    /// Without a version the seed would be clock-assigned a rev
     /// that can outrun a peer move's rev and wrongly drop it — that mixing only
     /// happens in tests; over the wire every agent patch is unversioned and
     /// clock-ordered by arrival.

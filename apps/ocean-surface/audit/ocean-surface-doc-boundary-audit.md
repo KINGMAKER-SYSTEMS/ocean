@@ -2,6 +2,8 @@
 
 2026-07-01: F-03/F-04 wording remediated (transitional framing); structural fix tracked as orchestration-plan Wave B4.
 
+2026-12-22: the GPUI desktop crate and the JavaScript voice client were deleted. Findings and gaps that were only about them are closed below.
+
 Scope: documentation/config audit only. I inspected the top-level README/CLAUDE/AGENTS/handoff, `docs/`, extension manifest/docs, visible Markdown files, and Cargo/TOML crate maps. No source/docs were edited; this file is the only audit artifact.
 
 Intended boundary under audit:
@@ -35,17 +37,13 @@ Intended boundary under audit:
   - `README.md:3-9`:
     > `One Rust + Leptos app, built once, shipped three ways:`
     > `Browser PWA` / `Native macOS` / `Native iOS`
-  - `README.md:20-25` workspace table lists only `ocean-surface-ui`, `ocean-surface-proxy`, `ocean-surface-app`, and `legacy-voice`.
+  - `README.md:20-25` workspace table lists only `ocean-surface-ui`, `ocean-surface-proxy`, `ocean-surface-app`, and the JavaScript voice client.
 - Severity: **High**
-- Why it conflicts: it omits the intended surface scope: GUI, TUI, extension, and Ocean Browser. It also conflicts with the actual workspace including `crates/ocean-gui`.
+- Why it conflicts: it omits the intended surface scope: GUI, TUI, extension, and Ocean Browser.
 - Recommended wording:
   > Ocean Surface(s) is the user-facing surfaces workspace for Ocean: web/PWA, native GUI, TUI, voice, browser extension, and Ocean Browser. These surfaces do not own agent brain/runtime state; they render, capture input, and steer `ocean-os` over the product protocol.
 - Recommended workspace table additions:
-  > `crates/ocean-gui/` — native desktop GUI surface.
-  >
   > `extension/` — browser extension side-panel surface.
-  >
-  > `legacy-voice/` or successor voice crate — voice surface / migration reference.
   >
   > `crates/ocean-tui/` — planned/owned TUI surface, or note if transitional elsewhere.
   >
@@ -99,37 +97,9 @@ Intended boundary under audit:
   > `ocean-surface` serves user-facing UI bundles and surfaces. `ocean-os` owns provider/tool credentials, backend provider calls, protocol, daemon runtime, and secure deployment/backend configuration. Any web edge/proxy in this repo is temporary/dev-only unless explicitly approved.
 - Move/rename action: move run-state/credential/deployment notes into a private ops runbook; replace secrets with placeholders; document the surface proxy as temporary if kept.
 
-### F-06 — Legacy voice docs contradict provider-credential ownership
+### F-06, F-07 — Closed
 
-- Paths / conflicting claims:
-  - `legacy-voice/README.md:7-9`:
-    > `ocean-voice owns no agent logic, no provider credentials, and no sessions. The Ocean runtime owns all of that.`
-  - `legacy-voice/README.md:40`:
-    > `src/web-server.mjs — Web/PWA connector (:8790): serves the PWA, proxies xAI STT/TTS, forwards prompts.`
-  - `legacy-voice/README.md:54-55`:
-    > `xAI API key (XAI_API_KEY) for speech: browser STT, web TTS, and desktop TTS all use xAI Grok.`
-  - `legacy-voice/README.md:97-99`:
-    > `Credentials come from the environment (or, for the desktop daemon's xAI key, an optional XAI_SETTINGS_FILE). The Ocean runtime holds the model/provider keys.`
-  - `legacy-voice/README.md:106-107`:
-    > `xAI Grok is the only TTS engine ...`
-- Severity: **High**
-- Why it conflicts: the doc says voice owns no provider credentials, but then documents xAI key/config and xAI provider proxying inside the voice package.
-- Recommended wording:
-  > The voice surface owns microphone capture, voice UX, playback, and spoken-status presentation. STT/TTS provider credentials and provider calls are daemon/backend responsibilities in `ocean-os`; this surface calls backend speech endpoints. Any local xAI adapter here is legacy/transitional and not canonical.
-- Move/rename action: migrate provider-key sections to `ocean-os` docs; rename `src/daemon.mjs` language to `voice helper` or `voice service` if it remains to avoid confusing it with Ocean Current.
-
-### F-07 — Legacy voice docs position TUI/CLI as external peer clients without current repo ownership clarity
-
-- Paths / conflicting claims:
-  - `legacy-voice/README.md:3-5`:
-    > `A voice surface ... in the same spirit as ocean-cli and ocean-tui.`
-  - `legacy-voice/README.md:13-28` architecture diagram includes:
-    > `Terminal ... cli.mjs ... ocean-daemon owns sessions, tools, provider calls, permissions`
-- Severity: **Medium**
-- Why it conflicts: the intended boundary says TUI is a user-facing surface owned by the surface(s) repo. The doc uses older product names and does not identify where TUI belongs now. CLI ownership is also undefined.
-- Recommended wording:
-  > Voice is one of the Ocean Surfaces alongside GUI, TUI, web/PWA, extension, and Ocean Browser. All are steering surfaces over Ocean Current. If a CLI remains, classify it explicitly as a developer/admin client or include it in the surfaces ownership matrix.
-- Move/rename action: add/update a surfaces ownership matrix; document TUI migration if it remains in `ocean-os` code today.
+Both described the README of the JavaScript voice client, which was deleted on 2026-12-22.
 
 ### F-08 — Extension docs treat browser product scope as mostly `ocean-os` browser tooling, not a surface product
 
@@ -159,33 +129,19 @@ Intended boundary under audit:
 - Recommended wording:
   > Renders transcript, components, voice controls, and session selectors/views; daemon-owned sessions remain in `ocean-os`.
 
-### F-10 — Cargo workspace map includes GUI but top-level docs omit it; default workflow centers the proxy
+### F-10 — Default workflow centers the proxy
 
-- Paths / conflicting claims:
-  - `Cargo.toml:3-6`:
-    > workspace members include `crates/ocean-gui`
-  - `Cargo.toml:8-15`:
+- Path / conflicting claim:
+  - `Cargo.toml:7-14`:
     > `cargo build (no -p) builds only the native proxy ... default-members = ["crates/ocean-surface-proxy"]`
-    > `crates/ocean-gui is the native GPUI desktop face. It is intentionally not a default member so cargo build keeps the existing proxy-focused workflow.`
 - Severity: **Medium**
-- Why it conflicts: the config confirms GUI belongs in this repo, but README/AGENTS/CLAUDE do not reflect that. The default build/workflow centers a proxy that currently has backend/provider responsibilities.
-- Recommended wording:
-  > `crates/ocean-gui` is a first-class native GUI surface in the surfaces workspace.
-  >
-  > `cargo build` defaults to the dev web server only for legacy workflow reasons; user-facing targets are built explicitly (`ocean-gui`, `ocean-surface-ui`, extension bundle, etc.). Provider/backend duties remain in `ocean-os`.
+- Why it conflicts: the default build/workflow centers a proxy that currently has backend/provider responsibilities.
 - Move/rename action: once backend/provider proxy duties move out, rename/re-scope `ocean-surface-proxy` and consider changing `default-members` or comments so proxy is not presented as the repo’s central target.
+- The half of this finding about the GPUI desktop crate closed when that crate was deleted on 2026-12-22.
 
-### F-11 — Legacy voice system prompt mentions local voice “sessions/turns/runtime snapshots” as surface-owned storage
+### F-11 — Closed
 
-- Paths / conflicting claims:
-  - `legacy-voice/config/voice-agent-instructions.md:47-56`:
-    > `The voice home is the visible place for user-facing voice-agent notes, docs, presentations, scripts, state, sessions, turns, voices, and workspace files.`
-    > `The voice state folder stores latest transcript, latest response, spoken summary, voice choice, and runtime snapshots.`
-  - Same file `:74-85` correctly says runtime owns requests, sessions, event streams, etc.
-- Severity: **Medium**
-- Why it conflicts: it blurs UI scratch/transcript storage with authoritative runtime sessions/snapshots, which should be `ocean-os` owned.
-- Recommended wording:
-  > The voice home stores user-visible notes, docs, transcripts, UI scratch artifacts, and per-turn display files. Authoritative sessions, runtime state, event storage, and backend snapshots live in Ocean Current / `ocean-os`.
+It described the system prompt of the JavaScript voice client, which was deleted on 2026-12-22.
 
 ## Missing docs / gaps
 
@@ -194,9 +150,9 @@ Intended boundary under audit:
    - `ocean-os`: daemon/runtime, sessions, protocol types, providers, tools, permissions, backend services, event streams.
 2. **TUI surface docs are missing.** The root docs currently assign TUI to `ocean-os`, and this repo has no visible TUI crate/doc/roadmap. Add a TUI entry or transitional migration note.
 3. **Ocean Browser docs are missing.** Extension docs discuss browser tools, but there is no product doc for Ocean Browser as a surface/product or standalone Chromium fork.
-4. **GUI is under-documented.** `crates/ocean-gui` exists in `Cargo.toml` and has `MODEL_PICKER_SPEC.md`, but README/AGENTS/CLAUDE omit it from the workspace map.
+4. Closed: the GPUI desktop crate was deleted.
 5. **Extension is missing from top-level repo map.** `extension/` and `docs/ocean-extension-context.md` exist, but README/AGENTS/CLAUDE do not list extension as a first-class surface.
-6. **Voice is still documented as `legacy-voice`.** Intended boundary makes voice a first-class surface; add current voice-surface docs and mark exactly what is legacy vs canonical.
+6. Closed: the JavaScript voice client was deleted; voice lives in `crates/ocean-surface-ui/src/voice/`.
 7. **Provider/backend migration doc is missing.** Because several docs currently route xAI/STT/TTS/Maps through surface proxy, add a short migration plan: provider credentials and `/api/stt`/`/api/tts`/Maps backend move to `ocean-os`, surface calls backend protocol only.
 8. **Plural naming is unresolved.** The task names `ocean-surface/ocean-surfaces`; docs only use singular `ocean-surface`. Decide whether the repo/product should be renamed to `ocean-surfaces` or keep repo singular with docs explaining it is the surfaces workspace.
 9. **Generated HTML docs should be regenerated after Markdown/source updates.** `docs/ocean-extension-context.html` and `docs/ocean-extension-manifesto.html` duplicate extension boundary language; update their source or regenerate after correcting ownership wording.
@@ -206,8 +162,6 @@ Intended boundary under audit:
 
 - `crates/ocean-surface-ui/Cargo.toml` — dependency/features only; comments align with WASM UI surface.
 - `crates/ocean-surface-proxy/Cargo.toml` — package/dependency metadata only; the name reinforces proxy scope but the conflicting claims are in docs above.
-- `crates/ocean-gui/Cargo.toml` — confirms GUI crate exists; no bad description, but lacks package description.
 - `Trunk.toml` — web serving config only.
 - `extension/manifest.json` — describes the extension as an Ocean cockpit and grants daemon host permission; no direct ownership conflict, but extension should be added to top-level docs.
 - `extension/background.js`, `extension/sidepanel.html`, `extension/sidepanel.js` — implementation comments only; no boundary conflict found.
-- `crates/ocean-gui/assets/icons/ocean-gui/README.md` — icon provenance only.

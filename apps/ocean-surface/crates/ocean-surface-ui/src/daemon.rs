@@ -193,6 +193,22 @@ fn project_session_cwd(root: &str) -> Option<String> {
     }
 }
 
+/// Resolve the `workspace_root` sent to `POST /v1/agent/sessions`.
+///
+/// A fresh launch or `⌘N` / `/new` leaves `cwd` empty when no project is
+/// selected, whereas the daemon refuses to guess a directory when both `cwd`
+/// and `project_id` are empty. Fall back to [`CHAT_WORKSPACE_ROOT`] (`/tmp`)
+/// for projectless chats while preserving explicit workspace roots and
+/// project-backed sessions verbatim.
+fn effective_session_create_cwd<'a>(cwd: &'a str, project_id: Option<&str>) -> &'a str {
+    let trimmed = cwd.trim();
+    if trimmed.is_empty() && project_id.is_none() {
+        CHAT_WORKSPACE_ROOT
+    } else {
+        trimmed
+    }
+}
+
 /// Default LiveKit room the header "Join room call" entry targets when no
 /// proxy config seeded one (native shell has no proxy in front). Mirrors the
 /// proxy's `DEFAULT_LIVEKIT_ROOM_ID`.
@@ -285,8 +301,7 @@ pub struct ComponentEventRequest {
 // so this WASM crate can deserialize the EXACT JSON the daemon streams on a
 // `surface_patch` SSE frame — without taking a build dependency on the ocean-os
 // workspace (this crate already mirrors every other daemon wire type the same
-// way: `ToolCallSummary`, `ToolResult`, etc.). The GPUI shell carries the same
-// mirror in `ocean-gui/src/shell/canvas/patch.rs`; the wire contract is fixed in
+// way: `ToolCallSummary`, `ToolResult`, etc.). The wire contract is fixed in
 // `ocean-os/crates/ocean-agent-sdk/src/lib.rs`.
 //
 // Wire-contract notes (must match the SDK or patches silently route to `Other`):
@@ -519,7 +534,7 @@ impl SurfacePatch {
 
 // ---------------------------------------------------------------------------
 // Convergent-merge types (OCEAN-270) — mirror of
-// `ocean-agent-sdk::surface_merge`, exactly as the native `ocean-gui` mirror.
+// `ocean-agent-sdk::surface_merge`.
 //
 // The web surface folds the agent patch stream into a `WebCanvasLedger`; this is
 // the per-component LWW that makes two concurrent edits to the same component
@@ -696,10 +711,9 @@ pub struct SurfacePatchEnvelope {
     pub version: Option<ComponentVersion>,
 }
 
-/// One canvas patch the web surface has received and stored for rendering. The
-/// full GPUI-style canvas (a `CanvasLedger` with placement, hit-testing, and a
-/// rendered scene) is not yet ported to the web; this keeps the daemon's patch
-/// stream visible (and inspectable) on the web surface instead of dropping it.
+/// One canvas patch the web surface has received and stored for rendering. This
+/// keeps the daemon's patch stream visible (and inspectable) on the web surface
+/// instead of dropping it; `crate::canvas` folds the entries into a scene.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CanvasPatchEntry {
     /// Canvas this patch targets (e.g. `canvas:main`).
@@ -818,8 +832,7 @@ pub enum AgentEvent {
     /// The agent applied one or more validated patches to a canvas surface
     /// (GPUI Masterbuild Slice 3, daemon side). Each patch is a fully-stamped
     /// [`SurfacePatchEnvelope`] (session/surface/canvas/actor/timestamp). The
-    /// GPUI native shell applies these to its `CanvasLedger`; the web surface
-    /// records them into `canvas_patches` and renders a basic representation.
+    /// surface records them into `canvas_patches` and renders them.
     ///
     /// This mirrors the daemon's `AgentTurnEvent::SurfacePatch` wire shape
     /// exactly (`ocean-os/crates/ocean-agent-sdk/src/lib.rs`, internally tagged
@@ -901,6 +914,33 @@ pub enum AgentEvent {
         #[serde(default)]
         resets_in_secs: Option<u64>,
     },
+    /// A provider call failed and is being retried (rate limit, connection
+    /// drop, server error). Transient status, not transcript content: the
+    /// reducer shows a short "Retrying…" line and clears it when the turn makes
+    /// progress again. `reason` is a short fixed phrase, never raw provider text.
+    ProviderRetrying {
+        #[serde(default)]
+        session_id: String,
+        turn_id: String,
+        /// The attempt that just failed (1-based).
+        #[serde(default)]
+        attempt: u32,
+        #[serde(default)]
+        max_attempts: u32,
+        #[serde(default)]
+        reason: String,
+    },
+    /// A local-route turn is waiting at the model gate. Transient status, not
+    /// transcript content: the reducer shows a short "Waiting for local model…"
+    /// line for the live turn and clears it on the next progress, and voice says
+    /// one line after a grace period (see `wait_notice`).
+    ProviderWaiting {
+        #[serde(default)]
+        session_id: String,
+        turn_id: String,
+        #[serde(default)]
+        elapsed_s: u64,
+    },
     #[serde(other)]
     Other,
 }
@@ -919,9 +959,12 @@ pub enum AgentEvent {
 /// and permission events (OCEAN-64), each needing a manual addition here.
 ///
 /// Adding a daemon event is therefore a ONE-LINE change in this file: add its
-/// snake_case name below. The `agent_event_names_cover_all_variants` test fails
-/// the build if an `AgentEvent` variant has no matching entry here, so drift
-/// surfaces at `cargo test` rather than as a silent runtime drop.
+/// snake_case name below. The `agent_event_names_map_to_real_variants` test
+/// reads `agent_event_type_name` from the daemon's `event_adapter.rs` and fails
+/// if any daemon-emitted event is missing from both `AGENT_EVENT_NAMES` and the
+/// explicit unsubscribed list, or if an entry here matches no `AgentEvent`
+/// variant — so drift surfaces at `cargo test` rather than as a silent runtime
+/// drop.
 ///
 /// NOTE: the daemon also emits an out-of-band `event: error` RESET frame
 /// (published `agent_events_error`: `live_lag`, `anchor_unavailable`,
@@ -952,6 +995,8 @@ pub(crate) const AGENT_EVENT_NAMES: &[&str] = &[
     "steering_delivered",
     "model_rerouted",
     "account_switched",
+    "provider_retrying",
+    "provider_waiting",
 ];
 
 /// Status-line infix for a `model_rerouted` notice. The notice text starts with
@@ -960,13 +1005,45 @@ const REROUTE_STATUS_MARKER: &str = " unavailable — running on ";
 /// Status-line infix for an `account_switched` notice (`{provider}: {from} → {to}`).
 const ACCOUNT_STATUS_MARKER: &str = " → ";
 
-/// Clears a reroute or account notice from the status line. Called on the next
-/// progress, turn start or turn finish so a stale notice never outlives its turn.
-fn clear_notice_status(status: RwSignal<String>) {
-    let stale = status
-        .with_untracked(|s| s.contains(REROUTE_STATUS_MARKER) || s.contains(ACCOUNT_STATUS_MARKER));
+/// Clears a transient status notice (a retry line, or a reroute/account
+/// notice) from the status line. Called on the next progress, turn start or
+/// turn finish, so a stale notice never outlives its turn. An admitted finish
+/// then writes its own result status; a stale one never owns the status line,
+/// so without this the notice would stay stuck.
+fn clear_transient_status(status: RwSignal<String>) {
+    let stale = status.with_untracked(|s| {
+        s.starts_with(RETRY_STATUS_PREFIX)
+            || s.as_str() == WAITING_STATUS
+            || s.contains(REROUTE_STATUS_MARKER)
+            || s.contains(ACCOUNT_STATUS_MARKER)
+    });
     if stale {
         status.set("connected".into());
+    }
+}
+
+/// Prefix of the transient retry line in the status chip, matched by
+/// [`clear_transient_status`].
+const RETRY_STATUS_PREFIX: &str = "Retrying…";
+
+/// The status line shown while a local-route turn waits at the model gate.
+/// Matched exactly by [`clear_transient_status`].
+const WAITING_STATUS: &str = "Waiting for local model…";
+
+/// The short status line shown while a provider call is retried, e.g.
+/// `Retrying… (connection failed, attempt 1 of 4)`. Shown, never spoken: a
+/// voice user hears the reply or the failure line, not every retry.
+fn retry_status_line(attempt: u32, max_attempts: u32, reason: &str) -> String {
+    let reason = reason.trim();
+    let attempt = if max_attempts > 0 {
+        format!("attempt {attempt} of {max_attempts}")
+    } else {
+        format!("attempt {attempt}")
+    };
+    if reason.is_empty() {
+        format!("{RETRY_STATUS_PREFIX} ({attempt})")
+    } else {
+        format!("{RETRY_STATUS_PREFIX} ({reason}, {attempt})")
     }
 }
 
@@ -991,7 +1068,9 @@ impl AgentEvent {
             | AgentEvent::SurfacePatch { session_id, .. }
             | AgentEvent::SteeringDelivered { session_id, .. }
             | AgentEvent::ModelRerouted { session_id, .. }
-            | AgentEvent::AccountSwitched { session_id, .. } => session_id.as_str(),
+            | AgentEvent::AccountSwitched { session_id, .. }
+            | AgentEvent::ProviderRetrying { session_id, .. }
+            | AgentEvent::ProviderWaiting { session_id, .. } => session_id.as_str(),
             // An extension event's scope (when set) is its session id; a
             // council-wide one has no scope and is treated as unscoped.
             AgentEvent::Extension { scope, .. } => scope.as_deref().unwrap_or(""),
@@ -2290,6 +2369,9 @@ pub struct Daemon {
     /// turn_id of the in-flight turn, captured from TurnStarted — the halt
     /// button cancels this via POST /v1/requests/{id}/cancel.
     pub active_turn_id: RwSignal<Option<String>>,
+    /// Latest `provider_waiting` report as (turn_id, elapsed_s). The voice path
+    /// in `app.rs` turns it into at most one spoken notice per turn.
+    pub provider_wait: RwSignal<Option<(String, u64)>>,
     /// True while Ocean is actively driving the browser. Set from the daemon's
     /// `browser_activity` SSE event. The extension side panel uses this to take
     /// focus during browser work and release afterward; other surfaces can show
@@ -2411,10 +2493,8 @@ pub struct Daemon {
     /// re-sending on every signal tick.
     queue_retry_pending: RwSignal<bool>,
     /// Canvas patches the agent has applied this session, oldest first
-    /// (OCEAN-178). Populated from the daemon's `surface_patch` SSE event. The
-    /// GPUI native shell renders these on a full `CanvasLedger`; the web surface
-    /// renders a basic representation of the patch stream so the data is no
-    /// longer silently dropped at the transport layer. Reset on session change.
+    /// (OCEAN-178). Populated from the daemon's `surface_patch` SSE event and
+    /// rendered by `crate::canvas`. Reset on session change.
     pub canvas_patches: RwSignal<Vec<CanvasPatchEntry>>,
     /// Pinned widgets docked in the persistent rail (map/player/metrics that
     /// stay visible across turns, outside the chat scroll). A `component_render`
@@ -2869,6 +2949,7 @@ impl Daemon {
             project: RwSignal::new(load_persisted_project()),
             projects: RwSignal::new(Vec::new()),
             active_turn_id: RwSignal::new(None),
+            provider_wait: RwSignal::new(None),
             browser_active: RwSignal::new(false),
             browser_last_action: RwSignal::new(None),
             permission_view: RwSignal::new(PermissionView::default()),
@@ -2969,6 +3050,7 @@ impl Daemon {
             project: RwSignal::new(None),
             projects: RwSignal::new(Vec::new()),
             active_turn_id: RwSignal::new(None),
+            provider_wait: RwSignal::new(None),
             browser_active: RwSignal::new(false),
             browser_last_action: RwSignal::new(None),
             permission_view: RwSignal::new(PermissionView::default()),
@@ -3049,6 +3131,7 @@ impl Daemon {
                     if restore_session_or_clear(&daemon, id, boot_intent).await
                         != SessionRestore::Missing
                     {
+                        daemon.fetch_sessions();
                         daemon.fetch_models();
                         daemon.fetch_projects();
                         return;
@@ -3057,6 +3140,7 @@ impl Daemon {
                 if daemon.session_id.get_untracked().is_none() {
                     daemon.connect();
                 }
+                daemon.fetch_sessions();
                 daemon.fetch_models();
                 daemon.fetch_projects();
                 return;
@@ -3100,6 +3184,7 @@ impl Daemon {
                         // their own: either way it is connected, and a fresh
                         // `connect()` below would reset its stream.
                         SessionRestore::Restored | SessionRestore::Superseded => {
+                            daemon.fetch_sessions();
                             daemon.fetch_models();
                             daemon.fetch_projects();
                             return;
@@ -3122,6 +3207,7 @@ impl Daemon {
                 if restore_session_or_clear(&daemon, id, boot_intent).await
                     != SessionRestore::Missing
                 {
+                    daemon.fetch_sessions();
                     daemon.fetch_models();
                     daemon.fetch_projects();
                     return;
@@ -3132,12 +3218,12 @@ impl Daemon {
             if daemon.session_id.get_untracked().is_none() {
                 daemon.connect();
             }
-            // Re-fetch the model catalogue now that the daemon URL is resolved.
-            // The eager fetch_models() at startup runs BEFORE bootstrap learns
-            // the real origin, so remotely (phone via tunnel) it hits the wrong
-            // URL and the picker ends up with an empty list (only the current
-            // model, learned later from the turn stream). Fetching here, against
-            // the now-correct origin, populates the full catalogue.
+            // Re-fetch the session list and model catalogue now that the daemon
+            // URL is resolved. The eager fetches at startup run BEFORE bootstrap
+            // learns the real origin, so remotely (phone via tunnel) they hit
+            // the wrong URL and leave the session/model pickers empty. Fetching
+            // here, against the now-correct origin, populates them reliably.
+            daemon.fetch_sessions();
             daemon.fetch_models();
             // Same rule as fetch_models: only after the origin is resolved.
             daemon.fetch_projects();
@@ -3484,6 +3570,14 @@ impl Daemon {
                     if let AgentEvent::SteeringDelivered { steer_id, text, .. } = &evt {
                         daemon.deliver_steering(steer_id, text);
                         continue;
+                    }
+                    if let AgentEvent::ProviderWaiting {
+                        turn_id, elapsed_s, ..
+                    } = &evt
+                    {
+                        daemon
+                            .provider_wait
+                            .set(Some((turn_id.clone(), *elapsed_s)));
                     }
                     if let AgentEvent::TurnFinished { turn_id, .. } = &evt {
                         if active_turn_id.get_untracked().as_deref() == Some(turn_id.as_str()) {
@@ -4357,9 +4451,10 @@ impl Daemon {
         spawn_local(async move {
             if session_id.is_none() {
                 let title_hint = session_title_hint(&prompt);
+                let workspace_root = effective_session_create_cwd(&cwd, project.as_deref());
                 let body = AgentSessionCreateRequest {
                     title: title_hint.as_deref(),
-                    workspace_root: &cwd,
+                    workspace_root,
                     project_id: project.as_deref(),
                     // A session's `client_type` is the stable surface MEDIUM
                     // (surface-web / surface-extension / surface-tauri), per the AGENTS.md session
@@ -7386,6 +7481,22 @@ fn apply_event(
         return;
     }
 
+    // Transient notices (retry, reroute, account switch) clear on the next
+    // progress, turn start or finish. This runs before the legacy sync_pending
+    // gate below, so a suppressed content event still clears a stale notice.
+    if matches!(
+        event,
+        AgentEvent::TurnStarted { .. }
+            | AgentEvent::TurnFinished { .. }
+            | AgentEvent::AssistantTextDelta { .. }
+            | AgentEvent::ThinkingDelta { .. }
+            | AgentEvent::ToolCallStarted { .. }
+            | AgentEvent::ToolCallChunk { .. }
+            | AgentEvent::ToolCallFinished { .. }
+    ) {
+        clear_transient_status(status);
+    }
+
     // Retired TASK-46 compatibility guard. New session projections never enable
     // sync_pending, but an already-running legacy poll still suppresses content
     // until its replacement bundle reloads. State/Stop/permissions/SurfacePatch
@@ -7422,20 +7533,6 @@ fn apply_event(
             | AgentEvent::ComponentUnmount { .. }
     ) {
         activity_revision.update(|revision| *revision = revision.wrapping_add(1));
-    }
-
-    // A stale reroute/account notice clears on the next progress, turn start or finish.
-    if matches!(
-        event,
-        AgentEvent::TurnStarted { .. }
-            | AgentEvent::TurnFinished { .. }
-            | AgentEvent::AssistantTextDelta { .. }
-            | AgentEvent::ThinkingDelta { .. }
-            | AgentEvent::ToolCallStarted { .. }
-            | AgentEvent::ToolCallChunk { .. }
-            | AgentEvent::ToolCallFinished { .. }
-    ) {
-        clear_notice_status(status);
     }
 
     match event {
@@ -7617,8 +7714,8 @@ fn apply_event(
             // Surface a failed turn instead of silently flipping `streaming`
             // off. The daemon reports `status`/`error` on the finish frame; a
             // turn that errored or was cancelled previously just stopped with no
-            // feedback, leaving the user staring at a dead composer. Mirror the
-            // GPUI shell, which puts the error in its status line (OCEAN-100).
+            // feedback, leaving the user staring at a dead composer. Put the
+            // error in the status line (OCEAN-100).
             // Daemon `AgentTurnStatus` is one of completed/failed/cancelled.
             //
             // The header status line is part of the live-turn projection, so
@@ -7780,12 +7877,9 @@ fn apply_event(
         AgentEvent::SurfacePatch {
             canvas_id, patches, ..
         } => {
-            // The agent applied canvas patches this turn (OCEAN-178). The GPUI
-            // native shell replays each envelope through a full `CanvasLedger`;
-            // the web surface doesn't have that ledger/renderer yet, so we record
-            // each patch into `canvas_patches` and render a basic representation.
-            // The point of this ticket is that these frames are no longer dropped
-            // at the transport layer — the data is now visible on the web surface.
+            // The agent applied canvas patches this turn (OCEAN-178). Record each
+            // patch into `canvas_patches`; `crate::canvas` folds and draws them, so
+            // these frames are not dropped at the transport layer.
             canvas_patches.update(|entries| {
                 for envelope in patches {
                     entries.push(CanvasPatchEntry {
@@ -7840,6 +7934,26 @@ fn apply_event(
         AgentEvent::SteeringDelivered { .. } => {
             // Handled before `apply_event` at the stream call site, which has
             // the steering rows it must resolve (`Daemon::deliver_steering`).
+        }
+        AgentEvent::ProviderRetrying {
+            turn_id,
+            attempt,
+            max_attempts,
+            reason,
+            ..
+        } => {
+            // Status only, and only for the live turn: a stale retry from an
+            // older turn must not overwrite the current turn's status line.
+            if active_turn_id.get_untracked().as_deref() == Some(turn_id.as_str()) {
+                status.set(retry_status_line(*attempt, *max_attempts, reason));
+            }
+        }
+        AgentEvent::ProviderWaiting { turn_id, .. } => {
+            // Same live-turn gate as `ProviderRetrying`: a stale frame from an
+            // older turn must not overwrite the current status line.
+            if active_turn_id.get_untracked().as_deref() == Some(turn_id.as_str()) {
+                status.set(WAITING_STATUS.into());
+            }
         }
         AgentEvent::Other => {
             // An event whose `type` tag this surface doesn't model fell into the
@@ -8455,6 +8569,11 @@ fn take_echoed_user_turn(turns: &mut Vec<Turn>) -> Option<String> {
 
 /// Append an expanded error tool block to the transcript for a failed turn.
 /// Attaches to the existing assistant turn for `turn_id` when present.
+/// Block name of the transcript's turn-error card. Every failure path writes it
+/// (see [`append_turn_error`]); the spoken-reply rule in `app.rs` reads it to
+/// tell a failed turn from a silent one.
+pub(crate) const TURN_ERROR_BLOCK: &str = "assistant_error";
+
 fn append_turn_error(turns: RwSignal<Vec<Turn>>, turn_id: &str, raw_err: &str) {
     let err = raw_err.to_string();
     turns.update(|t| {
@@ -8467,7 +8586,7 @@ fn append_turn_error(turns: RwSignal<Vec<Turn>>, turn_id: &str, raw_err: &str) {
         }) = turn
             .blocks
             .iter_mut()
-            .find(|b| matches!(b, Block::ToolCall { name, .. } if name == "assistant_error"))
+            .find(|b| matches!(b, Block::ToolCall { name, .. } if name == TURN_ERROR_BLOCK))
         {
             *output = err;
             *expanded = true;
@@ -8475,7 +8594,7 @@ fn append_turn_error(turns: RwSignal<Vec<Turn>>, turn_id: &str, raw_err: &str) {
         }
         turn.blocks.push(Block::ToolCall {
             call_id: format!("turn-error-{turn_id}"),
-            name: "assistant_error".into(),
+            name: TURN_ERROR_BLOCK.into(),
             args_preview: String::new(),
             output: err,
             status: ToolStatus::Err,
@@ -8621,7 +8740,7 @@ fn turns_from_session_transcript(
                 if entry.is_error.unwrap_or(false) {
                     turn.blocks.push(Block::ToolCall {
                         call_id: format!("snapshot-error-{}", turns.len()),
-                        name: "assistant_error".into(),
+                        name: TURN_ERROR_BLOCK.into(),
                         args_preview: String::new(),
                         output: entry.text,
                         status: ToolStatus::Err,
@@ -9997,6 +10116,253 @@ mod tests {
         let daemon = Daemon::dummy();
         daemon.session_id.set(Some(session_id.to_string()));
         daemon
+    }
+
+    /// The daemon's exact `provider_retrying` frame (captured in
+    /// `ocean-agent-sdk`'s `captured_provider_retrying_frame_decodes`), with the
+    /// ids swapped for this test's session and turn.
+    fn provider_retrying_frame(session_id: &str, turn_id: &str) -> AgentEvent {
+        let raw = serde_json::json!({
+            "type": "provider_retrying",
+            "session_id": session_id,
+            "turn_id": turn_id,
+            "attempt": 1,
+            "max_attempts": 4,
+            "delay_ms": 400,
+            "reason": "connection failed",
+            "scope": "request",
+        });
+        serde_json::from_value(raw).expect("provider_retrying frame decodes")
+    }
+
+    #[test]
+    fn provider_retrying_shows_a_short_retry_status_for_the_active_turn() {
+        let daemon = daemon_with_session("s1");
+        daemon.active_turn_id.set(Some("t1".into()));
+        daemon.streaming.set(true);
+        daemon.status.set("connected".into());
+        let turns_before = daemon.turns.get_untracked().len();
+
+        apply_test_event(&daemon, provider_retrying_frame("s1", "t1"));
+
+        let status = daemon.status.get_untracked();
+        assert!(
+            status.starts_with("Retrying…"),
+            "a retry must be visible in the status line, got {status:?}"
+        );
+        assert!(status.contains("connection failed"), "{status:?}");
+        // Non-blocking: no transcript block, the turn keeps running.
+        assert_eq!(daemon.turns.get_untracked().len(), turns_before);
+        assert!(daemon.streaming.get_untracked());
+        assert_eq!(daemon.active_turn_id.get_untracked().as_deref(), Some("t1"));
+    }
+
+    #[test]
+    fn provider_retrying_status_clears_when_the_turn_makes_progress() {
+        let daemon = daemon_with_session("s1");
+        daemon.active_turn_id.set(Some("t1".into()));
+        daemon.streaming.set(true);
+        daemon.status.set("connected".into());
+
+        apply_test_event(&daemon, provider_retrying_frame("s1", "t1"));
+        assert!(daemon.status.get_untracked().starts_with("Retrying…"));
+
+        apply_test_event(
+            &daemon,
+            AgentEvent::AssistantTextDelta {
+                session_id: "s1".into(),
+                turn_id: "t1".into(),
+                delta: "hi".into(),
+            },
+        );
+        assert_eq!(daemon.status.get_untracked(), "connected");
+    }
+
+    fn turn_finished(
+        session_id: &str,
+        turn_id: &str,
+        status: &str,
+        error: Option<&str>,
+    ) -> AgentEvent {
+        AgentEvent::TurnFinished {
+            session_id: session_id.into(),
+            turn_id: turn_id.into(),
+            status: status.into(),
+            error: error.map(Into::into),
+            wall_ms: None,
+            output_tokens: None,
+            input_tokens: None,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            total_tokens: None,
+            tokens_per_second: None,
+        }
+    }
+
+    #[test]
+    fn retry_status_does_not_survive_a_failed_finish_of_the_active_turn() {
+        // Retries used up, then the turn fails with no text: the failure, not
+        // "Retrying… attempt 4 of 4", must be what the status line shows.
+        let daemon = daemon_with_session("s1");
+        daemon.active_turn_id.set(Some("t1".into()));
+        daemon.streaming.set(true);
+
+        apply_test_event(&daemon, provider_retrying_frame("s1", "t1"));
+        apply_test_event(
+            &daemon,
+            turn_finished("s1", "t1", "failed", Some("local model is busy")),
+        );
+
+        let status = daemon.status.get_untracked();
+        assert!(!status.starts_with("Retrying…"), "{status:?}");
+        assert!(status.starts_with("turn failed"), "{status:?}");
+    }
+
+    #[test]
+    fn retry_status_clears_when_the_next_turn_starts() {
+        // A queued prompt can start a new turn before the old one made any
+        // progress; the old turn's retry line must not hang over the new turn.
+        let daemon = daemon_with_session("s1");
+        daemon.active_turn_id.set(Some("t1".into()));
+        daemon.status.set("connected".into());
+
+        apply_test_event(&daemon, provider_retrying_frame("s1", "t1"));
+        apply_test_event(
+            &daemon,
+            AgentEvent::TurnStarted {
+                session_id: "s1".into(),
+                turn_id: "t2".into(),
+                model: None,
+            },
+        );
+
+        assert_eq!(daemon.status.get_untracked(), "connected");
+    }
+
+    #[test]
+    fn retry_status_clears_on_a_finish_that_no_longer_owns_the_status_line() {
+        // A finish that is not admitted as the live turn's terminal (its live
+        // id was already cleared or replaced) never writes the status line, so
+        // it must still take the stale retry line down.
+        let daemon = daemon_with_session("s1");
+        daemon.active_turn_id.set(Some("t1".into()));
+        daemon.status.set("connected".into());
+
+        apply_test_event(&daemon, provider_retrying_frame("s1", "t1"));
+        daemon.active_turn_id.set(None);
+        apply_test_event(&daemon, turn_finished("s1", "t1", "cancelled", None));
+
+        assert_eq!(daemon.status.get_untracked(), "connected");
+    }
+
+    #[test]
+    fn retry_status_clears_when_a_tool_call_finishes() {
+        // One transient-status reset covers the retry line and main's
+        // reroute/account notices, on the same events.
+        let daemon = daemon_with_session("s1");
+        daemon.active_turn_id.set(Some("t1".into()));
+        daemon.turns.set(vec![Turn::assistant("t1".into())]);
+        daemon.status.set("connected".into());
+
+        apply_test_event(&daemon, provider_retrying_frame("s1", "t1"));
+        apply_test_event(
+            &daemon,
+            AgentEvent::ToolCallFinished {
+                session_id: "s1".into(),
+                turn_id: "t1".into(),
+                call_id: "c1".into(),
+                result: ToolResult {
+                    ok: true,
+                    output: "done".into(),
+                },
+            },
+        );
+
+        assert_eq!(daemon.status.get_untracked(), "connected");
+    }
+
+    #[test]
+    fn provider_retrying_for_another_turn_leaves_the_status_alone() {
+        let daemon = daemon_with_session("s1");
+        daemon.active_turn_id.set(Some("t-live".into()));
+        daemon.status.set("connected".into());
+
+        apply_test_event(&daemon, provider_retrying_frame("s1", "t-old"));
+
+        assert_eq!(daemon.status.get_untracked(), "connected");
+    }
+
+    /// The daemon's `provider_waiting` frame (wire shape pinned by
+    /// `ocean-agent-sdk`'s `captured_provider_waiting_frame_decodes`), with the
+    /// ids swapped for this test's session and turn.
+    fn provider_waiting_frame(session_id: &str, turn_id: &str) -> AgentEvent {
+        let raw = serde_json::json!({
+            "type": "provider_waiting",
+            "session_id": session_id,
+            "turn_id": turn_id,
+            "phase": "gate",
+            "elapsed_s": 30,
+            "ahead": "several",
+        });
+        serde_json::from_value(raw).expect("provider_waiting frame decodes")
+    }
+
+    #[test]
+    fn provider_waiting_shows_a_local_model_status_for_the_active_turn() {
+        let daemon = daemon_with_session("s1");
+        daemon.active_turn_id.set(Some("t1".into()));
+        daemon.streaming.set(true);
+        daemon.status.set("connected".into());
+        let turns_before = daemon.turns.get_untracked().len();
+
+        apply_test_event(&daemon, provider_waiting_frame("s1", "t1"));
+
+        assert_eq!(daemon.status.get_untracked(), WAITING_STATUS);
+        // Non-blocking: no transcript block, the turn keeps running.
+        assert_eq!(daemon.turns.get_untracked().len(), turns_before);
+        assert!(daemon.streaming.get_untracked());
+        assert_eq!(daemon.active_turn_id.get_untracked().as_deref(), Some("t1"));
+    }
+
+    #[test]
+    fn provider_waiting_status_clears_when_the_turn_makes_progress() {
+        let daemon = daemon_with_session("s1");
+        daemon.active_turn_id.set(Some("t1".into()));
+        daemon.streaming.set(true);
+        daemon.status.set("connected".into());
+
+        apply_test_event(&daemon, provider_waiting_frame("s1", "t1"));
+        assert_eq!(daemon.status.get_untracked(), WAITING_STATUS);
+
+        apply_test_event(
+            &daemon,
+            AgentEvent::AssistantTextDelta {
+                session_id: "s1".into(),
+                turn_id: "t1".into(),
+                delta: "hi".into(),
+            },
+        );
+        assert_eq!(daemon.status.get_untracked(), "connected");
+    }
+
+    #[test]
+    fn provider_waiting_for_another_turn_leaves_the_status_alone() {
+        let daemon = daemon_with_session("s1");
+        daemon.active_turn_id.set(Some("t-live".into()));
+        daemon.status.set("connected".into());
+
+        apply_test_event(&daemon, provider_waiting_frame("s1", "t-old"));
+
+        assert_eq!(daemon.status.get_untracked(), "connected");
+    }
+
+    #[test]
+    fn provider_waiting_and_retrying_are_subscribed_on_the_sse_stream() {
+        // gloo's EventSource drops any frame whose name was not subscribed, so
+        // both provider status events must be in the allow-list. The drift test
+        // `agent_event_names_map_to_real_variants` covers every daemon name.
+        assert!(AGENT_EVENT_NAMES.contains(&"provider_waiting"));
+        assert!(AGENT_EVENT_NAMES.contains(&"provider_retrying"));
     }
 
     fn start_running_tool(daemon: &Daemon, session_id: &str, turn_id: &str, call_id: &str) {
@@ -11464,6 +11830,245 @@ mod tests {
         assert_eq!(resp.error.as_deref(), Some("workspace not found"));
     }
 
+    const DAEMON_EVENT_ADAPTER_PATH: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../../platform/ocean-os/crates/ocean-daemon/src/event_adapter.rs"
+    );
+
+    /// Daemon-emitted `AgentTurnEvent` SSE names that the Surface does not
+    /// subscribe to, each paired with a one-line reason.
+    ///
+    /// Every name returned by `agent_event_type_name` in
+    /// `platform/ocean-os/crates/ocean-daemon/src/event_adapter.rs` must appear
+    /// in either `AGENT_EVENT_NAMES` or this list (never both).
+    const DELIBERATELY_UNSUBSCRIBED_DAEMON_EVENTS: &[(&str, &str)] = &[
+        (
+            "session_config_changed",
+            "session config pins are read from daemon snapshots/RPC rather than streamed over Surface SSE",
+        ),
+        (
+            "slack_canvas",
+            "Slack canvas fulfillment events are consumed by the Slack bridge, not rendered by the Surface UI",
+        ),
+    ];
+
+    /// Extracts every SSE event name literal returned by `fn agent_event_type_name`
+    /// in `platform/ocean-os/crates/ocean-daemon/src/event_adapter.rs`.
+    fn extract_daemon_event_type_names(src: &str) -> Vec<&str> {
+        let fn_start = src
+            .find("fn agent_event_type_name(")
+            .expect("agent_event_type_name exists in event_adapter.rs");
+        let after_sig = &src[fn_start..];
+        let open_rel = after_sig
+            .find('{')
+            .expect("agent_event_type_name has an opening brace");
+        let body_start = fn_start + open_rel + 1;
+
+        let bytes = src.as_bytes();
+        let mut i = body_start;
+        let mut depth: usize = 1;
+        let mut body_end = None;
+        while i < bytes.len() {
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if bytes[i] == b'"' {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            match bytes[i] {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        body_end = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let body_end = body_end.expect("agent_event_type_name has a closing brace");
+        let body = &src[body_start..body_end];
+        let body_bytes = body.as_bytes();
+
+        let mut names = Vec::new();
+        let mut j = 0;
+        while j < body_bytes.len() {
+            if body_bytes[j] == b'/' && j + 1 < body_bytes.len() && body_bytes[j + 1] == b'/' {
+                j += 2;
+                while j < body_bytes.len() && body_bytes[j] != b'\n' {
+                    j += 1;
+                }
+                continue;
+            }
+            if body_bytes[j] == b'/' && j + 1 < body_bytes.len() && body_bytes[j + 1] == b'*' {
+                j += 2;
+                while j + 1 < body_bytes.len()
+                    && !(body_bytes[j] == b'*' && body_bytes[j + 1] == b'/')
+                {
+                    j += 1;
+                }
+                j = (j + 2).min(body_bytes.len());
+                continue;
+            }
+            if body_bytes[j] == b'"' {
+                j += 1;
+                while j < body_bytes.len() {
+                    if body_bytes[j] == b'\\' {
+                        j = (j + 2).min(body_bytes.len());
+                    } else if body_bytes[j] == b'"' {
+                        j += 1;
+                        break;
+                    } else {
+                        j += 1;
+                    }
+                }
+                continue;
+            }
+            if body_bytes[j] == b'=' && j + 1 < body_bytes.len() && body_bytes[j + 1] == b'>' {
+                j += 2;
+                while j < body_bytes.len() && body_bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                assert!(
+                    j < body_bytes.len() && body_bytes[j] == b'"',
+                    "expected string literal after `=>` in agent_event_type_name near: {:?}",
+                    &body[j..body.len().min(j + 40)]
+                );
+                j += 1;
+                let str_start = j;
+                while j < body_bytes.len() && body_bytes[j] != b'"' {
+                    assert!(
+                        body_bytes[j] != b'\\',
+                        "unexpected escape in event name literal in agent_event_type_name"
+                    );
+                    j += 1;
+                }
+                assert!(
+                    j < body_bytes.len() && body_bytes[j] == b'"',
+                    "unterminated string literal in agent_event_type_name"
+                );
+                names.push(&body[str_start..j]);
+                j += 1;
+                continue;
+            }
+            j += 1;
+        }
+        assert!(
+            !names.is_empty(),
+            "parsed zero event names from agent_event_type_name in event_adapter.rs"
+        );
+        names
+    }
+
+    fn verify_agent_event_allow_list(
+        daemon_names: &[&str],
+        subscribed: &[&str],
+        unsubscribed: &[(&str, &str)],
+    ) -> Result<(), String> {
+        use std::collections::BTreeSet;
+
+        let mut daemon_set = BTreeSet::new();
+        for &name in daemon_names {
+            if !daemon_set.insert(name) {
+                return Err(format!(
+                    "duplicate event name \"{name}\" returned by agent_event_type_name"
+                ));
+            }
+        }
+
+        let mut subscribed_set = BTreeSet::new();
+        for &name in subscribed {
+            if !subscribed_set.insert(name) {
+                return Err(format!(
+                    "duplicate event name \"{name}\" in AGENT_EVENT_NAMES"
+                ));
+            }
+        }
+
+        let mut unsubscribed_set = BTreeSet::new();
+        for &(name, reason) in unsubscribed {
+            if reason.trim().is_empty() || reason.contains('\n') {
+                return Err(format!(
+                    "DELIBERATELY_UNSUBSCRIBED_DAEMON_EVENTS entry \"{name}\" must have a non-empty one-line reason"
+                ));
+            }
+            if !unsubscribed_set.insert(name) {
+                return Err(format!(
+                    "duplicate event name \"{name}\" in DELIBERATELY_UNSUBSCRIBED_DAEMON_EVENTS"
+                ));
+            }
+        }
+
+        let overlap: Vec<&str> = subscribed_set
+            .intersection(&unsubscribed_set)
+            .copied()
+            .collect();
+        if !overlap.is_empty() {
+            return Err(format!(
+                "event name(s) listed in BOTH AGENT_EVENT_NAMES and DELIBERATELY_UNSUBSCRIBED_DAEMON_EVENTS: {overlap:?}"
+            ));
+        }
+
+        let missing: Vec<&str> = daemon_set
+            .iter()
+            .copied()
+            .filter(|name| !subscribed_set.contains(name) && !unsubscribed_set.contains(name))
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "daemon emits SSE event(s) not listed in AGENT_EVENT_NAMES or \
+                 DELIBERATELY_UNSUBSCRIBED_DAEMON_EVENTS: {missing:?}. Add each to \
+                 AGENT_EVENT_NAMES (with an AgentEvent variant) so EventSource does \
+                 not silently drop it, or add it to DELIBERATELY_UNSUBSCRIBED_DAEMON_EVENTS \
+                 with a one-line reason."
+            ));
+        }
+
+        let dead_subscribed: Vec<&str> = subscribed_set.difference(&daemon_set).copied().collect();
+        if !dead_subscribed.is_empty() {
+            return Err(format!(
+                "AGENT_EVENT_NAMES contains name(s) not emitted by daemon agent_event_type_name: \
+                 {dead_subscribed:?} (dead SSE subscription)."
+            ));
+        }
+
+        let stale_unsubscribed: Vec<&str> =
+            unsubscribed_set.difference(&daemon_set).copied().collect();
+        if !stale_unsubscribed.is_empty() {
+            return Err(format!(
+                "DELIBERATELY_UNSUBSCRIBED_DAEMON_EVENTS contains stale name(s) not emitted by \
+                 daemon agent_event_type_name: {stale_unsubscribed:?}."
+            ));
+        }
+
+        Ok(())
+    }
+
     #[test]
     fn agent_event_names_map_to_real_variants() {
         // Drift guard for the per-name SSE subscription. gloo-net's EventSource
@@ -11473,8 +12078,9 @@ mod tests {
         // help. This test deserializes a minimal frame for each subscribed name
         // and asserts it lands on a concrete variant, NOT `AgentEvent::Other`.
         // A dead/typo'd name in the list would deserialize to `Other` and fail
-        // here; a daemon-emitted name missing from the list is caught by the
-        // exact-set check below paired with `expected_daemon_names`.
+        // here; a daemon-emitted name missing from both `AGENT_EVENT_NAMES` and
+        // `DELIBERATELY_UNSUBSCRIBED_DAEMON_EVENTS` is caught by reading the
+        // daemon's real `agent_event_type_name` match below.
         for name in AGENT_EVENT_NAMES {
             let frame = serde_json::json!({ "type": name }).to_string();
             // Per-variant required fields differ, but the `type` tag alone is
@@ -11499,38 +12105,60 @@ mod tests {
             }
         }
 
-        // Exact-set lock against the daemon's authoritative emitted names (the
-        // `agent_event_type_name` match in
-        // ocean-os/crates/ocean-daemon/src/main.rs:3782). Update BOTH lists in
-        // lockstep when the daemon gains/loses an event — that is the whole
-        // contract this ticket (OCEAN-102) makes drift-proof.
-        let expected_daemon_names = [
-            "turn_started",
-            "assistant_text_delta",
-            "thinking_delta",
-            "tool_call_started",
-            "tool_call_chunk",
-            "tool_call_finished",
-            "turn_finished",
-            "session_created",
-            "extension",
-            "component_render",
-            "component_unmount",
-            "browser_activity",
-            "surface_patch",
-            "steering_delivered",
-            "model_rerouted",
-            "account_switched",
-        ];
-        let mut expected = expected_daemon_names.to_vec();
-        expected.sort_unstable();
-        let mut subscribed = AGENT_EVENT_NAMES.to_vec();
-        subscribed.sort_unstable();
-        assert_eq!(
-            subscribed, expected,
-            "AGENT_EVENT_NAMES must exactly match the daemon's emitted SSE event \
-             names. A name only the daemon has = a SILENT transport-layer drop; a \
-             name only the surface has = a dead subscription.",
+        let src = std::fs::read_to_string(DAEMON_EVENT_ADAPTER_PATH)
+            .unwrap_or_else(|e| panic!("read {DAEMON_EVENT_ADAPTER_PATH}: {e}"));
+        let daemon_names = extract_daemon_event_type_names(&src);
+        verify_agent_event_allow_list(
+            &daemon_names,
+            AGENT_EVENT_NAMES,
+            DELIBERATELY_UNSUBSCRIBED_DAEMON_EVENTS,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    #[test]
+    fn daemon_event_allow_list_rejects_unlisted_daemon_arm() {
+        let src = std::fs::read_to_string(DAEMON_EVENT_ADAPTER_PATH)
+            .unwrap_or_else(|e| panic!("read {DAEMON_EVENT_ADAPTER_PATH}: {e}"));
+        let anchor = "AgentTurnEvent::SteeringDelivered { .. } => \"steering_delivered\",";
+        assert!(
+            src.contains(anchor),
+            "expected anchor arm in {DAEMON_EVENT_ADAPTER_PATH}"
+        );
+        let with_fake_arm = src.replacen(
+            anchor,
+            &format!(
+                "{anchor}\n        AgentTurnEvent::FakeDriftEvent {{ .. }} => \"fake_drift_event\","
+            ),
+            1,
+        );
+        let daemon_names = extract_daemon_event_type_names(&with_fake_arm);
+        let err = verify_agent_event_allow_list(
+            &daemon_names,
+            AGENT_EVENT_NAMES,
+            DELIBERATELY_UNSUBSCRIBED_DAEMON_EVENTS,
+        )
+        .expect_err("adding an unlisted arm to agent_event_type_name must fail coverage");
+        assert!(
+            err.contains("fake_drift_event"),
+            "error must name the unlisted event, got: {err}"
+        );
+
+        // Also guard against overlapping lists or blank reasons.
+        let real_names = extract_daemon_event_type_names(&src);
+        let mut overlapping = DELIBERATELY_UNSUBSCRIBED_DAEMON_EVENTS.to_vec();
+        overlapping.push(("turn_started", "duplicate of subscribed event"));
+        let overlap_err =
+            verify_agent_event_allow_list(&real_names, AGENT_EVENT_NAMES, &overlapping)
+                .expect_err("overlapping subscribed/unsubscribed entry must fail");
+        assert!(overlap_err.contains("turn_started"), "{overlap_err}");
+
+        let bad_reason = [("session_config_changed", ""), ("slack_canvas", "valid")];
+        let reason_err = verify_agent_event_allow_list(&real_names, AGENT_EVENT_NAMES, &bad_reason)
+            .expect_err("empty reason must fail");
+        assert!(
+            reason_err.contains("session_config_changed"),
+            "{reason_err}"
         );
     }
 
@@ -12599,6 +13227,21 @@ mod tests {
         project.new_session();
         assert_eq!(project.project.get_untracked(), Some("p1".to_string()));
         assert_eq!(project.cwd.get_untracked(), "/srv/p1");
+    }
+
+    #[test]
+    fn effective_session_create_cwd_falls_back_to_tmp_only_for_empty_projectless_chat() {
+        assert_eq!(effective_session_create_cwd("", None), CHAT_WORKSPACE_ROOT);
+        assert_eq!(
+            effective_session_create_cwd("   ", None),
+            CHAT_WORKSPACE_ROOT
+        );
+        assert_eq!(effective_session_create_cwd("/repo/app", None), "/repo/app");
+        assert_eq!(effective_session_create_cwd("", Some("proj-1")), "");
+        assert_eq!(
+            effective_session_create_cwd(" /repo/proj ", Some("proj-1")),
+            "/repo/proj"
+        );
     }
 
     #[test]

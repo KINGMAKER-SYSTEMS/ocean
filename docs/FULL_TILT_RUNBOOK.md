@@ -39,7 +39,6 @@ Surface is the workspace at `apps/ocean-surface/`:
 | `ocean-surface-proxy` | Native; the default member. `cargo test --locked -p ocean-surface-proxy <filter>`. |
 | `ocean-surface-ui` | Browser (wasm) crate built through Trunk; unit tests run with `cargo test -p ocean-surface-ui <filter>`. |
 | `crates/ocean-tauri` | Its own workspace; run from that directory. Needs the generated web bundle (`dist/index.html`). |
-| `ocean-gui` | Abandoned. Never work on it. |
 
 ## The unit-test program
 

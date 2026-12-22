@@ -62,6 +62,8 @@ single-threaded measurement only.
   `cargo test -p ocean-walker --test for_each_entry`.
 - For direct candidate execution, run
   `cargo test -p ocean-walker --test execute_candidates`.
+- For per-worker init-state candidate execution, run
+  `cargo test -p ocean-walker --test execute_candidates_init`.
 - For glob and path helpers, run `cargo test -p ocean-walker --test path_helpers`.
 - For same-filesystem helpers, run `cargo test -p ocean-walker --test root_fs`.
 - For collected and streaming metadata projections, run

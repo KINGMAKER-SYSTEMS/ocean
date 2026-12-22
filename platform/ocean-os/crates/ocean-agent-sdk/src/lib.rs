@@ -406,7 +406,8 @@ pub struct AgentTurnRequest {
     pub client_context: Option<ClientContext>,
     /// Per-turn ceiling on provider model rounds. When set to a positive value,
     /// the agent loop stops after that cap (plus at most one final tools-off
-    /// summary round) and ends with stop reason `"max_turns"`. `None` leaves
+    /// summary round) and ends with stop reason `"max_turns"` (`"repeat"` when it ends early
+    /// because the same step kept repeating). `None` leaves
     /// `OCEAN_AGENT_MAX_TURNS` or the built-in 200-round default in force.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_turns: Option<u32>,
@@ -681,6 +682,20 @@ pub enum AgentTurnEvent {
         /// mid-stream drop is being replayed).
         scope: String,
     },
+    /// A local-route turn is waiting at the model gate (`phase: "gate"`) or
+    /// for its first token (`"first_token"`). Sent when the wait starts and
+    /// again on an interval. Transient status, never persisted; clear it on
+    /// the next delta or `TurnFinished`.
+    ProviderWaiting {
+        session_id: AgentSessionId,
+        turn_id: AgentTurnId,
+        phase: String,
+        elapsed_s: u64,
+        /// Rough queue bucket `"0"`, `"1"` or `"several"`; absent when unknown
+        /// or the queue is shared across users.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ahead: Option<String>,
+    },
     /// Incremental assistant text delta.  Clients append to their output buffer.
     AssistantTextDelta {
         session_id: AgentSessionId,
@@ -723,7 +738,7 @@ pub enum AgentTurnEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
         /// Stable terminal stop reason reported by the runtime (for example
-        /// `"completed"`, `"max_turns"`, `"cancelled"`, or a failure class).
+        /// `"completed"`, `"max_turns"`, `"repeat"`, `"cancelled"`, or a failure class).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stop_reason: Option<String>,
         /// Total provider model rounds executed during this turn, independent
@@ -911,6 +926,7 @@ impl AgentTurnEvent {
             | AgentTurnEvent::ModelRerouted { session_id, .. }
             | AgentTurnEvent::AccountSwitched { session_id, .. }
             | AgentTurnEvent::ProviderRetrying { session_id, .. }
+            | AgentTurnEvent::ProviderWaiting { session_id, .. }
             | AgentTurnEvent::AssistantTextDelta { session_id, .. }
             | AgentTurnEvent::ThinkingDelta { session_id, .. }
             | AgentTurnEvent::ToolCallStarted { session_id, .. }
@@ -1430,6 +1446,30 @@ mod tests {
     }
 
     #[test]
+    fn captured_provider_waiting_frame_decodes() {
+        let captured = r#"{"type":"provider_waiting","session_id":"7b6c1f0e-5c0a-4a53-9a43-0d1f0a4f2b11","turn_id":"0b2a3c4d-1111-4222-8333-444455556666","phase":"gate","elapsed_s":30,"ahead":"several"}"#;
+        let AgentTurnEvent::ProviderWaiting {
+            phase,
+            elapsed_s,
+            ahead,
+            ..
+        } = serde_json::from_str(captured).expect("captured frame decodes")
+        else {
+            panic!("expected ProviderWaiting");
+        };
+        assert_eq!((phase.as_str(), elapsed_s), ("gate", 30));
+        assert_eq!(ahead.as_deref(), Some("several"));
+
+        let no_ahead = captured.replace(r#","ahead":"several""#, "");
+        let AgentTurnEvent::ProviderWaiting { ahead, .. } =
+            serde_json::from_str(&no_ahead).expect("frame without ahead decodes")
+        else {
+            panic!("expected ProviderWaiting");
+        };
+        assert_eq!(ahead, None);
+    }
+
+    #[test]
     fn agent_turn_event_deserializes_round_trip() {
         let event = AgentTurnEvent::ToolCallFinished {
             session_id: AgentSessionId::new_v4(),
@@ -1611,6 +1651,7 @@ mod tests {
                 | AgentTurnEvent::ModelRerouted { .. }
                 | AgentTurnEvent::AccountSwitched { .. }
                 | AgentTurnEvent::ProviderRetrying { .. }
+                | AgentTurnEvent::ProviderWaiting { .. }
                 | AgentTurnEvent::AssistantTextDelta { .. }
                 | AgentTurnEvent::ThinkingDelta { .. }
                 | AgentTurnEvent::ToolCallStarted { .. }

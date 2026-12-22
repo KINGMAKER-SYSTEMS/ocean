@@ -7,6 +7,8 @@ use serde_json::{json, Value};
 use super::active_result;
 use super::BrowserToolCtx;
 #[cfg(feature = "legacy-chromium")]
+use crate::agent_loop::MAX_TOOL_RESULT_IMAGE_BYTES;
+#[cfg(feature = "legacy-chromium")]
 use crate::types::ToolSideEffect;
 use crate::types::{AgentTool, AgentToolResult};
 
@@ -20,7 +22,7 @@ impl AgentTool for BrowserReadPageTool {
         "browser_read_page"
     }
     fn description(&self) -> &str {
-        "Read the current page: title, URL, visible interactive elements (each with a `ref` selector usable by browser_click), and visible text. Cheap and precise — prefer this before screenshotting. If `visual_hint` is true, follow up with browser_screenshot."
+        "Read the current page: title, URL, visible interactive elements (each with a `ref` selector usable by browser_click), and visible text. Cheap and precise — prefer this before screenshotting. If `visual_hint` is true, follow up with browser_screenshot. On small models the list is shortened; `truncated` says how much there was."
     }
     fn parameters(&self) -> Value {
         json!({ "type": "object", "properties": {} })
@@ -37,10 +39,10 @@ impl AgentTool for BrowserReadPageTool {
                 .lazy
                 .get()
                 .await?
-                .read_page()
+                .read_page(&ocean_browser::read_budget(self.ctx.context_window))
                 .await
                 .map_err(|e| e.to_string())?;
-            let body = serde_json::to_string_pretty(&read).map_err(|e| e.to_string())?;
+            let body = serde_json::to_string(&read).map_err(|e| e.to_string())?;
             Ok(active_result(body))
         }
         #[cfg(not(feature = "legacy-chromium"))]
@@ -60,7 +62,7 @@ impl AgentTool for BrowserScreenshotTool {
         "browser_screenshot"
     }
     fn description(&self) -> &str {
-        "Capture a PNG screenshot of the current page. Use for visual pages (canvas/video/maps) or when browser_read_page is insufficient. Pair with browser_click x/y to act on what you see."
+        "Capture a JPEG screenshot of the current page. Use for visual pages (canvas/video/maps) or when browser_read_page is insufficient. Pair with browser_click x/y to act on what you see."
     }
     fn parameters(&self) -> Value {
         json!({
@@ -79,20 +81,29 @@ impl AgentTool for BrowserScreenshotTool {
                 .get("full_page")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let b64 = self
+            let shot = self
                 .ctx
                 .lazy
                 .get()
                 .await?
-                .screenshot(full)
+                .screenshot(full, MAX_TOOL_RESULT_IMAGE_BYTES)
                 .await
                 .map_err(|e| e.to_string())?;
             Ok(AgentToolResult {
                 content: vec![
-                    Content::text("screenshot:"),
+                    // Say how to turn a point in the image into a click.
+                    Content::text(format!(
+                        "screenshot: {}x{} of a {}x{} area. browser_click takes CSS pixels: \
+                         multiply image x and y by {:.3}.",
+                        shot.width,
+                        shot.height,
+                        shot.css_width,
+                        shot.css_height,
+                        shot.css_width / f64::from(shot.width.max(1)),
+                    )),
                     Content::Image {
-                        data: b64,
-                        mime_type: "image/png".to_string(),
+                        data: shot.data,
+                        mime_type: "image/jpeg".to_string(),
                     },
                 ],
                 details: Value::Null,

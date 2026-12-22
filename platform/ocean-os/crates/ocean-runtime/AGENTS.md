@@ -54,12 +54,41 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   Regressions: `cargo test --locked -p ocean-runtime --test artifact_spill_wiring`,
   and `--lib` filters `artifacts::tests`, `tools::artifact_resource::tests`,
   `tools::read::tests`, `capability::session_store_tests`, `output_economy::tests`;
-  text-pin compatibility: `--test m2a_characterization --test m2b_command_minimization`.
+  text-pin compatibility: `--test m2a_characterization --test m2b_command_minimization`
+  (m2a pins the #520 byte envelope for a bash with no artifact store).
+- Browser tool schemas are frozen and always registered. On a local or
+  small-context route `ocean-agent` leaves out the tools whose provider sets
+  `omit_when_unavailable` and reports `Unavailable`; other routes send them all.
 - Permission gates are mandatory; do not add execution paths that bypass them.
   `PermissionPolicy::should_check` owns the approval-mode boundary: manual may
   broaden checks to all known tools, automatic follows each tool's conservative
   `requires_permission` classification, and only explicit skip-all may suppress
   checks.
+- `src/tool_hints.rs` builds advisory feedback only. Phase 1 of the agent loop
+  refuses a call missing a `required` property of the tool's own schema before
+  any preview or permission check; nothing is filled in. An unknown tool name
+  keeps the plain `unknown tool: <name>` result (no rename, no execution, no
+  permission check) and may add one advisory line naming up to three close
+  offered tools (one edit away for names under four characters). Because the
+  check reads each tool's own schema, a schema's `required` list must match
+  what `execute` really needs; MCP and plugin schemas are enforced as
+  advertised (top-level `required` only). `--test required_args_guard` runs every
+  built-in without each of its required keys. Regressions: `--lib tool_hints`,
+  `--lib tools::component` and `--test agent_loop_e2e unknown_tool_hint
+  missing_required component_render`.
+- `src/repeat_guard.rs` watches for tool rounds identical to the previous one
+  (same calls, arguments and results). After 3 in a row the next round's system
+  prompt carries an advisory note; after 6 the turn switches (sticky) to the
+  existing tools-off final synthesis round and the reply ends with a
+  loop-specific sentence. After it trips the turn gets the step limit's budget
+  (that round plus `MAX_EXTRA_SYNTHESIS_ROUNDS`). A round whose tools ran at
+  least `WAITING_ROUND` (10 s) with at least one successful result is waiting
+  on real work and resets the count; a slow round where every call failed
+  still counts, and a fast poll (under 10 s) counts as a repeat by design.
+  The machine `stop_reason` is `repeat` (a real step limit stays `max_turns`);
+  every consumer handles the two alike. No call is skipped or
+  rewritten. Regressions: `--lib repeat_guard` and `--test agent_loop_e2e
+  repeated_identical slow_identical forced_synthesis`.
 - `src/tools/citation.rs` owns the shared source link type for tool output.
   It bounds HTTP(S) URLs, preserves document anchors, and removes URL
   credentials, query parameters and credential-bearing fragments.
@@ -155,6 +184,7 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 - Operator takeover of a leased browser is a short lease held in `RemoteBrowserPool`: `BrowserProvider::take_over(session, refresh_only)` starts or refreshes it for `takeover_ttl` (default 120s) and `release_takeover` ends it; with `refresh_only` it only extends a takeover that is still running and returns `TakeoverRefused::Lapsed` otherwise, so a late heartbeat never pauses an agent that already resumed. The guarantee is exactly this: `LazyBrowser::get` returns `BROWSER_OPERATOR_CONTROL` (prefix `browser_operator_control:`) for a call that starts during a takeover, and it checks again after it has the browser, so a call that was waiting for a launch or a peer call does not act either. An action already running in the browser when the takeover begins finishes; nothing interrupts it, and a multi-step tool is not re-checked between its steps. Idle reap skips the session and lease renewal continues. A lapsed takeover is dropped lazily by the next tool call or `boxes()`; never add a state where a session stays paused without a deadline.
 - Ocean has no "session ended" event, so per-session browsers are released by turn end: `BrowserProvider::turn_started` / `turn_finished` (called by `ocean-agent` around every turn) mark the session's slot, and the upkeep pass closes a browser (and gives back its lease) whose session finished its last turn `release_after_turn_secs` (default 300) ago without starting another. A running turn is never cut short by this; `idle_secs` still applies on top. Shared mode ignores both.
 - `BrowserLease`, `BrowserBox` and `Takeover` have hand-written `Debug` that prints no URL: the pool's URLs are capabilities. `BrowserBox` carries the watch link only; the control link leaves the crate through `Takeover` alone. Pool error text shown to the agent is cut to 200 characters with URLs replaced (`pool_message`). `release_all` runs concurrently under one 5 s limit.
+- Device tools (`tools/device.rs`, pool client in `tools/browser/remote/devices.rs`, plain HTTP, every build, no CDP): `DeviceProvider` (capability id `device`) exists only for the remote backend and offers tools only to a turn with a session id. `desktop_*` (screenshot, click, move, drag, type, key, scroll) act on the session's desktop box, the same lease the browser tools use, through `POST /sessions/{id}/desktop`; `phone_*` (offered when `[browser] phones = true`) lease a phone on first use (`POST /sessions` with `kind: "phone"`) and act through `POST /sessions/{id}/phone`. The pool owns the action allow-list: tools pass arguments through (nulls dropped) and must not validate more strictly. Errors start with `<kind>_operator_control:`, `<kind>_host_unavailable:`, `<kind>_busy:` (429, desktop included), `<kind>_invalid_request:` or `<kind>_action_failed:`; pool text goes through `pool_message` (cut short, URLs and `host:port` addresses replaced). Takeover is per box: `take_over_box(kind, session, refresh_only)` has the same refresh-only rule as `take_over` (`TakeoverRefused::Lapsed`), the desktop box shares the browser's lock, and only tools that change the box refuse. `device_action` checks the takeover before leasing, again once the box is in hand, and again after a re-lease; keep all three. The daemon sends each box one action at a time (`box_queue`, a per-box async lock taken before leasing): the pool also runs one action per box but knows nothing about takeovers, so an action waiting inside the pool would still run after the operator took the box. Waiting here instead, with the takeover checked when the turn comes, closes that. Remaining window, by design: the one action already running in the box when the takeover starts finishes (at most the pool's action timeout), the same as a browser navigation in flight; and a second daemon using the same pool session id would not share the queue (one daemon owns a session). Compatibility with an older pool is checked, not assumed: a phone lease must say `kind: "phone"` (an old pool answers with the desktop box), and a `404 not_found "no such endpoint"` is "this pool has no action routes" (`<kind>_host_unavailable:`), never "lease gone". A real "lease gone" re-leases once and keeps a running takeover. `BrowserBox` for a phone carries the watch link only, like a desktop. Release: `maintain_devices(idle, after_turn, has_browser)` (every 20s once a device tool has run) gives back a phone, or a desktop box with no browser attached, after `idle_secs` unused or `release_after_turn_secs` after the session's last turn (`BrowserProvider::turn_started` / `turn_finished` forward to `device_turn_started` / `device_turn_finished` in both build modes), never during a takeover, and renews leases ending within 90s; the browser backend's own upkeep leaves a box alone while `desktop_in_use`. `release_all` gives desktops and phones back together inside the one 5s bound. `cargo test -p ocean-runtime --lib device` covers both files.
 - Tool-using turns must reserve a final synthesis path: do not let repeated tool
   calls consume the entire turn budget without a user-visible assistant reply.
   Deferred diagnostic notes remain in the transcript after the tool results.

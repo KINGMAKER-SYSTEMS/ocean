@@ -4,9 +4,8 @@ Ocean Surface is the product-surface repo. The canonical UI is one Leptos/WASM
 app (`crates/ocean-surface-ui`) built once via Trunk and shipped to two hosts:
 the browser PWA (served by `crates/ocean-surface-proxy`) and the Tauri native
 shell (`crates/ocean-tauri`, macOS first). A Chrome extension wraps the same
-bundle. The GPUI desktop app (`crates/ocean-gui`) is ABANDONED (2026-07-21) —
-DO NOT work on it: no fixes, no features, no scouting for bugs, no tickets. It
-is dead source, frozen for reference only; touching it is wasted effort.
+bundle. The GPUI desktop app and the JavaScript voice client were deleted on
+2026-12-22; Tauri is the only native app.
 
 The monorepo component `../../platform/ocean-os` owns runtime authority: daemon, agent loop,
 tools, providers, permissions, projects, workspaces, sessions, and events.
@@ -157,14 +156,35 @@ device-posture gates. Public HTTPS deployments set
 `OCEAN_SURFACE_COOKIE_SECURE=on`; that setting controls only the cookie's
 Secure attribute.
 
+Sign-in state is owned by the proxy's `src/sign_in.rs`:
+
+- Every login gets its own random session, valid 30 days. Sign-out ends that
+  session on the server; changing the configured username or password ends all
+  of them. Browsers signed in by an earlier release share one session until it
+  expires, so signing out one of them signs out the others.
+- Five wrong passwords in a row pause sign-in for 30 seconds. Each further
+  failure doubles the pause, up to 15 minutes. While paused, `/login` and HTTP
+  Basic answer 429 with `Retry-After` without checking the password, even a
+  correct one. Signing in through `/login` clears the count; HTTP Basic does not.
+- Existing sessions are never paused. A script that must keep working through a
+  pause signs in once and sends the session cookie, not the password.
+- Failures are counted across all requests, never by peer or forwarded address.
+  A browser that has signed in before carries an `ocean_browser` cookie, which
+  gives it a count of its own and no access.
+- The count and sessions are stored as digests in `<session secret>.sign-in.json`,
+  a private file replaced whole on each change. One running proxy owns it; a
+  second proxy with login enabled needs its own
+  `OCEAN_SURFACE_SESSION_SECRET_FILE`.
+- Verify: `cargo test -p ocean-surface-proxy sign_in_pause`.
+
 Native surface direction:
 
 - Tauri 2.x shell (`crates/ocean-tauri`) loads `dist/` as `frontendDist` — the
   same Trunk-built Leptos WASM bundle the browser PWA ships.
   Windows release builds use the GUI subsystem so app launch opens no console;
   the native probe checks that setting in the built PE executable.
-- Rust commands in the Tauri backend replace the GPUI crate's `rfd` (folder
-  dialogs) and `notify` (path watcher) native bits.
+- Rust commands in the Tauri backend own the native folder dialogs and path
+  watcher.
 - Native LiveKit Rust client is a later phase behind a feature flag, not part
   of this batch.
 - Ocean daemon stays the session/runtime authority.
@@ -298,7 +318,8 @@ outlines without a browser or canvas.
 ## Windows proxy files
 
 - The Windows proxy uses `ocean_observatory::auth::windows_file` from the public
-  runtime component for session-secret creation and observer/operator reads.
+  runtime component for the session secret and sign-in state files and for
+  observer/operator reads.
   This target-only dependency shares file validation, not execution authority.
   It requires a protected current-user-only ACL and refuses reparse points,
   nonregular files and extra hard links without repairing existing files.
@@ -1533,9 +1554,6 @@ ships today and are updated slice by slice.
 | `crates/ocean-surface-proxy/` | axum proxy for web bundle, STT/TTS relay to the daemon, config, daemon reverse proxy |
 | `extension/` | Chrome extension wrapper around the Leptos surface |
 | `vscode-extension/` | Cursor/VS Code ACP client surface with sidebar, bottom-panel, editor-tab, and status-bar launch modes |
-| `legacy-voice/` | reference voice code only; do not build new architecture here |
-| `crates/ocean-gui/` | ABANDONED GPUI desktop app (2026-07-21) — dead, do NOT work on it |
-| `crates/ocean-gui/canvas-web/` | ABANDONED (part of the dead GPUI app) — do NOT work on it |
 
 The proxy holds no provider credentials. `/api/stt` and `/api/tts` forward to
 the daemon's `/v1/voice/stt` and `/v1/voice/tts`, where `ocean-os` resolves the
@@ -1594,6 +1612,13 @@ commit an organization-owned browser key or restore a compiled-in default.
   frames, polled every 4s while mounted. Titles come from the existing session
   list; no other daemon calls. Opened from the header overflow and the
   `open-computers` palette command; it is a reveal-rail peer of Ocean Floor.
+- A box is addressed by its `id` (state keys, focus, takeover path), not its
+  `session_id`: a session's phone is its own box (`kind: "phone"`, id
+  `phone:<session_id>`) beside its computer. The id is sent as the owner
+  mutation target unchanged, so the proxy and native shell need no phone
+  code. Phones get a portrait tile (`.is-phone`), the title `<session title>
+  (phone)` and the same watch / take-over flow. An unknown `kind` renders as
+  a computer; a list row with no `id` uses its `session_id`.
 - Take over / Hand back are `POST` / `DELETE /v1/browser/boxes/{id}/takeover`,
   sent as owner mutations (operator key attached by the proxy for its
   logged-in session, or by the native shell). Only the daemon's answer changes
@@ -1705,8 +1730,6 @@ cargo check -p ocean-surface-ui --target wasm32-unknown-unknown
 cargo check -p ocean-surface-proxy
 cd crates/ocean-tauri && cargo check   # native shell (standalone, not a workspace member)
 ```
-
-The GPUI crate is ABANDONED — do not work on it, do not scout it for fixes.
 
 For local web/proxy work:
 

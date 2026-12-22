@@ -83,6 +83,21 @@ or after six hours, whichever comes first. A new credential has its own
 availability. Explicit turns still use configuration readiness, so a success
 can clear the account-wide refusal and any refusal for that model.
 
+### Local model first token
+
+A local route (`mesh`, `ollama`, `llama-cpp`, and `openai-compatible` on a
+loopback URL) waits longer for its first token than for later ones: a long
+prompt's prefill or a model loading its weights can outlast the 120s stall
+window (`OCEAN_PROVIDER_STALL_SECS`). `OCEAN_LOCAL_FIRST_TOKEN_SECS` (default
+600; unset, empty, zero or invalid means the default; never below the stall
+window) is how long such a route may stay silent before its first token. After
+that the normal stall window applies between tokens. A local server that stays
+silent for the whole first-token window is not sent the request again, since
+that would queue a second copy behind the first: the turn fails once with a 503
+"local model unavailable" error. A reply that has already sent its
+`finish_reason` is kept even if the closing `[DONE]` comes late. Cloud routes
+keep their current timeouts and retries.
+
 ### Backup accounts for one provider
 
 Someone with two Codex (or Claude, GLM, Kimi, ...) plans can give Ocean both.
@@ -106,7 +121,10 @@ answering when one engine is stuck, list other local routes in
 that fails before producing any output (connection refused, dropped, or silent
 past `OCEAN_PROVIDER_STALL_SECS`) moves once to the first ready entry that is
 not the route that failed. Entries that resolve to anything but Ollama,
-llama.cpp or a mesh peer are ignored.
+llama.cpp, a mesh peer or an `openai-compatible` server on a loopback URL are
+ignored. A loopback `openai-compatible` route counts as local: it never falls
+back to a hosted model (even with a login hub), only to `OCEAN_LOCAL_FALLBACK`
+entries, and such a server can itself be listed there.
 
 A mesh peer gets one request per model at a time, so a second turn on the same
 model waits on this daemon until the first request ends. A batching server
@@ -124,10 +142,30 @@ exits gives up its place. Cloud providers are not gated. By default one request
 per model runs at once. `OCEAN_LOCAL_PARALLEL` raises it for a batching server,
 as comma-separated `url=n` entries by base URL or `*` for every server, for
 example `OCEAN_LOCAL_PARALLEL=http://127.0.0.1:8080/v1=4`.
+`OCEAN_LOCAL_GATE_WAIT_SECS` caps how long a turn waits in that line; a turn
+still waiting after that many seconds fails as a busy local model (message
+starting `local model unavailable:`) and moves on to `OCEAN_LOCAL_FALLBACK`
+instead of queueing, never to a hosted model. A cancelled wait is not counted
+as busy. Unset or `0` waits without limit.
 `OCEAN_LOCAL_GATE_DIR` moves the lock directory (default `ocean-model-gate`
 under the system temporary directory); every process that shares a server must
 use the same one. The gate is Unix only. If the directory cannot be used for
 several seconds, a turn falls back to the per-process gate.
+`ocean-daemon --gate-status` prints one line per queue on this host, as
+`model-gate <key> live L/S, queued N, oldest pending <age>`, removes tickets
+left by exited processes on the way, and exits 1 with `STUCK` when turns have
+waited 15 minutes while a slot is free.
+
+Both settings below are opt-in; with neither set, each URL keeps its own line
+per model. A server reached by more than one URL (a relay and a direct port)
+looks like two servers, so name it: `OCEAN_LOCAL_SERVER` takes comma-separated
+`url=name` entries, and URLs given one name share one line per model, for
+example `OCEAN_LOCAL_SERVER=http://127.0.0.1:8110/v1=ds41u,http://100.64.0.10:8001/v1=ds41u`.
+`OCEAN_LOCAL_SERVER_PARALLEL` caps requests across all models of one named
+server, as comma-separated `name=n` entries, for example
+`OCEAN_LOCAL_SERVER_PARALLEL=ds41u=1`: a second model then waits for the
+server's slot even though its own model slot is free. A cap needs a named
+server and a count of at least 1; anything else sets no cap.
 
 Add a backup login in either of these ways:
 
