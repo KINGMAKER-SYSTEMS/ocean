@@ -118,6 +118,9 @@ OCEAN_SURFACE_BIND=127.0.0.1:18790 OCEAN_SURFACE_AUTH=off ./run-surface.sh
 when operator login lacks nonblank credentials or auth is disabled on a
 non-loopback bind. Tailnet traffic is encrypted; direct LAN HTTP should be used
 only on a trusted network because the login form does not encrypt transport.
+If another proxy with login already runs on this machine, set
+`OCEAN_SURFACE_SESSION_SECRET_FILE` to a separate path. Without it this proxy
+still runs, but its sign-ins are lost when it stops.
 Override the daemon or voice profile with `OCEAN_DAEMON_URL` and
 `OCEAN_VOICE_PROFILE`. Maps are optional: set a referrer-restricted
 `GOOGLE_MAPS_API_KEY` to enable them. No organization-owned Maps key is bundled;

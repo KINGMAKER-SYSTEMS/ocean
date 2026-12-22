@@ -7676,7 +7676,7 @@ pub(crate) async fn agent_turn_admission(
     // global model selection untouched.
     .with_model_id(model_resolution.model_id.clone());
     // Folder-as-agent: a named agent's declared tool allowlist narrows this
-    // turn's toolset (fail-safe to the full set if it matches nothing), and its
+    // turn's toolset (an unknown name refuses the turn), and its
     // declared model drives the turn unless the caller or role selects another.
     // The fallback policy limits substitutions for whichever model is selected.
     let control = match agent_tool_allowlist {
@@ -7684,6 +7684,10 @@ pub(crate) async fn agent_turn_admission(
         Some(tools) if tools.is_empty() => control.without_tools(),
         Some(tools) if require_named_agent => control.with_strict_tool_allowlist(tools),
         Some(tools) => control.with_tool_allowlist(tools),
+        None => control,
+    };
+    let control = match &agent {
+        Some(name) => control.with_agent_name(name.trim()),
         None => control,
     };
     let control = control
@@ -19552,6 +19556,58 @@ esac
         assert!(!launched.exists());
     }
 
+    #[tokio::test]
+    async fn named_agent_unknown_tool_refuses_turn_and_valid_list_is_exact() {
+        let _guard = process_env_guard_async().await;
+        let _env = TestEnvRestore::capture(&["OCEAN_AGENTS_DIR", "OCEAN_MODEL"]);
+        let root = tempfile::tempdir().unwrap();
+        std::env::set_var("OCEAN_AGENTS_DIR", root.path());
+        std::env::set_var("OCEAN_MODEL", ocean_runtime::FAKE_TOOL_MODEL);
+        let mut state = capped_turn_state(1);
+        let seen = capture_sent_tools(&mut state);
+        write_agent_fixture(root.path(), "good", "tools = ['read', 'bash']", None);
+        write_agent_fixture(root.path(), "partly", "tools = ['read', 'raed']", None);
+        write_agent_fixture(root.path(), "wrong", "tools = ['raed']", None);
+
+        for strict in [false, true] {
+            for agent in ["good", "partly", "wrong"] {
+                let mut events = state.agent_events.subscribe_with_replay(None).1;
+                let mut req = sample_agent_turn();
+                req.agent = Some(agent.into());
+                req.require_named_agent = strict;
+                req.model_id = Some(ocean_runtime::FAKE_TOOL_MODEL.into());
+                let (_, body) = agent_turn(State(state.clone()), Json(req)).await;
+                tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                    while state.turn_limiter.available_permits() == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("turn finishes");
+                let sent = std::mem::take(&mut *seen.lock().unwrap());
+                if agent == "good" {
+                    assert!(body.ok, "{:?}", body.error);
+                    assert_eq!(sent.len(), 1);
+                    let mut names = sent[0].clone();
+                    names.sort();
+                    assert_eq!(names, ["bash", "read"]);
+                    continue;
+                }
+                assert!(
+                    sent.is_empty(),
+                    "{agent}: no request may reach the provider"
+                );
+                let mut reported = format!("{:?}", body.error);
+                while let Ok(event) = events.try_recv() {
+                    reported.push_str(&format!("{:?}", event.event));
+                }
+                for part in ["unknown_agent_tools", agent, "raed"] {
+                    assert!(reported.contains(part), "{agent}: {reported}");
+                }
+            }
+        }
+    }
+
     /// `max_concurrent_turns` honors a valid override, ignores zero/garbage, and
     /// falls back to the default when unset. Holds the env lock since it mutates
     /// the process-global `OCEAN_MAX_CONCURRENT_TURNS`.
@@ -22285,18 +22341,20 @@ esac
         assert_eq!(renamed["title_source"], "user");
         assert_eq!(renamed["model"], other.id);
         assert_eq!(renamed["config_revision"].as_u64(), revision_before);
-        let history = state.agent_events.history.lock().unwrap();
-        let new_events: Vec<_> = history.iter().skip(events_before).collect();
-        assert_eq!(new_events.len(), 1);
-        assert!(matches!(
-            &new_events[0].event,
-            AgentTurnEvent::Extension { extension, payload, scope }
-                if extension == "ocean.session_title_changed"
-                    && *scope == Some(AgentSessionId(core_id))
-                    && payload["title"] == "renamed once more"
-                    && payload["title_source"] == "user"
-        ));
-        drop(history);
+        {
+            // Scope the std lock so the guard is released before the next `.await`.
+            let history = state.agent_events.history.lock().unwrap();
+            let new_events: Vec<_> = history.iter().skip(events_before).collect();
+            assert_eq!(new_events.len(), 1);
+            assert!(matches!(
+                &new_events[0].event,
+                AgentTurnEvent::Extension { extension, payload, scope }
+                    if extension == "ocean.session_title_changed"
+                        && *scope == Some(AgentSessionId(core_id))
+                        && payload["title"] == "renamed once more"
+                        && payload["title_source"] == "user"
+            ));
+        }
 
         // Positional arrays (e.g. `[null, "Renamed"]`) and empty `{}` bodies
         // must be rejected as invalid_request without mutating the session.
