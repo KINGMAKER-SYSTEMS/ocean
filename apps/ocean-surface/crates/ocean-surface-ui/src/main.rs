@@ -47,6 +47,7 @@ mod team_connection;
 mod transcript;
 mod tts;
 mod voice;
+mod wait_notice;
 mod widget;
 mod workspace;
 mod workspace_browser;

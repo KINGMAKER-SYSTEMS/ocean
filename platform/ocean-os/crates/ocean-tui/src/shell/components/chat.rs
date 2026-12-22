@@ -4956,6 +4956,9 @@ impl Component for ChatComponent {
                     self.push_thinking(delta)
                 }
                 AgentTurnEvent::ToolCallStarted { call, .. } => {
+                    // A tool call is progress too, and often a model's first output.
+                    self.retry_status = None;
+                    self.waiting_status = None;
                     let name = call.name.to_string();
                     // Edit tools render as diff cards; a malformed payload yields
                     // `None` and falls back to the plain output card.
@@ -8338,6 +8341,30 @@ mod tests {
         chat.update(&text_delta("hello"));
 
         assert_eq!(chat.activity(), Some("working"));
+    }
+
+    #[test]
+    fn a_tool_call_clears_the_waiting_status() {
+        let mut chat = ChatComponent {
+            busy: true,
+            ..Default::default()
+        };
+        chat.update(&provider_waiting("first_token", 6, None));
+        chat.update(&Action::AgentEvent(Box::new(
+            AgentTurnEvent::ToolCallStarted {
+                session_id: AgentSessionId(Uuid::nil()),
+                turn_id: AgentTurnId(Uuid::nil()),
+                call: ToolCall {
+                    id: "call-1".into(),
+                    name: "bash".to_string(),
+                    args_json: serde_json::Value::Null,
+                },
+            },
+        )));
+        assert!(!chat
+            .activity()
+            .unwrap()
+            .starts_with("waiting for local model"));
     }
 
     #[test]
