@@ -654,7 +654,9 @@ fn convert_messages(
                     }
                 }
                 let mut msg = json!({"role": "assistant", "content": text});
-                if !reasoning.is_empty() {
+                // Empty at DeepSeek when the row has none: it answers 400 to a
+                // running turn in which only some tool calls carry the field.
+                if !reasoning.is_empty() || replay_deepseek_reasoning {
                     msg["reasoning_content"] = json!(reasoning);
                 }
                 if !tool_calls.is_empty() {
@@ -868,9 +870,15 @@ fn apply_reasoning(body: &mut Value, model: &Model, level: ThinkingLevel) {
             Some(effort) => {
                 body["thinking"] = json!({"type": "enabled", "reasoning_effort": effort});
             }
-            // Off — must be explicit; see the note above.
+            // Off — must be explicit; see the note above. Earlier reasoning is
+            // for a thinking request only.
             None => {
                 body["thinking"] = json!({"type": "disabled"});
+                for message in body["messages"].as_array_mut().into_iter().flatten() {
+                    if let Some(message) = message.as_object_mut() {
+                        message.remove("reasoning_content");
+                    }
+                }
             }
         },
         // GLM thinks by default, so Off has to be said out loud (an omitted
@@ -4077,13 +4085,25 @@ mod tests {
         // Only the provider counts: a switch between two DeepSeek models must
         // not rewrite the history.
         assert_eq!(messages[2]["reasoning_content"], "sibling reasoning");
+        // DeepSeek refuses a running turn in which only some tool calls carry
+        // the field, so a row without its own reasoning sends it empty.
         for message in &messages[3..=4] {
-            assert!(
-                message.get("reasoning_content").is_none(),
-                "no reasoning of its own, so no field: {message}"
-            );
+            assert_eq!(message["reasoning_content"], "", "{message}");
         }
         assert!(!body.to_string().contains("foreign reasoning"));
+        for message in [&messages[0], &messages[5]] {
+            assert!(message.get("reasoning_content").is_none(), "{message}");
+        }
+
+        // With thinking off, no row carries the field.
+        let off = StreamOptions {
+            reasoning: Some(ThinkingLevel::Off),
+            ..Default::default()
+        };
+        let body = test_body(&deepseek_model(), &context, &off);
+        assert_eq!(body["thinking"], json!({"type": "disabled"}));
+        assert_eq!(body["messages"][1]["content"], "first");
+        assert!(!body.to_string().contains("reasoning_content"), "{body}");
 
         for other in [openai_model(), kimi_model("kimi-k3"), glm_model()] {
             let body = test_body(&other, &context, &StreamOptions::default()).to_string();

@@ -125,7 +125,9 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   between DeepSeek models does not rewrite the history. DeepSeek puts the
   reasoning of all earlier turns into the context of a request with tools and
   ignores it without tools (its thinking-mode guide). A row without stored
-  reasoning omits the field, and reasoning from another provider is never sent.
+  reasoning sends the field empty: DeepSeek answered 400 to a running turn in
+  which only some tool calls carried it. Reasoning from another provider is never
+  sent. With thinking off, no row carries the field.
   Two requests in a row must share the same message prefix, also across a new
   user message, or the prompt cache is lost. Verify with
   `cargo test --locked -p ocean-protocol --lib deepseek`.
