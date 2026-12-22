@@ -463,6 +463,8 @@ pub enum Action {
     DictationInsert {
         id: u64,
         text: String,
+        /// When set, submit the inserted transcript through the Enter path.
+        send: bool,
     },
     DictationCancel {
         id: u64,
