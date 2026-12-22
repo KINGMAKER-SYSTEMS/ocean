@@ -76,6 +76,10 @@ const MAX_DYNAMIC_SEARCH_TEXT_CHARS: usize = 4_096;
 const MAX_DYNAMIC_SEARCH_CATALOG_TOOLS: usize = 4_096;
 const MAX_DYNAMIC_TOOL_SCHEMA_BYTES: usize = 128 * 1024;
 const MAX_DYNAMIC_DECLARATION_BYTES: usize = 512 * 1024;
+/// Shortest quiet limit for a delegated native CLI. An HTTP stream sends
+/// keep-alive bytes while a model thinks; a CLI can print nothing until its
+/// model answers, so the HTTP stall limit would stop healthy runs.
+const NATIVE_QUIET_SECS: u64 = 600;
 
 /// What failed in a provider round, in a fixed vocabulary safe to log.
 fn failure_kind(error: &AgentError) -> &'static str {
@@ -886,7 +890,12 @@ pub async fn run_agent_with_history(
         let mut streamed_text = String::new();
 
         let timeout_secs = config.turn_timeout_secs();
-        let idle = ocean_protocol::http::StreamingTimeouts::from_env().stall;
+        let stall = ocean_protocol::http::StreamingTimeouts::from_env().stall;
+        let idle = if config.model.api == "native-cli" {
+            stall.max(std::time::Duration::from_secs(NATIVE_QUIET_SECS))
+        } else {
+            stall
+        };
         // HTTP uses the transport's byte-level read timeout, including SSE
         // keepalives and incomplete frames. Other providers expose only events.
         let event_idle = config
@@ -3923,6 +3932,27 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn native_quiet_model_request_between_steps_finishes() {
+        let started = tokio::time::Instant::now();
+        timed_native(
+            vec![
+                (0, native_start("native-cli")),
+                (0, native_start("first")),
+                (0, native_end("first")),
+                (300, native_start("second")),
+                (0, native_end("second")),
+                (0, native_done()),
+            ],
+            None,
+            true,
+        )
+        .await
+        .0
+        .expect("a CLI that is quiet for five minutes between steps must finish");
+        assert_eq!(started.elapsed().as_secs(), 300);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn native_silence_without_open_command_still_stalls() {
         for steps in [
             vec![(0, native_start("native-cli"))],
@@ -3933,10 +3963,10 @@ mod tests {
             ],
         ] {
             let started = tokio::time::Instant::now();
-            let duration = if steps.len() == 1 { 120 } else { 420 };
+            let duration = if steps.len() == 1 { 600 } else { 900 };
             assert!(matches!(
                 timed_native(steps, None, true).await.0,
-                Err(AgentError::IdleTimeout { secs: 120 })
+                Err(AgentError::IdleTimeout { secs: 600 })
             ));
             assert_eq!(started.elapsed().as_secs(), duration);
         }
