@@ -40,6 +40,49 @@ pub fn max_capture_secs() -> u64 {
     max_capture_secs_from(raw.as_deref())
 }
 
+/// When a finished transcript is sent without another key press
+/// (`OCEAN_VOICE_SEND`). The transcript always lands at the composer cursor
+/// first; sending then takes the same path as Enter, so a running turn is
+/// steered.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VoiceSend {
+    /// Hold-to-talk sends on release; the Option+Space toggle only inserts.
+    #[default]
+    Hold,
+    /// Both gestures send.
+    Always,
+    /// Neither gesture sends; Enter stays the only way to send.
+    Never,
+}
+
+impl VoiceSend {
+    /// Parse `OCEAN_VOICE_SEND`: `hold` (default), `always`/`on`/`1`/`true`,
+    /// `never`/`off`/`0`/`false`. Unset or unrecognized values keep the default.
+    pub fn from_raw(raw: Option<&str>) -> Self {
+        match raw
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("always" | "on" | "1" | "true") => Self::Always,
+            Some("never" | "off" | "0" | "false") => Self::Never,
+            _ => Self::Hold,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        Self::from_raw(std::env::var("OCEAN_VOICE_SEND").ok().as_deref())
+    }
+
+    /// Whether a transcript from this gesture (`toggle` = Option+Space) sends.
+    pub fn sends(self, toggle: bool) -> bool {
+        match self {
+            Self::Hold => !toggle,
+            Self::Always => true,
+            Self::Never => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum CaptureCommand {
     Finish,
@@ -511,6 +554,20 @@ fn pcm16_wav(samples: &[i16], sample_rate: u32) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_send_defaults_to_hold_only_and_parses_overrides() {
+        assert_eq!(VoiceSend::from_raw(None), VoiceSend::Hold);
+        assert_eq!(VoiceSend::from_raw(Some("bogus")), VoiceSend::Hold);
+        assert_eq!(VoiceSend::from_raw(Some(" ALWAYS ")), VoiceSend::Always);
+        assert_eq!(VoiceSend::from_raw(Some("on")), VoiceSend::Always);
+        assert_eq!(VoiceSend::from_raw(Some("off")), VoiceSend::Never);
+        assert_eq!(VoiceSend::from_raw(Some("0")), VoiceSend::Never);
+        assert!(VoiceSend::Hold.sends(false));
+        assert!(!VoiceSend::Hold.sends(true));
+        assert!(VoiceSend::Always.sends(true));
+        assert!(!VoiceSend::Never.sends(false));
+    }
 
     #[test]
     fn meter_normalization_is_bounded_and_monotonic() {

@@ -400,8 +400,8 @@ pub enum Action {
     DictationHoldReleased,
     /// Explicit toggle fallback for terminals that cannot report key releases.
     DictationToggle,
-    /// Local capture/transcription lifecycle. Generation ids make late device,
-    /// HTTP, and word-animation completions harmless.
+    /// Local capture/transcription lifecycle. Generation ids make late device
+    /// and HTTP completions harmless.
     DictationStart {
         id: u64,
         toggle: bool,
@@ -426,11 +426,12 @@ pub enum Action {
         id: u64,
         transcript: Result<String, String>,
     },
-    DictationTextChunk {
+    /// The cleaned transcript, inserted at the composer cursor in one step.
+    /// `send` then submits the composer through the Enter path.
+    DictationInsert {
         id: u64,
         text: String,
-        first: bool,
-        last: bool,
+        send: bool,
     },
     DictationCancel {
         id: u64,
