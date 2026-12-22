@@ -107,8 +107,9 @@ daemon.
 - A tested reference agent at `docs/examples/agents/researcher/` (resolved by the
   `shipped_example_agent_resolves` test) to copy-and-adapt.
 - Tool narrowing: a named agent's `tools` allowlist restricts the turn's toolset
-  (fail-safe to the full set if it matches nothing). `narrow_tools` + the
-  `tool_allowlist` channel on `PromptControl`.
+  (a name no tool source of the turn provides refuses the turn; it never
+  widens). `narrow_tools`, `refuse_unknown_tools` and the `tool_allowlist`
+  channel on `PromptControl`.
 
 - Model-honoring: a named agent's `agent.toml` `model` drives the turn when the
   request didn't pin a `model_id`. An unresolvable package model falls back

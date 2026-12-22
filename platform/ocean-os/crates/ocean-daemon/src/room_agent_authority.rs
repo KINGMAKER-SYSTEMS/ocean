@@ -2607,6 +2607,7 @@ pub(super) fn apply_admission_to_control(
         None => control,
     };
     control = control
+        .with_agent_name(&admission.package.package_id)
         .with_agent_fallback(admission.package.fallback.clone())
         .with_agent_model(
             admission
