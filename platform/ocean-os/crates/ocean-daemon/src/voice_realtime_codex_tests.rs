@@ -1,8 +1,11 @@
 use super::*;
+use crate::tests::{fake_convene_state, TestEnvRestore, AUTO_CONVENE_ENV_LOCK};
+use crate::{voice_realtime, voice_realtime_session};
+use axum::http::StatusCode;
+use axum::{extract::State, Json};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static SCRIPT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct TempScript(PathBuf);
@@ -94,10 +97,324 @@ while IFS= read -r line; do\n\
       printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{}}}}\\n' \"$id\"\n\
       printf '{{\"jsonrpc\":\"2.0\",\"method\":\"thread/realtime/closed\",\"params\":{{\"threadId\":\"%s\"}}}}\\n' \"$thread\"\n\
       ;;\n\
-  esac\n\
-done\n"
+  esac\ndone\n"
     );
     TempScript::write(name, &body)
+}
+
+#[cfg(unix)]
+fn session_script(name: &str, on_start: &str) -> TempScript {
+    mock_script(name, "codex 0.169.0", on_start)
+}
+
+#[cfg(unix)]
+async fn write_session_env(_name: &str, values: &[(&str, String)]) -> LockHeldRestore {
+    // Hold the shared env lock across capture, mutation AND restore: the
+    // returned guard keeps it until the fixture body (and its handler) finish,
+    // so parallel tests cannot swap another fixture's app-server binary,
+    // credentials, or provider order mid-run. Callers must NOT already hold
+    // `AUTO_CONVENE_ENV_LOCK` (a tokio mutex is not reentrant).
+    let restore_guard = AUTO_CONVENE_ENV_LOCK.lock().await;
+    let restore = TestEnvRestore::capture(&[
+        BIN_ENV,
+        ENV_REALTIME_PROVIDERS,
+        ENV_REALTIME_CODEX_ACCOUNT,
+        "OCEAN_AUTH_FILE",
+        "OCEAN_CODEX_AUTH_FILE",
+        "OCEAN_CODEX_BACKUP_AUTH_FILES",
+        "OCEAN_VOICE_REALTIME_UPSTREAM_URL",
+        "OCEAN_OPENAI_REALTIME_API_KEY",
+        "OPENAI_REALTIME_API_KEY",
+        "OCEAN_MODEL",
+        "OCEAN_YOLO",
+        "OCEAN_CONFIG_DIR",
+    ]);
+    // The host may carry real voice credentials; the codex-plan tests must
+    // not silently fall through to them.
+    std::env::remove_var("OCEAN_OPENAI_REALTIME_API_KEY");
+    std::env::remove_var("OPENAI_REALTIME_API_KEY");
+    std::env::remove_var("OCEAN_VOICE_REALTIME_UPSTREAM_URL");
+    for (name, value) in values {
+        std::env::set_var(name, value);
+    }
+    LockHeldRestore {
+        restore,
+        restore_guard,
+    }
+}
+
+/// `TestEnvRestore` fused with the env-lock guard, so both drop together at
+/// the end of the fixture body — restore before release.
+#[cfg(unix)]
+struct LockHeldRestore {
+    restore: TestEnvRestore,
+    restore_guard: tokio::sync::MutexGuard<'static, ()>,
+}
+
+/// Loopback mint upstream: bind a server answering the GA client-secret shape
+/// without touching api.openai.com, and return its URL. The caller sets
+/// `OCEAN_VOICE_REALTIME_UPSTREAM_URL` inside its own single `write_session_env`
+/// acquisition — this helper must not touch the env lock (a tokio mutex is not
+/// reentrant, and the fallback test needs the lock again afterwards).
+#[cfg(unix)]
+async fn spawn_mint_upstream() -> String {
+    let mint = axum::Router::new().route(
+        "/v1/realtime/client_secrets",
+        axum::routing::post(|| async {
+            (
+                StatusCode::OK,
+                axum::Json(json!({"value": "sess_secret_fallback", "expires_at": 1234})),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/v1/realtime/client_secrets",
+        listener.local_addr().unwrap()
+    );
+    tokio::spawn(async move { axum::serve(listener, mint).await.unwrap() });
+    url
+}
+
+fn session_request(offer: &str) -> voice_realtime::RealtimeSessionRequest {
+    voice_realtime::RealtimeSessionRequest {
+        session_id: None,
+        model: None,
+        purpose: voice_realtime::RealtimePurpose::Conversation,
+        planner_context: None,
+        offer_sdp: offer.into(),
+    }
+}
+
+/// Happy path: provider order resolves codex-plan first, the mock app-server
+/// answers the offer, and the response names `codex-plan` with the answer SDP.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn realtime_session_codex_plan_answers_offer() {
+    let script = session_script(
+        "session-ok",
+        "printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}\\n' \"$id\"\n\
+         printf '{\"jsonrpc\":\"2.0\",\"method\":\"thread/realtime/started\",\"params\":{\"threadId\":\"%s\"}}\\n' \"$thread\"\n\
+         printf '{\"jsonrpc\":\"2.0\",\"method\":\"thread/realtime/sdp\",\"params\":{\"threadId\":\"%s\",\"sdp\":\"answer:%s\"}}\\n' \"$thread\" \"$offer\"",
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("auth.json"),
+        r#"{"openai-codex":{"type":"oauth","access":"session-token","accountId":"acct-session"}}"#,
+    )
+    .unwrap();
+    let envs = [
+        (BIN_ENV, script.path().to_string_lossy().into_owned()),
+        (
+            "OCEAN_AUTH_FILE",
+            tmp.path().join("auth.json").to_string_lossy().into_owned(),
+        ),
+    ];
+    let _restore = write_session_env("codex-ok", &envs).await;
+    let state = fake_convene_state(&tmp);
+    let (status, Json(body)) =
+        voice_realtime_session(State(state), Json(session_request("v=0 ocean-offer"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["provider"], "codex-plan");
+    assert_eq!(body["answer_sdp"], "answer:v=0 ocean-offer");
+    assert!(body.get("client_secret").is_none());
+}
+
+/// Forced AuthOrLimit on the codex-plan path falls through to openai-api and
+/// returns a minted client secret from the loopback mint server.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn realtime_session_auth_limit_falls_back_to_openai_api() {
+    let url = spawn_mint_upstream().await;
+    let script = session_script(
+        "session-fallback",
+        "printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32000,\"message\":\"realtime conversation requires API key auth\"}}\\n' \"$id\"",
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("auth.json"),
+        r#"{"openai-codex":{"type":"oauth","access":"fallback-token"}}"#,
+    )
+    .unwrap();
+    let envs = [
+        (BIN_ENV, script.path().to_string_lossy().into_owned()),
+        (
+            "OCEAN_AUTH_FILE",
+            tmp.path().join("auth.json").to_string_lossy().into_owned(),
+        ),
+        (
+            "OCEAN_OPENAI_REALTIME_API_KEY",
+            "session-fallback-api-key".into(),
+        ),
+        ("OCEAN_VOICE_REALTIME_UPSTREAM_URL", url),
+    ];
+    let _restore = write_session_env("codex-fallback", &envs).await;
+    let state = fake_convene_state(&tmp);
+    let (status, Json(body)) =
+        voice_realtime_session(State(state), Json(session_request("v=0 offer"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["provider"], "openai-api");
+    assert_eq!(body["client_secret"], "sess_secret_fallback");
+    assert_eq!(body["model"], voice_realtime::DEFAULT_REALTIME_MODEL);
+    assert_eq!(body["expires_at"], 1234);
+}
+
+/// Provider order `["openai-api","codex-plan"]` serves `openai-api` first.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn realtime_session_respects_provider_order_openai_api_first() {
+    let url = spawn_mint_upstream().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let envs = [
+        (
+            ENV_REALTIME_PROVIDERS,
+            r#"["openai-api","codex-plan"]"#.into(),
+        ),
+        (BIN_ENV, "/nonexistent/should-not-run".into()),
+        (
+            "OCEAN_OPENAI_REALTIME_API_KEY",
+            "session-api-first-key".into(),
+        ),
+        ("OCEAN_VOICE_REALTIME_UPSTREAM_URL", url),
+    ];
+    let _restore = write_session_env("api-first", &envs).await;
+    let state = fake_convene_state(&tmp);
+    let (status, Json(body)) =
+        voice_realtime_session(State(state), Json(session_request("v=0 offer"))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["provider"], "openai-api");
+    assert_eq!(body["client_secret"], "sess_secret_fallback");
+}
+
+/// Explicit labeled account selection resolves through `provider_accounts`:
+/// a backup Codex CLI home (`OCEAN_CODEX_BACKUP_AUTH_FILES`) binds `CODEX_HOME`,
+/// while an unknown label or bare Ocean auth-file block refuses to spend primary.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn realtime_session_labeled_codex_account_is_respected() {
+    let script = session_script(
+        "session-labeled",
+        "printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}\\n' \"$id\"\n\
+         printf '{\"jsonrpc\":\"2.0\",\"method\":\"thread/realtime/sdp\",\"params\":{\"threadId\":\"%s\",\"sdp\":\"labeled:%s\"}}\\n' \"$thread\" \"$CODEX_HOME\"",
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("auth.json"),
+        r#"{"openai-codex":{"type":"oauth","access":"main-token"},"openai-codex#oceanonly":{"type":"oauth","access":"ocean-only-token","accountId":"acct-ocean"}}"#,
+    )
+    .unwrap();
+    let backup_home = tmp.path().join("2");
+    std::fs::create_dir_all(&backup_home).unwrap();
+    let backup_auth = backup_home.join("auth.json");
+    std::fs::write(
+        &backup_auth,
+        r#"{"tokens":{"access_token":"backup-two-token","account_id":"acct-two"}}"#,
+    )
+    .unwrap();
+    let envs = [
+        (BIN_ENV, script.path().to_string_lossy().into_owned()),
+        (
+            "OCEAN_AUTH_FILE",
+            tmp.path().join("auth.json").to_string_lossy().into_owned(),
+        ),
+        (
+            ocean_providers::ENV_CODEX_BACKUP_AUTH_FILES,
+            backup_auth.to_string_lossy().into_owned(),
+        ),
+        (ENV_REALTIME_CODEX_ACCOUNT, "openai-codex#2".into()),
+    ];
+    {
+        let _restore = write_session_env("codex-labeled", &envs).await;
+        let state = fake_convene_state(&tmp);
+        let (status, Json(body)) =
+            voice_realtime_session(State(state), Json(session_request("v=0 offer"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["provider"], "codex-plan");
+        assert_eq!(
+            body["answer_sdp"],
+            format!("labeled:{}", backup_home.display())
+        );
+    }
+
+    for bad_label in ["openai-codex#missing", "openai-codex#oceanonly"] {
+        let envs = [
+            (BIN_ENV, script.path().to_string_lossy().into_owned()),
+            (
+                "OCEAN_AUTH_FILE",
+                tmp.path().join("auth.json").to_string_lossy().into_owned(),
+            ),
+            (
+                ocean_providers::ENV_CODEX_BACKUP_AUTH_FILES,
+                backup_auth.to_string_lossy().into_owned(),
+            ),
+            (ENV_REALTIME_CODEX_ACCOUNT, bad_label.into()),
+        ];
+        let _restore = write_session_env("codex-labeled-bad", &envs).await;
+        let state = fake_convene_state(&tmp);
+        let (status, Json(body)) =
+            voice_realtime_session(State(state), Json(session_request("v=0 offer"))).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "label {bad_label}");
+        assert_eq!(
+            body["error"],
+            "no realtime voice provider could serve the session"
+        );
+    }
+}
+
+/// Assistant transcript notifications from `codex app-server` relay into the
+/// chat session transcript through the same handoff append path as the API flow.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn realtime_session_relays_transcript_into_chat_session() {
+    let script = session_script(
+        "session-relay",
+        "printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}\\n' \"$id\"\n\
+         printf '{\"jsonrpc\":\"2.0\",\"method\":\"thread/realtime/sdp\",\"params\":{\"threadId\":\"%s\",\"sdp\":\"answer-relay\"}}\\n' \"$thread\"\n\
+         printf '{\"jsonrpc\":\"2.0\",\"method\":\"thread/realtime/transcript/delta\",\"params\":{\"threadId\":\"%s\",\"role\":\"assistant\",\"delta\":\"Hello \"}}\\n' \"$thread\"\n\
+         printf '{\"jsonrpc\":\"2.0\",\"method\":\"thread/realtime/transcript/delta\",\"params\":{\"threadId\":\"%s\",\"role\":\"assistant\",\"delta\":\"Ocean\"}}\\n' \"$thread\"\n\
+         printf '{\"jsonrpc\":\"2.0\",\"method\":\"thread/realtime/transcript/done\",\"params\":{\"threadId\":\"%s\",\"role\":\"assistant\",\"text\":\"Hello Ocean\"}}\\n' \"$thread\"\n\
+         printf '{\"jsonrpc\":\"2.0\",\"method\":\"thread/realtime/closed\",\"params\":{\"threadId\":\"%s\",\"reason\":\"done\"}}\\n' \"$thread\"",
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("auth.json"),
+        r#"{"openai-codex":{"type":"oauth","access":"relay-token"}}"#,
+    )
+    .unwrap();
+    let envs = [
+        (BIN_ENV, script.path().to_string_lossy().into_owned()),
+        (
+            "OCEAN_AUTH_FILE",
+            tmp.path().join("auth.json").to_string_lossy().into_owned(),
+        ),
+    ];
+    let _restore = write_session_env("codex-relay", &envs).await;
+    let state = fake_convene_state(&tmp);
+    let (session_id, _, _) = state
+        .runtime
+        .create_session(&tmp.path().to_string_lossy(), Some("surface-web".into()))
+        .expect("create session");
+    let mut req = session_request("v=0 relay-offer");
+    req.session_id = Some(session_id.to_string());
+    let (status, Json(body)) = voice_realtime_session(State(state.clone()), Json(req)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["provider"], "codex-plan");
+    assert_eq!(body["answer_sdp"], "answer-relay");
+
+    let mut found = false;
+    for _ in 0..40 {
+        let detail = state.runtime.session_detail(session_id).unwrap();
+        if detail
+            .transcript
+            .iter()
+            .any(|entry| entry.text == "[voice handoff] Hello Ocean")
+        {
+            found = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(found, "expected relayed assistant transcript in session");
 }
 
 fn sample_start_params(thread_id: &str, offer: &str) -> RealtimeStartParams {
@@ -205,7 +522,7 @@ async fn sdp_offer_round_trip() {
          printf '{\"jsonrpc\":\"2.0\",\"method\":\"thread/realtime/sdp\",\"params\":{\"threadId\":\"%s\",\"sdp\":\"answer:%s\"}}\\n' \"$thread\" \"$offer\"",
     );
     let mut client = {
-        let _lock = ENV_LOCK.lock().await;
+        let _lock = AUTO_CONVENE_ENV_LOCK.lock().await;
         let _env = EnvGuard::set(script.path());
         Client::spawn().await.expect("spawn mock codex app-server")
     };
@@ -230,15 +547,15 @@ async fn sdp_offer_round_trip() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn version_below_gate_and_missing_binary_are_other_errors() {
+async fn version_below_gate_and_missing_binary_are_unavailable() {
     let old = mock_script("old", "codex 0.168.9", "");
     assert!(matches!(
         Client::spawn_with_bin(old.path().to_str().unwrap()).await,
-        Err(Error::Other(_))
+        Err(Error::Unavailable(_))
     ));
     assert!(matches!(
         Client::spawn_with_bin("/nonexistent/ocean-codex-missing-bin").await,
-        Err(Error::Other(_))
+        Err(Error::Unavailable(_))
     ));
 }
 

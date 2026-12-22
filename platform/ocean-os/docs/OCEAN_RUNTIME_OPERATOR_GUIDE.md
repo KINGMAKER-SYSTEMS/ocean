@@ -705,6 +705,7 @@ POST   /v1/agent/sessions/{id}/messages   append an out-of-turn user message to 
 POST   /v1/agent/sessions/{id}/steer      steer { text } into the running turn at its next tool boundary (202 steer_id, 409 no_active_turn)
 
 # Voice surface support
+POST   /v1/voice/realtime/session         start a realtime voice session (codex-plan SDP answer with openai-api fallback)
 POST   /v1/voice/realtime/client-secret   mint an ephemeral OpenAI Realtime client secret
 POST   /v1/voice/stt                      transcribe audio through xAI speech-to-text (OpenAI fallback)
 POST   /v1/voice/tts                      synthesize speech through xAI text-to-speech
