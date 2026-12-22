@@ -465,7 +465,7 @@ environment, not on its command line. Put the same token in the daemon's auth
 file as `{"browser-pool": {"key": "<token>"}}`, or in its environment as
 `OCEAN_BROWSER_POOL_TOKEN`.
 
-**What the installer sets.** It copies `pool_service.py` and `gateway.py` to
+**What the installer sets.** It copies `pool_service.py`, `gateway.py` and `desktop_actions.py` to
 `~/.local/share/ocean/browser-pool/` (seed profiles go in `seeds/` there), builds
 the image from the checkout, and loads the LaunchAgent
 `dev.risingtides.ocean-browser-pool`. It passes `--min-free-gb 5`, because the
