@@ -286,6 +286,254 @@ async fn edit_rejects_ambiguous_match_without_replace_all() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
 }
 
+/// Refuse one edit of `original` and return the error. The file is unchanged,
+/// and the same call gives the same text again.
+async fn refused_edit(original: &str, old: &str, new: &str) -> String {
+    let dir = scratch_dir();
+    std::fs::write(dir.join("a.txt"), original).unwrap();
+    let tool = edit::EditTool::for_cwd(dir.clone());
+    let args = json!({"path": "a.txt", "old_string": old, "new_string": new});
+    let error = tool.execute("1", args.clone()).await.expect_err("refused");
+    assert_eq!(tool.execute("2", args).await.expect_err("refused"), error);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+        original
+    );
+    error
+}
+
+/// A failed edit shows the current lines it should have matched, so the model
+/// can correct `old_string` without reading the file again.
+#[tokio::test]
+async fn edit_not_found_shows_the_closest_lines() {
+    let original = "one\ntwo\nthree\nfn total() {\n    let a = first();\n    let b = second();\n    a + b\n}\nnine\nten\neleven\n";
+    let wrong_line = "fn total() {\n    let a = first();\n    let b = third();\n    a + b\n";
+    assert_eq!(
+        refused_edit(original, wrong_line, "").await,
+        "old_string not found in a.txt\n\
+         Closest place, lines 4-7 (3 of 4 lines match):\n    \
+         2\ttwo\n    \
+         3\tthree\n    \
+         4\tfn total() {\n    \
+         5\t    let a = first();\n    \
+         6\t    let b = second();\n    \
+         7\t    a + b\n    \
+         8\t}\n    \
+         9\tnine\n\
+         Copy old_string exactly from these lines."
+    );
+
+    // Indentation is not compared, and a line added to the file since then
+    // shifts the rest of the match without losing it.
+    let stale = "fn total() {\nlet a = first();\na + b\n}";
+    let error = refused_edit(original, stale, "").await;
+    assert!(
+        error.contains("Closest place, lines 4-8 (4 of 4 lines match):"),
+        "{error}"
+    );
+
+    let error = refused_edit(original, "nothing\nlike it", "").await;
+    assert_eq!(
+        error,
+        "old_string not found in a.txt\n\
+         No line of old_string is in the file. Read it again before editing."
+    );
+}
+
+#[tokio::test]
+async fn edit_not_found_says_when_new_string_is_already_there() {
+    let error = refused_edit("a\nb\nlet x = 2;\n", "let x = 1;", "let x = 2;").await;
+    assert!(
+        error.starts_with(
+            "old_string not found in a.txt\nnew_string is already in the file at line 3; \
+             this edit may already be applied.\n"
+        ),
+        "{error}"
+    );
+    // Removing text leaves nothing to look for.
+    let error = refused_edit("a\n\nb\n", "gone", "").await;
+    assert!(!error.contains("new_string"), "{error}");
+}
+
+/// The shown lines do not tell how they end, so the message does. Following it
+/// makes the edit succeed.
+#[tokio::test]
+async fn edit_not_found_names_the_line_ends_that_differ() {
+    let windows =
+        "use a;\r\nfn total() {\r\n    let a = first();\r\n    let b = second();\r\n}\r\n";
+    let old = "    let a = first();\n    let b = second();";
+    let write_windows = "The file has Windows line ends: write \\r\\n, not \\n, between the lines \
+                         of old_string and new_string.";
+    assert_eq!(
+        refused_edit(windows, old, "").await,
+        format!(
+            "old_string not found in a.txt\n\
+             old_string is at line 3, but its line ends differ. {write_windows}"
+        )
+    );
+    // The same when a line is wrong too.
+    let error = refused_edit(windows, "    let a = first();\n    let b = 2;", "").await;
+    assert!(
+        error.contains("Closest place, lines 3-4 (1 of 2 lines match):")
+            && error.ends_with(&format!(
+                "Copy old_string exactly from these lines. {write_windows}"
+            )),
+        "{error}"
+    );
+    // The end of a single line plays no part when old_string leaves it out.
+    let error = refused_edit(windows, "    let a = second();", "").await;
+    assert!(!error.contains("line ends"), "{error}");
+
+    let error = refused_edit("one line\ntwo line\n", "one line\r\ntwo line", "").await;
+    assert!(error.contains("The file has Unix line ends"), "{error}");
+
+    let mixed = "one line\r\ntwo line\nthree line\n";
+    let error = refused_edit(mixed, "one line\ntwo line\nthree line", "").await;
+    assert!(
+        error.ends_with(
+            "The line ends here are a mix of \\r\\n and \\n: edit one line at a time, without \
+             its line end."
+        ),
+        "{error}"
+    );
+
+    for old in ["alpha line\nbeta line\n", "alpha line\nbeta lime\n"] {
+        let error = refused_edit("alpha line\nbeta line", old, "").await;
+        assert!(
+            error.ends_with(
+                " old_string ends with a newline that the file does not have there; leave it out."
+            ),
+            "{error}"
+        );
+    }
+
+    // An edit that is already there is found with the file's own line ends.
+    let error = refused_edit(
+        windows,
+        "    let a = third();\n}",
+        "    let a = first();\n    let b = second();",
+    )
+    .await;
+    assert!(
+        error.contains("new_string is already in the file at line 3;"),
+        "{error}"
+    );
+
+    for (file, old) in [
+        (windows, "    let a = first();\r\n    let b = second();"),
+        (mixed, "two line"),
+        ("alpha line\nbeta line", "alpha line\nbeta line"),
+    ] {
+        let dir = scratch_dir();
+        std::fs::write(dir.join("a.txt"), file).unwrap();
+        edit::EditTool::for_cwd(dir)
+            .execute(
+                "1",
+                json!({"path": "a.txt", "old_string": old, "new_string": "x"}),
+            )
+            .await
+            .expect("the advice works");
+    }
+}
+
+#[tokio::test]
+async fn edit_ambiguous_match_lists_the_lines() {
+    let error = refused_edit("x\nsame()\ny\nz\nsame()\n", "same()", "other()").await;
+    assert_eq!(
+        error,
+        "old_string occurs 2 times in a.txt; pass replace_all=true or expand the match\n\
+         Matches start at line(s) 2, 5."
+    );
+    let error = refused_edit(&"same()\n".repeat(12), "same()", "other()").await;
+    assert!(
+        error.ends_with("The first 10 matches start at line(s) 1, 2, 3, 4, 5, 6, 7, 8, 9, 10."),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn edit_missing_file_names_the_path_it_looked_for() {
+    let dir = scratch_dir();
+    let error = edit::EditTool::for_cwd(dir.clone())
+        .execute(
+            "1",
+            json!({"path": "src/gone.rs", "old_string": "a", "new_string": "b"}),
+        )
+        .await
+        .expect_err("the file does not exist");
+    assert!(error.starts_with("read src/gone.rs: "), "{error}");
+    let looked_for = format!("(looked for {})", dir.join("src/gone.rs").display());
+    assert!(error.ends_with(&looked_for), "{error}");
+}
+
+/// The message stays small whatever the size of the file or of its lines, and
+/// says where it was cut. A character is never cut in half.
+#[tokio::test]
+async fn edit_not_found_message_is_bounded() {
+    let line =
+        |n: usize| format!("    let value_{n} = compute(input, {n}, \"some padding text\");\n");
+    let file: String = (1..=5_000).map(line).collect();
+    let old: String = (2_001..=2_100).map(line).collect::<String>() + "not there\n";
+    let error = refused_edit(&file, &old, "").await;
+    assert!(error.len() < 4_500, "{} bytes", error.len());
+    assert!(
+        error.contains("Closest place, lines 2001-2101 (100 of 101 lines match):"),
+        "{error}"
+    );
+    assert!(error.contains(" 1999\t"), "{error}");
+    assert!(
+        error.contains(" 2038\t") && !error.contains(" 2039\t"),
+        "{error}"
+    );
+    assert!(
+        error.contains("[cut here; read the file from line 2039]\nCopy old_string"),
+        "{error}"
+    );
+
+    // Each offset moves the byte limit to another place inside a character.
+    for offset in 0..4 {
+        let file = format!("first line\n{}{}\n", "a".repeat(offset), "😀".repeat(2_000));
+        let error = refused_edit(&file, "first line\nsecond line", "").await;
+        assert!(error.len() < 4_500, "{} bytes", error.len());
+        assert!(
+            error.contains("😀\n[cut here; read the file from line 2]"),
+            "{error}"
+        );
+    }
+
+    // A long line beside the match leaves room for the match itself.
+    let long = "😀".repeat(50_000);
+    let file = format!("{long}\nneedle one two\nneedle three\n{long}\n");
+    let error = refused_edit(&file, "needle one two\nneedle tree\n", "").await;
+    assert!(error.len() < 4_500, "{} bytes", error.len());
+    assert!(
+        error.contains("😀 [line cut]\n    2\tneedle one two\n    3\tneedle three\n    4\t😀"),
+        "{error}"
+    );
+    assert!(
+        error.ends_with("Copy old_string exactly from these lines."),
+        "{error}"
+    );
+    // Nothing to copy when no matching line fits.
+    let error = refused_edit(&file[..file.len() - 200_001], "gone\nneedle one two", "").await;
+    assert!(error.len() < 4_500, "{} bytes", error.len());
+    assert!(
+        error.contains("(1 of 2 lines match)") && !error.contains("needle one two"),
+        "{error}"
+    );
+    assert!(
+        error.ends_with("[cut here; read the file from line 1]"),
+        "{error}"
+    );
+
+    // Lines that are everywhere point to no place.
+    let error = refused_edit(&"return None;\n".repeat(300), "return None;\n}", "").await;
+    assert!(
+        error.contains("too short or too common to place"),
+        "{error}"
+    );
+}
+
 /// The replace_all branch: every repeated occurrence is replaced and the
 /// result reports the correct replacement count.
 #[tokio::test]

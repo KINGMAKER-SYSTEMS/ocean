@@ -68,6 +68,13 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   broaden checks to all known tools, automatic follows each tool's conservative
   `requires_permission` classification, and only explicit skip-all may suppress
   checks.
+- `edit` matches exactly. A failed match adds advice after the first sentence
+  and applies nothing: the closest current lines in the `read` format (at most
+  40 lines or 4,000 bytes), or the line numbers of an ambiguous match. `read`
+  does not show how lines end, so the message says when `\r\n` or a missing final
+  newline is the difference. The same input must give the same text, because the
+  repeat guard compares results.
+  Tests: `cargo test --locked -p ocean-runtime --test tools_smoke edit`.
 - `src/tool_hints.rs` builds advisory feedback only. Phase 1 of the agent loop
   refuses a call missing a `required` property of the tool's own schema before
   any preview or permission check; nothing is filled in. An unknown tool name
