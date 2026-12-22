@@ -423,6 +423,49 @@ fn first_token_window_from(raw: Option<&str>, stall: std::time::Duration) -> std
     std::time::Duration::from_secs(configured).max(stall)
 }
 
+/// Whether `provider` at `base_url` is a local route (see [`local_provider`]).
+pub fn is_local_route(provider: &str, base_url: &str) -> bool {
+    local_provider(provider, base_url)
+}
+
+/// A rough bucket (`"0"`, `"1"` or `"several"`) for how many turns wait ahead
+/// of a request at the local gate. `None` when the route has no host queue, or
+/// when the queue folder could be shared with other users (not owned by this
+/// user, or writable by others), so one user never learns another's load.
+#[cfg(unix)]
+pub fn gate_queue_ahead(provider: &str, base_url: &str, model: &str) -> Option<&'static str> {
+    use std::os::unix::fs::MetadataExt;
+    if !gated_provider(provider, base_url) {
+        return None;
+    }
+    let dir = local_gate_dir();
+    let meta = std::fs::metadata(&dir).ok()?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
+        return None;
+    }
+    let key = host_gate_key(
+        &std::env::var(LOCAL_SERVER_ENV).unwrap_or_default(),
+        base_url,
+        model,
+    );
+    let queued = gate_status(&dir)
+        .ok()?
+        .into_iter()
+        .find(|status| status.key == key)
+        .map_or(0, |status| status.queued);
+    Some(match queued.saturating_sub(1) {
+        0 => "0",
+        1 => "1",
+        _ => "several",
+    })
+}
+
+#[cfg(not(unix))]
+pub fn gate_queue_ahead(_provider: &str, _base_url: &str, _model: &str) -> Option<&'static str> {
+    None
+}
+
 /// A route served from this machine or its mesh: the named local providers,
 /// and `openai-compatible` on a loopback URL. Everything else is a cloud route
 /// and keeps the plain transport timeouts.
