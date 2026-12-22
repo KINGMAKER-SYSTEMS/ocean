@@ -6,6 +6,7 @@
 //! provider-agnostic.
 
 pub mod error;
+pub mod failure;
 pub mod http;
 pub mod local_context;
 pub mod oauth;
@@ -19,6 +20,7 @@ pub mod tool_args;
 pub mod types;
 
 pub use error::{Error, Result};
+pub use failure::{Failure, FailureClass};
 pub use providers::{
     anthropic::AnthropicProvider, codex::CodexProvider, google::GoogleProvider, hub::HubProvider,
     openai::OpenAiProvider, Provider,

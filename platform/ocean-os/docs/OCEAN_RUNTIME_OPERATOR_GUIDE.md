@@ -267,13 +267,13 @@ Within the HTTP request helper (`with_retry_observed`), transient HTTP `429`, HT
 - `OCEAN_RETRY_*` only governs retries inside the HTTP request helper (`RetryScope::Request`). Independently, `crates/ocean-runtime/src/agent_loop.rs` can replay a failed model round (`RetryScope::Round`, up to `MAX_ROUND_ATTEMPTS = 3`, `500` ms base backoff doubling per attempt) after an idle stall, dropped stream, per-attempt timeout ceiling, or transient stream error when replay preconditions hold.
 - Note: the supervised LaunchAgent template (`deploy/dev.risingtides.ocean-daemon.plist`) sets `8` / `400` / `8000` for degraded residential links, which overrides the binary defaults when running under launchd.
 
-#### Quota-exhausted responses skip HTTP request-helper retries
+#### Spent accounts are not retried
 
-In the HTTP request helper (`classify_response` in `crates/ocean-protocol/src/retry.rs` and `quota_exhausted_body` in `crates/ocean-protocol/src/error.rs`), a `429` whose response body indicates a spent plan or account allowance is treated as fatal for that request instead of retrying in place. Recognized body markers are `usage_limit_reached`, `insufficient_quota`, `insufficient_balance`, and `"code":"1310"` / `"code":1310`. Skipping request-level retry avoids burning the `OCEAN_RETRY_*` budget on a spent account and lets `ocean-agent`'s account pool switch to another configured account for the same provider.
+`crates/ocean-protocol/src/failure.rs` holds one table of what a provider refusal means. A response that names a spent quota (for example `usage_limit_reached`, `insufficient_quota`, Z.AI `1310`, or a Google `google.rpc.QuotaFailure` with a per-day `Generate…` quota id), an empty balance (any HTTP `402`, `insufficient_balance`, Z.AI `1113`), or a model outside the plan is final for that account. Neither the HTTP request helper (`classify_response`) nor the replay of an ordinary round in `crates/ocean-runtime/src/agent_loop.rs` (`is_transient_stream_error`) sends it again. `ocean-agent`'s account pool switches to another configured account for the same provider; when none can take the request, a turn that has shown no output moves to another provider.
 
-For Google/Gemini (`crates/ocean-protocol/src/providers/google.rs`), structured `429` `RESOURCE_EXHAUSTED` responses carrying a daily free-tier `google.rpc.QuotaFailure` (`GenerateRequestsPerDayPerProjectPerModel-FreeTier` or `GenerateContentInputTokensPerModelPerDay-FreeTier`) also skip HTTP request-helper retry.
+A `429` that spends the account is remembered until its stated reset, or for 30 minutes when the provider stated none, so automatic fallback skips the provider meanwhile. An explicit request still goes out and clears the record when it succeeds.
 
-This exemption applies only to the HTTP request helper: if no alternate account is available and the `429` surfaces to `crates/ocean-runtime/src/agent_loop.rs`, `is_transient_stream_error` still treats any HTTP `429` `ProviderError` as transient and can replay the round (up to `MAX_ROUND_ATTEMPTS = 3`) when no nonblank output was emitted.
+A request loop that has used all its `OCEAN_RETRY_*` attempts is final as well: an ordinary round does not start another one.
 
 #### Per-attempt round timeout ceiling (`[provider_round_timeout_secs]`)
 
