@@ -889,10 +889,9 @@ fn stream_with_executable(
     let prompt = if antigravity {
         antigravity_prompt(context.system_prompt.as_deref(), &context.messages)?
     } else {
-        serde_json::to_string(&serde_json::json!({
-            "system": context.system_prompt, "conversation": context.messages,
-            "instruction": NATIVE_INSTRUCTION
-        }))?
+        // Over the host's input limit the older turns are compacted into a summary
+        // so the newest request always arrives whole.
+        super::native_prompt::build(context)?
     };
     let prompt_file = if model.provider == "grok" {
         // Grok treats *.json as ACP content blocks. Keep the prompt private and plain text.
