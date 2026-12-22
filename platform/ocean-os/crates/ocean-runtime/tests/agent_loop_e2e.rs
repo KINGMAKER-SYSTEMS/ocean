@@ -3192,6 +3192,7 @@ async fn repeated_identical_tool_rounds_get_a_note_then_the_synthesis_round() {
         "stopped after six repeats, not at max_turns"
     );
     assert!(!run.stopped_at_turn_limit);
+    assert_eq!(run.stop_reason, "repeat");
     let contexts = provider.contexts();
     let prompt = |i: usize| contexts[i].system_prompt.clone().unwrap_or_default();
     for i in 0..3 {
@@ -3322,6 +3323,7 @@ async fn forced_synthesis_is_capped_when_the_model_keeps_calling_tools() {
         "six rounds, the synthesis round, one more"
     );
     assert!(run.stopped_at_turn_limit);
+    assert_eq!(run.stop_reason, "repeat");
     assert_eq!(
         last_assistant_text(&run.messages),
         "I stopped because the same step kept repeating. The work so far is saved in \

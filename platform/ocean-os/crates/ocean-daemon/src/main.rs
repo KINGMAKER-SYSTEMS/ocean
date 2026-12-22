@@ -10376,7 +10376,7 @@ fn durable_terminal_status(session: &SessionDetail) -> Option<AgentTurnStatus> {
             Some(AgentTurnStatus::Cancelled)
         }
         "cancelled" => Some(AgentTurnStatus::Cancelled),
-        "failed" | "max_turns" | "interrupted" => Some(AgentTurnStatus::Failed),
+        "failed" | "max_turns" | "repeat" | "interrupted" => Some(AgentTurnStatus::Failed),
         _ => None,
     }
 }
@@ -14575,6 +14575,7 @@ mod tests {
             ("failed", AgentTurnStatus::Failed, Some("provider_rejected")),
             ("failed", AgentTurnStatus::Cancelled, Some("cancelled")),
             ("max_turns", AgentTurnStatus::Failed, Some("max_turns")),
+            ("repeat", AgentTurnStatus::Failed, Some("repeat")),
         ] {
             let mut detail = interrupted_detail_fixture();
             detail.last_turn_status = Some(status.into());
