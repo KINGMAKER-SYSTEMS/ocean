@@ -437,10 +437,52 @@ class Stuck(unittest.TestCase):
         mail = h.world()["mail"]
         self.assertEqual((mail["to"], mail["subject"]), ("a@example.com", "Hello"))
 
+    def test_a_thought_that_said_nothing_is_followed_by_a_plain_answer(self):
+        def rule(body, idx, srv):
+            return chunks("" if body.get("reasoning_effort") == "low" else 'done "Read it."')
+        self.h = h = Harness(rule, think_always=True)
+        h.fake("_fake.front", {"app": "Editor", "focus": "text"})
+        done = h.wait_done(h.pilot.say("read this")["task_id"], timeout=20)
+        self.assertTrue(done["ok"], done)
+        self.assertEqual([q["body"].get("reasoning_effort") for q in h.model.requests], ["low", "none"])
+
+    def test_an_answer_is_shown_even_with_captions_off(self):
+        """Live: a synopsis of 30 emails was done in 8 s, cut at 300 characters and shown nowhere."""
+        long = "Thirty emails. " + "One more line about a bill. " * 40
+        for goal, reply, word, shown in (("give me a synopsis", long, "tell", 1), ("open the inbox", "The inbox is open.", "do", 0)):
+            with self.subTest(goal):
+                def rule(body, idx, srv, reply=reply, word=word):
+                    return chunks(word if "One word, tell or do" in json.dumps(body) else 'done "%s"' % reply)
+                h = Harness(rule, captions=False, show_answers=True)
+                try:
+                    done = h.wait_done(h.pilot.say(goal)["task_id"], timeout=20)
+                    self.assertEqual(done["summary"].strip(), reply.strip())
+                    time.sleep(0.4)
+                    rows = [x for x in h.pilot.journal.history(done["task_id"]) if x.get("kind") == "answer_shown"]
+                    self.assertEqual([x["chars"] for x in rows], [len(done["summary"])] * shown)
+                finally:
+                    h.close()
+
+    def test_it_can_write_on_the_screen_and_point(self):
+        h, r = self._editor(['show "1. Open the File menu\\n2. Pick Export" ; point 1 "start here"', 'done "Shown."'])
+        done = h.wait_done(r["task_id"], timeout=20)
+        self.assertTrue(done["ok"], done)
+        kinds = [x["kind"] for x in h.pilot.journal.history(r["task_id"])]
+        self.assertIn("shown", kinds)
+        self.assertIn("pointed", kinds)
+        self.assertEqual([x for x in h.input_log() if x["method"] in ("click", "key", "type")], [])
+
     def test_the_same_step_alone_three_times_is(self):
+        """It is closed off first, and the planner told to find another way; the person is asked when it comes back."""
         h, r = self._editor(["key cmd+left"])
         h.wait_event(lambda e: e.get("event") == "caption" and "I'm stuck: key cmd+left" in (e.get("text") or ""), timeout=20)
-        self.assertEqual(len(h.model.requests), 3)
+        self.assertEqual(len(h.model.requests), 6)
+        self.assertIn("key cmd+left is a dead end", last_user_text(h.model.requests[3]["body"]))
+
+    def test_another_way_after_a_dead_end_finishes_the_task(self):
+        h, r = self._editor(["key cmd+left"] * 3 + ["key cmd+c", 'done "Copied."'])
+        done = h.wait_done(r["task_id"], timeout=20)
+        self.assertTrue(done["ok"], done)
 
     def test_trashing_the_open_file_is_explained_before_anyone_is_asked(self):
         def rule(body, idx, srv):
@@ -458,7 +500,7 @@ class Stuck(unittest.TestCase):
         h, r = self._editor(["key cmd+a"])
         h.wait_event(lambda e: e.get("event") == "caption" and "What should I do?" in (e.get("text") or "")
                      or "keep repeating" in str(e.get("text") or ""), timeout=30)
-        self.assertLessEqual(len(h.model.requests), 6)
+        self.assertLessEqual(len(h.model.requests), 9)
 
     def test_the_selection_is_on_the_planners_screen(self):
         from pilot.observe import Candidate

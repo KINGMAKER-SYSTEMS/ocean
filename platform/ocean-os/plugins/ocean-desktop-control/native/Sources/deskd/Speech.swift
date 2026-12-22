@@ -93,6 +93,9 @@ final class VAD {
 
     var onStart: (() -> Void)?
     var onEnd: ((_ samples: [Float]) -> Void)?
+    /// A short pause that may be the end: what was said so far, so the words can be ready when it is.
+    var onPause: ((_ samples: [Float]) -> Void)?
+    var onResume: (() -> Void)?
 
     private var carry: [Float] = []
     private var preroll: [Float] = []
@@ -105,6 +108,8 @@ final class VAD {
 
     private let startFrames = 4     // 80 ms above threshold
     private let endFrames = 25      // 500 ms below
+    private let pauseFrames = 8     // 160 ms below
+    private var paused = false
     private let prerollFrames = 15  // 300 ms kept before onset
     private let maxFrames = 1500    // 30 s cap
 
@@ -149,7 +154,17 @@ final class VAD {
             }
         } else {
             current.append(contentsOf: f)
-            if db < endThr { quietRun += 1 } else { quietRun = 0 }
+            if db < endThr {
+                quietRun += 1
+                if quietRun == pauseFrames && !paused {
+                    paused = true
+                    onPause?(current)
+                }
+            } else {
+                if paused && quietRun >= pauseFrames { onResume?() }
+                if quietRun >= pauseFrames || !paused { paused = false }
+                quietRun = 0
+            }
             if quietRun >= endFrames || current.count >= maxFrames * VAD.frame { endUtterance() }
         }
     }
@@ -158,6 +173,7 @@ final class VAD {
         inSpeech = false
         loudRun = 0
         quietRun = 0
+        paused = false
         let s = current
         current.removeAll()
         onEnd?(s)
@@ -224,6 +240,11 @@ final class Listener {
             self?.utteranceStart = monoMs()
             Hub.shared.emit("speech_start", [:])
         }
+        v.onPause = { samples in
+            guard samples.count >= Int(VAD.rate * 0.4), let url = try? Wav.write16k(samples) else { return }
+            Hub.shared.emit("utterance_draft", ["path": url.path])
+        }
+        v.onResume = { Hub.shared.emit("speech_resumed", [:]) }
         v.onEnd = { samples in
             Hub.shared.emit("speech_end", [:])
             let ms = Int(Double(samples.count) / VAD.rate * 1000)

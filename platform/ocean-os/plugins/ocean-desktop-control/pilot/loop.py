@@ -29,10 +29,12 @@ from . import guide
 from . import grounders
 from . import menus as menu_names
 from . import notebook as notes_mod
+from . import skills as skills_mod
 from .deskd_client import (BadRequest, DeskdError, DeskdGone, DeskdTimeout, NotFound,
                            NotPermitted, SecureInput, Stopped, SystemPrompt, UserActive)
 from .instant import installed_apps, instant_command
 from .journal import Journal
+from .memory import Memory
 from .model import ModelCall, ModelCancelled, ModelClient, ModelError, ModelTimeout, ModelUnavailable
 from .observe import (DIALOG_SUBROLES, READABLE_ROLES, ROW_ROLES, WINDOW_BUTTON_SUBROLES, Candidate, Frame, Observation, NOTHING_CHANGED, changes_between, find_named, items_of,
                       match_candidate, observe, short_role,
@@ -64,6 +66,9 @@ _EDIT_KEYS = frozenset(canon_combo(k) for k in ("delete", "forward_delete", "cmd
 _ASKED_PANEL = re.compile(r"^key cmd\+(?:shift\+|alt\+)*[so] -> ok")
 # After select-all, these replace or remove everything selected.
 REPLACE_KEYS = frozenset(canon_combo(k) for k in ("delete", "forwarddelete", "forward_delete", "cmd+x", "cmd+v"))
+ANSWER_SHORT = 220      # an answer up to this long is a caption, a longer one a text file
+STEPS_THROUGH = frozenset(["down", "up", "left", "right", "tab", "shift+tab", "pagedown", "pageup", "space"])   # each goes one on
+STEP_MAX = 40
 TALK_KEPT = 8          # requests of this conversation the next one is told about
 OVERHEAD_KEEP = 1000   # cycle overhead samples kept for the session (500 per task)
 
@@ -272,6 +277,14 @@ class Task(object):
         self.seeded = False        # other apps' window locations noted once, before the first look
         self.instant = None        # rule name, once the request was answered without the planner
         self.invalid = 0
+        self.said_first = goal     # the request as it was said, before any correction is merged into it
+        self.skills = []           # type: List[Tuple[str, str]]  # know-how picked for this request
+        self.skills_ready = None   # type: Optional[threading.Event]
+        self.dead = {}             # type: Dict[str, str]  # moves that led nowhere in this task, by key: not run again
+        self.dead_hits = 0         # times one of them was sent again
+        self.stepped = 0           # arrow keys and the like that did move something
+        self.stuck_key = None      # type: Optional[str]
+        self.skip_think = False     # the last thought used up its room and said nothing: answer plainly now
         self.rejected = set()       # commands turned down as impossible on the screen they were sent for
         self.last_invalid = None   # type: Optional[str]   # the last reply that had no command, to spot it sent again
         self.unread_reply = None   # type: Optional[str]   # a reply with no command, shown back once so it can be put right
@@ -386,6 +399,8 @@ class Pilot(object):
         self._commands = {}    # type: Dict[Any, Any]         # pid -> discover.Index of the app's menu commands
         # What earlier tasks on this Mac taught. It lives under the state
         # folder and must never break a task: any failure turns it off.
+        self.memory = Memory(cfg.memory_file) if cfg.memory_file else None
+        self.skills = skills_mod.load(cfg.skills_dirs) if cfg.skills_dirs else []
         self.notebook = None
         if cfg.notebook and cfg.state_dir:
             try:
@@ -866,6 +881,7 @@ class Pilot(object):
 
     def _begin(self, task: Task):
         self.task = task
+        self._start_skills(task)
         self.journal.write(task.id, "task_start", {"goal": task.goal, "source": task.source,
                                                    "turn_id": task.turn_id, "parent": task.parent,
                                                    "session_id": self.session_id,
@@ -905,6 +921,10 @@ class Pilot(object):
                       must=not ok and not replaced)
         if self.cfg.speak_done and task.source == "voice" and summary:
             self._speak(summary, task=task)
+        if self.memory is not None and task.source in ("voice", "text") and not task.instant:
+            threading.Thread(target=self._learn_facts, args=(task,), name="learn", daemon=True).start()
+        if self.cfg.show_answers and ok and summary and not task.instant:
+            threading.Thread(target=self._show_answer, args=(task, summary), name="answer", daemon=True).start()
         with self._cv:
             self._user_paused = False
             self._manual_pause = False
@@ -1277,8 +1297,8 @@ class Pilot(object):
         # reasoning is for the text planner; a screen model taking the stuck
         # step is itself the escalation
         think = (task.think_next or self.cfg.think_always) and bool(self.cfg.stuck_reasoning) and client is self.planner \
-            and not instant
-        task.think_next = False
+            and not instant and not task.skip_think
+        task.think_next = task.skip_think = False
         think_extra = {"reasoning_effort": self.cfg.stuck_reasoning} if think else None
         call_tokens = self.cfg.stuck_max_tokens if think else None
         if tars_call:
@@ -1379,6 +1399,10 @@ class Pilot(object):
                                 raw_seen.extend(acts)
                                 pending.extend(acts)
                             except InvalidAction as e:
+                                if think and not val.strip():
+                                    # Asked again the same way it thinks itself out of room again: 24 of 430
+                                    # replies were blank live, and three in a row ended the task.
+                                    task.skip_think = True
                                 task.invalid += 1
                                 why = why_not_a_command(val)
                                 again = task.last_invalid == val.strip()
@@ -1420,6 +1444,9 @@ class Pilot(object):
                             self._look(task, cur_box[0], raw, epoch_box)
                             stop_batch = True
                             break
+                        if raw.get("do") in ("show", "point"):
+                            self._on_screen(task, cur_box[0], raw)
+                            continue
                         if raw.get("do") == "goto":
                             # a folder by name: the pilot finds it and writes the keys
                             steps = self._expand_goto(task, ob, raw, batch, cur_box)
@@ -1517,8 +1544,8 @@ class Pilot(object):
                 self._ask(task, "I could not work out the next step. What should I do?")
                 end = True
         if task.stuck_on and not end and len(raw_seen) <= 1:
-            self._ask(task, "I'm stuck: %s does not change anything. What should I do?" % task.stuck_on)
-            end = True
+            end = self._dead_end(task, task.stuck_key, task.stuck_on,
+                                 "I'm stuck: %s does not change anything. What should I do?" % task.stuck_on) == "end"
         task.stuck_on = None
         if task.just_selected and not end:
             # the reply ended on it, and the element list cannot show a selection
@@ -1582,9 +1609,16 @@ class Pilot(object):
         if task.pic_watch > 0:
             task.pic_watch -= 1
         self._looked_again(task)
+        if self.skills and task.skills_ready is None:
+            self._start_skills(task)        # a task that did not begin through _begin
+        if task.skills_ready is not None and task.cycles == 0 and not task.skills_ready.is_set() and \
+                not (self.cfg.instant and instant_command(task.goal, ob, installed_apps() + list(ob.apps))):
+            task.skills_ready.wait(self.cfg.skills_wait_s)      # late, they join from the next look on
         goal_text = prompts.goal_message(task.goal, task.corrections, task.context,
                                          guides=list(task.guides.values()), manual=self.help is not None,
-                                         plan=task.outline, sight=self._can_look())
+                                         plan=task.outline, sight=self._can_look(),
+                                         facts=[t for _, t in self.memory.facts()] if self.memory is not None else None,
+                                         skills=task.skills)
         if task.prefix_hash is None:
             task.prefix_hash = hashlib.sha256((prompts.SYSTEM + goal_text).encode()).hexdigest()[:16]
             self.journal.write(task.id, "prompt_prefix", {"hash": task.prefix_hash,
@@ -2579,6 +2613,93 @@ class Pilot(object):
             self.emit("plan", steps=steps)
             self._overlay("overlay.plan", steps=steps)
 
+    def _dead_end(self, task: Task, key: str, desc: str, question: str) -> str:
+        """A move that got nowhere is closed off and the planner told to find another way. Asking the person at
+        once ended tasks that had other ways left: a fast planner gets to its third try in seconds. The person
+        is asked when several moves are closed, or a closed one keeps coming back."""
+        if key not in task.dead:
+            task.dead[key] = desc
+        else:
+            task.dead_hits += 1
+        if len(task.dead) > self.cfg.dead_ends or task.dead_hits > 2:
+            self._ask(task, question)
+            return "end"
+        task.think_next, task.same, task.last_key = True, 0, None
+        task.keys = [k for k in task.keys if k != key]
+        task.notes.append("%s is a dead end: it was tried several times here and got you nowhere, and it will not be run "
+                          "again. Say what else could reach the goal (another control, a menu command, a shortcut, typing a "
+                          "value, another view or window) and do that. Leave out what cannot be done." % desc)
+        self.journal.write(task.id, "dead_end", {"action": desc})
+        return "stop"
+
+    def _on_screen(self, task: Task, ob: Observation, raw: Dict[str, Any]) -> None:
+        """`show "text"` and `point N "words"`: the assistant writes on the screen or points at a control there with its cursor.
+        Nothing is pressed, and neither is in the pictures the planner gets."""
+        if raw["do"] == "show":
+            text = str(raw.get("text") or "")
+            self._overlay("overlay.note", text=text)
+            self.journal.write(task.id, "shown", {"chars": len(text)})
+            task.recent.append("show -> %s" % ("written on their screen" if text else "taken away"))
+            task.steps += 1
+            return
+        c = ob.by_idx.get(raw.get("target"))
+        if c is None:
+            task.notes.append("point was not run: there is no element %s in the list." % raw.get("target"))
+            return
+        fx, fy, fw, fh = c.frame
+        # The cursor goes there and stays, with the words beside it. No boxes: the owner found them ugly.
+        self._overlay("overlay.pointer", x=fx + min(fw, 60) / 2.0, y=fy + fh / 2.0,
+                      label=one_line(raw.get("text") or c.label or "", 48), ttl_ms=20000)
+        self.journal.write(task.id, "pointed", {"label": one_line(c.label or "", 80)})
+        task.recent.append('point %s -> pointed out on their screen' % raw.get("target"))
+        task.steps += 1
+
+    def _learn_facts(self, task: Task) -> None:
+        """After a request: whether the person's own words hold something worth keeping. Nothing that was on the
+        screen is shown to the one who decides, so a page or a message cannot plant a memory."""
+        try:
+            known = self.memory.facts()
+            said = "The list:\n%s\n\nThey asked:\n- %s" % ("\n".join("[%d] %s" % f for f in known) or "(empty)",
+                                                            one_line(task.said_first, 400))
+            if task.corrections:
+                said += "\nThen they corrected how it was being done:\n" + "\n".join(
+                    "- " + one_line(w, 400) for w in task.corrections)
+            reply = self._side_ask(prompts.MEMORY_SYSTEM, said, 120)
+            did = self.memory.apply(reply)
+        except (ModelError, ModelTimeout, ModelUnavailable, ModelCancelled, OSError, ValueError):
+            return
+        if did:
+            self.journal.write(task.id, "remembered", {"changes": did})
+
+    def _start_skills(self, task: Task) -> None:
+        """Picked while the first look at the screen is taken, so it costs the first step next to nothing."""
+        if not self.skills or task.skills_ready is not None:
+            return
+        task.skills_ready = threading.Event()
+        front = ((self._last_task.last_obs_summary or {}).get("app") if self._last_task is not None else None) or ""
+        threading.Thread(target=self._pick_skills, args=(task, front), name="skills", daemon=True).start()
+
+    def _pick_skills(self, task: Task, front: str) -> None:
+        try:
+            task.skills = [(k.name, k.body) for k in skills_mod.choose(self.skills, task.goal, front, self._side_ask)]
+            self.journal.write(task.id, "skills", {"names": [n for n, _ in task.skills]})
+        except (ModelError, ModelTimeout, ModelUnavailable, ModelCancelled, OSError, ValueError):
+            pass
+        finally:
+            task.skills_ready.set()
+
+    def _show_answer(self, task: Task, answer: str) -> None:
+        """With captions off, a request that asked to be told something ended with its answer nowhere on the
+        screen, and looked stuck. It is written there, until the person closes it."""
+        try:
+            word = self._side_ask(prompts.TELL_SYSTEM, "Request: %s\nOne word, tell or do:" % one_line(task.goal, 600), 4)
+        except (ModelError, ModelTimeout, ModelUnavailable, ModelCancelled, OSError):
+            word = "tell" if len(answer) > ANSWER_SHORT else "do"
+        if "tell" not in word.lower():
+            return
+        self._overlay("overlay.note", text=answer.strip())
+        self.journal.write(task.id, "answer_shown", {"chars": len(answer)})
+
     def _side_ask(self, system: str, user: str, max_tokens: int) -> str:
         """One short question to the planner outside the task's own exchange."""
         text, _ = self.planner.complete_text([{"role": "system", "content": system},
@@ -3244,6 +3365,8 @@ class Pilot(object):
                 task.notes.append("%s was not run yet: it needs review. Send it again, on its own, if it is "
                                   "still right." % desc)
                 return "stop"
+        if a.key() in task.dead:
+            return self._dead_end(task, a.key(), desc, "I'm stuck: %s does not get me anywhere. What should I do?" % desc)
         # no-progress detection
         # Counted from one look to the next: a reply that asks for undo three times means three,
         # and `ob` is the look from before all of them. A picture that did change (drawn on,
@@ -3262,9 +3385,8 @@ class Pilot(object):
             # repeat itself is left out (it ran twice on this very screen), and the reply is judged
             # when it is complete. What follows is grounded, rated and reviewed as always.
             if v.tier != "low":
-                self._ask(task, "I'm stuck: %s does not change anything. What should I do?" % desc)
-                return "end"
-            task.stuck_on = desc
+                return self._dead_end(task, key, desc, "I'm stuck: %s does not change anything. What should I do?" % desc)
+            task.stuck_on, task.stuck_key = desc, key
             self.journal.write(task.id, "repeat_skipped", {"action": desc})
             return "ran"
         if (task.same == 1 and a.do in ("press", "click") and not a.mods and g.x is not None and g.cand is not None
@@ -3283,10 +3405,14 @@ class Pilot(object):
         if not (batch > 0 and task.keys and task.keys[-1] == key):
             task.keys.append(key)
             again = task.keys[-6:].count(key)
+            if again > 1 and ob.changed and a.do == "key" and canon_combo(a.combo or "") in STEPS_THROUGH:
+                # Going down a list, reading each row, is work: live, a task that was comparing pictures one
+                # by one was ended on its fifth "down". It still ends if it never does.
+                task.stepped += 1
+                again = 0 if task.stepped < STEP_MAX else again
         if again >= 5:
-            self._ask(task, "I keep trying the same thing (%s) without getting anywhere. "
-                            "What should I do?" % desc)
-            return "end"
+            return self._dead_end(task, key, desc, "I keep trying the same thing (%s) without getting anywhere. "
+                                                   "What should I do?" % desc)
         if again >= 3:
             task.think_next = True
             task.notes.append("You have chosen %s %d times recently and it is not getting you there. "
@@ -3368,11 +3494,7 @@ class Pilot(object):
         # act
         self._set_state("acting")
         if g.x is not None:
-            self._overlay("overlay.pointer", x=g.x, y=g.y, label=one_line(a.summary or desc, 40))
-        if g.cand is not None:
-            fx, fy, fw, fh = g.cand.frame
-            self._overlay("overlay.highlight", rects=[{"x": fx, "y": fy, "w": fw, "h": fh}],
-                          ttl_ms=800, style="target")
+            self._overlay("overlay.pointer", x=g.x, y=g.y, label=_doing(a, g), ttl_ms=6000)
         t_act0 = time.monotonic()
         err = None
         outcome = "ran"
@@ -3982,6 +4104,18 @@ def _guide_lines(text: Any, max_chars: int) -> str:
         out.append(ln)
         total += len(ln) + 1
     return "\n".join(out)
+
+
+def _doing(a: Action, g: Any) -> str:
+    """A few words beside the assistant's cursor: what it is doing there, as a person would say it."""
+    name = one_line(((g.cand.label or "") if g.cand is not None else "").split(" / ")[0], 28)
+    if a.do == "type":
+        return "typing" + (" in %s" % name if name else "")
+    if a.do == "scroll":
+        return "scrolling"
+    if a.do in ("drag", "select"):
+        return "dragging" if a.do == "drag" else "selecting"
+    return name or {"right_click": "right click", "double_click": "opening"}.get(a.do, "")
 
 
 def _keep_guide(guides: "collections.OrderedDict", key: str, lines: str) -> None:

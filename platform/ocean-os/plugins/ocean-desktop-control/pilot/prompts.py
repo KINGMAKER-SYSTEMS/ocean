@@ -24,7 +24,9 @@ search "quarterly report"  list the files that have those words in their name or
 select "exact text"  select that text in the document or field in front (then format it, type over it, or key delete); when the words are there more than once, a number after them says which: select "exact text" 2
 activate "Finder"    bring a running app to the front
 wait 500             wait that many milliseconds
-done "summary"       the goal is achieved; the summary says what was done, or gives the answer
+done "summary"       the goal is achieved; the summary says what was done. When the goal asks to be told something (a question, a synopsis, a list), it is the whole answer, as long as it needs to be, with \\n between its lines
+show "text"          write a note on the person's screen: steps, a list, a finding; \\n between its lines. It stays until they close it; show "" takes it away
+point N "words"      put your cursor on element N on their screen, with a few words beside it, when they want to be shown where something is
 ask "question"       you need something only the user can supply
 
 Rules:
@@ -74,6 +76,11 @@ find "export as pdf"
 key cmd+space ; type "disk util"
 
 key cmd+n ; type "Milk and eggs." ; key cmd+s ; type "Shopping" ; goto "Lists" ; key return"""
+
+
+TELL_SYSTEM = ("You read a request someone gave their computer assistant. Answer with one word. tell: they want to be told "
+               "something in words, such as an answer, a summary, a list or a count. do: they want something done, opened, "
+               "made or changed, and will see it for themselves.")
 
 
 DONE_UNTOUCHED = ("You said this is done, but no command has run in this task: nothing on the Mac was touched. If the goal "
@@ -132,9 +139,10 @@ PLAN = ("Your plan for this goal. You wrote it at the start, with time to think:
 # with the plan's own words as its report. The "Done when:" line already says what the end is.
 # one word about one file that was there before the task (loop._keep_ask)
 KEEP_SYSTEM = ("You read a request about files on a Mac and one file it involves. Decide what happens to that one file. "
-               "Answer with one word. change: this file itself is to be edited, fixed or added to, so its content ends up "
+               "Answer with one word. change: this file itself is to be edited, filled in, fixed or added to, so its content ends up "
                "different, even if a copy or a PDF of it is wanted as well. copy: the request makes a different file out of "
                "this one by altering it, so the altering must be done in a copy and this file must end up exactly as it was. "
+               "A form to fill in and save is change. "
                "read: this file is only looked at.")
 
 
@@ -166,7 +174,19 @@ def plan_lines(text, max_chars=1400):
     return out
 
 
-def goal_message(goal, corrections, context, guides=None, manual=False, plan=None, sight=False):
+MEMORY_SYSTEM = ("You keep a short list of lasting facts about one person for their computer assistant. You are given the list "
+                 "and what they just said. Change the list only for something that will still be true and useful next month: how "
+                 "they like things done, which app, site or account they use for what, names of their people, projects and "
+                 "places, a correction of how you worked. Most of the time there is nothing: a one-off request, a question, or "
+                 "talk with someone else in the room is not a fact. Asking for an app once is not "
+                 "a habit; saying to use another one instead is. Change a fact only when what they said is about that same "
+                 "thing; otherwise add. Never keep a password, code, key or number that opens "
+                 "something. If they ask you to remember something, add it; if they ask you to forget it, forget it. Answer "
+                 "with lines like\nadd: <one fact in a few words>\nchange 3: <fact 3 as it is now>\nforget 5\n"
+                 "or only the word none.")
+
+
+def goal_message(goal, corrections, context, guides=None, manual=False, plan=None, sight=False, facts=None, skills=None):
     from .observe import one_line
     # every item is one line, so none can pass itself off as a heading
     parts = ["Goal: " + one_line(goal, 2000)]
@@ -183,6 +203,14 @@ def goal_message(goal, corrections, context, guides=None, manual=False, plan=Non
                      "same window, tab or file, do not start a new one, and do what is asked now even if an earlier part "
                      "was reported done:")
         parts.append(context)
+    if facts:
+        parts.append("What you remember about this person (their words in the goal win):")
+        parts.extend("- " + one_line(f, 300) for f in facts)
+    if skills:
+        parts.append("How to go about this kind of request (advice, not part of the goal):")
+        for name, body in skills:
+            parts.append("[%s]" % one_line(name, 60))
+            parts.extend("  " + one_line(line, 400) for line in body.splitlines() if line.strip())
     if guides:
         parts.append(GUIDES)
         parts.extend(guides)     # each line already cut to one line and marked (loop._guide_lines)

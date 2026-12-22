@@ -29,6 +29,7 @@ COMBO_RE = re.compile(r"^(?:(?:cmd|command|ctrl|control|alt|option|opt|shift|fn)
 # The only folders `open` looks in for an app given by name.
 APP_DIRS = ("/Applications", "/System/Applications", "/System/Applications/Utilities",
             "/Applications/Utilities", "~/Applications")
+SUMMARY_MAX = 6000      # a done can carry an answer: a synopsis of 30 emails was cut off at 300
 MOD_NAMES = {"command": "cmd", "control": "ctrl", "option": "alt", "opt": "alt", "esc": "escape",
              "enter": "return", "backspace": "delete", "pgup": "pageup", "pgdn": "pagedown"}
 
@@ -228,7 +229,9 @@ _CMD_WORDS = {"press": "press", "click": "click", "dclick": "double_click",
               # answered by the loop from this Mac's own help books; touches nothing
               "help": "help", "howto": "help", "manual": "help",
               # answered by the loop from a look at the screen by the local screen model; touches nothing
-              "look": "look", "see": "look"}
+              "look": "look", "see": "look",
+              # written or drawn on the person's screen by the loop; touches nothing
+              "show": "show", "note": "show", "point": "point"}
 _RISK_MARK = {"!high": "high", "!medium": "medium", "!low": "low"}
 _CLICK_KINDS = ("click", "double_click", "right_click")
 _MOD_WORDS = {"cmd": "cmd", "command": "cmd", "shift": "shift", "alt": "alt", "option": "alt",
@@ -527,10 +530,17 @@ def _one_command(toks: List[Tuple[str, Any]]) -> Dict[str, Any]:
         if len(q) > 160 or any(ch in q for ch in "\n\r\t"):
             raise InvalidAction('look takes a few words in quotes, or nothing: look "the company logo"')
         raw["query"] = q
+    elif do == "show":
+        raw["text"] = "\n".join(str(t[1]) for t in args)[:SUMMARY_MAX]
+    elif do == "point":
+        if not args or ints[0] is None:
+            raise InvalidAction('point needs the number of an element and a few words: point 12 "click here"')
+        raw["target"] = ints[0]
+        raw["text"] = " ".join(str(t[1]) for t in args[1:])[:80]
     elif do == "wait":
-        if len(args) != 1 or ints[0] is None:
+        if args and (len(args) != 1 or ints[0] is None):
             raise InvalidAction("wait needs milliseconds")
-        raw["ms"] = ints[0]
+        raw["ms"] = ints[0] if args else 500
     elif do == "done":
         if len(args) > 1 or (args and args[0][0] != "s"):
             raise InvalidAction("done takes one quoted summary")
@@ -600,6 +610,7 @@ def working_of(text: Any, max_lines: int = 16, max_chars: int = 900) -> Optional
     return "\n".join(out[:max_lines])[:max_chars]
 
 
+_BREAK_AFTER = re.compile(r"(?<=\")\s*</?br\s*/?>", re.I)
 _MARKUP_TAIL = re.compile("(?:\\s*</?\uff5c+[^<>\"]{0,60}>)+$")
 
 
@@ -609,6 +620,10 @@ def parse_command_line(line: str) -> List[Dict[str, Any]]:
     line has to parse, so a sentence that merely starts with a command word is
     not mistaken for one."""
     s = line.strip()
+    if "br" in s and "<" in s:
+        # `look "the file list"</br>Actually: activate ...`: a second thought after a finished command. The
+        # command stands, the rest is not one.
+        s = _BREAK_AFTER.split(s, 1)[0].strip()
     if "\uff5c" in s:
         # DeepSeek's own tool-call markup, left at the end of a plain command or on a line of its own:
         # `look "the top result"</\uff5cDSML\uff5c parameter>`
@@ -877,7 +892,7 @@ def validate(raw: Dict[str, Any], ob: Observation) -> Action:
             raise InvalidAction("risk must be low|medium|high")
         a.risk = risk
     if isinstance(raw.get("summary"), str):
-        a.summary = raw["summary"][:300]
+        a.summary = raw["summary"][:SUMMARY_MAX]
     if do == "menu":
         p = raw.get("path")
         if isinstance(p, str):
@@ -967,7 +982,7 @@ def validate(raw: Dict[str, Any], ob: Observation) -> Action:
         a.ms = int(max(0, min(5000, _num(raw.get("ms", 500) or 500, "ms"))))
     elif do == "done":
         s = raw.get("summary", raw.get("text", ""))
-        a.summary = s[:300] if isinstance(s, str) else ""
+        a.summary = s[:SUMMARY_MAX] if isinstance(s, str) else ""
     elif do == "ask":
         q = raw.get("question", raw.get("text", ""))
         if not isinstance(q, str) or not q.strip():

@@ -6,6 +6,13 @@ from pilot.model import ActionScanner, LineScanner
 
 
 class CommandLineTests(unittest.TestCase):
+    def test_a_second_thought_after_a_finished_command_is_dropped(self):
+        """27 of 430 live replies of one model had one."""
+        got = parse_command_line('activate "Finder" ; look "the file list"</br>Actually: activate "Finder" ; key cmd+o')
+        self.assertEqual([a["do"] for a in got], ["activate", "look"])
+        self.assertEqual(got[1]["query"], "the file list")
+        self.assertEqual(parse_command_line('type "a <br> b"')[0]["text"], "a <br> b")
+
     def test_a_models_own_markup_after_a_command_is_dropped(self):
         got = parse_command_line('look "the top result"</\uff5c\uff5cDSML\uff5c\uff5c parameter>')
         self.assertEqual([(a["do"], a["query"]) for a in got], [("look", "the top result")])

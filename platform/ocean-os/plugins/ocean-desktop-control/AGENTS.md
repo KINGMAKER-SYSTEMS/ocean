@@ -677,3 +677,19 @@ Hard tier, counted by `bench/tally.py`: 95 passes in 309 runs, 17 of 33 tasks pa
 - Still failing: collect-by-content copied the files where the check wants them moved ("gather" in the goal could be read either way), merge-chapters put a page out of order, crop and trim ran out of ideas.
 
 Hard tier, counted by `bench/tally.py`: 107 passes in 327 runs, 17 of 33 tasks passed at least once, 17 run; without the 32 runs the model server never answered, 107 in 295. These mix planners. No Skydive baseline has been run.
+
+### DeepSeek as planner, and a flow instead of a chat (2026-12-22)
+
+The owner chose DeepSeek V4.1 Flash Ultrafast (through the Vercel gateway, served by Fireworks) after a side-by-side. Replies took 0.27 s without thinking and 0.43 s with it at the median on eight moments of a real session. On 30 to 40 recorded pointing targets it hit about half (19 of 40, 14 of 30); Qwen 3.8 27B on Cerebras hit 0 or 1, which is why picture work had failed with it.
+
+- **Three rounds of the 14 safe tasks: 10, 8, then 12.** The best single rounds before were 9 (local, quiet Studio) and 8 (Cerebras). Most tasks take 8 to 60 s. The third round had everything below but the last bullet; one round each, so the spread between them is noise and fixes together.
+- **Not stopping it when it is working.** A task comparing pictures one by one was ended on its fifth "down"; keys that step through something no longer count while the screen moves. A move that gets nowhere is now closed off and the planner told to find another way; the person is asked only after several.
+- **Its own replies.** 24 of 430 were blank, having thought until out of room: the next one now answers without thinking. 27 had `</br>` and a second thought after a finished command: cut there.
+- **Answers.** With captions off, a synopsis was done in 8 s, cut at 300 characters and shown nowhere. A `done` now carries up to 6000, and a request that asked to be told something gets its answer as a note on the screen (`overlay.note`: a card with a close and a copy button). The planner can also write one (`show`) and put its cursor on a control with a few words (`point`).
+- **Its own cursor.** An arrow that glides to where it works with a word or two; the person's cursor is not touched, and none of this is in the pictures the planner gets. The boxes drawn round each target are gone, on the owner's request; an approval still outlines its target.
+- **Memory** (`pilot/memory.py`, `--memory FILE`): a Markdown list the person can edit, with Ocean's rules (add, change, forget by id; nothing that looks like or is called a credential). A fact is made only from the person's own words, never from what a screen says, so a page cannot plant one.
+- **Skills** (`pilot/skills`, `--skills DIR`): short general notes with Ocean's SKILL.md heading, chosen by the planner from their descriptions in about 0.25 s while the first look is taken. No steps of any one task. The `files` note says that "gather" and "put" mean move, which one benchmark task depends on.
+- **After the person stops talking**: the words are worked out during the half second of quiet that ends an utterance, and on Apple's graphics chip where ctranslate2 has it (`small`: 316 ms against 856 ms on the same laptop). By arithmetic the wait falls from about 1.4 s to 0.5 s; not measured with a live microphone.
+- `--settle-ms 90` (150 by default) shortens the wait for a still screen after each step, the largest part of a step after the model on the laptop (0.3 s at the median). The third round ran with it.
+
+Still failing: finder-dedupe-photos (passed with other planners) and quicktime-trim. Hard tier, counted by `bench/tally.py`: 137 passes in 369 runs, 17 of 33 tasks passed at least once, 17 run; without the 32 runs the model server never answered, 137 in 337. These mix planners. No Skydive baseline has been run.

@@ -1,5 +1,6 @@
 """What is heard becomes an instruction only when it is one from the person."""
 
+import time
 import unittest
 
 from pilot.voice import VoiceGlue
@@ -60,6 +61,40 @@ class Heard(unittest.TestCase):
         self.glue._say("you", None)         # live, this was taken as the answer
         self.glue._say("Okay.", None)
         self.assertEqual(self.p.said, ["Okay."])
+
+
+class Pauses(unittest.TestCase):
+    """The words are worked out during the half second of quiet that ends an utterance."""
+
+    class Stt(object):
+        def __init__(self):
+            self.asked = []
+
+        def transcribe(self, path):
+            self.asked.append(path)
+            time.sleep(0.05)
+            return ("open notes" if path == "draft" else "open notes and write a list"), 50.0
+
+    def hear(self, *events):
+        p, stt = FakePilot(), self.Stt()
+        g = VoiceGlue(p, stt)
+        for e in events:
+            g.on_event(e if isinstance(e, dict) else {"event": e})
+        deadline = time.time() + 3
+        while not p.said and time.time() < deadline:
+            time.sleep(0.01)
+        return p.said, stt.asked
+
+    def test_the_pause_was_the_end(self):
+        said, asked = self.hear("speech_start", {"event": "utterance_draft", "path": "draft"}, "speech_end",
+                                {"event": "utterance", "path": "whole"})
+        self.assertEqual((said, asked), (["open notes"], ["draft"]))
+
+    def test_the_person_went_on(self):
+        said, asked = self.hear("speech_start", {"event": "utterance_draft", "path": "draft"}, "speech_resumed", "speech_end",
+                                {"event": "utterance", "path": "whole"})
+        self.assertEqual(said, ["open notes and write a list"])
+        self.assertIn("whole", asked)
 
 
 if __name__ == "__main__":

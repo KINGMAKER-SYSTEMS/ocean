@@ -183,7 +183,6 @@ final class CanvasView: NSView {
         if let r = m.review, let hr = r.highlight {
             drawHighlight(HighlightItem(rect: hr, label: nil, style: r.risk == "high" ? "warn" : "target", expires: 0))
         }
-        if let p = m.pointer { drawPointer(p) }
         if isMainScreen {
             drawPlan(m.plan)
             drawCaptions(m.captions)
@@ -223,23 +222,6 @@ final class CanvasView: NSView {
         color.setFill()
         path.fill()
         s.draw(at: CGPoint(x: r.minX + 6, y: r.minY + 2))
-    }
-
-    private func drawPointer(_ p: PointerItem) {
-        let c = CGPoint(x: p.pt.x - screenOrigin.x, y: p.pt.y - screenOrigin.y)
-        guard bounds.insetBy(dx: -30, dy: -30).contains(c) else { return }
-        let outer = NSBezierPath(ovalIn: CGRect(x: c.x - 16, y: c.y - 16, width: 32, height: 32))
-        Look.accent.withAlphaComponent(0.16).setFill()
-        outer.fill()
-        Look.accent.setStroke()
-        outer.lineWidth = 2
-        outer.stroke()
-        let dot = NSBezierPath(ovalIn: CGRect(x: c.x - 3, y: c.y - 3, width: 6, height: 6))
-        Look.accent.setFill()
-        dot.fill()
-        if let label = p.label, !label.isEmpty {
-            drawTag(label, at: CGPoint(x: c.x + 20, y: c.y - 8), color: Look.accent, above: false)
-        }
     }
 
     private func drawPlan(_ steps: [PlanStep]) {
@@ -438,6 +420,148 @@ final class ReviewView: NSView {
     }
 }
 
+// MARK: - The assistant's own cursor
+
+/// Where the assistant is working, as a second cursor beside the person's: an arrow in its own colour with a few
+/// words of what it is doing. It is a small window that is moved, so following it costs no full-screen drawing,
+/// and it never moves the real cursor.
+final class CursorView: NSView {
+    static let tip = CGPoint(x: 6, y: 6)      // the arrow's point, from the window's top left
+    var label = ""
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    static func text(_ s: String) -> NSAttributedString {
+        NSAttributedString(string: String(s.prefix(48)), attributes: Look.attrs(12, .semibold, NSColor.white))
+    }
+    static func size(_ label: String) -> CGSize {
+        let w = label.isEmpty ? 0 : ceil(text(label).size().width) + 18
+        return CGSize(width: max(40, 30 + w), height: 52)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.clear.setFill()
+        dirtyRect.fill()
+        let t = CursorView.tip
+        let a = NSBezierPath()
+        a.move(to: t)
+        for p in [(0.0, 21.0), (5.2, 16.4), (8.9, 24.6), (12.6, 23.0), (9.0, 15.0), (15.8, 14.6)] {
+            a.line(to: CGPoint(x: t.x + p.0, y: t.y + p.1))
+        }
+        a.close()
+        a.lineJoinStyle = .round
+        NSGraphicsContext.saveGraphicsState()
+        let sh = NSShadow()
+        sh.shadowColor = NSColor.black.withAlphaComponent(0.45)
+        sh.shadowBlurRadius = 4
+        sh.shadowOffset = NSSize(width: 0, height: -1)
+        sh.set()
+        Look.accent.setFill()
+        a.fill()
+        NSGraphicsContext.restoreGraphicsState()
+        NSColor.white.setStroke()
+        a.lineWidth = 1.6
+        a.stroke()
+        guard !label.isEmpty else { return }
+        let s = CursorView.text(label), z = s.size()
+        let r = CGRect(x: t.x + 17, y: t.y + 20, width: ceil(z.width) + 16, height: ceil(z.height) + 6)
+        Look.accent.setFill()
+        NSBezierPath(roundedRect: r, xRadius: r.height / 2, yRadius: r.height / 2).fill()
+        s.draw(at: CGPoint(x: r.minX + 8, y: r.minY + 3))
+    }
+}
+
+// MARK: - A note on the screen
+
+/// What the assistant has to say, written on the screen until the person closes it.
+final class NoteView: NSView {
+    static let width: CGFloat = 400
+    private static let head: CGFloat = 40
+    let scroll = NSScrollView()
+    let body = NSTextView()
+    override var isFlipped: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    var closeRect: CGRect { CGRect(x: 10, y: 9, width: 22, height: 22) }
+    var copyRect: CGRect { CGRect(x: bounds.maxX - 62, y: 9, width: 52, height: 22) }
+    private var copied = false
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        body.isEditable = false
+        body.isSelectable = false
+        body.drawsBackground = false
+        body.textContainerInset = NSSize(width: 12, height: 2)
+        body.isVerticallyResizable = true
+        body.textContainer?.widthTracksTextView = true
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.scrollerStyle = .overlay
+        scroll.documentView = body
+        addSubview(scroll)
+    }
+    required init?(coder: NSCoder) { nil }
+
+    static func styled(_ text: String) -> NSAttributedString {
+        let ps = NSMutableParagraphStyle()
+        ps.lineSpacing = 2
+        ps.paragraphSpacing = 5
+        return NSAttributedString(string: text, attributes: [.font: Look.font(14), .foregroundColor: Look.text, .paragraphStyle: ps])
+    }
+
+    /// The height the text wants, no more than `most`.
+    static func height(_ text: String, most: CGFloat) -> CGFloat {
+        let r = styled(text).boundingRect(with: CGSize(width: width - 36, height: 20_000), options: [.usesLineFragmentOrigin, .usesFontLeading])
+        return min(most, ceil(r.height) + head + 22)
+    }
+
+    func set(_ text: String) {
+        copied = false
+        body.textStorage?.setAttributedString(NoteView.styled(text))
+        scroll.frame = CGRect(x: 0, y: NoteView.head, width: bounds.width, height: max(0, bounds.height - NoteView.head - 10))
+        body.frame = CGRect(x: 0, y: 0, width: scroll.contentSize.width, height: scroll.contentSize.height)
+        body.sizeToFit()
+        body.scroll(.zero)
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.clear.setFill()
+        dirtyRect.fill()
+        let r = bounds.insetBy(dx: 0.5, dy: 0.5)
+        NSColor(calibratedWhite: 0.07, alpha: 0.94).setFill()      // read for a while, so more solid than a caption
+        let card = NSBezierPath(roundedRect: r, xRadius: 14, yRadius: 14)
+        card.fill()
+        Look.surfaceBorder.setStroke()
+        card.stroke()
+        NSColor(calibratedWhite: 1, alpha: 0.12).setFill()
+        NSBezierPath(ovalIn: closeRect).fill()
+        let x = NSBezierPath(), c = closeRect.insetBy(dx: 7.5, dy: 7.5)
+        x.move(to: CGPoint(x: c.minX, y: c.minY)); x.line(to: CGPoint(x: c.maxX, y: c.maxY))
+        x.move(to: CGPoint(x: c.maxX, y: c.minY)); x.line(to: CGPoint(x: c.minX, y: c.maxY))
+        x.lineWidth = 1.6
+        x.lineCapStyle = .round
+        Look.text.setStroke()
+        x.stroke()
+        NSColor(calibratedWhite: 1, alpha: 0.12).setFill()
+        NSBezierPath(roundedRect: copyRect, xRadius: 11, yRadius: 11).fill()
+        let t = NSAttributedString(string: copied ? "Copied" : "Copy", attributes: Look.attrs(11, .semibold))
+        t.draw(at: CGPoint(x: copyRect.midX - t.size().width / 2, y: copyRect.midY - t.size().height / 2))
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if isOurEvent(event) { return }
+        let p = convert(event.locationInWindow, from: nil)
+        if closeRect.insetBy(dx: -5, dy: -5).contains(p) {
+            Overlay.closeNote()
+        } else if copyRect.insetBy(dx: -4, dy: -5).contains(p) {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(body.string, forType: .string)
+            copied = true
+            needsDisplay = true
+        }
+    }
+}
+
 // MARK: - Controller
 
 enum Overlay {
@@ -446,6 +570,7 @@ enum Overlay {
         var captions: [CaptionItem] = []
         var highlights: [HighlightItem] = []
         var pointer: PointerItem?
+        var note: String?
         var plan: [PlanStep] = []
         var review: ReviewState?
     }
@@ -455,6 +580,8 @@ enum Overlay {
     private static var canvases: [CGDirectDisplayID: (OverlayPanel, CanvasView)] = [:]
     private static var pill: (OverlayPanel, PillView)?
     private static var reviewPanel: (OverlayPanel, ReviewView)?
+    private static var cursor: (OverlayPanel, CursorView)?
+    private static var notePanel: (OverlayPanel, NoteView)?
     private static var timer: Timer?
     private static var canvasVisible = false
 
@@ -464,6 +591,7 @@ enum Overlay {
 
     static let levelCanvas = NSWindow.Level.statusBar.rawValue + 1
     // The stop control and review card sit above menus so they stay reachable.
+    static let levelCursor = NSWindow.Level.popUpMenu.rawValue + 3
     static let levelPill = NSWindow.Level.popUpMenu.rawValue + 1
     static let levelReview = NSWindow.Level.popUpMenu.rawValue + 2
 
@@ -514,7 +642,7 @@ enum Overlay {
     }
 
     private static func hasCanvasContent() -> Bool {
-        !model.captions.isEmpty || !model.highlights.isEmpty || model.pointer != nil || !model.plan.isEmpty || model.review?.highlight != nil
+        !model.captions.isEmpty || !model.highlights.isEmpty || !model.plan.isEmpty || model.review?.highlight != nil
     }
 
     /// Redraw everything synchronously; returns the draw time in ms.
@@ -548,6 +676,7 @@ enum Overlay {
         } else {
             pill?.0.orderOut(nil)
         }
+        layoutCursor()
         // Review.
         if let rv = model.review {
             showReviewPanel(rv)
@@ -557,6 +686,80 @@ enum Overlay {
         scheduleTimer()
         recordVisibleWindows()
         return monoMs() - t0
+    }
+
+    /// Cocoa's bottom-left origin for a window whose top left is at a global top-left point.
+    private static func origin(topLeft p: CGPoint, height: CGFloat) -> NSPoint {
+        NSPoint(x: p.x, y: (NSScreen.screens.first?.frame.maxY ?? 0) - p.y - height)
+    }
+
+    private static func layoutCursor() {
+        guard let p = model.pointer else {
+            cursor?.0.orderOut(nil)
+            return
+        }
+        let label = p.label ?? "", size = CursorView.size(label)
+        let at = origin(topLeft: CGPoint(x: p.pt.x - CursorView.tip.x, y: p.pt.y - CursorView.tip.y), height: size.height)
+        if cursor == nil {
+            let panel = OverlayPanel(frame: NSRect(origin: at, size: size), level: levelCursor, clickThrough: true)
+            let v = CursorView(frame: NSRect(origin: .zero, size: size))
+            panel.contentView = v
+            cursor = (panel, v)
+        }
+        guard let c = cursor else { return }
+        if c.1.label != label || c.0.frame.size != size {
+            c.1.label = label
+            // keep the arrow's point where it is while the label's width changes
+            let top = c.0.frame.maxY
+            c.0.setFrame(NSRect(x: c.0.frame.minX, y: top - size.height, width: size.width, height: size.height), display: false)
+            c.1.frame = NSRect(origin: .zero, size: size)
+            c.1.needsDisplay = true
+        }
+        if !c.0.isVisible {
+            c.0.setFrameOrigin(cursorHome ?? at)
+            c.0.orderFrontRegardless()
+            Capturer.shared.overlayGeneration += 1
+        }
+        guard cursorGoal != at else { return }
+        cursorGoal = at
+        cursorHome = at
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.18
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            c.0.animator().setFrame(NSRect(origin: at, size: size), display: true)     // the origin alone does not animate
+        }
+    }
+    private static var cursorGoal: NSPoint?
+    private static var cursorHome: NSPoint?      // where it was last, so it comes back from there
+
+    static func closeNote() {
+        guard model.note != nil else { return }
+        model.note = nil
+        notePanel?.0.orderOut(nil)
+        recordVisibleWindows()
+        Hub.shared.emit("note_closed", [:])
+    }
+
+    private static func showNote(_ text: String) {
+        guard let s = mainScreen() else { return }
+        let vis = s.visibleFrame
+        let h = NoteView.height(text, most: vis.height * 0.6), w = min(NoteView.width, vis.width - 32)
+        let f = NSRect(x: vis.maxX - w - 16, y: vis.maxY - 56 - h, width: w, height: h)
+        if notePanel == nil {
+            let panel = OverlayPanel(frame: f, level: levelPill, clickThrough: false)
+            let v = NoteView(frame: NSRect(origin: .zero, size: f.size))
+            panel.contentView = v
+            notePanel = (panel, v)
+        }
+        guard let n = notePanel else { return }
+        n.0.setFrame(f, display: false)
+        n.1.frame = NSRect(origin: .zero, size: f.size)
+        n.1.set(text)
+        if !n.0.isVisible {
+            n.0.orderFrontRegardless()
+            Capturer.shared.overlayGeneration += 1
+        }
+        recordVisibleWindows()
     }
 
     private static func layoutPill() {
@@ -589,6 +792,8 @@ enum Overlay {
         for (_, c) in canvases where c.0.isVisible { nums.append(c.0.windowNumber) }
         if let p = pill, p.0.isVisible { nums.append(p.0.windowNumber) }
         if let r = reviewPanel, r.0.isVisible { nums.append(r.0.windowNumber) }
+        if let n = notePanel, n.0.isVisible { nums.append(n.0.windowNumber) }
+        if let c = cursor, c.0.isVisible { nums.append(c.0.windowNumber) }
         windowNumLock.lock(); visibleWindowNumbers = nums; windowNumLock.unlock()
     }
 
@@ -696,6 +901,21 @@ enum Overlay {
         return onMain {
             model.pointer = PointerItem(pt: CGPoint(x: x, y: y), label: label, expires: ttl > 0 ? monoMs() + ttl : 0)
             return ["ok": true, "draw_ms": round3(refresh())]
+        }
+    }
+
+    /// Writes a note on the screen, in place of the one there. It stays until the person closes it, or `text` is "".
+    static func note(_ p: Params) throws -> JSON {
+        let text = try p.string("text") ?? ""
+        guard text.count <= 12_000 else { throw badRequest("a note holds at most 12000 characters") }
+        return onMain {
+            if text.isEmpty {
+                closeNote()
+            } else {
+                model.note = text
+                showNote(text)
+            }
+            return ["ok": true, "shown": model.note != nil]
         }
     }
 

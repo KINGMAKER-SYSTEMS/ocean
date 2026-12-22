@@ -105,6 +105,11 @@ class Config:
     look_closer_px: int = 24            # "small": this many screen points or fewer on its shorter side
     diff_max_width: int = 560           # a look at a picture: the local model's time grows with the pixels it is sent
     speak: bool = False                 # speak step status aloud 
+    memory_file: str = ""               # what it remembers about the person, a Markdown list ("" : nothing is remembered)
+    skills_dirs: List[str] = field(default_factory=list)   # folders of SKILL.md-style notes the planner is given when they fit
+    dead_ends: int = 3                  # moves that may be closed off as leading nowhere before the person is asked
+    skills_wait_s: float = 0.25         # how long a first step waits for them
+    show_answers: bool = False          # with captions off: what a request asked to be told is shown, a long one in a text window
     captions: bool = True               # off: only questions and failures are shown on screen, not what it heard or is doing
     speak_done: bool = True             # speak the summary / questions for voice-started tasks
     auto_context_s: int = 900           # include the previous task as context if it ended this recently

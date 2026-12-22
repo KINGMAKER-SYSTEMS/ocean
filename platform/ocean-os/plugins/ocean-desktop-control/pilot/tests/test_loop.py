@@ -66,7 +66,7 @@ class LoopTests(unittest.TestCase):
         # overlay was driven
         ov = [o["method"] for o in h.fake("_fake.overlay")["overlay"]]
         self.assertIn("overlay.status", ov)
-        self.assertIn("overlay.highlight", ov)
+        self.assertNotIn("overlay.highlight", ov)
         # every event carries ts; task events carry task_id
         for e in h.events:
             self.assertIn("ts", e)

@@ -98,6 +98,26 @@ CASUAL = {"okay", "ok", "yeah"}      # an answer when something was asked, and n
 ECHO_TAIL_S = 0.8          # our own voice is still in the room this long after it ends
 
 
+class Draft(object):
+    """A transcription started before the person is known to have finished."""
+
+    def __init__(self, stt, path):
+        self._done = threading.Event()
+        self._text = None       # type: Optional[str]
+        threading.Thread(target=self._run, args=(stt, path), name="stt-draft", daemon=True).start()
+
+    def _run(self, stt, path):
+        try:
+            self._text = stt.transcribe(path)[0]
+        except Exception:
+            self._text = None       # the whole recording is transcribed instead
+        finally:
+            self._done.set()
+
+    def result(self, timeout: float = 20.0) -> Optional[str]:
+        return self._text if self._done.wait(timeout) else None
+
+
 class VoiceGlue(object):
     """Maps helper hearing events to the pilot. Runs on the helper reader
     thread, so it never calls deskd.call() itself."""
@@ -106,6 +126,7 @@ class VoiceGlue(object):
         self.pilot = pilot
         self.stt = stt
         self._ours = False          # what is being heard now began while we were talking
+        self._draft = None          # the transcript begun at the last pause, for as long as nothing was said since
         self._quiet_at = 0.0
         pilot.deskd.add_listener(self.on_event)
 
@@ -114,7 +135,14 @@ class VoiceGlue(object):
         p = self.pilot
         if name == "speak_done":
             self._quiet_at = time.monotonic() + ECHO_TAIL_S
+        elif name == "utterance_draft" and self.stt is not None and ev.get("path"):
+            # Half a second of quiet ends an utterance. Its words are worked out during that time, so they are
+            # there when it is over: on a laptop that wait was 0.3 to 0.9 s of every request.
+            self._draft = Draft(self.stt, ev["path"])
+        elif name == "speech_resumed":
+            self._draft = None
         elif name == "speech_start":
+            self._draft = None
             # The microphone hears our own speakers: live, "Replaced by a new instruction" came back as
             # "Great.", replaced the task, and was said again, for as long as it was left running.
             self._ours = bool(p._speaking) or time.monotonic() < self._quiet_at
@@ -129,11 +157,16 @@ class VoiceGlue(object):
             if txt:
                 threading.Thread(target=self._say, args=(txt, None, self._ours), daemon=True).start()
         elif name == "utterance" and self.stt is not None and ev.get("path"):
-            threading.Thread(target=self._transcribe, args=(ev["path"], self._ours), daemon=True).start()
+            draft, self._draft = self._draft, None
+            threading.Thread(target=self._transcribe, args=(ev["path"], self._ours, draft), daemon=True).start()
 
-    def _transcribe(self, path, ours=False):
+    def _transcribe(self, path, ours=False, draft=None):
+        t0 = time.monotonic()
         try:
-            text, ms = self.stt.transcribe(path)
+            text = draft.result() if draft is not None else None
+            if text is None:
+                text, _ = self.stt.transcribe(path)
+            ms = (time.monotonic() - t0) * 1000     # what was waited after the end of speech
         except Exception as e:
             self.pilot._set_error("speech-to-text failed: %s" % e)
             return

@@ -35,6 +35,12 @@ def cmd_serve(a) -> int:
     cfg.model_timeout_s = a.model_timeout
     cfg.speak = a.speak
     cfg.captions = not a.no_captions
+    cfg.show_answers = a.no_captions
+    if a.settle_ms is not None:
+        cfg.settle_ms = max(30, min(1000, a.settle_ms))
+    cfg.memory_file = os.path.expanduser(a.memory or "")
+    cfg.skills_dirs = ([] if a.no_skills else [os.path.join(os.path.dirname(os.path.abspath(__file__)), "skills")]) + \
+        [os.path.expanduser(d) for d in (a.skills or [])]
     cfg.speak_done = a.speak        # out loud only when asked: on a laptop's own speakers it heard itself and looped
     cfg.keep_frames = a.keep_frames
     if getattr(a, "no_notebook", False):
@@ -258,6 +264,10 @@ def main(argv=None) -> int:
     s.add_argument("--model-timeout", type=float, default=20.0)
     s.add_argument("--resume-after-idle-ms", type=int, default=1500)
     s.add_argument("--speak", action="store_true", help="say replies out loud (they are always shown as captions)")
+    s.add_argument("--settle-ms", type=int, help="how long the screen must be still before the next look (default 150)")
+    s.add_argument("--memory", help="a Markdown file it keeps lasting facts about you in, and reads before each request")
+    s.add_argument("--skills", action="append", help="a folder of your own skills (SKILL.md files); may be given more than once")
+    s.add_argument("--no-skills", action="store_true", help="leave out the general skills that come with it")
     s.add_argument("--no-captions", action="store_true", help="show only questions and failures on screen")
     s.add_argument("--keep-frames", action="store_true")
     s.add_argument("--no-notebook", action="store_true",

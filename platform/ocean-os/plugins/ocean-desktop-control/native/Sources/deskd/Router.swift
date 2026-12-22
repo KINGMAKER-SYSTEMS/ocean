@@ -179,6 +179,7 @@ final class Router {
         case "overlay.pointer": return try Overlay.pointer(p)
         case "overlay.highlight": return try Overlay.highlight(p)
         case "overlay.plan": return try Overlay.plan(p)
+        case "overlay.note": return try Overlay.note(p)
         case "overlay.review": return try Overlay.review(p)
         case "overlay.decide": return try Overlay.decide(p)
         case "overlay.clear": return Overlay.clear(p)
