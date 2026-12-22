@@ -892,10 +892,8 @@ fn apply_reasoning(body: &mut Value, model: &Model, level: ThinkingLevel) {
         // Ollama thinks by default with a thinking model. Its `/v1` endpoint
         // reads "none" as off, also for a model that never thinks; the other
         // levels are not passed on, since not every model takes them.
-        "ollama" => {
-            if level == ThinkingLevel::Off {
-                body["reasoning_effort"] = json!("none");
-            }
+        "ollama" if level == ThinkingLevel::Off => {
+            body["reasoning_effort"] = json!("none");
         }
         // MiniMax, Kimi, OpenRouter passthrough, and arbitrary `openai_compat`
         // backends have no common reasoning-effort param — sending one risks a
