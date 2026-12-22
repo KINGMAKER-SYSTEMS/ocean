@@ -69,6 +69,8 @@ REPLACE_KEYS = frozenset(canon_combo(k) for k in ("delete", "forwarddelete", "fo
 ANSWER_SHORT = 220      # an answer up to this long is a caption, a longer one a text file
 STEPS_THROUGH = frozenset(["down", "up", "left", "right", "tab", "shift+tab", "pagedown", "pageup", "space"])   # each goes one on
 STEP_MAX = 40
+HOLD_IT = re.compile(r"^\W*(?:no|nope|wait|don'?t|do not|not (?:that|there|this)|hold|undo|go back|oh no|whoa)\b", re.I)   # halt first, then ask why
+ASIDE = "That was not for me."
 TALK_KEPT = 8          # requests of this conversation the next one is told about
 OVERHEAD_KEEP = 1000   # cycle overhead samples kept for the session (500 per task)
 
@@ -280,6 +282,10 @@ class Task(object):
         self.said_first = goal     # the request as it was said, before any correction is merged into it
         self.skills = []           # type: List[Tuple[str, str]]  # know-how picked for this request
         self.skills_ready = None   # type: Optional[threading.Event]
+        self.steering = 0          # things said while it works that are still being understood
+        self.goal_rev = self.sent_rev = 0       # the goal as it is, and as the planner last saw it
+        self.for_me = None         # type: Optional[threading.Event]  # whether the request was meant for the assistant
+        self.aside = False
         self.dead = {}             # type: Dict[str, str]  # moves that led nowhere in this task, by key: not run again
         self.dead_hits = 0         # times one of them was sent again
         self.stepped = 0           # arrow keys and the like that did move something
@@ -368,6 +374,7 @@ class Pilot(object):
         self._inbox = collections.deque()  # type: Deque[Dict[str, Any]]
         self.task = None  # type: Optional[Task]
         self._last_task = None  # type: Optional[Task]
+        self._steer_lock = threading.Lock()
         self._talk = collections.deque(maxlen=TALK_KEPT)   # what was asked in this session and how each ended
         self._last_task_end = 0.0
         self.stopped = False
@@ -706,6 +713,13 @@ class Pilot(object):
                 kind = "answer" if self.task.waiting_answer else "correction"
                 if self._speaking:
                     self.deskd.notify("speak_stop", {})
+                if kind == "correction" and source == "voice" and self.cfg.steer and self.planner is not None and \
+                        not HOLD_IT.match(text):
+                    # It keeps working while the words are understood; most of what is said does not call for a halt.
+                    self.task.steering += 1
+                    threading.Thread(target=self._steer, args=(self.task, text, turn_id, t_heard), name="steer",
+                                     daemon=True).start()
+                    return {"turn_id": turn_id, "task_id": task_id}
                 self._bump(source)
             else:
                 task = self._new_task(text, source, turn_id, t_heard, context="" if fresh else None)
@@ -882,6 +896,9 @@ class Pilot(object):
     def _begin(self, task: Task):
         self.task = task
         self._start_skills(task)
+        if task.source == "voice" and self.cfg.steer and self.planner is not None:
+            task.for_me = threading.Event()
+            threading.Thread(target=self._meant_for_me, args=(task,), name="for-me", daemon=True).start()
         self.journal.write(task.id, "task_start", {"goal": task.goal, "source": task.source,
                                                    "turn_id": task.turn_id, "parent": task.parent,
                                                    "session_id": self.session_id,
@@ -904,6 +921,9 @@ class Pilot(object):
             # detach first so an utterance arriving right after task_done starts a new task
             if self.task is task:
                 self.task = None
+            if task.aside:
+                self._user_paused = False       # talk in the room is no part of the conversation
+                return self._ended_aside(task)
             self._last_task = task
             self._last_task_end = time.monotonic()
             seen = task.last_obs_summary or {}
@@ -916,7 +936,7 @@ class Pilot(object):
                   overhead_ms_per_cycle=_median(task.overhead_ms), declined=list(task.declined_what))
         self.journal.index({"id": task.id, "state": state, "ok": ok, "steps": task.steps,
                             "ended": round(time.time(), 3), "ms": ms, "summary": summary})
-        replaced = summary.startswith(("Replaced by", "Cancelled")) if summary else False
+        replaced = summary.startswith(("Replaced by", "Cancelled", ASIDE)) if summary else False
         self._caption(summary or ("Done." if ok else "Stopped."), "assistant", 6000, task=task,
                       must=not ok and not replaced)
         if self.cfg.speak_done and task.source == "voice" and summary:
@@ -977,6 +997,13 @@ class Pilot(object):
                 self._finish(self.task, False, "Replaced by a follow-up.", "interrupted")
             self._begin(it["task"])
             return
+        if kind == "steered":
+            if task is not it["task"]:
+                task = None         # it ended meanwhile: what they said stands as a new request
+            else:
+                self._emit_interrupted(task, "voice")
+                self._new_goal(task, it["mode"], it["goal"], it)
+                return
         if kind == "cancel":
             if task is not None:
                 self._emit_interrupted(task, it["source"])
@@ -997,18 +1024,64 @@ class Pilot(object):
         # correction while running
         self._emit_interrupted(task, it["source"])
         mode, goal = self._merge_goal(task, it["text"])
+        self._new_goal(task, mode, goal, it)
+
+    def _steer(self, task: Task, words: str, turn_id: str, t_heard: float) -> None:
+        """Words said while it works. Talk that is not for it is let go, an addition joins the goal without a pause,
+        and only a change of course halts what it is doing."""
+        mode, goal = "change", None
+        try:
+            with self._steer_lock:          # one at a time, each against the goal as the last one left it
+                reply = self._side_ask(prompts.STEER_SYSTEM, prompts.merge_message(
+                    task.goal, "\n".join(task.recent[-6:]), words), 200)
+                m = re.search(r"\{.*\}", reply, re.S)
+                obj = json.loads(m.group(0)) if m else {}
+                if obj.get("mode") in ("aside", "add", "change", "replace"):
+                    mode = obj["mode"]
+                goal = obj.get("goal") if isinstance(obj.get("goal"), str) and obj["goal"].strip() else None
+                ms = round((time.monotonic() - t_heard) * 1000)
+                with self._cv:
+                    self.journal.write(task.id, "steer", {"words": words, "mode": mode, "goal": goal, "ms": ms})
+                    if mode == "aside":
+                        return
+                    if self.task is not task:
+                        # it finished while this was being understood
+                        self._inbox.append({"kind": "steered", "task": task, "mode": "replace", "goal": goal or words,
+                                            "text": words, "source": "voice", "turn_id": turn_id, "t": t_heard})
+                    elif mode == "add" and goal:
+                        self._take_in(task, goal, words)
+                        self.journal.write(task.id, "goal_update", {"goal": goal, "mode": "add", "words": words})
+                    else:
+                        self._bump("voice")
+                        self._inbox.append({"kind": "steered", "task": task, "text": words, "source": "voice", "goal": goal or
+                                            (words if mode == "replace" else "%s (%s)" % (task.goal, words)),
+                                            "mode": "replace" if mode == "replace" else "merge", "turn_id": turn_id, "t": t_heard})
+        except (ModelError, ModelTimeout, ModelUnavailable, ModelCancelled, OSError, ValueError):
+            with self._cv:
+                self._bump("voice")
+                self._inbox.append({"kind": "correction", "text": words, "source": "voice", "turn_id": turn_id, "t": t_heard})
+        finally:
+            with self._cv:
+                task.steering -= 1
+                self._cv.notify_all()
+
+    @staticmethod
+    def _take_in(task: Task, goal: str, words: str) -> None:
+        task.goal = goal
+        task.corrections.append(words)
+        task.outline = None        # the plan was for the goal as it stood
+        task.prefix_hash = None
+        task.goal_rev += 1
+
+    def _new_goal(self, task: Task, mode: str, goal: str, it: Dict[str, Any]) -> None:
         self.journal.write(task.id, "goal_update", {"goal": goal, "mode": mode, "words": it["text"]})
         if mode == "replace":
             self._finish(task, False, "Replaced by a new instruction.", "interrupted")
             t = self._new_task(goal, it["source"], it["turn_id"], it["t"])
             t.ack_ms = None
         else:
-            task.outline = None    # the plan was for the goal as it stood: the person's new words win
-            task.prefix_hash = None
-            task.corrections.append(it["text"] if it["source"] != "agent"
-                                    else "(from an Ocean agent, not the person) " + it["text"])
-            task.goal = goal
-            task.prefix_hash = None
+            self._take_in(task, goal, it["text"] if it["source"] != "agent"
+                          else "(from an Ocean agent, not the person) " + it["text"])
             task.same = 0
             task.last_key = None
             self._caption("Got it: " + it["text"], "status", 3000)
@@ -1614,6 +1687,7 @@ class Pilot(object):
         if task.skills_ready is not None and task.cycles == 0 and not task.skills_ready.is_set() and \
                 not (self.cfg.instant and instant_command(task.goal, ob, installed_apps() + list(ob.apps))):
             task.skills_ready.wait(self.cfg.skills_wait_s)      # late, they join from the next look on
+        task.sent_rev = task.goal_rev
         goal_text = prompts.goal_message(task.goal, task.corrections, task.context,
                                          guides=list(task.guides.values()), manual=self.help is not None,
                                          plan=task.outline, sight=self._can_look(),
@@ -2671,6 +2745,27 @@ class Pilot(object):
         if did:
             self.journal.write(task.id, "remembered", {"changes": did})
 
+    def _ended_aside(self, task: Task) -> None:
+        self.emit("task_done", task=task, ok=False, summary=ASIDE, steps=task.steps, ms=None, first_action_ms=None,
+                  ack_ms=task.ack_ms, overhead_ms_per_cycle=None, declined=[])
+        self.journal.index({"id": task.id, "state": task.state, "ok": False, "steps": task.steps,
+                            "ended": round(time.time(), 3), "ms": None, "summary": ASIDE})
+        self._set_state("idle")
+
+    def _meant_for_me(self, task: Task) -> None:
+        """The microphone hears the whole room. Asked while the first look is taken, so it costs no time."""
+        try:
+            last = self._last_task
+            before = 'Last thing it did: "%s"\n' % one_line(last.goal, 200) if last is not None else ""
+            word = self._side_ask(prompts.FOR_ME_SYSTEM, '%sHeard: "%s"\nOne word:' % (before, one_line(task.goal, 400)), 4)
+            task.aside = "other" in word.lower()
+            if task.aside:
+                self.journal.write(task.id, "aside", {"words": task.goal})
+        except (ModelError, ModelTimeout, ModelUnavailable, ModelCancelled, OSError):
+            pass
+        finally:
+            task.for_me.set()
+
     def _start_skills(self, task: Task) -> None:
         """Picked while the first look at the screen is taken, so it costs the first step next to nothing."""
         if not self.skills or task.skills_ready is not None:
@@ -3142,6 +3237,11 @@ class Pilot(object):
             if isinstance(out, str):
                 return out
             raw, ob = out
+        if task.for_me is not None and task.steps == 0 and not task.instant:
+            task.for_me.wait(0.5)
+            if task.aside:
+                self._finish(task, False, ASIDE, "interrupted")
+                return "end"
         field = self._batch_clicked
         if batch > 0 and field is not None and raw.get("do") == "type" and raw.get("target") is None \
                 and not raw.get("point") and "x" not in raw and "\n" not in str(raw.get("text") or "") \
@@ -3181,6 +3281,15 @@ class Pilot(object):
                 self.journal.write(task.id, "open_file", {"name": one_line(a.app, 120)})
                 a.app = there
         if a.do == "done":
+            if task.steering:
+                with self._cv:          # something was just said: hear it out before ending
+                    self._cv.wait_for(lambda: not task.steering or self.epoch != epoch_box[0], timeout=1.5)
+                if self.epoch != epoch_box[0]:
+                    return "abandon"
+            if task.goal_rev != task.sent_rev:
+                task.notes.append("They asked for more while you worked: the goal above is the whole of it now. Do what is "
+                                  "not done yet.")
+                return "stop"
             if self._check_done(task, a):
                 return "stop"
             if task.plan:

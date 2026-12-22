@@ -107,6 +107,7 @@ class Config:
     speak: bool = False                 # speak step status aloud 
     memory_file: str = ""               # what it remembers about the person, a Markdown list ("" : nothing is remembered)
     skills_dirs: List[str] = field(default_factory=list)   # folders of SKILL.md-style notes the planner is given when they fit
+    steer: bool = False                 # what is said while it works is understood first, and halts it only when it has to
     dead_ends: int = 3                  # moves that may be closed off as leading nowhere before the person is asked
     skills_wait_s: float = 0.25         # how long a first step waits for them
     show_answers: bool = False          # with captions off: what a request asked to be told is shown, a long one in a text window

@@ -36,6 +36,7 @@ def cmd_serve(a) -> int:
     cfg.speak = a.speak
     cfg.captions = not a.no_captions
     cfg.show_answers = a.no_captions
+    cfg.steer = not a.no_steer
     if a.settle_ms is not None:
         cfg.settle_ms = max(30, min(1000, a.settle_ms))
     cfg.memory_file = os.path.expanduser(a.memory or "")
@@ -267,6 +268,7 @@ def main(argv=None) -> int:
     s.add_argument("--settle-ms", type=int, help="how long the screen must be still before the next look (default 150)")
     s.add_argument("--memory", help="a Markdown file it keeps lasting facts about you in, and reads before each request")
     s.add_argument("--skills", action="append", help="a folder of your own skills (SKILL.md files); may be given more than once")
+    s.add_argument("--no-steer", action="store_true", help="stop and think again at anything said while it works")
     s.add_argument("--no-skills", action="store_true", help="leave out the general skills that come with it")
     s.add_argument("--no-captions", action="store_true", help="show only questions and failures on screen")
     s.add_argument("--keep-frames", action="store_true")

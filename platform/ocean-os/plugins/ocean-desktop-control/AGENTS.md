@@ -693,3 +693,9 @@ The owner chose DeepSeek V4.1 Flash Ultrafast (through the Vercel gateway, serve
 - `--settle-ms 90` (150 by default) shortens the wait for a still screen after each step, the largest part of a step after the model on the laptop (0.3 s at the median). The third round ran with it.
 
 Still failing: finder-dedupe-photos (passed with other planners) and quicktime-trim. Hard tier, counted by `bench/tally.py`: 137 passes in 369 runs, 17 of 33 tasks passed at least once, 17 run; without the 32 runs the model server never answered, 137 in 337. These mix planners. No Skydive baseline has been run.
+
+### Talking to it while it works (2026-12-22)
+
+Anything said during a task used to halt it, cost a planner call and start the thinking over, and talk with somebody else in the room did the same. Now (`cfg.steer`, on when served from the command line, voice only): it keeps working while the words are sorted into aside, add, change or replace (0.27 to 0.33 s at the median). An aside is let go; an addition joins the goal without a pause, and a `done` that was already on its way is not taken as the end; a change or a replacement halts it. Words that begin with "no", "wait", "don't" and the like halt it first. A new request is also checked, while the first look is taken, for whether it was meant for the assistant at all; when that is unsure it is.
+
+Checked on made-up phrases with the planner: 15 of 16 sorted as intended (the other was sorted "replace" for "change", with the right goal), 29 of 29 told apart as for the assistant or not, twice. Not yet tried with a live microphone.

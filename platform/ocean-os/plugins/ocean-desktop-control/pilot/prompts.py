@@ -114,6 +114,20 @@ MERGE_SYSTEM = """An assistant is carrying out a goal on the user's computer. Wh
 {"mode":"merge"|"replace","goal":"<the complete goal to pursue from now on>"}"""
 
 
+STEER_SYSTEM = """An assistant is carrying out a request on someone's computer while they go on talking. The microphone is always open, so what it hears may also be talk with somebody else in the room, or a stray sound. Decide what the new words are:
+aside: not said to the assistant, or nothing it could act on ("yeah", "come here Eric", talk about something else)
+add: what it is doing stays right and this is wanted as well, or a detail it can still take in on the way
+change: what it is doing now should be done differently, with another app or site, or is wrong
+replace: drop that and do an unrelated thing
+Reply with one JSON object only, the goal complete and in the person's words: {"mode":"aside"|"add"|"change"|"replace","goal":"<everything to do from now on>"}"""
+
+FOR_ME_SYSTEM = ("A voice assistant that works a computer hears words from a microphone that is always open. Who were they for? "
+                 "assistant: a request, question or answer it could act on, however short or odd, or something that goes on from "
+                 "what it did before. It can write, fill things in, look things up and give its own opinion when asked. "
+                 "other: plainly people talking to each other, about their day or their plans, or a stray sound. "
+                 "unsure: it could be either. Answer with one of the three words.")
+
+
 MANUAL = ("This Mac's own manual is at hand: help \"a few words\" gives the steps and menu names Apple documents for "
           "that in the app in front, and touches nothing. Ask it before you guess how an app does something.")
 SIGHT = ('You can look at what a picture, page or canvas shows, which the element list cannot tell you. look lists '
