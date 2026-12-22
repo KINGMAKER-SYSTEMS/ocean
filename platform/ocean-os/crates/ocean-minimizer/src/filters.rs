@@ -976,6 +976,7 @@ fn ambiguous() -> FilterResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Program;
 
     #[test]
     fn npm_noise_predicates_recognize_install_output() {
@@ -1362,6 +1363,86 @@ fedcba9 Fix parser
 
         let swapped = ["view", "pr"].map(str::to_owned);
         assert!(!command_path(&swapped, "pr", "view"));
+    }
+
+    fn run_npm(args: &[&str], input: &str, exit_code: i32) -> FilterResult {
+        npm(
+            &Invocation::new(Program::Npm, args.iter().copied()),
+            input,
+            exit_code,
+        )
+    }
+
+    fn assert_npm_passthrough(
+        args: &[&str],
+        input: &str,
+        exit_code: i32,
+        expected: PassthroughReason,
+    ) {
+        match run_npm(args, input, exit_code) {
+            FilterResult::Passthrough(reason) => assert_eq!(reason, expected, "{args:?}"),
+            FilterResult::Text(text) => panic!("{args:?} produced text: {text}"),
+        }
+    }
+
+    #[test]
+    fn npm_without_subcommand_is_unsupported() {
+        assert_npm_passthrough(
+            &[],
+            "anything\n",
+            0,
+            PassthroughReason::UnsupportedInvocation,
+        );
+    }
+
+    #[test]
+    fn npm_non_install_subcommand_is_unsupported() {
+        assert_npm_passthrough(
+            &["run", "build"],
+            "3 packages are looking for funding\n",
+            0,
+            PassthroughReason::UnsupportedInvocation,
+        );
+    }
+
+    #[test]
+    fn npm_json_and_parseable_are_machine_passthrough() {
+        for args in [&["install", "--json"][..], &["i", "--parseable"][..]] {
+            assert_npm_passthrough(
+                args,
+                "3 packages are looking for funding\n",
+                0,
+                PassthroughReason::MachineReadableMode,
+            );
+        }
+    }
+
+    #[test]
+    fn npm_foreground_scripts_is_explicit_raw_passthrough() {
+        assert_npm_passthrough(
+            &["ci", "--foreground-scripts"],
+            "3 packages are looking for funding\n",
+            0,
+            PassthroughReason::ExplicitRawMode,
+        );
+    }
+
+    #[test]
+    fn npm_install_drops_funding_noise_on_success() {
+        let input = "npm http fetch GET 200 https://registry.npmjs.org/left-pad 12ms\n\
+added 3 packages in 2s\n\
+\n\
+3 packages are looking for funding\n\
+  run `npm fund` for details\n";
+        match run_npm(&["install"], input, 0) {
+            FilterResult::Text(text) => {
+                assert!(!text.contains("looking for funding"), "{text}");
+                assert!(!text.contains("npm fund"), "{text}");
+                assert!(!text.contains("npm http fetch"), "{text}");
+                assert!(text.contains("added 3 packages in 2s"), "{text}");
+            }
+            FilterResult::Passthrough(reason) => panic!("unexpected passthrough: {reason:?}"),
+        }
     }
 
     #[test]

@@ -349,6 +349,26 @@ impl Model {
         }
     }
 
+    pub fn anthropic_claude_opus_5_6() -> Self {
+        Self {
+            id: "claude-opus-5-6".into(),
+            name: "Claude Opus 5.6".into(),
+            context_window: 1_000_000,
+            max_tokens: 128_000,
+            ..Self::anthropic_claude_opus_5()
+        }
+    }
+
+    pub fn anthropic_claude_sonnet_5_6() -> Self {
+        Self {
+            id: "claude-sonnet-5-6".into(),
+            name: "Claude Sonnet 5.6".into(),
+            context_window: 1_000_000,
+            max_tokens: 128_000,
+            ..Self::anthropic_claude_sonnet_5()
+        }
+    }
+
     pub fn anthropic_claude_opus_5_5() -> Self {
         Self {
             id: "claude-opus-5-5".into(),

@@ -948,4 +948,50 @@ mod tests {
         assert_eq!(board.unsupported_events, 0);
         assert_eq!(board.columns, DEFAULT_COLUMNS);
     }
+
+    #[test]
+    fn wins_empty_slot_takes_the_clock() {
+        let mut slot = None;
+        assert!(wins(&mut slot, EventClock::Confirmed(3)));
+        assert_eq!(slot, Some(EventClock::Confirmed(3)));
+
+        let mut pending = None;
+        assert!(wins(&mut pending, EventClock::Pending(0)));
+        assert_eq!(pending, Some(EventClock::Pending(0)));
+    }
+
+    #[test]
+    fn wins_newer_clock_replaces_the_slot() {
+        let mut slot = Some(EventClock::Confirmed(3));
+        assert!(wins(&mut slot, EventClock::Confirmed(4)));
+        assert_eq!(slot, Some(EventClock::Confirmed(4)));
+    }
+
+    #[test]
+    fn wins_equal_clock_keeps_the_first_write() {
+        for clock in [EventClock::Confirmed(5), EventClock::Pending(5)] {
+            let mut slot = Some(clock);
+            assert!(!wins(&mut slot, clock));
+            assert_eq!(slot, Some(clock));
+        }
+    }
+
+    #[test]
+    fn wins_older_clock_leaves_the_slot_unchanged() {
+        let mut slot = Some(EventClock::Confirmed(5));
+        assert!(!wins(&mut slot, EventClock::Confirmed(4)));
+        assert_eq!(slot, Some(EventClock::Confirmed(5)));
+    }
+
+    #[test]
+    fn wins_pending_outranks_confirmed_but_not_the_reverse() {
+        // Every Pending sorts after every Confirmed, whatever the numbers.
+        let mut slot = Some(EventClock::Confirmed(u64::MAX));
+        assert!(wins(&mut slot, EventClock::Pending(0)));
+        assert_eq!(slot, Some(EventClock::Pending(0)));
+
+        let mut slot = Some(EventClock::Pending(0));
+        assert!(!wins(&mut slot, EventClock::Confirmed(u64::MAX)));
+        assert_eq!(slot, Some(EventClock::Pending(0)));
+    }
 }

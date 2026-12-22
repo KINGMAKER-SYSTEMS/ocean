@@ -24,7 +24,8 @@ with the same results several times in a row. Repeating them again will not chan
 Try a different approach, or reply to the user with what you have.]";
 
 /// Closing sentence for a reply cut short by the guard (instead of the
-/// step-limit sentence). The turn's machine stop reason is unchanged.
+/// step-limit sentence). The turn's machine stop reason is
+/// [`crate::agent_loop::STOP_REASON_REPEAT`].
 pub(crate) const LOOP_STOP_NOTE: &str = "I stopped because the same step kept repeating.";
 
 #[derive(Default)]
@@ -198,5 +199,88 @@ mod tests {
         history.push(Message::user_text("new instruction"));
         assert_eq!(guard.observe(&history, false), 0);
         assert_eq!(guard.count(), 0);
+    }
+
+    fn tool_result(name: &str, text: &str, is_error: bool) -> Message {
+        Message::ToolResult(ToolResultMessage {
+            tool_call_id: "c".into(),
+            tool_name: name.into(),
+            content: vec![Content::text(text)],
+            is_error,
+            timestamp: 0,
+        })
+    }
+
+    fn set_last_result(messages: &mut [Message], f: impl FnOnce(&mut ToolResultMessage)) {
+        match messages.last_mut() {
+            Some(Message::ToolResult(r)) => f(r),
+            _ => panic!("round must end in a tool result"),
+        }
+    }
+
+    #[test]
+    fn round_all_errors_needs_trailing_results_and_all_of_them_failed() {
+        assert!(!round_all_errors(&[]), "empty slice");
+        let mut ending_in_assistant = round(json!({}), "x");
+        set_last_result(&mut ending_in_assistant, |r| r.is_error = true);
+        ending_in_assistant.push(round(json!({}), "x").remove(0));
+        assert!(!round_all_errors(&ending_in_assistant), "assistant tail");
+
+        let mut all_failed = round(json!({}), "x");
+        all_failed.push(tool_result("read", "boom", true));
+        set_last_result(&mut all_failed[..2], |r| r.is_error = true);
+        assert!(
+            round_all_errors(&all_failed),
+            "every trailing result failed"
+        );
+
+        all_failed.push(tool_result("read", "fine", false));
+        assert!(!round_all_errors(&all_failed), "one ok result");
+
+        let mut ok_then_error = round(json!({}), "x");
+        ok_then_error.push(tool_result("read", "boom", true));
+        assert!(!round_all_errors(&ok_then_error), "earlier ok result");
+    }
+
+    #[test]
+    fn round_signature_is_none_without_trailing_tool_results() {
+        assert_eq!(round_signature(&[]), None);
+        assert_eq!(round_signature(&[Message::user_text("hi")]), None);
+        let mut tail = round(json!({}), "x");
+        tail.push(Message::user_text("next"));
+        assert_eq!(round_signature(&tail), None);
+        tail.truncate(1);
+        assert_eq!(round_signature(&tail), None, "assistant without results");
+    }
+
+    #[test]
+    fn round_signature_is_stable_and_sensitive_to_every_field() {
+        let base = round_signature(&round(json!({"path": "a"}), "same"));
+        assert!(base.is_some());
+        assert_eq!(base, round_signature(&round(json!({"path": "a"}), "same")));
+
+        let args = round_signature(&round(json!({"path": "b"}), "same"));
+        assert!(args.is_some() && args != base, "arguments");
+        let text = round_signature(&round(json!({"path": "a"}), "other"));
+        assert!(text.is_some() && text != base, "result text");
+
+        let mut error = round(json!({"path": "a"}), "same");
+        set_last_result(&mut error, |r| r.is_error = true);
+        let error = round_signature(&error);
+        assert!(error.is_some() && error != base, "is_error");
+
+        let mut renamed = round(json!({"path": "a"}), "same");
+        if let Message::Assistant(a) = &mut renamed[0] {
+            if let Content::ToolCall { name, .. } = &mut a.content[0] {
+                *name = "write".into();
+            }
+        }
+        let renamed = round_signature(&renamed);
+        assert!(renamed.is_some() && renamed != base, "call name");
+
+        let mut tool = round(json!({"path": "a"}), "same");
+        set_last_result(&mut tool, |r| r.tool_name = "write".into());
+        let tool = round_signature(&tool);
+        assert!(tool.is_some() && tool != base, "result tool name");
     }
 }

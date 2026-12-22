@@ -917,6 +917,17 @@ pub enum AgentEvent {
         #[serde(default)]
         reason: String,
     },
+    /// A local-route turn is waiting at the model gate. Transient status, not
+    /// transcript content: the reducer shows a short "Waiting for local model…"
+    /// line for the live turn and clears it on the next progress, and voice says
+    /// one line after a grace period (see `wait_notice`).
+    ProviderWaiting {
+        #[serde(default)]
+        session_id: String,
+        turn_id: String,
+        #[serde(default)]
+        elapsed_s: u64,
+    },
     #[serde(other)]
     Other,
 }
@@ -972,6 +983,7 @@ pub(crate) const AGENT_EVENT_NAMES: &[&str] = &[
     "model_rerouted",
     "account_switched",
     "provider_retrying",
+    "provider_waiting",
 ];
 
 /// Status-line infix for a `model_rerouted` notice. The notice text starts with
@@ -988,6 +1000,7 @@ const ACCOUNT_STATUS_MARKER: &str = " → ";
 fn clear_transient_status(status: RwSignal<String>) {
     let stale = status.with_untracked(|s| {
         s.starts_with(RETRY_STATUS_PREFIX)
+            || s.as_str() == WAITING_STATUS
             || s.contains(REROUTE_STATUS_MARKER)
             || s.contains(ACCOUNT_STATUS_MARKER)
     });
@@ -999,6 +1012,10 @@ fn clear_transient_status(status: RwSignal<String>) {
 /// Prefix of the transient retry line in the status chip, matched by
 /// [`clear_transient_status`].
 const RETRY_STATUS_PREFIX: &str = "Retrying…";
+
+/// The status line shown while a local-route turn waits at the model gate.
+/// Matched exactly by [`clear_transient_status`].
+const WAITING_STATUS: &str = "Waiting for local model…";
 
 /// The short status line shown while a provider call is retried, e.g.
 /// `Retrying… (connection failed, attempt 1 of 4)`. Shown, never spoken: a
@@ -1039,7 +1056,8 @@ impl AgentEvent {
             | AgentEvent::SteeringDelivered { session_id, .. }
             | AgentEvent::ModelRerouted { session_id, .. }
             | AgentEvent::AccountSwitched { session_id, .. }
-            | AgentEvent::ProviderRetrying { session_id, .. } => session_id.as_str(),
+            | AgentEvent::ProviderRetrying { session_id, .. }
+            | AgentEvent::ProviderWaiting { session_id, .. } => session_id.as_str(),
             // An extension event's scope (when set) is its session id; a
             // council-wide one has no scope and is treated as unscoped.
             AgentEvent::Extension { scope, .. } => scope.as_deref().unwrap_or(""),
@@ -2338,6 +2356,9 @@ pub struct Daemon {
     /// turn_id of the in-flight turn, captured from TurnStarted — the halt
     /// button cancels this via POST /v1/requests/{id}/cancel.
     pub active_turn_id: RwSignal<Option<String>>,
+    /// Latest `provider_waiting` report as (turn_id, elapsed_s). The voice path
+    /// in `app.rs` turns it into at most one spoken notice per turn.
+    pub provider_wait: RwSignal<Option<(String, u64)>>,
     /// True while Ocean is actively driving the browser. Set from the daemon's
     /// `browser_activity` SSE event. The extension side panel uses this to take
     /// focus during browser work and release afterward; other surfaces can show
@@ -2917,6 +2938,7 @@ impl Daemon {
             project: RwSignal::new(load_persisted_project()),
             projects: RwSignal::new(Vec::new()),
             active_turn_id: RwSignal::new(None),
+            provider_wait: RwSignal::new(None),
             browser_active: RwSignal::new(false),
             browser_last_action: RwSignal::new(None),
             permission_view: RwSignal::new(PermissionView::default()),
@@ -3017,6 +3039,7 @@ impl Daemon {
             project: RwSignal::new(None),
             projects: RwSignal::new(Vec::new()),
             active_turn_id: RwSignal::new(None),
+            provider_wait: RwSignal::new(None),
             browser_active: RwSignal::new(false),
             browser_last_action: RwSignal::new(None),
             permission_view: RwSignal::new(PermissionView::default()),
@@ -3532,6 +3555,14 @@ impl Daemon {
                     if let AgentEvent::SteeringDelivered { steer_id, text, .. } = &evt {
                         daemon.deliver_steering(steer_id, text);
                         continue;
+                    }
+                    if let AgentEvent::ProviderWaiting {
+                        turn_id, elapsed_s, ..
+                    } = &evt
+                    {
+                        daemon
+                            .provider_wait
+                            .set(Some((turn_id.clone(), *elapsed_s)));
                     }
                     if let AgentEvent::TurnFinished { turn_id, .. } = &evt {
                         if active_turn_id.get_untracked().as_deref() == Some(turn_id.as_str()) {
@@ -7904,6 +7935,13 @@ fn apply_event(
                 status.set(retry_status_line(*attempt, *max_attempts, reason));
             }
         }
+        AgentEvent::ProviderWaiting { turn_id, .. } => {
+            // Same live-turn gate as `ProviderRetrying`: a stale frame from an
+            // older turn must not overwrite the current status line.
+            if active_turn_id.get_untracked().as_deref() == Some(turn_id.as_str()) {
+                status.set(WAITING_STATUS.into());
+            }
+        }
         AgentEvent::Other => {
             // An event whose `type` tag this surface doesn't model fell into the
             // serde catch-all. We can't render it, but log it so a newly-added
@@ -10239,6 +10277,79 @@ mod tests {
         apply_test_event(&daemon, provider_retrying_frame("s1", "t-old"));
 
         assert_eq!(daemon.status.get_untracked(), "connected");
+    }
+
+    /// The daemon's `provider_waiting` frame (wire shape pinned by
+    /// `ocean-agent-sdk`'s `captured_provider_waiting_frame_decodes`), with the
+    /// ids swapped for this test's session and turn.
+    fn provider_waiting_frame(session_id: &str, turn_id: &str) -> AgentEvent {
+        let raw = serde_json::json!({
+            "type": "provider_waiting",
+            "session_id": session_id,
+            "turn_id": turn_id,
+            "phase": "gate",
+            "elapsed_s": 30,
+            "ahead": "several",
+        });
+        serde_json::from_value(raw).expect("provider_waiting frame decodes")
+    }
+
+    #[test]
+    fn provider_waiting_shows_a_local_model_status_for_the_active_turn() {
+        let daemon = daemon_with_session("s1");
+        daemon.active_turn_id.set(Some("t1".into()));
+        daemon.streaming.set(true);
+        daemon.status.set("connected".into());
+        let turns_before = daemon.turns.get_untracked().len();
+
+        apply_test_event(&daemon, provider_waiting_frame("s1", "t1"));
+
+        assert_eq!(daemon.status.get_untracked(), WAITING_STATUS);
+        // Non-blocking: no transcript block, the turn keeps running.
+        assert_eq!(daemon.turns.get_untracked().len(), turns_before);
+        assert!(daemon.streaming.get_untracked());
+        assert_eq!(daemon.active_turn_id.get_untracked().as_deref(), Some("t1"));
+    }
+
+    #[test]
+    fn provider_waiting_status_clears_when_the_turn_makes_progress() {
+        let daemon = daemon_with_session("s1");
+        daemon.active_turn_id.set(Some("t1".into()));
+        daemon.streaming.set(true);
+        daemon.status.set("connected".into());
+
+        apply_test_event(&daemon, provider_waiting_frame("s1", "t1"));
+        assert_eq!(daemon.status.get_untracked(), WAITING_STATUS);
+
+        apply_test_event(
+            &daemon,
+            AgentEvent::AssistantTextDelta {
+                session_id: "s1".into(),
+                turn_id: "t1".into(),
+                delta: "hi".into(),
+            },
+        );
+        assert_eq!(daemon.status.get_untracked(), "connected");
+    }
+
+    #[test]
+    fn provider_waiting_for_another_turn_leaves_the_status_alone() {
+        let daemon = daemon_with_session("s1");
+        daemon.active_turn_id.set(Some("t-live".into()));
+        daemon.status.set("connected".into());
+
+        apply_test_event(&daemon, provider_waiting_frame("s1", "t-old"));
+
+        assert_eq!(daemon.status.get_untracked(), "connected");
+    }
+
+    #[test]
+    fn provider_waiting_and_retrying_are_subscribed_on_the_sse_stream() {
+        // gloo's EventSource drops any frame whose name was not subscribed, so
+        // both provider status events must be in the allow-list. The drift test
+        // `agent_event_names_map_to_real_variants` covers every daemon name.
+        assert!(AGENT_EVENT_NAMES.contains(&"provider_waiting"));
+        assert!(AGENT_EVENT_NAMES.contains(&"provider_retrying"));
     }
 
     fn start_running_tool(daemon: &Daemon, session_id: &str, turn_id: &str, call_id: &str) {

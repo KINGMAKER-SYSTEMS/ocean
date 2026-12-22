@@ -30,6 +30,9 @@ Documentation policy: [`OCEAN_DOCUMENTATION_CONTRACT.md`](OCEAN_DOCUMENTATION_CO
 
 ## Package and subsystem references
 
+- [`RELIABILITY_SOAK.md`](RELIABILITY_SOAK.md) — soak fault injection (daemon restart,
+  simulated sleep/wake, model unload/reload, network loss), outcomes, short and
+  long-mode commands; the 8-hour real-model run still needs a person.
 - [`DEVICE_ACTIONS.md`](DEVICE_ACTIONS.md) — default-off Room device actions,
   deployment prerequisites and [parser-checked inert registry](devices.toml.example);
   device-side interfaces remain pending, not production-ready.

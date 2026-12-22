@@ -373,4 +373,55 @@ mod tests {
         gate.revoke();
         assert_eq!(gate.check_origin(&channel, bound), Err(Refusal::Closed));
     }
+
+    fn decode(value: Value) -> Result<CallbackOutcome, String> {
+        decode_callback_outcome(value).map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn decode_callback_outcome_accepts_each_variant() {
+        match decode(serde_json::json!({"status": "ok", "text": "hi"})) {
+            Ok(CallbackOutcome::Ok { text }) => assert_eq!(text, "hi"),
+            _ => panic!("expected ok outcome with text"),
+        }
+        assert!(matches!(
+            decode(serde_json::json!({"status": "denied"})),
+            Ok(CallbackOutcome::Denied {})
+        ));
+        assert!(matches!(
+            decode(serde_json::json!({"status": "tool_error"})),
+            Ok(CallbackOutcome::ToolError {})
+        ));
+        assert!(matches!(
+            decode(serde_json::json!({"status": "output_limit"})),
+            Ok(CallbackOutcome::OutputLimit {})
+        ));
+    }
+
+    #[test]
+    fn decode_callback_outcome_requires_a_string_status() {
+        for value in [
+            serde_json::json!({}),
+            serde_json::json!({"status": 1}),
+            serde_json::json!({"status": null}),
+        ] {
+            let error = decode(value).err().expect("non-string status must fail");
+            assert!(
+                error.contains("callback status must be a string"),
+                "unexpected error: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_callback_outcome_rejects_unknown_fields_and_statuses() {
+        assert!(decode(serde_json::json!({"status": "ok", "text": "x", "extra": 1})).is_err());
+        let error = decode(serde_json::json!({"status": "bogus"}))
+            .err()
+            .expect("unknown status must fail");
+        assert!(
+            !error.contains("callback status must be a string"),
+            "unexpected error: {error}"
+        );
+    }
 }

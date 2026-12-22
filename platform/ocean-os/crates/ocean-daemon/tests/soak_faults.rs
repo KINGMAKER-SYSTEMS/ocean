@@ -1,10 +1,15 @@
 //! Soak harness core tests (#2218): real `ocean-daemon` + loopback model stub,
 //! one injected fault at a time, silent-stall detection.
 //!
-//! Short defaults (120s, a fault every 30s) take about two minutes; raise
-//! `OCEAN_SOAK_SECS` / `OCEAN_SOAK_INTERVAL_SECS` for long runs.
+//! Short defaults (120s, a fault every 30s) take about two minutes; the
+//! `#[ignore]`d `long_soak` reuses the same schedule for 8h or more
+//! (`OCEAN_SOAK_SECS` / `OCEAN_SOAK_INTERVAL_SECS`). See
+//! `platform/ocean-os/docs/RELIABILITY_SOAK.md`.
 
 mod soak;
+
+/// Minimum duration of a long soak run: 8 hours.
+const LONG_SOAK_SECS: u64 = 8 * 60 * 60;
 
 use std::collections::HashSet;
 use std::sync::{
@@ -75,21 +80,22 @@ async fn run_one_on(
     report
 }
 
-#[tokio::test]
-async fn soak_default_schedule_has_zero_silent_stalls() {
-    let schedule = Schedule::from_env();
+/// Real fault for each kind, shared by the short and the long soak.
+fn soak_fault(kind: FaultKind) -> Box<dyn Fault> {
+    match kind {
+        FaultKind::Restart => Box::new(RestartFault { twice: false }),
+        FaultKind::NetworkLoss => Box::new(NetworkLossFault { outage: None }),
+        FaultKind::ModelReload => Box::new(ModelReloadFault { window: WINDOW }),
+        FaultKind::SleepWake => Box::new(SleepWakeFault::new(WINDOW)),
+    }
+}
+
+/// Run `schedule` against the real daemon with all four faults and assert that
+/// every fault resumed (or escalated, for a cut link) and none went silent.
+async fn run_soak(schedule: &Schedule) {
     let mut harness = Harness::start().await;
     let report = harness
-        .run(
-            &schedule,
-            Pacing::Real,
-            DEFAULT_DEADLINE,
-            &|kind| match kind {
-                FaultKind::Restart => Box::new(RestartFault { twice: false }),
-                FaultKind::NetworkLoss => Box::new(NetworkLossFault { outage: None }),
-                _ => Box::new(NoopFault(kind)),
-            },
-        )
+        .run(schedule, Pacing::Real, DEFAULT_DEADLINE, &soak_fault)
         .await;
     let path = harness.write_report(&report);
     let written: serde_json::Value =
@@ -107,6 +113,30 @@ async fn soak_default_schedule_has_zero_silent_stalls() {
         "faults must resume, or escalate where the link is cut: {report:?}"
     );
     report.assert_no_silent_stall();
+}
+
+/// Short mode: the default schedule (120s, a fault every 30s) unless
+/// `OCEAN_SOAK_SECS` / `OCEAN_SOAK_INTERVAL_SECS` override it.
+#[tokio::test]
+async fn soak_default_schedule_has_zero_silent_stalls() {
+    run_soak(&Schedule::from_env()).await;
+}
+
+/// Long mode (8h or more), run by hand; see platform/ocean-os/docs/RELIABILITY_SOAK.md.
+/// Same schedule and faults as short mode; `OCEAN_SOAK_SECS` defaults to 8 hours here.
+#[tokio::test]
+#[ignore = "long soak: run with OCEAN_SOAK_SECS=28800 and --ignored long_soak"]
+async fn long_soak() {
+    let mut schedule = Schedule::from_env();
+    if std::env::var_os("OCEAN_SOAK_SECS").is_none_or(|v| v.is_empty()) {
+        schedule.duration_secs = LONG_SOAK_SECS;
+    }
+    assert!(
+        schedule.duration_secs >= LONG_SOAK_SECS,
+        "long_soak needs OCEAN_SOAK_SECS of at least {LONG_SOAK_SECS} (8h), got {}",
+        schedule.duration_secs
+    );
+    run_soak(&schedule).await;
 }
 
 #[tokio::test]

@@ -489,6 +489,10 @@ fn search_dynamic_tools(
 
 const TURN_LIMIT_NOTE: &str = "I reached the step limit for this turn.";
 
+/// [`AgentRun::stop_reason`] of a turn the repeat guard ended before its step
+/// limit. Handled like `"max_turns"` everywhere; only the reason differs.
+pub const STOP_REASON_REPEAT: &str = "repeat";
+
 pub struct AgentRun {
     pub messages: Vec<Message>,
     pub stopped_at_turn_limit: bool,
@@ -1294,7 +1298,9 @@ pub async fn run_agent_with_history(
             if steering_waiting(config) && !final_answer_round {
                 continue 'outer;
             }
-            stop_reason = Some(if final_answer_round {
+            stop_reason = Some(if loop_synthesis {
+                STOP_REASON_REPEAT
+            } else if final_answer_round {
                 "max_turns"
             } else {
                 match stop {
@@ -1838,8 +1844,9 @@ pub async fn run_agent_with_history(
     let last_round_message = messages[..round_message_end].last();
     let stopped_at_turn_limit =
         stop_reason.is_none() && matches!(last_round_message, Some(Message::ToolResult(_)));
+    let repeat_stop = forced_synthesis && turn < config.max_turns;
     if stop_reason.is_none() {
-        let reply = if forced_synthesis && turn < config.max_turns {
+        let reply = if repeat_stop {
             format!(
                 "{} {}",
                 crate::repeat_guard::LOOP_STOP_NOTE,
@@ -1878,7 +1885,11 @@ pub async fn run_agent_with_history(
     Ok(AgentRun {
         messages,
         stopped_at_turn_limit,
-        stop_reason: stop_reason.unwrap_or("max_turns"),
+        stop_reason: stop_reason.unwrap_or(if repeat_stop {
+            STOP_REASON_REPEAT
+        } else {
+            "max_turns"
+        }),
         model_rounds: turn,
         usage: total_usage,
         context_tokens: latest_context_tokens,
@@ -2342,7 +2353,7 @@ const MAX_TOOL_RESULT_BYTES: usize = 32 * 1024;
 /// still bounding the worst case. Oversized images are dropped from the
 /// transcript and replaced with a text marker; the full image still reaches the
 /// UI via the `ToolExecutionEnd` event.
-const MAX_TOOL_RESULT_IMAGE_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_TOOL_RESULT_IMAGE_BYTES: usize = 256 * 1024;
 
 /// Cap each block of a tool result so a single tool can't blow the context /
 /// memory budget:

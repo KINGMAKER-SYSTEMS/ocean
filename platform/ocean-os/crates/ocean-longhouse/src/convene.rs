@@ -3819,4 +3819,72 @@ mod tests {
             assert_eq!(federation_label(federation), label);
         }
     }
+
+    #[test]
+    fn truncate_trims_and_caps_on_char_boundaries() {
+        assert_eq!(truncate("  hi there \n", 20), "hi there");
+        let exact = "a".repeat(10);
+        assert_eq!(truncate(&exact, 10), exact);
+        let cut = truncate(&"a".repeat(11), 10);
+        assert_eq!(cut.chars().count(), 10);
+        assert!(cut.ends_with('…'));
+        assert_eq!(cut, format!("{}…", "a".repeat(9)));
+        let multi = truncate(&"é".repeat(50), 10);
+        assert_eq!(multi.chars().count(), 10);
+        assert_eq!(multi, format!("{}…", "é".repeat(9)));
+    }
+
+    #[test]
+    fn apply_vote_records_mark_and_emits_event_for_both_kinds() {
+        for kind in [VoteKind::Endorse, VoteKind::Inhibit] {
+            let mut eng = QuorumEngine::new(fast_quorum());
+            let (target, author, topic) = (uid(1), uid(2), uid(3));
+            eng.propose(target, uid(10), 1000);
+            let rationale = "r".repeat(300);
+            let is_endorse = matches!(kind, VoteKind::Endorse);
+            let vote = Vote {
+                kind,
+                target,
+                rationale: rationale.clone(),
+            };
+            let mut recorded = Vec::new();
+            let mut events = Vec::new();
+            apply_vote(
+                &mut eng,
+                author,
+                &vote,
+                1500,
+                1000,
+                topic,
+                &mut recorded,
+                &mut |e| events.push(e),
+            );
+
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].at_ms, 500);
+            assert_eq!(recorded[0].author, author);
+            match (&recorded[0].kind, is_endorse) {
+                (RecordedMarkKind::Endorse { proposal }, true)
+                | (RecordedMarkKind::Inhibit { proposal }, false) => {
+                    assert_eq!(*proposal, target)
+                }
+                other => panic!("wrong recorded kind: {other:?}"),
+            }
+
+            let posted = events.iter().find_map(|e| match e {
+                LonghouseEvent::MarkPosted { topic_id, mark } => Some((topic_id, mark)),
+                _ => None,
+            });
+            let (topic_id, mark) = posted.expect("MarkPosted emitted");
+            assert_eq!(*topic_id, topic);
+            assert_eq!(mark.author, author);
+            assert_eq!(mark.target, Some(target));
+            assert_eq!(mark.summary, truncate(&rationale, 160));
+            assert_eq!(mark.summary.chars().count(), 160);
+            assert!(matches!(
+                (&mark.kind, is_endorse),
+                (MarkKind::Endorse, true) | (MarkKind::Inhibit, false)
+            ));
+        }
+    }
 }
