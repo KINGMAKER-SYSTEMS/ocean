@@ -350,6 +350,12 @@ transcripts by session id.
   normal precedence. An unresolvable package model fails the turn when the
   package declares a fallback policy. Verify the package policy with
   `cargo test --locked -p ocean-agent --lib -- fallback`.
+- `AgentTurnRequest::exact_model` runs one turn on the requested model or fails,
+  whatever the daemon or the package policy allows. It never uses another
+  provider and never replaces an unresolvable agent model, and it reports the
+  bare provider or credential error. Another login of the same provider may
+  still serve the turn. The TUI and web apps do not set it. Verify with
+  `cargo test --locked -p ocean-agent --lib -- exact_model`.
 - Selection-time and pre-stream failover reroutes persist additive optional
   session fields `requested_model` and `reroute_reason` on both `Session` and
   `SessionDetail` (serde default + skip-if-none; legacy files deserialize them

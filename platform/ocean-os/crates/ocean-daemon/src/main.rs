@@ -6541,6 +6541,7 @@ async fn agent_voice(
         // Voice turns run on the surface profile, not a named folder-as-agent.
         agent: None,
         require_named_agent: false,
+        exact_model: false,
     };
     agent_turn(State(state), Json(turn)).await
 }
@@ -6704,6 +6705,7 @@ pub(crate) async fn agent_turn_admission(
         decision_token,
         agent,
         require_named_agent,
+        exact_model,
         client_context,
         max_turns,
         advisor: advisor_ctl,
@@ -6979,7 +6981,11 @@ pub(crate) async fn agent_turn_admission(
     let admission_state = state.clone();
     let workspace = cwd.clone();
     let continuation_model = is_continuation.then(|| model_resolution.announced_model.clone());
+    let exact_role_unknown = exact_model && model_resolution.role_unresolved;
     let lifecycle_project_id = tokio::task::spawn_blocking(move || {
+        if exact_role_unknown {
+            return Err("unknown_model_role".into());
+        }
         if continuation_model
             .is_some_and(|model| !admission_state.runtime.model_is_routable(&model))
         {
@@ -7692,7 +7698,8 @@ pub(crate) async fn agent_turn_admission(
     };
     let control = control
         .with_agent_model(model_resolution.agent_model)
-        .with_agent_fallback(agent_fallback);
+        .with_agent_fallback(agent_fallback)
+        .with_exact_model(exact_model);
     // Folder-as-agent rules as system-level context (see `agent_instructions`
     // above). No-op for every non-agent turn.
     let control = control.with_agent_instructions(agent_instructions);
@@ -17797,11 +17804,12 @@ mod tests {
             .expect("model list response must be an object");
         assert_eq!(
             top.len(),
-            10,
-            "legacy keys plus auth routes, picker, pull peers, account status, native status, native sandbox and agent fallback"
+            11,
+            "legacy keys plus auth routes, picker, pull peers, account status, native status, native sandbox, agent fallback and exact model"
         );
         assert_eq!(top["pull_peers"], serde_json::Value::Null);
         assert_eq!(top["agent_fallback"], json!(true));
+        assert_eq!(top["exact_model"], json!(true));
         assert_eq!(top["native_cli_sandbox"], json!({"grok": "enabled"}));
         let native = top["native_cli_status"]
             .as_object()
@@ -18611,6 +18619,7 @@ esac
             [
                 "agent_fallback",
                 "current",
+                "exact_model",
                 "models",
                 "native_cli_sandbox",
                 "native_cli_status",
@@ -19206,6 +19215,7 @@ esac
             decision_token: None,
             agent: None,
             require_named_agent: false,
+            exact_model: false,
             client_context: None,
             max_turns: None,
             advisor: None,
@@ -19356,6 +19366,50 @@ esac
         let detail = state.runtime.session_detail(core_sid(session_id)).unwrap();
         assert_eq!(detail.last_turn_status.as_deref(), Some("completed"));
         assert_eq!(detail.last_turn_error, None);
+    }
+
+    #[tokio::test]
+    async fn exact_model_turn_fails_instead_of_using_another_provider() {
+        let _guard = process_env_guard_async().await;
+        let _env = TestEnvRestore::capture(&[
+            "DEEPSEEK_API_KEY",
+            "OCEAN_AUTH_FILE",
+            "OCEAN_CODEX_AUTH_FILE",
+            "OCEAN_CONFIG_DIR",
+            "OCEAN_LONGHOUSE_PREPARE",
+            "OCEAN_MODEL",
+            "OCEAN_PROVIDER_FALLBACK",
+            "OCEAN_YOLO",
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let state = isolated_room_fixture_state(&tmp);
+        std::env::set_var("OCEAN_LONGHOUSE_PREPARE", "0");
+        std::env::set_var("OCEAN_PROVIDER_FALLBACK", "fake-ok");
+        std::env::remove_var("DEEPSEEK_API_KEY");
+        let mut turn = sample_agent_turn();
+        turn.cwd = canonical_test_workspace(tmp.path());
+        turn.exact_model = true;
+
+        // An unknown role would otherwise run on the global model.
+        let mut unknown_role = turn.clone();
+        unknown_role.role = Some("unlisted".into());
+        let (status, body) = agent_turn(State(state.clone()), Json(unknown_role)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body.error.as_deref(), Some("unknown_model_role"));
+        assert!(state.runtime.list_sessions(None).unwrap().is_empty());
+
+        for exact in [true, false] {
+            turn.exact_model = exact;
+            turn.model_id = Some("deepseek/deepseek-v4-pro".into());
+            let (status, ack) = agent_turn(State(state.clone()), Json(turn.clone())).await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+            let detail = settled_detail(&state, core_sid(ack.session_id)).await;
+            assert_eq!(
+                detail.last_turn_error.as_deref(),
+                exact.then_some("provider_unavailable")
+            );
+            assert_eq!(detail.reroute_reason.is_some(), !exact);
+        }
     }
 
     #[tokio::test]

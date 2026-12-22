@@ -212,6 +212,8 @@ pub(super) async fn models_list(
         // AgentsWorld refuses to run Foreman through a daemon that does not say so,
         // because an older build silently ignores the key.
         "agent_fallback": true,
+        // This daemon honors a turn's `exact_model`; an older build ignores it.
+        "exact_model": true,
     }))
 }
 

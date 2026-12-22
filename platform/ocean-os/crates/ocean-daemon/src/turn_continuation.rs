@@ -153,6 +153,7 @@ async fn continue_one(
         decision_token: None,
         agent: owed.agent.clone(),
         require_named_agent: owed.agent_strict,
+        exact_model: false,
         client_context: None,
         max_turns: None,
         advisor: None,

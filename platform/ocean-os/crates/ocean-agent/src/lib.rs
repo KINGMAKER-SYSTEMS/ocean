@@ -1436,7 +1436,7 @@ impl AgentRuntime {
             model_rounds: 0,
             wall_ms: start.elapsed().as_millis() as u64,
             stdout: String::new(),
-            terminal_error: control.agent_fallback.as_ref().map(|_| error.clone()),
+            terminal_error: control.fallback_policy().map(|_| error.clone()),
             stderr: error,
             cwd: cwd.clone(),
             usage: TokenUsage::default(),
@@ -1489,7 +1489,7 @@ impl AgentRuntime {
                 Some(model_spec) => match self.resolve_state_for_model(model_spec) {
                     Ok(state) => Some(state),
                     Err(e) => {
-                        if control.agent_fallback.is_some() {
+                        if control.fallback_policy().is_some() {
                             return provider_unavailable(e.to_string());
                         }
                         tracing::warn!(
@@ -1771,7 +1771,7 @@ impl AgentRuntime {
             env,
             &requested.provider_config,
             now,
-            control.agent_fallback.as_ref(),
+            control.fallback_policy(),
         );
         match compatible_fallback(candidates, control, cwd) {
             Some(alt_state) => {
@@ -1786,6 +1786,9 @@ impl AgentRuntime {
                 Ok(alt_state)
             }
             None => {
+                if control.exact_model {
+                    return Err(primary_detail);
+                }
                 if let Some(fallback) = &control.agent_fallback {
                     return Err(fallback.unavailable(&primary_model, &primary_detail));
                 }
@@ -1867,7 +1870,8 @@ impl AgentRuntime {
                 if !failover_eligible(&e) {
                     // Mid-stream, user-error, or non-availability — final. Unwrap
                     // any TurnFailure wrapper so the caller sees the bare error.
-                    let refusal = control.agent_fallback.is_some()
+                    let refusal = !control.exact_model
+                        && control.agent_fallback.is_some()
                         && e.downcast_ref::<TurnFailure>()
                             .is_some_and(|turn| !turn.streamed_output)
                         && auth_rejection_status(&e).is_some();
@@ -1897,12 +1901,14 @@ impl AgentRuntime {
                     env,
                     &state.provider_config,
                     self.provider_now(),
-                    control.agent_fallback.as_ref(),
+                    control.fallback_policy(),
                 );
                 let Some(alt_state) = compatible_fallback(candidates, &control, &req.cwd) else {
                     let reason = reroute_reason_for(&e);
                     let error = take_turn_failure(e, failure);
-                    return if let Some(fallback) = &control.agent_fallback {
+                    return if control.exact_model {
+                        Err(error)
+                    } else if let Some(fallback) = &control.agent_fallback {
                         let model = &state.provider_config.selection.model;
                         Err(error.context(
                             control.with_requested_model_error(fallback.unavailable(model, reason)),
@@ -3897,6 +3903,7 @@ impl AgentRuntime {
             model_id: _,
             agent_model: _,
             agent_fallback: _,
+            exact_model: _,
             tool_allowlist,
             strict_tool_allowlist,
             agent_name,
@@ -4897,6 +4904,8 @@ pub struct PromptControl {
     /// has no fallback policy. `None` = no agent model.
     pub agent_model: Option<String>,
     agent_fallback: Option<agentdir::ModelFallback>,
+    /// The caller asked for this model or a failure, never another provider.
+    exact_model: bool,
     /// A folder-as-agent's declared tier-1 subprocess capabilities plus the agent
     /// folder they resolve relative to (A2 capability binding). When `Some`, the
     /// turn launches each spec as an `ocean-plugin` subprocess and merges its
@@ -5289,6 +5298,7 @@ impl PromptControl {
             agent_name: None,
             agent_model: None,
             agent_fallback: None,
+            exact_model: false,
             agent_capabilities: None,
             authorized_capabilities: None,
             memory: PromptMemory::Operator,
@@ -5463,9 +5473,26 @@ impl PromptControl {
         self
     }
 
+    /// Refuse every stand-in for this turn, whatever the agent's policy allows,
+    /// and report the provider's own error. Another login of the same provider
+    /// may still serve the turn.
+    pub fn with_exact_model(mut self, exact: bool) -> Self {
+        self.exact_model = exact;
+        self
+    }
+
+    /// The stand-in policy in force: an exact-model turn allows none.
+    fn fallback_policy(&self) -> Option<&agentdir::ModelFallback> {
+        if self.exact_model {
+            return Some(&agentdir::ModelFallback::Disabled(
+                agentdir::NoModelFallback::None,
+            ));
+        }
+        self.agent_fallback.as_ref()
+    }
+
     fn permits_fallback(&self, selection: &ocean_providers::ModelSelection) -> bool {
-        self.agent_fallback
-            .as_ref()
+        self.fallback_policy()
             .is_none_or(|policy| policy.allows(selection))
     }
 
@@ -13983,6 +14010,170 @@ done
             "{error}"
         );
         assert_eq!(*runtime.test_dispatch_attempts.lock().unwrap(), ["ollama"]);
+    }
+
+    /// `exact_model` runs the requested model or fails with the bare provider
+    /// error, also for an agent whose own policy allows a stand-in.
+    #[tokio::test]
+    async fn exact_model_refuses_every_fallback_and_keeps_the_provider_error() {
+        for policy in [
+            None,
+            Some(agentdir::ModelFallback::Allow(vec!["fake-ok".into()])),
+        ] {
+            for (model, provider, status, error) in [
+                (
+                    "deepseek/deepseek-v4-pro",
+                    "deepseek",
+                    Some(429),
+                    "provider error: ",
+                ),
+                (
+                    "deepseek/deepseek-v4-pro",
+                    "deepseek",
+                    Some(401),
+                    "provider error: ",
+                ),
+                ("mesh/fixture@studio", "mesh", Some(503), "provider error: "),
+                (
+                    "deepseek/deepseek-v4-pro",
+                    "deepseek",
+                    None,
+                    "provider readiness failed for provider deepseek",
+                ),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut vars = vec![
+                    ("OCEAN_PROVIDER_FALLBACK", "fake-ok"),
+                    ("OCEAN_LOCAL_FALLBACK", "ollama/fixture"),
+                    ("OCEAN_MESH_PEERS", "studio=http://studio.example.test/v1"),
+                    (
+                        "OCEAN_LOCAL_CONTEXT_WINDOWS",
+                        r#"{"mesh/fixture@studio":32768,"ollama/fixture":32768}"#,
+                    ),
+                ];
+                if status.is_some() {
+                    vars.push(("DEEPSEEK_API_KEY", "fixture"));
+                }
+                let mut runtime = runtime_with_env(
+                    dir.path().to_path_buf(),
+                    provider_config(ProviderId::Fake, "fake-ok", false),
+                    Some(provider_env(&vars)),
+                );
+                if let Some(status) = status {
+                    runtime.test_dispatch_status.insert(provider, status);
+                }
+                let (event_tx, mut events) = mpsc::unbounded_channel();
+                let response = runtime
+                    .prompt(
+                        prompt_req("hello", None),
+                        PromptControl::yolo(true)
+                            .with_model_id(Some(model.into()))
+                            .with_agent_fallback(policy.clone())
+                            .with_exact_model(true)
+                            .with_event_sink(event_tx),
+                    )
+                    .await;
+                assert!(!response.ok, "{model} {status:?}");
+                assert!(
+                    response.failure_message().starts_with(error),
+                    "{model} {status:?}: {}",
+                    response.failure_message()
+                );
+                assert!(!std::iter::from_fn(|| events.try_recv().ok())
+                    .any(|event| matches!(event, AgentEvent::ModelRerouted { .. })));
+                let attempts = runtime.test_dispatch_attempts.lock().unwrap();
+                assert_eq!(attempts.len(), usize::from(status.is_some()));
+                assert!(attempts.iter().all(|attempt| *attempt == provider));
+            }
+        }
+
+        // An agent model that no longer resolves is not replaced by the global one.
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime_with_env(
+            dir.path().to_path_buf(),
+            provider_config(ProviderId::Fake, "fake-ok", false),
+            Some(provider_env(&[])),
+        );
+        let response = runtime
+            .prompt(
+                prompt_req("hello", None),
+                PromptControl::yolo(true)
+                    .with_agent_model(Some("missing-provider/unknown-model".into()))
+                    .with_exact_model(true),
+            )
+            .await;
+        assert!(!response.ok);
+        assert!(
+            response
+                .failure_message()
+                .contains("missing-provider/unknown-model"),
+            "{}",
+            response.failure_message()
+        );
+        assert!(runtime.test_dispatch_attempts.lock().unwrap().is_empty());
+    }
+
+    /// `exact_model` names a model, not a login: a limited login still hands
+    /// the request to the next one.
+    #[tokio::test]
+    async fn exact_model_still_uses_the_next_login_of_the_same_provider() {
+        fn main_limited(
+            _: &Model,
+            options: &ocean_protocol::StreamOptions,
+        ) -> ocean_protocol::Result<ocean_protocol::AssistantMessageEventStream> {
+            if options.api_key.as_deref() == Some("exact-main") {
+                return Err(ocean_protocol::Error::ProviderError {
+                    status: 429,
+                    body: "slow down".into(),
+                });
+            }
+            Ok(Box::pin(futures::stream::iter([Ok(
+                ocean_protocol::AssistantMessageEvent::Done {
+                    reason: ocean_protocol::StopReason::Stop,
+                    message: scripted_assistant("backup served"),
+                },
+            )])))
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let auth_file = dir.path().join("auth.json");
+        std::fs::write(&auth_file, r#"{"deepseek#2":{"api_key":"exact-backup"}}"#).unwrap();
+        let mut env = provider_env(&[
+            ("DEEPSEEK_API_KEY", "exact-main"),
+            ("OCEAN_PROVIDER_FALLBACK", "fake-ok"),
+        ]);
+        env.auth_file = Some(auth_file);
+        let runtime = runtime_with_env(
+            dir.path().to_path_buf(),
+            provider_config(ProviderId::Fake, "fake-ok", false),
+            Some(env),
+        );
+        let (event_tx, mut events) = mpsc::unbounded_channel();
+        account_pool::test_stub::set(Some(main_limited));
+        let response = runtime
+            .prompt(
+                prompt_req("hello", None),
+                PromptControl::yolo(true)
+                    .with_model_id(Some("deepseek/deepseek-v4-pro".into()))
+                    .with_exact_model(true)
+                    .with_event_sink(event_tx),
+            )
+            .await;
+        account_pool::test_stub::set(None);
+        assert!(response.ok, "{}", response.stderr);
+        assert!(response.stdout.contains("backup served"));
+        assert_eq!(
+            *runtime.test_dispatch_attempts.lock().unwrap(),
+            ["deepseek"]
+        );
+        let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::AccountSwitched { from, to, .. } if from == "main" && to == "2"
+        )));
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::ModelRerouted { .. })));
     }
 
     #[tokio::test]
