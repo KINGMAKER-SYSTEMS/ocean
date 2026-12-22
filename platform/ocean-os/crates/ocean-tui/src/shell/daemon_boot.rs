@@ -732,7 +732,8 @@ mod tests {
             let server = tokio::spawn(async move {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut request = [0; 4096];
-                stream.read(&mut request).await.unwrap();
+                let read = stream.read(&mut request).await.unwrap();
+                assert!(read > 0, "health probe sent no request bytes");
                 stream.write_all(response.as_bytes()).await.unwrap();
             });
             let probe = tokio::time::timeout(Duration::from_secs(3), client.health()).await;
