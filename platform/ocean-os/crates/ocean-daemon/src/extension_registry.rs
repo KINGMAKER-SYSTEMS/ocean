@@ -60,9 +60,15 @@ use uuid::Uuid;
 use super::AppState;
 
 /// Internal Stage A3a authority; shares this reader's schema and descriptor rules.
-/// Routes, startup and live supervisor composition belong to later slices.
+/// Startup only recovers it; routes and live supervisor composition belong to
+/// later slices.
 #[cfg(all(unix, any(test, not(feature = "registry-portability-check"))))]
 pub(crate) mod transaction;
+
+#[cfg(all(test, unix))]
+mod startup_tests;
+#[cfg(all(test, unix))]
+mod test_fixture;
 
 const STATE_SCHEMA_VERSION: u32 = 1;
 const PUBLICATION_MARKER: &str = "stage-a-publication.json";
@@ -2638,6 +2644,49 @@ pub(super) async fn doctor(
     }
 }
 
+/// Finish or undo a registry change that a dead process left halfway, before
+/// anything reads the registry. Fail-soft for the daemon: a failure is logged
+/// by its fixed code and a mixed generation stays unreadable, so no extension
+/// starts from it.
+#[cfg(any(test, not(feature = "registry-portability-check")))]
+pub(crate) async fn recover_at_startup(config_dir: PathBuf) {
+    #[cfg(unix)]
+    {
+        let recovery = tokio::task::spawn_blocking(move || {
+            if !transaction::recovery_needed(&config_dir) {
+                return Ok(transaction::RecoveryReport::default());
+            }
+            transaction::RegistryWriter::new(config_dir).recover()
+        })
+        .await;
+        match recovery {
+            Ok(Ok(report)) => {
+                if report != transaction::RecoveryReport::default() {
+                    tracing::info!(
+                        rolled_back = report.rolled_back,
+                        rolled_forward = report.rolled_forward,
+                        cleanup_pending = report.cleanup_pending,
+                        orphans_removed = report.orphans_removed,
+                        "extension registry startup recovery completed"
+                    );
+                }
+            }
+            Ok(Err(error)) => tracing::warn!(
+                reason = error.code,
+                "extension registry startup recovery failed"
+            ),
+            Err(_) => tracing::warn!(
+                reason = "registry_recovery_join_failed",
+                "extension registry startup recovery failed"
+            ),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = config_dir;
+    }
+}
+
 // The daemon binary is still type-checked when Cargo enables every feature.
 // These inert handlers exist only in the source-inclusion mode; that mode is
 // not a runnable daemon configuration and the isolated harness never mounts a
@@ -2647,6 +2696,9 @@ pub(super) async fn inspect() {}
 
 #[cfg(all(feature = "registry-portability-check", not(test)))]
 pub(super) async fn doctor() {}
+
+#[cfg(all(feature = "registry-portability-check", not(test)))]
+pub(crate) async fn recover_at_startup(_config_dir: PathBuf) {}
 
 #[cfg(test)]
 mod tests {

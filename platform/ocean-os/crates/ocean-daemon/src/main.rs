@@ -1229,7 +1229,8 @@ async fn main() -> anyhow::Result<()> {
     // The lifecycle dispatcher exists before reconciliation so daemon_started is
     // sequence 1 and a late/restarted service can receive the retained boot fact.
     // Reconciliation is fail-soft and asynchronous: no optional extension can
-    // delay daemon availability or an ordinary turn.
+    // delay daemon availability or an ordinary turn. Only the recovery of an
+    // interrupted registry change is awaited.
     let registered_extension_snapshot = runtime.list_projects().unwrap_or_default();
     let registered_extension_projects: HashSet<Uuid> = registered_extension_snapshot
         .iter()
@@ -1247,12 +1248,12 @@ async fn main() -> anyhow::Result<()> {
         daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
         stamp: lifecycle_stamp(),
     });
-    let extension_supervisor = extension_service::ExtensionSupervisor::new_with_lifecycle(
+    let extension_supervisor = start_extension_host(
+        &config_dir,
         Arc::clone(&extension_lifecycle),
-    );
-    extension_supervisor
-        .start(config_dir.clone(), registered_extension_projects)
-        .await;
+        registered_extension_projects,
+    )
+    .await;
     // Cache inspection is truthful and non-probing; A2b adds no public status
     // route or registry mutation surface.
     let extension_status_cache = extension_supervisor.status_cache();
@@ -1922,6 +1923,22 @@ async fn wait_for_signal() {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
+}
+
+/// Recover the extension registry, then create and start its supervisor. The
+/// recovery is awaited, never spawned, so neither the first reconciliation nor
+/// a route can read a half-changed registry.
+async fn start_extension_host(
+    config_dir: &std::path::Path,
+    lifecycle: Arc<LifecycleDispatcher>,
+    registered_projects: HashSet<Uuid>,
+) -> Arc<extension_service::ExtensionSupervisor> {
+    extension_registry::recover_at_startup(config_dir.to_path_buf()).await;
+    let supervisor = extension_service::ExtensionSupervisor::new_with_lifecycle(lifecycle);
+    supervisor
+        .start(config_dir.to_path_buf(), registered_projects)
+        .await;
+    supervisor
 }
 
 /// The canonical route discovery list served by `GET /`.
