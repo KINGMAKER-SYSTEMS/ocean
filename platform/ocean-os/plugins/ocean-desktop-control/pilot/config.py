@@ -103,7 +103,8 @@ class Config:
     look_closer: bool = True            # a small thing a look finds, or one looked for twice, is looked at again close up
     look_closer_px: int = 24            # "small": this many screen points or fewer on its shorter side
     diff_max_width: int = 560           # a look at a picture: the local model's time grows with the pixels it is sent
-    speak: bool = False                 # speak step status aloud (captions are always shown)
+    speak: bool = False                 # speak step status aloud 
+    captions: bool = True               # off: only questions and failures are shown on screen, not what it heard or is doing
     speak_done: bool = True             # speak the summary / questions for voice-started tasks
     auto_context_s: int = 900           # include the previous task as context if it ended this recently
     # storage / sockets

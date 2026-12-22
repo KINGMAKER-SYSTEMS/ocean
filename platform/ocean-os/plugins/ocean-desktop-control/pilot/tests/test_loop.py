@@ -508,9 +508,14 @@ class LoopTests(unittest.TestCase):
         VoiceGlue(h.pilot)
         h.fake("speak", {"text": "hello"})
         time.sleep(0.1)
-        h.fake("_fake.emit", {"event": "speech_start"})
+        h.fake("_fake.emit", {"event": "speech_start"})      # our own voice, or someone talking over it
+        h.fake("_fake.emit", {"event": "final", "text": "hello", "ms": 300, "confidence": 0.9})
         time.sleep(0.2)
-        self.assertFalse(h.fake("state")["speaking"])  # our speech was cut
+        self.assertTrue(h.fake("state")["speaking"])         # neither cut short nor taken as an instruction
+        self.assertFalse([e for e in h.events if e["event"] == "heard" and e["final"]])
+        h.fake("speak_stop", {})
+        time.sleep(1.0)
+        h.fake("_fake.emit", {"event": "speech_start"})
         h.fake("_fake.emit", {"event": "final", "text": "say something", "ms": 300, "confidence": 0.9})
         ev = h.wait_event(lambda e: e["event"] == "task_done")
         self.assertTrue(ev["ok"])

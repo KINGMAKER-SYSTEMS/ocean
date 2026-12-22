@@ -92,6 +92,12 @@ class SttEngine(object):
                 self._proc = None
 
 
+# What a speech recogniser makes of a cough, a chair or a far-off voice. None of them is an instruction.
+FILLERS = {"", "you", "uh", "um", "hmm", "mm", "so", "bye", "great", "thank you", "thanks", "thank you very much",
+           "okay", "ok", "yeah"}
+ECHO_TAIL_S = 0.8          # our own voice is still in the room this long after it ends
+
+
 class VoiceGlue(object):
     """Maps helper hearing events to the pilot. Runs on the helper reader
     thread, so it never calls deskd.call() itself."""
@@ -99,37 +105,51 @@ class VoiceGlue(object):
     def __init__(self, pilot, stt: Optional[SttEngine] = None):
         self.pilot = pilot
         self.stt = stt
+        self._ours = False          # what is being heard now began while we were talking
+        self._quiet_at = 0.0
         pilot.deskd.add_listener(self.on_event)
 
     def on_event(self, ev):
         name = ev.get("event")
         p = self.pilot
-        if name == "speech_start":
-            if p._speaking:
-                p.deskd.notify("speak_stop", {})   # the person talking cuts our speech
+        if name == "speak_done":
+            self._quiet_at = time.monotonic() + ECHO_TAIL_S
+        elif name == "speech_start":
+            # The microphone hears our own speakers: live, "Replaced by a new instruction" came back as
+            # "Great.", replaced the task, and was said again, for as long as it was left running.
+            self._ours = bool(p._speaking) or time.monotonic() < self._quiet_at
             p.emit("heard", text="", source="voice", final=False)
         elif name == "partial":
             txt = ev.get("text") or ""
             p.emit("heard", text=txt, source="voice", final=False)
-            p._overlay("overlay.caption", text=txt[:200], role="user", ttl_ms=2000)
+            if p.cfg.captions:
+                p._overlay("overlay.caption", text=txt[:200], role="user", ttl_ms=2000)
         elif name == "final":
             txt = (ev.get("text") or "").strip()
             if txt:
-                threading.Thread(target=self._say, args=(txt, None), daemon=True).start()
+                threading.Thread(target=self._say, args=(txt, None, self._ours), daemon=True).start()
         elif name == "utterance" and self.stt is not None and ev.get("path"):
-            threading.Thread(target=self._transcribe, args=(ev["path"],), daemon=True).start()
+            threading.Thread(target=self._transcribe, args=(ev["path"], self._ours), daemon=True).start()
 
-    def _transcribe(self, path):
+    def _transcribe(self, path, ours=False):
         try:
             text, ms = self.stt.transcribe(path)
         except Exception as e:
             self.pilot._set_error("speech-to-text failed: %s" % e)
             return
         if text:
-            self._say(text, ms)
+            self._say(text, ms, ours)
 
-    def _say(self, text, stt_ms):
-        from .loop import PilotError
+    def _say(self, text, stt_ms, ours=False):
+        from .loop import STOP_WORDS, PilotError, _norm_words
+        words, p = _norm_words(text), self.pilot
+        if words not in STOP_WORDS:     # "stop" is heard whatever else is going on
+            review, task = getattr(p, "_review", None), getattr(p, "task", None)
+            asked = (review is not None and not review.event.is_set()) or bool(task and task.waiting_answer)
+            if ours or (words in FILLERS and not asked):
+                return None
+        if p._speaking:
+            p.deskd.notify("speak_stop", {})
         try:
             r = self.pilot.say(text, "voice")
             if stt_ms is not None:

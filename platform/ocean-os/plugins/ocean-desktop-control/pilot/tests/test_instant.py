@@ -32,6 +32,14 @@ class Matching(unittest.TestCase):
         self.assertEqual(clean("Hey, can you please open TextEdit for me?"), "open textedit")
         self.assertEqual(clean("  Scroll   down.  "), "scroll down")
 
+    def test_the_way_a_command_is_said_aloud(self):
+        for said in ("Uh, open TextEdit.", "Alright, open up TextEdit real quick.", "I need you to open TextEdit.",
+                     "So can you pull up TextEdit for a sec?"):
+            self.assertEqual(line(said), 'open "TextEdit" ; done "Opening TextEdit."', said)
+        self.assertEqual(line("minimize this window"), 'key cmd+m ; done "Minimized."')
+        self.assertEqual(line("make it full screen"), 'key ctrl+cmd+f ; done "Full screen."')
+        self.assertIsNone(line("minimize the number of columns in this sheet"))
+
     def test_open_an_app_by_name(self):
         self.assertEqual(line("open TextEdit"), 'open "TextEdit" ; done "Opening TextEdit."')
         self.assertEqual(line("Could you launch the Notes app please"), 'open "Notes" ; done "Opening Notes."')

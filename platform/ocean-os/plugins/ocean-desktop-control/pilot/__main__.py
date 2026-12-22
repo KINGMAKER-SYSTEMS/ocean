@@ -34,6 +34,8 @@ def cmd_serve(a) -> int:
     cfg.max_candidates = a.max_candidates
     cfg.model_timeout_s = a.model_timeout
     cfg.speak = a.speak
+    cfg.captions = not a.no_captions
+    cfg.speak_done = a.speak        # out loud only when asked: on a laptop's own speakers it heard itself and looped
     cfg.keep_frames = a.keep_frames
     if getattr(a, "no_notebook", False):
         cfg.notebook = False
@@ -253,7 +255,8 @@ def main(argv=None) -> int:
     s.add_argument("--max-candidates", type=int, default=120)
     s.add_argument("--model-timeout", type=float, default=20.0)
     s.add_argument("--resume-after-idle-ms", type=int, default=1500)
-    s.add_argument("--speak", action="store_true")
+    s.add_argument("--speak", action="store_true", help="say replies out loud (they are always shown as captions)")
+    s.add_argument("--no-captions", action="store_true", help="show only questions and failures on screen")
     s.add_argument("--keep-frames", action="store_true")
     s.add_argument("--no-notebook", action="store_true",
                    help="neither recall what earlier tasks on this Mac taught nor learn from this run")

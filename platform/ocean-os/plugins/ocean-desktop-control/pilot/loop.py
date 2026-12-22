@@ -526,11 +526,12 @@ class Pilot(object):
         params = {k: v for k, v in params.items() if v is not None}
         self.deskd.notify(method, params)   # best effort, never blocks a step
 
-    def _caption(self, text: str, role: str = "assistant", ttl_ms: int = 4000, task=None):
+    def _caption(self, text: str, role: str = "assistant", ttl_ms: int = 4000, task=None, must: bool = False):
         text = one_line(text, 300)
         if not text:
             return
-        self._overlay("overlay.caption", text=text, role=role, ttl_ms=ttl_ms)
+        if self.cfg.captions or must:
+            self._overlay("overlay.caption", text=text, role=role, ttl_ms=ttl_ms)
         self.emit("caption", task=task, text=text, role=role)
 
     def _speak(self, text: str, task=None):
@@ -626,7 +627,8 @@ class Pilot(object):
             self._turns += 1
             turn_id = "t%d" % self._turns
             # visible sign of life first
-            self._overlay("overlay.caption", text=text[:200], role="user", ttl_ms=3000)
+            if self.cfg.captions:
+                self._overlay("overlay.caption", text=text[:200], role="user", ttl_ms=3000)
             self.emit("heard", text=text, source=source, final=True)
 
             # a review is open: only a spoken yes/no answers it
@@ -879,7 +881,9 @@ class Pilot(object):
                   overhead_ms_per_cycle=_median(task.overhead_ms), declined=list(task.declined_what))
         self.journal.index({"id": task.id, "state": state, "ok": ok, "steps": task.steps,
                             "ended": round(time.time(), 3), "ms": ms, "summary": summary})
-        self._caption(summary or ("Done." if ok else "Stopped."), "assistant", 6000, task=task)
+        replaced = summary.startswith(("Replaced by", "Cancelled")) if summary else False
+        self._caption(summary or ("Done." if ok else "Stopped."), "assistant", 6000, task=task,
+                      must=not ok and not replaced)
         if self.cfg.speak_done and task.source == "voice" and summary:
             self._speak(summary, task=task)
         with self._cv:

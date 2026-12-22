@@ -23,9 +23,9 @@ from .risk import is_browser, is_finder
 
 MAX_CHARS = 80
 
-_LEAD = re.compile(r"^(?:(?:hey|ok|okay|now|please|just|can you|could you|would you|will you|"
-                   r"go ahead and)[\s,]+)+", re.I)
-_TAIL = re.compile(r"(?:[\s,]+(?:please|for me|now|thanks|thank you))+$", re.I)
+_LEAD = re.compile(r"^(?:(?:hey|ok|okay|alright|all right|so|um|uh|now|please|just|can you|could you|would you|will you|"
+                   r"go ahead and|i need you to|i want you to)[\s,]+)+", re.I)     # speech brings its fillers with it
+_TAIL = re.compile(r"(?:[\s,]+(?:please|for me|now|thanks|thank you|real quick|quickly|for a sec|for a second))+$", re.I)
 
 # Mean the same thing in every Mac app.
 EDIT = {
@@ -38,6 +38,9 @@ EDIT = {
     "cut": ("cmd+x", "Cut."), "cut that": ("cmd+x", "Cut."), "cut it": ("cmd+x", "Cut."),
     "select all": ("cmd+a", "Selected everything."),
     "select everything": ("cmd+a", "Selected everything."),
+    "minimize": ("cmd+m", "Minimized."), "minimize this": ("cmd+m", "Minimized."),
+    "minimize the window": ("cmd+m", "Minimized."), "minimize this window": ("cmd+m", "Minimized."),
+    "full screen": ("ctrl+cmd+f", "Full screen."), "make it full screen": ("ctrl+cmd+f", "Full screen."),
 }
 # Only where the shortcut means this: in TextEdit, cmd+t is the Fonts panel
 # and cmd+[ changes the text.
@@ -60,7 +63,7 @@ _SCROLL = re.compile(r"^scroll (up|down|left|right)(?: (a bit|a little|a lot|mor
 _AMOUNT = {None: 5, "more": 5, "a bit": 2, "a little": 2, "a lot": 15}
 
 _OPEN = re.compile(r"^(?:open up|open|launch|start|run|switch to|switch over to|go to|bring up|"
-                   r"show me|show)\s+(?:the\s+)?(.+?)(?:\s+app(?:lication)?)?$")
+                   r"pull up|show me|show)\s+(?:the\s+)?(.+?)(?:\s+app(?:lication)?)?$")
 _PRESS = re.compile(r"^(press|hit)\s+(?:the\s+)?(.+)$")
 _CLICK = re.compile(r"^(?:click on|click|tap on|tap|press|hit|push|choose|select|pick)\s+(?:the\s+)?(.+?)"
                     r"(?:\s+(?:button|tab|link|menu item|menu|item|checkbox|check box|option|icon))?$")

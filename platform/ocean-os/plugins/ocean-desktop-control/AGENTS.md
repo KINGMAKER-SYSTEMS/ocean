@@ -644,3 +644,13 @@ Liquid AI's LFM3-VL-2B (Q4_K_M GGUF with its picture reader, 1.3 GB, from the pu
 - **Overnight round (16:37 to 21:24).** Every safe task got one run with a model that answered. Runs with replies at a median of 5 to 9 s passed 5 of 8: combine-memos, fill-form, fontbook-styles, dictionary-definition and fontbook-sample-pdf; the other three were tidy-downloads (time limit, 11 s replies), safari-find-reset-code (ended by the repeat rule above) and quicktime-trim (1 of 2). The six earlier runs, with replies at a median of 13 to 36 s, passed none, all at the time limit (crop-annotate with 3 of 4 checks). Eight more runs got no answer at all.
 
 Hard tier, counted by `bench/tally.py`: 88 passes in 295 runs, 17 of 33 tasks passed at least once, 17 run. 32 of those runs ended because the model server stopped answering; without them, 88 passes in 263. No Skydive baseline has been run.
+
+### First live voice use, on a laptop (2026-12-21)
+
+The owner ran it by voice on a MacBook Air (M4), microphone and speakers both the laptop's own, with LFM3-VL-2B as planner and eyes. It did nothing useful and looped:
+
+- **It heard itself.** Replies to voice tasks were spoken by default; "Replaced by a new instruction" came back through the microphone as "Great.", replaced the task, and was spoken again, about every two seconds. Now nothing is spoken without `--speak`; speech that began while we were talking, or within 0.8 s after, is not an instruction (a stop word still is); and one-word noise ("Great.", "Thank you.", "you") is not one either unless a question or a review is waiting. Hearing a sound no longer cuts our speech off, so talking over it only works for stopping.
+- **LFM3-VL-2B cannot plan.** The commands it gave were invalid and no step ran. It is kept for finding things on screen; the planner has to be the larger model.
+- `--no-captions` shows only questions, failures and reviews on screen. `clean()` now drops spoken fillers ("uh", "I need you to", "real quick"), and "pull up", "minimize" and "full screen" run without the planner.
+- Speech to text (faster-whisper on the CPU, warm, three synthetic sentences, on the test Mac): `tiny.en` 0.14 to 0.19 s, `small` 0.95 to 1.12 s, both correct. On the laptop's real microphone `tiny.en` wrote "crumb" where Chrome was most likely said, so the laptop now uses `small`; not yet compared on real speech.
+- The fixed version has started on the laptop but has not been spoken to.
