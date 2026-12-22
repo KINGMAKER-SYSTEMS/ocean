@@ -36,13 +36,14 @@ fn regex(pattern: &str, ignore_case: bool) -> Regex {
     Regex::new(&translate(pattern, flags)).unwrap_or_else(|e| panic!("pattern {pattern:?}: {e}"))
 }
 
-/// Each pattern, and whether group 1 is kept in front of [`MARK`].
-static PATTERNS: LazyLock<Vec<(Regex, bool)>> = LazyLock::new(|| {
-    let any_case = |pattern: &str| (regex(pattern, true), true);
-    let shape = |pattern: &str| (regex(pattern, false), false);
+/// Each pattern, and what stands between a kept group 1 and [`MARK`]; `None`
+/// keeps nothing.
+static PATTERNS: LazyLock<Vec<(Regex, Option<&str>)>> = LazyLock::new(|| {
+    let any_case = |pattern: &str| (regex(pattern, true), Some(""));
+    let shape = |pattern: &str| (regex(pattern, false), None);
     vec![
         // Authorization: Bearer <token>, Basic <token>
-        any_case(r"\b((?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=\-]{6,}"),
+        (regex(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{6,}", true), Some(" ")),
         // Authorization: <known scheme> <token>
         any_case(&format!(
             r#"(authorization"?\s*[:=]\s*"?{AUTH_SCHEMES}\s+)[^\s"',;&}}]{{6,}}"#
@@ -144,9 +145,9 @@ pub fn redact(text: &str, secrets: &[&str]) -> String {
     if text.contains("://") {
         text = sub(&WORD, &text, |word| hide_url_credentials(&word[0]));
     }
-    for (pattern, keeps_label) in PATTERNS.iter() {
-        text = sub(pattern, &text, |found| match found.get(1) {
-            Some(label) if *keeps_label => format!("{}{MARK}", label.as_str()),
+    for (pattern, gap) in PATTERNS.iter() {
+        text = sub(pattern, &text, |found| match (gap, found.get(1)) {
+            (Some(gap), Some(label)) => format!("{}{gap}{MARK}", label.as_str()),
             _ => MARK.to_string(),
         });
     }
