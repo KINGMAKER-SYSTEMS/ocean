@@ -1,4 +1,6 @@
-use std::path::PathBuf;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -114,14 +116,23 @@ impl AgentTool for EditTool {
 
         let text = fs::read_to_string(&path)
             .await
-            .map_err(|e| format!("read {display_path}: {e}"))?;
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => {
+                    format!("read {display_path}: {e} {}", looked_for(&path))
+                }
+                _ => format!("read {display_path}: {e}"),
+            })?;
         let count = text.matches(old_s).count();
         if count == 0 {
-            return Err(format!("old_string not found in {display_path}"));
+            return Err(format!(
+                "old_string not found in {display_path}\n{}",
+                explain_missing(&text, old_s, new_s)
+            ));
         }
         if count > 1 && !replace_all {
             return Err(format!(
-                "old_string occurs {count} times in {display_path}; pass replace_all=true or expand the match"
+                "old_string occurs {count} times in {display_path}; pass replace_all=true or expand the match\n{}",
+                match_lines(&text, old_s, count)
             ));
         }
         let updated = if replace_all {
@@ -140,6 +151,154 @@ impl AgentTool for EditTool {
             .extend(mutation_effect(self.mutation_sink.as_ref(), &path));
         Ok(result)
     }
+}
+
+/// A line more frequent than this says nothing about where an edit belongs.
+const COMMON_LINE: usize = 200;
+/// Lines an edit may have gained or lost since `old_string` was read.
+const MAX_SHIFT: isize = 3;
+const CONTEXT_LINES: usize = 2;
+const SHOWN_LINES: usize = 40;
+const SHOWN_BYTES: usize = 4_000;
+const LISTED_MATCHES: usize = 10;
+
+fn looked_for(path: &Path) -> String {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    format!("(looked for {})", path.display())
+}
+
+/// The 1-based line that holds byte `at`.
+fn line_of(text: &str, at: usize) -> usize {
+    text[..at].matches('\n').count() + 1
+}
+
+/// Where an ambiguous `old_string` starts.
+fn match_lines(text: &str, old: &str, count: usize) -> String {
+    let mut lines: Vec<usize> = text
+        .match_indices(old)
+        .take(LISTED_MATCHES)
+        .map(|(at, _)| line_of(text, at))
+        .collect();
+    lines.dedup();
+    let lines: Vec<String> = lines.iter().map(usize::to_string).collect();
+    let which = if count > LISTED_MATCHES {
+        "The first 10 matches"
+    } else {
+        "Matches"
+    };
+    format!("{which} start at line(s) {}.", lines.join(", "))
+}
+
+/// What to tell the model when `old` is not in `text`: whether the edit looks
+/// applied already, and the lines `old` was probably meant to match. Nothing
+/// here is ever applied. The same input gives the same text, because the repeat
+/// guard compares results.
+fn explain_missing(text: &str, old: &str, new: &str) -> String {
+    let mut out = String::new();
+    if let Some(at) = text.find(new).filter(|_| !new.trim().is_empty()) {
+        out.push_str(&format!(
+            "new_string is already in the file at line {}; this edit may already be applied.\n",
+            line_of(text, at)
+        ));
+    }
+    out.push_str(&closest_place(text, old));
+    out
+}
+
+/// The lines of `text` that `old` resembles most, compared line by line without
+/// their indentation.
+fn closest_place(text: &str, old: &str) -> String {
+    let file: Vec<&str> = text.lines().collect();
+    let old: Vec<&str> = old.lines().map(str::trim).collect();
+    let mut places: HashMap<&str, Vec<usize>> = old.iter().map(|line| (*line, vec![])).collect();
+    for (at, line) in file.iter().enumerate() {
+        if let Some(found) = places.get_mut(line.trim()) {
+            found.push(at);
+        }
+    }
+
+    // Each line votes for the start its place in the file implies, and for the
+    // starts up to MAX_SHIFT lines away, once per start.
+    let mut votes: HashMap<isize, (usize, usize)> = HashMap::new();
+    for (position, line) in old.iter().enumerate() {
+        let found = &places[line];
+        if line.chars().count() <= 3 || found.len() > COMMON_LINE {
+            continue;
+        }
+        let mut next = isize::MIN;
+        for at in found {
+            let start = *at as isize - position as isize;
+            for near in next.max(start - MAX_SHIFT)..=start + MAX_SHIFT {
+                votes.entry(near).or_default().0 += 1;
+            }
+            next = start + MAX_SHIFT + 1;
+            votes.entry(start).or_default().1 += 1;
+        }
+    }
+    // Most lines first, then most lines without a shift, then the earliest.
+    let Some((&start, _)) = votes
+        .iter()
+        .max_by_key(|(start, (near, exact))| (*near, *exact, Reverse(**start)))
+    else {
+        return if places
+            .iter()
+            .any(|(line, found)| !line.is_empty() && !found.is_empty())
+        {
+            "The lines of old_string are too short or too common to place. Read the file again before editing."
+        } else {
+            "No line of old_string is in the file. Read it again before editing."
+        }
+        .into();
+    };
+
+    let mut first = start.max(0);
+    let mut last = (start + old.len() as isize).min(file.len() as isize) - 1;
+    let mut matched = HashSet::new();
+    for (position, line) in old.iter().enumerate() {
+        let expected = start + position as isize;
+        let found = (0..=MAX_SHIFT)
+            .flat_map(|shift| [expected + shift, expected - shift])
+            .filter(|at| !matched.contains(at))
+            .find(|&at| file.get(at as usize).is_some_and(|l| l.trim() == *line));
+        if let Some(at) = found {
+            matched.insert(at);
+            first = first.min(at);
+            last = last.max(at);
+        }
+    }
+    let (first, last) = (first as usize, last as usize);
+
+    format!(
+        "Closest place, lines {}-{} ({} of {} lines match):\n{}Copy old_string exactly from these lines.",
+        first + 1,
+        last + 1,
+        matched.len(),
+        old.len(),
+        numbered(&file, first.saturating_sub(CONTEXT_LINES), last + CONTEXT_LINES)
+    )
+}
+
+/// `file[from..=to]` as the `read` tool prints it, within the display limits.
+fn numbered(file: &[&str], from: usize, to: usize) -> String {
+    let mut out = String::new();
+    for (at, line) in file.iter().enumerate().take(to + 1).skip(from) {
+        let row = format!("{:>5}\t{line}\n", at + 1);
+        let mut room = SHOWN_BYTES - out.len();
+        if at - from < SHOWN_LINES && row.len() <= room {
+            out.push_str(&row);
+            continue;
+        }
+        if at - from < SHOWN_LINES {
+            while !row.is_char_boundary(room) {
+                room -= 1;
+            }
+            out.push_str(&row[..room]);
+            out.push('\n');
+        }
+        out.push_str(&format!("[cut here; read the file from line {}]\n", at + 1));
+        break;
+    }
+    out
 }
 
 #[cfg(test)]
