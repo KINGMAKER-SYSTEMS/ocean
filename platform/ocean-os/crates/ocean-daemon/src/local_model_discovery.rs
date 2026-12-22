@@ -2020,12 +2020,13 @@ pub(super) mod tests {
         ("mimo-v2.6:9b-nvfp4", &["completion", "tools", "thinking"]),
     ];
 
-    /// What [`OLLAMA_CAPABILITIES`] says about images for the two listed models.
-    fn sight_of_the_tool_models() -> BTreeMap<String, LocalModelState> {
-        [("qwen3.8:27b-nvfp4", true), ("mimo-v2.6:9b-nvfp4", false)]
-            .map(|(model, sees)| {
+    /// What [`OLLAMA_CAPABILITIES`] says about images. Models without tools are
+    /// not listed, but what was learned of them is kept.
+    fn sight_of_the_stub_models() -> BTreeMap<String, LocalModelState> {
+        OLLAMA_CAPABILITIES
+            .map(|(model, capabilities)| {
                 let state = LocalModelState {
-                    vision: Some(sees),
+                    vision: Some(capabilities.contains(&"vision")),
                     ..Default::default()
                 };
                 (model.to_owned(), state)
@@ -3115,7 +3116,7 @@ pub(super) mod tests {
                 models: vec!["qwen3.8:27b-nvfp4".into(), "mimo-v2.6:9b-nvfp4".into()],
                 ollama_tags: BTreeMap::new(),
                 served_quants: BTreeMap::new(),
-                local: sight_of_the_tool_models(),
+                local: sight_of_the_stub_models(),
                 configured_contexts: BTreeMap::new(),
                 unverified: Vec::new(),
                 reachable: true,
@@ -3179,7 +3180,7 @@ pub(super) mod tests {
                 models: vec!["qwen3.8:27b-nvfp4".into(), "mimo-v2.6:9b-nvfp4".into()],
                 ollama_tags: BTreeMap::new(),
                 served_quants: BTreeMap::new(),
-                local: sight_of_the_tool_models(),
+                local: sight_of_the_stub_models(),
                 configured_contexts: BTreeMap::new(),
                 unverified: Vec::new(),
                 reachable: true,
