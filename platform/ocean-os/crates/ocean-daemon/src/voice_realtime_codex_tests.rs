@@ -684,3 +684,33 @@ async fn check_version_probes_stdout_then_stderr() {
     let old = probe("cv-old", "echo 'codex 0.168.9'");
     assert!(matches!(run(&old).await, Err(Error::Unavailable(_))));
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn transient_etxtbsy_retries_and_succeeds() {
+    let script = mock_script("busy", "codex 0.169.0", "");
+    let writer = std::fs::OpenOptions::new()
+        .write(true)
+        .open(script.path())
+        .expect("open mock script for writing");
+
+    let raw_err = Command::new(script.path())
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect_err("open writer should trigger ETXTBSY on Linux");
+    assert_eq!(raw_err.kind(), io::ErrorKind::ExecutableFileBusy);
+
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        drop(writer);
+    });
+
+    let mut client = Client::spawn_with_bin(script.path().to_str().unwrap())
+        .await
+        .expect("spawn should retry past transient ETXTBSY");
+    let _ = client.shutdown().await;
+    release.await.expect("release writer task");
+}
