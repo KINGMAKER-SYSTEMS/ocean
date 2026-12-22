@@ -20,8 +20,13 @@ transcripts by session id.
 ## Local Contracts
 
 - `src/config.rs` owns daemon TOML configuration, including the optional typed
-  `[voice.stt]` surface; validate configuration before runtime consumption.
+  `[voice.stt]` and `[voice.tts]` surfaces; validate configuration before runtime consumption.
   Verify focused changes with `cargo test -p ocean-agent config::tests`.
+- `DeleteGuardSection::load` reads `[delete_guard]` from `ocean.toml` on its
+  own, because a mistake elsewhere in that file must not drop protection. It
+  keeps valid entries and describes the rest in `problems` without their
+  values, which `/health` shows. Verify with
+  `cargo test --locked -p ocean-agent --lib delete_guard`.
 
 - Real inference, one-shot summary, and compaction calls attach the canonical
   provider identity and credential-scoped readiness observer.
@@ -147,8 +152,10 @@ transcripts by session id.
   `OCEAN_PROVIDER_ROUND_TIMEOUT_SECS`, then its `OCEAN_TURN_TIMEOUT_SECS` alias.
   Defaults are 1,800 seconds for HTTP rounds and 7,200 seconds for a delegated
   `native-cli` turn; the same overrides apply to both. The idle timeout remains
-  controlled by `OCEAN_PROVIDER_STALL_SECS` (120 seconds by default). Native
-  heartbeat lines reset it and open native commands suspend it (not the ceiling).
+  controlled by `OCEAN_PROVIDER_STALL_SECS` (120 seconds by default); a
+  `native-cli` turn waits at least 600 seconds, and only a longer setting
+  changes that. Native heartbeat lines reset it and open native commands
+  suspend it (not the ceiling).
   Native failures retain the latest CLI-reported usage snapshot without saving
   a partial assistant transcript. Unreported usage cannot be reconstructed.
   Durable errors classify idle stalls as `provider_round_idle_timeout` and

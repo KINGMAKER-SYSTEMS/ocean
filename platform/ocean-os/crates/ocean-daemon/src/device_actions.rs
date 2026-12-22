@@ -226,7 +226,7 @@ pub(crate) struct LedgerUsage {
 
 /// Prefer the existing Ocean state locations. If neither is available, use
 /// the daemon's persistent config directory, including Windows USERPROFILE.
-pub(crate) fn ledger_path() -> Option<PathBuf> {
+pub(crate) fn state_dir() -> Option<PathBuf> {
     let absolute_dir = |name| {
         std::env::var_os(name)
             .map(PathBuf::from)
@@ -236,7 +236,10 @@ pub(crate) fn ledger_path() -> Option<PathBuf> {
         .map(|dir| dir.join("ocean"))
         .or_else(|| absolute_dir("HOME").map(|dir| dir.join(".local/state/ocean")))
         .or_else(|| ocean_providers::default_config_dir().filter(|dir| dir.is_absolute()))
-        .map(|dir| dir.join(LEDGER_FILE))
+}
+
+pub(crate) fn ledger_path() -> Option<PathBuf> {
+    state_dir().map(|dir| dir.join(LEDGER_FILE))
 }
 
 /// Keeps a successful reservation active until its outcome has been recorded,

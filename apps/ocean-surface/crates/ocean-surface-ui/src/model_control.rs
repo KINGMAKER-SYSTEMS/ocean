@@ -130,11 +130,14 @@ fn option_unavailable(models: &[ModelInfo], id: &str, fallback: &ModelInfo) -> b
 
 fn option_text(models: &[ModelInfo], id: &str, fallback: &ModelInfo) -> String {
     let model = current_entry(models, id, fallback);
-    let label = if model.label.is_empty() {
+    let mut label = if model.label.is_empty() {
         id.to_owned()
     } else {
         model.label.clone()
     };
+    if model.local.as_ref().and_then(|local| local.vision) == Some(true) {
+        label.push_str(" · vision");
+    }
     if model.ready == Some(false) {
         format!("{label} · connect {}", model.provider)
     } else {
@@ -576,6 +579,31 @@ mod tests {
             {"id":"openai-codex/gpt-6.1-sol", "provider":"openai-codex", "label":label, "ready":ready}
         ]))
         .unwrap()
+    }
+
+    #[test]
+    fn a_local_model_that_takes_images_says_so_in_the_list() {
+        for (local, ready, expected) in [
+            (
+                serde_json::json!({"loaded":true,"vision":true}),
+                true,
+                "V · vision",
+            ),
+            (
+                serde_json::json!({"loaded":true,"vision":true}),
+                false,
+                "V · vision · connect ollama",
+            ),
+            (serde_json::json!({"loaded":true,"vision":false}), true, "V"),
+            (serde_json::json!({"loaded":true}), true, "V"),
+            (serde_json::Value::Null, true, "V"),
+        ] {
+            let models: Vec<ModelInfo> = serde_json::from_value(serde_json::json!([
+                {"id":"ollama/v", "provider":"ollama", "label":"V", "ready":ready, "local":local}
+            ]))
+            .unwrap();
+            assert_eq!(option_text(&models, "ollama/v", &models[0]), expected);
+        }
     }
 
     #[test]

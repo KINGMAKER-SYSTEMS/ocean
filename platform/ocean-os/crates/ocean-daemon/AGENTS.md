@@ -277,6 +277,18 @@ target.
 - Project listing owns every running and queued git-enrichment task until response completion; dropping the request aborts the batch. Preserve page order and a maximum of four concurrent enrichments. Status, worktree and common-directory git calls each have a 1.5-second deadline and kill their direct child on cancellation; stdout caps are 256 KiB for status/worktrees and 64 KiB for common directories, with stderr discarded. Failed status lookups retain null dirty state; failed worktree discovery retains an empty worktree list. Verify `project_registry::enrichment_tests::` and `projects_list` filters in the daemon test binary.
 - Startup resolves `OCEAN_BIND` once to a parsed socket address before runtime/database/service construction: trim surrounding whitespace, default unset/empty values to `127.0.0.1:4780`, and reject malformed nonempty input. `main` consumes that returned address without re-reading or re-parsing the environment. Verify `cargo test --locked -p ocean-daemon --bin ocean-daemon startup::tests:: -- --test-threads=1`.
 - Daemon health is `GET /health`, not `/v1/health`.
+- `main` first calls `ocean_runtime::tools::delete_guard::run_if_guard()`: the
+  delete guard's programs are this executable under the names `rm`, `unlink`,
+  `mv`, `find` and `rsync`. Nothing may run before that call, and a process
+  started under one of those names or from a guard folder must never become a
+  daemon.
+  `startup::install_delete_guard` installs the guard before
+  `AgentRuntime::from_env`; `/health` reports `delete_guard` without paths.
+  Verify with `cargo test --locked -p ocean-daemon --test delete_guard`, on
+  macOS with both `/bin/bash` and Homebrew bash. Every test there that runs a
+  command uses a new temporary `HOME` and first checks that it is not the
+  account's home. Never name `/`, a parent of the home folder or the real home
+  in a command; test those through `rules::decide`.
 - `room_connection.rs` owns operator-only `GET/PUT /v1/rooms/connection`.
   First setup accepts one bounded, canonical service origin through the existing
   federation URL validator; strict object bodies reject duplicate/unknown fields.
@@ -544,6 +556,10 @@ target.
   `cargo test --locked -p ocean-daemon call_session_ -- --test-threads=1` and the
   same command with `--features livekit-tap` before the test filter. Run `call_runner_` and
   `router_contract_` separately. Check both livekit-tap and deepgram-stt builds.
+- Spoken turns (`leo-voice`, `call-voice`) that pick no model use `[roles] voice`,
+  then the global model. A request `model_id`, role, named agent or session pin
+  wins. The voice model is fail-soft: one that can't resolve runs the global model.
+  Verify with `cargo test --locked -p ocean-daemon voice_role`.
 - `call-voice` turns are always `HarnessProfile::Voice`, `yolo: false`, and
   `PromptControl::without_tools()`, regardless of global or persisted YOLO.
   Verify with `cargo test --locked -p ocean-daemon call_runner_`.
@@ -581,6 +597,14 @@ target.
   `stt` recognize both xAI (`xai-batch`/`xai`) and OpenAI Realtime
   (`openai-batch`/`openai`) while keeping Deepgram-only not ready. Verify with
   `cargo test --locked -p ocean-daemon --bin ocean-daemon voice` and `stt_readiness`.
+- `POST /v1/voice/tts` walks the `[voice.tts]` providers via
+  `voice_speech::speak`: `local` (any server answering the OpenAI-style
+  `POST /v1/audio/speech`) and/or `xai`; no table means xAI alone. It moves on
+  after a transport error, timeout, 5xx or a local reply that is not audio, and
+  stops at a 4xx. The caller's `voice` is an xAI name and never goes to the local
+  server. `x-ocean-tts-provider` and `/health` `tts` name the provider; `/health`
+  does not call the local server. The call lane still speaks through xAI only.
+  Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon voice_tts`.
 - `POST /v1/voice/realtime/client-secret` resolves only the dedicated Realtime
   voice credential (`OCEAN_OPENAI_REALTIME_API_KEY`,
   `OPENAI_REALTIME_API_KEY`, or auth-file `openai-realtime.api_key`). It must

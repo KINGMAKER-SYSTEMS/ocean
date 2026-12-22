@@ -45,8 +45,8 @@ mod account_pool;
 pub use account_pool::{account_is_rejected, cooling_accounts, CoolingAccount};
 mod config;
 pub use config::{
-    DaemonConfig, McpSection, OffshoreSection, SearchAdapter, SearchProviderConfig, VoiceSection,
-    VoiceSttConfig, WebSearchConfig,
+    DaemonConfig, DeleteGuardSection, McpSection, OffshoreSection, SearchAdapter,
+    SearchProviderConfig, VoiceSection, VoiceSttConfig, VoiceTtsConfig, WebSearchConfig,
 };
 /// Bounded, attributed read-only projection of one completed turn's tool
 /// activity, for the daemon's post-turn advisor observer (OMP/AD01).
@@ -493,10 +493,23 @@ impl RuntimeState {
             &selection.model,
             selection.max_output_tokens,
         );
-        let window = match override_window {
-            Some(window) => Some(window),
-            None => ocean_protocol::local_context::backend_context_window(&self.model).await,
+        let override_vision = ocean_providers::configured_local_vision(
+            env,
+            selection.provider.as_str(),
+            &selection.model,
+        );
+        let serving = if override_window.is_some() && override_vision.is_some() {
+            Default::default()
+        } else {
+            ocean_protocol::local_context::backend_serving(&self.model, override_window.is_some())
+                .await
         };
+        if let Some(vision) = override_vision {
+            self.model.supports_images = vision;
+        } else if serving.vision == Some(true) {
+            self.model.supports_images = true;
+        }
+        let window = override_window.or(serving.context_window);
         if let Some(window) = window.filter(|window| *window >= 2) {
             if window <= self.model.max_tokens {
                 self.model.max_tokens = window / 2;
@@ -10515,6 +10528,131 @@ mod tests {
             ).await.unwrap();
         });
         (format!("http://{address}/v1"), server)
+    }
+
+    /// A stub local server that reports whether its one model takes images, on
+    /// both Ollama's and llama.cpp's endpoint, and logs the request lines.
+    async fn vision_stub(vision: bool) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let requests = log.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = String::new();
+                let mut buffer = [0; 4096];
+                // The head, then the small JSON body Ollama's lookup posts.
+                while !(request.contains("\r\n\r\n")
+                    && (request.starts_with("GET") || request.ends_with('}')))
+                {
+                    let read = socket.read(&mut buffer).await.unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    request.push_str(&String::from_utf8_lossy(&buffer[..read]));
+                }
+                let capabilities = if vision {
+                    vec!["tools", "vision"]
+                } else {
+                    vec!["tools"]
+                };
+                let body = serde_json::json!({
+                    "capabilities": capabilities,
+                    "serving_context_length": 32_768,
+                    "default_generation_settings": {"n_ctx": 32_768},
+                    "modalities": {"vision": vision},
+                })
+                .to_string();
+                requests.lock().unwrap().push(request);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        (format!("http://{address}/v1"), log)
+    }
+
+    #[tokio::test]
+    async fn local_context_probe_gives_pictures_only_to_models_that_take_them() {
+        for vision in [true, false] {
+            let (base, log) = vision_stub(vision).await;
+            let peers = format!("desk={base}");
+            for (route, base_key) in [
+                ("ollama/m:tag", "OCEAN_OLLAMA_BASE_URL"),
+                ("llama-cpp/m:tag", "OCEAN_LLAMA_CPP_BASE_URL"),
+                ("mesh/m:tag@desk", "OCEAN_OLLAMA_BASE_URL"),
+            ] {
+                let refreshed = |extra: Vec<(&'static str, String)>| {
+                    let mut env = provider_env(&[
+                        ("OCEAN_MODEL", route),
+                        (base_key, &base),
+                        ("OCEAN_MESH_PEERS", &peers),
+                    ]);
+                    for (key, value) in extra {
+                        env.vars.insert(key.into(), value);
+                    }
+                    async move {
+                        let config = resolve_provider_config(&env).unwrap();
+                        let dir = tempfile::tempdir().unwrap();
+                        let rt = runtime_with_env(dir.path().into(), config, Some(env.clone()));
+                        let mut state = rt.snapshot();
+                        assert!(!state.model.supports_images);
+                        state.refresh_local_context(&env).await;
+                        state.model
+                    }
+                };
+                let windows = (
+                    "OCEAN_LOCAL_CONTEXT_WINDOWS",
+                    format!(r#"{{"{route}":65536}}"#),
+                );
+                let sees = |on: bool| ("OCEAN_LOCAL_VISION", format!(r#"{{"{route}":{on}}}"#));
+
+                let model = refreshed(vec![]).await;
+                assert_eq!(model.supports_images, vision, "{route}");
+                assert_eq!(model.context_window, 32_768, "{route}");
+                // The peer is asked for its own model name.
+                let request = log.lock().unwrap().pop().unwrap();
+                assert!(!request.contains("@desk"), "{request}");
+
+                // A configured window does not hide what the model can do.
+                let model = refreshed(vec![windows.clone()]).await;
+                assert_eq!(model.supports_images, vision, "{route}");
+                assert_eq!(model.context_window, 65_536, "{route}");
+
+                // The setting wins over the server, both ways.
+                let model = refreshed(vec![sees(!vision)]).await;
+                assert_eq!(model.supports_images, !vision, "{route}");
+                // With both set there is nothing left to ask.
+                log.lock().unwrap().clear();
+                let model = refreshed(vec![windows, sees(!vision)]).await;
+                assert_eq!(model.supports_images, !vision, "{route}");
+                assert!(log.lock().unwrap().is_empty(), "{route}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_compatible_server_takes_pictures_when_the_setting_says_so() {
+        for (setting, expected) in [
+            (r#"{"openai-compatible/m":true}"#, true),
+            (r#"{"openai-compatible/other":true}"#, false),
+        ] {
+            let env = provider_env(&[
+                ("OCEAN_PROVIDER", "openai-compatible"),
+                ("OCEAN_MODEL", "m"),
+                ("OCEAN_OPENAI_BASE_URL", "http://127.0.0.1:9/v1"),
+                ("OCEAN_LOCAL_VISION", setting),
+            ]);
+            let dir = tempfile::tempdir().unwrap();
+            let config = resolve_provider_config(&env).unwrap();
+            let rt = runtime_with_env(dir.path().into(), config, Some(env.clone()));
+            let mut state = rt.snapshot();
+            state.refresh_local_context(&env).await;
+            assert_eq!(state.model.supports_images, expected, "{setting}");
+        }
     }
 
     #[tokio::test]

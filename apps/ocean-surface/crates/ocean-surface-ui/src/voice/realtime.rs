@@ -39,8 +39,8 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
     AnalyserNode, AudioContext, HtmlAudioElement, MediaStream, MediaStreamConstraints,
-    MessageEvent, RtcDataChannel, RtcIceGatheringState, RtcPeerConnection, RtcSdpType,
-    RtcSessionDescriptionInit, RtcTrackEvent,
+    MessageEvent, RtcDataChannel, RtcIceGatheringState, RtcPeerConnection, RtcPeerConnectionState,
+    RtcSdpType, RtcSessionDescriptionInit, RtcTrackEvent,
 };
 
 use super::planner::{PlannerContext, VoicePlannerBrief};
@@ -133,7 +133,11 @@ thread_local! {
     /// chat (`openai-api` or `codex-plan`). Drives the existing voice status
     /// line only; cleared with the session.
     static LIVE_PROVIDER: RefCell<Option<ArcRwSignal<Option<String>>>> = const { RefCell::new(None) };
+    /// This chat already used its one automatic reconnect. Reset by a user start.
+    static RECONNECTED: Cell<bool> = const { Cell::new(false) };
 }
+
+const DISCONNECTED: &str = "Voice chat disconnected.";
 
 /// The voice-chat stage signal (created on first access).
 pub fn stage() -> ArcRwSignal<RealtimeStage> {
@@ -392,6 +396,7 @@ fn teardown_transport(
     channel.set_onmessage(None);
     channel.set_onclose(None);
     pc.set_ontrack(None);
+    pc.set_onconnectionstatechange(None);
     channel.close();
     pc.close();
     audio_el.set_src_object(None);
@@ -460,6 +465,7 @@ pub fn start() {
         return;
     };
     let session_id = daemon.session_id.get_untracked();
+    RECONNECTED.with(|used| used.set(false));
     start_with_config(
         daemon,
         RealtimeConfig::Conversation {
@@ -476,6 +482,7 @@ pub fn start_planner(context: PlannerContext, on_proposal: Callback<VoicePlanner
         super::report_status("voice planner unavailable — daemon handle not installed".into());
         return;
     };
+    RECONNECTED.with(|used| used.set(false));
     start_with_config(
         daemon,
         RealtimeConfig::Planner {
@@ -529,11 +536,36 @@ fn start_with_config(daemon: Daemon, config: RealtimeConfig) {
                         let humanized = user_facing_realtime_error(&msg);
                         last_error().set(Some(humanized));
                         super::report_status(format!("voice chat failed: {msg}"));
+                        // The user wasn't at the menu for an automatic reconnect.
+                        if RECONNECTED.with(Cell::get) {
+                            super::say_failure(DISCONNECTED);
+                        }
                     });
                 });
             }
         }
     });
+}
+
+/// A dropped chat reconnects by itself once. A planner chat doesn't: the plan
+/// being talked through lives only in the lost connection.
+fn may_reconnect(kind: RealtimeKind, already_reconnected: bool) -> bool {
+    kind == RealtimeKind::Conversation && !already_reconnected
+}
+
+/// The connection dropped without the user ending the chat. Reconnect once; after
+/// that, say so and leave "Retry voice chat" in the menu.
+fn end_dropped_chat(daemon: Daemon, config: RealtimeConfig) {
+    let already_reconnected = RECONNECTED.with(|used| used.replace(true));
+    stop();
+    if may_reconnect(config.kind(), already_reconnected) {
+        super::report_status("voice chat dropped — reconnecting…".into());
+        start_with_config(daemon, config);
+    } else {
+        last_error().set(Some(DISCONNECTED.into()));
+        super::report_status(DISCONNECTED.into());
+        super::say_failure(DISCONNECTED);
+    }
 }
 
 /// End the voice chat: release the mic, close the channel + peer connection,
@@ -662,23 +694,39 @@ async fn connect(
     channel.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
     closures.push(Box::new(onmessage));
 
-    // Defer teardown one event-loop turn: the session owns this Closure, so
-    // dropping it from inside itself is invalid wasm-bindgen lifecycle.
+    // Defer teardown one event-loop turn: the session owns these Closures, so
+    // dropping one from inside itself is invalid wasm-bindgen lifecycle.
+    let on_dropped = {
+        let (daemon, config) = (daemon.clone(), config.clone());
+        Rc::new(move || {
+            let (daemon, config) = (daemon.clone(), config.clone());
+            spawn_local(async move {
+                gloo_timers::future::TimeoutFuture::new(0).await;
+                if connect_attempt_is_current(attempt) {
+                    end_dropped_chat(daemon, config);
+                }
+            });
+        })
+    };
+    let on_channel_dropped = on_dropped.clone();
     let onclose = Closure::wrap(Box::new(move || {
-        if !connect_attempt_is_current(attempt) {
-            return;
+        if connect_attempt_is_current(attempt) && stage().get_untracked() == RealtimeStage::Live {
+            on_channel_dropped();
         }
-        spawn_local(async move {
-            gloo_timers::future::TimeoutFuture::new(0).await;
-            if connect_attempt_is_current(attempt) && stage().get_untracked() == RealtimeStage::Live
-            {
-                super::report_status("voice chat ended".into());
-                stop();
-            }
-        });
     }) as Box<dyn FnMut()>);
     channel.set_onclose(Some(onclose.as_ref().unchecked_ref()));
     closures.push(Box::new(onclose));
+
+    // A lost network may never close the channel. "Failed" is final for the peer
+    // connection, live or still connecting.
+    let pc_for_state = pc.clone();
+    let onstate = Closure::wrap(Box::new(move || {
+        if pc_for_state.connection_state() == RtcPeerConnectionState::Failed {
+            on_dropped();
+        }
+    }) as Box<dyn FnMut()>);
+    pc.set_onconnectionstatechange(Some(onstate.as_ref().unchecked_ref()));
+    closures.push(Box::new(onstate));
 
     // 5. SDP offer → OpenAI, answer back. Wait briefly for ICE gathering so
     //    the offer carries candidates (the calls endpoint is non-trickle).
@@ -1386,6 +1434,13 @@ fn urlencode(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dropped_conversation_reconnects_once_and_a_planner_never() {
+        assert!(may_reconnect(RealtimeKind::Conversation, false));
+        assert!(!may_reconnect(RealtimeKind::Conversation, true));
+        assert!(!may_reconnect(RealtimeKind::Planner, false));
+    }
 
     fn assert_arc_rw_signal<T>(_signal: ArcRwSignal<T>) {}
 

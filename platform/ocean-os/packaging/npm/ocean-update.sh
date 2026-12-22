@@ -291,9 +291,10 @@ BIND="${OCEAN_UPDATE_BIND:-127.0.0.1:4780}"
 PORT="${BASH_REMATCH[2]}"
 IDLE_MAX_WAIT="${OCEAN_UPDATE_IDLE_MAX_WAIT:-900}"
 HEALTH_TIMEOUT="${OCEAN_UPDATE_HEALTH_TIMEOUT:-60}"
+GUARD_TIMEOUT="${OCEAN_UPDATE_GUARD_TIMEOUT:-150}"
 UNLOAD_TIMEOUT="${OCEAN_UPDATE_UNLOAD_TIMEOUT:-60}"
 BOOTSTRAP_TIMEOUT="${OCEAN_UPDATE_BOOTSTRAP_TIMEOUT:-10}"
-for seconds in "$IDLE_MAX_WAIT" "$HEALTH_TIMEOUT" "$UNLOAD_TIMEOUT" "$BOOTSTRAP_TIMEOUT"; do
+for seconds in "$IDLE_MAX_WAIT" "$HEALTH_TIMEOUT" "$GUARD_TIMEOUT" "$UNLOAD_TIMEOUT" "$BOOTSTRAP_TIMEOUT"; do
   [[ "$seconds" =~ ^(0|[1-9][0-9]{0,2})$ ]] || could_not_restart "invalid timeout"
 done
 (( IDLE_MAX_WAIT <= 900 )) || IDLE_MAX_WAIT=900
@@ -334,6 +335,13 @@ if [[ "$PREVIOUS" == "$TARGET" ]]; then
   elif ! "$already_current"; then
     printf 'updated Ocean package to %s\n' "$NEW_VERSION"
   fi
+  exit 0
+fi
+
+# Each try stops the daemon twice, so scheduled runs wait for a newer version.
+GUARD_REJECTED="$state_dir/update-guard-rejected"
+if "$AUTO" && [[ -r "$GUARD_REJECTED" && "$(<"$GUARD_REJECTED")" == "$TARGET" ]]; then
+  echo "daemon stays on $OLD_VERSION; the delete guard of $NEW_VERSION did not work"
   exit 0
 fi
 
@@ -445,7 +453,12 @@ if [[ -n "$SERVICE_MANAGER" ]]; then
     exit 1
   }
   trap rollback_release INT TERM
-  restart_selected "$DEST_BIN" >/dev/null 2>&1 && wait_healthy "$TARGET" "$HEALTH_TIMEOUT" || rollback_release
+  restart_selected "$DEST_BIN" >/dev/null 2>&1 && wait_healthy "$TARGET" "$HEALTH_TIMEOUT" ||
+    rollback_release
+  if ! wait_guard "$GUARD_TIMEOUT"; then
+    printf '%s\n' "$TARGET" 2>/dev/null >"$GUARD_REJECTED" || true
+    rollback_release
+  fi
   trap - INT TERM
 else
   confirm_idle_listener
@@ -470,6 +483,10 @@ PY
   fi
   if ! wait_healthy "$TARGET" "$HEALTH_TIMEOUT"; then
     echo "daemon update failed; new revision did not pass health verification"
+    exit 1
+  fi
+  if ! wait_guard "$GUARD_TIMEOUT"; then
+    echo "daemon update failed; the new revision's delete guard does not work"
     exit 1
   fi
 fi

@@ -21,11 +21,11 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
 
 - `session_goal.rs` defines the frame of the session goal block that
   ocean-agent puts in user messages, and finds it for code that shortens or
-  measures old messages. `providers/native_prompt.rs` (Grok and Cursor) leaves
-  old goal blocks out of its summary of dropped messages, so a finished goal
-  never reads as an open task and the user's own first lines are listed. When
-  only a dropped message states the current goal, which takes a message sent
-  into a running turn, the summary keeps that block. Verify
+  measures old messages. `providers/native_prompt.rs` (Antigravity, Grok and
+  Cursor) uses it when only a removed message states the current goal, which
+  takes a message sent into a running turn: its note about the removed messages
+  then ends with that block. A block that does not fit beside the newest request
+  is left out, and no message is dropped to make room for it. Verify
   `cargo test --locked -p ocean-protocol --lib goal`.
 
 - `readiness.rs` classifies only observed real-turn failures and completed
@@ -55,21 +55,32 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   and optional `--model <id>` for non-`auto` models. Remove `GEMINI_API_KEY`,
   `GOOGLE_API_KEY`, and `OCEAN_GOOGLE_API_KEY` from the child environment.
   Pipe one newline-terminated `{"event":"user","message":{"role":"user","content":"<prompt>"}}`
-  and close stdin. `agy` replaces the tail of a user message with `<truncated N bytes>`
-  near 200,000 characters, which lost the newest turn on long chats, so the prompt
-  stays under `ANTIGRAVITY_PROMPT_LIMIT` (150,000 UTF-8 bytes): the system prompt,
-  the instruction and everything from the newest user message on are never cut; older
-  tool results over 8,000 bytes are shortened to their first 2,000 characters first,
-  then the oldest messages are dropped together with their tool results and a `note`
-  entry marks the removal. A call whose result follows the newest message stays. A
-  prompt that still does not fit is an error, never a cut prompt. Native CLI providers
-  have no user notice path, so trimming is logged (`tracing::warn`). Grok and Cursor
-  prompts go through `providers/native_prompt.rs` instead. Verify with `cargo test --locked -p ocean-protocol --lib antigravity_prompt`. Parse step events until the terminal result, then give the
+  and close stdin. Parse step events until the terminal result, then give the
   process up to five seconds to exit before process-group cleanup.
   Short standalone quota and sign-in notices yield `antigravity quota exhausted`
   (with `; resets in <interval>` when reported) and
   `antigravity CLI is not signed in`. A failed exit before a result also yields
   the sign-in error. The protocol fixture is derived from documented shapes.
+
+- `providers/native_prompt.rs` is the only prompt builder for Antigravity, Grok
+  and Cursor: `build(provider, context)` returns the whole conversation as one JSON
+  document. Limits count the UTF-8 bytes of that document. Antigravity: 150,000
+  (`agy` replaces the tail of a user message with `<truncated N bytes>` near 200,000
+  characters). Grok: 98,000 (measured: 98,310 bytes arrived whole, 100,442 were cut in
+  the middle). Cursor: 98,000, borrowed from Grok and not measured. Messages are
+  reduced to role, text, tool calls (id, name, arguments) and tool results (id, text,
+  `is_error`) before they are measured; thinking, signatures, usage, route metadata,
+  stop reasons and timestamps are left out, and an image becomes `[image not shown]`.
+  Over the limit, older tool results over 8,000 bytes are shortened to their first
+  2,000 characters, oldest first; then the oldest messages are dropped, each call
+  together with its results, and one user-role note says how many went. The system
+  text, the instruction and everything from the newest user message on are never cut,
+  and a call whose result follows that message stays. If those alone are over the
+  limit, Antigravity returns an error, and Grok and Cursor send them whole, where the
+  CLI itself may cut them. Native CLI providers have no user notice path, so a trimmed
+  prompt and one sent over the limit are logged (`tracing::warn`) with sizes and counts
+  only, never message text. Verify with
+  `cargo test --locked -p ocean-protocol --lib native_`.
 
 - Native stdout lines (including heartbeat/init metadata) emit `NativeProgress`
   with the latest usage snapshot even before a terminal error. Grok interim
@@ -97,7 +108,9 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   a route fell to the 16,384-token mesh default while the picker showed the
   listed context. An `/api/ps` that gets no answer at all (an offline peer)
   ends the probe, so the listing never adds a timeout to such a turn. An
-  explicit `OCEAN_LOCAL_CONTEXT_WINDOWS` entry still wins. Verify with
+  explicit `OCEAN_LOCAL_CONTEXT_WINDOWS` entry still wins. The same probe reads
+  whether the model takes images (`vision` in `/api/show`, `modalities.vision`
+  in `/props`); no answer means text only. Verify with
   `cargo test --locked -p ocean-protocol --lib local_context`.
 - `local_context` probes native routes and shares canonical Ollama names, context parsing and
   llama.cpp no-autoload request construction with daemon discovery.
@@ -238,7 +251,7 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
 - Anthropic assistant thinking history is replayable only with a non-empty
   provider signature. Drop unsigned cross-provider reasoning at wire encoding;
   never convert it into visible text or reject the shared persisted schema.
-- Anthropic replay must omit empty text blocks, including empty tool-result text; an empty tool result omits optional `content`. Rolling cache breakpoints skip thinking/redacted-thinking blocks and bind to the last cacheable block.
+- Anthropic replay must omit empty text blocks, including empty tool-result text; an empty tool result omits optional `content`. The one rolling cache breakpoint sits on the last cacheable block of the newest message, also when a session has only one message. A one-shot request (one message, no `session_id`) gets none, since nothing reads it back. It skips thinking/redacted-thinking blocks and walks back to an earlier message when the newest has nothing else. With the last tool and the last system block that makes at most three of the four markers Anthropic allows; do not add a second message marker, since the look-back from the newest one finds the previous request's entry. Verify with `cargo test --locked -p ocean-protocol --lib anthropic`.
 - Codex OAuth turns with a bound Ocean session must use that stable session id
   for both `prompt_cache_key` and the HTTP `session_id`; a fresh UUID is only
   valid for ad-hoc provider calls with no session.
