@@ -7336,6 +7336,20 @@ pub(crate) async fn agent_turn_admission(
                         scope: scope.as_str().to_string(),
                     });
                 }
+                AgentEvent::ProviderWaiting {
+                    phase,
+                    elapsed_s,
+                    ahead,
+                    ..
+                } => {
+                    bridge_bus.emit(AgentTurnEvent::ProviderWaiting {
+                        session_id: bridge_session_id,
+                        turn_id: bridge_turn_id,
+                        phase: phase.as_str().to_string(),
+                        elapsed_s,
+                        ahead,
+                    });
+                }
                 AgentEvent::ThinkingDelta { delta, .. } => {
                     if delta.is_empty() {
                         continue;
@@ -11316,6 +11330,7 @@ mod tests {
             | AgentEvent::ModelRerouted { .. }
             | AgentEvent::AccountSwitched { .. }
             | AgentEvent::ProviderRetrying { .. }
+            | AgentEvent::ProviderWaiting { .. }
             | AgentEvent::ThinkingDelta { .. }
             | AgentEvent::ToolExecutionStart { .. }
             | AgentEvent::ToolExecutionEnd { .. }
