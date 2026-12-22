@@ -37,6 +37,10 @@ candidate delivery, and bounded TTL scan-cache library.
   sandbox or root-confinement controls. M1 does not authorize untrusted roots.
   Live adoption requires a separate point-of-use descriptor/handle-relative
   confinement gate covering swaps, cached candidates, and supported OSes.
+- `IgnoreRules::Donor` is the default and keeps the ported ignore behavior.
+  `IgnoreRules::Git` returns what `ignore::WalkBuilder` returns with its
+  defaults, leaving out `.git` when `skip_git` is set. Parent folders follow
+  the root as it is spelled, so callers of the Git rules pass a resolved path.
 - Keep Rust 2021, Rust 1.88 compatibility, and warnings denied.
 - Keep the crate standalone and outside `default-members`; `ocean-search` may
   depend on this crate, but no live runtime, grep, glob, agent, daemon, or TUI
@@ -58,6 +62,8 @@ single-threaded measurement only.
 - For directory, file size, and `node_modules` filters, run
   `cargo test -p ocean-walker --test walk_filter`.
 - For filtered request limits, run `cargo test -p ocean-walker --test request_limit`.
+- For the Git ignore rules compared with `ignore::WalkBuilder`, run
+  `cargo test -p ocean-walker --test git_ignore_rules`.
 
 - For closure-based traversal decisions, run
   `cargo test -p ocean-walker --test for_each_entry`.
