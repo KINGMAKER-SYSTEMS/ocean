@@ -983,6 +983,10 @@ fn app_router(
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // The delete guard's programs are this executable under names like `rm`.
+    // Started that way it checks one command, and never becomes a daemon.
+    ocean_runtime::tools::delete_guard::run_if_guard();
+
     // `--version` prints the build revision and exits before any startup work
     // (no logging, config, stores or listener), so the updater can prove which
     // sha a freshly built artifact came from without booting it.
@@ -1148,6 +1152,9 @@ async fn main() -> anyhow::Result<()> {
     // this value so a disabled daemon can never expose one surface and hide the
     // other, and neither re-reads the environment.
     let longhouse_enabled = startup_config.longhouse_mode != LonghouseMode::Disabled;
+
+    // Before anything can run a shell command.
+    startup::install_delete_guard(&session_config_dir, short_revision());
 
     // Built-ins first, then connect any configured MCP servers (non-fatally)
     // and fold their tools into the capability registry before sharing it.
@@ -2322,6 +2329,10 @@ struct HealthEnvelope {
     stt: SttHealth,
     /// Who reads replies aloud (`POST /v1/voice/tts`), additive like `stt`.
     tts: TtsHealth,
+    /// Whether the bash tool's delete guard works, and what it refused.
+    /// Additive, and free of paths because this route needs no credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delete_guard: Option<ocean_runtime::tools::delete_guard::GuardStatus>,
 }
 
 /// The additive `tts` object of `GET /health`. `provider` is the first usable
@@ -2417,6 +2428,7 @@ async fn health(State(state): State<AppState>) -> Json<HealthEnvelope> {
             }
         },
         tts: tts_health(&state.voice_tts).await,
+        delete_guard: Some(ocean_runtime::tools::delete_guard::status()),
     })
 }
 

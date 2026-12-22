@@ -920,6 +920,14 @@ change the selection and bootstrap the installed LaunchAgent plist.
 `OCEAN_UPDATE_BOOTSTRAP_TIMEOUT` defaults to 10 seconds; each attempt requires
 a fresh absence observation, and a failed bootstrap that nevertheless loads
 the job stops retries. RunAtLoad starts the daemon without forced kickstart.
+After a new version passes its health check, the updater waits up to
+`OCEAN_UPDATE_GUARD_TIMEOUT` (default 150 seconds) for `delete_guard.state` in
+`/health` to leave `starting`. `broken` is a failed promotion with reason
+`delete-guard-not-working`, because bash would refuse every command. A version
+without that field passes. The check runs only after a new version starts, so a
+guard that breaks later never causes a restart. The npm package's updater does
+the same, and its scheduled runs do not try a revision again after its guard
+failed.
 A failed promotion rejects the candidate and restores the prior selection
 even if the restart fails. Recovery is verified only after successful
 supervision restart and both `/health` and `/ready` confirm the prior revision;
