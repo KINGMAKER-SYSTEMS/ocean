@@ -4192,6 +4192,43 @@ mod tests {
         assert_eq!(body["messages"][0]["content"][0]["type"], "image_url");
     }
 
+    /// Pictures reach a local model that takes them, both one the person
+    /// attached and one a tool returned; a text-only model gets a note.
+    #[test]
+    fn local_routes_send_pictures_only_to_models_that_take_them() {
+        let image = || Content::Image {
+            data: "AA==".into(),
+            mime_type: "image/png".into(),
+        };
+        for provider in ["ollama", "llama-cpp", "mesh", "openai-compatible"] {
+            for vision in [true, false] {
+                let mut model =
+                    Model::openai_compat(provider, "m", "http://localhost/v1", 32_768, 2_048);
+                model.supports_images = vision;
+                let context = Context {
+                    messages: vec![
+                        Message::User {
+                            content: vec![Content::text("look"), image()],
+                            timestamp: now_ms(),
+                        },
+                        Message::ToolResult(crate::ToolResultMessage {
+                            tool_call_id: "shot".into(),
+                            tool_name: "screenshot".into(),
+                            content: vec![image()],
+                            is_error: false,
+                            timestamp: 0,
+                        }),
+                    ],
+                    ..Default::default()
+                };
+                let body = test_body(&model, &context, &StreamOptions::default()).to_string();
+                let pictures = body.matches("data:image/png;base64,AA==").count();
+                assert_eq!(pictures, if vision { 2 } else { 0 }, "{provider} {vision}");
+                assert_eq!(body.contains("omitted"), !vision, "{provider} {vision}");
+            }
+        }
+    }
+
     // GLM takes a TOP-LEVEL reasoning_effort. The nested DeepSeek shape was
     // accepted with HTTP 200 but changed nothing (Z.AI ignores unknown fields),
     // so a regression back to it would fail open, silently.

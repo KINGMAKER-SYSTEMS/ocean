@@ -8,9 +8,29 @@ use std::{sync::OnceLock, time::Duration};
 const PROBE_TIMEOUT: Duration = Duration::from_millis(750);
 const MAX_METADATA_BYTES: usize = 1024 * 1024;
 
-/// Return the serving context for the selected route when the backend reports
-/// one. Training context metadata alone does not describe the loaded runner.
-pub async fn backend_context_window(model: &Model) -> Option<u32> {
+/// What a local backend says about the model it serves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BackendServing {
+    /// The serving context. Training context metadata alone does not describe
+    /// the loaded runner.
+    pub context_window: Option<u32>,
+    /// Whether the model takes images; `None` when the backend did not say.
+    pub vision: Option<bool>,
+}
+
+/// Ask the selected route's backend what it serves. With `window_known` the
+/// context is already configured, so only the request that also answers for
+/// images is sent.
+pub async fn backend_serving(model: &Model, window_known: bool) -> BackendServing {
+    let mut vision = None;
+    let context_window = probe(model, window_known, &mut vision).await;
+    BackendServing {
+        context_window,
+        vision,
+    }
+}
+
+async fn probe(model: &Model, window_known: bool, vision: &mut Option<bool>) -> Option<u32> {
     // A mesh peer is read like Ollama first, the server most peers run; a
     // server without Ollama's endpoints answers them with an error and is read
     // from its `/v1/models` listing instead.
@@ -46,6 +66,7 @@ pub async fn backend_context_window(model: &Model) -> Option<u32> {
         .as_ref()?;
     if model.provider == "llama-cpp" {
         let props = metadata(llama_cpp_props(client, root.join("props").ok()?, &model.id)).await?;
+        *vision = Some(llama_cpp_vision(&props));
         return llama_cpp_context(&props);
     }
 
@@ -56,9 +77,13 @@ pub async fn backend_context_window(model: &Model) -> Option<u32> {
     )
     .await
     {
+        *vision = ollama_vision(&info);
         if let Some(window) = configured_ollama_context(&info) {
             return Some(window);
         }
+    }
+    if window_known {
+        return None;
     }
     // A server that does not answer at all (an offline peer) is asked nothing
     // more, so the probe costs such a route no more time than before.
@@ -97,6 +122,19 @@ pub fn llama_cpp_props(client: &Client, url: Url, model: &str) -> RequestBuilder
 
 pub fn llama_cpp_context(props: &Value) -> Option<u32> {
     token_count(&props["default_generation_settings"]["n_ctx"])
+}
+
+/// Whether llama.cpp's `/props` says the model takes images. Builds that do
+/// not report `modalities` count as text only.
+pub fn llama_cpp_vision(props: &Value) -> bool {
+    props["modalities"]["vision"].as_bool() == Some(true)
+}
+
+/// Whether Ollama's `/api/show` lists `vision` among the model's capabilities;
+/// `None` when it lists no capabilities at all.
+pub fn ollama_vision(info: &Value) -> Option<bool> {
+    let capabilities = info["capabilities"].as_array()?;
+    Some(capabilities.iter().any(|name| name == "vision"))
 }
 
 pub fn served_ollama_quantization(info: &Value) -> Option<String> {
@@ -300,7 +338,7 @@ mod tests {
             }
             assert!(request.starts_with(&expected));
             assert!(!request.to_ascii_lowercase().contains("authorization:"));
-            let body = r#"{"default_generation_settings":{"n_ctx":32768},"total_slots":4}"#;
+            let body = r#"{"default_generation_settings":{"n_ctx":32768},"total_slots":4,"modalities":{"vision":true,"audio":false}}"#;
             socket
                 .get_mut()
                 .write_all(
@@ -320,7 +358,13 @@ mod tests {
             16_384,
             2_048,
         );
-        assert_eq!(backend_context_window(&model).await, Some(32_768));
+        assert_eq!(
+            backend_serving(&model, false).await,
+            BackendServing {
+                context_window: Some(32_768),
+                vision: Some(true),
+            }
+        );
         server.await.unwrap();
     }
 
@@ -393,8 +437,19 @@ mod tests {
         }
 
         async fn context_window_at(&self, path: &str, provider: &str, id: &str) -> Option<u32> {
+            self.serving(path, provider, id, false).await.context_window
+        }
+
+        async fn serving(
+            &self,
+            path: &str,
+            provider: &str,
+            id: &str,
+            window_known: bool,
+        ) -> BackendServing {
             let base = format!("http://{}{path}", self.address);
-            backend_context_window(&Model::openai_compat(provider, id, base, 16_384, 2_048)).await
+            let model = Model::openai_compat(provider, id, base, 16_384, 2_048);
+            backend_serving(&model, window_known).await
         }
 
         fn take_requests(&self) -> Vec<String> {
@@ -554,6 +609,56 @@ mod tests {
             Some(65_536)
         );
         assert_eq!(configured.take_requests(), ["POST /api/show"]);
+    }
+
+    #[tokio::test]
+    async fn the_show_answer_also_says_whether_the_model_takes_images() {
+        let show = |capabilities| json!({"capabilities": capabilities}).to_string();
+        for (body, vision) in [
+            (show(json!(["completion", "tools", "vision"])), Some(true)),
+            (show(json!(["completion", "tools"])), Some(false)),
+            (show(json!("vision")), None),
+            ("{}".to_owned(), None),
+        ] {
+            let ps = json!({"models": [{"name": "m", "context_length": 32_768}]}).to_string();
+            let server =
+                Fixture::serve(vec![("POST /api/show", body), ("GET /api/ps", ps)]).await;
+            for provider in ["ollama", "mesh"] {
+                let expected = BackendServing {
+                    context_window: Some(32_768),
+                    vision,
+                };
+                assert_eq!(server.serving("/v1", provider, "m", false).await, expected);
+                // Same requests as before the image question was added.
+                assert_eq!(server.take_requests(), ["POST /api/show", "GET /api/ps"]);
+                // With the window configured, one request is enough.
+                let known = server.serving("/v1", provider, "m", true).await;
+                assert_eq!(known.vision, vision);
+                assert_eq!(server.take_requests(), ["POST /api/show"]);
+            }
+        }
+        let silent = Fixture::serve(vec![("POST /api/show", HANG_UP.into())]).await;
+        assert_eq!(
+            silent.serving("/v1", "ollama", "m", false).await,
+            BackendServing::default()
+        );
+        let broken = Fixture::serve(vec![("GET /props?model=m&autoload=false", "<html>".into())]);
+        assert_eq!(
+            broken.await.serving("/v1", "llama-cpp", "m", false).await,
+            BackendServing::default()
+        );
+    }
+
+    #[test]
+    fn llama_cpp_vision_needs_a_true_flag() {
+        for (props, vision) in [
+            (json!({"modalities": {"vision": true, "audio": false}}), true),
+            (json!({"modalities": {"vision": false}}), false),
+            (json!({"modalities": {"vision": "true"}}), false),
+            (json!({"default_generation_settings": {"n_ctx": 8192}}), false),
+        ] {
+            assert_eq!(llama_cpp_vision(&props), vision, "{props}");
+        }
     }
 
     #[test]

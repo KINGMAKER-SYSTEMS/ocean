@@ -2470,6 +2470,8 @@ struct LocalTrim {
     /// Real prompt tokens per estimated token: the highest trusted sample this
     /// run, >= 1.
     density: f64,
+    /// What each picture counts as, in tokens (see [`sent_estimate`]).
+    image_tokens: usize,
 }
 
 impl LocalTrim {
@@ -2484,6 +2486,11 @@ impl LocalTrim {
         Self {
             enabled: matches!(model.provider.as_str(), "ollama" | "llama-cpp" | "mesh"),
             density: 1.0,
+            image_tokens: if model.supports_images {
+                SEEN_IMAGE_TOKENS
+            } else {
+                OMITTED_IMAGE_TOKENS
+            },
         }
     }
 
@@ -2526,7 +2533,10 @@ impl LocalTrim {
         // image base64 the server never saw would dilute the ratio.
         estimate_tokens_json(&system_prompt)
             + tools_estimate
-            + messages.iter().map(sent_estimate).sum::<usize>()
+            + messages
+                .iter()
+                .map(|message| sent_estimate(message, self.image_tokens))
+                .sum::<usize>()
     }
 
     /// Cuts the request's tool-result text, on a local route, when the trim
@@ -2552,7 +2562,7 @@ impl LocalTrim {
             .saturating_sub(reply as usize)
             .saturating_sub(estimate_tokens_json(&system_prompt))
             .saturating_sub(window as usize / 20);
-        fit_tool_results(messages, budget);
+        fit_tool_results(messages, budget, self.image_tokens);
     }
 
     /// Records the server's count for a request estimated at `estimated`.
@@ -2569,16 +2579,21 @@ impl LocalTrim {
     }
 }
 
-/// What an image costs in [`fit_tool_results`]'s count, in place of its base64
-/// length. No local route takes image input, so the encoder sends a one-line
-/// note of under 100 bytes in place of each image.
-const SENT_IMAGE_TOKENS: usize = 24;
+/// What an image costs a model without image input, in [`fit_tool_results`]'s
+/// count: the encoder sends a one-line note of under 100 bytes in its place.
+const OMITTED_IMAGE_TOKENS: usize = 24;
+
+/// What an image costs a local model that takes images. Those models charge by
+/// size, one token per 28x28 or 32x32 square: 1,000 to 1,300 for a 1280x800
+/// screenshot. This is a round figure above that; the server's own count then
+/// corrects it.
+const SEEN_IMAGE_TOKENS: usize = 1_500;
 
 /// The plain estimate of `message` as a local route sends it. Local routes do
-/// not replay assistant thinking, and an image counts as
-/// [`SENT_IMAGE_TOKENS`] rather than its base64 length, which would otherwise
-/// make one screenshot look larger than a whole window.
-fn sent_estimate(message: &Message) -> usize {
+/// not replay assistant thinking, and an image counts as `image_tokens`
+/// rather than its base64 length, which would otherwise make one screenshot
+/// look larger than a whole window.
+fn sent_estimate(message: &Message, image_tokens: usize) -> usize {
     let mut message = message.clone();
     let content = match &mut message {
         Message::User { content, .. } => content,
@@ -2590,7 +2605,7 @@ fn sent_estimate(message: &Message) -> usize {
         .filter(|part| matches!(part, Content::Image { .. }))
         .count();
     content.retain(|part| !matches!(part, Content::Image { .. } | Content::Thinking { .. }));
-    estimate_tokens_json(&message) + images * SENT_IMAGE_TOKENS
+    estimate_tokens_json(&message) + images * image_tokens
 }
 
 /// Cuts the text of tool results so `messages` fits `budget` estimated tokens,
@@ -2605,8 +2620,17 @@ fn sent_estimate(message: &Message) -> usize {
 /// instruction and every call/result pair stay. When even the most cut
 /// results would not fit, the request is left alone: the overage is not in the
 /// results, and cutting them would lose them for nothing.
-fn fit_tool_results(messages: &mut [Message], budget: usize) -> Option<usize> {
-    let size = |messages: &[Message]| messages.iter().map(sent_estimate).sum::<usize>();
+fn fit_tool_results(
+    messages: &mut [Message],
+    budget: usize,
+    image_tokens: usize,
+) -> Option<usize> {
+    let size = |messages: &[Message]| {
+        messages
+            .iter()
+            .map(|message| sent_estimate(message, image_tokens))
+            .sum::<usize>()
+    };
     let before = size(messages);
     if before <= budget {
         return None;
@@ -3220,10 +3244,15 @@ mod tests {
             tool_result("big", &format!("{}{footer}", "a".repeat(40_000))),
             tool_result("small", &"b".repeat(400)),
         ];
-        let size = |messages: &[Message]| messages.iter().map(sent_estimate).sum::<usize>();
+        let size = |messages: &[Message]| {
+            messages
+                .iter()
+                .map(|message| sent_estimate(message, OMITTED_IMAGE_TOKENS))
+                .sum::<usize>()
+        };
         assert!(size(&messages) > 5_000);
 
-        let cap = fit_tool_results(&mut messages, 5_000).expect("over budget, so cut");
+        let cap = fit_tool_results(&mut messages, 5_000, OMITTED_IMAGE_TOKENS).expect("over budget, so cut");
         assert!(size(&messages) <= 5_000, "{}", size(&messages));
         assert!((400..40_000).contains(&cap), "{cap}");
         let texts = texts(&messages);
@@ -3241,7 +3270,7 @@ mod tests {
     fn fitting_leaves_alone_what_fits_and_what_cutting_cannot_fit() {
         let mut fits = vec![user("hi"), call_with(&["one"]), tool_result("one", "ok")];
         let before = texts(&fits);
-        assert_eq!(fit_tool_results(&mut fits, 1_000), None);
+        assert_eq!(fit_tool_results(&mut fits, 1_000, OMITTED_IMAGE_TOKENS), None);
         assert_eq!(texts(&fits), before);
 
         // The overage is in the instruction, not the result: cutting the
@@ -3252,7 +3281,7 @@ mod tests {
             tool_result("one", &"é".repeat(5_000)),
         ];
         let before = texts(&hopeless);
-        assert_eq!(fit_tool_results(&mut hopeless, 1_000), None);
+        assert_eq!(fit_tool_results(&mut hopeless, 1_000, OMITTED_IMAGE_TOKENS), None);
         assert_eq!(texts(&hopeless), before);
     }
 
@@ -3357,9 +3386,24 @@ mod tests {
             tool_result("read", &"r".repeat(8_000)),
         ];
         let before = texts(&messages);
-        assert_eq!(fit_tool_results(&mut messages, 6_000), None);
+        assert_eq!(
+            fit_tool_results(&mut messages, 6_000, OMITTED_IMAGE_TOKENS),
+            None
+        );
         assert_eq!(texts(&messages), before);
         assert!(messages.iter().map(estimate_tokens_json).sum::<usize>() > 6_000);
+
+        // A model that takes the picture has less room left for the read.
+        let mut model = Model::openai_compat("ollama", "qwen:9b", "", 32_768, 2_048);
+        assert_eq!(
+            LocalTrim::for_model(&model).image_tokens,
+            OMITTED_IMAGE_TOKENS
+        );
+        model.supports_images = true;
+        let seen = LocalTrim::for_model(&model).image_tokens;
+        assert_eq!(seen, SEEN_IMAGE_TOKENS);
+        assert_eq!(fit_tool_results(&mut messages.clone(), 3_000, 24), None);
+        assert!(fit_tool_results(&mut messages, 3_000, seen).is_some());
     }
 
     #[test]
