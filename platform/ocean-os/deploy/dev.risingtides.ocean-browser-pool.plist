@@ -35,6 +35,11 @@
          shlex-split by pool_service.py. -->
     <string>--egress-fix-command</string>
     <string>colima ssh --profile ocean-browsers -- sudo /usr/local/sbin/ocean-pool-egress apply</string>
+    <!-- Run when Docker does not answer: nothing else starts the VM after a
+         reboot. The installer renders its own start command, because a plain
+         `colima start` would mount the operator's home. -->
+    <string>--runtime-start-command</string>
+    <string>__VM_START_COMMAND__</string>
   </array>
   <key>WorkingDirectory</key>
   <string>__OCEAN_HOME__/.local/share/ocean/browser-pool</string>

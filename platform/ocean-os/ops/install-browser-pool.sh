@@ -406,10 +406,12 @@ if colima status --profile "$PROFILE" >/dev/null 2>&1; then
     *) fail "Cannot read the $PROFILE VM shape from colima list." ;;
   esac
 fi
+# The pool service runs this same command when it finds the VM down (after a
+# reboot). Every flag matters: without --mount none Colima mounts the home.
+VM_START=(colima start --profile "$PROFILE" --runtime docker --cpu "$VM_CPUS" --memory "$VM_MEMORY_GIB"
+  --disk "$VM_DISK_GIB" --root-disk "$VM_ROOT_DISK_GIB" --mount none --activate=false)
 if ! colima status --profile "$PROFILE" >/dev/null 2>&1; then
-  colima start --profile "$PROFILE" --runtime docker --cpu "$VM_CPUS" --memory "$VM_MEMORY_GIB" \
-    --disk "$VM_DISK_GIB" --root-disk "$VM_ROOT_DISK_GIB" --mount none --activate=false || \
-    fail "Cannot start the $PROFILE VM."
+  "${VM_START[@]}" || fail "Cannot start the $PROFILE VM."
 fi
 mount_status=0
 vm_mounts_host || mount_status=$?
@@ -519,6 +521,7 @@ sed -e "s|__OCEAN_HOME__|$RENDER_HOME|g" \
   -e "s|__POOL_ADVERTISE_HOST__|$ADVERTISE|g" \
   -e "s|__POOL_TOKEN__|$RENDER_TOKEN|g" \
   -e "s|__COLIMA_HOME__|$RENDER_COLIMA_HOME|g" \
+  -e "s|__VM_START_COMMAND__|${VM_START[*]}|g" \
   "$REPO/deploy/$LABEL.plist" > "$PLIST_TMP"
 plutil -lint "$PLIST_TMP" >/dev/null || fail "Rendered LaunchAgent is not a valid plist."
 if grep -Eq '__[[:alnum:]_]+__' "$PLIST_TMP"; then

@@ -357,7 +357,11 @@ class BrowserPoolInstaller(unittest.TestCase):
             "--image", "ocean-browser:latest", "--seed-root", str(self.pool / "seeds"),
             "--gateway-host", TAILNET, "--gateway-port", "8768", "--min-free-gb", "5",
             "--egress-fix-command",
-            "colima ssh --profile ocean-browsers -- sudo /usr/local/sbin/ocean-pool-egress apply"])
+            "colima ssh --profile ocean-browsers -- sudo /usr/local/sbin/ocean-pool-egress apply",
+            "--runtime-start-command", shlex.join(["colima", *VM_START])])
+        # After a reboot the service must start the VM exactly as the installer did (no host mounts).
+        self.assertEqual(self.calls("colima", "start"), [VM_START])
+        self.assertIn("--mount none", plist["ProgramArguments"][-1])
         # pool_service.py shlex-splits --docker; it must stay one argv string.
         docker = plist["ProgramArguments"][plist["ProgramArguments"].index("--docker") + 1]
         self.assertEqual(shlex.split(docker), ["docker", "--context", "colima-ocean-browsers"])

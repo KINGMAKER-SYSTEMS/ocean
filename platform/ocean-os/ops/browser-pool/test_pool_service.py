@@ -52,6 +52,9 @@ class FakeRuntime:
         self.fix_works = False
         self.fix_returns = False
         self.vnc_passwords = {}
+        self.down = False  # Docker does not answer until start_engine succeeds
+        self.starts = 0
+        self.start_works = True
 
     def create(self, session_id, headful, seed_profile=None, vnc_passwords=None):
         if self.fail_create:
@@ -85,6 +88,11 @@ class FakeRuntime:
             raise self.probe_error
         return [t for t in targets if t in self.leaks], self.egress_error
 
+    def start_engine(self):
+        self.starts += 1
+        self.down = self.down and not self.start_works
+        return self.start_works
+
     def ensure_egress_rules(self):
         self.egress_fixes += 1
         if self.fix_works:
@@ -100,6 +108,8 @@ class FakeRuntime:
         self.volumes.discard(pool.volume_for(session_id))
 
     def list_containers(self):
+        if self.down:
+            raise pool.RuntimeUnavailable("docker ps exited 1")
         return self._live_containers()
 
     def _live_containers(self):
@@ -634,6 +644,32 @@ class IsolationCheckTests(PoolServiceTests):
         self.assertEqual(self.runtime.probes, [])
         self.assertIsNone(self.pool.health()["isolation"])
 
+    def test_a_runtime_down_for_three_sweeps_is_started_and_isolation_proven_again(self):
+        self.pool.configure_isolation(self.TARGETS)
+        self.assertTrue(self.pool.check_isolation()["ok"])
+        with patch.object(pool, "_log"):
+            self.runtime.down = True
+            self.assertEqual([self.pool.recover_runtime() for _ in range(2)], [False, False])
+            self.runtime.down = False
+            self.assertFalse(self.pool.recover_runtime())  # it answered: a short outage is not counted on
+            self.runtime.down = True
+            self.assertEqual([self.pool.recover_runtime() for _ in range(3)], [False, False, True])
+        self.assertEqual(self.runtime.starts, 1)
+        with self.assertRaises(pool.PoolError) as caught:
+            self.pool.acquire("s1")
+        self.assertEqual((caught.exception.status, caught.exception.code), (503, "isolation_failed"))
+        self.assertTrue(self.pool.check_isolation_if_due()["ok"])
+        self.pool.acquire("s1")
+
+    def test_a_runtime_that_cannot_start_is_tried_again_and_never_while_draining(self):
+        self.runtime.down, self.runtime.start_works = True, False
+        with patch.object(pool, "_log"):
+            self.assertEqual([self.pool.recover_runtime() for _ in range(6)], [False] * 6)
+            self.assertEqual(self.runtime.starts, 2)
+            self.pool._draining = True
+            [self.pool.recover_runtime() for _ in range(3)]
+        self.assertEqual(self.runtime.starts, 2)
+
     def test_leases_wait_for_the_first_passing_probe(self):
         self.pool.configure_isolation(self.TARGETS)
         self.assertPoolError(503, "isolation_failed", lambda: self.pool.acquire("alpha"))
@@ -1089,6 +1125,21 @@ class DockerRuntimeContractTests(unittest.TestCase):
             self.assertIs(runtime.ensure_egress_rules(), expected)
         self.assertEqual(list(self.calls[-1]), ["colima", "ssh", "--", "sudo", "fix"])
         self.assertEqual(self.kwargs[-1][1]["timeout"], pool.EGRESS_FIX_TIMEOUT_SECONDS)
+
+    def test_start_engine_runs_the_configured_command_only_in_an_existing_colima_home(self):
+        self.assertFalse(pool.DockerRuntime().start_engine())
+        self.assertEqual(self.calls, [])
+        runtime = pool.DockerRuntime(start_command=["colima", "start", "--mount", "none"])
+        with patch.dict(os.environ, {"COLIMA_HOME": "/nonexistent/colima"}), patch.object(pool, "_log"):
+            self.assertFalse(runtime.start_engine())  # colima would fall back to ~/.colima
+        self.assertEqual(self.calls, [])
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"COLIMA_HOME": home}):
+            for reply, expected in ((("", "", 0), True), (("", "", 1), False), (FileNotFoundError("colima"), False),
+                                    (subprocess.TimeoutExpired("colima", 600), False)):
+                self.answers[("start", "--mount")] = reply
+                self.assertIs(runtime.start_engine(), expected)
+        self.assertEqual(list(self.calls[-1]), ["colima", "start", "--mount", "none"])
+        self.assertTrue(self.kwargs[-1][1]["start_new_session"])  # the VM outlives the service
 
     def test_failed_network_create_leaks_nothing(self):
         runtime = pool.DockerRuntime()
@@ -1667,7 +1718,7 @@ class EntryPointTests(PoolServiceTests):
         self.assertEqual(bound, [[True]], "the socket must be bound before Docker is touched")
         self.assertEqual(self.runtime.removed, ["orphan"])
         runtime_cls.assert_called_once_with(["docker", "--context", "colima"], image="img:1", job="job-7",
-                                            egress_fix_command=[])
+                                            egress_fix_command=[], start_command=[])
         self.assertEqual((server.service.max_sessions, server.advertise_host), (3, "127.0.0.1"))
         self.assertEqual(server.server_address[0], "127.0.0.1")
         gateway = self.captured_gateway
@@ -1765,6 +1816,18 @@ class EntryPointTests(PoolServiceTests):
         with patch.object(self.runtime, "list_containers", side_effect=pool.RuntimeUnavailable()):
             status, server, _ = self.run_main(["--port", "0"])
         self.assertEqual((status, server), (1, None))
+
+    def test_main_starts_a_stopped_runtime_and_serves(self):
+        self.runtime.down = True
+        status, server, runtime_cls = self.run_main(["--port", "0", "--runtime-start-command", "colima start --mount none"])
+        self.assertEqual((status, self.runtime.starts), (0, 1))
+        self.assertIsNotNone(server)
+        self.assertEqual(runtime_cls.call_args.kwargs["start_command"], ["colima", "start", "--mount", "none"])
+
+    def test_main_exits_1_when_the_runtime_cannot_be_started(self):
+        self.runtime.down, self.runtime.start_works = True, False
+        self.assertEqual(self.run_main(["--port", "0"])[:2], (1, None))
+        self.assertEqual(self.runtime.starts, 1)
 
     def test_main_requires_a_valid_token(self):
         for env in ({"OCEAN_BROWSER_POOL_TOKEN": ""}, {"OCEAN_BROWSER_POOL_TOKEN": "short"}):

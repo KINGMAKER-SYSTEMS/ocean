@@ -465,6 +465,13 @@ environment, not on its command line. Put the same token in the daemon's auth
 file as `{"browser-pool": {"key": "<token>"}}`, or in its environment as
 `OCEAN_BROWSER_POOL_TOKEN`.
 
+**After a reboot.** The LaunchAgent starts the pool service at login. If Docker
+does not answer, the service starts the `ocean-browsers` VM with the installer's
+own command (`--runtime-start-command`), re-proves isolation, then leases. It
+does the same when the VM stops answering for three sweeps (about 3 minutes).
+Do not start the VM by hand with a plain `colima start`: without `--mount none`
+Colima mounts the home folder.
+
 **What the installer sets.** It copies `pool_service.py`, `gateway.py` and `desktop_actions.py` to
 `~/.local/share/ocean/browser-pool/` (seed profiles go in `seeds/` there), builds
 the image from the checkout, and loads the LaunchAgent
