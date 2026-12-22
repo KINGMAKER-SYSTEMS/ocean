@@ -1255,13 +1255,10 @@ impl Provider for CodexProvider {
             let structured_pairs: Vec<(String, Value)> = finalized_tool_calls
                 .iter()
                 .map(|tc| {
-                    let args = if tc.args.is_empty() {
-                        Value::Object(Default::default())
-                    } else {
-                        serde_json::from_str(&tc.args)
-                            .unwrap_or_else(|_| Value::Object(Default::default()))
-                    };
-                    (tc.name.clone(), args)
+                    (
+                        tc.name.clone(),
+                        crate::tool_args::finalize_tool_arguments(&tc.args),
+                    )
                 })
                 .collect();
             if let Some(merge) = super::openai::merge_dsml_salvage(
@@ -1287,22 +1284,17 @@ impl Provider for CodexProvider {
                 }
             }
             for tc in finalized_tool_calls {
-                let args: Value = if tc.args.is_empty() {
-                    Value::Object(Default::default())
-                } else {
-                    serde_json::from_str(&tc.args).unwrap_or_else(|e| {
-                        // Fail-open to {} so the turn survives, but LOUDLY: a
-                        // silently emptied call looks like a model bug ("why did
-                        // it call edit with no args?") when it's a parse fault.
-                        tracing::warn!(
-                            tool = %tc.name,
-                            error = %e,
-                            raw = %tc.args,
-                            "codex tool call arguments failed to parse; substituting empty object"
-                        );
-                        Value::Object(Default::default())
-                    })
-                };
+                // Malformed arguments fail closed: the runtime refuses the call
+                // and tells the model. The log names only the tool and the size;
+                // the raw text can hold file contents or secrets.
+                let args: Value = crate::tool_args::finalize_tool_arguments(&tc.args);
+                if crate::tool_args::invalid_tool_arguments_message(&args).is_some() {
+                    tracing::warn!(
+                        tool = %tc.name,
+                        received_chars = tc.args.chars().count(),
+                        "codex tool call arguments failed to parse; the call will be refused"
+                    );
+                }
                 yield Ok(AssistantMessageEvent::ToolCallEnd {
                     content_index: tc.block_index,
                     id: tc.call_id.clone(),
@@ -1531,6 +1523,68 @@ mod tests {
         socket.write_all(response.as_bytes()).await.unwrap();
     }
 
+    /// The whole stream path: a tool call whose arguments are cut short reaches
+    /// the final message as the invalid-arguments marker (never `{}`), and none
+    /// of the argument text is carried in it.
+    #[tokio::test]
+    async fn malformed_tool_arguments_fail_closed_through_the_stream() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_one_sse(
+            listener,
+            "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"read\"}}\n\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{\\\"path\\\": \\\"/home/SECRET\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}\n\n",
+        ));
+        let model = Model::openai_responses(
+            "gpt-6.1-sol",
+            format!("http://{address}/v1"),
+            1_050_000,
+            128_000,
+        );
+        let context = Context {
+            messages: vec![Message::user_text("fixture")],
+            ..Default::default()
+        };
+        let options = StreamOptions {
+            api_key: Some("synthetic-api-key".into()),
+            ..Default::default()
+        };
+        let probe = async {
+            let mut stream = crate::stream_simple(&model, &context, &options)
+                .await
+                .unwrap();
+            let mut done = None;
+            while let Some(event) = stream.next().await {
+                if let AssistantMessageEvent::Done { message, .. } = event.unwrap() {
+                    done = Some(message);
+                }
+            }
+            server.await.unwrap();
+            let message = done.expect("the round completes");
+            let args = message
+                .content
+                .iter()
+                .find_map(|c| match c {
+                    Content::ToolCall {
+                        name, arguments, ..
+                    } if name == "read" => Some(arguments.clone()),
+                    _ => None,
+                })
+                .expect("the tool call is kept, not dropped");
+            assert_ne!(
+                args,
+                serde_json::json!({}),
+                "never coerced to an empty object"
+            );
+            let refusal = crate::tool_args::invalid_tool_arguments_message(&args)
+                .expect("marked invalid so the runtime refuses it");
+            assert!(refusal.contains("truncated"), "{refusal}");
+            assert!(!args.to_string().contains("SECRET"));
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), probe)
+            .await
+            .unwrap();
+    }
+
     /// The whole stream path, not just the helper: a round that ends on the
     /// output cap finishes as `Length` with its partial text and its usage.
     #[tokio::test]
@@ -1692,6 +1746,37 @@ mod tests {
     // not carry), so the documented behavior is an intentional drop: the thinking
     // text must NOT leak into any emitted item, while the text message and
     // function_call items survive in order.
+    /// After a switch to this provider, a refused call replays as a JSON string
+    /// that is still an object, and still marked as refused.
+    #[test]
+    fn marker_replays_as_a_json_string_function_call() {
+        let marker = crate::tool_args::finalize_tool_arguments("{\"path\": \"a");
+        let messages = vec![Message::Assistant(AssistantMessage {
+            content: vec![Content::ToolCall {
+                id: "call_1".into(),
+                name: "read".into(),
+                arguments: marker.clone(),
+                thought_signature: None,
+            }],
+            api: "openai-completions".into(),
+            provider: "ollama".into(),
+            model: "fixture".into(),
+            usage: Usage::default(),
+            stop_reason: StopReason::ToolUse,
+            error_message: None,
+            timestamp: now_ms(),
+        })];
+        let out = convert_input(&messages, None);
+        let call = out
+            .iter()
+            .find(|item| item["type"] == "function_call")
+            .expect("the call is replayed");
+        let arguments = call["arguments"].as_str().expect("a JSON string");
+        let parsed: serde_json::Map<String, Value> = serde_json::from_str(arguments).unwrap();
+        assert_eq!(Value::Object(parsed), marker);
+        assert_eq!(crate::tool_args::finalize_tool_arguments(arguments), marker);
+    }
+
     #[test]
     fn assistant_thinking_is_explicitly_dropped() {
         let messages = vec![Message::Assistant(AssistantMessage {
@@ -2214,11 +2299,12 @@ mod tests {
     }
 
     // OCEAN-198: a tool call whose args are empty (never streamed and no done
-    // payload args) finalizes with an empty arg string; the loop's downstream
-    // `if args.is_empty() { {} }` then yields an empty object — no panic. And a
-    // malformed buffer degrades to `{}` via the loop's unwrap_or.
+    // payload args) finalizes to `{}` — no panic. A malformed buffer fails
+    // closed to the invalid-arguments marker, never `{}` (see also
+    // `malformed_tool_arguments_fail_closed_through_the_stream`).
     #[test]
-    fn tool_call_empty_and_malformed_args_default_to_empty_object() {
+    fn tool_call_empty_args_default_to_empty_object_and_malformed_args_fail_closed() {
+        use crate::tool_args::{finalize_tool_arguments, invalid_tool_arguments_message};
         // Empty args path: an `added` with no args, no delta, a done with empty args.
         let mut tc = ToolCalls::default();
         let mut next: usize = 0;
@@ -2230,21 +2316,12 @@ mod tests {
             finals[0].args.is_empty(),
             "no streamed args → empty arg buffer"
         );
-        let args: Value = if finals[0].args.is_empty() {
-            Value::Object(Default::default())
-        } else {
-            serde_json::from_str(&finals[0].args).unwrap_or(Value::Object(Default::default()))
-        };
+        let args = finalize_tool_arguments(&finals[0].args);
         assert_eq!(args, json!({}), "empty args finalize to an empty object");
 
-        // Malformed buffer → {} via unwrap_or, no panic.
-        let bad = "{\"path\": \"/tmp".to_string();
-        let args2: Value = serde_json::from_str(&bad).unwrap_or(Value::Object(Default::default()));
-        assert_eq!(
-            args2,
-            json!({}),
-            "malformed args fall back to an empty object"
-        );
+        let bad = finalize_tool_arguments("{\"path\": \"/tmp");
+        assert_ne!(bad, json!({}), "malformed args are never coerced to {{}}");
+        assert!(invalid_tool_arguments_message(&bad).is_some());
     }
 
     // OCEAN-198: the completed-event usage decode must tolerate a usage object

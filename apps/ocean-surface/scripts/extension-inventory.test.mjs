@@ -24,6 +24,8 @@ const expected = [
   "rooms-workspace.css",
   "rooms-interaction.css",
   "rooms-markdown.css",
+  "rooms-cards.css",
+  "rooms-attention.css",
   "council.css",
   "call.css",
   "canvas.css",

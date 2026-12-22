@@ -1715,4 +1715,71 @@ mod tests {
             "/tmp/ocean/needle.txt"
         );
     }
+
+    fn options_with_limits(max_result_text_bytes: usize, path_window: usize) -> SearchOptions {
+        SearchOptions {
+            limits: SearchLimits {
+                max_result_text_bytes,
+                path_window,
+                ..SearchLimits::default()
+            },
+            ..SearchOptions::default()
+        }
+    }
+
+    #[test]
+    fn path_stage_budget_per_candidate_default_limits_divide_text_bytes_by_window() {
+        let options = SearchOptions::default();
+        assert_eq!(options.limits.path_window, 64);
+        assert_eq!(
+            options.path_stage_budget_per_candidate(),
+            SearchLimits::default().max_result_text_bytes / 64
+        );
+        assert_eq!(options.path_stage_budget_per_candidate(), 128 * 1024);
+    }
+
+    #[test]
+    fn path_stage_budget_per_candidate_is_zero_for_zero_window_without_panicking() {
+        assert_eq!(
+            options_with_limits(1024, 0).path_stage_budget_per_candidate(),
+            0
+        );
+        assert_eq!(
+            options_with_limits(0, 0).path_stage_budget_per_candidate(),
+            0
+        );
+    }
+
+    #[test]
+    fn path_stage_budget_per_candidate_is_zero_when_text_bytes_are_below_window() {
+        assert_eq!(
+            options_with_limits(63, 64).path_stage_budget_per_candidate(),
+            0
+        );
+        assert_eq!(
+            options_with_limits(0, 64).path_stage_budget_per_candidate(),
+            0
+        );
+    }
+
+    #[test]
+    fn path_stage_budget_per_candidate_returns_quotient_for_exact_multiples() {
+        assert_eq!(
+            options_with_limits(64, 64).path_stage_budget_per_candidate(),
+            1
+        );
+        assert_eq!(
+            options_with_limits(640, 64).path_stage_budget_per_candidate(),
+            10
+        );
+        assert_eq!(
+            options_with_limits(1000, 1).path_stage_budget_per_candidate(),
+            1000
+        );
+        // Non-exact division truncates toward zero.
+        assert_eq!(
+            options_with_limits(100, 64).path_stage_budget_per_candidate(),
+            1
+        );
+    }
 }

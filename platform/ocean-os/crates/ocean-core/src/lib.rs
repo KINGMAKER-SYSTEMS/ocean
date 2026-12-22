@@ -655,6 +655,35 @@ pub struct DurableSessionTurn {
     pub agent_strict: bool,
 }
 
+/// Whether a [`SessionGoal`] still steers the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionGoalStatus {
+    Active,
+    Done,
+}
+
+/// The user's goal for one session, in their own words. Stored on the session
+/// record and reported by the session-config API; the runtime presents an
+/// active goal to the model on every turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionGoal {
+    pub text: String,
+    pub status: SessionGoalStatus,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+}
+
+/// The `goal` value of a session-config `PATCH`: `{"action":"set","text":…}`,
+/// `{"action":"complete"}` or `{"action":"clear"}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
+pub enum SessionGoalUpdate {
+    Set { text: String },
+    Complete,
+    Clear,
+}
+
 /// [`DurableSessionTurn::origin`] of a Room agent work card.
 pub const TURN_ORIGIN_ROOM: &str = "room";
 /// [`DurableSessionTurn::origin`] of a daemon-submitted restart continuation.
@@ -2149,6 +2178,65 @@ mod tests {
     #[test]
     fn default_prompt_stop_reason_is_unknown() {
         assert_eq!(default_prompt_stop_reason(), "unknown");
+    }
+
+    #[test]
+    fn factory_owner_repo_parses_components_after_factory_worktrees() {
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(
+            factory_owner_repo("/x/factory/worktrees/acme/app/sub"),
+            some("acme/app")
+        );
+        assert_eq!(
+            factory_owner_repo("/x/factory/worktrees/acme/app"),
+            some("acme/app")
+        );
+        // Relative path.
+        assert_eq!(factory_owner_repo("factory/worktrees/o/r"), some("o/r"));
+        // Trailing slash is ignored.
+        assert_eq!(
+            factory_owner_repo("/x/factory/worktrees/acme/app/"),
+            some("acme/app")
+        );
+        assert_eq!(factory_owner_repo("/x/factory/worktrees/acme/"), None);
+        // Too few components after `factory/worktrees`.
+        assert_eq!(factory_owner_repo("/x/factory/worktrees/acme"), None);
+        assert_eq!(factory_owner_repo("/x/factory/worktrees"), None);
+        // `factory` without `worktrees`, and no `factory` at all.
+        assert_eq!(factory_owner_repo("/x/factory/other/acme/app"), None);
+        assert_eq!(factory_owner_repo("/x/worktrees/acme/app"), None);
+        assert_eq!(factory_owner_repo("/x/y/acme/app"), None);
+        // Nested match: the first `factory/worktrees` wins.
+        assert_eq!(
+            factory_owner_repo("/x/factory/worktrees/factory/worktrees/a/b"),
+            some("factory/worktrees")
+        );
+        // A `factory` without `worktrees` earlier in the path does not block a later match.
+        assert_eq!(
+            factory_owner_repo("/factory/other/factory/worktrees/acme/app"),
+            some("acme/app")
+        );
+    }
+
+    #[test]
+    fn path_under_factory_worktrees_detects_adjacent_components() {
+        assert!(path_under_factory_worktrees(
+            "/x/factory/worktrees/acme/app/sub"
+        ));
+        assert!(path_under_factory_worktrees("/x/factory/worktrees/acme"));
+        assert!(path_under_factory_worktrees("/x/factory/worktrees"));
+        assert!(path_under_factory_worktrees("factory/worktrees/o/r"));
+        assert!(path_under_factory_worktrees(
+            "/x/factory/worktrees/acme/app/"
+        ));
+        assert!(path_under_factory_worktrees(
+            "/factory/other/factory/worktrees/a/b"
+        ));
+        assert!(!path_under_factory_worktrees("/x/factory/other/acme/app"));
+        assert!(!path_under_factory_worktrees("/x/factory"));
+        assert!(!path_under_factory_worktrees("/x/worktrees/acme/app"));
+        assert!(!path_under_factory_worktrees("/x/y/acme/app"));
+        assert!(!path_under_factory_worktrees(""));
     }
 
     #[test]

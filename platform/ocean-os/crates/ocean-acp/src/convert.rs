@@ -102,6 +102,9 @@ pub fn event_to_update(event: &AgentTurnEvent) -> Option<SessionUpdate> {
             "⚠ {reason} — reconnecting ({attempt}/{max_attempts})\n"
         )))),
 
+        // Transient wait status; an editor chat has no place for a ticking line.
+        AgentTurnEvent::ProviderWaiting { .. } => None,
+
         AgentTurnEvent::ThinkingDelta { delta, .. } => {
             Some(SessionUpdate::AgentThoughtChunk(text_chunk(delta.clone())))
         }
@@ -508,6 +511,89 @@ mod tests {
                 format!("\n**[component: table]**\n```json\n{expected}\n```\n")
             );
         }
+    }
+
+    #[test]
+    fn render_table_returns_none_without_column_or_row_arrays() {
+        assert_eq!(render_table(&json!({"rows": []})), None);
+        assert_eq!(render_table(&json!({"columns": "name", "rows": []})), None);
+        assert_eq!(render_table(&json!({"columns": ["name"]})), None);
+        assert_eq!(
+            render_table(&json!({"columns": ["name"], "rows": {"a": 1}})),
+            None
+        );
+    }
+
+    #[test]
+    fn render_table_header_falls_back_from_label_to_key_to_bare_string() {
+        let props = json!({
+            "columns": [{"key": "k", "label": "Label"}, {"key": "only"}, "bare"],
+            "rows": [],
+        });
+        assert_eq!(
+            render_table(&props),
+            Some(String::from(
+                "\n| Label | only | bare |\n| --- | --- | --- |\n"
+            ))
+        );
+    }
+
+    #[test]
+    fn render_table_object_rows_look_up_column_keys_and_blank_missing_ones() {
+        let props = json!({
+            "columns": [{"key": "k", "label": "Label"}, "bare"],
+            "rows": [{"k": "x", "bare": 2}, {"k": "y"}, {"bare": null}],
+        });
+        assert_eq!(
+            render_table(&props),
+            Some(String::from(
+                "\n| Label | bare |\n| --- | --- |\n| x | 2 |\n| y |  |\n|  |  |\n"
+            ))
+        );
+    }
+
+    #[test]
+    fn render_table_array_rows_use_position() {
+        let props = json!({
+            "columns": ["x", "y", "z"],
+            "rows": [["a", 7, null, true]],
+        });
+        assert_eq!(
+            render_table(&props),
+            Some(String::from(
+                "\n| x | y | z |\n| --- | --- | --- |\n| a | 7 |  | true |\n"
+            ))
+        );
+    }
+
+    #[test]
+    fn render_table_scalar_rows_fill_one_cell() {
+        let props = json!({"columns": ["v"], "rows": ["solo", 3]});
+        assert_eq!(
+            render_table(&props),
+            Some(String::from("\n| v |\n| --- |\n| solo |\n| 3 |\n"))
+        );
+    }
+
+    #[test]
+    fn render_table_escapes_pipes_in_headers_and_cells() {
+        let props = json!({
+            "columns": [{"label": "A|B", "key": "k"}],
+            "rows": [{"k": "x|y"}, ["p|q"], "r|s"],
+        });
+        assert_eq!(
+            render_table(&props),
+            Some(String::from(
+                "\n| A\\|B |\n| --- |\n| x\\|y |\n| p\\|q |\n| r\\|s |\n"
+            ))
+        );
+    }
+
+    #[test]
+    fn acp_tool_id_is_the_uuid_hyphenated_string() {
+        let id = Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
+        assert_eq!(id.to_string(), "01234567-89ab-cdef-0123-456789abcdef");
+        assert_eq!(acp_tool_id_from_uuid(&id), ToolCallId::new(id.to_string()));
     }
 
     #[test]

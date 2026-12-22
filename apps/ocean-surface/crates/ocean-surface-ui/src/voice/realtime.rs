@@ -6,8 +6,16 @@
 //! WebRTC directly to OpenAI: mic track up, agent audio track down, and a
 //! `oai-events` data channel for tool calls.
 //!
-//! Conversation mode always exposes `render_component` + `write_handoff` and,
-//! for daemon-authorized project sessions, bounded read-only workspace tools.
+//! Conversation mode posts its SDP offer to the daemon's provider-ordered
+//! realtime session route and branches on the provider it names. `codex-plan`
+//! applies the returned answer SDP and carries speech only — no tool handlers,
+//! so `render_component`/`write_handoff` never arrive; its assistant speech is
+//! relayed into the chat session by the daemon and folded into the local
+//! assistant turn from there. The `openai-api` fallback keeps the direct
+//! secret-mint + OpenAI SDP round-trip and the `oai-events` data channel.
+//! On `openai-api`, conversation mode always exposes `render_component` +
+//! `write_handoff` and, for daemon-authorized project sessions, bounded
+//! read-only workspace tools; `codex-plan` honestly cannot (speech only).
 //! Assistant output-audio transcript deltas are folded into a local assistant
 //! turn as they arrive, so spoken replies are readable in the live transcript.
 //!
@@ -43,6 +51,13 @@ use crate::tts;
 
 /// Where the browser posts its SDP offer, authorized by the ephemeral secret.
 const CALLS_URL: &str = "https://api.openai.com/v1/realtime/calls";
+/// The two realtime providers the daemon's session answer can name.
+const OPENAI_API_PROVIDER: &str = "openai-api";
+const CODEX_PLAN_PROVIDER: &str = "codex-plan";
+/// How often a live codex-plan chat re-reads the session snapshot for relayed
+/// assistant speech. The daemon appends each reply as a `[voice handoff]` note;
+/// the data channel carries audio only.
+const CODEX_RELAY_POLL_MS: u32 = 2_000;
 
 /// What the realtime voice session is doing right now. Drives the voice-chat
 /// layout classes and the menu entry label.
@@ -114,6 +129,10 @@ thread_local! {
     /// Mic acquired by an in-flight connect, exposed solely so `stop` can
     /// disable its tracks immediately while network work is still pending.
     static CONNECTING_MIC: RefCell<Option<(u64, MediaStream)>> = const { RefCell::new(None) };
+    /// The provider named by the daemon's realtime session answer for the live
+    /// chat (`openai-api` or `codex-plan`). Drives the existing voice status
+    /// line only; cleared with the session.
+    static LIVE_PROVIDER: RefCell<Option<ArcRwSignal<Option<String>>>> = const { RefCell::new(None) };
 }
 
 /// The voice-chat stage signal (created on first access).
@@ -136,6 +155,16 @@ pub fn level() -> ArcRwSignal<f32> {
 
 pub fn active_kind() -> ArcRwSignal<Option<RealtimeKind>> {
     KIND.with(|cell| {
+        cell.borrow_mut()
+            .get_or_insert_with(|| ArcRwSignal::new(None))
+            .clone()
+    })
+}
+
+/// The live voice chat's provider (`openai-api` or `codex-plan`), once the
+/// daemon's realtime session answer names one. `None` while off or connecting.
+pub fn live_provider() -> ArcRwSignal<Option<String>> {
+    LIVE_PROVIDER.with(|cell| {
         cell.borrow_mut()
             .get_or_insert_with(|| ArcRwSignal::new(None))
             .clone()
@@ -466,6 +495,7 @@ fn start_with_config(daemon: Daemon, config: RealtimeConfig) {
     cancel_connecting_mic();
     let attempt = begin_connect_attempt();
     last_error().set(None);
+    live_provider().set(None);
     active_kind().set(Some(config.kind()));
     stage().set(RealtimeStage::Connecting);
     spawn_local(async move {
@@ -494,6 +524,7 @@ fn start_with_config(daemon: Daemon, config: RealtimeConfig) {
                     generation.publish_if_current(attempt, || {
                         stage().set(RealtimeStage::Off);
                         active_kind().set(None);
+                        live_provider().set(None);
                         level().set(0.0);
                         let humanized = user_facing_realtime_error(&msg);
                         last_error().set(Some(humanized));
@@ -513,17 +544,24 @@ pub fn stop() {
     drop(SESSION.with(|slot| slot.borrow_mut().take()));
     stage().set(RealtimeStage::Off);
     active_kind().set(None);
+    live_provider().set(None);
     level().set(0.0);
     last_error().set(None);
 }
 
-/// Full connect flow: secret → mic → peer connection → SDP round-trip.
+/// Full connect flow: provider-branched session → mic → peer connection → SDP
+/// round-trip. The offer goes to the daemon's provider-ordered realtime session
+/// route: `codex-plan` answers with its own SDP and relays assistant speech
+/// into the chat session; the `openai-api` fallback keeps the direct
+/// secret-mint + OpenAI SDP round-trip unchanged.
 async fn connect(
     daemon: Daemon,
     config: RealtimeConfig,
     attempt: u64,
 ) -> Result<RealtimeSession, String> {
     // 1. Ephemeral secret from the daemon (same-origin through the proxy).
+    // Planner keeps the secret-only flow: codex-plan cannot serve the planner
+    // purpose yet, and a planner voice chat never enters the session route.
     let secret = match &config {
         RealtimeConfig::Conversation { session_id, .. } => {
             daemon.realtime_client_secret(session_id.clone()).await?
@@ -665,27 +703,64 @@ async fn connect(
         .ok_or("no local description".to_string())?
         .sdp();
 
-    let call_url = format!("{CALLS_URL}?model={}", urlencode(&secret.model));
-    let resp = gloo_net::http::Request::post(&call_url)
-        .header("authorization", &format!("Bearer {}", secret.client_secret))
-        .header("content-type", "application/sdp")
-        .body(sdp)
-        .map_err(|e| format!("offer encode failed: {e}"))?
-        .send()
-        .await
-        .map_err(|e| format!("offer POST failed: {e}"))?;
-    ensure_connect_attempt_current(attempt)?;
-    if !resp.ok() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+    // Planner, and a conversation whose daemon answered with the openai-api
+    // secret shape, keep the direct SDP round-trip with OpenAI. A conversation
+    // first posts its offer to the daemon's provider-ordered session route:
+    // codex-plan answers with its own SDP; the fallback is the same secret
+    // flow, so nothing about today's openai-api path changes.
+    let mut codex_answer: Option<(String, &'static str)> = None;
+    if let RealtimeConfig::Conversation { session_id, .. } = &config {
+        match daemon.realtime_session(session_id.clone(), &sdp).await {
+            Ok(answer) => match answer.split() {
+                (CODEX_PLAN_PROVIDER, Some(answer_sdp)) => {
+                    codex_answer = Some((answer_sdp, CODEX_PLAN_PROVIDER));
+                }
+                (OPENAI_API_PROVIDER, _) => {}
+                (provider, _) => {
+                    // A provider this surface does not model: do not guess a
+                    // transport. Fail closed into the retryable voice error.
+                    return Err(format!("unsupported realtime provider: {provider}"));
+                }
+            },
+            // Older daemons have no session route. The secret mint already
+            // succeeded, so the direct OpenAI round-trip remains available.
+            Err(error) if error.starts_with("session offer failed") => {}
+            Err(error) => return Err(error),
+        }
         ensure_connect_attempt_current(attempt)?;
-        return Err(format!("realtime call rejected ({status}): {text}"));
     }
-    let answer_sdp = resp
-        .text()
-        .await
-        .map_err(|e| format!("answer unreadable: {e}"))?;
-    ensure_connect_attempt_current(attempt)?;
+    let answer_provider = codex_answer
+        .as_ref()
+        .map(|(_, provider)| *provider)
+        .unwrap_or(OPENAI_API_PROVIDER);
+    let answer_sdp = match codex_answer.take() {
+        Some((answer_sdp, _)) => answer_sdp,
+        None => {
+            let call_url = format!("{CALLS_URL}?model={}", urlencode(&secret.model));
+            let resp = gloo_net::http::Request::post(&call_url)
+                .header("authorization", &format!("Bearer {}", secret.client_secret))
+                .header("content-type", "application/sdp")
+                .body(sdp)
+                .map_err(|e| format!("offer encode failed: {e}"))?
+                .send()
+                .await
+                .map_err(|e| format!("offer POST failed: {e}"))?;
+            ensure_connect_attempt_current(attempt)?;
+            if !resp.ok() {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                ensure_connect_attempt_current(attempt)?;
+                return Err(format!("realtime call rejected ({status}): {text}"));
+            }
+            let answer_sdp = resp
+                .text()
+                .await
+                .map_err(|e| format!("answer unreadable: {e}"))?;
+            ensure_connect_attempt_current(attempt)?;
+            answer_sdp
+        }
+    };
+    live_provider().set(Some(answer_provider.to_string()));
     let answer_init = RtcSessionDescriptionInit::new(RtcSdpType::Answer);
     answer_init.set_sdp(&answer_sdp);
     JsFuture::from(pc.set_remote_description(&answer_init))
@@ -693,7 +768,39 @@ async fn connect(
         .map_err(|_| "setRemoteDescription failed".to_string())?;
     ensure_connect_attempt_current(attempt)?;
 
-    // 6. Mic level meter for the orb's water (same analyser+rAF pattern as
+    // 6. codex-plan: the assistant turn arrives through the daemon's transcript
+    //    relay, not the data channel. Fold each relayed note into the live
+    //    projection exactly as the data-channel events do, until this attempt
+    //    stops being live. openai-api keeps the data-channel event path.
+    let codex_plan_live = live_provider().get_untracked().as_deref() == Some(CODEX_PLAN_PROVIDER);
+    if codex_plan_live {
+        if let RealtimeConfig::Conversation { session_id, .. } = &config {
+            let daemon = daemon.clone();
+            let session_id = session_id.clone();
+            // Publish Live from here rather than the data channel's onopen: a
+            // codex-plan thread carries audio only, so "oai-events" may never
+            // open and the chat must not sit at Connecting forever.
+            if connect_attempt_is_current(attempt) {
+                stage().set(RealtimeStage::Live);
+            }
+            if session_id.is_some() {
+                spawn_local(async move {
+                    loop {
+                        gloo_timers::future::TimeoutFuture::new(CODEX_RELAY_POLL_MS).await;
+                        if connect_attempt_is_current(attempt)
+                            && stage().get_untracked() == RealtimeStage::Live
+                        {
+                            refresh_codex_plan_transcript(&daemon, session_id.as_deref()).await;
+                        } else {
+                            break;
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    // 7. Mic level meter for the orb's water (same analyser+rAF pattern as
     //    the hands-free listen loop; ~60Hz, torn down by RealtimeSession::drop).
     let (ctx, raf_handle, frame_cell, running) = start_level_meter(mic.stream())?;
     let mic = mic.into_inner();
@@ -785,7 +892,12 @@ fn realtime_reply_id(event: &Value) -> Option<String> {
 /// repairing a dropped/duplicated data-channel delta without creating a second
 /// bubble. This is a live Surface projection; daemon session history remains the
 /// authority on a later reload.
-fn apply_realtime_reply_text(turns: &mut Vec<Turn>, reply_id: &str, text: &str, replace: bool) {
+pub(crate) fn apply_realtime_reply_text(
+    turns: &mut Vec<Turn>,
+    reply_id: &str,
+    text: &str,
+    replace: bool,
+) {
     if reply_id.is_empty() || text.is_empty() {
         return;
     }
@@ -918,6 +1030,24 @@ fn handle_server_event(daemon: &Daemon, config: &RealtimeConfig, text: &str) {
             super::report_status(format!("voice chat: {msg}"));
         }
         _ => {}
+    }
+}
+
+/// A `codex-plan` realtime session carries speech only: the daemon's app-server
+/// path registers no tool handlers, so `render_component`, `write_handoff` and
+/// the workspace reads cannot arrive, and the assistant transcript rides the
+/// daemon's relay stream instead of the data channel. Each relayed note is
+/// folded into the local assistant turn exactly as the data-channel events do
+/// today. Status text only — no new controls.
+async fn refresh_codex_plan_transcript(daemon: &Daemon, session_id: Option<&str>) {
+    let Some(session_id) = session_id else {
+        return;
+    };
+    if crate::daemon::refresh_voice_relay_notes(daemon, session_id)
+        .await
+        .is_some_and(|folded| folded > 0)
+    {
+        super::report_status("voice chat (codex-plan): reply noted in the chat".into());
     }
 }
 

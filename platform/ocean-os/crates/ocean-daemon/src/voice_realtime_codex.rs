@@ -32,6 +32,8 @@ pub(crate) const MIN_CODEX_VERSION: (u64, u64) = (0, 169);
 
 const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const ETXTBSY_MAX_ATTEMPTS: usize = 100;
+const ETXTBSY_RETRY_DELAY: Duration = Duration::from_millis(10);
 const MAX_ERROR_LEN: usize = 512;
 
 /// Typed upstream failure classification for the realtime fallback layer.
@@ -284,6 +286,27 @@ pub(crate) fn resolve_bin() -> String {
         .unwrap_or_else(|| "codex".into())
 }
 
+/// Spawn a command, retrying briefly on transient `ETXTBSY` ("Text file busy").
+/// On Linux, when another thread forks while a freshly written script still has
+/// its write descriptor open, `execve` can fail with `ETXTBSY` until the forked
+/// child closes its inherited `O_CLOEXEC` descriptor at exec.
+async fn spawn_retrying_busy(command: &mut Command) -> io::Result<Child> {
+    let mut attempt = 0;
+    loop {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(err)
+                if err.kind() == io::ErrorKind::ExecutableFileBusy
+                    && attempt + 1 < ETXTBSY_MAX_ATTEMPTS =>
+            {
+                attempt += 1;
+                tokio::time::sleep(ETXTBSY_RETRY_DELAY).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Verify that `bin --version` succeeds and reports >= 0.169.
 pub(crate) async fn check_version(bin: &str) -> Result<(), Error> {
     let mut command = Command::new(bin);
@@ -293,10 +316,13 @@ pub(crate) async fn check_version(bin: &str) -> Result<(), Error> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let output = tokio::time::timeout(VERSION_TIMEOUT, command.output())
-        .await
-        .map_err(|_| Error::Unavailable("codex version probe timed out".into()))?
-        .map_err(|e| Error::Unavailable(format!("codex binary unavailable: {e}")))?;
+    let output = tokio::time::timeout(VERSION_TIMEOUT, async {
+        let child = spawn_retrying_busy(&mut command).await?;
+        child.wait_with_output().await
+    })
+    .await
+    .map_err(|_| Error::Unavailable("codex version probe timed out".into()))?
+    .map_err(|e| Error::Unavailable(format!("codex binary unavailable: {e}")))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let text = if stdout.trim().is_empty() {
         String::from_utf8_lossy(&output.stderr)
@@ -351,8 +377,8 @@ impl Client {
         command.envs(extra_env.iter().map(|(name, value)| (name, value)));
         #[cfg(unix)]
         command.process_group(0);
-        let mut child = command
-            .spawn()
+        let mut child = spawn_retrying_busy(&mut command)
+            .await
             .map_err(|e| Error::Unavailable(format!("codex app-server unavailable: {e}")))?;
         let input = child
             .stdin

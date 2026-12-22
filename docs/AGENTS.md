@@ -8,7 +8,8 @@ Keep canonical repository routing, the public/private split and team setup disco
 
 - `MIGRATION.md` owns cutover and existing-work migration instructions.
 - `SOURCE_RECONCILIATION.md` owns verified source-tip comparisons, unresolved divergence, and catch-up constraints.
-- `FULL_TILT_RUNBOOK.md` owns the operator runbook for driving Ocean at high parallelism: crates, the unit-test program, CI seats and the build-only CI contract. Keep it aligned with `.github/AGENTS.md`, which owns the workflow itself.
+- `FULL_TILT_RUNBOOK.md` owns the operator runbook for driving Ocean at high parallelism: crates, the unit-test program, CI seats and the CI contract. Keep it aligned with `.github/AGENTS.md`, which owns the workflow itself.
+- `VOICE_REALTIME_CODEX.md` owns the experimental codex-plan realtime voice provider: version and WebRTC constraints, provider/account env keys, the client `provider` field, manual acceptance and keeping the voice account out of AgentsWorld worker routing. Keep it aligned with `platform/ocean-os/crates/ocean-daemon/AGENTS.md`.
 - `TEAM_ONBOARDING.md` owns the supported platform matrix and coworker acceptance path; distinguish released packages from unsigned desktop candidates. Installation, provider inference and multi-machine collaboration are separate evidence.
 
 ## Local Contracts

@@ -1232,6 +1232,7 @@ fn event_session_id(event: &ocean_agent_sdk::AgentTurnEvent) -> Option<String> {
         | E::ModelRerouted { session_id, .. }
         | E::AccountSwitched { session_id, .. }
         | E::ProviderRetrying { session_id, .. }
+        | E::ProviderWaiting { session_id, .. }
         | E::AssistantTextDelta { session_id, .. }
         | E::ThinkingDelta { session_id, .. }
         | E::ToolCallStarted { session_id, .. }

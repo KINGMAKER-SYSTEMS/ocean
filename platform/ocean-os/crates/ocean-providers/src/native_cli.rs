@@ -814,4 +814,35 @@ esac"#,
             assert_eq!(command_name(&provider), None, "{provider:?}");
         }
     }
+
+    #[test]
+    fn is_executable_and_candidate_reject_missing_paths_and_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("missing");
+        assert!(!is_executable(&missing));
+        assert_eq!(executable_candidate(missing), None);
+
+        let dir = temp.path().join("dir");
+        fs::create_dir(&dir).unwrap();
+        assert!(!is_executable(&dir));
+        assert_eq!(executable_candidate(dir), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_executable_and_candidate_follow_unix_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("tool");
+        fs::write(&file, "#!/bin/sh\n").unwrap();
+
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_executable(&file));
+        assert_eq!(executable_candidate(file.clone()), None);
+
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_executable(&file));
+        assert_eq!(executable_candidate(file.clone()), Some(file));
+    }
 }

@@ -158,3 +158,74 @@ pub(crate) fn healthy(base_url: &str) -> bool {
     cache.insert(base_url.to_owned(), (Instant::now(), ready));
     ready
 }
+
+#[cfg(test)]
+mod tests {
+    use super::healthy;
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        thread::JoinHandle,
+    };
+
+    /// Serve one raw HTTP response, returning the base URL and a handle that
+    /// yields the requested path. The listener closes after that connection.
+    fn serve_once(status: &'static str) -> (String, JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let read = stream.read(&mut buf).unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..read]);
+            }
+            let response =
+                format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            stream.write_all(response.as_bytes()).unwrap();
+            let request = String::from_utf8_lossy(&request).into_owned();
+            request
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .unwrap_or_default()
+                .to_owned()
+        });
+        (base_url, handle)
+    }
+
+    #[test]
+    fn healthy_true_on_200_and_probes_health_path() {
+        let (base_url, server) = serve_once("200 OK");
+        assert!(healthy(&base_url));
+        assert_eq!(server.join().unwrap(), "/health");
+    }
+
+    #[test]
+    fn healthy_false_on_503() {
+        let (base_url, server) = serve_once("503 Service Unavailable");
+        assert!(!healthy(&base_url));
+        assert_eq!(server.join().unwrap(), "/health");
+    }
+
+    #[test]
+    fn healthy_false_when_nothing_listens() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        assert!(!healthy(&base_url));
+    }
+
+    #[test]
+    fn healthy_result_cached_within_ttl() {
+        let (base_url, server) = serve_once("200 OK");
+        assert!(healthy(&base_url));
+        server.join().unwrap();
+        // The server is gone; a fresh probe would fail, so true means cached.
+        assert!(healthy(&base_url));
+    }
+}
