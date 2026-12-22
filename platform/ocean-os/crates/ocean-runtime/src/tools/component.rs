@@ -44,7 +44,73 @@ const VALID_KINDS: &[&str] = &[
     "map",
     "video",
     "deck",
+    "choice",
 ];
+
+/// Maximum number of options a `choice` component may carry.
+const CHOICE_MAX_OPTIONS: usize = 20;
+
+/// Validate `choice` props: `{ question, options: [{id, label, description?}],
+/// multi?, allow_other? }`. Errors name the offending field.
+fn validate_choice_props(props: &Value) -> Result<(), String> {
+    let question = props
+        .get("question")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if question.is_empty() {
+        return Err("choice props: 'question' must be a non-empty string".into());
+    }
+
+    let options = props
+        .get("options")
+        .and_then(Value::as_array)
+        .ok_or("choice props: 'options' must be an array")?;
+    if options.is_empty() || options.len() > CHOICE_MAX_OPTIONS {
+        return Err(format!(
+            "choice props: 'options' must have 1-{CHOICE_MAX_OPTIONS} entries, got {}",
+            options.len()
+        ));
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    for (i, option) in options.iter().enumerate() {
+        let field = |name: &str| {
+            option
+                .get(name)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        let Some(id) = field("id") else {
+            return Err(format!(
+                "choice props: options[{i}].id must be a non-empty string"
+            ));
+        };
+        if field("label").is_none() {
+            return Err(format!(
+                "choice props: options[{i}].label must be a non-empty string"
+            ));
+        }
+        if !seen.insert(id.to_string()) {
+            return Err(format!(
+                "choice props: duplicate option id '{id}' at options[{i}]"
+            ));
+        }
+        if option.get("description").is_some_and(|d| !d.is_string()) {
+            return Err(format!(
+                "choice props: options[{i}].description must be a string"
+            ));
+        }
+    }
+
+    for name in ["multi", "allow_other"] {
+        if props.get(name).is_some_and(|v| !v.is_boolean()) {
+            return Err(format!("choice props: '{name}' must be a boolean"));
+        }
+    }
+    Ok(())
+}
 
 // ---------------------------------------------------------------------------
 // component_render
@@ -83,6 +149,8 @@ impl AgentTool for ComponentRenderTool {
          'map' (a live, pannable Google Map). Far better than describing coordinates in text.\n\
          • A video to watch inline — a TikTok/Reel/YouTube link, or a direct video file → \
          'video' (embeds and plays in the chat). Use for campaign clips, sound previews, references.\n\
+         • A question with discrete answers (pick one or several of a few options) → \
+         'choice' (then component_wait for the answer) instead of numbered options in prose.\n\
          • A stream of items needing a fast human verdict on each — emails to triage, PRs to \
          approve, drafts to accept/reject → 'deck' (a swipeable card queue; then component_wait \
          for the batch verdict).\n\
@@ -118,6 +186,10 @@ impl AgentTool for ComponentRenderTool {
          your recommendation on the card. Emits card_swiped { card_id, direction, action_label }, \
          card_expanded { card_id }, and deck_drained { judged: [{card_id, direction}] } when every \
          card is judged — component_wait for deck_drained to collect the batch verdict.\n\
+         • choice — { question, options: [{id, label, description?}], multi?, allow_other? }. \
+         1-20 options with unique non-empty ids and labels. `multi` allows several selections; \
+         `allow_other` offers a free-text answer. Emits choice_response { selected: [ids], other? } — \
+         pair with component_wait.\n\
          \
          Set replace:true to overwrite an existing component with the same id. \
          Full reference: docs/AGENT_RENDER_PROTOCOL.md."
@@ -136,7 +208,7 @@ impl AgentTool for ComponentRenderTool {
                     "enum": [
                         "kanban", "form", "table", "progress", "markdown", "dashboard",
                         "chart", "interactive_plot", "timeline", "stat", "file_tree", "diff", "code",
-                        "callout", "gallery", "confirm", "map", "video", "deck"
+                        "callout", "gallery", "confirm", "map", "video", "deck", "choice"
                     ],
                     "description": "Component type. Defines the shape of `props`."
                 },
@@ -154,7 +226,8 @@ impl AgentTool for ComponentRenderTool {
                         diff: {filename?, lines:[{kind,text}]} or {filename?, unified:str}. \
                         code: {language?, filename?, code}. callout: {variant,title?,body?}. \
                         gallery: {images:[{src,caption?}]}. confirm: {title,body?,confirm_label?,cancel_label?,variant?}. \
-                        deck: {title?, actions:{left:{label,variant?},right:{label,variant?}}, cards:[{id,title,badge?,summary?,detail_md?,suggested?}]}."
+                        deck: {title?, actions:{left:{label,variant?},right:{label,variant?}}, cards:[{id,title,badge?,summary?,detail_md?,suggested?}]}. \
+                        choice: {question, options:[{id,label,description?}] (1-20, unique non-empty ids/labels), multi?, allow_other?}."
                 },
                 "replace": {
                     "type": "boolean",
@@ -188,6 +261,10 @@ impl AgentTool for ComponentRenderTool {
             .get("replace")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+
+        if kind == "choice" {
+            validate_choice_props(&props)?;
+        }
 
         // Warn but don't reject unknown kinds — forward-compat for new clients.
         let mut warnings = String::new();
@@ -491,10 +568,18 @@ mod tests {
     async fn all_known_kinds_render_successfully() {
         for kind in VALID_KINDS {
             let tool = ComponentRenderTool;
+            let props = if *kind == "choice" {
+                json!({
+                    "question": "Pick one",
+                    "options": [{ "id": "a", "label": "A" }]
+                })
+            } else {
+                json!({})
+            };
             let args = json!({
                 "id": format!("comp-{kind}"),
                 "kind": kind,
-                "props": {}
+                "props": props
             });
             let res = tool
                 .execute("call-1", args)
@@ -519,6 +604,106 @@ mod tests {
                 }
                 other => panic!("expected Render side effect for {kind}, got {other:?}"),
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn choice_with_valid_props_renders() {
+        let props = json!({
+            "question": "Which environment?",
+            "options": [
+                { "id": "staging", "label": "Staging", "description": "Safe to break" },
+                { "id": "prod", "label": "Production" }
+            ],
+            "multi": true,
+            "allow_other": false
+        });
+        let res = ComponentRenderTool
+            .execute(
+                "call-1",
+                json!({ "id": "ch1", "kind": "choice", "props": props.clone() }),
+            )
+            .await
+            .expect("valid choice props must render");
+        assert_eq!(res.side_effects.len(), 1);
+        match &res.side_effects[0] {
+            ToolSideEffect::Render {
+                id,
+                kind,
+                props: rendered,
+                ..
+            } => {
+                assert_eq!(id, "ch1");
+                assert_eq!(kind, "choice");
+                assert_eq!(rendered, &props);
+            }
+            other => panic!("expected Render side effect, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn choice_rejects_malformed_props() {
+        let many: Vec<Value> = (0..=CHOICE_MAX_OPTIONS)
+            .map(|i| json!({ "id": format!("o{i}"), "label": format!("L{i}") }))
+            .collect();
+        let ok = || json!([{ "id": "a", "label": "A" }]);
+        let cases: Vec<(Value, &str)> = vec![
+            (json!({ "options": ok() }), "question"),
+            (json!({ "question": "  ", "options": ok() }), "question"),
+            (json!({ "question": "Q" }), "options"),
+            (json!({ "question": "Q", "options": "a" }), "options"),
+            (json!({ "question": "Q", "options": [] }), "options"),
+            (json!({ "question": "Q", "options": many }), "options"),
+            (
+                json!({ "question": "Q", "options": [{ "label": "A" }] }),
+                "id",
+            ),
+            (
+                json!({ "question": "Q", "options": [{ "id": " ", "label": "A" }] }),
+                "id",
+            ),
+            (
+                json!({ "question": "Q", "options": [{ "id": 1, "label": "A" }] }),
+                "id",
+            ),
+            (
+                json!({ "question": "Q", "options": [{ "id": "a" }] }),
+                "label",
+            ),
+            (
+                json!({ "question": "Q", "options": [{ "id": "a", "label": "" }] }),
+                "label",
+            ),
+            (
+                json!({ "question": "Q", "options": [
+                    { "id": "a", "label": "A" }, { "id": " a ", "label": "B" }
+                ] }),
+                "duplicate",
+            ),
+            (
+                json!({ "question": "Q", "options": [
+                    { "id": "a", "label": "A", "description": 5 }
+                ] }),
+                "description",
+            ),
+            (
+                json!({ "question": "Q", "options": ok(), "multi": "yes" }),
+                "multi",
+            ),
+            (
+                json!({ "question": "Q", "options": ok(), "allow_other": 1 }),
+                "allow_other",
+            ),
+        ];
+        for (props, needle) in cases {
+            let err = ComponentRenderTool
+                .execute(
+                    "call-1",
+                    json!({ "id": "ch", "kind": "choice", "props": props.clone() }),
+                )
+                .await
+                .expect_err(&format!("must reject {props}"));
+            assert!(err.contains(needle), "error '{err}' should name '{needle}'");
         }
     }
 
