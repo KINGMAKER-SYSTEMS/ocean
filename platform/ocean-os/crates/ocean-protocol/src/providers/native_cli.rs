@@ -1052,6 +1052,11 @@ fn stream_with_executable(
 mod tests {
     use super::*;
 
+    /// Serializes the tests that write a stub CLI and run it. A fork that runs
+    /// while another test still holds its stub open for writing makes that
+    /// stub's exec fail with ETXTBSY on Linux.
+    static SPAWN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     fn assistant_with(content: Vec<Content>) -> Message {
         Message::Assistant(AssistantMessage {
             content,
@@ -1410,6 +1415,7 @@ mod tests {
     async fn heartbeat_and_usage_are_streamed_before_failure() {
         use futures::StreamExt;
         use std::{fs, os::unix::fs::PermissionsExt};
+        let _spawn = SPAWN_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();
         let cli = cwd.join("cli");
@@ -1474,6 +1480,7 @@ mod tests {
         use futures::TryStreamExt;
         use std::{fs, os::unix::fs::PermissionsExt};
 
+        let _spawn = SPAWN_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();
         let agy = cwd.join("agy");
@@ -1863,6 +1870,7 @@ exit 17
         use futures::TryStreamExt;
         use std::{fs, os::unix::fs::PermissionsExt};
 
+        let _spawn = SPAWN_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();
         let grok = cwd.join("grok");
@@ -1900,6 +1908,7 @@ exit 17
         use futures::TryStreamExt;
         use std::{fs, os::unix::fs::PermissionsExt};
 
+        let _spawn = SPAWN_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();
         let grok = cwd.join("grok");
@@ -1934,6 +1943,7 @@ exit 17
         use futures::TryStreamExt;
         use std::{fs, os::unix::fs::PermissionsExt};
 
+        let _spawn = SPAWN_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();
         let grok = cwd.join("grok");
