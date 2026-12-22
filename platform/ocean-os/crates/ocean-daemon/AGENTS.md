@@ -300,15 +300,15 @@ target.
 - `main` first calls `ocean_runtime::tools::delete_guard::run_if_guard()`: the
   delete guard's programs are this executable under the names `rm`, `unlink`,
   `mv`, `find` and `rsync`. Nothing may run before that call, and a process
-  started under one of those names or from a guard folder must never become a
-  daemon.
+  started under one of those names or from a guard folder, also through a link,
+  must never become a daemon.
   `startup::install_delete_guard` installs the guard before
   `AgentRuntime::from_env`; `/health` reports `delete_guard` without paths.
   Verify with `cargo test --locked -p ocean-daemon --test delete_guard`, on
   macOS with both `/bin/bash` and Homebrew bash. Every test there that runs a
   command uses a new temporary `HOME` and first checks that it is not the
-  account's home. Never name `/`, a parent of the home folder or the real home
-  in a command; test those through `rules::decide`.
+  account's home. Never name `/`, a parent of the home folder, the real home or
+  a mounted disk in a command; test those through `rules::decide`.
 - `room_connection.rs` owns operator-only `GET/PUT /v1/rooms/connection`.
   First setup accepts one bounded, canonical service origin through the existing
   federation URL validator; strict object bodies reject duplicate/unknown fields.

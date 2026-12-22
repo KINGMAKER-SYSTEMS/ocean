@@ -16,7 +16,9 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use super::rules::{decide, one_file_refusal, Call, Decision, Program, Protected, Refusal};
+use super::rules::{
+    decide, one_file_refusal, rsync_destination, Call, Decision, Program, Protected, Refusal,
+};
 
 /// Names inside a guard folder.
 pub(super) const MARKER: &str = "ocean-delete-guard";
@@ -36,6 +38,10 @@ pub(super) const VAR_TOOL_CALL: &str = "OCEAN_GUARD_TOOL_CALL";
 pub(super) const VAR_HOME: &str = "OCEAN_GUARD_HOME";
 pub(super) const VAR_CONFIG: &str = "OCEAN_GUARD_CONFIG";
 pub(super) const VAR_SELF_TEST: &str = "OCEAN_GUARD_SELF_TEST";
+/// The programs that this command has already gone through, by name and file.
+pub(super) const VAR_BEHIND: &str = "OCEAN_GUARD_BEHIND";
+/// The local destination of an rsync command that the guard let through.
+pub(super) const VAR_DESTINATION: &str = "OCEAN_GUARD_DESTINATION";
 
 /// Most paths kept in one record line.
 const MAX_PATHS: usize = 20;
@@ -60,6 +66,8 @@ pub(super) struct RecordLine {
     pub session_id: Option<String>,
     pub tool_call_id: Option<String>,
     pub call_id: Option<String>,
+    /// Finds the call of a command that cleaned its environment.
+    pub process_group: Option<i32>,
     pub revision: String,
     /// The guard folder's name, which tells two running daemons apart.
     pub guard: String,
@@ -116,8 +124,8 @@ pub fn run_if_guard() {
     if let Some(program) = first.as_deref().and_then(program_at) {
         std::process::exit(run(program));
     }
-    // `exec -a name rm` and `exec -l rm` pass another name.
-    let own = std::env::current_exe().unwrap_or_default();
+    // `exec -a name rm`, `exec -l rm` and a link to it pass another name.
+    let own = own_program();
     let Some(folder) = own.parent().filter(|folder| folder.join(MARKER).exists()) else {
         return;
     };
@@ -131,6 +139,13 @@ pub fn run_if_guard() {
     std::process::exit(126);
 }
 
+/// The file of this process. macOS names it as it was started, and that can be
+/// a link outside the guard folder.
+fn own_program() -> PathBuf {
+    let own = std::env::current_exe().unwrap_or_default();
+    std::fs::canonicalize(&own).unwrap_or(own)
+}
+
 /// The guard program that a path names.
 fn program_at(path: &OsStr) -> Option<Program> {
     Program::from_name(Path::new(path).file_name()?)
@@ -138,6 +153,9 @@ fn program_at(path: &OsStr) -> Option<Program> {
 
 fn run(program: Program) -> i32 {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if program == Program::Rsync && is_checked_server(&args) {
+        return run_real(program, &args);
+    }
     let guard = Guard::from_process();
     let folder = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let refusal = match decide(
@@ -169,6 +187,16 @@ fn run(program: Program) -> i32 {
     1
 }
 
+/// Whether this is the second half of an rsync command that was checked. On
+/// macOS rsync starts itself again to write to a local destination. That
+/// command does not name the sources, so it does not say where it deletes.
+fn is_checked_server(args: &[OsString]) -> bool {
+    let checked = std::env::var_os(VAR_DESTINATION);
+    checked.is_some()
+        && args.first().is_some_and(|arg| arg == "--server")
+        && args.last() == checked.as_ref()
+}
+
 /// Print a line for the agent. A closed error stream is not a reason to crash.
 fn say(line: &str) {
     let _ = writeln!(std::io::stderr(), "{line}");
@@ -179,14 +207,16 @@ struct Guard {
     folder: Option<PathBuf>,
     settings: Settings,
     call: Option<Call>,
+    /// The user this program runs as.
+    user: u32,
 }
 
 impl Guard {
     fn from_process() -> Self {
-        let folder = std::env::current_exe()
-            .ok()
-            .and_then(|program| Some(program.parent()?.to_path_buf()))
-            .filter(|folder| folder.join(MARKER).exists());
+        let folder = own_program()
+            .parent()
+            .filter(|folder| folder.join(MARKER).exists())
+            .map(Path::to_path_buf);
         let settings = folder
             .as_deref()
             .and_then(|folder| std::fs::read(folder.join(SETTINGS)).ok())
@@ -196,6 +226,8 @@ impl Guard {
             folder,
             settings,
             call: call_from_env(),
+            // SAFETY: this only reads the process's user id.
+            user: unsafe { libc::geteuid() },
         }
     }
 
@@ -238,12 +270,22 @@ impl Guard {
             .map_err(failed)
     }
 
+    /// `sudo` runs the guard as root in a guard folder of the daemon's user.
+    /// Then it creates nothing, because that user could not write to it later.
+    fn may_create(&self) -> bool {
+        let owner = |folder| std::fs::metadata(folder).ok().map(|meta| meta.uid());
+        self.user != 0 || self.folder.as_deref().and_then(owner) == Some(0)
+    }
+
     /// The first path to claim a call has it; that path may claim it again.
     /// Creating the file exclusively settles commands that run in parallel.
     fn claim(&self, path: &Path) -> std::io::Result<bool> {
         let Some(call) = &self.call else {
             return Ok(false);
         };
+        if !self.may_create() {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
         let claims = self.state()?.join(GUARDS).join(CLAIMS);
         std::fs::create_dir_all(&claims)?;
         let claim = claims.join(&call.id);
@@ -302,16 +344,14 @@ impl Guard {
             session_id: std::env::var(VAR_SESSION).ok(),
             tool_call_id: std::env::var(VAR_TOOL_CALL).ok(),
             call_id: self.call.as_ref().map(|call| call.id.clone()),
+            // SAFETY: this only reads the id of the process group.
+            process_group: Some(unsafe { libc::getpgrp() }),
             revision: self.settings.revision.clone(),
             guard: guard.map_or_else(String::new, |name| name.to_string_lossy().into_owned()),
         };
         let mut text = serde_json::to_vec(&line)?;
         text.push(b'\n');
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .mode(0o600)
-            .open(self.state()?.join(RECORD))?;
+        let mut file = open_record(self.state()?, self.may_create())?;
         // One append per line, so parallel refusals never mix.
         if file.write(&text)? == text.len() {
             Ok(())
@@ -319,6 +359,15 @@ impl Guard {
             Err(std::io::Error::new(ErrorKind::WriteZero, "short write"))
         }
     }
+}
+
+/// The record in `state`, to add a line to it.
+pub(super) fn open_record(state: &Path, create: bool) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .append(true)
+        .create(create)
+        .mode(0o600)
+        .open(state.join(RECORD))
 }
 
 /// `<state>/ocean` for a guard folder at `<state>/ocean/delete-guard/<name>`.
@@ -369,42 +418,123 @@ fn call_from_env() -> Option<Call> {
 /// Replace this process with the real program.
 fn run_real(program: Program, args: &[OsString]) -> i32 {
     let name = program.name();
-    let Some(real) = find_real(OsStr::new(name), std::env::var_os("PATH")) else {
+    let mut behind = std::env::var(VAR_BEHIND).unwrap_or_default();
+    // Only a wrapper starts `rm` below `rm`. A real `find` can do that too, for
+    // example in a script that calls itself for each folder in a folder.
+    let rounds = match program {
+        Program::Rm | Program::Unlink | Program::Mv => 1,
+        Program::Find | Program::Rsync => 64,
+    };
+    // One wrapper can have several names, and going through it as `find` says
+    // nothing about `rm`.
+    let entry = |file: &str| format!("{name}:{file}");
+    let passed = |file: &str| {
+        let entry = entry(file);
+        behind.split(' ').filter(|other| *other == entry).count() >= rounds
+    };
+    let path = std::env::var_os("PATH");
+    let Some(real) = find_real(OsStr::new(name), path, passed) else {
         say(&format!("ocean: {name}: command not found"));
         return 127;
     };
+    behind.push(' ');
+    behind.push_str(&entry(&file_id(&real).unwrap_or_default()));
     // Some systems ship one program that acts by its name, so pass the plain
     // name rather than the path.
-    let error = std::process::Command::new(real)
-        .arg0(name)
-        .args(args)
-        .exec();
+    let mut command = std::process::Command::new(real);
+    command.arg0(name).args(args);
+    command.env(VAR_BEHIND, behind.trim_start());
+    command.env_remove(VAR_DESTINATION);
+    if program == Program::Rsync {
+        command.envs(rsync_destination(args).map(|path| (VAR_DESTINATION, path)));
+    }
+    let error = command.exec();
     say(&format!("ocean: {name}: {error}"));
     126
 }
 
+/// What tells a file from any other, whatever name it is started by.
+fn file_id(file: &Path) -> Option<String> {
+    let meta = std::fs::metadata(file).ok()?;
+    Some(format!("{}:{}", meta.dev(), meta.ino()))
+}
+
 /// The next program called `name` on `PATH`, then in `/bin` and `/usr/bin`.
 /// Every guard folder is skipped, so two guards never call each other.
-pub(super) fn find_real(name: &OsStr, path: Option<OsString>) -> Option<PathBuf> {
-    let own = std::env::current_exe()
-        .ok()
-        .and_then(|program| std::fs::metadata(program).ok())
-        .map(|meta| (meta.dev(), meta.ino()));
+/// `passed` says which files to skip on `PATH`: a wrapper that itself runs the
+/// next `rm` finds the guard, which must not start the wrapper again.
+pub(super) fn find_real(
+    name: &OsStr,
+    path: Option<OsString>,
+    passed: impl Fn(&str) -> bool,
+) -> Option<PathBuf> {
+    let own = file_id(&own_program());
+    let usable = |folder: &Path| {
+        let file = folder.join(name);
+        let runs = std::fs::metadata(&file)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0);
+        (runs && !folder.join(MARKER).exists() && file_id(&file) != own).then_some(file)
+    };
     let path = path.map(OsString::into_vec).unwrap_or_default();
-    let mut candidates = path
-        .split(|byte| *byte == b':')
-        .map(|folder| match folder {
-            b"" => Path::new("."),
-            folder => Path::new(OsStr::from_bytes(folder)),
+    path.split(|byte| *byte == b':')
+        .filter_map(|folder| match folder {
+            b"" => usable(Path::new(".")),
+            folder => usable(Path::new(OsStr::from_bytes(folder))),
         })
-        .chain([Path::new("/bin"), Path::new("/usr/bin")])
-        .filter(|folder| !folder.join(MARKER).exists())
-        .map(|folder| folder.join(name));
-    candidates.find(|candidate| {
-        std::fs::metadata(candidate).is_ok_and(|meta| {
-            meta.is_file()
-                && meta.permissions().mode() & 0o111 != 0
-                && Some((meta.dev(), meta.ino())) != own
-        })
-    })
+        .find(|file| !file_id(file).is_some_and(|id| passed(&id)))
+        .or_else(|| usable(Path::new("/bin")))
+        .or_else(|| usable(Path::new("/usr/bin")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `sudo rm` runs the guard as root, in a guard folder of another user.
+    #[test]
+    fn a_guard_that_runs_as_root_leaves_no_file_of_its_own() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("ocean/delete-guard/test-1");
+        std::fs::create_dir_all(&folder).unwrap();
+        // SAFETY: this only reads the process's user id.
+        if unsafe { libc::geteuid() } == 0 {
+            std::os::unix::fs::chown(&folder, Some(1), None).unwrap();
+        }
+        let mut guard = Guard {
+            settings: built_in_settings(Some(&folder)),
+            folder: Some(folder),
+            call: Some(Call {
+                id: "call".to_owned(),
+                working_folder: temp.path().to_path_buf(),
+                started: UNIX_EPOCH,
+            }),
+            user: 0,
+        };
+        let record = temp.path().join("ocean").join(RECORD);
+        let claims = temp.path().join("ocean").join(GUARDS).join(CLAIMS);
+        let refusal = one_file_refusal(Program::Rm, Path::new("/x"));
+
+        guard
+            .record(RecordResult::Refused, Program::Rm, &refusal)
+            .unwrap_err();
+        guard.claim(Path::new("/x")).unwrap_err();
+        assert!(!record.exists() && !claims.exists());
+
+        // The daemon creates the record, so root can add to it.
+        std::fs::write(&record, "").unwrap();
+        guard
+            .record(RecordResult::Refused, Program::Rm, &refusal)
+            .unwrap();
+        let text = std::fs::read_to_string(&record).unwrap();
+        assert_eq!(text.lines().count(), 1);
+
+        // Any other user creates what is missing.
+        std::fs::remove_file(&record).unwrap();
+        guard.user = 1;
+        guard
+            .record(RecordResult::Refused, Program::Rm, &refusal)
+            .unwrap();
+        assert!(guard.claim(Path::new("/x")).unwrap());
+        assert!(record.exists() && claims.join("call").exists());
+    }
 }

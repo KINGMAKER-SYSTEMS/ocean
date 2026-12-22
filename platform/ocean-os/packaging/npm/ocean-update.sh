@@ -94,7 +94,10 @@ import tempfile
 
 kernel, command, plist, unit_dir, label = sys.argv[1:]
 home = os.environ["HOME"]
-path = os.environ["PATH"]
+# An Ocean shell puts the delete guard first. The schedule outlives that shell
+# and removes temporary files of its own, so leave the guard's folder out.
+path = ":".join(folder for folder in os.environ["PATH"].split(":")
+                if not os.path.exists(os.path.join(folder, "ocean-delete-guard")))
 
 def replace(destination, contents):
     destination = Path(destination)
@@ -338,9 +341,11 @@ if [[ "$PREVIOUS" == "$TARGET" ]]; then
   exit 0
 fi
 
-# Each try stops the daemon twice, so scheduled runs wait for a newer version.
+# Each try stops the daemon twice, so scheduled runs wait for a newer version or
+# a day. A full disk or a busy computer can stop a good guard for a while.
 GUARD_REJECTED="$state_dir/update-guard-rejected"
-if "$AUTO" && [[ -r "$GUARD_REJECTED" && "$(<"$GUARD_REJECTED")" == "$TARGET" ]]; then
+if "$AUTO" && [[ -n "$(find "$GUARD_REJECTED" -mtime -1 2>/dev/null)" &&
+     "$(<"$GUARD_REJECTED")" == "$TARGET" ]]; then
   echo "daemon stays on $OLD_VERSION; the delete guard of $NEW_VERSION did not work"
   exit 0
 fi

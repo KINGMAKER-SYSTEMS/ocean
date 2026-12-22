@@ -448,7 +448,7 @@ impl BashTool {
                 .ok_or("missing 'command'")?;
             (guarded(shell_command(cmd), launch), timeout_ms)
         };
-        self.run_captured(command, execution_timeout_ms, timeout_ms)
+        self.run_captured(command, launch, execution_timeout_ms, timeout_ms)
             .await
     }
 }
@@ -625,6 +625,7 @@ impl BashTool {
     pub(super) async fn run_captured(
         &self,
         mut command: Command,
+        launch: Option<&Launch>,
         timeout_ms: u64,
         reported_timeout_ms: u64,
     ) -> Result<AgentToolResult, String> {
@@ -646,6 +647,9 @@ impl BashTool {
 
         let mut child = command.spawn().map_err(|e| format!("spawn: {e}"))?;
         let mut process_group = ProcessGroupGuard::new(child.id());
+        if let Some(launch) = launch {
+            launch.started(child.id());
+        }
         let stdout_pipe = child.stdout.take().expect("stdout piped above");
         let stderr_pipe = child.stderr.take().expect("stderr piped above");
 
