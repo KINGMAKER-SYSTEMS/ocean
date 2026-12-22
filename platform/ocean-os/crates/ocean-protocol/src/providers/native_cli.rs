@@ -21,7 +21,9 @@ use tokio::{
 
 const MAX_LINE: usize = 1024 * 1024;
 const MAX_TEXT: usize = 8 * 1024 * 1024;
-const ANTIGRAVITY_SIGN_IN: &str = "antigravity CLI is not signed in";
+pub(crate) const ANTIGRAVITY_SIGN_IN: &str = "antigravity CLI is not signed in";
+/// Start of the error for a spent Antigravity quota.
+pub(crate) const ANTIGRAVITY_QUOTA_SPENT: &str = "antigravity quota exhausted";
 /// The kernel sandbox profile every grok launch uses. Clients that must not
 /// run an unsandboxed native CLI (AgentsWorld) read it from `/v1/models`.
 pub const GROK_SANDBOX: &str = "enabled";
@@ -51,7 +53,8 @@ pub fn native_cli_permission_args(provider: &str, cwd: &str) -> serde_json::Valu
 
 const TURN_FAILED: &str = "native CLI turn failed (check CLI login/status)";
 /// Spent provider balance. Fixed text: the CLI's own message is never echoed.
-const OUT_OF_CREDIT: &str = "native CLI usage balance exhausted (status 402 Payment Required)";
+pub(crate) const OUT_OF_CREDIT: &str =
+    "native CLI usage balance exhausted (status 402 Payment Required)";
 /// Bytes of CLI stderr kept for classifying a failed turn; the rest is drained and discarded.
 const STDERR_LIMIT: u64 = 4096;
 
@@ -578,7 +581,7 @@ fn antigravity_notice(response: &str) -> Option<String> {
         return None;
     }
 
-    let mut error = "antigravity quota exhausted".to_owned();
+    let mut error = ANTIGRAVITY_QUOTA_SPENT.to_owned();
     if let Some((_, tail)) = notice.split_once("resets in ") {
         let tail = tail.trim_start();
         let mut rest = tail;
