@@ -301,7 +301,8 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   on the same folders and records every difference. `ocean-search` is a
   dev-dependency for this test only. A change to either side that alters a
   recorded result updates its case. Run
-  `cargo test --locked -p ocean-runtime --test search_parity`. The ignored
+  `cargo test --locked -p ocean-runtime --test search_parity`, with a temporary
+  folder that is outside every git repository. The ignored
   `real_folder` test replays a private list of searches; keep that list out of
   the repository.
 

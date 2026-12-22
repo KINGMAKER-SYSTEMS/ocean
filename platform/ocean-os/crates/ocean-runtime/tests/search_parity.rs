@@ -48,7 +48,8 @@ struct Found {
 }
 
 impl Found {
-    /// The recorded form: sorted rows, then whatever else stands out.
+    /// The recorded form: sorted rows, then whatever else stands out. The order
+    /// of the files is checked where the search runs, see `in_disk_order`.
     fn lines(&self) -> Vec<String> {
         let mut rows: Vec<_> = self.rows.iter().collect();
         rows.sort();
@@ -65,6 +66,10 @@ impl Found {
                 format!("{}:{}:{text}", row.path, row.line)
             })
             .collect();
+        let rising = |pair: &[Row]| pair[0].path != pair[1].path || pair[0].line < pair[1].line;
+        if !self.rows.windows(2).all(rising) {
+            lines.push("lines of a file out of order".into());
+        }
         if self.literal {
             lines.push("literal".into());
         }
@@ -310,9 +315,7 @@ impl Case {
     }
 
     fn run(&self) -> (Found, Found) {
-        let dir = tempfile::tempdir().unwrap();
-        // One spelling of the folder, whatever the temporary folder links to.
-        let dir = dir.path().canonicalize().unwrap();
+        let (_guard, dir) = temporary_folder();
         for entry in self.layout.split_whitespace() {
             if let Some((link, target)) = entry.split_once("->") {
                 fs::create_dir_all(dir.join(link).parent().unwrap()).unwrap();
@@ -386,6 +389,19 @@ fn in_disk_order<'a>(root: &Path, found: &'a Found) -> Vec<&'a str> {
         .filter_map(|path| files.iter().find(|file| *file == path).copied())
         .collect()
 }
+
+/// An empty folder that is in no repository, as the cases expect.
+fn temporary_folder() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    // One spelling of the folder, whatever the temporary folder links to.
+    let path = dir.path().canonicalize().unwrap();
+    let in_repository = path.ancestors().any(|above| above.join(".git").exists());
+    assert!(!in_repository, "{TMPDIR_IN_REPOSITORY}");
+    (dir, path)
+}
+
+const TMPDIR_IN_REPOSITORY: &str =
+    "the temporary folder is inside a git repository; set TMPDIR to a folder outside one";
 
 fn write(dir: &Path, path: &str, content: impl AsRef<[u8]>) {
     let path = dir.join(path);
@@ -847,11 +863,12 @@ fn corpus() {
     });
 }
 
-/// Planted: a row the engine loses, a row it invents, and a listed difference
-/// that is gone.
+/// Planted: a row the engine loses, a row it invents, lines of one file in the
+/// wrong order in either search, and a listed difference that is gone.
 #[test]
 fn an_unlisted_difference_fails() {
-    let same = case("same", "a=foo b=foo", Same(&["a:1:foo", "b:1:foo"]));
+    let rows = &["a:1:foo", "a:2:foo", "b:1:foo"];
+    let same = case("same", "b=foo", Same(rows)).file("a", "foo\nfoo\n");
     let (grep, engine) = same.run();
     assert_eq!(same.check(&grep, &engine), Ok(()));
     let mut shorter = engine.clone();
@@ -860,10 +877,36 @@ fn an_unlisted_difference_fails() {
     let mut longer = engine.clone();
     longer.rows.push(longer.rows[0].clone());
     assert!(same.check(&grep, &longer).is_err());
+    let swapped = |found: &Found| {
+        let mut found = found.clone();
+        let first = found.rows.iter().position(|row| row.path == "a").unwrap();
+        found.rows.swap(first, first + 1);
+        found
+    };
+    assert!(same.check(&grep, &swapped(&engine)).is_err());
+    assert!(same.check(&swapped(&grep), &engine).is_err());
 
-    let rows = &["a:1:foo", "b:1:foo"];
     let listed = case("listed", "", Differs("reason", rows, rows));
     assert!(listed.check(&grep, &engine).is_err());
+}
+
+/// Inside a repository the cases outside one would fail without a reason.
+#[test]
+fn a_temporary_folder_inside_a_repository_is_named_as_the_cause() {
+    let repository = tempfile::tempdir().unwrap();
+    write(repository.path(), ".git/HEAD", "x");
+    for test in ["corpus", "replay_output_is_private"] {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env("TMPDIR", repository.path())
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        // A failed test prints on either stream.
+        let printed = [output.stdout, output.stderr].concat();
+        let printed = String::from_utf8_lossy(&printed);
+        assert!(printed.contains(TMPDIR_IN_REPOSITORY), "{printed}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -984,8 +1027,7 @@ fn replay(root: &Path, replay: &str) -> String {
 #[test]
 fn replay_output_is_private() {
     in_an_empty_home("replay_output_is_private", || {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let (_guard, root) = temporary_folder();
         let secret = "secret-word\n";
         write(&root, "secret-folder/secret-a", secret);
         write(&root, "secret-folder/secret-zero", "secret-word\0\n");
