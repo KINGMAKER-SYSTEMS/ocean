@@ -26,16 +26,9 @@ async fn navigate_and_screenshot() {
 #[tokio::test]
 #[ignore]
 async fn read_page_finds_link() {
-    let cfg = LaunchConfig {
-        profile_dir: std::env::temp_dir().join("ocean-test-profile2"),
-        profile_directory: None,
-        extension_dir: None,
-        chrome_executable: None,
-        headless: true,
-        port: 0,
-    };
-    let h = BrowserHandle::launch(cfg).await.expect("launch");
-    h.navigate("https://example.com").await.expect("nav");
+    // A page of our own: example.com no longer has a link.
+    let html = "<p>An example.</p><a href='#more'>More</a>";
+    let h = open("link", html).await;
     let read = h.read_page(&read_budget(None)).await.expect("read");
     assert!(read.text.to_lowercase().contains("example"));
     assert!(read
