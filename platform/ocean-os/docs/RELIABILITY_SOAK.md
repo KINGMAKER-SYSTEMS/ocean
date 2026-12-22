@@ -74,7 +74,6 @@ it uses 28800.
 ## CI
 
 `cargo test` runs every test target of a package, so the existing CI step
-`cargo test --locked -p ocean-daemon -- --exact --skip ...` in
-`.github/workflows/ci.yml` already runs `soak_faults` in short mode. None of
-its `--skip` names matches a `soak_faults` test, and `long_soak` is `#[ignore]`d
-so CI does not run it. No workflow change is needed.
+`cargo test --locked -p ocean-daemon` in `.github/workflows/ci.yml` already runs
+`soak_faults` in short mode. `long_soak` is `#[ignore]`d, so CI does not run it.
+No workflow change is needed.
