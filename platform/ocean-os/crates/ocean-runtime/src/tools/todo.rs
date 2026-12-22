@@ -191,4 +191,29 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, "'title' must be at most 36 display cells");
     }
+
+    #[test]
+    fn format_list_empty_list() {
+        assert_eq!(format_list(&[]), "(empty)");
+    }
+
+    #[test]
+    fn format_list_numbering_marks_and_title_suffix() {
+        let items = vec![
+            TodoItem {
+                title: None,
+                text: "buy milk".to_string(),
+                done: true,
+            },
+            TodoItem {
+                title: Some("Ship".to_string()),
+                text: "ship it".to_string(),
+                done: false,
+            },
+        ];
+        assert_eq!(
+            format_list(&items),
+            "1 [x] buy milk\n2 [ ] ship it — Ship\n"
+        );
+    }
 }
