@@ -108,7 +108,9 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   a route fell to the 16,384-token mesh default while the picker showed the
   listed context. An `/api/ps` that gets no answer at all (an offline peer)
   ends the probe, so the listing never adds a timeout to such a turn. An
-  explicit `OCEAN_LOCAL_CONTEXT_WINDOWS` entry still wins. Verify with
+  explicit `OCEAN_LOCAL_CONTEXT_WINDOWS` entry still wins. The same probe reads
+  whether the model takes images (`vision` in `/api/show`, `modalities.vision`
+  in `/props`); no answer means text only. Verify with
   `cargo test --locked -p ocean-protocol --lib local_context`.
 - `local_context` probes native routes and shares canonical Ollama names, context parsing and
   llama.cpp no-autoload request construction with daemon discovery.

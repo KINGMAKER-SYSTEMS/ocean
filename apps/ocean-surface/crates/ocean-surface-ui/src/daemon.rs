@@ -2538,6 +2538,9 @@ pub struct Daemon {
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct LocalModelState {
     pub loaded: Option<bool>,
+    /// Whether the model takes images; older daemons do not say.
+    #[serde(default)]
+    pub vision: Option<bool>,
 }
 
 /// A selectable model, mirroring the daemon's KnownModel.
@@ -9885,12 +9888,12 @@ mod tests {
         daemon.endpoint_ready.set(true);
         let response = serde_json::from_value(json!({
             "routes": [
-                {"id":"hot", "tier":"legacy", "local":{"loaded":true}},
+                {"id":"hot", "tier":"legacy", "local":{"loaded":true, "vision":true}},
                 {"id":"cold", "tier":"standard", "local":{"loaded":false}},
                 {"id":"offline", "ready":false}
             ],
             "picker":[{"group":"Local", "models":[
-                {"id":"hot", "tier":"legacy", "local":{"loaded":true}},
+                {"id":"hot", "tier":"legacy", "local":{"loaded":true, "vision":true}},
                 {"id":"cold"}, {"id":"offline"}
             ]}]
         }))
@@ -9903,6 +9906,8 @@ mod tests {
         ] {
             assert_eq!(models[0].tier.as_deref(), Some("legacy"));
             assert_eq!(models[0].local.as_ref().unwrap().loaded, Some(true));
+            assert_eq!(models[0].local.as_ref().unwrap().vision, Some(true));
+            assert_eq!(models[1].local.as_ref().unwrap().vision, None);
             assert_eq!(models[1].tier.as_deref(), Some("standard"));
             assert_eq!(models[1].local.as_ref().unwrap().loaded, Some(false));
             assert_eq!(models[2].ready, Some(false));
