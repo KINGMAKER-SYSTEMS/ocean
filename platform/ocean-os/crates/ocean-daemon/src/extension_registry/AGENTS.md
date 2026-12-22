@@ -10,9 +10,12 @@ schema, digest and descriptor authority in `../extension_registry.rs`.
 - `transaction.rs` owns local quarantine, typed mutations, four-file publication,
   journal recovery, retention and exact grant preview/confirmation, including
   its synthetic in-file fixtures.
+- `startup_tests.rs` covers `recover_at_startup` in the parent reader and
+  `start_extension_host` in `main.rs`; `test_fixture.rs` holds the config folder
+  and canary package that tests outside `transaction.rs` share.
 - Parent contracts are `../../AGENTS.md` and the root-to-crate devlog chain.
-- No HTTP/CLI, AppState, startup composition, live supervisor binding, Git
-  acquisition, package execution or new dependency belongs here.
+- No HTTP/CLI, AppState, live supervisor binding, Git acquisition, package
+  execution or new dependency belongs here. Startup calls `recover` only.
 
 ## Local Contracts
 
@@ -56,6 +59,12 @@ schema, digest and descriptor authority in `../extension_registry.rs`.
   and Linux, fail-closed elsewhere. Preserve the actual-source Windows reader
   and unsupported supervisor behavior. This engine alone does not accept A3a,
   authorize later stages, or release the live migration hold.
+- Startup recovery runs once, awaited, before the supervisor exists. It returns
+  early unless `recovery_needed` finds `extensions/` or an unpublished bootstrap
+  root, so other config folders never gain the acquisition lock file. A busy or
+  failed recovery is logged by code and left to the next change or start.
+- A test that installs a package holds `TEST_GATE_LOCK`, and takes it before the
+  environment lock when it needs both.
 
 ## Work Guidance
 
@@ -76,6 +85,8 @@ schema, digest and descriptor authority in `../extension_registry.rs`.
 
 - `cargo test -p ocean-daemon extension_registry::transaction::tests::a3a_ --locked -- --nocapture --test-threads=1`
 - `cargo test -p ocean-daemon extension_registry:: --locked -- --nocapture --test-threads=1`
+- `cargo test -p ocean-daemon --test extension_startup --locked` starts the real
+  daemon with a malformed journal and without any extension.
 - Daemon all-target Clippy, test linking, workspace test compilation and the
   existing actual-source Windows reader check remain parent-owned checks.
 
