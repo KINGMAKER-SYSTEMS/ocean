@@ -850,3 +850,7 @@ mod openai_client_tests;
 #[cfg(test)]
 #[path = "../tests/voice_speech/fallback.rs"]
 mod fallback_tests;
+
+#[cfg(test)]
+#[path = "../tests/voice_speech/xai_form.rs"]
+mod xai_form_tests;

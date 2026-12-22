@@ -162,7 +162,9 @@ impl AgentTool for ComponentRenderTool {
                     "description": "If true, overwrite existing component with this id"
                 }
             },
-            "required": ["id", "kind", "props"]
+            // `props` defaults to `{}` in `execute`, so the schema must not
+            // require it: the agent loop refuses calls missing a required key.
+            "required": ["id", "kind"]
         })
     }
 
@@ -618,14 +620,14 @@ mod tests {
         }
     }
 
-    /// `props` defaults to empty object when not supplied (the tool signature
-    /// says it's required, but the implementation copes).
+    /// `props` defaults to empty object when not supplied, and the schema
+    /// does not require it (the agent loop refuses calls missing a required key).
     #[tokio::test]
     async fn component_render_missing_props_defaults_to_empty() {
         let tool = ComponentRenderTool;
-        // Even though the schema says "required":["id","kind","props"], the
-        // execute fn uses `args.get("props").cloned().unwrap_or(…)` and won't
-        // reject a missing props key.
+        // The execute fn uses `args.get("props").cloned().unwrap_or(…)`; the
+        // schema's `required` list matches (no `props`).
+        assert_eq!(tool.parameters()["required"], json!(["id", "kind"]));
         let args = json!({ "id": "comp-1", "kind": "table" });
         let res = tool
             .execute("call-1", args)

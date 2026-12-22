@@ -1523,3 +1523,13 @@ time on a seeded virtual-second `Schedule` (`OCEAN_SOAK_SECS`, default 120;
 report), and classifies each result through `/v1/agent/events` `Last-Event-ID`
 replay as `Resumed`, `Escalated`, or `SilentStall`. The soak fails on any
 `SilentStall`. Run it with `cargo test -p ocean-daemon --test soak_faults`.
+
+Issue #2219 adds the real `Restart` and `NetworkLoss` faults to that harness
+(`RestartFault`, `NetworkLossFault`). The model stub sits behind a controllable
+loopback `Proxy`; `DaemonControl` SIGKILLs the daemon child by PID and respawns
+it on the same state dir and port. Restart is `Resumed` when the one
+`ocean.turn_continued` continuation streams the reply once, `Escalated` when the
+interrupted turn shows `daemon_restarted` on the session. Network loss is
+`Resumed` when the turn after an idle outage completes, `Escalated` when an
+in-flight turn ends with a visible provider failure and the next turn completes.
+Run them with `cargo test -p ocean-daemon --test soak_faults -- restart network`.

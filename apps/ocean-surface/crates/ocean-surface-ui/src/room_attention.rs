@@ -124,12 +124,20 @@ pub async fn fetch_inbox(base: &str) -> Result<Vec<InboxItem>, String> {
     }
 }
 
-pub async fn search_room(base: &str, key: &str, query: &str) -> Result<Vec<RoomMessage>, String> {
-    let url = format!(
+pub fn room_search_url(base: &str, key: &str, query: &str) -> String {
+    format!(
         "{base}/v1/rooms/persistent/{}/search?q={}&limit=50",
         encode(key),
         encode(query.trim())
-    );
+    )
+}
+
+pub fn room_prefs_url(base: &str, key: &str) -> String {
+    format!("{base}/v1/rooms/persistent/{}/prefs", encode(key))
+}
+
+pub async fn search_room(base: &str, key: &str, query: &str) -> Result<Vec<RoomMessage>, String> {
+    let url = room_search_url(base, key, query);
     match Request::get(&url).send().await {
         Ok(r) if r.ok() => r
             .json::<SearchEnvelope>()
@@ -143,7 +151,7 @@ pub async fn search_room(base: &str, key: &str, query: &str) -> Result<Vec<RoomM
 
 pub async fn put_prefs(base: &str, key: &str, prefs: RoomPrefs) -> Result<RoomPrefs, String> {
     let body = serde_json::to_string(&prefs).map_err(|_| UNREACHABLE.to_string())?;
-    let request = Request::put(&format!("{base}/v1/rooms/persistent/{}/prefs", encode(key)))
+    let request = Request::put(&room_prefs_url(base, key))
         .header("content-type", "application/json")
         .body(body)
         .map_err(|_| UNREACHABLE.to_string())?;
@@ -504,6 +512,36 @@ mod tests {
             "http://127.0.0.1:4780/v1/rooms/inbox?limit=50"
         );
         assert!(!inbox_url("").contains("/persistent/"));
+    }
+
+    #[test]
+    fn room_search_url_trims_and_encodes_the_query() {
+        let url = room_search_url("http://h", "general", "  a b&c#d  ");
+        assert!(url.starts_with("http://h/v1/rooms/persistent/general/search?q="));
+        let q = url.split("?q=").nth(1).unwrap();
+        assert_eq!(q, format!("{}&limit=50", encode("a b&c#d")));
+        let value = q.strip_suffix("&limit=50").unwrap();
+        assert!(!value.contains([' ', '&', '#']));
+        assert!(!value.starts_with(encode(" ").as_str()));
+        assert!(url.ends_with("&limit=50"));
+    }
+
+    #[test]
+    fn room_urls_keep_the_key_one_path_segment() {
+        let search = room_search_url("http://h", "a/b c", "x");
+        let prefs = room_prefs_url("http://h", "a/b c");
+        let rest = search
+            .strip_prefix("http://h/v1/rooms/persistent/")
+            .unwrap();
+        assert_eq!(rest.split('/').count(), 2);
+        assert!(rest.starts_with(&encode("a/b c")));
+        assert!(!prefs.contains("a/b"));
+        assert!(!prefs.contains(' '));
+        assert_eq!(
+            prefs,
+            format!("http://h/v1/rooms/persistent/{}/prefs", encode("a/b c"))
+        );
+        assert!(room_prefs_url("http://h", "general").ends_with("/general/prefs"));
     }
 
     fn run(agent: &str, state: RoomAgentRunState) -> RoomAgentRun {
