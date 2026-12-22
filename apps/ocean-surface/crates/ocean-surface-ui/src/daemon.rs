@@ -285,8 +285,7 @@ pub struct ComponentEventRequest {
 // so this WASM crate can deserialize the EXACT JSON the daemon streams on a
 // `surface_patch` SSE frame — without taking a build dependency on the ocean-os
 // workspace (this crate already mirrors every other daemon wire type the same
-// way: `ToolCallSummary`, `ToolResult`, etc.). The GPUI shell carries the same
-// mirror in `ocean-gui/src/shell/canvas/patch.rs`; the wire contract is fixed in
+// way: `ToolCallSummary`, `ToolResult`, etc.). The wire contract is fixed in
 // `ocean-os/crates/ocean-agent-sdk/src/lib.rs`.
 //
 // Wire-contract notes (must match the SDK or patches silently route to `Other`):
@@ -519,7 +518,7 @@ impl SurfacePatch {
 
 // ---------------------------------------------------------------------------
 // Convergent-merge types (OCEAN-270) — mirror of
-// `ocean-agent-sdk::surface_merge`, exactly as the native `ocean-gui` mirror.
+// `ocean-agent-sdk::surface_merge`.
 //
 // The web surface folds the agent patch stream into a `WebCanvasLedger`; this is
 // the per-component LWW that makes two concurrent edits to the same component
@@ -696,10 +695,9 @@ pub struct SurfacePatchEnvelope {
     pub version: Option<ComponentVersion>,
 }
 
-/// One canvas patch the web surface has received and stored for rendering. The
-/// full GPUI-style canvas (a `CanvasLedger` with placement, hit-testing, and a
-/// rendered scene) is not yet ported to the web; this keeps the daemon's patch
-/// stream visible (and inspectable) on the web surface instead of dropping it.
+/// One canvas patch the web surface has received and stored for rendering. This
+/// keeps the daemon's patch stream visible (and inspectable) on the web surface
+/// instead of dropping it; `crate::canvas` folds the entries into a scene.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CanvasPatchEntry {
     /// Canvas this patch targets (e.g. `canvas:main`).
@@ -818,8 +816,7 @@ pub enum AgentEvent {
     /// The agent applied one or more validated patches to a canvas surface
     /// (GPUI Masterbuild Slice 3, daemon side). Each patch is a fully-stamped
     /// [`SurfacePatchEnvelope`] (session/surface/canvas/actor/timestamp). The
-    /// GPUI native shell applies these to its `CanvasLedger`; the web surface
-    /// records them into `canvas_patches` and renders a basic representation.
+    /// surface records them into `canvas_patches` and renders them.
     ///
     /// This mirrors the daemon's `AgentTurnEvent::SurfacePatch` wire shape
     /// exactly (`ocean-os/crates/ocean-agent-sdk/src/lib.rs`, internally tagged
@@ -2480,10 +2477,8 @@ pub struct Daemon {
     /// re-sending on every signal tick.
     queue_retry_pending: RwSignal<bool>,
     /// Canvas patches the agent has applied this session, oldest first
-    /// (OCEAN-178). Populated from the daemon's `surface_patch` SSE event. The
-    /// GPUI native shell renders these on a full `CanvasLedger`; the web surface
-    /// renders a basic representation of the patch stream so the data is no
-    /// longer silently dropped at the transport layer. Reset on session change.
+    /// (OCEAN-178). Populated from the daemon's `surface_patch` SSE event and
+    /// rendered by `crate::canvas`. Reset on session change.
     pub canvas_patches: RwSignal<Vec<CanvasPatchEntry>>,
     /// Pinned widgets docked in the persistent rail (map/player/metrics that
     /// stay visible across turns, outside the chat scroll). A `component_render`
@@ -7698,8 +7693,8 @@ fn apply_event(
             // Surface a failed turn instead of silently flipping `streaming`
             // off. The daemon reports `status`/`error` on the finish frame; a
             // turn that errored or was cancelled previously just stopped with no
-            // feedback, leaving the user staring at a dead composer. Mirror the
-            // GPUI shell, which puts the error in its status line (OCEAN-100).
+            // feedback, leaving the user staring at a dead composer. Put the
+            // error in the status line (OCEAN-100).
             // Daemon `AgentTurnStatus` is one of completed/failed/cancelled.
             //
             // The header status line is part of the live-turn projection, so
@@ -7861,12 +7856,9 @@ fn apply_event(
         AgentEvent::SurfacePatch {
             canvas_id, patches, ..
         } => {
-            // The agent applied canvas patches this turn (OCEAN-178). The GPUI
-            // native shell replays each envelope through a full `CanvasLedger`;
-            // the web surface doesn't have that ledger/renderer yet, so we record
-            // each patch into `canvas_patches` and render a basic representation.
-            // The point of this ticket is that these frames are no longer dropped
-            // at the transport layer — the data is now visible on the web surface.
+            // The agent applied canvas patches this turn (OCEAN-178). Record each
+            // patch into `canvas_patches`; `crate::canvas` folds and draws them, so
+            // these frames are not dropped at the transport layer.
             canvas_patches.update(|entries| {
                 for envelope in patches {
                     entries.push(CanvasPatchEntry {

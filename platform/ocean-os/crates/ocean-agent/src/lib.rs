@@ -702,7 +702,7 @@ pub struct AgentRuntime {
     test_compact_provider: Option<TestCompactProvider>,
     /// Test-only scripted provider for ordinary turns, so a turn that completes
     /// some rounds and then fails can be driven through `prompt`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-observe"))]
     test_turn_provider: Option<TestCompactProvider>,
     /// Injected after the accepted-user checkpoint, before any provider/tool work.
     #[cfg(test)]
@@ -716,11 +716,11 @@ pub struct AgentRuntime {
 
 /// Debug-opaque wrapper so the `dyn Provider` test seam doesn't break
 /// `AgentRuntime`'s `#[derive(Debug)]`.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-observe"))]
 #[derive(Clone)]
 struct TestCompactProvider(Arc<dyn ocean_protocol::Provider>);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-observe"))]
 impl std::fmt::Debug for TestCompactProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("TestCompactProvider")
@@ -737,6 +737,13 @@ impl AgentRuntime {
     /// registry with `.with_extensions().await` right after construction.
     pub fn from_env() -> anyhow::Result<Self> {
         Self::with_config_dir(config_dir_from_env())
+    }
+
+    /// Test-only: script the provider behind real-loop turns, so dependent
+    /// crates' tests can observe what a turn sends it.
+    #[cfg(any(test, feature = "test-observe"))]
+    pub fn set_test_turn_provider(&mut self, provider: Arc<dyn ocean_protocol::Provider>) {
+        self.test_turn_provider = Some(TestCompactProvider(provider));
     }
 
     /// Build the runtime rooted at an explicit config dir instead of the
@@ -778,7 +785,7 @@ impl AgentRuntime {
             test_env: None,
             #[cfg(test)]
             test_compact_provider: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-observe"))]
             test_turn_provider: None,
             #[cfg(test)]
             test_dispatch_status: HashMap::new(),
@@ -4123,7 +4130,7 @@ impl AgentRuntime {
                 ocean_runtime::FakeToolProvider::surface(),
             ));
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-observe"))]
         if let Some(provider) = self.test_turn_provider.as_ref() {
             cfg = cfg.with_provider(provider.0.clone());
         }

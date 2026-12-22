@@ -30,7 +30,7 @@
 //!    `[0-9a-f]{32}` before every filesystem call, because "it was safe when we
 //!    minted it" is not a property the URL parser preserves.
 //! 2. **The DECLARED content type is recorded and never acted on.** The daemon
-//!    serves browser origins (loopback, `chrome-extension://`,
+//!    serves browser origins (loopback, the Ocean extension,
 //!    `tauri://localhost`), so echoing an uploader-declared `text/html` back on
 //!    a download is stored XSS against ocean-surface. What a download serves is
 //!    therefore either `application/octet-stream` or a type DERIVED FROM THE
