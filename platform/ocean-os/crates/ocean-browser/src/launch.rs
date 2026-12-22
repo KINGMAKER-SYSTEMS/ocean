@@ -3,6 +3,13 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+use std::ffi::{CStr, CString};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
+use std::os::unix::io::{AsRawFd, FromRawFd};
+
 use chromiumoxide::browser::{Browser, BrowserConfig};
 use futures::StreamExt;
 
@@ -449,13 +456,326 @@ fn validate_seed_env(
     Ok(())
 }
 
+/// Chrome runtime artifacts that a live profile writes and a fresh session
+/// must never inherit: a stale singleton lock or devtools port would make the
+/// copy fight the seed's Chrome or attach to the wrong instance.
+const SKIPPED_SEED_ENTRIES: &[&str] = &[
+    "DevToolsActivePort",
+    "LOCK",
+    "RunningChromeVersion",
+    "SingletonCookie",
+    "SingletonLock",
+    "SingletonSocket",
+];
+
+/// Wraps a seed-copy failure. `io::Error`'s Display is stable system text (an
+/// errno string) and carries no paths or credentials.
+fn copy_error(context: &str, error: &std::io::Error) -> BrowserError {
+    // io::Error's Display already carries the errno ("… (os error 2)"), which
+    // `vanish_from_copy_error` reads back; it is stable system text with no
+    // paths or credentials.
+    BrowserError::Launch(format!("could not copy seed profile {context}: {error}"))
+}
+
+/// mode_t-typed file-type mask so the comparisons compile identically where
+/// `libc` types `st_mode` as `u16` (macOS) or `u32` (Linux).
+#[cfg(unix)]
+const SEED_MODE_TYPE_MASK: libc::mode_t = libc::S_IFMT as libc::mode_t;
+
+/// Copies the validated seed profile into the fresh destination directory.
+/// Only regular files and directories move: Chrome runtime artifacts, sockets,
+/// FIFOs and symlinks (including broken links) are skipped, so the copy can
+/// never drag in live handles or follow links out of the seed. Source entries
+/// open read-only and every destination file is created new; the seed is
+/// never written to.
+#[cfg(unix)]
+fn copy_profile_tree(src: &Path, dst: &Path) -> Result<(), BrowserError> {
+    let source = CString::new(src.as_os_str().as_bytes())
+        .map_err(|_| BrowserError::Launch("seed profile path contains an embedded NUL".into()))?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+    let root = open_entry(libc::AT_FDCWD, &source, flags)?;
+    copy_dir_fd(&root, dst)
+}
+
+/// Recursively copies one open seed directory (the caller keeps `src_fd`
+/// open) into the existing destination directory `dst`.
+#[cfg(unix)]
+fn copy_dir_fd(src_fd: &std::fs::File, dst: &Path) -> Result<(), BrowserError> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    for name in list_dir_names(src_fd.as_raw_fd())? {
+        if SKIPPED_SEED_ENTRIES
+            .iter()
+            .any(|skipped| skipped.as_bytes() == name.as_bytes())
+        {
+            continue;
+        }
+        let stat = match fstat_entry(src_fd.as_raw_fd(), &name) {
+            Ok(stat) => stat,
+            Err(ref error) if skip_vanished_open(error) => continue,
+            Err(error) => return Err(copy_error("could not inspect a seed entry", &error)),
+        };
+        let kind = stat.st_mode & SEED_MODE_TYPE_MASK;
+        if kind == libc::S_IFDIR as libc::mode_t {
+            let child_dst = dst.join(os_name(&name));
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder
+                .create(&child_dst)
+                .map_err(|error| copy_error("could not create a profile directory", &error))?;
+            let child_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+            let child = match open_entry(src_fd.as_raw_fd(), &name, child_flags) {
+                Ok(child) => child,
+                Err(ref error)
+                    if error
+                        .to_string()
+                        .contains("could not open a seed entry: No such file") =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            copy_dir_fd(&child, &child_dst)?;
+        } else if kind == libc::S_IFREG as libc::mode_t {
+            copy_regular_file(src_fd.as_raw_fd(), &name, dst)?;
+        }
+        // Sockets, FIFOs, devices and symlinked entries (never followed) stay
+        // behind: live endpoints must never be copied into a new session.
+    }
+    Ok(())
+}
+
+/// Opens `name` relative to `parent_fd` — fd-relative, so traversal cannot be
+/// redirected by renamed ancestors — with the caller's flags (pass
+/// `O_NOFOLLOW`/`O_DIRECTORY` as needed). `O_CLOEXEC` is always added and the
+/// returned descriptor is owned by the caller.
+#[cfg(unix)]
+fn open_entry(
+    parent_fd: libc::c_int,
+    name: &CStr,
+    flags: libc::c_int,
+) -> Result<std::fs::File, BrowserError> {
+    let io_result = || -> Result<std::fs::File, std::io::Error> {
+        loop {
+            // SAFETY: `name` is NUL-terminated for the duration of the call and
+            // the returned descriptor (or -1) is owned by this function.
+            let fd = unsafe { libc::openat(parent_fd, name.as_ptr(), flags | libc::O_CLOEXEC) };
+            if fd >= 0 {
+                // SAFETY: `fd` is a freshly opened descriptor owned exclusively here.
+                return Ok(unsafe { std::fs::File::from_raw_fd(fd) });
+            }
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(error);
+        }
+    };
+    io_result().map_err(|error| copy_error("could not open a seed entry", &error))
+}
+
+/// `fstatat` with `AT_SYMLINK_NOFOLLOW`: the entry's own type, so a symlink
+/// is reported as a link and never followed.
+#[cfg(unix)]
+fn fstat_entry(parent_fd: libc::c_int, name: &CStr) -> Result<libc::stat, std::io::Error> {
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `parent_fd` is an open descriptor owned by the caller and
+    // `stat` is a valid, correctly sized output buffer.
+    if unsafe {
+        libc::fstatat(
+            parent_fd,
+            name.as_ptr(),
+            &mut stat,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == 0
+    {
+        Ok(stat)
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Snapshots the entry names of an open directory. The descriptor is
+/// duplicated for `fdopendir` because it takes ownership of the stream's
+/// descriptor, while the caller keeps opening children relative to the
+/// original.
+#[cfg(unix)]
+fn list_dir_names(dir_fd: libc::c_int) -> Result<Vec<CString>, BrowserError> {
+    // SAFETY: `dir_fd` is an open descriptor owned by the caller; `dup`
+    // yields an independent descriptor or -1.
+    let duplicate = unsafe { libc::dup(dir_fd) };
+    if duplicate < 0 {
+        let error = std::io::Error::last_os_error();
+        return Err(copy_error("could not list a seed directory", &error));
+    }
+    // SAFETY: `duplicate` is a freshly duped directory descriptor; fdopendir
+    // takes ownership and `closedir` releases it on every return path.
+    let stream = unsafe { libc::fdopendir(duplicate) };
+    if stream.is_null() {
+        let error = std::io::Error::last_os_error();
+        // SAFETY: fdopendir failed, so the duplicated descriptor is still ours.
+        unsafe { libc::close(duplicate) };
+        return Err(copy_error("could not list a seed directory", &error));
+    }
+    let mut names = Vec::new();
+    loop {
+        // SAFETY: `stream` is a valid directory stream; readdir returns NULL
+        // at the end of the stream.
+        let entry = unsafe { libc::readdir(stream) };
+        if entry.is_null() {
+            break;
+        }
+        // SAFETY: `dirent::d_name` is NUL-terminated while the stream is open.
+        let raw_name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if raw_name.to_bytes() == b"." || raw_name.to_bytes() == b".." {
+            continue;
+        }
+        match CString::new(raw_name.to_bytes()) {
+            Ok(name) => names.push(name),
+            Err(_) => {
+                // SAFETY: closing the stream this function created.
+                unsafe { libc::closedir(stream) };
+                return Err(BrowserError::Launch(
+                    "could not copy a seed entry whose name contains a NUL".into(),
+                ));
+            }
+        }
+    }
+    // SAFETY: `stream` came from fdopendir and is closed exactly once.
+    if unsafe { libc::closedir(stream) } != 0 {
+        let error = std::io::Error::last_os_error();
+        return Err(copy_error(
+            "could not finish listing a seed directory",
+            &error,
+        ));
+    }
+    Ok(names)
+}
+
+/// Copies one regular seed file next to `dst_dir` under the same name. The
+/// destination is created with `create_new`, so an existing file can never be
+/// opened for writing and nothing outside the fresh session is touched.
+#[cfg(unix)]
+fn copy_regular_file(
+    parent_fd: libc::c_int,
+    name: &CStr,
+    dst_dir: &Path,
+) -> Result<(), BrowserError> {
+    let mut source = match open_entry(parent_fd, name, libc::O_RDONLY | libc::O_NOFOLLOW) {
+        Ok(source) => source,
+        // A source the seed already deleted (ENOENT) is simply absent from the
+        // copy; every other open failure — EACCES, EIO, EPERM — aborts it.
+        Err(ref error) if vanish_from_copy_error(error) => {
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    let destination_path = dst_dir.join(os_name(name));
+    let mut destination = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&destination_path)
+    }
+    .map_err(|error| copy_error("could not create a profile file", &error))?;
+    std::io::copy(&mut source, &mut destination)
+        .map_err(|error| copy_error("could not copy a profile file", &error))?;
+    Ok(())
+}
+
+/// The dirent name as an `OsString` for destination path joins.
+#[cfg(unix)]
+fn os_name(name: &CStr) -> std::ffi::OsString {
+    std::ffi::OsStr::from_bytes(name.to_bytes()).to_os_string()
+}
+
+/// Checks the wrapped errno inside a `copy_error` message (io::Error's
+/// Display already ends in "os error N"). Only vanish codes pass; the copy
+/// aborts on everything else. Returns false when the text carries no errno.
+#[cfg(unix)]
+fn vanish_from_copy_error(error: &BrowserError) -> bool {
+    let text = error.to_string();
+    let index = match text.rfind("(os error ") {
+        Some(index) => index + "(os error ".len(),
+        None => return false,
+    };
+    let digits: String = text[index..]
+        .chars()
+        .take_while(|character| character.is_ascii_digit())
+        .collect();
+    let code: i32 = digits.parse().unwrap_or(0);
+    matches!(code, libc::ENOENT | libc::ENOTDIR)
+}
+
+/// A seed entry that Chrome deletes between listing and opening is treated as
+/// simply absent from the copy; anything else aborts the copy.
+#[cfg(unix)]
+fn skip_vanished_open(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::ENOENT) | Some(libc::ENOTDIR)
+    )
+}
+
+/// Portable fallback with the same contract as the Unix traversal: regular
+/// files and directories only, runtime artifacts and every other entry type
+/// skipped.
+#[cfg(not(unix))]
+fn copy_profile_tree(src: &Path, dst: &Path) -> Result<(), BrowserError> {
+    copy_directory_fallback(src, dst)
+}
+
+#[cfg(not(unix))]
+fn copy_directory_fallback(src: &Path, dst: &Path) -> Result<(), BrowserError> {
+    let entries = std::fs::read_dir(src)
+        .map_err(|error| copy_error("could not list a seed directory", &error))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| copy_error("could not list a seed directory", &error))?;
+        let name = entry.file_name();
+        if SKIPPED_SEED_ENTRIES
+            .iter()
+            .any(|skipped| std::ffi::OsStr::new(skipped) == name.as_os_str())
+        {
+            continue;
+        }
+        let file_type = entry
+            .file_type()
+            .map_err(|error| copy_error("could not inspect a seed entry", &error))?;
+        let child_src = src.join(&name);
+        let child_dst = dst.join(&name);
+        if file_type.is_dir() {
+            std::fs::create_dir(&child_dst)
+                .map_err(|error| copy_error("could not create a profile directory", &error))?;
+            copy_directory_fallback(&child_src, &child_dst)?;
+        } else if file_type.is_file() {
+            let mut source = std::fs::File::open(&child_src)
+                .map_err(|error| copy_error("could not open a seed entry", &error))?;
+            let mut destination = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&child_dst)
+                .map_err(|error| copy_error("could not create a profile file", &error))?;
+            std::io::copy(&mut source, &mut destination)
+                .map_err(|error| copy_error("could not copy a profile file", &error))?;
+        }
+        // Symlinks and every other entry type stay behind.
+    }
+    Ok(())
+}
+
 /// Prepares an isolated Chrome profile directory under `temp_root` (or the
 /// system temp dir). An optional seed profile is validated before the
 /// destination is created: it must be an existing directory outside every
 /// everyday Chrome user-data root (macOS, Linux and Windows defaults plus
 /// configured roots, release channels and symlink aliases), and the temporary
-/// root must not be located inside the seed. The validated seed is not copied
-/// yet (see #2017): the returned session directory stays empty.
+/// root must not be located inside the seed. The validated seed is then
+/// copied recursively into the fresh directory (see [`copy_profile_tree`]):
+/// the seed is only ever read, runtime artifacts and special files are
+/// skipped, and a copy that fails partway drops the destination guard so no
+/// partial profile survives.
 pub fn prepare_isolated_profile(
     temp_root: Option<&Path>,
     seed_profile: Option<&Path>,
@@ -470,6 +790,14 @@ pub fn prepare_isolated_profile(
         validate_seed(seed, &root)?;
     }
     let dir = create_session_dir(&root)?;
+    if let Some(seed) = seed_profile {
+        if let Err(error) = copy_profile_tree(seed, dir.path()) {
+            // Dropping the guard removes the partial destination; a failed
+            // copy never leaves session state behind.
+            drop(dir);
+            return Err(error);
+        }
+    }
     Ok(dir)
 }
 
@@ -738,6 +1066,183 @@ mod tests {
         std::fs::remove_dir_all(&home).unwrap();
         std::fs::remove_dir_all(&xdg).unwrap();
         std::fs::remove_dir_all(&temp_root).unwrap();
+    }
+
+    fn seed_file(path: &Path, contents: &[u8]) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, contents).unwrap();
+    }
+
+    /// Every seed entry as `relative path -> kind, length, checksum and
+    /// mtime`, so a copy that touched the seed drifts this snapshot.
+    fn seed_snapshot(root: &Path) -> std::collections::BTreeMap<String, String> {
+        fn walk(dir: &Path, prefix: &str, out: &mut std::collections::BTreeMap<String, String>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let rel = format!("{prefix}/{}", entry.file_name().to_string_lossy());
+                let meta = entry.metadata().unwrap();
+                let value = if meta.file_type().is_symlink() {
+                    format!(
+                        "symlink {:?}",
+                        std::fs::read_link(entry.path())
+                            .map(|target| target.to_string_lossy().into_owned())
+                    )
+                } else if meta.is_dir() {
+                    walk(&entry.path(), &rel, out);
+                    "dir".to_string()
+                } else if meta.is_file() {
+                    let bytes = std::fs::read(entry.path()).unwrap();
+                    let checksum: u64 = bytes.iter().map(|&byte| u64::from(byte)).sum();
+                    format!("file len {} sum {checksum}", meta.len())
+                } else {
+                    "special".to_string()
+                };
+                let mtime = meta
+                    .modified()
+                    .unwrap()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos();
+                out.insert(rel, format!("{value} at {mtime}"));
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        walk(root, "", &mut out);
+        out
+    }
+
+    #[test]
+    fn copy_profile_tree_copies_nested_regular_files() {
+        let root = scratch_root("copy-nested");
+        let seed = root.join("seed");
+        let dst = root.join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+        seed_file(&seed.join("a.txt"), b"alpha");
+        seed_file(&seed.join("Default/Preferences"), b"{}");
+        seed_file(&seed.join("Default/Network/Cookies"), b"cookie-bytes");
+        copy_profile_tree(&seed, &dst).unwrap();
+        assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), b"alpha");
+        assert_eq!(
+            std::fs::read(dst.join("Default/Preferences")).unwrap(),
+            b"{}"
+        );
+        assert_eq!(
+            std::fs::read(dst.join("Default/Network/Cookies")).unwrap(),
+            b"cookie-bytes"
+        );
+        // The copy is one-way: destination writes never reach the seed.
+        std::fs::write(dst.join("session-only"), b"fresh").unwrap();
+        assert!(!seed.join("session-only").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn copy_profile_tree_leaves_the_seed_untouched() {
+        let root = scratch_root("copy-immutable");
+        let seed = root.join("seed");
+        seed_file(&seed.join("Local State"), b"state");
+        seed_file(&seed.join("Default/Preferences"), b"{}");
+        seed_file(&seed.join("Default/History"), b"history-bytes");
+        let before = seed_snapshot(&seed);
+        let dst = root.join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+        copy_profile_tree(&seed, &dst).unwrap();
+        // Checksums and mtimes: a copy that wrote to or re-timed the seed
+        // would drift this snapshot.
+        assert_eq!(seed_snapshot(&seed), before);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_profile_tree_skips_runtime_artifacts_and_special_files() {
+        let root = scratch_root("copy-skip");
+        let seed = root.join("seed");
+        let dst = root.join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+        seed_file(&seed.join("Default/Preferences"), b"{}");
+        // Runtime artifacts, by name, regardless of what they are on disk.
+        seed_file(&seed.join("SingletonCookie"), b"cookie");
+        seed_file(&seed.join("DevToolsActivePort"), b"9222\n");
+        seed_file(&seed.join("LOCK"), b"lock");
+        seed_file(&seed.join("RunningChromeVersion"), b"141.0.0.0");
+        // A broken link and a link to a real seed file must both be skipped
+        // without being followed.
+        std::os::unix::fs::symlink("no-such-target", seed.join("SingletonLock").as_path()).unwrap();
+        std::os::unix::fs::symlink(
+            "Default/Preferences",
+            seed.join("SingletonSocket").as_path(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("Default/Preferences", seed.join("linked-file").as_path())
+            .unwrap();
+        let fifo = seed.join("feature-fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success(),
+            "mkfifo must create the special-file fixture"
+        );
+
+        copy_profile_tree(&seed, &dst).unwrap();
+
+        assert_eq!(
+            std::fs::read(dst.join("Default/Preferences")).unwrap(),
+            b"{}"
+        );
+        for skipped in [
+            "SingletonLock",
+            "SingletonSocket",
+            "SingletonCookie",
+            "DevToolsActivePort",
+            "LOCK",
+            "RunningChromeVersion",
+            "linked-file",
+            "feature-fifo",
+        ] {
+            // symlink_metadata sees even a broken link left behind.
+            assert!(
+                dst.join(skipped).symlink_metadata().is_err(),
+                "{skipped} must not be copied"
+            );
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_seed_copy_removes_the_partial_destination() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = scratch_root("copy-fail");
+        let seed = root.join("seed");
+        seed_file(&seed.join("readable"), b"ok");
+        seed_file(&seed.join("Default/locked"), b"secret");
+        let locked = seed.join("Default/locked");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // A privileged process ignores the mode bit; the forced error is only
+        // provable for ordinary users.
+        if std::fs::read(&locked).is_ok() {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::remove_dir_all(&root).unwrap();
+            return;
+        }
+        let error = prepare_isolated_profile(Some(&root), Some(&seed)).unwrap_err();
+        assert!(error.to_string().contains("could not copy seed profile"));
+        // The guard was dropped mid-copy: nothing but the seed itself remains
+        // under the temporary root.
+        assert_eq!(
+            std::fs::read_dir(&root)
+                .unwrap()
+                .flat_map(Result::ok)
+                .count(),
+            1
+        );
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[cfg(unix)]

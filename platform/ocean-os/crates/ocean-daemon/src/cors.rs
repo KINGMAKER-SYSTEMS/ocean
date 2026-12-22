@@ -1,9 +1,14 @@
 //! Browser-origin trust policy for the daemon's global CORS middleware.
 
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 
 use axum::http::{header, HeaderValue, Method};
 use tower_http::cors::{AllowOrigin, CorsLayer};
+
+/// The Ocean side-panel extension's Chrome ID, fixed by the public `key` in
+/// `apps/ocean-surface/extension/manifest.json` (a test derives one from the
+/// other). It is the only extension trusted without operator configuration.
+pub(crate) const OCEAN_EXTENSION_ID: &str = "iceinejoihmodmloohgboeheflhcdgmg";
 
 /// The one browser-origin trust set the daemon enforces, shared by the CORS
 /// layer and the cross-site write guard (`cross_site_write.rs`) so the two can
@@ -93,9 +98,8 @@ pub(super) fn parse_allowed_origins(raw: &str) -> Vec<String> {
 ///    `http://127.0.0.1:*`, `http://[::1]:*` (and their `https` forms). This
 ///    covers the browser PWA however it's served (`trunk serve` :8080, vite
 ///    :5173, the surface proxy :8790) without hardcoding ports.
-/// 2. Any `chrome-extension://...` origin — the Ocean side-panel extension runs
-///    from a per-install id we can't enumerate, and it already declares the
-///    daemon in its MV3 `host_permissions`/CSP `connect-src`.
+/// 2. The Ocean side-panel extension, `chrome-extension://` followed by
+///    [`OCEAN_EXTENSION_ID`]. Every other extension is an unknown origin.
 /// 3. The Tauri desktop shell's webview origin — `tauri://localhost` (macOS /
 ///    Linux custom protocol) and `https://tauri.localhost` (Windows). The
 ///    shell hosts the same Leptos bundle as the PWA but serves it from the
@@ -114,13 +118,33 @@ fn is_trusted_origin(origin: &HeaderValue, extra: &[String]) -> bool {
 
 /// String form of [`is_trusted_origin`], shared with [`BrowserOrigins::trusts`].
 fn is_trusted_origin_str(origin: &str, extra: &[String]) -> bool {
-    is_loopback_origin(origin)
-        || origin.starts_with("chrome-extension://")
+    let trusted = is_loopback_origin(origin)
+        || origin.strip_prefix("chrome-extension://") == Some(OCEAN_EXTENSION_ID)
         || origin == "tauri://localhost"
         || origin == "https://tauri.localhost"
         || extra
             .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(origin))
+            .any(|allowed| allowed.eq_ignore_ascii_case(origin));
+    if !trusted && origin.starts_with("chrome-extension://") {
+        log_refused_extension(origin);
+    }
+    trusted
+}
+
+/// Say once per process how to get a refused extension in: this runs on every
+/// request, and a side panel installed before the ID was fixed keeps asking.
+fn log_refused_extension(origin: &str) {
+    static LOGGED: Once = Once::new();
+    LOGGED.call_once(|| {
+        // The header is caller-controlled; a real extension origin is 51 chars.
+        let origin: String = origin.chars().take(64).collect();
+        tracing::warn!(
+            %origin,
+            "refused a Chrome extension origin: if this is the Ocean side panel, reload the \
+             extension once from the updated folder; to allow another extension, add its \
+             full origin to OCEAN_ALLOWED_ORIGINS and restart the daemon"
+        );
+    });
 }
 
 /// True for `http(s)://localhost|127.0.0.1|[::1]` with any (or no) port. Matches
@@ -172,7 +196,7 @@ mod tests {
             "http://localhost:5173",
             "http://127.0.0.1:8790",
             "http://[::1]:8080",
-            "chrome-extension://abc",
+            "chrome-extension://iceinejoihmodmloohgboeheflhcdgmg",
             "tauri://localhost",
             "https://tauri.localhost",
         ] {
@@ -200,7 +224,7 @@ mod tests {
         let extra: Vec<String> = vec![];
         for o in [
             "http://localhost:8080",  // trunk serve (PWA)
-            "http://localhost:5173",  // vite (canvas-web)
+            "http://localhost:5173",  // vite dev server
             "http://127.0.0.1:8790",  // surface proxy
             "http://127.0.0.1:4780",  // daemon itself
             "https://localhost:3000", // https loopback
@@ -214,13 +238,37 @@ mod tests {
         }
     }
 
+    /// Chrome's ID for a keyed extension: the first 16 bytes of SHA-256 over
+    /// the DER public key, each nibble mapped to `a`-`p`.
     #[test]
-    fn cors_allows_chrome_extension_origin() {
-        let extra: Vec<String> = vec![];
-        assert!(
-            is_trusted_origin(&origin("chrome-extension://abcdefghijklmnop"), &extra),
-            "the Ocean side-panel extension origin must be allowed"
-        );
+    fn extension_id_matches_the_manifest_key() {
+        use base64::Engine as _;
+        use sha2::{Digest, Sha256};
+
+        let manifest: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../../apps/ocean-surface/extension/manifest.json"
+        ))
+        .unwrap();
+        let der = base64::engine::general_purpose::STANDARD
+            .decode(manifest["key"].as_str().expect("manifest carries a key"))
+            .unwrap();
+        let id: String = Sha256::digest(&der)[..16]
+            .iter()
+            .flat_map(|byte| [byte >> 4, byte & 0x0f])
+            .map(|nibble| char::from(b'a' + nibble))
+            .collect();
+        assert_eq!(id, OCEAN_EXTENSION_ID);
+    }
+
+    #[test]
+    fn cors_allows_only_the_ocean_extension_unless_configured() {
+        let ocean = format!("chrome-extension://{OCEAN_EXTENSION_ID}");
+        let other = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+        assert!(is_trusted_origin(&origin(&ocean), &[]));
+        assert!(!is_trusted_origin(&origin(other), &[]));
+        let extra = parse_allowed_origins(&format!("{other}/"));
+        assert!(is_trusted_origin(&origin(other), &extra));
+        assert!(is_trusted_origin(&origin(&ocean), &extra));
     }
 
     #[test]
@@ -351,8 +399,7 @@ mod tests {
             "https://127.0.0.1:8790",
             "http://[::1]",
             "https://[::1]:8080",
-            "chrome-extension://abcdefghijklmnop",
-            "chrome-extension://",
+            "chrome-extension://iceinejoihmodmloohgboeheflhcdgmg",
             "tauri://localhost",
             "https://tauri.localhost",
         ] {
@@ -390,6 +437,9 @@ mod tests {
             "http://[::1]evil",
             "ws://localhost:8080",
             "chrome-extension:",
+            "chrome-extension://",
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnop",
+            "chrome-extension://iceinejoihmodmloohgboeheflhcdgmga",
             "http://tauri.localhost",
             "tauri://localhost:8080",
             "tauri://evil",

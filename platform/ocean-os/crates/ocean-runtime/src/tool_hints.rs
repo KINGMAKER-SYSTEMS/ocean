@@ -117,6 +117,21 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn edit_distance_empty_and_equal_strings() {
+        assert_eq!(edit_distance("", ""), 0);
+        assert_eq!(edit_distance("", "abc"), 3);
+        assert_eq!(edit_distance("abc", ""), 3);
+        assert_eq!(edit_distance("abc", "abc"), 0);
+    }
+
+    #[test]
+    fn edit_distance_is_symmetric_and_counts_chars_not_bytes() {
+        assert_eq!(edit_distance("kitten", "sitting"), 3);
+        assert_eq!(edit_distance("sitting", "kitten"), 3);
+        assert_eq!(edit_distance("café", "cafe"), 1);
+    }
+
+    #[test]
     fn short_names_only_match_one_edit_away() {
         let short = ["ls", "rm", "cd", "cat", "grep"];
         assert_eq!(closest_tool_names("lx", short), vec!["ls"]);

@@ -41,6 +41,10 @@ use tracing_subscriber::EnvFilter;
 
 #[path = "coding_plans.rs"]
 mod coding_plans;
+#[path = "sign_in.rs"]
+mod sign_in;
+
+use sign_in::{Attempt, SignIn};
 
 const DEFAULT_DAEMON_URL: &str = "http://127.0.0.1:4780";
 const DEFAULT_LIVEKIT_ROOM_ID: &str = "project:surface-main";
@@ -48,6 +52,10 @@ const DEFAULT_VOICE_PROFILE: &str = "leo";
 
 const SESSION_COOKIE: &str = "ocean_session";
 const SESSION_MAX_AGE_SECONDS: u64 = 60 * 60 * 24 * 30;
+/// Marks a browser that has signed in before. It grants no access; it only
+/// gives that browser its own count of failed sign-ins.
+const BROWSER_COOKIE: &str = "ocean_browser";
+const BROWSER_MAX_AGE_SECONDS: u64 = 60 * 60 * 24 * 400;
 
 const CALL_PLACE_DAEMON_PATH: &str = "/v1/calls/place";
 
@@ -79,10 +87,9 @@ struct AppState {
     maps_map_id: String,
     /// Optional operator login. `Some((user, pass))` enables the app-owned
     /// login form and session-cookie gate. `None` = open local development.
-    /// The random session token is process-local, so a proxy restart safely
-    /// expires every browser session without persisting bearer material.
     basic_auth: Option<(String, String)>,
-    session_token: String,
+    /// Signed-in sessions and the failed sign-in count.
+    sign_in: SignIn,
     /// Force the session cookie's Secure attribute for public HTTPS deployments
     /// whose tunnel does not preserve a usable x-forwarded-proto header.
     secure_cookie: bool,
@@ -547,10 +554,24 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
-    // Stable across deploys so an installed PWA remains signed in. The mode-0600
-    // server secret never reaches the browser; rotating the configured username
-    // or password changes the derived token and invalidates prior sessions.
-    let session_token = derive_session_token(basic_auth.as_ref(), &session_secret_path())?;
+    // Bind before opening the sign-in state, so a start that fails because the
+    // port is taken leaves that state alone.
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+
+    // Sessions survive deploys so an installed PWA remains signed in. The
+    // mode-0600 server secret never reaches the browser; rotating the configured
+    // username or password changes the derived token and ends prior sessions.
+    let secret_path = session_secret_path();
+    let login_token = derive_session_token(basic_auth.as_ref(), &secret_path)?;
+    let sign_in = if basic_auth.is_some() {
+        SignIn::open(
+            sign_in::state_path(&secret_path),
+            &login_token,
+            Box::new(sign_in::unix_now),
+        )
+    } else {
+        SignIn::in_memory(&login_token)
+    };
 
     let observer_token_path = std::env::var_os("OCEAN_OBSERVER_TOKEN_FILE")
         .map(PathBuf::from)
@@ -578,7 +599,7 @@ async fn main() -> anyhow::Result<()> {
         default_livekit_room_id,
         tldraw_sync_uri,
         basic_auth,
-        session_token,
+        sign_in,
         secure_cookie,
         maps_key,
         maps_map_id,
@@ -589,7 +610,6 @@ async fn main() -> anyhow::Result<()> {
     let app = build_app(state, &dist);
 
     tracing::info!(?bind, dist = %dist.display(), "ocean-surface-proxy listening");
-    let listener = tokio::net::TcpListener::bind(bind).await?;
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -620,7 +640,7 @@ pub fn build_contract_test_app(
         default_livekit_room_id: DEFAULT_LIVEKIT_ROOM_ID.to_string(),
         tldraw_sync_uri: None,
         basic_auth: Some(("ocean".to_string(), "surface".to_string())),
-        session_token: session_token.into(),
+        sign_in: SignIn::in_memory(&session_token.into()),
         secure_cookie: false,
         maps_key: None,
         maps_map_id: "DEMO_MAP_ID".to_string(),
@@ -800,6 +820,10 @@ fn build_app(state: Arc<AppState>, dist: &std::path::Path) -> Router {
             "/v1/voice/realtime/client-secret",
             post(proxy_realtime_client_secret),
         )
+        // Provider-ordered realtime session (codex-plan answer SDP, or the
+        // openai-api client-secret fallback): the browser posts its SDP offer
+        // here same-origin and branches on the provider the daemon names.
+        .route("/v1/voice/realtime/session", post(proxy_realtime_session))
         .route(
             "/v1/agent/sessions/{id}/messages",
             post(proxy_session_message_append),
@@ -910,25 +934,43 @@ fn has_valid_session(state: &AppState, headers: &HeaderMap) -> bool {
     let Some(provided) = cookie_value(headers, SESSION_COOKIE) else {
         return false;
     };
-    constant_time_eq(provided.as_bytes(), state.session_token.as_bytes())
+    state.sign_in.has_session(provided)
 }
 
-fn has_valid_basic_credentials(state: &AppState, headers: &HeaderMap) -> bool {
+fn basic_credentials(headers: &HeaderMap) -> Option<(String, String)> {
+    let encoded = headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Basic ")?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()?;
+    let (user, pass) = std::str::from_utf8(&bytes).ok()?.split_once(':')?;
+    Some((user.to_owned(), pass.to_owned()))
+}
+
+/// The one check of the operator's password, so the login form and HTTP Basic
+/// share one limit on failed attempts.
+fn check_password(state: &AppState, headers: &HeaderMap, user: &str, pass: &str) -> Attempt {
     let Some((want_user, want_pass)) = state.basic_auth.as_ref() else {
-        return true;
+        return Attempt::Accepted;
     };
-    let provided = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Basic "))
-        .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
-        .and_then(|bytes| String::from_utf8(bytes).ok());
-    let Some((user, pass)) = provided.as_deref().and_then(|value| value.split_once(':')) else {
-        return false;
-    };
-    let user_ok = constant_time_eq(user.as_bytes(), want_user.as_bytes());
-    let pass_ok = constant_time_eq(pass.as_bytes(), want_pass.as_bytes());
-    user_ok & pass_ok
+    let browser = cookie_value(headers, BROWSER_COOKIE);
+    state.sign_in.attempt(browser, || {
+        let user_ok = constant_time_eq(user.as_bytes(), want_user.as_bytes());
+        let pass_ok = constant_time_eq(pass.as_bytes(), want_pass.as_bytes());
+        user_ok & pass_ok
+    })
+}
+
+fn sign_in_paused(seconds: u64, body: impl IntoResponse) -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::RETRY_AFTER, seconds.to_string())],
+        body,
+    )
+        .into_response()
 }
 
 async fn session_auth_gate(
@@ -939,11 +981,19 @@ async fn session_auth_gate(
     if state.basic_auth.is_none()
         || is_public_boot_asset(req.uri().path())
         || has_valid_session(&state, req.headers())
-        // Keep scripted/smoke clients compatible during migration, but never
-        // challenge a browser for Basic credentials.
-        || has_valid_basic_credentials(&state, req.headers())
     {
         return next.run(req).await;
+    }
+    // Keep scripted/smoke clients compatible during migration, but never
+    // challenge a browser for Basic credentials.
+    if let Some((user, pass)) = basic_credentials(req.headers()) {
+        match check_password(&state, req.headers(), &user, &pass) {
+            Attempt::Accepted => return next.run(req).await,
+            Attempt::Paused { seconds } => {
+                return sign_in_paused(seconds, "too many failed sign-in attempts")
+            }
+            Attempt::Wrong => {}
+        }
     }
 
     let is_navigation = req.method() == axum::http::Method::GET
@@ -1066,12 +1116,10 @@ fn request_is_https(headers: &HeaderMap, secure_cookie: bool) -> bool {
             .is_some_and(|value| value.eq_ignore_ascii_case("https"))
 }
 
-fn login_html(error: bool) -> Html<String> {
-    let error_message = if error {
-        "<p class=\"error\" role=\"alert\">That username or password was not accepted.</p>"
-    } else {
-        ""
-    };
+fn login_html(error: Option<&str>) -> Html<String> {
+    let error_message = error.map_or_else(String::new, |message| {
+        format!("<p class=\"error\" role=\"alert\">{message}</p>")
+    });
     Html(format!(
         r##"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#060606"><title>Sign in · Ocean</title>
@@ -1085,7 +1133,7 @@ async fn login_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     if state.basic_auth.is_none() || has_valid_session(&state, &headers) {
         return Redirect::to("/").into_response();
     }
-    login_html(false).into_response()
+    login_html(None).into_response()
 }
 
 async fn login_submit(
@@ -1093,17 +1141,28 @@ async fn login_submit(
     headers: HeaderMap,
     Form(form): Form<LoginForm>,
 ) -> Response {
-    let Some((want_user, want_pass)) = state.basic_auth.as_ref() else {
+    if state.basic_auth.is_none() {
         return Redirect::to("/").into_response();
-    };
+    }
     // Username and password are the complete login gate. Do not reject valid
     // credentials based on Origin, Host, forwarding headers, device identity,
     // or tunnel topology; those transport details are not authentication.
-    let user_ok = constant_time_eq(form.username.as_bytes(), want_user.as_bytes());
-    let pass_ok = constant_time_eq(form.password.as_bytes(), want_pass.as_bytes());
-    if !(user_ok & pass_ok) {
-        tokio::time::sleep(std::time::Duration::from_millis(750)).await;
-        return (StatusCode::UNAUTHORIZED, login_html(true)).into_response();
+    match check_password(&state, &headers, &form.username, &form.password) {
+        Attempt::Accepted => {}
+        Attempt::Wrong => {
+            tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+            let page = login_html(Some("That username or password was not accepted."));
+            return (StatusCode::UNAUTHORIZED, page).into_response();
+        }
+        Attempt::Paused { seconds } => {
+            let wait = match seconds.div_ceil(60) {
+                1 => "a minute".to_string(),
+                minutes => format!("{minutes} minutes"),
+            };
+            let message =
+                format!("Too many failed attempts. Sign-in is paused; try again in {wait}.");
+            return sign_in_paused(seconds, login_html(Some(&message)));
+        }
     }
 
     let secure = if request_is_https(&headers, state.secure_cookie) {
@@ -1111,21 +1170,28 @@ async fn login_submit(
     } else {
         ""
     };
-    let cookie = format!(
-        "{SESSION_COOKIE}={}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_MAX_AGE_SECONDS}{secure}",
-        state.session_token
-    );
+    let (session, browser) = state
+        .sign_in
+        .start_session(cookie_value(&headers, BROWSER_COOKIE));
     let mut response = Redirect::to("/").into_response();
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        cookie
-            .parse()
-            .expect("session cookie must be a valid header"),
-    );
+    for cookie in [
+        format!("{SESSION_COOKIE}={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_MAX_AGE_SECONDS}{secure}"),
+        format!("{BROWSER_COOKIE}={browser}; Path=/login; HttpOnly; SameSite=Strict; Max-Age={BROWSER_MAX_AGE_SECONDS}{secure}"),
+    ] {
+        response.headers_mut().append(
+            header::SET_COOKIE,
+            cookie
+                .parse()
+                .expect("sign-in cookie must be a valid header"),
+        );
+    }
     response
 }
 
 async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(token) = cookie_value(&headers, SESSION_COOKIE) {
+        state.sign_in.end_session(token);
+    }
     let secure = if request_is_https(&headers, state.secure_cookie) {
         "; Secure"
     } else {
@@ -1766,6 +1832,15 @@ async fn proxy_realtime_client_secret(
     body: Bytes,
 ) -> impl IntoResponse {
     proxy_post_json(&state, "/v1/voice/realtime/client-secret", body).await
+}
+
+/// Reverse-proxy POST /v1/voice/realtime/session (SDP offer → daemon's
+/// provider-ordered realtime route; the answer names codex-plan or openai-api).
+async fn proxy_realtime_session(
+    State(state): State<Arc<AppState>>,
+    body: Bytes,
+) -> impl IntoResponse {
+    proxy_post_json(&state, "/v1/voice/realtime/session", body).await
 }
 
 /// Reverse-proxy POST /v1/agent/sessions/{id}/messages (voice-agent handoff
@@ -2713,7 +2788,7 @@ mod tests {
         build_app, config_payload, constant_time_eq, decode_segment, has_dot_segment,
         is_hashed_asset, livekit_token_daemon_path, percent_encode_path_segment,
         read_observer_token, session_auth_gate, sse_no_buffer_headers, wasm_headers, AppState,
-        CALL_PLACE_DAEMON_PATH, WASM_CACHE_CONTROL,
+        SignIn, CALL_PLACE_DAEMON_PATH, WASM_CACHE_CONTROL,
     };
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -2748,6 +2823,9 @@ mod tests {
     // flag (`cookie_value`, `first_forwarded_value`, `request_is_https`):
     // direct unit tests over built HeaderMaps, no router.
     mod session_cookie_headers;
+
+    // The pause after repeated failed sign-ins, and one session per login.
+    mod sign_in_pause;
 
     fn write_private_fixture(path: &std::path::Path, value: &str) {
         use std::io::Write;
@@ -3308,7 +3386,7 @@ mod tests {
             maps_key: None,
             maps_map_id: "DEMO_MAP_ID".to_string(),
             basic_auth: Some(("ocean".to_string(), "surface".to_string())),
-            session_token: "test-session".to_string(),
+            sign_in: SignIn::in_memory("test-session"),
             secure_cookie: true,
             observer_token_path: PathBuf::from("/not-used-in-auth-tests"),
             operator_key_path: PathBuf::from("/not-used-operator-key"),
@@ -4106,7 +4184,7 @@ mod tests {
             .unwrap()
             .to_str()
             .unwrap();
-        assert!(cookie.starts_with("ocean_session=test-session;"));
+        assert!(cookie.starts_with("ocean_session="));
         assert!(cookie.contains("HttpOnly"));
         assert!(cookie.contains("SameSite=Strict"));
         assert!(cookie.contains("Secure"));
@@ -4335,7 +4413,7 @@ mod tests {
             maps_key: Some("maps".to_string()),
             maps_map_id: "DEMO_MAP_ID".to_string(),
             basic_auth: None,
-            session_token: "test-session".to_string(),
+            sign_in: SignIn::in_memory("test-session"),
             secure_cookie: false,
             observer_token_path: PathBuf::from("/not-used-in-config-tests"),
             operator_key_path: PathBuf::from("/not-used-operator-key"),
@@ -4415,7 +4493,7 @@ mod tests {
             // Auth ON: a violation report must still land, otherwise the
             // report-only policy silently collects nothing in production.
             basic_auth: Some(("u".to_string(), "p".to_string())),
-            session_token: "test-session".to_string(),
+            sign_in: SignIn::in_memory("test-session"),
             secure_cookie: false,
             observer_token_path: PathBuf::from("/not-used"),
             operator_key_path: PathBuf::from("/not-used-operator-key"),
@@ -4496,7 +4574,7 @@ mod tests {
             maps_key: None,
             maps_map_id: "DEMO_MAP_ID".to_string(),
             basic_auth: None,
-            session_token: "test-session".to_string(),
+            sign_in: SignIn::in_memory("test-session"),
             secure_cookie: false,
             observer_token_path: PathBuf::from("/not-used"),
             operator_key_path: PathBuf::from("/not-used-operator-key"),
@@ -4635,7 +4713,7 @@ mod tests {
             maps_key: None,
             maps_map_id: "DEMO_MAP_ID".to_string(),
             basic_auth: None,
-            session_token: "test-session".to_string(),
+            sign_in: SignIn::in_memory("test-session"),
             secure_cookie: false,
             observer_token_path: PathBuf::from("/not-used"),
             operator_key_path: PathBuf::from("/not-used-operator-key"),
@@ -4728,7 +4806,7 @@ mod tests {
             maps_key: None,
             maps_map_id: "DEMO_MAP_ID".to_string(),
             basic_auth: None,
-            session_token: "test-session".to_string(),
+            sign_in: SignIn::in_memory("test-session"),
             secure_cookie: false,
             observer_token_path: PathBuf::from("/not-used"),
             operator_key_path: PathBuf::from("/not-used-operator-key"),
@@ -4812,7 +4890,7 @@ mod tests {
             maps_key: None,
             maps_map_id: "DEMO_MAP_ID".to_string(),
             basic_auth: None,
-            session_token: "test-session".to_string(),
+            sign_in: SignIn::in_memory("test-session"),
             secure_cookie: false,
             observer_token_path: PathBuf::from("/not-used"),
             operator_key_path: PathBuf::from("/not-used-operator-key"),
@@ -4874,7 +4952,7 @@ mod tests {
             maps_key: None,
             maps_map_id: "DEMO_MAP_ID".to_string(),
             basic_auth: None,
-            session_token: "test-session".to_string(),
+            sign_in: SignIn::in_memory("test-session"),
             secure_cookie: false,
             observer_token_path: PathBuf::from("/not-used"),
             operator_key_path: PathBuf::from("/not-used-operator-key"),

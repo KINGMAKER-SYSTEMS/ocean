@@ -193,6 +193,22 @@ fn project_session_cwd(root: &str) -> Option<String> {
     }
 }
 
+/// Resolve the `workspace_root` sent to `POST /v1/agent/sessions`.
+///
+/// A fresh launch or `⌘N` / `/new` leaves `cwd` empty when no project is
+/// selected, whereas the daemon refuses to guess a directory when both `cwd`
+/// and `project_id` are empty. Fall back to [`CHAT_WORKSPACE_ROOT`] (`/tmp`)
+/// for projectless chats while preserving explicit workspace roots and
+/// project-backed sessions verbatim.
+fn effective_session_create_cwd<'a>(cwd: &'a str, project_id: Option<&str>) -> &'a str {
+    let trimmed = cwd.trim();
+    if trimmed.is_empty() && project_id.is_none() {
+        CHAT_WORKSPACE_ROOT
+    } else {
+        trimmed
+    }
+}
+
 /// Default LiveKit room the header "Join room call" entry targets when no
 /// proxy config seeded one (native shell has no proxy in front). Mirrors the
 /// proxy's `DEFAULT_LIVEKIT_ROOM_ID`.
@@ -285,8 +301,7 @@ pub struct ComponentEventRequest {
 // so this WASM crate can deserialize the EXACT JSON the daemon streams on a
 // `surface_patch` SSE frame — without taking a build dependency on the ocean-os
 // workspace (this crate already mirrors every other daemon wire type the same
-// way: `ToolCallSummary`, `ToolResult`, etc.). The GPUI shell carries the same
-// mirror in `ocean-gui/src/shell/canvas/patch.rs`; the wire contract is fixed in
+// way: `ToolCallSummary`, `ToolResult`, etc.). The wire contract is fixed in
 // `ocean-os/crates/ocean-agent-sdk/src/lib.rs`.
 //
 // Wire-contract notes (must match the SDK or patches silently route to `Other`):
@@ -519,7 +534,7 @@ impl SurfacePatch {
 
 // ---------------------------------------------------------------------------
 // Convergent-merge types (OCEAN-270) — mirror of
-// `ocean-agent-sdk::surface_merge`, exactly as the native `ocean-gui` mirror.
+// `ocean-agent-sdk::surface_merge`.
 //
 // The web surface folds the agent patch stream into a `WebCanvasLedger`; this is
 // the per-component LWW that makes two concurrent edits to the same component
@@ -696,10 +711,9 @@ pub struct SurfacePatchEnvelope {
     pub version: Option<ComponentVersion>,
 }
 
-/// One canvas patch the web surface has received and stored for rendering. The
-/// full GPUI-style canvas (a `CanvasLedger` with placement, hit-testing, and a
-/// rendered scene) is not yet ported to the web; this keeps the daemon's patch
-/// stream visible (and inspectable) on the web surface instead of dropping it.
+/// One canvas patch the web surface has received and stored for rendering. This
+/// keeps the daemon's patch stream visible (and inspectable) on the web surface
+/// instead of dropping it; `crate::canvas` folds the entries into a scene.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CanvasPatchEntry {
     /// Canvas this patch targets (e.g. `canvas:main`).
@@ -818,8 +832,7 @@ pub enum AgentEvent {
     /// The agent applied one or more validated patches to a canvas surface
     /// (GPUI Masterbuild Slice 3, daemon side). Each patch is a fully-stamped
     /// [`SurfacePatchEnvelope`] (session/surface/canvas/actor/timestamp). The
-    /// GPUI native shell applies these to its `CanvasLedger`; the web surface
-    /// records them into `canvas_patches` and renders a basic representation.
+    /// surface records them into `canvas_patches` and renders them.
     ///
     /// This mirrors the daemon's `AgentTurnEvent::SurfacePatch` wire shape
     /// exactly (`ocean-os/crates/ocean-agent-sdk/src/lib.rs`, internally tagged
@@ -2480,10 +2493,8 @@ pub struct Daemon {
     /// re-sending on every signal tick.
     queue_retry_pending: RwSignal<bool>,
     /// Canvas patches the agent has applied this session, oldest first
-    /// (OCEAN-178). Populated from the daemon's `surface_patch` SSE event. The
-    /// GPUI native shell renders these on a full `CanvasLedger`; the web surface
-    /// renders a basic representation of the patch stream so the data is no
-    /// longer silently dropped at the transport layer. Reset on session change.
+    /// (OCEAN-178). Populated from the daemon's `surface_patch` SSE event and
+    /// rendered by `crate::canvas`. Reset on session change.
     pub canvas_patches: RwSignal<Vec<CanvasPatchEntry>>,
     /// Pinned widgets docked in the persistent rail (map/player/metrics that
     /// stay visible across turns, outside the chat scroll). A `component_render`
@@ -3120,6 +3131,7 @@ impl Daemon {
                     if restore_session_or_clear(&daemon, id, boot_intent).await
                         != SessionRestore::Missing
                     {
+                        daemon.fetch_sessions();
                         daemon.fetch_models();
                         daemon.fetch_projects();
                         return;
@@ -3128,6 +3140,7 @@ impl Daemon {
                 if daemon.session_id.get_untracked().is_none() {
                     daemon.connect();
                 }
+                daemon.fetch_sessions();
                 daemon.fetch_models();
                 daemon.fetch_projects();
                 return;
@@ -3171,6 +3184,7 @@ impl Daemon {
                         // their own: either way it is connected, and a fresh
                         // `connect()` below would reset its stream.
                         SessionRestore::Restored | SessionRestore::Superseded => {
+                            daemon.fetch_sessions();
                             daemon.fetch_models();
                             daemon.fetch_projects();
                             return;
@@ -3193,6 +3207,7 @@ impl Daemon {
                 if restore_session_or_clear(&daemon, id, boot_intent).await
                     != SessionRestore::Missing
                 {
+                    daemon.fetch_sessions();
                     daemon.fetch_models();
                     daemon.fetch_projects();
                     return;
@@ -3203,12 +3218,12 @@ impl Daemon {
             if daemon.session_id.get_untracked().is_none() {
                 daemon.connect();
             }
-            // Re-fetch the model catalogue now that the daemon URL is resolved.
-            // The eager fetch_models() at startup runs BEFORE bootstrap learns
-            // the real origin, so remotely (phone via tunnel) it hits the wrong
-            // URL and the picker ends up with an empty list (only the current
-            // model, learned later from the turn stream). Fetching here, against
-            // the now-correct origin, populates the full catalogue.
+            // Re-fetch the session list and model catalogue now that the daemon
+            // URL is resolved. The eager fetches at startup run BEFORE bootstrap
+            // learns the real origin, so remotely (phone via tunnel) they hit
+            // the wrong URL and leave the session/model pickers empty. Fetching
+            // here, against the now-correct origin, populates them reliably.
+            daemon.fetch_sessions();
             daemon.fetch_models();
             // Same rule as fetch_models: only after the origin is resolved.
             daemon.fetch_projects();
@@ -4436,9 +4451,10 @@ impl Daemon {
         spawn_local(async move {
             if session_id.is_none() {
                 let title_hint = session_title_hint(&prompt);
+                let workspace_root = effective_session_create_cwd(&cwd, project.as_deref());
                 let body = AgentSessionCreateRequest {
                     title: title_hint.as_deref(),
-                    workspace_root: &cwd,
+                    workspace_root,
                     project_id: project.as_deref(),
                     // A session's `client_type` is the stable surface MEDIUM
                     // (surface-web / surface-extension / surface-tauri), per the AGENTS.md session
@@ -6397,6 +6413,35 @@ impl Daemon {
         self.post_realtime_secret(&body).await
     }
 
+    /// Hand the browser's SDP offer to the daemon's provider-ordered realtime
+    /// session route (`POST /v1/voice/realtime/session`). The daemon either
+    /// starts a codex-plan realtime thread and returns its answer SDP, or falls
+    /// back to minting an OpenAI API client secret; the response names whichever
+    /// provider is live. Planner stays on the secret-only flow: codex-plan
+    /// cannot serve the planner purpose yet.
+    pub async fn realtime_session(
+        &self,
+        session_id: Option<String>,
+        offer_sdp: &str,
+    ) -> Result<RealtimeSessionAnswer, String> {
+        let url = self.url.get_untracked();
+        let post_url = format!("{}/v1/voice/realtime/session", url.trim_end_matches('/'));
+        let resp = Request::post(&post_url)
+            .header("content-type", "application/json")
+            .json(&json!({ "session_id": session_id, "offer_sdp": offer_sdp }))
+            .map_err(|e| format!("session offer encode failed: {e}"))?
+            .send()
+            .await
+            .map_err(|e| format!("session offer failed: {e}"))?;
+        if !resp.ok() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!("session offer rejected: {}", concise_error(&text)));
+        }
+        resp.json::<RealtimeSessionAnswer>()
+            .await
+            .map_err(|e| format!("session answer decode failed: {e}"))
+    }
+
     async fn post_realtime_secret(&self, body: &impl Serialize) -> Result<RealtimeSecret, String> {
         let url = self.url.get_untracked();
         let post_url = format!(
@@ -6698,6 +6743,149 @@ pub struct RealtimeSecret {
     /// project-less, and older-daemon responses.
     #[serde(default)]
     pub workspace_root: Option<String>,
+}
+
+/// The daemon's `POST /v1/voice/realtime/session` answer, branched on the
+/// provider it names. `codex-plan` returns the answer SDP for the peer
+/// connection and relays assistant speech into the chat session itself; the
+/// daemon's `openai-api` fallback returns the client-secret shape above (the
+/// browser then completes the direct SDP round-trip with OpenAI).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum RealtimeSessionAnswer {
+    CodexPlan {
+        provider: String,
+        answer_sdp: String,
+    },
+    /// The openai-api fallback: the daemon already minted the secret in step 1,
+    /// so the payload itself is not consumed here.
+    OpenAiApi(#[allow(dead_code)] RealtimeSecret),
+}
+
+impl RealtimeSessionAnswer {
+    /// Split the decoded answer into (live provider, optional answer SDP).
+    /// Untagged decoding is by shape: an `answer_sdp` means the daemon answered
+    /// the offer itself, anything else is the openai-api client-secret fallback.
+    /// The named `provider` wins over the shape when it says `openai-api`.
+    pub fn split(self) -> (&'static str, Option<String>) {
+        match self {
+            Self::CodexPlan {
+                provider,
+                answer_sdp,
+            } => {
+                if provider == "openai-api" {
+                    ("openai-api", None)
+                } else {
+                    ("codex-plan", Some(answer_sdp))
+                }
+            }
+            Self::OpenAiApi(_) => ("openai-api", None),
+        }
+    }
+}
+
+/// The daemon relays codex-plan assistant speech into the chat session as a
+/// user-role `[voice handoff]` note. While a codex-plan voice chat is live the
+/// surface projects those notes as the assistant speech they are: each one
+/// upserts a single local assistant turn, exactly as the data-channel transcript
+/// events do, and leaves every other snapshot turn alone. A later reload
+/// remains authoritative (the note stays a handoff the next text turn can act on).
+fn apply_voice_relay_notes(
+    daemon: &Daemon,
+    session_id: &str,
+    transcript: &[SessionTranscriptEntry],
+) -> usize {
+    if daemon.session_id.get_untracked().as_deref() != Some(session_id) {
+        return 0;
+    }
+    let notes: Vec<String> = transcript
+        .iter()
+        .filter(|entry| entry.role == "user")
+        .filter_map(|entry| voice_relay_note_text(&entry.text))
+        .collect();
+    if notes.is_empty() {
+        return 0;
+    }
+    daemon.turns.update(|turns| {
+        for note in &notes {
+            let reply_id = voice_relay_reply_id(note);
+            if turns
+                .iter()
+                .any(|turn| turn.turn_id.as_deref() == Some(reply_id.as_str()))
+            {
+                continue;
+            }
+            crate::voice::realtime::apply_realtime_reply_text(turns, &reply_id, note, true);
+        }
+    });
+    daemon.turns.with_untracked(|turns| {
+        turns
+            .iter()
+            .filter(|turn| {
+                turn.turn_id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with(VOICE_RELAY_TURN_PREFIX))
+            })
+            .count()
+    })
+}
+
+/// Reply-id prefix for a relayed codex-plan voice note (the turn id is then
+/// `voice-realtime:codex-relay-<hash>`).
+const VOICE_RELAY_ID_PREFIX: &str = "codex-relay-";
+const VOICE_RELAY_TURN_PREFIX: &str = "voice-realtime:codex-relay-";
+
+/// Strip the daemon's `[voice handoff]` marker. Only that exact prefix marks a
+/// relayed voice note; any other user text is left alone. Pure, so it is
+/// unit-tested off the browser.
+pub(crate) fn voice_relay_note_text(text: &str) -> Option<String> {
+    let rest = text.trim().strip_prefix("[voice handoff]")?.trim();
+    (!rest.is_empty()).then(|| rest.to_string())
+}
+
+/// Stable identity for one relayed voice note, so repeated or replayed relays
+/// of the same reply upsert one bubble instead of duplicating it. The realtime
+/// projection adds its own `voice-realtime:` turn prefix; the relay marker
+/// keeps these turns tellable from data-channel replies.
+pub(crate) fn voice_relay_reply_id(note: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    note.hash(&mut hasher);
+    format!("{VOICE_RELAY_ID_PREFIX}{:x}", hasher.finish())
+}
+
+/// Re-read the focused session's transcript and fold any relayed codex-plan
+/// voice notes into the live projection. Returns how many relayed assistant
+/// turns the projection now holds. Transcript-only: the live turn, permissions
+/// and streaming state are not touched, so a text turn running beside the voice
+/// chat is never disturbed.
+pub(crate) async fn refresh_voice_relay_notes(daemon: &Daemon, session_id: &str) -> Option<usize> {
+    if daemon.session_id.get_untracked().as_deref() != Some(session_id) {
+        return None;
+    }
+    let get_url = format!(
+        "{}/v1/sessions/{}",
+        daemon.url.get_untracked().trim_end_matches('/'),
+        encode_path_segment(session_id)
+    );
+    let resp = Request::get(&get_url)
+        .send()
+        .await
+        .ok()
+        .filter(|resp| resp.ok())?;
+    let response = resp.json::<SessionDetailResponse>().await.ok()?;
+    if !response.ok {
+        return None;
+    }
+    let detail = response.session?;
+    if detail.id != session_id {
+        return None;
+    }
+    Some(apply_voice_relay_notes(
+        daemon,
+        session_id,
+        &detail.transcript,
+    ))
 }
 
 /// Whether a `TurnFinished` frame may clear the session's live turn state
@@ -7698,8 +7886,8 @@ fn apply_event(
             // Surface a failed turn instead of silently flipping `streaming`
             // off. The daemon reports `status`/`error` on the finish frame; a
             // turn that errored or was cancelled previously just stopped with no
-            // feedback, leaving the user staring at a dead composer. Mirror the
-            // GPUI shell, which puts the error in its status line (OCEAN-100).
+            // feedback, leaving the user staring at a dead composer. Put the
+            // error in the status line (OCEAN-100).
             // Daemon `AgentTurnStatus` is one of completed/failed/cancelled.
             //
             // The header status line is part of the live-turn projection, so
@@ -7861,12 +8049,9 @@ fn apply_event(
         AgentEvent::SurfacePatch {
             canvas_id, patches, ..
         } => {
-            // The agent applied canvas patches this turn (OCEAN-178). The GPUI
-            // native shell replays each envelope through a full `CanvasLedger`;
-            // the web surface doesn't have that ledger/renderer yet, so we record
-            // each patch into `canvas_patches` and render a basic representation.
-            // The point of this ticket is that these frames are no longer dropped
-            // at the transport layer — the data is now visible on the web surface.
+            // The agent applied canvas patches this turn (OCEAN-178). Record each
+            // patch into `canvas_patches`; `crate::canvas` folds and draws them, so
+            // these frames are not dropped at the transport layer.
             canvas_patches.update(|entries| {
                 for envelope in patches {
                     entries.push(CanvasPatchEntry {
@@ -13217,6 +13402,21 @@ mod tests {
     }
 
     #[test]
+    fn effective_session_create_cwd_falls_back_to_tmp_only_for_empty_projectless_chat() {
+        assert_eq!(effective_session_create_cwd("", None), CHAT_WORKSPACE_ROOT);
+        assert_eq!(
+            effective_session_create_cwd("   ", None),
+            CHAT_WORKSPACE_ROOT
+        );
+        assert_eq!(effective_session_create_cwd("/repo/app", None), "/repo/app");
+        assert_eq!(effective_session_create_cwd("", Some("proj-1")), "");
+        assert_eq!(
+            effective_session_create_cwd(" /repo/proj ", Some("proj-1")),
+            "/repo/proj"
+        );
+    }
+
+    #[test]
     fn old_project_json_decodes_with_defaults_for_new_fields() {
         // Old daemon JSON (no git_branch, git_dirty, worktrees) must decode.
         let json = r#"{"id":"p1","name":"Alpha","workspace_root":"/alpha"}"#;
@@ -15295,6 +15495,102 @@ mod tests {
             after, before,
             "ToolCallStarted suppressed during sync_pending"
         );
+    }
+
+    fn relay_note_tests_daemon(session_id: &str) -> Daemon {
+        daemon_with_session(session_id)
+    }
+
+    fn relay_note(role: &str, text: &str) -> SessionTranscriptEntry {
+        SessionTranscriptEntry {
+            role: role.to_string(),
+            text: text.to_string(),
+            tool_call_id: None,
+            tool_name: None,
+            is_error: None,
+        }
+    }
+
+    #[test]
+    fn voice_relay_note_text_strips_only_the_exact_handoff_marker() {
+        assert_eq!(
+            voice_relay_note_text("[voice handoff] Hello Ocean").as_deref(),
+            Some("Hello Ocean")
+        );
+        assert_eq!(
+            voice_relay_note_text("  [voice handoff]\n  spaced reply  ").as_deref(),
+            Some("spaced reply")
+        );
+        // Empty and unrelated user text is not a relay note.
+        assert_eq!(voice_relay_note_text("[voice handoff]   "), None);
+        assert_eq!(voice_relay_note_text("remember the lanterns"), None);
+        // The planner marker is a different note kind.
+        assert_eq!(
+            voice_relay_note_text("[voice planner handoff]\n\n# brief"),
+            None
+        );
+    }
+
+    #[test]
+    fn relayed_codex_plan_notes_fold_into_one_assistant_turn_each() {
+        let daemon = relay_note_tests_daemon("s-relay");
+        let transcript = vec![
+            relay_note("user", "what is the status?"),
+            relay_note("user", "[voice handoff] All systems are green."),
+            relay_note("user", "[voice handoff] Second reply."),
+        ];
+
+        assert_eq!(apply_voice_relay_notes(&daemon, "s-relay", &transcript), 2);
+        let turns = daemon.turns.get_untracked();
+        assert_eq!(turns.len(), 2);
+        for (turn, expected) in turns
+            .iter()
+            .zip(["All systems are green.", "Second reply."])
+        {
+            assert_eq!(turn.role, Role::Assistant);
+            assert!(
+                turn.turn_id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("voice-realtime:codex-relay-")),
+                "relayed reply must key off the relay prefix"
+            );
+            let Block::Text(text) = &turn.blocks[0] else {
+                panic!("relayed reply must render as text");
+            };
+            assert_eq!(text, expected);
+        }
+
+        // A replay of the same notes upserts nothing new: no duplicate bubbles.
+        assert_eq!(apply_voice_relay_notes(&daemon, "s-relay", &transcript), 2);
+        assert_eq!(daemon.turns.get_untracked().len(), 2);
+
+        // A note for another session never touches this projection.
+        let other = relay_note_tests_daemon("s-other");
+        apply_voice_relay_notes(&other, "s-relay", &transcript);
+        assert!(other.turns.get_untracked().is_empty());
+    }
+
+    #[test]
+    fn realtime_session_answer_splits_on_the_named_provider() {
+        let codex: RealtimeSessionAnswer =
+            serde_json::from_str(r#"{"provider":"codex-plan","answer_sdp":"v=0 answer"}"#)
+                .expect("codex-plan answer decodes");
+        assert_eq!(
+            codex.split(),
+            ("codex-plan", Some("v=0 answer".to_string()))
+        );
+
+        let api: RealtimeSessionAnswer = serde_json::from_str(
+            r#"{"provider":"openai-api","client_secret":"ephemeral","model":"gpt-realtime"}"#,
+        )
+        .expect("openai-api fallback decodes");
+        assert_eq!(api.split(), ("openai-api", None));
+
+        // An older daemon's secret response (no provider) is the API fallback.
+        let legacy: RealtimeSessionAnswer =
+            serde_json::from_str(r#"{"client_secret":"ephemeral","model":"gpt-realtime"}"#)
+                .expect("legacy secret decodes");
+        assert_eq!(legacy.split(), ("openai-api", None));
     }
 
     #[test]

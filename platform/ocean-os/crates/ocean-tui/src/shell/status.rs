@@ -317,6 +317,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sanitize_maps_newline_and_tab_to_space_strips_controls_keeps_unicode() {
+        // Newline and tab become spaces so the one-line row never wraps.
+        assert_eq!(sanitize("a\nb\tc"), "a b c");
+        // BEL/ESC and other control characters are stripped entirely.
+        assert_eq!(sanitize("x\u{7}y\u{1b}z"), "xyz");
+        // A lone carriage return is a control char, not a line break: dropped.
+        assert_eq!(sanitize("a\rb"), "ab");
+        // Printable non-ASCII text passes through untouched.
+        assert_eq!(sanitize("héllo ☃"), "héllo ☃");
+        // Empty input stays empty.
+        assert_eq!(sanitize(""), "");
+    }
+
     fn base() -> StatusData<'static> {
         StatusData {
             model: None,
