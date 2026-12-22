@@ -691,7 +691,12 @@ fn build_body(model: &Model, context: &Context, options: &StreamOptions) -> Valu
     // cache_control may not sit on thinking blocks, and empty text never gets
     // past `convert_messages`. A message that holds only thinking has nothing
     // to mark, so the search continues into the message before it.
-    if cache {
+    //
+    // A lone message without a session is a one-shot request. No later request
+    // repeats it, so a marker would only bill it at the cache-write price.
+    let one_shot =
+        options.session_id.is_none() && body["messages"].as_array().is_some_and(|m| m.len() == 1);
+    if cache && !one_shot {
         let newest_cacheable = body["messages"]
             .as_array_mut()
             .into_iter()
@@ -1547,6 +1552,14 @@ mod tests {
         }
     }
 
+    /// Options of a request that belongs to an agent session.
+    fn session_options() -> StreamOptions {
+        StreamOptions {
+            session_id: Some("session-1".into()),
+            ..Default::default()
+        }
+    }
+
     /// Every message block that carries a cache marker, as
     /// `(message index, block index)`.
     fn marked_message_blocks(body: &Value) -> Vec<(usize, usize)> {
@@ -2009,7 +2022,7 @@ mod tests {
     fn consecutive_requests_each_mark_their_newest_message() {
         let mut ctx = ctx_with_history();
         ctx.messages = vec![Message::user_text("read both files")];
-        let first = build_body(&anthropic_model(), &ctx, &StreamOptions::default());
+        let first = build_body(&anthropic_model(), &ctx, &session_options());
         assert_eq!(marked_message_blocks(&first), [(0, 0)], "{first}");
 
         let call = |id: &str| Content::ToolCall {
@@ -2032,7 +2045,7 @@ mod tests {
             result("toolu_1"),
             result("toolu_2"),
         ]);
-        let second = build_body(&anthropic_model(), &ctx, &StreamOptions::default());
+        let second = build_body(&anthropic_model(), &ctx, &session_options());
         assert_eq!(marked_message_blocks(&second), [(3, 0)], "{second}");
         assert_eq!(
             second["messages"][3]["content"][0]["tool_use_id"], "toolu_2",
@@ -2063,7 +2076,7 @@ mod tests {
                         .collect();
                     let options = StreamOptions {
                         auth,
-                        ..Default::default()
+                        ..session_options()
                     };
                     let body = build_body(&anthropic_model(), &ctx, &options);
                     let count = serde_json::to_string(&body)
@@ -2288,7 +2301,7 @@ mod tests {
     // The first request of a session has one message. It is marked too, so the
     // second request reads it from the cache.
     #[test]
-    fn anthropic_build_body_marks_a_single_message() {
+    fn anthropic_build_body_marks_a_single_message_of_a_session() {
         let ctx = Context {
             system_prompt: Some("sys".into()),
             messages: vec![Message::user_text("only turn")],
@@ -2296,11 +2309,17 @@ mod tests {
             dynamic_tool_declarations: Vec::new(),
             tool_choice: crate::types::ToolChoice::Auto,
         };
-        let body = build_body(&anthropic_model(), &ctx, &StreamOptions::default());
+        let body = build_body(&anthropic_model(), &ctx, &session_options());
         assert_eq!(marked_message_blocks(&body), [(0, 0)], "{body}");
         // System + tool breakpoints are still present.
         assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
         assert_eq!(body["tools"][0]["cache_control"]["type"], "ephemeral");
+
+        // Without a session it is a one-shot request, which nothing reads back.
+        let one_shot = build_body(&anthropic_model(), &ctx, &StreamOptions::default());
+        assert!(marked_message_blocks(&one_shot).is_empty(), "{one_shot}");
+        assert_eq!(one_shot["system"], body["system"]);
+        assert_eq!(one_shot["tools"], body["tools"]);
     }
     // Helper: read a header off a built request as a &str (None if absent or
     // non-utf8). Keeps the auth assertions below compact and unambiguous.
