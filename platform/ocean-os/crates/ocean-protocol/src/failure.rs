@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::error::{reset_secs, Error};
 use crate::providers::native_cli::{ANTIGRAVITY_QUOTA_SPENT, ANTIGRAVITY_SIGN_IN, OUT_OF_CREDIT};
@@ -115,6 +115,39 @@ pub(crate) fn classify(status: u16, body: &str) -> Failure {
         wait_helps: matches!(class, FailureClass::RateLimited | FailureClass::Overloaded)
             && !fair_use,
     }
+}
+
+/// The error for an `error` value sent inside a stream that opened with HTTP
+/// 200. It carries the status and body of the same refusal before the stream,
+/// so [`Error::failure`] reads both alike. `None` for an error without a status
+/// or a known code, such as refused content.
+pub fn in_stream_error(error: &Value) -> Option<Error> {
+    let body = json!({ "error": error });
+    let sent = code(&error["code"])
+        .and_then(|code| code.parse().ok())
+        .filter(|status| (400..=599).contains(status));
+    let named = |name: &str| error["code"] == name || error["type"] == name;
+    let status = match sent {
+        Some(status) => status,
+        // Read as a 429, which counts every code in the table.
+        None => match named_class(429, &body) {
+            Some(
+                FailureClass::RateLimited
+                | FailureClass::QuotaSpent
+                | FailureClass::ModelUnavailable,
+            ) => 429,
+            Some(FailureClass::NoBalance) => 402,
+            Some(FailureClass::Overloaded) if named("overloaded_error") => 529,
+            Some(FailureClass::Overloaded) => 503,
+            _ if named("timeout_error") => 504,
+            _ if named("server_error") || named("api_error") => 500,
+            _ => return None,
+        },
+    };
+    Some(Error::ProviderError {
+        status,
+        body: body.to_string(),
+    })
 }
 
 /// An error code sent as a string or as a number.
@@ -283,7 +316,7 @@ fn status_class(status: u16, body: &str) -> FailureClass {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use crate::retry::provider_error_body;
     use FailureClass::*;
 
     fn refused(status: u16, body: impl ToString) -> Error {
@@ -415,6 +448,55 @@ mod tests {
                 let body = json!({"base_resp": {"status_code": code}});
                 assert_failure(429, body, class, matches!(class, RateLimited | Overloaded));
             }
+        }
+    }
+
+    /// An error inside a stream gets the status of the same refusal before it.
+    #[test]
+    fn an_in_stream_error_reads_like_a_refused_request() {
+        for (error, status, class) in [
+            (
+                json!({"code": 400, "type": "rate_limit_error"}),
+                400,
+                BadRequest,
+            ),
+            (json!({"code": 429}), 429, RateLimited),
+            (json!({"code": "502"}), 502, Overloaded),
+            (json!({"code": 599}), 599, Overloaded),
+            (
+                json!({"code": 429, "type": "insufficient_quota"}),
+                429,
+                QuotaSpent,
+            ),
+            (json!({"type": "rate_limit_error"}), 429, RateLimited),
+            (json!({"code": "1302"}), 429, RateLimited),
+            (json!({"code": 1310}), 429, QuotaSpent),
+            (json!({"code": "usage_not_included"}), 429, ModelUnavailable),
+            (json!({"code": "insufficient_balance"}), 402, NoBalance),
+            (json!({"code": "server_is_overloaded"}), 503, Overloaded),
+            (json!({"type": "overloaded_error"}), 529, Overloaded),
+            (json!({"code": "server_error"}), 500, Overloaded),
+            (json!({"type": "api_error"}), 500, Overloaded),
+            (json!({"type": "timeout_error"}), 504, Overloaded),
+        ] {
+            let typed = in_stream_error(&error).unwrap_or_else(|| panic!("{error}"));
+            assert_eq!(typed.http_status(), Some(status), "{error}");
+            assert_eq!(typed.failure().class, class, "{error}");
+            let body = provider_error_body(&typed);
+            assert_eq!(body, json!({ "error": error }).to_string());
+        }
+        for error in [
+            json!({"type": "invalid_request_error", "message": "rate_limit_error"}),
+            json!({"type": "authentication_error"}),
+            json!({"code": "content_policy_violation"}),
+            json!({"code": 200}),
+            json!({"code": 399}),
+            json!({"code": 600}),
+            json!({"type": "", "code": null}),
+            json!("rate limited"),
+            json!(null),
+        ] {
+            assert!(in_stream_error(&error).is_none(), "{error}");
         }
     }
 

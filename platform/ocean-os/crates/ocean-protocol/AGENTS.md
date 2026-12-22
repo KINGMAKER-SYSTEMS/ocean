@@ -326,11 +326,20 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   and keeps its cause chain as the error source.
   Providers use `StreamOptions::retry_config` when supplied and otherwise retain
   the process-wide `OCEAN_RETRY_*` policy.
-- Anthropic HTTP-200 SSE error frames with `rate_limit_error`, `api_error`,
-  `timeout_error`, or `overloaded_error` carry their 429/500/504/529 availability
-  class as a typed stream error. Caller/content and unknown SSE errors remain
-  terminal message events. Runtime retries and provider failover use the typed
-  class only before model output; emitted output still forbids replay.
+- Every SSE collector reads an error sent inside an HTTP-200 stream with
+  `failure::in_stream_error`. A numeric code from 400 to 599, a code in the
+  failure table, or `server_error`, `api_error` or `timeout_error` becomes a
+  typed `Error::ProviderError` with the status of the same refusal before the
+  stream and the body `{"error": ...}`, so the table reads both alike. Any other
+  error is final: a terminal message event from Anthropic, Chat Completions and
+  Gemini, and `InvalidResponse` for a Codex `error` event. A Gemini
+  `promptFeedback.blockReason` is a terminal message event too. A Codex
+  `response.failed` stays `InvalidResponse` only for the request refusals in
+  `REFUSED_REQUEST_CODES` (`providers/codex.rs`); any other or missing code
+  counts as a 500. Runtime retries and provider failover use the typed class
+  only before model output; emitted output still forbids replay. Verify with
+  `cargo test --locked -p ocean-protocol --test sse_errors` and
+  `cargo test --locked -p ocean-runtime --test round_retry`.
 - `OCEAN_PROMPT_CAPTURE_DIR` is an opt-in local diagnostics path: capture the
   complete serialized JSON body only (never request headers or endpoint URLs),
   warn-and-continue on capture failures, and retain owner-only permissions

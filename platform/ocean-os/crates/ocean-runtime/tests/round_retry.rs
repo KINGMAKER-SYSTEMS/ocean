@@ -316,10 +316,37 @@ async fn a_spent_quota_and_an_exhausted_request_loop_are_sent_once() {
     }
 }
 
+/// Read one whole HTTP request, so closing the socket afterwards is clean.
+async fn read_request(socket: &mut tokio::net::TcpStream) {
+    use tokio::io::AsyncReadExt;
+
+    let mut request = Vec::new();
+    let mut buf = [0; 4096];
+    loop {
+        let n = socket.read(&mut buf).await.unwrap();
+        assert!(n > 0);
+        request.extend_from_slice(&buf[..n]);
+        if let Some(end) = request.windows(4).position(|b| b == b"\r\n\r\n") {
+            let headers = String::from_utf8_lossy(&request[..end]);
+            let length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap();
+            if request.len() >= end + 4 + length {
+                break;
+            }
+        }
+    }
+}
+
 /// Exercise the actual HTTP/SSE collector rather than substituting a 5xx for
 /// reqwest's body error, both before and after a visible delta.
 async fn socket_drop_round(partial: bool) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -329,27 +356,7 @@ async fn socket_drop_round(partial: bool) {
         for attempt in 0..2 {
             let (mut socket, _) = listener.accept().await.unwrap();
             server_calls.fetch_add(1, Ordering::SeqCst);
-            let mut request = Vec::new();
-            let mut buf = [0; 4096];
-            loop {
-                let n = socket.read(&mut buf).await.unwrap();
-                assert!(n > 0);
-                request.extend_from_slice(&buf[..n]);
-                if let Some(end) = request.windows(4).position(|b| b == b"\r\n\r\n") {
-                    let headers = String::from_utf8_lossy(&request[..end]);
-                    let length = headers
-                        .lines()
-                        .find_map(|line| {
-                            let (name, value) = line.split_once(':')?;
-                            name.eq_ignore_ascii_case("content-length")
-                                .then(|| value.trim().parse::<usize>().unwrap())
-                        })
-                        .unwrap();
-                    if request.len() >= end + 4 + length {
-                        break;
-                    }
-                }
-            }
+            read_request(&mut socket).await;
             let body = if attempt > 0 {
                 "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
             } else if partial {
@@ -411,6 +418,92 @@ async fn clean_round_socket_drop_is_retried() {
 #[tokio::test]
 async fn partially_streamed_socket_drop_is_retried() {
     socket_drop_round(true).await;
+}
+
+/// Run one turn against a local server that answers each request with the next
+/// of `replies` as an SSE stream, and repeats the last one. Returns the number
+/// of requests, the outcome and the reasons of the round retries.
+async fn run_replies(
+    mut model: Model,
+    replies: &[Value],
+) -> (
+    usize,
+    ocean_runtime::Result<ocean_runtime::AgentRun>,
+    Vec<String>,
+) {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    model.base_url = format!("http://{}", listener.local_addr().unwrap());
+    let mut cfg = AgentConfig::new(model, "test");
+    cfg.stream_options.api_key = Some("synthetic-key".into());
+    let mut calls = 0;
+    let server = async {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            let reply = &replies[calls.min(replies.len() - 1)];
+            calls += 1;
+            let body = format!("data: {reply}\n\n");
+            socket.write_all(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ).as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        }
+    };
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let run = tokio::select! {
+        run = ocean_runtime::run_agent(&cfg, user("hi"), Some(tx)) => run,
+        () = server => unreachable!("the server never stops by itself"),
+        () = tokio::time::sleep(Duration::from_secs(60)) => panic!("local round fixture timed out"),
+    };
+    let mut reasons = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if let AgentEvent::ProviderRetrying { reason, .. } = event {
+            reasons.push(reason);
+        }
+    }
+    (calls, run, reasons)
+}
+
+#[tokio::test]
+async fn an_overload_inside_the_stream_is_retried_to_success() {
+    for (model, overload, answer) in [
+        (
+            Model::openai_gpt_4o_mini(),
+            json!({"error": {"code": "server_is_overloaded", "message": "PROVIDER TEXT"}}),
+            json!({"choices": [{"delta": {"content": "recovered"}, "finish_reason": "stop"}]}),
+        ),
+        (
+            Model::gemini_2_0_flash(),
+            json!({"error": {"code": 503, "status": "UNAVAILABLE", "message": "PROVIDER TEXT"}}),
+            // Feedback without a `blockReason` does not end the reply.
+            json!({"promptFeedback": {"safetyRatings": []}, "candidates": [{"content": {"parts": [{"text": "recovered"}]}, "finishReason": "STOP"}]}),
+        ),
+    ] {
+        let api = model.api.clone();
+        let (calls, run, reasons) = run_replies(model, &[overload, answer]).await;
+        let run = run.expect("an overload before any output is retried");
+        assert_eq!(calls, 2, "{api}");
+        assert!(
+            matches!(run.messages.last(), Some(Message::Assistant(answer))
+                if answer.content[0].as_text() == Some("recovered")),
+            "{api}"
+        );
+        // The provider's own words stay out of the retry event.
+        assert_eq!(reasons, ["provider error"], "{api}");
+    }
+}
+
+#[tokio::test]
+async fn a_blocked_gemini_prompt_is_sent_once() {
+    let blocked = json!({"promptFeedback": {"blockReason": "SAFETY"}});
+    let (calls, run, reasons) = run_replies(Model::gemini_2_0_flash(), &[blocked]).await;
+    let error = run.err().expect("a blocked prompt fails the turn");
+    assert_eq!(calls, 1, "{error}");
+    assert!(error.to_string().contains("blockReason: SAFETY"), "{error}");
+    assert!(reasons.is_empty(), "{reasons:?}");
 }
 
 #[derive(Clone, Copy)]
