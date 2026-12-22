@@ -3883,6 +3883,7 @@ impl AgentRuntime {
             code_intelligence,
             structural_edits,
             command_output_minimization,
+            context_window: Some(snapshot.model.context_window),
             // IDE01: deferred LSP diagnostics are not yet bound to a daemon
             // turn; `None` keeps every code tool's result byte-identical.
             mutation_sink: None,
