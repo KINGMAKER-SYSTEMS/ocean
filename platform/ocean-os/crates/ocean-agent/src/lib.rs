@@ -653,6 +653,9 @@ pub struct AgentRuntime {
     /// Owner of every session's browser (see [`Self::browser`]). `None` until
     /// capabilities are assembled.
     browser: Option<Arc<ocean_runtime::tools::browser::BrowserProvider>>,
+    /// `[browser] idle_secs` from ocean.toml: how long a session's browser may
+    /// sit unused before the daemon's reaper closes it.
+    browser_idle_secs: u64,
     /// The same memory-store authority backing the registry's ordinary
     /// operator provider. It alone can mint opaque Room handles from final
     /// admission evidence, so room tools can never be redirected by a raw key.
@@ -762,6 +765,7 @@ impl AgentRuntime {
             )])),
             owned_plugins: Arc::new(OwnedPlugins::default()),
             browser: None,
+            browser_idle_secs: config::BrowserSection::default().idle_secs,
             memory_factory: None,
             startup_native_mcp: Default::default(),
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -884,6 +888,7 @@ impl AgentRuntime {
             build_capability_registry(&self.config_dir, longhouse, &self.owned_plugins).await;
         self.capabilities = Arc::new(built.registry);
         self.browser = built.browser;
+        self.browser_idle_secs = built.browser_idle_secs;
         self.memory_factory = built.memory_factory;
         self.startup_native_mcp = built.startup_native_mcp;
         self
@@ -893,6 +898,40 @@ impl AgentRuntime {
     /// [`Self::with_extensions`] has assembled capabilities.
     pub fn browser(&self) -> Option<Arc<ocean_runtime::tools::browser::BrowserProvider>> {
         self.browser.clone()
+    }
+
+    /// Close one session's browser and free its slot. False when the session
+    /// had none (or the browser is shared, which no session owns).
+    pub async fn close_browser_session(&self, session_id: &str) -> bool {
+        match &self.browser {
+            Some(browser) => browser.close_session(session_id).await,
+            None => false,
+        }
+    }
+
+    /// Close every browser idle longer than [`Self::browser_idle_secs`];
+    /// returns how many were closed.
+    pub async fn reap_idle_browsers(&self) -> usize {
+        match &self.browser {
+            Some(browser) => browser.reap_idle().await,
+            None => 0,
+        }
+    }
+
+    /// The live private profile directory of `session_id`'s browser.
+    pub async fn browser_session_profile_dir(&self, session_id: &str) -> Option<PathBuf> {
+        self.browser.as_ref()?.session_profile_dir(session_id).await
+    }
+
+    /// The most recently used session with a live browser, as
+    /// `(session_id, profile_dir)`.
+    pub async fn active_browser_session(&self) -> Option<(String, PathBuf)> {
+        self.browser.as_ref()?.active_session().await
+    }
+
+    /// `[browser] idle_secs` from ocean.toml (default 900).
+    pub fn browser_idle_secs(&self) -> u64 {
+        self.browser_idle_secs
     }
 
     /// Close every per-session browser and give every pool lease back. Called
@@ -5374,6 +5413,7 @@ struct BuiltCapabilities {
     /// The same provider the registry serves browser tools from, kept so the
     /// daemon can close, list and take over session browsers.
     browser: Option<Arc<ocean_runtime::tools::browser::BrowserProvider>>,
+    browser_idle_secs: u64,
     memory_factory: Option<memory_tools::MemoryToolsFactory>,
     startup_native_mcp: std::collections::HashSet<String>,
 }
@@ -5531,6 +5571,7 @@ async fn build_capability_registry(
             return BuiltCapabilities {
                 registry: CapabilityRegistry::new(providers),
                 browser: Some(browser),
+                browser_idle_secs: browser_section.idle_secs,
                 memory_factory,
                 startup_native_mcp: Default::default(),
             };
@@ -5628,6 +5669,7 @@ async fn build_capability_registry(
     BuiltCapabilities {
         registry: CapabilityRegistry::new(providers),
         browser: Some(browser),
+        browser_idle_secs: browser_section.idle_secs,
         memory_factory,
         startup_native_mcp: cfg
             .mcp
@@ -11193,6 +11235,49 @@ done
     }
 
     #[tokio::test]
+    async fn runtime_wires_the_browser_from_ocean_toml_and_exposes_lifecycle_hooks() {
+        let dir = std::env::temp_dir().join(format!("ocean-browser-rt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // No ocean.toml: built-in defaults, and the hooks work with no sessions.
+        let runtime = AgentRuntime::with_config_dir(dir.clone())
+            .unwrap()
+            .with_extensions(None)
+            .await;
+        assert!(runtime.browser().is_some());
+        assert_eq!(runtime.browser_idle_secs(), 900);
+        assert!(!runtime.close_browser_session("none").await);
+        assert_eq!(runtime.reap_idle_browsers().await, 0);
+        assert_eq!(runtime.browser_session_profile_dir("none").await, None);
+        assert_eq!(runtime.active_browser_session().await, None);
+        runtime.shutdown_browsers().await;
+
+        // `[browser]` in ocean.toml reaches the runtime.
+        std::fs::write(
+            dir.join("ocean.toml"),
+            "[browser]\nlocal_mode = \"per_session\"\nmax_sessions = 2\nidle_secs = 60\n",
+        )
+        .unwrap();
+        let runtime = AgentRuntime::with_config_dir(dir.clone())
+            .unwrap()
+            .with_extensions(None)
+            .await;
+        assert_eq!(runtime.browser_idle_secs(), 60);
+        assert!(!runtime.browser().expect("browser provider").is_shared());
+
+        // A malformed ocean.toml falls back to the default section.
+        std::fs::write(dir.join("ocean.toml"), "[browser]\nmax_sessions = 0\n").unwrap();
+        let runtime = AgentRuntime::with_config_dir(dir.clone())
+            .unwrap()
+            .with_extensions(None)
+            .await;
+        assert_eq!(runtime.browser_idle_secs(), 900);
+        assert!(runtime.browser().is_some());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn browser_backend_follows_the_browser_section() {
         let local =
             std::env::temp_dir().join(format!("ocean-browser-local-{}", uuid::Uuid::new_v4()));
@@ -11760,6 +11845,7 @@ done
             capabilities: Arc::new(CapabilityRegistry::builtin_only()),
             owned_plugins: Arc::new(OwnedPlugins::default()),
             browser: None,
+            browser_idle_secs: config::BrowserSection::default().idle_secs,
             memory_factory: None,
             startup_native_mcp: Default::default(),
             session_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),

@@ -362,7 +362,9 @@ mod pty_io_tests {
     fn unmapped_key_sends_nothing_and_does_not_panic() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut pane = TermPane::new(dir.path(), 24, 80).expect("spawn shell");
-        // Let the shell's startup output settle before the keypress.
+        // Let the shell's startup output settle before the keypress: a single
+        // quiet poll is not enough on a loaded runner, where the prompt can
+        // arrive late, so wait for a sustained quiet window.
         settle_shell(&mut pane);
         let before = pane.parser.screen().contents();
         press(&mut pane, KeyCode::F(1));
