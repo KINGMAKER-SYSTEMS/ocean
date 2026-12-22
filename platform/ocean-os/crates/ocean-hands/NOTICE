@@ -8,10 +8,15 @@
 - `src/redact.rs` and `src/instant.rs`, rewritten in Rust from
   `src/freefall/redact.py`, `instant.py` and `open_links.py`
 - `src/pycompat/` from `clients/brain/pycompat`
+- `src/gate/typed_line.rs`, rewritten in Rust from `src/freefall/safety/gate.py`
+- `src/core/` from `clients/core` and `clients/protocol`. `run.rs` is rewritten
+  from `session.rs`: it has no connection to a separate program, and it puts each
+  line through `src/gate/` itself. `line.rs` replaces a second line parser.
+  `consent.rs` is shorter and stricter.
 
 Copyright (c) 2026 Freefall contributors
 
-The copies differ from their source only in module paths, comments and
+The other copies differ from their source only in module paths, comments and
 formatting.
 `tests/fixtures/gate_cases.json` keeps an eighth of the source's texts and all of
 its other cases. About 1,600 texts were added, with the source's own answers, so

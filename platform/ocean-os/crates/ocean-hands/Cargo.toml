@@ -24,6 +24,7 @@ manual_pop_if = "allow"
 # text grows (`tests/gate_backtracking.rs`).
 fancy-regex = { version = "=0.20.2", default-features = false, features = ["std", "unicode", "perf"] }
 regex.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]

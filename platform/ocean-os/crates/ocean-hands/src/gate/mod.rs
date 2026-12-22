@@ -11,6 +11,7 @@ pub mod keys;
 #[rustfmt::skip]
 pub mod pypatterns;
 pub mod rules;
+pub mod typed_line;
 
 /// Python's character tables and the pattern translator.
 pub use crate::pycompat::{pattern, pyclass};

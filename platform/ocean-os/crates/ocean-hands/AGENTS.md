@@ -4,15 +4,16 @@
 
 Own the parts Ocean needs to act on a native app: today, the grammar of the
 command lines a model writes, the safety rules for them, short
-commands that need no model, and hiding keys in text. Web pages stay with
-`ocean-browser`.
+commands that need no model, hiding keys in text, and running checked lines on a
+fake screen. Web pages stay with `ocean-browser`.
 
 ## Ownership
 
 - **Scope:** `crates/ocean-hands/`
 - **Parent contracts:** `../../AGENTS.md` and `../AGENTS.md`
-- **Does not own:** screen reading, mouse or keyboard input, asking a person,
-  model calls or tool wiring. None of those exist here yet.
+- **Does not own:** a real screen, mouse or keyboard, the window that asks a
+  person, model calls or tool wiring. None of those exist here yet;
+  `src/core/backend.rs` and the callbacks in `src/core/run.rs` are where they join.
 
 ## Local Contracts
 
@@ -21,6 +22,11 @@ commands that need no model, and hiding keys in text. Web pages stay with
   compared and carried over.
 - A line that does not parse is refused. Never guess or fill in a missing argument.
 - `src/gate/` may only get stricter. A text it cannot finish checking is denied.
+- `src/core/run.rs` is the only way to a backend. The order there is fixed: the user's
+  own input, the parser, the mode, the safety rules, a person's yes, then the backend.
+  With no one to ask, the answer is no. The first line that does not run ends the batch.
+- No frame is captured before the user accepted who receives it, and a session bound to
+  one app never falls back to the whole screen.
 - `src/instant.rs` only writes a command line. The caller must send it through the
   safety rules like any other line.
 - `src/instant.rs` and `src/redact.rs` are ports of Freefall's Python. In `redact` the caller passes the secrets it
