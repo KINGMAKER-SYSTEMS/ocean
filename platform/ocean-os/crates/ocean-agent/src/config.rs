@@ -1006,6 +1006,45 @@ mod tests {
     }
 
     #[test]
+    fn a_hands_role_can_name_either_local_engine_with_the_other_as_backup() {
+        let ollama = ("ollama/qwen4:35b", "http://127.0.0.1:11434/v1");
+        let llama_cpp = ("llama-cpp/deepseek-flash", "http://127.0.0.1:8110/v1");
+        for (first, backup) in [(ollama, llama_cpp), (llama_cpp, ollama)] {
+            let cfg: DaemonConfig =
+                toml::from_str(&format!("[roles]\nhands = \"{}\"\n", first.0)).unwrap();
+            let env = ocean_providers::ProviderEnv {
+                vars: [
+                    ("OCEAN_MODEL", cfg.role_model("hands").unwrap()),
+                    ("OCEAN_OLLAMA_BASE_URL", ollama.1),
+                    ("OCEAN_LLAMA_CPP_BASE_URL", llama_cpp.1),
+                    // The hosted entry is there to be refused.
+                    (
+                        ocean_providers::ENV_LOCAL_FALLBACK,
+                        &format!("anthropic/claude-sonnet-4, {}", backup.0),
+                    ),
+                    ("ANTHROPIC_API_KEY", "test-key"),
+                ]
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .into(),
+                ..Default::default()
+            };
+            let route = |s: &ocean_providers::ModelSelection| {
+                (
+                    format!("{}/{}", s.provider.as_str(), s.model),
+                    s.base_url.clone(),
+                )
+            };
+            let picked = ocean_providers::resolve_provider_config(&env).unwrap();
+            assert_eq!(route(&picked.selection), (first.0.into(), first.1.into()));
+            let next: Vec<_> = ocean_providers::fallback_candidates_for(&env, &picked.selection)
+                .iter()
+                .map(|c| route(&c.selection))
+                .collect();
+            assert_eq!(next, vec![(backup.0.into(), backup.1.into())]);
+        }
+    }
+
+    #[test]
     fn no_roles_table_means_no_advisor() {
         let cfg = DaemonConfig::default();
         assert_eq!(cfg.role_model("fast"), None);
