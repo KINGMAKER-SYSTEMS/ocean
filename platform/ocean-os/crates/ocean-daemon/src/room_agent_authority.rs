@@ -444,7 +444,7 @@ fn resolve_captured_package(
         ocean_agent::agentdir::resolve_snapshot(&snapshot.root, package_id, &snapshot.files)
             .map_err(map_package_resolve_error)?;
 
-    let mut tools = definition.effective_tools();
+    let mut tools = definition.effective_tools().unwrap_or_default();
     canonicalize(&mut tools)?;
     let mut declared = definition.config.capabilities.clone();
     canonicalize(&mut declared)?;

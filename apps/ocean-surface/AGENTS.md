@@ -156,6 +156,27 @@ device-posture gates. Public HTTPS deployments set
 `OCEAN_SURFACE_COOKIE_SECURE=on`; that setting controls only the cookie's
 Secure attribute.
 
+Sign-in state is owned by the proxy's `src/sign_in.rs`:
+
+- Every login gets its own random session, valid 30 days. Sign-out ends that
+  session on the server; changing the configured username or password ends all
+  of them. Browsers signed in by an earlier release share one session until it
+  expires, so signing out one of them signs out the others.
+- Five wrong passwords in a row pause sign-in for 30 seconds. Each further
+  failure doubles the pause, up to 15 minutes. While paused, `/login` and HTTP
+  Basic answer 429 with `Retry-After` without checking the password, even a
+  correct one. Signing in through `/login` clears the count; HTTP Basic does not.
+- Existing sessions are never paused. A script that must keep working through a
+  pause signs in once and sends the session cookie, not the password.
+- Failures are counted across all requests, never by peer or forwarded address.
+  A browser that has signed in before carries an `ocean_browser` cookie, which
+  gives it a count of its own and no access.
+- The count and sessions are stored as digests in `<session secret>.sign-in.json`,
+  a private file replaced whole on each change. One running proxy owns it; a
+  second proxy with login enabled needs its own
+  `OCEAN_SURFACE_SESSION_SECRET_FILE`.
+- Verify: `cargo test -p ocean-surface-proxy sign_in_pause`.
+
 Native surface direction:
 
 - Tauri 2.x shell (`crates/ocean-tauri`) loads `dist/` as `frontendDist` — the
@@ -297,7 +318,8 @@ outlines without a browser or canvas.
 ## Windows proxy files
 
 - The Windows proxy uses `ocean_observatory::auth::windows_file` from the public
-  runtime component for session-secret creation and observer/operator reads.
+  runtime component for the session secret and sign-in state files and for
+  observer/operator reads.
   This target-only dependency shares file validation, not execution authority.
   It requires a protected current-user-only ACL and refuses reparse points,
   nonregular files and extra hard links without repairing existing files.

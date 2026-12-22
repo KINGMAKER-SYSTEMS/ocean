@@ -24,7 +24,7 @@
 //!    replaying ambient state. Checked first, on shape alone.
 //! 2. Every present `Origin` and every present `Referer` is reduced to its
 //!    scheme+authority and must be trusted by [`BrowserOrigins`] — the same set
-//!    the CORS layer trusts (loopback on any port, `chrome-extension://…`, the
+//!    the CORS layer trusts (loopback on any port, the Ocean extension, the
 //!    Tauri webview origins, and `OCEAN_ALLOWED_ORIGINS`). Anything else,
 //!    including the opaque `null` origin and a header value that is not visible
 //!    ASCII, refuses the request (`foreign_origin_rejected`).
@@ -264,7 +264,7 @@ mod tests {
             "https://localhost",
             "tauri://localhost",
             "https://tauri.localhost",
-            "chrome-extension://abcdefghijklmnop",
+            &format!("chrome-extension://{}", crate::cors::OCEAN_EXTENSION_ID),
         ] {
             assert_eq!(
                 check(&local(), &headers(&[(header::ORIGIN, origin)])),
@@ -280,6 +280,22 @@ mod tests {
         );
         let tauri_referer = headers(&[(header::REFERER, "tauri://localhost/index.html")]);
         assert_eq!(check(&local(), &tauri_referer), Ok(()));
+    }
+
+    #[test]
+    fn another_extension_is_a_foreign_origin() {
+        let other = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+        for name in [header::ORIGIN, header::REFERER] {
+            assert_eq!(
+                check(&local(), &headers(&[(name, other)])),
+                Err(CrossSiteRefusal::ForeignOrigin)
+            );
+        }
+        let allowed = BrowserOrigins::new(vec![other.into()]);
+        assert_eq!(
+            check(&allowed, &headers(&[(header::ORIGIN, other)])),
+            Ok(())
+        );
     }
 
     #[test]
