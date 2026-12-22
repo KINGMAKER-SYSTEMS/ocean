@@ -357,4 +357,27 @@ mod tests {
             "frame reassembled intact across the split"
         );
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn take_child_returns_the_live_spawned_child() {
+        let options = LaunchOptions::new(std::env::temp_dir());
+        let mut transport = StdioTransport::spawn("cat", &[], &options).unwrap();
+        let mut child = transport.take_child();
+        assert!(child.id().is_some(), "spawned child has a pid");
+        child.kill().await.unwrap();
+        child.wait().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[should_panic(expected = "newly spawned transport owns child")]
+    async fn take_child_panics_when_taken_twice() {
+        let options = LaunchOptions::new(std::env::temp_dir());
+        let mut transport = StdioTransport::spawn("cat", &[], &options).unwrap();
+        // kill_on_drop (if set) reaps the first child when it drops during unwind.
+        let mut first = transport.take_child();
+        let _ = first.start_kill();
+        let _second = transport.take_child();
+    }
 }
