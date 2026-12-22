@@ -2584,6 +2584,159 @@ mod tests {
         assert!(!matches_resume_query(&session, "nonexistent-term"));
     }
 
+    fn grouping_session(client_type: Option<&str>, user_messages: usize, cwd: &str) -> Session {
+        Session {
+            id: "11111111-2222-3333-4444-555555555555".to_string(),
+            title: "grouping".to_string(),
+            cwd: PathBuf::from(cwd),
+            worktree: "main".to_string(),
+            branch: None,
+            client_type: client_type.map(str::to_string),
+            user_messages,
+            mtime: 1_700_000_000,
+            path: PathBuf::from("/tmp/session.json"),
+        }
+    }
+
+    #[test]
+    fn session_grouping_maps_client_type_messages_and_cwd_to_kind_and_tag() {
+        let factory_cwd = "/x/factory/worktrees/acme/app";
+        let cases: [(
+            &str,
+            Option<&str>,
+            usize,
+            &str,
+            SessionKind,
+            Option<&str>,
+            String,
+        ); 9] = [
+            (
+                "interactive tui session",
+                Some("tui"),
+                0,
+                "/tmp/project",
+                SessionKind::Chat,
+                None,
+                SessionKind::Chat.as_str().to_string(),
+            ),
+            (
+                "factory client under a factory worktree",
+                Some("factory"),
+                0,
+                factory_cwd,
+                SessionKind::Factory,
+                Some("acme/app"),
+                format!("{} acme/app", SessionKind::Factory.as_str()),
+            ),
+            (
+                "factory client with an unrelated cwd",
+                Some("factory"),
+                3,
+                "/tmp/project",
+                SessionKind::Factory,
+                None,
+                SessionKind::Factory.as_str().to_string(),
+            ),
+            (
+                "legacy record with fewer than 2 user messages",
+                None,
+                1,
+                "/tmp/project",
+                SessionKind::Headless,
+                None,
+                SessionKind::Headless.as_str().to_string(),
+            ),
+            (
+                "legacy record with 2 user messages",
+                None,
+                2,
+                "/tmp/project",
+                SessionKind::Chat,
+                None,
+                SessionKind::Chat.as_str().to_string(),
+            ),
+            (
+                "factory-console client",
+                Some("factory-console"),
+                0,
+                "/tmp/project",
+                SessionKind::Foreman,
+                None,
+                SessionKind::Foreman.as_str().to_string(),
+            ),
+            (
+                "factory-console client under a factory worktree",
+                Some("factory-console"),
+                5,
+                factory_cwd,
+                SessionKind::Foreman,
+                None,
+                SessionKind::Foreman.as_str().to_string(),
+            ),
+            (
+                "tui client under a factory worktree",
+                Some("tui"),
+                5,
+                factory_cwd,
+                SessionKind::Factory,
+                Some("acme/app"),
+                format!("{} acme/app", SessionKind::Factory.as_str()),
+            ),
+            (
+                "unknown client",
+                Some("agentsworld/worker"),
+                5,
+                "/tmp/project",
+                SessionKind::Headless,
+                None,
+                SessionKind::Headless.as_str().to_string(),
+            ),
+        ];
+        for (name, client_type, user_messages, cwd, kind, sub_group, tag) in cases {
+            let session = grouping_session(client_type, user_messages, cwd);
+            let grouping = session_grouping(&session);
+            assert_eq!(grouping.kind, kind, "{name}: kind");
+            assert_eq!(
+                grouping.sub_group.as_deref(),
+                sub_group,
+                "{name}: sub_group"
+            );
+            assert_eq!(session_row_tag(&session), tag, "{name}: tag");
+        }
+    }
+
+    #[test]
+    fn session_grouping_tags_use_the_picker_kind_strings() {
+        assert_eq!(
+            session_row_tag(&grouping_session(Some("tui"), 0, "/tmp/project")),
+            "chat"
+        );
+        assert_eq!(
+            session_row_tag(&grouping_session(
+                Some("factory-console"),
+                0,
+                "/tmp/project"
+            )),
+            "foreman"
+        );
+        assert_eq!(
+            session_row_tag(&grouping_session(
+                Some("factory"),
+                0,
+                "/x/factory/worktrees/acme/app"
+            )),
+            "factory acme/app"
+        );
+        assert_eq!(
+            session_row_tag(&grouping_session(Some("factory"), 0, "/tmp/project")),
+            "factory"
+        );
+        assert_eq!(
+            session_row_tag(&grouping_session(None, 1, "/tmp/project")),
+            "headless"
+        );
+    }
+
     /// Live check against the real session store. Ignored by default (machine-
     /// specific); run with `cargo test -- --ignored --nocapture live_discovery`.
     #[test]

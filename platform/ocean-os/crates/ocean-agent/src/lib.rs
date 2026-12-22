@@ -702,7 +702,7 @@ pub struct AgentRuntime {
     test_compact_provider: Option<TestCompactProvider>,
     /// Test-only scripted provider for ordinary turns, so a turn that completes
     /// some rounds and then fails can be driven through `prompt`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-observe"))]
     test_turn_provider: Option<TestCompactProvider>,
     /// Injected after the accepted-user checkpoint, before any provider/tool work.
     #[cfg(test)]
@@ -716,11 +716,11 @@ pub struct AgentRuntime {
 
 /// Debug-opaque wrapper so the `dyn Provider` test seam doesn't break
 /// `AgentRuntime`'s `#[derive(Debug)]`.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-observe"))]
 #[derive(Clone)]
 struct TestCompactProvider(Arc<dyn ocean_protocol::Provider>);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-observe"))]
 impl std::fmt::Debug for TestCompactProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("TestCompactProvider")
@@ -737,6 +737,13 @@ impl AgentRuntime {
     /// registry with `.with_extensions().await` right after construction.
     pub fn from_env() -> anyhow::Result<Self> {
         Self::with_config_dir(config_dir_from_env())
+    }
+
+    /// Test-only: script the provider behind real-loop turns, so dependent
+    /// crates' tests can observe what a turn sends it.
+    #[cfg(any(test, feature = "test-observe"))]
+    pub fn set_test_turn_provider(&mut self, provider: Arc<dyn ocean_protocol::Provider>) {
+        self.test_turn_provider = Some(TestCompactProvider(provider));
     }
 
     /// Build the runtime rooted at an explicit config dir instead of the
@@ -778,7 +785,7 @@ impl AgentRuntime {
             test_env: None,
             #[cfg(test)]
             test_compact_provider: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-observe"))]
             test_turn_provider: None,
             #[cfg(test)]
             test_dispatch_status: HashMap::new(),
@@ -2211,6 +2218,15 @@ impl AgentRuntime {
         workspace_root: Option<&str>,
     ) -> anyhow::Result<Vec<SessionSummary>> {
         session::list(&self.config_dir, workspace_root)
+    }
+
+    /// Test-only observation: how often the session list and the resume load
+    /// have read each session file in this runtime's store. Compiled only for
+    /// this crate's own tests or under the `test-observe` feature, which
+    /// production builds never enable.
+    #[cfg(any(test, feature = "test-observe"))]
+    pub fn session_file_reads(&self) -> std::collections::BTreeMap<PathBuf, usize> {
+        session::read_observer::under(&session::sessions_dir(&self.config_dir))
     }
 
     /// Search persisted display transcript text without provider or embedding calls.
@@ -4123,7 +4139,7 @@ impl AgentRuntime {
                 ocean_runtime::FakeToolProvider::surface(),
             ));
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-observe"))]
         if let Some(provider) = self.test_turn_provider.as_ref() {
             cfg = cfg.with_provider(provider.0.clone());
         }
@@ -6308,6 +6324,8 @@ fn model_from_selection(selection: &ocean_providers::ModelSelection) -> anyhow::
             Ok(model)
         }
         ProviderId::Anthropic => Ok(match selection.model.as_str() {
+            "claude-opus-5-6" => Model::anthropic_claude_opus_5_6(),
+            "claude-sonnet-5-6" => Model::anthropic_claude_sonnet_5_6(),
             "claude-opus-5-5" => Model::anthropic_claude_opus_5_5(),
             "claude-sonnet-5-5" => Model::anthropic_claude_sonnet_5_5(),
             "claude-opus-5" => Model::anthropic_claude_opus_5(),
@@ -6335,6 +6353,8 @@ fn model_from_selection(selection: &ocean_providers::ModelSelection) -> anyhow::
             }
         }),
         ProviderId::ClaudeCode => Ok(match selection.model.as_str() {
+            "claude-code-opus-5-6" | "claude-opus-5-6" => Model::anthropic_claude_opus_5_6(),
+            "claude-code-sonnet-5-6" | "claude-sonnet-5-6" => Model::anthropic_claude_sonnet_5_6(),
             "claude-code-opus-5-5" | "claude-opus-5-5" => Model::anthropic_claude_opus_5_5(),
             "claude-code-sonnet-5-5" | "claude-sonnet-5-5" => Model::anthropic_claude_sonnet_5_5(),
             // The claude-code alias maps to the REAL Anthropic API model id on

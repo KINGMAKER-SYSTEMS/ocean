@@ -26,6 +26,19 @@ The extension is optional — without it, Ocean still fully drives Chrome; you
 just won't get the in-browser side panel. The daemon preloads the extension
 only if `<config>/chrome-extension` exists.
 
+## Extension ID and the one-time reload
+
+The public `key` in `manifest.json` gives every unpacked install the same ID,
+`iceinejoihmodmloohgboeheflhcdgmg`. It is the only extension
+the daemon trusts by default; list any other extension's full
+`chrome-extension://<id>` origin in `OCEAN_ALLOWED_ORIGINS`.
+
+A side panel installed before the `key` was added still has its old ID and is
+refused. Once: copy the updated `manifest.json` over the installed one (step 2's
+folder, `<config>/chrome-extension/`), then press reload for Ocean at
+`chrome://extensions`. If its ID does not change, remove it and load that folder
+unpacked again. The daemon logs one warning when it refuses an extension.
+
 ## Use
 
 Ask Ocean to do anything web ("open X, click Y, read me the result"). On the
