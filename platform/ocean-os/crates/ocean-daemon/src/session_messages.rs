@@ -51,7 +51,10 @@ pub(crate) const LIFECYCLE_UNAVAILABLE: &str = "lifecycle_unavailable";
 pub(crate) const LIFECYCLE_UNAVAILABLE_MESSAGE: &str =
     "lifecycle terminal bookkeeping unavailable; turn was not admitted";
 
+/// The id could not be saved, so nothing ran.
 const NOT_SAVED: &str = "message_not_saved";
+/// The id could not be looked up, so its turn may have run.
+const LOOKUP_FAILED: &str = "message_lookup_failed";
 const CONFLICT: &str = "message_id_conflict";
 
 const FIRST_RETRY: Duration = Duration::from_secs(1);
@@ -303,14 +306,17 @@ impl SessionMessages {
         };
         let admission = admission.lock_owned().await;
         let session_id = submission.request.session_id;
+        // Before the row: a retry writes the row first and forgets the outcome
+        // after it, so the other order can miss both.
+        let unsaved = lock(&self.unsaved).get(&id).cloned();
         let row = match self.with_store(move |store| store.get(id.0)).await {
             Ok(row) => row,
             Err(error) => {
                 tracing::warn!(message_id = %id, %error, "could not look up a message id");
-                return Claim::refused(StatusCode::SERVICE_UNAVAILABLE, id, session_id, NOT_SAVED);
+                let status = StatusCode::SERVICE_UNAVAILABLE;
+                return Claim::refused(status, id, session_id, LOOKUP_FAILED);
             }
         };
-        let unsaved = lock(&self.unsaved).get(&id).cloned();
         match (row, unsaved) {
             (_, Some(Outcome::Refused)) => {
                 Claim::refused(StatusCode::SERVICE_UNAVAILABLE, id, session_id, NOT_SAVED)
@@ -441,6 +447,7 @@ impl MessageClaim {
             Ok(()) => Ok(RunningMessage {
                 messages: Arc::clone(&self.messages),
                 id: self.id,
+                settled: false,
             }),
             Err(error) => {
                 tracing::warn!(message_id = %self.id, %error, "could not save a message; turn refused");
@@ -455,16 +462,41 @@ impl MessageClaim {
 pub(crate) struct RunningMessage {
     messages: Arc<SessionMessages>,
     id: AgentTurnId,
+    settled: bool,
 }
 
 impl RunningMessage {
     pub(crate) async fn finish(self, result: &PromptResponse) {
-        self.messages.settle(self.id, Outcome::of(result)).await;
+        self.settle(Outcome::of(result)).await;
     }
 
     /// Admission refused before the session file recorded the turn.
     pub(crate) async fn refuse(self) {
-        self.messages.settle(self.id, Outcome::Refused).await;
+        self.settle(Outcome::Refused).await;
+    }
+
+    async fn settle(mut self, outcome: Outcome) {
+        self.settled = true;
+        self.messages.settle(self.id, outcome).await;
+    }
+}
+
+impl Drop for RunningMessage {
+    /// Nobody settled the row, such as when admission panicked. The session
+    /// file may have recorded the turn, so the id is spent and the turn failed.
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let (messages, id) = (Arc::clone(&self.messages), self.id);
+            let outcome = Outcome::Finished {
+                state: SessionMessageState::Failed,
+                reason: Some("interrupted".into()),
+                finished_ms: Utc::now().timestamp_millis(),
+            };
+            handle.spawn(async move { messages.settle(id, outcome).await });
+        }
     }
 }
 
@@ -486,6 +518,7 @@ mod tests {
     use axum::{extract::State, response::IntoResponse, routing::post, Router};
     use ocean_agent_sdk::AgentTurnEvent;
     use serde_json::json;
+    use std::{future::Future, task::Poll};
     use tower::ServiceExt;
     use uuid::Uuid;
 
@@ -699,7 +732,7 @@ mod tests {
                 .is_err()
         );
         let session = AgentSessionId::new_v4();
-        claim.record(session, None).await.unwrap();
+        let _running = claim.record(session, None).await.unwrap();
         drop(claim);
         let Claim::Answered(status, answer) = repeat.await else {
             panic!("the repeat is not a second claim");
@@ -913,16 +946,34 @@ mod tests {
             .unwrap()
             .is_empty());
 
-        fixture.sql("DROP TRIGGER block; ALTER TABLE session_messages RENAME TO away;");
-        let (status, refused) = fixture.post(&fixture.body(id)).await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(refused.error.as_deref(), Some(NOT_SAVED));
-
-        fixture.sql("ALTER TABLE away RENAME TO session_messages;");
+        fixture.sql("DROP TRIGGER block;");
         assert_eq!(
             fixture.post(&fixture.body(id)).await.0,
             StatusCode::ACCEPTED
         );
+    }
+
+    #[tokio::test]
+    async fn an_id_that_cannot_be_looked_up_is_not_called_unsaved() {
+        let fixture = Fixture::new().await;
+        let id = Uuid::new_v4();
+        let (status, first) = fixture.post(&fixture.body(id)).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        fixture.ended_row(id).await;
+
+        // The turn has run, so the answer must not be the one for "nothing ran".
+        fixture.sql("ALTER TABLE session_messages RENAME TO away;");
+        let (status, unknown) = fixture.post(&fixture.body(id)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!unknown.ok && !unknown.repeated);
+        assert_eq!(unknown.error.as_deref(), Some(LOOKUP_FAILED));
+
+        fixture.sql("ALTER TABLE away RENAME TO session_messages;");
+        let (status, repeat) = fixture.post(&fixture.body(id)).await;
+        assert_eq!((status, repeat.repeated), (StatusCode::OK, true));
+        assert_eq!(repeat.session_id, first.session_id);
+        assert_eq!(repeat.status, AgentTurnStatus::Completed);
+        assert_eq!(fixture.turns_started(), 1);
     }
 
     #[tokio::test]
@@ -985,6 +1036,68 @@ mod tests {
             fixture.post(&fixture.body(id)).await.0,
             StatusCode::ACCEPTED
         );
+    }
+
+    #[tokio::test]
+    async fn a_refused_turn_is_never_called_running_while_its_row_goes_away() {
+        let fixture = Fixture::new().await;
+        fixture.sql(
+            "CREATE TRIGGER block BEFORE DELETE ON session_messages
+             BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+        );
+        let id = AgentTurnId::new_v4();
+        let request: AgentTurnRequest = serde_json::from_value(fixture.body(id.0)).unwrap();
+        let submission = TurnSubmission::from(request);
+        let messages = &fixture.state.session_messages;
+        let requests = &fixture.state.requests;
+        let Claim::New(claim) = messages.claim(id, &submission, requests).await else {
+            panic!("a new id is claimed");
+        };
+        let running = claim.record(AgentSessionId::new_v4(), None).await.unwrap();
+        running.refuse().await;
+        drop(claim);
+        assert_eq!(messages.writes_pending(), 1);
+
+        // The repeat has begun its lookup when the retry removes the row.
+        let mut repeat = std::pin::pin!(messages.claim(id, &submission, requests));
+        let begun = std::future::poll_fn(|context| Poll::Ready(repeat.as_mut().poll(context)));
+        let begun = begun.await;
+        fixture.sql("DROP TRIGGER block;");
+        wait_for(async || (messages.writes_pending() == 0).then_some(())).await;
+        let answer = match begun {
+            Poll::Ready(answer) => answer,
+            Poll::Pending => repeat.await,
+        };
+        if let Claim::Answered(status, answer) = answer {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!answer.ok && !answer.repeated);
+            assert_eq!(answer.error.as_deref(), Some(NOT_SAVED));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_row_nobody_settles_is_failed() {
+        let fixture = Fixture::new().await;
+        let id = AgentTurnId::new_v4();
+        let request: AgentTurnRequest = serde_json::from_value(fixture.body(id.0)).unwrap();
+        let messages = Arc::clone(&fixture.state.session_messages);
+        let claim = messages
+            .claim(id, &request.into(), &fixture.state.requests)
+            .await;
+        let Claim::New(claim) = claim else {
+            panic!("a new id is claimed");
+        };
+        let admission = tokio::spawn(async move {
+            let _running = claim.record(AgentSessionId::new_v4(), None).await.unwrap();
+            panic!("fixture: admission unwinds");
+        });
+        assert!(admission.await.unwrap_err().is_panic());
+        let row = fixture.ended_row(id.0).await;
+        assert_eq!(row.state, SessionMessageState::Failed);
+        assert_eq!(row.reason.as_deref(), Some("interrupted"));
+        let (_, repeat) = fixture.post(&fixture.body(id.0)).await;
+        assert!(repeat.repeated);
+        assert_eq!(repeat.status, AgentTurnStatus::Failed);
     }
 
     /// Admit on this task, so the turn task has not run when this returns.

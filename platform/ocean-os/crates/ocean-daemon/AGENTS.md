@@ -254,6 +254,9 @@ target.
   the session file recorded the turn deletes the row; `lifecycle_unavailable`
   comes after it and is repeated. Failed writes stay in memory, are retried
   after 1 to 60 seconds and count as `message_writes_pending` in `/health`.
+  A row whose admission unwound is settled as failed when `RunningMessage` is
+  dropped. `message_not_saved` promises that nothing ran; an id that cannot be
+  looked up answers `message_lookup_failed` instead.
   `SessionMessages::open` settles rows a dead daemon left `running` from the
   session file, before intake. A restart may still continue the interrupted
   turn (`turn_continuation.rs`) under a new turn id; the row does not follow it.

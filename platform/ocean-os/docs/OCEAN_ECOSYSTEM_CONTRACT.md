@@ -131,13 +131,17 @@ again, also after a daemon restart:
   `turn_id` and `session_id`. `status` is the state that turn has reached since.
   A repeat needs no free turn slot, and it waits while the first copy is still
   being admitted.
-- The same id with a different request answers `409` `message_id_conflict`. Key
+- The same id with a different request answers `409` `message_id_conflict`, and
+  so does the id of a recent turn that was sent without a `message_id`. Key
   order, null fields, `decision_token` and `client_context` do not count as a
   difference. The first `decision_token` stays in force.
 - A refused turn leaves its id unused, so the same request can be sent again.
   The one exception is a refusal after the session had recorded the turn: it is
   repeated as it was, with `"repeated": true`.
 - `503` `message_not_saved` means that Ocean could not save the id. Nothing ran.
+- `503` `message_lookup_failed` means that Ocean could not look the id up, so it
+  does not know whether the turn has run. Send the same request with the same id
+  again, never under a new one. `status` and `session_id` say nothing here.
 
 A turn that a restart cut off is reported as `failed`. Ocean may still continue
 that work once by itself, as a new turn with an id of its own, so check the
