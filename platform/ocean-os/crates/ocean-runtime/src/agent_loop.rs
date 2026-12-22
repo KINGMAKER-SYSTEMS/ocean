@@ -1955,14 +1955,18 @@ async fn approve_native_relaunch(config: &AgentConfig, turn: u32) -> Result<()> 
     }
 }
 
+/// A rate limit or an overloaded provider. An exhausted request loop is final:
+/// it already sent the request as often as allowed.
 fn is_transient_stream_error(err: &AgentError) -> bool {
-    matches!(
-        err,
-        AgentError::Provider(ocean_protocol::Error::ProviderError {
-            status: 429 | 500..=599,
-            ..
-        })
-    )
+    use ocean_protocol::{Error, FailureClass};
+    match err {
+        AgentError::Provider(Error::RetryExhausted { .. }) => false,
+        AgentError::Provider(error) => matches!(
+            error.failure().class,
+            FailureClass::RateLimited | FailureClass::Overloaded
+        ),
+        _ => false,
+    }
 }
 
 /// A tool call after the permission gate: either cleared to run or denied.
