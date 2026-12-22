@@ -499,13 +499,19 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   audio when the cap is hit and rejecting too-short/empty/near-silent captures
   with `"didn't catch that"`); other
   platforms fail visibly without audio build dependencies. The live RMS history
-  replaces the prompt box with a btop-style meter while the footer shows a
-  compact `REC M:SS` timer and level bar (switching to amber with a countdown
-  within 10s of the capture cap in both the composer meter and footer), while
-  the draft/cursor remain untouched. `/v1/voice/stt` returns one final transcript, so word-by-word paint
-  is a generation-tagged insertion animation, not invented interim STT; Esc,
-  quit, late results, and dropped handles cancel safely, and dictation never
-  auto-submits.
+  replaces the prompt box with a btop-style meter while recording (`Starting |
+  Recording`) and the status bar shows a compact `REC M:SS` timer and level bar
+  (switching to amber with a countdown within 10s of the capture cap in both
+  the composer meter and status bar), while the draft/cursor remain untouched.
+  Once capture stops and `/v1/voice/stt` is running (`Transcribing`), the
+  composer immediately returns so the operator can keep typing while the chat
+  footer shows `transcribing… · esc cancels` (ASCII fallback via `g()`) and
+  `Esc` cancels transcription while preserving the draft. When `/v1/voice/stt`
+  returns a non-empty transcript, it strips control characters, collapses
+  whitespace to single spaces, and inserts once at the current cursor via
+  `Action::DictationInsert` (UTF-8 safe, with neighbor spacing) rather than
+  word-by-word animation; Esc, quit, late results, and dropped handles cancel
+  safely, and dictation never auto-submits.
 - Bare `/login` categorizes credentials as Agent models and Voice models.
   Voice rows use masked inline API-key entry and dedicated auth blocks: `xai`
   for daemon-owned STT/TTS and `openai-realtime` for Realtime client-secret
@@ -634,8 +640,8 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 - Confirm cards answer through the daemon. Unmodified `Y`/`N` (Shift allowed;
   Ctrl stays on the permission/yank path, Alt is not an answer) marks the
   newest unresolved confirm, inline or pinned, in flight and emits
-  `Action::ComponentConfirm`; App posts `/v1/component/event`. The card settles
-  as Confirmed or Declined only on `ComponentConfirmResult` `Ok` for the same
+  `Action::ComponentAnswer` (`ComponentAnswer::Confirm`); App posts `/v1/component/event`. The card settles
+  as Confirmed or Declined only on `ComponentAnswerResult` `Ok` for the same
   mount (a re-rendered confirm gets a new mount sequence). A duplicate `Y`/`N`
   during the POST is ignored. A failed post or no bound session surfaces
   `confirm: …` and leaves the card answerable. With an idle, empty composer
@@ -695,6 +701,8 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 - Markdown block helpers and rendering: `cargo test -p ocean-tui shell::markdown`.
 - Chat display-cell width, line sanitization, and dictation glyph regressions:
   `cargo test -p ocean-tui chat::`.
+- Dictation capture, non-blocking transcription, and one-step cursor insertion:
+  `cargo test -p ocean-tui -- transcri dictation`.
 - Shell app helper regressions (pane geometry, truncation, memory badges,
   attachment MIME, and model ranking and preload names): `cargo test --locked -p ocean-tui app_helpers_`.
 - Room URL path-segment guards and encoding: `cargo test --locked -p ocean-tui --bin ocean-tui shell::client::tests::room_url_`.

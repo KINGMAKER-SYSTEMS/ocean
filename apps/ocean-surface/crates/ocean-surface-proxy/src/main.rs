@@ -820,6 +820,10 @@ fn build_app(state: Arc<AppState>, dist: &std::path::Path) -> Router {
             "/v1/voice/realtime/client-secret",
             post(proxy_realtime_client_secret),
         )
+        // Provider-ordered realtime session (codex-plan answer SDP, or the
+        // openai-api client-secret fallback): the browser posts its SDP offer
+        // here same-origin and branches on the provider the daemon names.
+        .route("/v1/voice/realtime/session", post(proxy_realtime_session))
         .route(
             "/v1/agent/sessions/{id}/messages",
             post(proxy_session_message_append),
@@ -1828,6 +1832,15 @@ async fn proxy_realtime_client_secret(
     body: Bytes,
 ) -> impl IntoResponse {
     proxy_post_json(&state, "/v1/voice/realtime/client-secret", body).await
+}
+
+/// Reverse-proxy POST /v1/voice/realtime/session (SDP offer → daemon's
+/// provider-ordered realtime route; the answer names codex-plan or openai-api).
+async fn proxy_realtime_session(
+    State(state): State<Arc<AppState>>,
+    body: Bytes,
+) -> impl IntoResponse {
+    proxy_post_json(&state, "/v1/voice/realtime/session", body).await
 }
 
 /// Reverse-proxy POST /v1/agent/sessions/{id}/messages (voice-agent handoff

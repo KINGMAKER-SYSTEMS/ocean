@@ -848,6 +848,7 @@ const CROSS_SITE_TARGETS: &[(&str, &str)] = &[
     ("POST", "/v1/component/event"),
     ("POST", "/v1/calls/place"),
     ("POST", "/v1/voice/realtime/client-secret"),
+    ("POST", "/v1/voice/realtime/session"),
     ("POST", "/v1/rooms/main/livekit-token"),
     ("POST", "/v1/longhouse/demo"),
     ("POST", "/v1/browser/input"),

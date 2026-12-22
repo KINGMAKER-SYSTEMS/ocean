@@ -152,8 +152,10 @@ transcripts by session id.
   `OCEAN_PROVIDER_ROUND_TIMEOUT_SECS`, then its `OCEAN_TURN_TIMEOUT_SECS` alias.
   Defaults are 1,800 seconds for HTTP rounds and 7,200 seconds for a delegated
   `native-cli` turn; the same overrides apply to both. The idle timeout remains
-  controlled by `OCEAN_PROVIDER_STALL_SECS` (120 seconds by default). Native
-  heartbeat lines reset it and open native commands suspend it (not the ceiling).
+  controlled by `OCEAN_PROVIDER_STALL_SECS` (120 seconds by default); a
+  `native-cli` turn waits at least 600 seconds, and only a longer setting
+  changes that. Native heartbeat lines reset it and open native commands
+  suspend it (not the ceiling).
   Native failures retain the latest CLI-reported usage snapshot without saving
   a partial assistant transcript. Unreported usage cannot be reconstructed.
   Durable errors classify idle stalls as `provider_round_idle_timeout` and

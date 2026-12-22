@@ -310,6 +310,27 @@ A copy-able code block. Display only.
 Emits `confirm_response` with `{ "confirmed": true|false }`. Pair with `component_wait`
 for a yes/no before a destructive action.
 
+#### `choice`
+
+```json
+{ "id": "ch1", "kind": "choice",
+  "props": { "question": "Which environment should I deploy to?",
+             "options": [
+               { "id": "staging", "label": "Staging", "description": "Safe to break" },
+               { "id": "prod", "label": "Production" }
+             ],
+             "multi": false, "allow_other": true } }
+```
+
+Props: `question` (non-empty string), `options` (1-20 entries; each `id` and `label` is a
+non-empty string, `id` unique within the component, `description` optional string),
+`multi?` (boolean, allow selecting several options), `allow_other?` (boolean, offer a
+free-text answer). `component_render` rejects malformed props.
+
+Emits `choice_response` with `{ "selected": ["<option id>", ...], "other"?: "..." }`.
+Pair with `component_wait` to ask a multiple-choice question instead of listing numbered
+options in prose.
+
 #### `map`
 
 ```json
@@ -380,6 +401,7 @@ tool: component_render
     kind: string     # kanban | form | table | progress | markdown | dashboard
                      # | chart | interactive_plot | timeline | stat | file_tree
                      # | diff | code | callout | gallery | confirm | map | video
+                     # | deck | choice
     props: object    # component-specific props (see "Built-in component kinds")
     replace: bool    # default false (true overwrites a component with the same id)
 
