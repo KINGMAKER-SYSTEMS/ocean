@@ -336,18 +336,30 @@ mod pty_io_tests {
         assert!(!pane.pump());
     }
 
+    /// Pump until the shell has produced no output for a sustained quiet
+    /// window. One quiet poll is not enough: shell startup output can arrive
+    /// after a short gap, and that late output was being counted as a
+    /// reaction to the unmapped key.
+    fn settle_shell(pane: &mut TermPane) {
+        let quiet_for = Duration::from_millis(500);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut quiet_since = Instant::now();
+        while Instant::now() < deadline {
+            if pane.pump() {
+                quiet_since = Instant::now();
+            } else if quiet_since.elapsed() >= quiet_for {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     #[test]
     fn unmapped_key_sends_nothing_and_does_not_panic() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut pane = TermPane::new(dir.path(), 24, 80).expect("spawn shell");
         // Let the shell's startup output settle before the keypress.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(100));
-            if !pane.pump() {
-                break;
-            }
-        }
+        settle_shell(&mut pane);
         press(&mut pane, KeyCode::F(1));
         std::thread::sleep(Duration::from_millis(200));
         assert!(!pane.pump(), "unmapped key produced shell output");
