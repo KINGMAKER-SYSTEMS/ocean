@@ -46,6 +46,10 @@ const DEFAULT_DAEMON_URL: &str = "http://127.0.0.1:4780";
 const DEFAULT_LIVEKIT_ROOM_ID: &str = "project:surface-main";
 const DEFAULT_VOICE_PROFILE: &str = "leo";
 
+mod session_store;
+use session_store::SessionStore;
+
+const SESSION_RECORDS_FILE: &str = "surface-session-records.json";
 const SESSION_COOKIE: &str = "ocean_session";
 const SESSION_MAX_AGE_SECONDS: u64 = 60 * 60 * 24 * 30;
 
@@ -79,10 +83,10 @@ struct AppState {
     maps_map_id: String,
     /// Optional operator login. `Some((user, pass))` enables the app-owned
     /// login form and session-cookie gate. `None` = open local development.
-    /// The random session token is process-local, so a proxy restart safely
-    /// expires every browser session without persisting bearer material.
     basic_auth: Option<(String, String)>,
-    session_token: String,
+    /// One hashed, expiring record per sign-in. Plaintext tokens are never kept;
+    /// records persist beside the session secret so installed PWAs stay signed in.
+    sessions: std::sync::Mutex<SessionStore>,
     /// Force the session cookie's Secure attribute for public HTTPS deployments
     /// whose tunnel does not preserve a usable x-forwarded-proto header.
     secure_cookie: bool,
@@ -236,11 +240,10 @@ fn load_or_create_session_secret(path: &FsPath) -> anyhow::Result<String> {
     }
 }
 
-fn derive_session_token(
-    credentials: Option<&(String, String)>,
-    secret_path: &FsPath,
-) -> anyhow::Result<String> {
-    let secret = load_or_create_session_secret(secret_path)?;
+/// Fingerprint bound to every persisted session record. Rotating the session
+/// secret or the configured username/password changes it, so all sessions
+/// issued under the old values stop validating.
+fn credential_fingerprint(secret: &str, credentials: Option<&(String, String)>) -> String {
     let mut digest = Sha256::new();
     digest.update(secret.as_bytes());
     if let Some((user, pass)) = credentials {
@@ -249,7 +252,12 @@ fn derive_session_token(
         digest.update(b"\0pass\0");
         digest.update(pass.as_bytes());
     }
-    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest.finalize()))
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest.finalize())
+}
+
+/// Persisted session records sit beside the mode-0600 session secret.
+fn session_records_path() -> PathBuf {
+    session_secret_path().with_file_name(SESSION_RECORDS_FILE)
 }
 
 /// Read the daemon-minted observer token without following symlinks. The
@@ -547,10 +555,14 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
-    // Stable across deploys so an installed PWA remains signed in. The mode-0600
-    // server secret never reaches the browser; rotating the configured username
-    // or password changes the derived token and invalidates prior sessions.
-    let session_token = derive_session_token(basic_auth.as_ref(), &session_secret_path())?;
+    // Hashed session records persist across restarts so an installed PWA stays
+    // signed in. Each record is bound to a fingerprint of the mode-0600 secret and
+    // the configured credentials; rotating either revokes every prior session.
+    let session_secret = load_or_create_session_secret(&session_secret_path())?;
+    let sessions = SessionStore::load(
+        Some(session_records_path()),
+        credential_fingerprint(&session_secret, basic_auth.as_ref()),
+    )?;
 
     let observer_token_path = std::env::var_os("OCEAN_OBSERVER_TOKEN_FILE")
         .map(PathBuf::from)
@@ -578,7 +590,7 @@ async fn main() -> anyhow::Result<()> {
         default_livekit_room_id,
         tldraw_sync_uri,
         basic_auth,
-        session_token,
+        sessions: std::sync::Mutex::new(sessions),
         secure_cookie,
         maps_key,
         maps_map_id,
@@ -620,7 +632,7 @@ pub fn build_contract_test_app(
         default_livekit_room_id: DEFAULT_LIVEKIT_ROOM_ID.to_string(),
         tldraw_sync_uri: None,
         basic_auth: Some(("ocean".to_string(), "surface".to_string())),
-        session_token: session_token.into(),
+        sessions: std::sync::Mutex::new(SessionStore::in_memory_with_token(session_token.into())),
         secure_cookie: false,
         maps_key: None,
         maps_map_id: "DEMO_MAP_ID".to_string(),
@@ -910,7 +922,11 @@ fn has_valid_session(state: &AppState, headers: &HeaderMap) -> bool {
     let Some(provided) = cookie_value(headers, SESSION_COOKIE) else {
         return false;
     };
-    constant_time_eq(provided.as_bytes(), state.session_token.as_bytes())
+    let mut sessions = state
+        .sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    sessions.contains(provided, session_store::now_secs())
 }
 
 fn has_valid_basic_credentials(state: &AppState, headers: &HeaderMap) -> bool {
@@ -1111,9 +1127,25 @@ async fn login_submit(
     } else {
         ""
     };
+    let token = {
+        let mut sessions = state
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match sessions.issue(session_store::now_secs()) {
+            Ok(token) => token,
+            Err(error) => {
+                tracing::error!(error = %error, "failed to persist surface session");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Sign-in could not be saved.",
+                )
+                    .into_response();
+            }
+        }
+    };
     let cookie = format!(
-        "{SESSION_COOKIE}={}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_MAX_AGE_SECONDS}{secure}",
-        state.session_token
+        "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_MAX_AGE_SECONDS}{secure}",
     );
     let mut response = Redirect::to("/").into_response();
     response.headers_mut().insert(
@@ -1126,6 +1158,15 @@ async fn login_submit(
 }
 
 async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(token) = cookie_value(&headers, SESSION_COOKIE) {
+        let mut sessions = state
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Err(error) = sessions.revoke(token) {
+            tracing::error!(error = %error, "failed to persist surface session revocation");
+        }
+    }
     let secure = if request_is_https(&headers, state.secure_cookie) {
         "; Secure"
     } else {
@@ -2707,6 +2748,7 @@ mod tests {
     // auth-off cross-site gate: their own file, so slices on this module do
     // not collide with it.
     mod daemon_body;
+    use super::session_store::SessionStore;
     mod path_csrf;
 
     use super::{
@@ -3308,7 +3350,9 @@ mod tests {
             maps_key: None,
             maps_map_id: "DEMO_MAP_ID".to_string(),
             basic_auth: Some(("ocean".to_string(), "surface".to_string())),
-            session_token: "test-session".to_string(),
+            sessions: std::sync::Mutex::new(SessionStore::in_memory_with_token(
+                "test-session".to_string(),
+            )),
             secure_cookie: true,
             observer_token_path: PathBuf::from("/not-used-in-auth-tests"),
             operator_key_path: PathBuf::from("/not-used-operator-key"),
@@ -4106,7 +4150,8 @@ mod tests {
             .unwrap()
             .to_str()
             .unwrap();
-        assert!(cookie.starts_with("ocean_session=test-session;"));
+        assert!(cookie.starts_with("ocean_session="));
+        assert!(!cookie.starts_with("ocean_session=test-session;"));
         assert!(cookie.contains("HttpOnly"));
         assert!(cookie.contains("SameSite=Strict"));
         assert!(cookie.contains("Secure"));
@@ -4335,7 +4380,9 @@ mod tests {
             maps_key: Some("maps".to_string()),
             maps_map_id: "DEMO_MAP_ID".to_string(),
             basic_auth: None,
-            session_token: "test-session".to_string(),
+            sessions: std::sync::Mutex::new(SessionStore::in_memory_with_token(
+                "test-session".to_string(),
+            )),
             secure_cookie: false,
             observer_token_path: PathBuf::from("/not-used-in-config-tests"),
             operator_key_path: PathBuf::from("/not-used-operator-key"),
@@ -4415,7 +4462,9 @@ mod tests {
             // Auth ON: a violation report must still land, otherwise the
             // report-only policy silently collects nothing in production.
             basic_auth: Some(("u".to_string(), "p".to_string())),
-            session_token: "test-session".to_string(),
+            sessions: std::sync::Mutex::new(SessionStore::in_memory_with_token(
+                "test-session".to_string(),
+            )),
             secure_cookie: false,
             observer_token_path: PathBuf::from("/not-used"),
             operator_key_path: PathBuf::from("/not-used-operator-key"),
@@ -4496,7 +4545,9 @@ mod tests {
             maps_key: None,
             maps_map_id: "DEMO_MAP_ID".to_string(),
             basic_auth: None,
-            session_token: "test-session".to_string(),
+            sessions: std::sync::Mutex::new(SessionStore::in_memory_with_token(
+                "test-session".to_string(),
+            )),
             secure_cookie: false,
             observer_token_path: PathBuf::from("/not-used"),
             operator_key_path: PathBuf::from("/not-used-operator-key"),
@@ -4635,7 +4686,9 @@ mod tests {
             maps_key: None,
             maps_map_id: "DEMO_MAP_ID".to_string(),
             basic_auth: None,
-            session_token: "test-session".to_string(),
+            sessions: std::sync::Mutex::new(SessionStore::in_memory_with_token(
+                "test-session".to_string(),
+            )),
             secure_cookie: false,
             observer_token_path: PathBuf::from("/not-used"),
             operator_key_path: PathBuf::from("/not-used-operator-key"),
@@ -4728,7 +4781,9 @@ mod tests {
             maps_key: None,
             maps_map_id: "DEMO_MAP_ID".to_string(),
             basic_auth: None,
-            session_token: "test-session".to_string(),
+            sessions: std::sync::Mutex::new(SessionStore::in_memory_with_token(
+                "test-session".to_string(),
+            )),
             secure_cookie: false,
             observer_token_path: PathBuf::from("/not-used"),
             operator_key_path: PathBuf::from("/not-used-operator-key"),
@@ -4812,7 +4867,9 @@ mod tests {
             maps_key: None,
             maps_map_id: "DEMO_MAP_ID".to_string(),
             basic_auth: None,
-            session_token: "test-session".to_string(),
+            sessions: std::sync::Mutex::new(SessionStore::in_memory_with_token(
+                "test-session".to_string(),
+            )),
             secure_cookie: false,
             observer_token_path: PathBuf::from("/not-used"),
             operator_key_path: PathBuf::from("/not-used-operator-key"),
@@ -4874,7 +4931,9 @@ mod tests {
             maps_key: None,
             maps_map_id: "DEMO_MAP_ID".to_string(),
             basic_auth: None,
-            session_token: "test-session".to_string(),
+            sessions: std::sync::Mutex::new(SessionStore::in_memory_with_token(
+                "test-session".to_string(),
+            )),
             secure_cookie: false,
             observer_token_path: PathBuf::from("/not-used"),
             operator_key_path: PathBuf::from("/not-used-operator-key"),
