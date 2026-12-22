@@ -13,7 +13,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ocean_core::is_interactive_session;
+use ocean_core::{classify_session, is_interactive_session, SessionGrouping, SessionKind};
 
 #[derive(Clone, Debug)]
 pub struct Session {
@@ -284,6 +284,97 @@ pub fn discover(root: &Path) -> Vec<Session> {
 pub struct ResumeDiscovery {
     pub sessions: Vec<Session>,
     pub fell_back_global: bool,
+    /// Sessions the interactive-only scan left out, by kind. Empty when
+    /// `include_all` is set.
+    pub hidden: HiddenCounts,
+}
+
+/// Non-interactive sessions the default resume picker omits, by kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HiddenCounts {
+    pub foreman: usize,
+    pub factory: usize,
+    pub headless: usize,
+}
+
+impl HiddenCounts {
+    fn add(&mut self, kind: SessionKind) {
+        match kind {
+            SessionKind::Chat => {}
+            SessionKind::Foreman => self.foreman += 1,
+            SessionKind::Factory => self.factory += 1,
+            SessionKind::Headless => self.headless += 1,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.foreman + self.factory + self.headless == 0
+    }
+
+    /// `13 foreman threads, 2,187 factory runs hidden`; `None` when nothing
+    /// is hidden. Zero kinds are omitted.
+    pub fn summary(&self) -> Option<String> {
+        let parts: Vec<String> = [
+            (self.foreman, "foreman thread", "foreman threads"),
+            (self.factory, "factory run", "factory runs"),
+            (self.headless, "headless run", "headless runs"),
+        ]
+        .into_iter()
+        .filter(|(n, _, _)| *n > 0)
+        .map(|(n, one, many)| format!("{} {}", group_digits(n), if n == 1 { one } else { many }))
+        .collect();
+        if parts.is_empty() {
+            None
+        } else {
+            Some(format!("{} hidden", parts.join(", ")))
+        }
+    }
+}
+
+fn group_digits(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Display grouping for a session (`ocean_core::classify_session`).
+pub fn session_grouping(session: &Session) -> SessionGrouping {
+    classify_session(
+        session.client_type.as_deref(),
+        session.user_messages,
+        &session.cwd.to_string_lossy(),
+    )
+}
+
+/// Row tag for the show-all picker: `chat`, `foreman`, `factory owner/repo`
+/// (or bare `factory`), `headless`.
+pub fn session_row_tag(session: &Session) -> String {
+    let grouping = session_grouping(session);
+    match grouping.sub_group {
+        Some(repo) => format!("{} {repo}", grouping.kind.as_str()),
+        None => grouping.kind.as_str().to_string(),
+    }
+}
+
+/// Order sessions chats -> foreman -> factory (by repo, unnamed last) ->
+/// headless. The sort is stable, so each group keeps its incoming order
+/// (newest first). Display only.
+pub fn group_sessions(mut sessions: Vec<Session>) -> Vec<Session> {
+    sessions.sort_by_cached_key(|session| {
+        let grouping = session_grouping(session);
+        let rank = SessionKind::ALL
+            .iter()
+            .position(|kind| *kind == grouping.kind)
+            .unwrap_or(usize::MAX);
+        (rank, grouping.sub_group.is_none(), grouping.sub_group)
+    });
+    sessions
 }
 
 /// Discover resumable UUID sessions for `root`, falling back to matching
@@ -299,20 +390,25 @@ pub(crate) fn discover_for_resume_in(
 ) -> ResumeDiscovery {
     let mut scoped = Vec::new();
     let mut other = Vec::new();
+    let mut scoped_hidden = HiddenCounts::default();
+    let mut other_hidden = HiddenCounts::default();
     walk_ocean_sessions(base, |mut session| {
         if uuid::Uuid::parse_str(&session.id).is_err() {
             return;
         }
-        if !include_all
-            && !is_interactive_session(
-                session.client_type.as_deref(),
-                session.user_messages,
-                &session.cwd.to_string_lossy(),
-            )
-        {
-            return;
+        let worktree = worktree_label(root, &session.cwd);
+        if !include_all {
+            let grouping = session_grouping(&session);
+            if grouping.kind != SessionKind::Chat {
+                if worktree.is_some() {
+                    scoped_hidden.add(grouping.kind);
+                } else {
+                    other_hidden.add(grouping.kind);
+                }
+                return;
+            }
         }
-        if let Some(worktree) = worktree_label(root, &session.cwd) {
+        if let Some(worktree) = worktree {
             session.worktree = worktree;
             scoped.push(session);
         } else {
@@ -324,12 +420,14 @@ pub(crate) fn discover_for_resume_in(
         ResumeDiscovery {
             sessions: scoped,
             fell_back_global: false,
+            hidden: scoped_hidden,
         }
     } else {
         sort_sessions(&mut other);
         ResumeDiscovery {
             sessions: other,
             fell_back_global: true,
+            hidden: other_hidden,
         }
     }
 }
@@ -2012,6 +2110,139 @@ mod tests {
         assert_eq!(s.mtime, expected_mtime);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Mixed fixture under a virtual root so the host temp dir cannot
+    /// accidentally look like `factory/worktrees`.
+    fn mixed_resume_fixture(name: &str) -> (PathBuf, PathBuf) {
+        let base = resolver_fixture(name);
+        let root = PathBuf::from("/ocean-fixture");
+        let rows: [(&str, Option<&str>, &str, &str); 9] = [
+            ("1", Some("tui"), "/ocean-fixture/app", "chat tui"),
+            (
+                "2",
+                Some("factory-console"),
+                "/ocean-fixture/ops",
+                "foreman a",
+            ),
+            (
+                "3",
+                Some("factory"),
+                "/ocean-fixture/factory/worktrees/acme/web",
+                "web run",
+            ),
+            (
+                "4",
+                Some("factory"),
+                "/ocean-fixture/factory/worktrees/acme/app",
+                "app run",
+            ),
+            ("5", Some("surface-web"), "/ocean-fixture/site", "chat web"),
+            (
+                "6",
+                Some("factory-console"),
+                "/ocean-fixture/ops",
+                "foreman b",
+            ),
+            (
+                "7",
+                Some("factory"),
+                "/ocean-fixture/elsewhere",
+                "bare factory",
+            ),
+            ("8", Some("subagent"), "/ocean-fixture/app", "headless job"),
+            (
+                "9",
+                Some("factory"),
+                "/ocean-fixture/factory/worktrees/acme/app",
+                "app run 2",
+            ),
+        ];
+        for (n, client, cwd, title) in rows {
+            write_client_session(
+                &base,
+                &format!("{n}.json"),
+                &format!("20000000-0000-4000-8000-00000000000{n}"),
+                Some(1_000_000 + 10_000 * n.parse::<u64>().expect("n")),
+                Some(Path::new(cwd)),
+                None,
+                client,
+                title,
+            );
+        }
+        (base, root)
+    }
+
+    #[test]
+    fn resume_picker_hides_non_interactive_and_counts_them_by_kind() {
+        let (base, root) = mixed_resume_fixture("resume-hidden");
+        let found = discover_for_resume_in(&root, &base, false);
+        let mut titles: Vec<&str> = found.sessions.iter().map(|s| s.title.as_str()).collect();
+        titles.sort_unstable();
+        assert_eq!(titles, ["chat tui", "chat web"]);
+        assert_eq!(
+            found.hidden,
+            HiddenCounts {
+                foreman: 2,
+                factory: 4,
+                headless: 1
+            }
+        );
+        assert_eq!(
+            found.hidden.summary().as_deref(),
+            Some("2 foreman threads, 4 factory runs, 1 headless run hidden")
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn hidden_counts_text_groups_thousands_and_omits_empty_kinds() {
+        let counts = HiddenCounts {
+            foreman: 13,
+            factory: 2187,
+            headless: 0,
+        };
+        assert_eq!(
+            counts.summary().as_deref(),
+            Some("13 foreman threads, 2,187 factory runs hidden")
+        );
+        assert_eq!(HiddenCounts::default().summary(), None);
+        assert!(HiddenCounts::default().is_empty());
+        assert_eq!(group_digits(1_234_567), "1,234,567");
+        assert_eq!(group_digits(999), "999");
+    }
+
+    #[test]
+    fn resume_show_all_groups_chats_foreman_factory_by_repo_then_headless() {
+        let (base, root) = mixed_resume_fixture("resume-grouped");
+        let default = discover_for_resume_in(&root, &base, false);
+        let all = discover_for_resume_in(&root, &base, true);
+        assert_eq!(all.sessions.len(), 9);
+        assert!(all.hidden.is_empty(), "show-all hides nothing");
+        assert!(default.sessions.len() < all.sessions.len());
+
+        let grouped = group_sessions(all.sessions);
+        let rows: Vec<(String, &str)> = grouped
+            .iter()
+            .map(|s| (session_row_tag(s), s.title.as_str()))
+            .collect();
+        let expected: Vec<(&str, &str)> = vec![
+            ("chat", "chat web"),
+            ("chat", "chat tui"),
+            ("foreman", "foreman b"),
+            ("foreman", "foreman a"),
+            ("factory acme/app", "app run 2"),
+            ("factory acme/app", "app run"),
+            ("factory acme/web", "web run"),
+            ("factory", "bare factory"),
+            ("headless", "headless job"),
+        ];
+        let expected: Vec<(String, &str)> = expected
+            .into_iter()
+            .map(|(tag, title)| (tag.to_string(), title))
+            .collect();
+        assert_eq!(rows, expected);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
