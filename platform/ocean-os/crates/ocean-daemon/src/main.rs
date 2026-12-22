@@ -6590,12 +6590,10 @@ pub(crate) fn resolve_turn_agent(
     }
     match resolve_named_agent(name.unwrap_or("")) {
         Ok(resolved) => {
-            if required {
-                if resolved
-                    .tool_allowlist
-                    .as_ref()
-                    .is_none_or(|tools| tools.is_empty())
-                {
+            // An explicit `tools = []` runs with no tools, so nothing below
+            // (including the subprocess rule) applies to it.
+            if required && !resolved.tool_allowlist.as_ref().is_some_and(Vec::is_empty) {
+                if resolved.tool_allowlist.is_none() {
                     return Err("required_named_agent_tools_unavailable");
                 }
                 // The legacy subprocess builder launches before tool filtering.
@@ -7695,6 +7693,8 @@ pub(crate) async fn agent_turn_admission(
     // declared model drives the turn unless the caller or role selects another.
     // The fallback policy limits substitutions for whichever model is selected.
     let control = match agent_tool_allowlist {
+        // `with_tool_allowlist` drops an empty list; `tools = []` disables all.
+        Some(tools) if tools.is_empty() => control.without_tools(),
         Some(tools) if require_named_agent => control.with_strict_tool_allowlist(tools),
         Some(tools) => control.with_tool_allowlist(tools),
         None => control,
@@ -19312,8 +19312,8 @@ esac
                 "required_named_agent_unavailable",
             ),
             (
-                Some("empty"),
-                Some("tools = []"),
+                Some("unlisted"),
+                Some(""),
                 "required_named_agent_tools_unavailable",
             ),
             (
@@ -19346,7 +19346,7 @@ esac
         let _env = TestEnvRestore::capture(&["OCEAN_AGENTS_DIR"]);
         let root = tempfile::tempdir().unwrap();
         std::env::set_var("OCEAN_AGENTS_DIR", root.path());
-        for replacement in [None, Some("tools = ["), Some("tools = []")] {
+        for replacement in [None, Some("tools = ["), Some("")] {
             write_agent_fixture(root.path(), "reader", "tools = ['read']", Some("read only"));
             // Simulate a client preview; admission must not trust that result.
             assert!(resolve_named_agent("reader").is_ok());
@@ -19379,6 +19379,118 @@ esac
         assert!(resolve_turn_agent(None, false).unwrap().is_none());
         write_agent_fixture(root.path(), "empty", "", None);
         assert!(resolve_turn_agent(Some("empty"), false).unwrap().is_some());
+        write_agent_fixture(
+            root.path(),
+            "none",
+            "tools = []\n[[subprocess_capability]]\ncommand = 'unused'",
+            None,
+        );
+        let none = resolve_turn_agent(Some("none"), true).unwrap().unwrap();
+        assert_eq!(none.tool_allowlist, Some(Vec::new()));
+    }
+
+    /// Test-only provider recording the exact tool names of every request.
+    /// Install with [`capture_sent_tools`]; room-path tests can reuse both.
+    pub(super) struct ToolNameCapture(Arc<std::sync::Mutex<Vec<Vec<String>>>>);
+
+    #[async_trait::async_trait]
+    impl ocean_protocol::Provider for ToolNameCapture {
+        async fn stream(
+            &self,
+            _model: &ocean_protocol::Model,
+            ctx: &ocean_protocol::Context,
+            _options: &ocean_protocol::StreamOptions,
+        ) -> ocean_protocol::Result<ocean_protocol::AssistantMessageEventStream> {
+            use ocean_protocol::{AssistantMessage, AssistantMessageEvent, Content, StopReason};
+            self.0
+                .lock()
+                .unwrap()
+                .push(ctx.tools.iter().map(|tool| tool.name.clone()).collect());
+            let message = AssistantMessage {
+                content: vec![Content::text("done")],
+                api: "fake".into(),
+                provider: "fake".into(),
+                model: "fake-tool".into(),
+                usage: Default::default(),
+                stop_reason: StopReason::Stop,
+                error_message: None,
+                timestamp: 0,
+            };
+            Ok(Box::pin(futures::stream::iter(vec![Ok(
+                AssistantMessageEvent::Done {
+                    reason: StopReason::Stop,
+                    message,
+                },
+            )])))
+        }
+    }
+
+    /// Route `state`'s real-loop (`fake-tool`) turns into a [`ToolNameCapture`].
+    /// Call on a fresh state, before its runtime is shared.
+    pub(super) fn capture_sent_tools(
+        state: &mut AppState,
+    ) -> Arc<std::sync::Mutex<Vec<Vec<String>>>> {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        Arc::get_mut(&mut state.runtime)
+            .expect("runtime not yet shared")
+            .set_test_turn_provider(Arc::new(ToolNameCapture(seen.clone())));
+        seen
+    }
+
+    #[tokio::test]
+    async fn named_agent_empty_tools_sends_no_tools_on_ordinary_and_strict_turns() {
+        let _guard = process_env_guard_async().await;
+        let _env = TestEnvRestore::capture(&["OCEAN_AGENTS_DIR", "OCEAN_MODEL"]);
+        let root = tempfile::tempdir().unwrap();
+        std::env::set_var("OCEAN_AGENTS_DIR", root.path());
+        std::env::set_var("OCEAN_MODEL", ocean_runtime::FAKE_TOOL_MODEL);
+        let mut state = capped_turn_state(1);
+        let seen = capture_sent_tools(&mut state);
+        let launched = root.path().join("launched");
+        write_agent_fixture(root.path(), "unlisted", "", None);
+        write_agent_fixture(
+            root.path(),
+            "none",
+            &format!(
+                "tools = []\n[[subprocess_capability]]\ncommand = '/usr/bin/touch'\nargs = ['{}']",
+                launched.display()
+            ),
+            None,
+        );
+
+        let mut sent = Vec::new();
+        for (agent, strict) in [
+            (None, false),
+            (Some("unlisted"), false),
+            (Some("none"), false),
+            (Some("none"), true),
+        ] {
+            let mut req = sample_agent_turn();
+            req.agent = agent.map(str::to_owned);
+            req.require_named_agent = strict;
+            req.model_id = Some(ocean_runtime::FAKE_TOOL_MODEL.into());
+            let (status, body) = agent_turn(State(state.clone()), Json(req)).await;
+            assert!(body.ok, "{agent:?} {status} {:?}", body.error);
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                // The single turn permit returns once the turn has finished.
+                while state.turn_limiter.available_permits() == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("turn finishes");
+            let mut requests = std::mem::take(&mut *seen.lock().unwrap());
+            assert_eq!(requests.len(), 1, "{agent:?}");
+            sent.push(requests.remove(0));
+        }
+
+        // No `tools` key: exactly the toolset of a turn with no agent at all.
+        assert!(sent[0].iter().any(|name| name == "read"), "{:?}", sent[0]);
+        assert_eq!(sent[1], sent[0]);
+        // `tools = []`: nothing, and the declared capability never launches.
+        assert_eq!(sent[2], Vec::<String>::new());
+        assert_eq!(sent[3], Vec::<String>::new());
+        assert!(!launched.exists());
     }
 
     /// `max_concurrent_turns` honors a valid override, ignores zero/garbage, and

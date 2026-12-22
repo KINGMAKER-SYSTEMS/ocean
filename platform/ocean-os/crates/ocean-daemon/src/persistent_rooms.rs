@@ -987,8 +987,9 @@ pub(super) struct ResolvedAgent {
     /// Trimmed `instructions.md` when the agent authored any. Prepended as a
     /// steering layer above the (guided) prompt, exactly as `agent_turn` does.
     pub(super) instructions_layer: Option<String>,
-    /// `agent.toml` `tools` + `tools/` filename stems, non-empty only when the
-    /// agent narrows its toolset. Applied via `PromptControl::with_tool_allowlist`.
+    /// `agent.toml` `tools` + `tools/` filename stems. `None` = no narrowing;
+    /// `Some(empty)` = explicit `tools = []`, a no-tools turn
+    /// (`PromptControl::without_tools`), otherwise an allowlist.
     pub(super) tool_allowlist: Option<Vec<String>>,
     /// Declared per-agent model. Fail-soft to the global model when `None`/empty
     /// (the emptiness trim happens inside `PromptControl::with_agent_model`).
@@ -1062,10 +1063,7 @@ pub(super) fn resolve_named_agent(
 ) -> Result<ResolvedAgent, ocean_agent::agentdir::ResolveError> {
     let def = ocean_agent::agentdir::resolve(&super::agents_root(), name)?;
     let instructions_layer = def.system_prompt().map(str::to_owned);
-    let tool_allowlist = {
-        let tools = def.effective_tools();
-        (!tools.is_empty()).then_some(tools)
-    };
+    let tool_allowlist = def.effective_tools();
     let subprocess_caps = {
         let caps = def.config.subprocess_capabilities.clone();
         (!caps.is_empty()).then(|| (def.root.clone(), caps))
