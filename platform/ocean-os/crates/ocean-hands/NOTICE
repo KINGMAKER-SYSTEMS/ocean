@@ -14,4 +14,5 @@ Copyright (c) 2026 Freefall contributors
 The copies differ from their source only in module paths, comments and
 formatting.
 `tests/fixtures/gate_cases.json` keeps an eighth of the source's texts and all of
-its other cases. See `LICENSE` for the MIT terms.
+its other cases. About 1,600 texts were added, with the source's own answers, so
+that a rule has a text that depends on it where one could be found. See `LICENSE` for the MIT terms.
