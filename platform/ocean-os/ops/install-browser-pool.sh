@@ -209,7 +209,8 @@ if [[ "$UNINSTALL" == 1 ]]; then
   unload_if_loaded
   rm -f "$PLIST_DST"
   echo "Removed $LABEL supervision."
-  if command -v colima >/dev/null; then
+  # Without its COLIMA_HOME there is no VM, and colima would act in ~/.colima.
+  if [[ -d "$COLIMA_HOME" ]] && command -v colima >/dev/null; then
     if colima status --profile "$PROFILE" >/dev/null 2>&1; then
       # A graceful stop runs commands in the guest; if the guest is not provably
       # this VM, stop it without them.
@@ -328,6 +329,10 @@ if [[ "$NEEDED_KIB" -gt "$FREE_KIB" ]]; then
   fail "The $PROFILE VM can use up to $VM_HOST_DISK_GIB GiB ($VM_DISK_GIB GiB data + $VM_ROOT_DISK_GIB GiB root) and needs $((NEEDED_KIB / 1024 / 1024)) GiB more; only $((FREE_KIB / 1024 / 1024)) GiB is free."
 fi
 mkdir -p "$POOL_DIR/seeds" "$LOG_DIR" "$(dirname "$PLIST_DST")" "$(dirname "$TOKEN_FILE")"
+# Colima silently ignores a COLIMA_HOME that does not exist and uses ~/.colima,
+# next to the operator's other VMs (seen live), so it must exist before any
+# colima command below.
+mkdir -p "$COLIMA_HOME"
 for file in "${POOL_FILES[@]}"; do
   [[ ! -d "$POOL_DIR/$file" ]] || fail "Service destination is a directory: $POOL_DIR/$file"
 done
