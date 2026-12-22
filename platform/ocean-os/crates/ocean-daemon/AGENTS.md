@@ -247,6 +247,24 @@ target.
   Existing Room/agent completion adapters retain their separate contracts.
 - A positive OCEAN_PROMPT_TIMEOUT_SECS bounds the legacy synchronous prompt execution and returns HTTP 408, reporting and persisting the request's completed checkpointed `model_rounds` rather than zero; cancelled persistent Room turns read and persist the same checkpointed delta under their session lease. Unset or invalid values retain the existing unbounded handler behavior.
 - Agent turn intake reserves concurrency capacity before moving admission to a daemon-owned task. A disconnected caller can lose the ACK while the admitted turn continues.
+- `session_messages.rs` lets that caller send the turn again. With a
+  `message_id`, `agent_turn` looks the id up before it needs a turn slot and
+  holds a per-id lock through admission, so a repeat gets the first answer. The
+  id is the turn id. The row is written under the session lease before
+  `DurableTurnGuard` records the turn, and settled under the same lease through
+  `DurableTurnGuard::finish_message` or its abandoned path. A refusal before
+  the session file recorded the turn deletes the row; `lifecycle_unavailable`
+  comes after it and is repeated. Failed writes stay in memory, are retried
+  after 1 to 60 seconds and count as `message_writes_pending` in `/health`.
+  A row whose admission unwound is settled as failed when `RunningMessage` is
+  dropped. `message_not_saved` promises that nothing ran; an id that cannot be
+  looked up answers `message_lookup_failed` instead.
+  `SessionMessages::open` settles rows a dead daemon left `running` from the
+  session file, before intake. A restart may still continue the interrupted
+  turn (`turn_continuation.rs`) under a new turn id; the row does not follow it.
+  Turns without a `message_id` use none of this. Verify with
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon session_messages` and
+  `cargo test --locked -p ocean-daemon --test soak_faults message_id`.
 - `startup.rs` validates the optional login hub URL and bearer key alongside
   mesh peers. Startup diagnostics redact malformed hub settings. The
   supervised launcher loads both hub keys from `~/.config/ocean-rs/mesh.env`
