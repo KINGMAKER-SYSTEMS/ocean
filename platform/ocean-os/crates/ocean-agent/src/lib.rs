@@ -3883,6 +3883,7 @@ impl AgentRuntime {
             code_intelligence,
             structural_edits,
             command_output_minimization,
+            context_window: Some(snapshot.model.context_window),
             // IDE01: deferred LSP diagnostics are not yet bound to a daemon
             // turn; `None` keeps every code tool's result byte-identical.
             mutation_sink: None,
@@ -6307,6 +6308,8 @@ fn model_from_selection(selection: &ocean_providers::ModelSelection) -> anyhow::
             Ok(model)
         }
         ProviderId::Anthropic => Ok(match selection.model.as_str() {
+            "claude-opus-5-6" => Model::anthropic_claude_opus_5_6(),
+            "claude-sonnet-5-6" => Model::anthropic_claude_sonnet_5_6(),
             "claude-opus-5-5" => Model::anthropic_claude_opus_5_5(),
             "claude-sonnet-5-5" => Model::anthropic_claude_sonnet_5_5(),
             "claude-opus-5" => Model::anthropic_claude_opus_5(),
@@ -6334,6 +6337,8 @@ fn model_from_selection(selection: &ocean_providers::ModelSelection) -> anyhow::
             }
         }),
         ProviderId::ClaudeCode => Ok(match selection.model.as_str() {
+            "claude-code-opus-5-6" | "claude-opus-5-6" => Model::anthropic_claude_opus_5_6(),
+            "claude-code-sonnet-5-6" | "claude-sonnet-5-6" => Model::anthropic_claude_sonnet_5_6(),
             "claude-code-opus-5-5" | "claude-opus-5-5" => Model::anthropic_claude_opus_5_5(),
             "claude-code-sonnet-5-5" | "claude-sonnet-5-5" => Model::anthropic_claude_sonnet_5_5(),
             // The claude-code alias maps to the REAL Anthropic API model id on

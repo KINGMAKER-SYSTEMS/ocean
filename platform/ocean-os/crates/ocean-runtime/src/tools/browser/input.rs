@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 #[cfg(feature = "legacy-chromium")]
-use super::active_result;
+use super::delta::{page_state, result_with_delta};
 use super::BrowserToolCtx;
 use crate::types::{AgentTool, AgentToolResult};
 
@@ -35,26 +35,18 @@ impl AgentTool for BrowserClickTool {
         #[cfg(feature = "legacy-chromium")]
         {
             if let Some(r) = args.get("ref").and_then(|v| v.as_str()) {
-                self.ctx
-                    .lazy
-                    .get()
-                    .await?
-                    .click_selector(r)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok(active_result(format!("clicked {r}")))
+                let browser = self.ctx.lazy.get().await?;
+                let before = page_state(&browser, Some(r)).await;
+                browser.click_selector(r).await.map_err(|e| e.to_string())?;
+                Ok(result_with_delta(&browser, Some(r), before, format!("clicked {r}")).await)
             } else if let (Some(x), Some(y)) = (
                 args.get("x").and_then(|v| v.as_f64()),
                 args.get("y").and_then(|v| v.as_f64()),
             ) {
-                self.ctx
-                    .lazy
-                    .get()
-                    .await?
-                    .click_xy(x, y)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok(active_result(format!("clicked ({x},{y})")))
+                let browser = self.ctx.lazy.get().await?;
+                let before = page_state(&browser, None).await;
+                browser.click_xy(x, y).await.map_err(|e| e.to_string())?;
+                Ok(result_with_delta(&browser, None, before, format!("clicked ({x},{y})")).await)
             } else {
                 Err("provide either 'ref' or both 'x' and 'y'".to_string())
             }
@@ -92,14 +84,11 @@ impl AgentTool for BrowserTypeTool {
                 .get("text")
                 .and_then(|v| v.as_str())
                 .ok_or("missing 'text'")?;
-            self.ctx
-                .lazy
-                .get()
-                .await?
-                .type_text(text)
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(active_result(format!("typed {} chars", text.len())))
+            let browser = self.ctx.lazy.get().await?;
+            let before = page_state(&browser, None).await;
+            browser.type_text(text).await.map_err(|e| e.to_string())?;
+            let done = format!("typed {} chars", text.len());
+            Ok(result_with_delta(&browser, None, before, done).await)
         }
         #[cfg(not(feature = "legacy-chromium"))]
         {
@@ -134,14 +123,10 @@ impl AgentTool for BrowserKeyTool {
                 .get("key")
                 .and_then(|v| v.as_str())
                 .ok_or("missing 'key'")?;
-            self.ctx
-                .lazy
-                .get()
-                .await?
-                .press_key(key)
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(active_result(format!("pressed {key}")))
+            let browser = self.ctx.lazy.get().await?;
+            let before = page_state(&browser, None).await;
+            browser.press_key(key).await.map_err(|e| e.to_string())?;
+            Ok(result_with_delta(&browser, None, before, format!("pressed {key}")).await)
         }
         #[cfg(not(feature = "legacy-chromium"))]
         {
@@ -177,14 +162,10 @@ impl AgentTool for BrowserScrollTool {
         {
             let dx = args.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let dy = args.get("dy").and_then(|v| v.as_f64()).unwrap_or(600.0);
-            self.ctx
-                .lazy
-                .get()
-                .await?
-                .scroll_by(dx, dy)
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(active_result(format!("scrolled ({dx},{dy})")))
+            let browser = self.ctx.lazy.get().await?;
+            let before = page_state(&browser, None).await;
+            browser.scroll_by(dx, dy).await.map_err(|e| e.to_string())?;
+            Ok(result_with_delta(&browser, None, before, format!("scrolled ({dx},{dy})")).await)
         }
         #[cfg(not(feature = "legacy-chromium"))]
         {
