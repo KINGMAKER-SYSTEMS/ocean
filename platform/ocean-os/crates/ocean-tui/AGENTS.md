@@ -634,8 +634,8 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 - Confirm cards answer through the daemon. Unmodified `Y`/`N` (Shift allowed;
   Ctrl stays on the permission/yank path, Alt is not an answer) marks the
   newest unresolved confirm, inline or pinned, in flight and emits
-  `Action::ComponentConfirm`; App posts `/v1/component/event`. The card settles
-  as Confirmed or Declined only on `ComponentConfirmResult` `Ok` for the same
+  `Action::ComponentAnswer` (`ComponentAnswer::Confirm`); App posts `/v1/component/event`. The card settles
+  as Confirmed or Declined only on `ComponentAnswerResult` `Ok` for the same
   mount (a re-rendered confirm gets a new mount sequence). A duplicate `Y`/`N`
   during the POST is ignored. A failed post or no bound session surfaces
   `confirm: …` and leaves the card answerable. With an idle, empty composer
