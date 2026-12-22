@@ -1,238 +1,313 @@
-//! Native CLI prompt assembly with automatic compaction.
+//! Prompt assembly for the native CLIs (Antigravity, Grok and Cursor).
 //!
-//! Native hosts receive the whole Ocean conversation as one JSON document and
-//! cut it off at their own input limit, so a long session (the Foreman wake
-//! loop) eventually loses its newest request. Before the document is sent, an
-//! over-budget conversation is compacted: the latest user message and
-//! everything after it stay whole, a few recent turns are kept while they fit,
-//! and older messages are replaced by a short extractive summary. Messages are
-//! dropped whole, never cut in the middle, and the newest message is never
-//! dropped even when it alone exceeds the budget.
-use crate::{session_goal, types::*, Result};
+//! A native CLI receives the whole Ocean conversation as one JSON document and
+//! cuts it at its own input limit, which can remove the newest request. The
+//! document is kept under that limit instead: older large tool results are
+//! shortened first, then the oldest messages are dropped, each call together
+//! with its results, and a note marks the spot. The system text and everything
+//! from the newest user message on are never cut: if they alone are over the
+//! limit, Antigravity gets an error, and Grok and Cursor get them whole.
+use crate::{session_goal, types::*, Error, Result};
 use serde_json::{json, Value};
-use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
-/// Largest prompt document sent unchanged. Hosts were seen cutting at ~46 KB.
-pub(super) const PROMPT_BUDGET: usize = 40_000;
-/// Messages kept in full ahead of the latest user message when they fit.
-const KEEP_RECENT: usize = 6;
-/// Upper bound for the compaction summary text.
-const SUMMARY_BUDGET: usize = 6_000;
-/// Serialized envelope overhead reserved around the summary.
-const ENVELOPE_RESERVE: usize = 512;
-const SECTION_LINES: usize = 8;
-const LINE_CHARS: usize = 240;
 const INSTRUCTION: &str = "Continue this Ocean conversation. Use your native tools as needed.";
 
-pub(super) fn build(context: &Context) -> Result<String> {
-    build_with_budget(context, PROMPT_BUDGET)
-}
+// Limits for the whole JSON document, in UTF-8 bytes.
 
-fn render(
-    system: &Option<String>,
-    messages: &[Message],
-    compaction: Option<Value>,
-) -> Result<String> {
-    let mut doc = json!({"system": system, "conversation": messages, "instruction": INSTRUCTION});
-    if let Some(compaction) = compaction {
-        doc["compaction"] = compaction;
-    }
-    Ok(serde_json::to_string(&doc)?)
-}
+/// `agy` replaces the tail of a stream-json user message with
+/// `<truncated N bytes>` once it passes about 200,000 characters. Counting
+/// bytes never undercounts characters.
+const ANTIGRAVITY_LIMIT: usize = 150_000;
+/// Measured: Grok took a prompt of 98,310 bytes whole and cut one of 100,442
+/// bytes. It removes the middle of the prompt.
+const GROK_LIMIT: usize = 98_000;
+/// Not measured: Cursor borrows Grok's number.
+const CURSOR_LIMIT: usize = GROK_LIMIT;
 
-fn build_with_budget(context: &Context, budget: usize) -> Result<String> {
-    let full = render(&context.system_prompt, &context.messages, None)?;
-    if full.len() <= budget {
-        return Ok(full);
-    }
-    let messages = &context.messages;
-    let latest = messages
-        .iter()
-        .rposition(|m| matches!(m, Message::User { .. }))
-        .unwrap_or(messages.len().saturating_sub(1));
-    let sizes = messages
-        .iter()
-        .map(|m| serde_json::to_string(m).map(|s| s.len() + 1))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let fixed =
-        render(&context.system_prompt, &[], None)?.len() + SUMMARY_BUDGET + ENVELOPE_RESERVE;
-    let mut start = latest.min(messages.len().saturating_sub(KEEP_RECENT));
-    loop {
-        // A tool result without its call is rejected by hosts; start on a turn boundary.
-        while start < latest && matches!(messages[start], Message::ToolResult(_)) {
-            start += 1;
-        }
-        let tail: usize = sizes[start..].iter().sum();
-        if start >= latest || fixed + tail <= budget {
-            break;
-        }
-        start += 1;
-    }
-    if start == 0 {
-        return Ok(full);
-    }
-    // The goal is stated again in every turn's own message. Only a message sent
-    // into a running turn can leave the current statement in the dropped part.
-    let goal = session_goal::newest(messages)
-        .filter(|&(index, block)| index < start && session_goal::is_active(block))
-        .map(|(_, block)| block.trim_end());
-    let compaction = json!({
-        "dropped_messages": start,
-        "summary": summarize(&messages[..start], goal),
-    });
-    render(&context.system_prompt, &messages[start..], Some(compaction))
-}
+/// An older tool result above this size is cut down to its head before any message is dropped.
+const LARGE_TOOL_RESULT: usize = 8_000;
+/// Leading characters kept from a shortened tool result.
+const TOOL_RESULT_HEAD: usize = 2_000;
+const TOOL_RESULT_NOTE: &str =
+    "\n[Ocean: tool result shortened to fit this provider's prompt limit]";
 
-fn texts(message: &Message) -> Vec<&str> {
-    let content = match message {
-        Message::User { content, .. } => content,
-        Message::Assistant(m) => &m.content,
-        Message::ToolResult(_) => return Vec::new(),
+/// The one JSON document `provider` receives as its prompt.
+pub(super) fn build(provider: &str, context: &Context) -> Result<String> {
+    let limit = match provider {
+        "antigravity" => ANTIGRAVITY_LIMIT,
+        "grok" => GROK_LIMIT,
+        _ => CURSOR_LIMIT,
     };
-    content.iter().filter_map(Content::as_text).collect()
+    build_within(provider, context, limit)
 }
 
-fn clip(line: &str) -> String {
-    if line.chars().count() <= LINE_CHARS {
-        return line.to_string();
-    }
-    let mut out: String = line.chars().take(LINE_CHARS).collect();
-    out.push('…');
-    out
-}
-
-const SECTIONS: [(&str, &[&str]); 4] = [
-    (
-        "Config changes still in effect (with backup paths)",
-        &["backup", ".bak", "config", "restore", "settings"],
-    ),
-    (
-        "Decisions",
-        &[
-            "decid", "decision", "approved", "agreed", "go with", "chose",
-        ],
-    ),
-    (
-        "Open tasks",
-        &[
-            "todo",
-            "to-do",
-            "- [ ]",
-            "open task",
-            "next:",
-            "need to",
-            "follow up",
-            "follow-up",
-        ],
-    ),
-    (
-        "Pending",
-        &[
-            "pending",
-            "waiting",
-            "awaiting",
-            "blocked",
-            "not yet",
-            "still need",
-        ],
-    ),
-];
-
-/// `text` without its session goal block. An old block says nothing about the
-/// goal now: read line by line, a finished goal looks like an open task, and the
-/// frame hides the first line of the user's own request.
-fn without_goal(text: &str) -> Cow<'_, str> {
-    match session_goal::split(text) {
-        Some((before, _, after)) => Cow::Owned([before, after].concat()),
-        None => Cow::Borrowed(text),
-    }
-}
-
-/// Deterministic extractive digest of the dropped messages, at most
-/// `SUMMARY_BUDGET` bytes. Lines carrying a hard-failure marker are skipped.
-/// `goal` is the current goal block when no kept message carries it.
-fn summarize(dropped: &[Message], goal: Option<&str>) -> String {
-    let mut sections: Vec<Vec<String>> = vec![Vec::new(); SECTIONS.len()];
-    let mut requests: Vec<String> = Vec::new();
-    for message in dropped {
-        for (n, text) in texts(message).into_iter().enumerate() {
-            for (i, raw) in without_goal(text).lines().enumerate() {
-                let line = raw.trim();
-                if line.is_empty() || line.contains("<truncated") {
-                    continue;
-                }
-                if matches!(message, Message::User { .. }) && n == 0 && i == 0 {
-                    requests.push(clip(line));
-                }
-                let lower = line.to_lowercase();
-                if let Some(idx) = SECTIONS
-                    .iter()
-                    .position(|(_, keys)| keys.iter().any(|k| lower.contains(k)))
-                {
-                    let line = clip(line);
-                    sections[idx].retain(|l| *l != line);
-                    sections[idx].push(line);
-                }
-            }
-        }
-    }
-    let mut out = format!(
-        "{} earlier messages were dropped from this prompt to stay within the provider input limit.",
-        dropped.len()
-    );
-    if let Some(goal) = goal {
-        out.push('\n');
-        out.push_str(goal);
-    }
-    let mut blocks: Vec<(&str, Vec<String>)> = SECTIONS
+fn build_within(provider: &str, context: &Context, limit: usize) -> Result<String> {
+    let messages = &context.messages;
+    // The newest part: never shortened or dropped.
+    let newest = messages
         .iter()
-        .zip(sections)
-        .map(|((title, _), lines)| (*title, lines))
-        .collect();
-    requests.dedup();
-    blocks.push(("Earlier requests", requests));
-    for (title, lines) in blocks {
-        let keep = lines.len().saturating_sub(SECTION_LINES);
-        if lines.len() == keep {
-            continue;
-        }
-        let header = format!("\n{title}:");
-        if out.len() + header.len() > SUMMARY_BUDGET {
+        .rposition(|message| matches!(message, Message::User { .. }))
+        .unwrap_or(messages.len().saturating_sub(1));
+    let mut conversation: Vec<Value> = messages.iter().map(lean).collect();
+    // Each message adds its own size and a comma, except that the last has no comma.
+    let mut sizes: Vec<usize> = conversation.iter().map(size_with_comma).collect();
+    let before = document(context, &[])?.len() + sizes.iter().sum::<usize>()
+        - usize::from(!messages.is_empty());
+    let mut bytes = before;
+
+    let mut shortened = Vec::new();
+    for index in 0..newest {
+        if bytes <= limit {
             break;
         }
-        out.push_str(&header);
-        // Most recent lines win when the budget is tight.
-        for line in lines[keep..].iter().rev().take(SECTION_LINES) {
-            let item = format!("\n- {line}");
-            if out.len() + item.len() > SUMMARY_BUDGET {
+        if let Some(short) = shortened_tool_result(&messages[index]) {
+            conversation[index] = lean(&short);
+            bytes -= sizes[index];
+            sizes[index] = size_with_comma(&conversation[index]);
+            bytes += sizes[index];
+            shortened.push(index);
+        }
+    }
+
+    let groups = groups(messages);
+    let needed: HashSet<usize> = groups[newest..].iter().copied().collect();
+    // Drops the oldest messages until the rest fits together with the note about
+    // them, which states `goal` once the message with the goal is dropped.
+    let drop_oldest = |goal: Option<(usize, &str)>| {
+        let mut bytes = bytes;
+        let mut kept = vec![true; messages.len()];
+        let mut removed = 0;
+        let mut note: Option<(usize, Value)> = None;
+        let mut note_size = 0;
+        for group in 0..newest {
+            if bytes + note_size <= limit {
                 break;
             }
-            out.push_str(&item);
+            if groups[group] != group || needed.contains(&group) {
+                continue;
+            }
+            for index in (group..newest).filter(|index| groups[*index] == group) {
+                kept[index] = false;
+                bytes -= sizes[index];
+                removed += 1;
+            }
+            let removed_goal = goal
+                .filter(|(index, _)| !kept[*index])
+                .map(|(_, block)| block);
+            let text = removed_note(removed, removed_goal);
+            note_size = size_with_comma(&text);
+            note = Some((note.map_or(group, |(at, _)| at), text));
+        }
+        (kept, removed, note, bytes + note_size)
+    };
+    // Each turn's own message states the goal. Only a message sent into a running
+    // turn can leave the current statement in the part that is removed, and then
+    // the note states it.
+    let goal = session_goal::newest(messages).filter(|(_, block)| session_goal::is_active(block));
+    let (mut kept, mut removed, mut note, mut bytes) = drop_oldest(goal);
+    if goal.is_some() && bytes > limit {
+        // The goal does not fit, so no message is dropped to make room for it.
+        (kept, removed, note, bytes) = drop_oldest(None);
+    }
+
+    let fits = bytes <= limit;
+    if !fits && provider == "antigravity" {
+        return Err(Error::Other(format!(
+            "antigravity prompt limit exceeded: the system prompt and the newest messages do not fit in {limit} bytes; shorten the newest message"
+        )));
+    }
+    if before > limit {
+        // Native CLIs have no user notice path. Sizes and counts only, never message text.
+        let shortened = shortened.iter().filter(|index| kept[**index]).count();
+        let outcome = if fits {
+            "native prompt trimmed to fit the provider limit"
+        } else {
+            "native prompt is over the provider limit without its older messages; the CLI may cut it"
+        };
+        tracing::warn!(
+            provider,
+            limit,
+            bytes_before = before,
+            bytes_after = bytes,
+            shortened,
+            removed,
+            "{outcome}"
+        );
+    }
+    let mut sent = Vec::with_capacity(messages.len() - removed + 1);
+    for (index, message) in conversation.into_iter().enumerate() {
+        if let Some((_, note)) = note.take_if(|(at, _)| *at == index) {
+            sent.push(note);
+        }
+        if kept[index] {
+            sent.push(message);
         }
     }
-    out
+    let prompt = document(context, &sent)?;
+    debug_assert_eq!(prompt.len(), bytes);
+    Ok(prompt)
+}
+
+fn document(context: &Context, conversation: &[Value]) -> Result<String> {
+    Ok(serde_json::to_string(&json!({
+        "system": context.system_prompt, "conversation": conversation, "instruction": INSTRUCTION
+    }))?)
+}
+
+fn size_with_comma(message: &Value) -> usize {
+    message.to_string().len() + 1
+}
+
+/// The parts of a message a native CLI can use. Thinking, signatures, usage,
+/// route metadata, stop reasons and timestamps only take up prompt space.
+fn lean(message: &Message) -> Value {
+    let (role, content) = match message {
+        Message::User { content, .. } => ("user", content),
+        Message::Assistant(assistant) => ("assistant", &assistant.content),
+        Message::ToolResult(result) => ("toolResult", &result.content),
+    };
+    let content: Vec<Value> = content
+        .iter()
+        .filter_map(|content| match content {
+            Content::Text { text } => Some(json!({"type": "text", "text": text})),
+            Content::Image { .. } => Some(json!({"type": "text", "text": "[image not shown]"})),
+            Content::ToolCall {
+                id,
+                name,
+                arguments,
+                ..
+            } => Some(json!({"type": "toolCall", "id": id, "name": name, "arguments": arguments})),
+            Content::Thinking { .. } => None,
+        })
+        .collect();
+    let mut lean = json!({"role": role, "content": content});
+    if let Message::ToolResult(result) = message {
+        lean["tool_call_id"] = json!(result.tool_call_id);
+        lean["is_error"] = json!(result.is_error);
+    }
+    lean
+}
+
+/// For each message, the index of the message it is dropped with: a tool
+/// result belongs to the latest earlier call with its id, or to the message
+/// before it when that call is gone. Every other message stands alone.
+fn groups(messages: &[Message]) -> Vec<usize> {
+    let mut calls: HashMap<&str, usize> = HashMap::new();
+    let mut groups: Vec<usize> = Vec::with_capacity(messages.len());
+    for (index, message) in messages.iter().enumerate() {
+        calls.extend(tool_call_ids(message).into_iter().map(|id| (id, index)));
+        groups.push(match tool_result_id(message) {
+            Some(id) => calls.get(id).or(groups.last()).copied().unwrap_or(index),
+            None => index,
+        });
+    }
+    groups
+}
+
+fn tool_call_ids(message: &Message) -> Vec<&str> {
+    match message {
+        Message::Assistant(assistant) => assistant
+            .content
+            .iter()
+            .filter_map(|content| match content {
+                Content::ToolCall { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn tool_result_id(message: &Message) -> Option<&str> {
+    match message {
+        Message::ToolResult(result) => Some(result.tool_call_id.as_str()),
+        _ => None,
+    }
+}
+
+/// A large old tool result reduced to the head of its text, cut on a character boundary.
+fn shortened_tool_result(message: &Message) -> Option<Message> {
+    let Message::ToolResult(result) = message else {
+        return None;
+    };
+    if lean(message).to_string().len() <= LARGE_TOOL_RESULT {
+        return None;
+    }
+    let mut head: String = result
+        .content
+        .iter()
+        .filter_map(Content::as_text)
+        .flat_map(str::chars)
+        .take(TOOL_RESULT_HEAD)
+        .collect();
+    head.push_str(TOOL_RESULT_NOTE);
+    Some(Message::ToolResult(ToolResultMessage {
+        content: vec![Content::text(head)],
+        ..result.clone()
+    }))
+}
+
+/// Marks the spot in the conversation where older history was removed. `goal` is
+/// the current session goal block when it was removed with that history.
+fn removed_note(messages: usize, goal: Option<&str>) -> Value {
+    let noun = if messages == 1 { "message" } else { "messages" };
+    let mut text =
+        format!("Ocean removed {messages} older {noun} to fit this provider's prompt limit");
+    if let Some(goal) = goal {
+        text.push('\n');
+        text.push_str(goal.trim_end());
+    }
+    // A user-role note: `agy` accepts only user and assistant turns.
+    json!({
+        "role": "user",
+        "content": [{
+            "type": "text",
+            "text": text,
+        }]
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn assistant(text: &str) -> Message {
+    const NEWEST: &str = "NEWEST MARKER";
+    const PROVIDERS: [&str; 3] = ["antigravity", "grok", "cursor"];
+
+    fn assistant_with(content: Vec<Content>) -> Message {
         Message::Assistant(AssistantMessage {
-            content: vec![Content::text(text)],
-            api: "native".into(),
-            provider: "antigravity".into(),
-            model: "auto".into(),
+            content,
+            api: "test-api".into(),
+            provider: "test-provider".into(),
+            model: "test-model".into(),
             usage: Usage::default(),
-            stop_reason: StopReason::Stop,
+            stop_reason: StopReason::ToolUse,
             error_message: None,
             timestamp: 0,
         })
     }
 
-    fn tool_result(text: &str) -> Message {
+    fn assistant(text: &str) -> Message {
+        assistant_with(vec![Content::text(text)])
+    }
+
+    fn call_content(id: &str, arguments: Value) -> Content {
+        Content::ToolCall {
+            id: id.into(),
+            name: "bash".into(),
+            arguments,
+            thought_signature: Some("test-signature".into()),
+        }
+    }
+
+    fn call(id: &str, arguments: Value) -> Message {
+        assistant_with(vec![call_content(id, arguments)])
+    }
+
+    fn tool_result(id: &str, text: &str) -> Message {
         Message::ToolResult(ToolResultMessage {
-            tool_call_id: "t1".into(),
+            tool_call_id: id.into(),
             tool_name: "bash".into(),
             content: vec![Content::text(text)],
             is_error: false,
@@ -240,80 +315,357 @@ mod tests {
         })
     }
 
-    fn doc(prompt: &str) -> Value {
-        serde_json::from_str(prompt).unwrap()
+    fn context(system: &str, messages: Vec<Message>) -> Context {
+        Context {
+            system_prompt: Some(system.into()),
+            messages,
+            ..Default::default()
+        }
+    }
+
+    /// `pairs` call/result pairs, each result filled with `fill`, then `newest`.
+    fn tool_history(pairs: usize, fill: &str, newest: &str) -> Vec<Message> {
+        (0..pairs)
+            .flat_map(|i| {
+                let id = format!("call-{i}");
+                [call(&id, json!({})), tool_result(&id, fill)]
+            })
+            .chain([Message::user_text(newest)])
+            .collect()
+    }
+
+    /// `turns` alternating user and assistant messages of `chars` characters, then `newest`.
+    fn chat_history(turns: usize, chars: usize, newest: &str) -> Vec<Message> {
+        (0..turns)
+            .map(|i| {
+                let text = format!("{i:<chars$}");
+                if i % 2 == 0 {
+                    Message::user_text(text)
+                } else {
+                    assistant(&text)
+                }
+            })
+            .chain([Message::user_text(newest)])
+            .collect()
+    }
+
+    fn conversation(prompt: &str) -> Vec<Value> {
+        serde_json::from_str::<Value>(prompt).unwrap()["conversation"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    fn text(message: &Value) -> &str {
+        message["content"][0]["text"].as_str().unwrap_or_default()
+    }
+
+    fn notes(conversation: &[Value]) -> Vec<&str> {
+        conversation
+            .iter()
+            .map(text)
+            .filter(|text| text.starts_with("Ocean removed "))
+            .collect()
+    }
+
+    fn call_ids(conversation: &[Value]) -> Vec<&str> {
+        conversation
+            .iter()
+            .filter_map(|message| message["content"].as_array())
+            .flatten()
+            .filter(|content| content["type"] == "toolCall")
+            .filter_map(|content| content["id"].as_str())
+            .collect()
+    }
+
+    /// Every remaining tool result still has its call.
+    fn assert_results_keep_their_calls(conversation: &[Value]) {
+        let calls = call_ids(conversation);
+        for message in conversation {
+            if message["role"] == "toolResult" {
+                assert!(
+                    calls.contains(&message["tool_call_id"].as_str().unwrap()),
+                    "{message}"
+                );
+            }
+        }
     }
 
     #[test]
-    fn short_sessions_are_sent_unchanged() {
-        let context = Context {
-            system_prompt: Some("sys".into()),
-            messages: vec![
+    fn tool_call_ids_lists_assistant_tool_calls_in_order() {
+        let message = assistant_with(vec![
+            Content::text("working"),
+            call_content("call-a", Value::Null),
+            call_content("call-b", Value::Null),
+        ]);
+        assert_eq!(tool_call_ids(&message), vec!["call-a", "call-b"]);
+        assert!(tool_call_ids(&Message::user_text("call-a")).is_empty());
+        assert!(tool_call_ids(&tool_result("call-a", "ok")).is_empty());
+    }
+
+    #[test]
+    fn tool_result_id_is_set_only_for_tool_results() {
+        assert_eq!(tool_result_id(&tool_result("call-a", "ok")), Some("call-a"));
+        assert_eq!(tool_result_id(&Message::user_text("call-a")), None);
+        assert_eq!(tool_result_id(&assistant_with(vec![])), None);
+    }
+
+    #[test]
+    fn shortened_tool_result_ignores_non_results_and_small_results() {
+        assert!(shortened_tool_result(&Message::user_text("x".repeat(20_000))).is_none());
+        assert!(shortened_tool_result(&tool_result("call-a", "small output")).is_none());
+    }
+
+    #[test]
+    fn shortened_tool_result_keeps_head_on_a_char_boundary_and_the_id() {
+        // Three-byte characters: 3_000 of them is 9_000 bytes, over the 8_000-byte threshold.
+        let big = "界".repeat(3_000);
+        let Some(Message::ToolResult(short)) = shortened_tool_result(&tool_result("call-a", &big))
+        else {
+            panic!("large tool result must be shortened");
+        };
+        assert_eq!(short.tool_call_id, "call-a");
+        assert_eq!(short.content.len(), 1);
+        let text = short.content[0].as_text().unwrap();
+        assert_eq!(
+            text,
+            format!("{}{}", "界".repeat(TOOL_RESULT_HEAD), TOOL_RESULT_NOTE)
+        );
+        assert!(text.starts_with("界"));
+        assert!(text.contains("[Ocean: tool result shortened"));
+    }
+
+    #[test]
+    fn removed_note_uses_singular_and_plural_wording_as_user_role() {
+        let one = removed_note(1, None);
+        assert_eq!(one["role"], "user");
+        assert_eq!(
+            text(&one),
+            "Ocean removed 1 older message to fit this provider's prompt limit"
+        );
+
+        let three = removed_note(3, None);
+        assert_eq!(three["role"], "user");
+        assert_eq!(
+            text(&three),
+            "Ocean removed 3 older messages to fit this provider's prompt limit"
+        );
+    }
+
+    #[test]
+    fn a_short_history_is_sent_whole_in_the_lean_shape() {
+        let mut failed = tool_result("c1", "output");
+        if let Message::ToolResult(result) = &mut failed {
+            result.is_error = true;
+            result.content.push(Content::Image {
+                data: "aW1hZ2U=".into(),
+                mime_type: "image/png".into(),
+            });
+        }
+        let messages = vec![
+            Message::user_text("first"),
+            assistant_with(vec![
+                Content::Thinking {
+                    thinking: "private reasoning".into(),
+                    thinking_signature: Some("test-signature".into()),
+                },
+                Content::text("looking"),
+                call_content("c1", json!({"command": "ls"})),
+            ]),
+            failed,
+            Message::user_text(NEWEST),
+        ];
+        let context = context("system", messages);
+        for provider in PROVIDERS {
+            let prompt = build(provider, &context).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&prompt).unwrap(),
+                json!({
+                    "system": "system",
+                    "conversation": [
+                        {"role": "user", "content": [{"type": "text", "text": "first"}]},
+                        {"role": "assistant", "content": [
+                            {"type": "text", "text": "looking"},
+                            {"type": "toolCall", "id": "c1", "name": "bash",
+                             "arguments": {"command": "ls"}},
+                        ]},
+                        {"role": "toolResult", "tool_call_id": "c1", "is_error": true, "content": [
+                            {"type": "text", "text": "output"},
+                            {"type": "text", "text": "[image not shown]"},
+                        ]},
+                        {"role": "user", "content": [{"type": "text", "text": NEWEST}]},
+                    ],
+                    "instruction": INSTRUCTION,
+                }),
+                "{provider}"
+            );
+            for left_out in ["usage", "timestamp", "thinking", "reasoning", "signature"] {
+                assert!(!prompt.contains(left_out), "{provider} sent {left_out}");
+            }
+        }
+    }
+
+    #[test]
+    fn antigravity_prompt_trims_oversized_history_and_keeps_the_newest_message() {
+        let prompt = build(
+            "antigravity",
+            &context("system", tool_history(100, &"x".repeat(20_000), NEWEST)),
+        )
+        .unwrap();
+        assert!(prompt.len() <= ANTIGRAVITY_LIMIT, "{} bytes", prompt.len());
+        let value: Value = serde_json::from_str(&prompt).unwrap();
+        assert_eq!(value["system"], "system");
+        assert_eq!(value["instruction"], INSTRUCTION);
+        let conversation = conversation(&prompt);
+        assert_eq!(text(conversation.last().unwrap()), NEWEST);
+        let results: Vec<&Value> = conversation
+            .iter()
+            .filter(|message| message["role"] == "toolResult")
+            .collect();
+        assert!(
+            results.len() > 40 && results.len() < 100,
+            "{} results kept",
+            results.len()
+        );
+        // The kept pairs, the note and the newest message.
+        assert_eq!(conversation.len(), results.len() * 2 + 2);
+        assert_eq!(
+            notes(&conversation),
+            [format!(
+                "Ocean removed {} older messages to fit this provider's prompt limit",
+                (100 - results.len()) * 2
+            )]
+        );
+        assert_results_keep_their_calls(&conversation);
+        for message in results {
+            assert!(text(message).ends_with(TOOL_RESULT_NOTE));
+        }
+    }
+
+    #[test]
+    fn antigravity_prompt_never_splits_multibyte_text() {
+        let newest = "最新のメッセージ 🏆 ça va";
+        let messages = tool_history(40, &"日本語é".repeat(5_000), newest);
+        let prompt = build("antigravity", &context("システム", messages)).unwrap();
+        assert!(prompt.len() <= ANTIGRAVITY_LIMIT, "{} bytes", prompt.len());
+        let value: Value = serde_json::from_str(&prompt).unwrap();
+        assert_eq!(value["system"], "システム");
+        let conversation = conversation(&prompt);
+        assert_eq!(text(conversation.last().unwrap()), newest);
+        assert_results_keep_their_calls(&conversation);
+        for message in conversation
+            .iter()
+            .filter(|message| message["role"] == "toolResult")
+        {
+            let text = text(message);
+            assert!(text.starts_with("日本語é"));
+            assert_eq!(
+                text.chars().count(),
+                TOOL_RESULT_HEAD + TOOL_RESULT_NOTE.chars().count()
+            );
+        }
+    }
+
+    #[test]
+    fn antigravity_prompt_refuses_an_oversized_newest_message() {
+        let messages = vec![
+            Message::user_text("old"),
+            Message::user_text("y".repeat(ANTIGRAVITY_LIMIT)),
+            tool_result("c1", "result after the newest message"),
+        ];
+        let error = build("antigravity", &context("system", messages)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "antigravity prompt limit exceeded: the system prompt and the newest messages do not fit in 150000 bytes; shorten the newest message"
+        );
+    }
+
+    #[test]
+    fn a_call_stays_when_its_result_follows_the_newest_message() {
+        let messages = vec![
+            call("kept", json!({})),
+            call("dropped", json!({"command": "k".repeat(ANTIGRAVITY_LIMIT)})),
+            tool_result("dropped", "old output"),
+            Message::user_text(NEWEST),
+            tool_result("kept", "late output"),
+        ];
+        let context = context("system", messages);
+        for provider in PROVIDERS {
+            let conversation = conversation(&build(provider, &context).unwrap());
+            assert_results_keep_their_calls(&conversation);
+            assert_eq!(call_ids(&conversation), ["kept"], "{provider}");
+            assert_eq!(conversation.last().unwrap()["tool_call_id"], "kept");
+            assert_eq!(
+                notes(&conversation),
+                ["Ocean removed 2 older messages to fit this provider's prompt limit"]
+            );
+        }
+    }
+
+    #[test]
+    fn a_90_000_byte_conversation_is_sent_with_every_message() {
+        let messages = chat_history(90, 1_000, NEWEST);
+        let count = messages.len();
+        let context = context("system", messages);
+        for provider in ["grok", "cursor"] {
+            let prompt = build(provider, &context).unwrap();
+            assert!(
+                (90_000..=98_000).contains(&prompt.len()),
+                "{} bytes",
+                prompt.len()
+            );
+            let conversation = conversation(&prompt);
+            assert_eq!(conversation.len(), count, "{provider}");
+            assert!(notes(&conversation).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_190_000_byte_conversation_fits_and_keeps_the_newest_message() {
+        let newest = format!("start {} end", "needs the whole thing ".repeat(200));
+        let messages = chat_history(186, 1_000, &newest);
+        let count = messages.len();
+        let context = context("system", messages);
+        for provider in ["grok", "cursor"] {
+            assert!(
+                build_within(provider, &context, usize::MAX).unwrap().len() > 190_000,
+                "{provider}"
+            );
+            let prompt = build(provider, &context).unwrap();
+            assert!(prompt.len() <= 98_000, "{} bytes", prompt.len());
+            // Only as much as needed goes: one more message would not fit.
+            assert!(prompt.len() > 96_000, "{} bytes", prompt.len());
+            let conversation = conversation(&prompt);
+            assert_eq!(text(conversation.last().unwrap()), newest);
+            let removed = count - (conversation.len() - 1);
+            assert_eq!(
+                notes(&conversation),
+                [format!(
+                    "Ocean removed {removed} older messages to fit this provider's prompt limit"
+                )]
+            );
+            assert!(text(&conversation[0]).starts_with("Ocean removed "));
+        }
+    }
+
+    #[test]
+    fn a_large_system_text_leaves_room_for_short_messages() {
+        let context = context(
+            &"s".repeat(70_000),
+            vec![
                 Message::user_text("hi"),
                 assistant("hello"),
                 Message::user_text("go"),
             ],
-            ..Default::default()
-        };
-        let prompt = build(&context).unwrap();
-        let doc = doc(&prompt);
-        assert!(doc.get("compaction").is_none());
-        assert_eq!(doc["conversation"].as_array().unwrap().len(), 3);
-    }
-
-    #[test]
-    fn foreman_session_past_the_limit_keeps_the_latest_request_and_a_summary() {
-        let mut messages = vec![
-            Message::user_text(
-                "Decision: john approved moving the wake loop to 30 minutes.\n\
-                 Config changed: czar.toml edited, backup at /Users/john/.ocean/backups/czar.toml.bak-1222\n\
-                 TODO: re-enable the nightly digest",
-            ),
-            assistant("Pending: waiting on the dispatcher restart."),
-        ];
-        for i in 0..80 {
-            messages.push(Message::user_text(format!(
-                "wake {i}: {}",
-                "log line ".repeat(120)
-            )));
-            messages.push(assistant(&format!("ack {i}: {}", "status ".repeat(120))));
+        );
+        for provider in PROVIDERS {
+            let conversation = conversation(&build(provider, &context).unwrap());
+            assert_eq!(
+                conversation.iter().map(text).collect::<Vec<_>>(),
+                ["hi", "hello", "go"],
+                "{provider}"
+            );
         }
-        let latest = format!(
-            "FINAL REQUEST start {} end-marker-9f3",
-            "needs the whole thing ".repeat(200)
-        );
-        messages.push(Message::user_text(latest.clone()));
-        let context = Context {
-            system_prompt: Some("You are the Foreman.".into()),
-            messages,
-            ..Default::default()
-        };
-        assert!(
-            render(&context.system_prompt, &context.messages, None)
-                .unwrap()
-                .len()
-                > PROMPT_BUDGET * 2
-        );
-
-        let prompt = build(&context).unwrap();
-        assert!(
-            prompt.len() <= PROMPT_BUDGET,
-            "payload is {} bytes",
-            prompt.len()
-        );
-        assert!(!prompt.contains("<truncated"));
-        let doc = doc(&prompt);
-        let conversation = doc["conversation"].as_array().unwrap();
-        let last = conversation.last().unwrap();
-        assert_eq!(last["content"][0]["text"], latest.as_str());
-        assert!(conversation.len() < context.messages.len());
-        let summary = doc["compaction"]["summary"].as_str().unwrap();
-        assert!(doc["compaction"]["dropped_messages"].as_u64().unwrap() > 100);
-        assert!(summary.contains("/Users/john/.ocean/backups/czar.toml.bak-1222"));
-        assert!(summary.contains("john approved moving the wake loop"));
-        assert!(summary.contains("re-enable the nightly digest"));
-        assert!(summary.contains("waiting on the dispatcher restart"));
-        assert!(summary.len() <= SUMMARY_BUDGET);
     }
 
     /// A user message as ocean-agent composes it: flag, goal block, own words.
@@ -329,82 +681,173 @@ mod tests {
         )
     }
 
-    fn built(messages: Vec<Message>) -> Value {
-        let context = Context {
-            messages,
-            ..Default::default()
-        };
-        doc(&build(&context).unwrap())
-    }
-
-    #[test]
-    fn dropped_goal_blocks_leave_the_users_requests_and_no_open_task() {
-        let goal = active_goal("we still need to ship the parser");
-        let mut messages: Vec<Message> = (0..6)
-            .map(|i| with_goal(&goal, &format!("request {i}\n{}", "x ".repeat(2_000))))
-            .collect();
-        messages.push(with_goal("The earlier goal has ended.", "request 6"));
-        for i in 7..14 {
-            messages.push(Message::user_text(format!(
-                "[TUI] request {i}\n{}",
-                "x ".repeat(2_000)
-            )));
-        }
-        messages.push(Message::user_text("[TUI] latest"));
-
-        let doc = built(messages);
-        assert_eq!(doc["compaction"]["dropped_messages"], 9);
-        let summary = doc["compaction"]["summary"].as_str().unwrap();
-        for i in 1..9 {
-            assert!(
-                summary.contains(&format!("\n- [TUI] request {i}")),
-                "{summary}"
-            );
-        }
-        assert!(!summary.contains("goal"), "{summary}");
-        assert!(!summary.contains("ship the parser"), "{summary}");
-        assert!(!summary.contains("Open tasks"), "{summary}");
-    }
-
     /// A message sent into a running turn carries no goal, so the turn's own
-    /// message, dropped here for its size, is the only one that states it.
+    /// message, removed here for its size, is the only one that states it.
     #[test]
-    fn a_goal_only_a_dropped_message_states_moves_to_the_summary() {
+    fn a_goal_only_a_removed_message_states_moves_to_the_note() {
         let old = with_goal(&active_goal("the old one"), "first");
         let goal = active_goal("ship the parser");
-        let turn = with_goal(&goal, &"x ".repeat(PROMPT_BUDGET));
+        let large = "x ".repeat(ANTIGRAVITY_LIMIT);
         let steer = Message::user_text("also run the tests");
+        for provider in PROVIDERS {
+            let running = context(
+                "system",
+                vec![
+                    old.clone(),
+                    with_goal(&goal, &large),
+                    assistant("working"),
+                    steer.clone(),
+                ],
+            );
+            let sent = conversation(&build(provider, &running).unwrap());
+            let (header, footer) = (session_goal::HEADER, session_goal::FOOTER);
+            assert_eq!(
+                sent.iter().map(text).collect::<Vec<_>>(),
+                [
+                    format!(
+                        "Ocean removed 2 older messages to fit this provider's prompt limit\n{header}{goal}{}",
+                        footer.trim_end()
+                    )
+                    .as_str(),
+                    "working",
+                    "also run the tests"
+                ],
+                "{provider}"
+            );
 
-        let doc = built(vec![old.clone(), turn, assistant("working"), steer.clone()]);
-        assert_eq!(doc["compaction"]["dropped_messages"], 2);
-        let summary = doc["compaction"]["summary"].as_str().unwrap();
-        assert!(summary.contains(&goal), "{summary}");
-        assert!(!summary.contains("the old one"), "{summary}");
+            // The same turn after the goal ended: nothing is presented as active.
+            let ended = context(
+                "system",
+                vec![
+                    old.clone(),
+                    with_goal("The earlier goal has ended.", &large),
+                    assistant("working"),
+                    steer.clone(),
+                ],
+            );
+            let prompt = build(provider, &ended).unwrap();
+            assert_eq!(
+                notes(&conversation(&prompt)),
+                ["Ocean removed 2 older messages to fit this provider's prompt limit"]
+            );
+            assert!(!prompt.contains("goal"), "{provider}");
+        }
+    }
 
-        // The same turn after the goal ended: nothing is presented as active.
-        let ended = with_goal("The earlier goal has ended.", &"x ".repeat(PROMPT_BUDGET));
-        let doc = built(vec![old, ended, assistant("working"), steer]);
-        assert_eq!(doc["compaction"]["dropped_messages"], 2);
-        let summary = doc["compaction"]["summary"].as_str().unwrap();
-        assert!(!summary.contains("goal"), "{summary}");
+    #[test]
+    fn a_goal_the_newest_message_states_is_not_repeated_in_the_note() {
+        let goal = active_goal("ship the parser");
+        let mut messages: Vec<Message> = (0..60)
+            .map(|i| with_goal(&goal, &format!("{i:<4000}")))
+            .collect();
+        messages.push(with_goal(&goal, NEWEST));
+        let context = context("system", messages);
+        for provider in PROVIDERS {
+            let sent = conversation(&build(provider, &context).unwrap());
+            let [note] = notes(&sent)[..] else {
+                panic!("{provider}: one note expected");
+            };
+            assert!(!note.contains("goal"), "{provider}: {note}");
+            assert!(text(sent.last().unwrap()).contains(&goal));
+        }
+    }
+
+    /// With room for the newest request but not for the goal as well, the
+    /// request is sent and the prompt stays within the limit.
+    #[test]
+    fn the_newest_request_comes_before_a_removed_goal() {
+        let goal = active_goal(&"g".repeat(3_000));
+        for (provider, limit) in [
+            ("antigravity", ANTIGRAVITY_LIMIT),
+            ("grok", GROK_LIMIT),
+            ("cursor", CURSOR_LIMIT),
+        ] {
+            let steer = "s".repeat(limit - 1_000);
+            let context = context(
+                "system",
+                vec![with_goal(&goal, "start"), Message::user_text(steer.clone())],
+            );
+            let prompt = build(provider, &context).unwrap();
+            assert!(prompt.len() <= limit, "{provider}: {}", prompt.len());
+            assert_eq!(
+                conversation(&prompt).iter().map(text).collect::<Vec<_>>(),
+                [
+                    "Ocean removed 1 older message to fit this provider's prompt limit",
+                    steer.as_str()
+                ],
+                "{provider}"
+            );
+        }
+    }
+
+    /// A goal that does not fit even alone is left out, and no message that does
+    /// fit is dropped to make room for it.
+    #[test]
+    fn a_goal_that_does_not_fit_costs_no_recent_message() {
+        let goal = with_goal(&active_goal(&"g".repeat(3_900)), "start");
+        let replies: Vec<String> = (0..5).map(|i| format!("{i:<500}")).collect();
+        let steer = "also run the tests";
+        for (provider, limit) in [
+            ("antigravity", ANTIGRAVITY_LIMIT),
+            ("grok", GROK_LIMIT),
+            ("cursor", CURSOR_LIMIT),
+        ] {
+            let mut messages = vec![goal.clone()];
+            messages.extend(replies.iter().map(|reply| assistant(reply)));
+            messages.push(Message::user_text(steer));
+            let context = context(&"s".repeat(limit - 4_000), messages);
+            let prompt = build(provider, &context).unwrap();
+            assert!(prompt.len() <= limit, "{provider}: {}", prompt.len());
+            let mut expected =
+                vec!["Ocean removed 1 older message to fit this provider's prompt limit"];
+            expected.extend(replies.iter().map(String::as_str));
+            expected.push(steer);
+            assert_eq!(
+                conversation(&prompt).iter().map(text).collect::<Vec<_>>(),
+                expected,
+                "{provider}"
+            );
+        }
     }
 
     #[test]
     fn an_oversized_latest_message_is_never_cut() {
-        let latest = format!("{} tail-marker", "x".repeat(PROMPT_BUDGET * 2));
-        let context = Context {
-            messages: vec![
+        let latest = format!("{} tail-marker", "x".repeat(200_000));
+        let context = context(
+            "system",
+            vec![
                 Message::user_text("old"),
                 assistant("older"),
                 Message::user_text(latest.clone()),
             ],
-            ..Default::default()
-        };
-        let doc = doc(&build(&context).unwrap());
-        let conversation = doc["conversation"].as_array().unwrap();
-        assert_eq!(conversation.len(), 1);
-        assert_eq!(conversation[0]["content"][0]["text"], latest.as_str());
-        assert_eq!(doc["compaction"]["dropped_messages"], 2);
+        );
+        for provider in ["grok", "cursor"] {
+            let prompt = build(provider, &context).unwrap();
+            let conversation = conversation(&prompt);
+            assert_eq!(
+                conversation.iter().map(text).collect::<Vec<_>>(),
+                [
+                    "Ocean removed 2 older messages to fit this provider's prompt limit",
+                    latest.as_str()
+                ],
+                "{provider}"
+            );
+            assert_eq!(
+                serde_json::from_str::<Value>(&prompt).unwrap()["system"],
+                "system"
+            );
+        }
+    }
+
+    #[test]
+    fn an_oversized_only_message_is_sent_without_a_note() {
+        let latest = "x".repeat(200_000);
+        let context = context("system", vec![Message::user_text(latest.clone())]);
+        let conversation = conversation(&build("grok", &context).unwrap());
+        assert_eq!(
+            conversation.iter().map(text).collect::<Vec<_>>(),
+            [latest.as_str()]
+        );
     }
 
     #[test]
@@ -412,19 +855,93 @@ mod tests {
         let mut messages = vec![Message::user_text("start")];
         for _ in 0..10 {
             messages.push(assistant(&"call ".repeat(2_000)));
-            messages.push(tool_result(&"out ".repeat(2_000)));
+            messages.push(tool_result("t1", &"out ".repeat(2_000)));
         }
         messages.push(Message::user_text("latest"));
         messages.push(assistant("working"));
-        messages.push(tool_result("done"));
-        let context = Context {
-            messages,
-            ..Default::default()
-        };
-        let doc = doc(&build_with_budget(&context, 12_000).unwrap());
-        let conversation = doc["conversation"].as_array().unwrap();
-        assert_ne!(conversation[0]["role"], "toolResult");
-        assert_eq!(conversation[0]["content"][0]["text"], "latest");
-        assert_eq!(conversation.last().unwrap()["role"], "toolResult");
+        messages.push(tool_result("t1", "done"));
+        let context = context("system", messages);
+        for provider in PROVIDERS {
+            let conversation = conversation(&build_within(provider, &context, 12_000).unwrap());
+            assert_eq!(
+                conversation.iter().map(text).collect::<Vec<_>>(),
+                [
+                    "Ocean removed 21 older messages to fit this provider's prompt limit",
+                    "latest",
+                    "working",
+                    "done"
+                ],
+                "{provider}"
+            );
+            assert_eq!(conversation.last().unwrap()["role"], "toolResult");
+        }
+    }
+
+    #[test]
+    fn a_reused_call_id_only_drops_the_results_of_the_removed_call() {
+        // Some routes number calls per response, so the same id comes back every turn.
+        let messages: Vec<Message> = (0..10)
+            .flat_map(|i| {
+                [
+                    call("call_0", json!({})),
+                    tool_result("call_0", &format!("{i}{}", "r".repeat(1_000))),
+                ]
+            })
+            .chain([Message::user_text(NEWEST)])
+            .collect();
+        let context = context("system", messages);
+        for provider in PROVIDERS {
+            let conversation = conversation(&build_within(provider, &context, 6_000).unwrap());
+            let calls = call_ids(&conversation).len();
+            let results = conversation
+                .iter()
+                .filter(|message| message["role"] == "toolResult")
+                .count();
+            assert_eq!(calls, results, "{provider}");
+            assert!((1..10).contains(&results), "{provider} kept {results}");
+        }
+    }
+
+    #[test]
+    fn the_newest_message_stays_when_no_user_message_is_left() {
+        let mut messages = tool_history(10, &"r".repeat(1_000), NEWEST);
+        messages.pop();
+        let context = context("system", messages);
+        // Too small even for one pair: the newest result and its call are all that is left.
+        let conversation = conversation(&build_within("grok", &context, 200).unwrap());
+        assert_eq!(call_ids(&conversation), ["call-9"]);
+        assert_eq!(conversation.last().unwrap()["tool_call_id"], "call-9");
+        assert_eq!(
+            notes(&conversation),
+            ["Ocean removed 18 older messages to fit this provider's prompt limit"]
+        );
+    }
+
+    #[test]
+    fn the_limit_counts_every_byte_of_the_document() {
+        let context = context("sys\n\"é\"", chat_history(6, 400, "é\n\"quoted\""));
+        for provider in PROVIDERS {
+            let whole = build_within(provider, &context, usize::MAX).unwrap();
+            assert_eq!(
+                build_within(provider, &context, whole.len()).unwrap(),
+                whole,
+                "{provider}"
+            );
+            let trimmed = build_within(provider, &context, whole.len() - 1).unwrap();
+            assert!(trimmed.len() < whole.len());
+            assert_eq!(
+                notes(&conversation(&trimmed)),
+                ["Ocean removed 1 older message to fit this provider's prompt limit"]
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_conversation_is_sent_as_is() {
+        let prompt = build("grok", &Context::default()).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&prompt).unwrap(),
+            json!({"system": null, "conversation": [], "instruction": INSTRUCTION})
+        );
     }
 }
