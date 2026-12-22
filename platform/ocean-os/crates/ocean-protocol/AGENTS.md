@@ -120,6 +120,15 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
 - xAI Chat Completions streams function calls through the shared collector.
   It uses top-level `reasoning_effort` and `max_completion_tokens`. Verify
   with `cargo test --locked -p ocean-protocol --lib xai_`.
+- DeepSeek Chat Completions replay writes stored thinking of rows whose provider
+  is `deepseek` into `reasoning_content`, whatever their model, so a switch
+  between DeepSeek models does not rewrite the history. DeepSeek puts the
+  reasoning of all earlier turns into the context of a request with tools and
+  ignores it without tools (its thinking-mode guide). A row without stored
+  reasoning omits the field, and reasoning from another provider is never sent.
+  Two requests in a row must share the same message prefix, also across a new
+  user message, or the prompt cache is lost. Verify with
+  `cargo test --locked -p ocean-protocol --lib deepseek`.
 - GLM Chat Completions replay uses nonempty string content for text messages,
   omits private reasoning and visible assistant text alongside tool calls, and
   preserves image parts on vision routes. Add a user continuation if trimming

@@ -3168,10 +3168,13 @@ impl AgentRuntime {
         // not see it replayed (provider encoders drop cross-provider thinking,
         // this keeps the request minimal), then end on an explicit user
         // instruction so providers that require a trailing user message accept
-        // the request.
+        // the request. DeepSeek ignores reasoning in a request without tools, so
+        // there it must not use up the summary budget either.
         let mut summarize_messages = active_messages.to_vec();
         let selection = &snapshot.provider_config.selection;
-        if should_strip_assistant_thinking(&selection.provider, &selection.model) {
+        if should_strip_assistant_thinking(&selection.provider, &selection.model)
+            || selection.provider == ProviderId::DeepSeek
+        {
             strip_assistant_thinking_content(&mut summarize_messages);
         }
         summarize_messages.push(Message::user_text(
@@ -6738,8 +6741,7 @@ fn should_strip_assistant_thinking(provider: &ProviderId, model: &str) -> bool {
     // cross-provider privacy drop still holds on that route.
     matches!(
         provider,
-        ProviderId::DeepSeek
-            | ProviderId::OpenAiCompatible
+        ProviderId::OpenAiCompatible
             | ProviderId::MiniMax
             | ProviderId::Ollama
             | ProviderId::LlamaCpp
@@ -10940,6 +10942,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compact_session_leaves_deepseek_reasoning_out_of_its_budget() {
+        let (mut rt, _) = compact_runtime("compact-deepseek-reasoning", Vec::new());
+        {
+            let mut state = rt.state.write().unwrap();
+            state.provider_config = provider_config(ProviderId::DeepSeek, "deepseek-flash", true);
+            state.model.context_window = 2_000;
+            state.model.max_tokens = 800;
+        }
+        let provider = Arc::new(CapturingCompactProvider::default());
+        rt.test_compact_provider = Some(TestCompactProvider(provider.clone()));
+        let mut answer = scripted_assistant("old answer");
+        answer.content.insert(
+            0,
+            Content::Thinking {
+                thinking: "r".repeat(40_000),
+                thinking_signature: None,
+            },
+        );
+        let mut original = vec![Message::user_text("old ask"), Message::Assistant(answer)];
+        original.extend((0..4).map(|_| big_user(600)));
+        let (id, _) = seeded_session(&rt, original);
+
+        let res = rt.compact_session(id).await.unwrap();
+        assert!(res.ok, "{}", res.stderr);
+        let request = provider.request.lock().unwrap();
+        let (_, ctx, _) = request.as_ref().expect("provider called");
+        let Message::Assistant(sent) = &ctx.messages[1] else {
+            panic!("the old answer must be summarized");
+        };
+        assert_eq!(sent.content, vec![Content::text("old answer")]);
+        let _ = std::fs::remove_dir_all(&rt.config_dir);
+    }
+
+    #[tokio::test]
     async fn compact_session_uses_pinned_model_limits_and_credentials() {
         let (mut rt, _) = compact_runtime("compact-pinned", Vec::new());
         rt.test_env = Some(provider_env(&[(
@@ -12964,7 +13000,19 @@ done
     }
 
     #[test]
-    fn strips_assistant_thinking_for_deepseek_reasoner_history_replay() {
+    fn strips_assistant_thinking_for_openai_compatible_history_replay() {
+        assert!(should_strip_assistant_thinking(
+            &ProviderId::OpenAiCompatible,
+            "example-reasoner"
+        ));
+        // DeepSeek wants the reasoning of earlier turns back.
+        for model in ["deepseek-flash", "deepseek-v4-pro"] {
+            assert!(!should_strip_assistant_thinking(
+                &ProviderId::DeepSeek,
+                model
+            ));
+        }
+
         let mut messages = vec![Message::Assistant(AssistantMessage {
             content: vec![
                 Content::Thinking {
@@ -12974,8 +13022,8 @@ done
                 Content::text("visible answer"),
             ],
             api: "chat".into(),
-            provider: "deepseek".into(),
-            model: "deepseek-reasoner".into(),
+            provider: "openai-compatible".into(),
+            model: "example-reasoner".into(),
             usage: Usage::default(),
             stop_reason: StopReason::Stop,
             error_message: None,

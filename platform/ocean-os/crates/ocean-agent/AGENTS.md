@@ -500,13 +500,18 @@ transcripts by session id.
   production Rooms migration; dependent admission/client parity remains held.
 - `PromptControl` carries the daemon's effective harness-profile booleans into `SessionContext`: `hashline_edits`, `artifact_spill`, `code_intelligence`, and `command_output_minimization` (M2c). Direct/legacy callers default `hashline_edits`, `artifact_spill`, and `command_output_minimization` off (and `code_intelligence` on); do not add declarative profile fields here until production runtime composition actually consumes them.
 - History shaping preserves stored thinking only when the selected route is exact
-  `kimi`/`kimi-k3` (Moonshot requires same-model `reasoning_content` replay) or
+  `kimi`/`kimi-k3` (Moonshot requires same-model `reasoning_content` replay),
+  `deepseek` (any model; it wants the reasoning of all earlier turns back when a
+  request has tools, and loses the prompt cache without it) or
   `openai-codex` or current OpenAI GPT-6/5.6 Responses routes (the shared
   Responses encoder replays its own marker-signed encrypted
   reasoning items and MUST receive them back — stripping them degenerates
   gpt-5.x into malformed tool calls across tool rounds). Kimi K2.x and other
   OpenAI-compatible routes retain the existing thinking-strip boundary;
-  provider encoders still drop cross-provider thinking.
+  provider encoders still drop cross-provider thinking. Manual compaction sends
+  no tools, so it strips DeepSeek thinking too: DeepSeek ignores it there, and it
+  must not use up the summary budget. Verify with
+  `cargo test --locked -p ocean-agent --lib -- assistant_thinking compact_session`.
 - Public `SessionTranscriptEntry.text` and persisted history search project
   visible `Content::Text` only. Provider `Thinking` remains in raw persisted
   messages for compatible same-provider replay and never enters display/search

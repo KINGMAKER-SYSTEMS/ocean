@@ -545,6 +545,7 @@ fn convert_messages(
 ) -> Vec<Value> {
     let supports_images = model.supports_images;
     let replay_kimi_reasoning = model.supports_dynamic_tools();
+    let replay_deepseek_reasoning = model.provider == "deepseek";
     let mut out: Vec<Value> = Vec::new();
     if let Some(sp) = system_prompt {
         out.push(json!({"role": "system", "content": sp}));
@@ -631,12 +632,19 @@ fn convert_messages(
                         // Kimi K3 requires the complete prior assistant message,
                         // including `reasoning_content`, on multi-round tool calls.
                         // Reconstruct it only for same-provider, same-model K3
-                        // history; every other Chat Completions backend retains
-                        // Ocean's explicit private-reasoning drop.
+                        // history. DeepSeek puts the reasoning of all earlier
+                        // turns into the context of a request with tools and
+                        // wants it back; without it the prompt prefix changes
+                        // at a new user message and the cache is lost. Only the
+                        // provider counts there, so a switch between two
+                        // DeepSeek models does not rewrite the history. Every
+                        // other Chat Completions backend retains Ocean's
+                        // explicit private-reasoning drop.
                         Content::Thinking { thinking, .. }
-                            if replay_kimi_reasoning
+                            if (replay_kimi_reasoning
                                 && a.provider == "kimi"
-                                && a.model == "kimi-k3" =>
+                                && a.model == "kimi-k3")
+                                || (replay_deepseek_reasoning && a.provider == "deepseek") =>
                         {
                             reasoning.push_str(thinking);
                         }
@@ -4000,6 +4008,146 @@ mod tests {
             body["thinking"].get("reasoning_effort").is_none(),
             "disabled thinking must not carry an effort: {body}"
         );
+    }
+
+    fn assistant_row(provider: &str, model: &str, content: Vec<Content>) -> Message {
+        Message::Assistant(AssistantMessage {
+            content,
+            api: "openai-completions".into(),
+            provider: provider.into(),
+            model: model.into(),
+            usage: Usage::default(),
+            stop_reason: StopReason::Stop,
+            error_message: None,
+            timestamp: now_ms(),
+        })
+    }
+
+    fn thinking(text: &str) -> Content {
+        Content::Thinking {
+            thinking: text.into(),
+            thinking_signature: None,
+        }
+    }
+
+    fn read_tool() -> crate::types::Tool {
+        crate::types::Tool {
+            name: "read".into(),
+            description: "Read a file".into(),
+            parameters: json!({"type": "object"}),
+        }
+    }
+
+    #[test]
+    fn deepseek_replays_reasoning_of_deepseek_rows_only() {
+        let context = Context {
+            messages: vec![
+                Message::user_text("one"),
+                assistant_row(
+                    "deepseek",
+                    "deepseek-reasoner",
+                    vec![thinking("own reasoning"), Content::text("first")],
+                ),
+                assistant_row(
+                    "deepseek",
+                    "deepseek-v4-pro",
+                    vec![thinking("sibling reasoning"), Content::text("second")],
+                ),
+                assistant_row(
+                    "deepseek",
+                    "deepseek-reasoner",
+                    vec![Content::text("third")],
+                ),
+                assistant_row(
+                    "kimi",
+                    "kimi-k3",
+                    vec![thinking("foreign reasoning"), Content::text("fourth")],
+                ),
+                Message::user_text("two"),
+            ],
+            tools: vec![read_tool()],
+            ..Default::default()
+        };
+
+        let body = test_body(&deepseek_model(), &context, &StreamOptions::default());
+        assert_eq!(body["tools"].as_array().map(Vec::len), Some(1));
+        let messages = body["messages"].as_array().expect("messages");
+        assert_eq!(messages[1]["reasoning_content"], "own reasoning");
+        assert_eq!(messages[1]["content"], "first");
+        // Only the provider counts: a switch between two DeepSeek models must
+        // not rewrite the history.
+        assert_eq!(messages[2]["reasoning_content"], "sibling reasoning");
+        for message in &messages[3..=4] {
+            assert!(
+                message.get("reasoning_content").is_none(),
+                "no reasoning of its own, so no field: {message}"
+            );
+        }
+        assert!(!body.to_string().contains("foreign reasoning"));
+
+        for other in [openai_model(), kimi_model("kimi-k3"), glm_model()] {
+            let body = test_body(&other, &context, &StreamOptions::default()).to_string();
+            assert!(
+                !body.contains("own reasoning") && !body.contains("sibling reasoning"),
+                "{} must not receive DeepSeek reasoning: {body}",
+                other.provider
+            );
+        }
+    }
+
+    #[test]
+    fn deepseek_message_prefix_survives_a_new_user_message() {
+        let mut context = Context {
+            system_prompt: Some("You are a coding assistant.".into()),
+            messages: vec![
+                Message::user_text("Read the status file."),
+                assistant_row(
+                    "deepseek",
+                    "deepseek-reasoner",
+                    vec![
+                        thinking("The file has to be read first."),
+                        Content::ToolCall {
+                            id: "call-read".into(),
+                            name: "read".into(),
+                            arguments: json!({"path": "STATUS.md"}),
+                            thought_signature: None,
+                        },
+                    ],
+                ),
+                Message::ToolResult(crate::types::ToolResultMessage {
+                    tool_call_id: "call-read".into(),
+                    tool_name: "read".into(),
+                    content: vec![Content::text("status: green")],
+                    is_error: false,
+                    timestamp: now_ms(),
+                }),
+            ],
+            tools: vec![read_tool()],
+            ..Default::default()
+        };
+        let in_turn = test_body(&deepseek_model(), &context, &StreamOptions::default());
+
+        context.messages.extend([
+            assistant_row(
+                "deepseek",
+                "deepseek-reasoner",
+                vec![
+                    thinking("It is green."),
+                    Content::text("The status is green."),
+                ],
+            ),
+            Message::user_text("And yesterday?"),
+        ]);
+        let follow_up = test_body(&deepseek_model(), &context, &StreamOptions::default());
+
+        let in_turn = in_turn["messages"].as_array().expect("messages");
+        let follow_up = follow_up["messages"].as_array().expect("messages");
+        assert_eq!(in_turn[..], follow_up[..in_turn.len()]);
+        assert_eq!(
+            follow_up[2]["reasoning_content"],
+            "The file has to be read first."
+        );
+        assert_eq!(follow_up[4]["reasoning_content"], "It is green.");
     }
 
     fn glm_model() -> Model {
