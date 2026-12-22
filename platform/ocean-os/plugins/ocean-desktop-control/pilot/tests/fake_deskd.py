@@ -657,8 +657,11 @@ def handle(method, p):
         D.last_hash = h
         reg = p.get("region")
         if reg:     # a part of the screen: the picture is that part, and says where it came from
-            return {"b64": "ZmFrZQ==", "w": reg[2], "h": reg[3], "origin": [reg[0], reg[1]], "scale_x": 1.0,
-                    "scale_y": 1.0, "ts": time.time(), "change": change}
+            res = {"b64": "ZmFrZQ==", "w": reg[2], "h": reg[3], "origin": [reg[0], reg[1]], "scale_x": 1.0,
+                   "scale_y": 1.0, "ts": time.time(), "change": change}
+            if p.get("keep") and getattr(D, "knows_keep", True):
+                res["kept"] = True
+            return res
         res = {"b64": "ZmFrZQ==", "w": 1000, "h": 800, "origin": [0, 0], "scale_x": 1.0,
                "scale_y": 1.0, "ts": time.time(), "change": change}
         if p.get("keep") and getattr(D, "knows_keep", True):

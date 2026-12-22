@@ -707,3 +707,11 @@ Two more rounds of the 14 safe tasks with DeepSeek: **12 and 11**, so the last t
 The reset code failure was the rule that ended a task at the second identical impossible command, set from another planner's runs. The second time it is now told to read the list again, and the third ends it. That change has not been through a round.
 
 Hard tier, counted by `bench/tally.py`: 160 passes in 397 runs, 17 of 33 tasks passed at least once, 17 run; without the 32 runs the model server never answered, 160 in 365. These mix planners. No Skydive baseline has been run.
+
+### Strips, and what a look showed (2026-12-22)
+
+**A long thin picture made the screen model point wrong.** Measured with coloured squares at known places: in pictures from 800x450 to 800x800 DeepSeek V4.1 Flash is within 4 in 1000; at 800x200 up to 48 off, at 800x100 up to 601 and at 800x50 up to 732, always along the short side. QuickTime's trim window is such a strip, so its bar was reported about 80 in 1000 too high and every drag landed on the title bar. `_cut` now sends a part whose short side is under half its long one inside a better-shaped picture, the rest painted out with the helper's `keep`; a helper that does not know `keep` gets the plain strip, never the surroundings. On a screenshot of a failed run the sound is found at 255 to 664 (truth 256 to 664) and the bar at the right height.
+
+**What a look showed now stays** (`task.saw`, the last 6, names and not places). The first icon look in finder-dedupe-photos named all three pairs of same-coloured pictures; the note was gone a few steps later and it looked about a hundred times more.
+
+Pilot suite 662 OK (3 skipped). Neither change has been through a live task yet.

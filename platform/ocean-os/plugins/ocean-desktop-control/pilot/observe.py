@@ -585,7 +585,7 @@ class Observation(object):
                 places: Optional[List[str]] = None, menus: Optional[List[str]] = None,
                 said: Optional[List[str]] = None, changes: Optional[List[str]] = None,
                 kept: Optional[List[Tuple[str, str]]] = None, working: Optional[str] = None,
-                earlier: int = 0) -> str:
+                earlier: int = 0, saw: Optional[List[str]] = None) -> str:
         lines = []
         lines.append("Frontmost app: %s" % (one_line(self.app.get("name"), 100) or "?"))
         if self.behind:
@@ -620,6 +620,10 @@ class Observation(object):
             for where, text in kept:
                 lines.append("  [%s]" % one_line(where, 120))
                 lines.extend("    " + one_line(x, 400) for x in re.split("[\n\u21b5]", text) if x.strip())
+        if saw:
+            lines.append("What your looks have shown in this task, as it was then (kept for you: work from this, do not "
+                         "look again to recall it):")
+            lines.extend("  " + one_line(x, 900) for x in saw)
         if recent:
             hidden, older = earlier_steps(recent, 6, earlier)
             if older:

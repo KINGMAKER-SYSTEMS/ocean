@@ -223,6 +223,42 @@ class Look(unittest.TestCase):
         plans = [q["body"] for q in h.model.requests if not has_image(q["body"])]
         self.assertEqual([b.get("reasoning_effort") for b in plans[:3]], ["none", "none", h.pilot.cfg.stuck_reasoning])
 
+    def test_a_strip_is_sent_in_a_better_shaped_picture(self):
+        from pilot.loop import _close_rect, _well_shaped
+        from pilot.observe import Frame
+        d = Frame(0, 0, 1920, 1080, 1.0, 1.0)
+        self.assertEqual(_well_shaped([100, 100, 800, 600], d), [100, 100, 800, 600])
+        self.assertEqual(_well_shaped([0, 110, 1920, 90], d), [0, 0, 1920, 960])            # a trim window under the menu bar
+        self.assertEqual(_well_shaped([200, 1000, 400, 60], d), [200, 880, 400, 200])       # kept on the screen
+        self.assertEqual(_well_shaped([1800, 100, 100, 800], d), [1520, 100, 400, 800])
+        self.assertEqual(_well_shaped([-50, 100, 900, 60], d), [-50, 100, 900, 60])         # partly off it: left alone
+        self.assertEqual(_well_shaped([0, 110, 1920, 90], None), [0, 110, 1920, 90])
+        # a close-up stays inside the window, not the padding around it
+        x, y, w, h, _, _ = _close_rect(Frame(0, 0, 1920, 960, 1.0, 1.0), ("bar", 0, 170, 1000, 200), [0, 110, 1920, 90])
+        self.assertEqual((x, w), (0, 1920))
+        self.assertGreaterEqual(y, 110)
+        self.assertLessEqual(y + h, 200)
+        self.assertIsNone(_close_rect(Frame(0, 0, 1920, 960, 1.0, 1.0), ("grey", 0, 500, 1000, 700), [0, 110, 1920, 90]))
+
+    def test_the_rest_of_the_screen_is_never_sent_with_a_strip(self):
+        self.h = h = Harness(lambda body, idx, srv: chunks('done "x"'))
+        calls, orig = [], h.pilot.deskd.call
+
+        def call(method, params=None, *a, **k):
+            r = orig(method, params, *a, **k)
+            if method == "capture":
+                calls.append(params)
+                if old and "keep" in params:
+                    r.pop("kept", None)
+            return r
+        h.pilot.deskd.call = call
+        for old in (False, True):
+            del calls[:]
+            h.pilot._cut([0, 100, 900, 60], {"out": "b64"})
+            self.assertEqual(calls[0]["keep"], [0, 100, 900, 60])
+            self.assertEqual(calls[0]["region"][3], 450)
+            self.assertEqual([c["region"] for c in calls[1:]], [[0, 100, 900, 60]] if old else [])
+
     def test_looked_for_twice_it_is_looked_at_close_up_and_what_is_inside_is_listed(self):
         h0 = Harness(lambda body, idx, srv: chunks('done "x"'))
         try:
@@ -263,6 +299,10 @@ class Look(unittest.TestCase):
         rx = round(min(max(wx, (bx1 + bx2) / 2 - rw / 2), wx + ww - rw))
         ry = round(min(max(wy, (by1 + by2) / 2 - rh / 2), wy + wh - rh))
         rw, rh = round(rw), round(rh)
+        # and that strip is sent in a picture half as tall as it is wide, with the rest painted out
+        from pilot.loop import _well_shaped
+        rx, ry, rw, rh = _well_shaped([rx, ry, rw, rh], h.pilot.display_frame)
+        self.assertGreaterEqual(rh, rw / 2 - 1)
         want = (round(rx + rw * 0.25), round((ry + rh * 0.2) / 800.0 * 1000),
                 round(rx + rw * 0.75), round((ry + rh * 0.8) / 800.0 * 1000))
         got = rows[1]["inside"][0]
@@ -373,6 +413,14 @@ class Look(unittest.TestCase):
         self.assertNotIn("drag from its first corner", texts[2])          # the old places are not offered again
         rows = [x for x in h.pilot.journal.history(done["task_id"]) if x.get("kind") == "picture_diff"]
         self.assertEqual([(r["same"], r["said"]) for r in rows], [(False, "The picture was cropped to the blue panel.")])
+
+    def test_what_a_look_showed_stays_when_its_places_have_gone_stale(self):
+        h, done = self._acting_on_a_picture(['look "the blue panel"', "key down", "key down", "key down", "key down",
+                                             "key down", 'done "ok"'], changes=False)
+        self.assertTrue(done["ok"], done)
+        last = self._planner_texts(h)[-1]
+        self.assertIn("What your looks have shown in this task", last)
+        self.assertIn("the blue panel: blue panel", last)
 
     def test_an_unchanged_picture_is_said_so_without_asking_the_model(self):
         h, done = self._acting_on_a_picture(['look "the blue panel"', "key down", 'done "ok"'], changes=False)

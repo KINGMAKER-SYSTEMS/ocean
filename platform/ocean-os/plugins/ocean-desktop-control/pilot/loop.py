@@ -10,6 +10,7 @@ import base64
 import collections
 import hashlib
 import json
+import math
 import os
 import queue
 import re
@@ -242,6 +243,7 @@ class Task(object):
         self.notes = []            # type: List[str]
         self.prev_signature = None
         self.prev_items = None       # what the look the planner last saw showed (observe.items_of)
+        self.saw = collections.OrderedDict()   # "App: window, what was looked for" -> what the look showed, newest last
         self.seen_text = collections.OrderedDict()   # "App: window" -> the main text it showed, newest last
         self.found = set()           # find questions already answered in this task
         self.search_hits = {}        # type: Dict[str, list]   # what a search for these words has found so far
@@ -1724,6 +1726,7 @@ class Pilot(object):
                               places=places, menus=self._menu_tops(ob), said=task.said,
                               changes=self._menu_changes(task, ob, changes_between(task.prev_items, items_now)),
                               kept=_keep_text(task.seen_text, ob),
+                              saw=[] if self._sees() else ["%s: %s" % kv for kv in task.saw.items()],
                               working=None if task.unread_reply else task.working,
                               earlier=self.cfg.earlier_steps)
         task.prev_items = items_now
@@ -2161,6 +2164,19 @@ class Pilot(object):
             return None
         return cap["b64"], hashlib.sha256(cap["b64"].encode()).hexdigest()[:12]
 
+    def _cut(self, rect: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+        """A picture of one part of the screen, for the screen model. A long thin part is sent inside a
+        better-shaped picture, the rest of it painted out: a model that finds things to within 4 in 1000 in an
+        ordinary picture was 30 to 700 off in a strip, so every drag on a trim bar landed on the title bar."""
+        rect = [round(float(v)) for v in rect]
+        region = _well_shaped(rect, self.display_frame)
+        if region != rect:
+            cap = self.deskd.call("capture", dict(params, region=region, keep=rect)) or {}
+            # a helper that does not know `keep` shows what is around it: that is not sent
+            if cap.get("b64") and cap.get("kept") is True:
+                return cap
+        return self.deskd.call("capture", dict(params, region=rect)) or {}
+
     def _window_shot(self, cur: Observation, max_width: Optional[int] = None) -> Tuple[str, Frame, str]:
         """The front window as a small jpeg for the screen model, where it is on the screen,
         and a digest of it. The window alone: less for the model to read, and nothing of the
@@ -2171,7 +2187,7 @@ class Pilot(object):
         cap = None
         if isinstance(wf, (list, tuple)) and len(wf) == 4 and wf[2] >= 80 and wf[3] >= 80:
             try:
-                cap = self.deskd.call("capture", dict(params, region=[round(float(v)) for v in wf]))
+                cap = self._cut(wf, params)
             except (BadRequest, NotFound):
                 cap = None
         if not cap:
@@ -2379,14 +2395,13 @@ class Pilot(object):
                 # The whole window told a screen model a trim bar was all sound; a close-up of the bar showed
                 # where the sound began and ended. So a small thing, or one the planner looks for a second
                 # time on the same picture, is looked at again close up, and what is inside it is listed.
-                rect = _close_rect(frame, boxes[0])
+                rect = _close_rect(frame, boxes[0], cur.window.get("frame") if isinstance(cur.window, dict) else None)
                 if rect is not None and (cached is not None or (len(boxes) == 1 and
                                                                  min(rect[4], rect[5]) <= self.cfg.look_closer_px)):
                     t1 = time.monotonic()
                     try:
-                        cap = self.deskd.call("capture", {"max_width": self.cfg.look_max_width, "format": "jpeg",
-                                                          "quality": 0.8, "out": "b64",
-                                                          "region": [round(v) for v in rect[:4]]}) or {}
+                        cap = self._cut(rect[:4], {"max_width": self.cfg.look_max_width, "format": "jpeg",
+                                                   "quality": 0.8, "out": "b64"})
                         if cap.get("b64"):
                             with self._cv:
                                 if self.epoch != epoch_box[0] or self.stopped:
@@ -2479,6 +2494,15 @@ class Pilot(object):
                                  "drag, menu, type, key) or finish: act on what the look showed. Only if it did not "
                                  "tell you what you need, ask a different thing as a question, like look \"which of "
                                  "these is empty?\"." if again else ""))
+        if places or (kind == "ask" and answer):
+            # The places go stale, what was seen does not. Live, the first look at 13 pictures told which three were
+            # the same; two steps later that was gone, and it looked at them for five minutes without getting further.
+            title = one_line((cur.window or {}).get("title") or "", 60) if isinstance(cur.window, dict) else ""
+            where = "%s%s, %s" % (one_line((cur.app or {}).get("name") or "", 40), ' "%s"' % title if title else "", q or "what is drawn")
+            task.saw.pop(where, None)
+            task.saw[where] = one_line(answer if kind == "ask" else "; ".join(p[0] for p in places), SAW_CHARS)
+            while len(task.saw) > SAW_KEPT:
+                task.saw.popitem(last=False)
         task.recent.append("%s -> %s" % (what, ("answered" if kind == "ask" else
                                                 "%d things%s" % (len(places), ", %d inside it" % len(inside) if inside else ""))))
         if again:
@@ -4355,7 +4379,27 @@ def _reaches_declined(declined: set, a: Action, g, cur: Observation) -> bool:
 LOOK_TURNS = 4     # planner turns that what a look saw stays in front of it
 
 
-def _close_rect(frame: Frame, box: Tuple[str, float, float, float, float]) -> Optional[Tuple[float, float, float, float, float, float]]:
+THIN = 0.5      # a picture whose short side is less than this much of its long one is a strip
+
+
+def _well_shaped(rect: List[int], display: Optional[Frame]) -> List[int]:
+    """`rect` (x, y, w, h in screen points) grown on its short side until it is no strip, as far as the
+    display it is on allows. A rect that is partly off the display is left as it is."""
+    x, y, w, h = rect
+    if display is None or min(w, h) >= THIN * max(w, h):
+        return rect
+    left, top = display.ox, display.oy
+    right, bottom = left + display.w * display.sx, top + display.h * display.sy
+    if x < left or y < top or x + w > right or y + h > bottom:
+        return rect
+    if h < w:
+        nh = min(int(math.ceil(THIN * w)), int(bottom - top))
+        return [x, round(min(max(top, y + h / 2 - nh / 2), bottom - nh)), w, nh]
+    nw = min(int(math.ceil(THIN * h)), int(right - left))
+    return [round(min(max(left, x + w / 2 - nw / 2), right - nw)), y, nw, h]
+
+
+def _close_rect(frame: Frame, box: Tuple[str, float, float, float, float], window: Any = None) -> Optional[Tuple[float, float, float, float, float, float]]:
     """Where on the screen to take a close-up of one thing a look found: its box with as
     much again on every side (cut tight around the sound in a trim bar, the close-up showed
     only sound; with the bar around it, where the sound began and ended), at least
@@ -4374,10 +4418,17 @@ def _close_rect(frame: Frame, box: Tuple[str, float, float, float, float]) -> Op
     rw, rh = max(160.0, w + 2 * mx), max(80.0, h + 2 * my)
     left, top = frame.to_screen(0, 0)
     right, bottom = frame.to_screen(1000, 1000)
+    if isinstance(window, (list, tuple)) and len(window) == 4:
+        # the picture may be larger than the window it shows, the rest painted out
+        left, top = max(left, float(window[0])), max(top, float(window[1]))
+        right, bottom = min(right, float(window[0]) + float(window[2])), min(bottom, float(window[1]) + float(window[3]))
+        if ax >= right or bx <= left or ay >= bottom or by <= top:
+            return None
     rw, rh = min(rw, right - left), min(rh, bottom - top)
     rx = min(max(left, (ax + bx) / 2 - rw / 2), right - rw)
     ry = min(max(top, (ay + by) / 2 - rh / 2), bottom - rh)
     return (rx, ry, rw, rh, w, h)
+SAW_KEPT, SAW_CHARS = 6, 700    # looks whose findings stay with the planner, and how much of each
 PIC_DIFFS_MAX = 10  # before-and-after questions to the screen model per task
 _SIGHT_VERBS = {"press": "click", "click": "click", "double_click": "double_click", "right_click": "right_click"}
 _NAV_KEYS = frozenset(["up", "down", "left", "right", "pageup", "pagedown", "tab", "space", "home", "end"])
