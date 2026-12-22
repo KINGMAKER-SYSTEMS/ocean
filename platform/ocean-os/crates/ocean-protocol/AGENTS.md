@@ -19,6 +19,15 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   before `Done`/`Error` as a dropped stream. Verify with
   `cargo test -p ocean-protocol hub`.
 
+- `session_goal.rs` defines the frame of the session goal block that
+  ocean-agent puts in user messages, and finds it for code that shortens or
+  measures old messages. `providers/native_prompt.rs` (Grok and Cursor) leaves
+  old goal blocks out of its summary of dropped messages, so a finished goal
+  never reads as an open task and the user's own first lines are listed. When
+  only a dropped message states the current goal, which takes a message sent
+  into a running turn, the summary keeps that block. Verify
+  `cargo test --locked -p ocean-protocol --lib goal`.
+
 - `readiness.rs` classifies only observed real-turn failures and completed
   success through the optional `StreamOptions` observer; it never probes or
   owns provider persistence.
@@ -55,7 +64,7 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   entry marks the removal. A call whose result follows the newest message stays. A
   prompt that still does not fit is an error, never a cut prompt. Native CLI providers
   have no user notice path, so trimming is logged (`tracing::warn`). Grok and Cursor
-  prompts are not trimmed. Verify with `cargo test --locked -p ocean-protocol --lib antigravity_prompt`. Parse step events until the terminal result, then give the
+  prompts go through `providers/native_prompt.rs` instead. Verify with `cargo test --locked -p ocean-protocol --lib antigravity_prompt`. Parse step events until the terminal result, then give the
   process up to five seconds to exit before process-group cleanup.
   Short standalone quota and sign-in notices yield `antigravity quota exhausted`
   (with `; resets in <interval>` when reported) and

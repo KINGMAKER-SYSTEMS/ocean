@@ -64,7 +64,7 @@ The component-local `.pre-commit-config.yaml` and
 `.github/workflows/assistants-compose-check.yml` are historical standalone-repository
 configs, not active gates: pre-commit does not discover this nested config by
 default, and GitHub only loads workflows from the repository root. Routine root
-CI is build-only and does not check generated-profile drift.
+CI does not check generated-profile drift.
 
 > **When ocean-os ships runtime composition** (the parked symlink-vs-resolver), the
 > daemon will compose `_shared` + `_base/<SURFACE>` + `<agent>/<SURFACE>` itself and

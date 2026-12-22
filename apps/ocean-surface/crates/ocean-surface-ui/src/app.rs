@@ -1594,6 +1594,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             sig.set(Some(s));
             if became_available {
                 reconnect.reconnect_session();
+                reconnect.fetch_sessions();
                 reconnect.fetch_models();
                 reconnect.fetch_projects();
             }
@@ -1681,10 +1682,9 @@ pub fn App(daemon: Daemon) -> impl IntoView {
     // same signals. They remain absent while false.
     let show_livekit_controls = RwSignal::new(false);
     let show_phone_dialer = RwSignal::new(false);
-    // Rooms is the primary product workspace in web and Tauri. Start there;
-    // the legacy one-to-one session transcript remains reachable as Direct
-    // messages, rather than making Rooms a slide-over browser or room stage.
-    let show_rooms = RwSignal::new(true);
+    // Direct messages / chat is the default landing view; Rooms remains
+    // reachable explicitly from the app menu and room invite links.
+    let show_rooms = RwSignal::new(false);
     let toggle_sessions = move || {
         let opening = !show_sessions.get_untracked();
         if opening {
@@ -1859,7 +1859,15 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             scope: CommandScope::Session,
             slash: Some("/new"),
             enabled: always,
-            run: Callback::new(move |_| daemon_new_session.new_session()),
+            run: Callback::new(move |_| {
+                show_rooms.set(false);
+                show_sessions.set(false);
+                show_floor.set(false);
+                show_computers.set(false);
+                show_council.set(false);
+                island_mode.set(IslandMode::Closed);
+                daemon_new_session.new_session();
+            }),
         });
         registry.register(Command {
             id: "toggle-files",
@@ -2210,6 +2218,12 @@ pub fn App(daemon: Daemon) -> impl IntoView {
         let daemon = daemon_for_deeplink.clone();
         crate::host::on_deep_link(move |raw| match parse_deep_link(&raw) {
             Some(DeepLinkAction::SelectSession(id)) => {
+                show_rooms.set(false);
+                show_sessions.set(false);
+                show_floor.set(false);
+                show_computers.set(false);
+                show_council.set(false);
+                island_mode.set(IslandMode::Closed);
                 daemon.switch_session(id, String::new());
             }
             Some(DeepLinkAction::RedeemRoomInvite { room_key, code }) => {

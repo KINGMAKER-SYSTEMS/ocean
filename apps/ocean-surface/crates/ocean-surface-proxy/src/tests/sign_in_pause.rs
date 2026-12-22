@@ -17,19 +17,30 @@ const DAY: u64 = 60 * 60 * 24;
 struct Proxy {
     app: Router,
     now: Arc<AtomicU64>,
-    dir: tempfile::TempDir,
+    dir: Arc<tempfile::TempDir>,
 }
 
 impl Proxy {
     fn start() -> Self {
         let now = Arc::new(AtomicU64::new(1_800_000_000));
-        let dir = tempfile::tempdir().unwrap();
+        let dir = Arc::new(tempfile::tempdir().unwrap());
         let app = app(&dir, &now, LOGIN_TOKEN);
         Self { app, now, dir }
     }
 
     fn restart(&mut self, login_token: &str) {
+        // The old process is gone before the new one starts.
+        self.app = Router::new();
         self.app = app(&self.dir, &self.now, login_token);
+    }
+
+    /// Another proxy started with the same session secret while this one runs.
+    fn second(&self, login_token: &str) -> Self {
+        Self {
+            app: app(&self.dir, &self.now, login_token),
+            now: self.now.clone(),
+            dir: self.dir.clone(),
+        }
     }
 
     fn state_file(&self) -> PathBuf {
@@ -214,6 +225,24 @@ async fn a_script_sending_the_password_works_but_does_not_clear_the_count() {
 }
 
 #[tokio::test]
+async fn a_day_without_a_failure_starts_a_new_count() {
+    let proxy = Proxy::start();
+    proxy.fail(4).await;
+    proxy.advance(DAY - 1);
+    proxy.fail(1).await;
+    assert_eq!(retry_after(&proxy.with_password("wrong").await), 30);
+    // Unrelated mistakes, however many, never add up to a pause.
+    for _ in 0..10 {
+        proxy.advance(DAY);
+        proxy.fail(1).await;
+        assert_eq!(
+            proxy.with_password("surface").await.status(),
+            StatusCode::OK
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_pause_ends_within_its_length_when_the_clock_is_set_back() {
     let proxy = Proxy::start();
     proxy.fail(5).await;
@@ -324,6 +353,27 @@ async fn a_browser_that_signed_in_before_has_the_same_limit_of_its_own() {
     );
 }
 
+/// Why a script should reuse its session instead of signing in every time.
+#[tokio::test]
+async fn a_browser_is_forgotten_once_sixty_four_others_sign_in_after_it() {
+    let proxy = Proxy::start();
+    let browser = cookie(&proxy.login("surface", "").await, "ocean_browser");
+    for _ in 0..63 {
+        proxy.login("surface", "").await;
+    }
+    proxy.fail(5).await;
+    let remembered = proxy.login("surface", &browser).await;
+    assert_eq!(remembered.status(), StatusCode::SEE_OTHER);
+
+    // Signing in again made it the most recent.
+    proxy.advance(30);
+    for _ in 0..64 {
+        proxy.login("surface", "").await;
+    }
+    proxy.fail(5).await;
+    assert_eq!(retry_after(&proxy.login("surface", &browser).await), 30);
+}
+
 #[tokio::test]
 async fn the_browser_cookie_is_scoped_to_sign_in_and_grants_no_access() {
     let proxy = Proxy::start();
@@ -424,6 +474,68 @@ async fn changing_the_login_ends_every_session() {
     for old in [&session, &earlier] {
         assert_eq!(proxy.with_cookie(old).await, StatusCode::UNAUTHORIZED);
     }
+}
+
+// ── one state file, one proxy ──────────────────────────────────────────────
+
+#[tokio::test]
+async fn starting_a_second_proxy_with_another_login_changes_nothing_for_the_first() {
+    let mut proxy = Proxy::start();
+    let session = cookie(&proxy.login("surface", "").await, "ocean_session");
+    proxy.fail(4).await;
+
+    let second = proxy.second("token-for-another-password");
+    second.fail(1).await;
+    drop(second);
+
+    proxy.restart(LOGIN_TOKEN);
+    let earlier = format!("ocean_session={LOGIN_TOKEN}");
+    for kept in [&session, &earlier] {
+        assert_eq!(proxy.with_cookie(kept).await, StatusCode::OK);
+    }
+    proxy.fail(1).await;
+    assert_eq!(retry_after(&proxy.with_password("wrong").await), 30);
+}
+
+#[tokio::test]
+async fn a_second_proxy_does_not_bring_back_a_session_the_first_ended() {
+    let mut proxy = Proxy::start();
+    let session = cookie(&proxy.login("surface", "").await, "ocean_session");
+    let second = proxy.second(LOGIN_TOKEN);
+    proxy.logout(&session).await;
+
+    // The second proxy keeps sign-ins of its own, for as long as it runs.
+    second.fail(1).await;
+    let own = cookie(&second.login("surface", "").await, "ocean_session");
+    assert_eq!(second.with_cookie(&own).await, StatusCode::OK);
+    let earlier = format!("ocean_session={LOGIN_TOKEN}");
+    for other in [&session, &earlier] {
+        assert_eq!(second.with_cookie(other).await, StatusCode::UNAUTHORIZED);
+    }
+    drop(second);
+
+    proxy.restart(LOGIN_TOKEN);
+    for ended in [&session, &own] {
+        assert_eq!(proxy.with_cookie(ended).await, StatusCode::UNAUTHORIZED);
+    }
+}
+
+#[tokio::test]
+async fn state_saved_without_the_time_of_the_last_failure_is_kept() {
+    let mut proxy = Proxy::start();
+    let session = cookie(&proxy.login("surface", "").await, "ocean_session");
+    proxy.fail(5).await;
+    let text = std::fs::read_to_string(proxy.state_file()).unwrap();
+    let mut state: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let without =
+        |attempts: &mut serde_json::Value| attempts.as_object_mut().unwrap().remove("last_failure");
+    assert!(without(&mut state["attempts"]).is_some());
+    assert!(without(&mut state["browsers"][0]["attempts"]).is_some());
+    std::fs::write(proxy.state_file(), state.to_string()).unwrap();
+
+    proxy.restart(LOGIN_TOKEN);
+    assert_eq!(proxy.with_cookie(&session).await, StatusCode::OK);
+    assert_eq!(retry_after(&proxy.with_password("surface").await), 30);
 }
 
 #[tokio::test]

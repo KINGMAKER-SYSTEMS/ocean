@@ -21,6 +21,180 @@ fn expand_tilde_in(path: &str, home: Option<&str>) -> String {
     path.to_string()
 }
 
+/// Folders under home whose whole contents are private.
+const PRIVATE_FOLDERS: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".config/gcloud",
+    ".config/gh",
+    ".config/anthropic",
+    ".codex",
+    ".claude",
+    ".kube",
+    ".docker",
+    "Library/Keychains",
+];
+
+fn fold_case(name: &std::ffi::OsStr) -> String {
+    // Upper then lower also folds characters such as `ſ` that a
+    // case-insensitive filesystem treats as ASCII letters.
+    name.to_string_lossy().to_uppercase().to_lowercase()
+}
+
+/// Resolve `path` one component at a time like `canonicalize`, but carry on
+/// past components that are missing, including a dangling symlink's target.
+/// `visit` sees every location passed through, symlinks before following them.
+fn resolve_lossy(
+    path: &std::path::Path,
+    mut visit: impl FnMut(&std::path::Path),
+) -> std::path::PathBuf {
+    let owned = |p: &std::path::Path| -> Vec<std::ffi::OsString> {
+        p.components().map(|c| c.as_os_str().to_owned()).collect()
+    };
+    let mut pending = std::collections::VecDeque::from(owned(path));
+    let mut resolved = std::path::PathBuf::new();
+    // Bounds symlink loops.
+    let mut links_left = 40;
+    while let Some(part) = pending.pop_front() {
+        if part == ".." {
+            resolved.pop();
+        } else if part != "." {
+            resolved.push(&part);
+            visit(&resolved);
+            if links_left == 0 {
+                continue;
+            }
+            if let Ok(dest) = std::fs::read_link(&resolved) {
+                links_left -= 1;
+                resolved.pop();
+                for part in owned(&dest).into_iter().rev() {
+                    pending.push_front(part);
+                }
+            }
+        }
+    }
+    resolved
+}
+
+/// True when `path` starts with every component of `folder`, ignoring case.
+fn is_within(path: &std::path::Path, folder: &std::path::Path) -> bool {
+    let mut parts = path.components();
+    folder.components().all(|expected| {
+        parts
+            .next()
+            .is_some_and(|part| fold_case(part.as_os_str()) == fold_case(expected.as_os_str()))
+    })
+}
+
+/// [`PRIVATE_FOLDERS`] under one home plus the daemon's config folder, both as
+/// listed and as resolved, so a folder that is itself a symlink is covered.
+struct PrivateFolders {
+    folders: Vec<std::path::PathBuf>,
+    #[cfg(unix)]
+    config: std::path::PathBuf,
+    /// `(device, inode)` of every file in `config`, read on first need. `None`
+    /// when part of the folder could not be read.
+    #[cfg(unix)]
+    config_files: std::cell::OnceCell<Option<std::collections::HashSet<(u64, u64)>>>,
+}
+
+impl PrivateFolders {
+    fn under(home: Option<&str>, config: &std::path::Path) -> Self {
+        let config = std::path::absolute(config).unwrap_or_else(|_| config.to_path_buf());
+        let resolved_config = resolve_lossy(&config, |_| {});
+        let mut folders = vec![config, resolved_config.clone()];
+        // An unusable home is reported by `resolve_under_home`.
+        if let Some(home) = home.and_then(|h| std::fs::canonicalize(h).ok()) {
+            folders.extend(PRIVATE_FOLDERS.iter().flat_map(|name| {
+                let listed = home.join(name);
+                let resolved = resolve_lossy(&listed, |_| {});
+                [listed, resolved]
+            }));
+        }
+        Self {
+            folders,
+            #[cfg(unix)]
+            config: resolved_config,
+            #[cfg(unix)]
+            config_files: Default::default(),
+        }
+    }
+
+    /// True when `path` is another name for a file in the config folder. The
+    /// folder is only walked for a file with more than one link, and such a
+    /// file is refused if the walk fails.
+    #[cfg(unix)]
+    fn is_config_hard_link(&self, path: &std::path::Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        if !meta.is_file() || meta.nlink() < 2 {
+            return false;
+        }
+        self.config_files
+            .get_or_init(|| file_ids(&self.config).ok())
+            .as_ref()
+            .is_none_or(|ids| ids.contains(&(meta.dev(), meta.ino())))
+    }
+
+    #[cfg(not(unix))]
+    fn is_config_hard_link(&self, _path: &std::path::Path) -> bool {
+        false
+    }
+
+    /// True when `path`, present or not, resolves to a private folder or into
+    /// one. Passing through the inside of one and back out (`..`, or a symlink)
+    /// counts too, as the answer would otherwise reveal what exists there.
+    fn refuses(&self, path: &std::path::Path) -> bool {
+        let Ok(path) = std::path::absolute(path) else {
+            return false;
+        };
+        let mut entered = false;
+        let resolved = resolve_lossy(&path, |step| {
+            entered |= self.folders.iter().any(|folder| {
+                is_within(step, folder) && step.components().count() > folder.components().count()
+            });
+        });
+        entered
+            || self
+                .folders
+                .iter()
+                .any(|folder| is_within(&resolved, folder))
+    }
+}
+
+/// `(device, inode)` of every non-folder under `folder`, never following a
+/// symlink. A missing entry is skipped.
+#[cfg(unix)]
+fn file_ids(folder: &std::path::Path) -> std::io::Result<std::collections::HashSet<(u64, u64)>> {
+    use std::os::unix::fs::MetadataExt;
+    let missing = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let mut ids = std::collections::HashSet::new();
+    let mut pending = vec![folder.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if missing(&e) => continue,
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            let entry = entry?;
+            // `DirEntry::metadata` does not follow symlinks.
+            match entry.metadata() {
+                Ok(meta) if meta.is_dir() => pending.push(entry.path()),
+                Ok(meta) => {
+                    ids.insert((meta.dev(), meta.ino()));
+                }
+                Err(e) if missing(&e) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(ids)
+}
+
 /// True when the file name of `path` is one that conventionally holds
 /// credentials, so the fs endpoints must neither serve nor list it. Matching is
 /// case-insensitive.
@@ -28,9 +202,7 @@ fn is_private_path(path: &std::path::Path) -> bool {
     let Some(name) = path.file_name() else {
         return false;
     };
-    // Upper then lower also folds characters such as `ſ` that a
-    // case-insensitive filesystem treats as ASCII letters.
-    let name = name.to_string_lossy().to_uppercase().to_lowercase();
+    let name = fold_case(name);
     match name.as_str() {
         ".env.example" | ".env.sample" | ".env.template" => false,
         ".env" | ".netrc" | ".npmrc" | ".pypirc" | ".git-credentials" | "auth.json" => true,
@@ -161,12 +333,22 @@ pub(super) struct FsDirsQuery {
 /// INCLUDED), each `{name, path, size}`, sorted by name; `files[]` is omitted
 /// entirely when the flag is unset, so callers that never ask for it see the
 /// same body they always have. Private credential files (`is_private_path`),
-/// by entry name or symlink target, are left out of `files[]`.
+/// by entry name or symlink target, and anything in or pointing into a
+/// [`PRIVATE_FOLDERS`] folder or the daemon's config folder, are left out of
+/// `files[]`, as are hard links to config files.
 pub(super) async fn fs_dirs(Query(q): Query<FsDirsQuery>) -> (StatusCode, Json<serde_json::Value>) {
-    fs_dirs_in(std::env::var("HOME").ok().as_deref(), q)
+    fs_dirs_in(
+        std::env::var("HOME").ok().as_deref(),
+        &ocean_agent::config_dir_from_env(),
+        q,
+    )
 }
 
-fn fs_dirs_in(home: Option<&str>, q: FsDirsQuery) -> (StatusCode, Json<serde_json::Value>) {
+fn fs_dirs_in(
+    home: Option<&str>,
+    config: &std::path::Path,
+    q: FsDirsQuery,
+) -> (StatusCode, Json<serde_json::Value>) {
     // Default the path to `$HOME`; `resolve_under_home` reports HomeUnset
     // (→ 500 "HOME not set") when `$HOME` is unset, matching the old behavior.
     let raw = match q.path {
@@ -200,6 +382,7 @@ fn fs_dirs_in(home: Option<&str>, q: FsDirsQuery) -> (StatusCode, Json<serde_jso
         })
     };
 
+    let private_folders = PrivateFolders::under(home, config);
     let mut dirs: Vec<serde_json::Value> = Vec::new();
     let mut files: Vec<serde_json::Value> = Vec::new();
     match std::fs::read_dir(&target) {
@@ -223,6 +406,8 @@ fn fs_dirs_in(home: Option<&str>, q: FsDirsQuery) -> (StatusCode, Json<serde_jso
                 } else if include_files && path.is_file() {
                     // An entry whose target cannot be resolved is omitted too.
                     if is_private_path(&path)
+                        || private_folders.refuses(&path)
+                        || private_folders.is_config_hard_link(&path)
                         || std::fs::canonicalize(&path).map_or(true, |t| is_private_path(&t))
                     {
                         continue;
@@ -295,22 +480,35 @@ const FS_FILE_BINARY_SNIFF: usize = 8 * 1024;
 /// content). The response is a uniform envelope `{path, content, truncated,
 /// binary, size, error}` — `error` is `null` on success and the consumer's
 /// success predicate is `error.is_none()` (the daemon does NOT send an `ok`
-/// field on this route). Errors map to 403 (outside `$HOME`, or a private
-/// credential file name) or 404 (missing/unreadable).
+/// field on this route). Errors map to 403 (outside `$HOME`, a private
+/// credential file name, anything in a [`PRIVATE_FOLDERS`] folder or the
+/// daemon's config folder, present or not, or a hard link to a config file)
+/// or 404 (missing/unreadable).
 pub(super) async fn fs_file(Query(q): Query<FsFileQuery>) -> (StatusCode, Json<serde_json::Value>) {
-    fs_file_in(std::env::var("HOME").ok().as_deref(), &q.path)
+    fs_file_in(
+        std::env::var("HOME").ok().as_deref(),
+        &ocean_agent::config_dir_from_env(),
+        &q.path,
+    )
 }
 
-fn fs_file_in(home: Option<&str>, raw: &str) -> (StatusCode, Json<serde_json::Value>) {
+fn fs_file_in(
+    home: Option<&str>,
+    config: &std::path::Path,
+    raw: &str,
+) -> (StatusCode, Json<serde_json::Value>) {
     let refused = || {
         (
             StatusCode::FORBIDDEN,
             Json(fs_file_error_body("access denied: file is private")),
         )
     };
-    // The requested name is checked before resolving, so a missing private
-    // file answers exactly like a present one.
-    if is_private_path(std::path::Path::new(raw)) {
+    let private_folders = PrivateFolders::under(home, config);
+    // The requested name and folder are checked before resolving, so a missing
+    // private file answers exactly like a present one.
+    if is_private_path(std::path::Path::new(raw))
+        || private_folders.refuses(std::path::Path::new(&expand_tilde_in(raw, home)))
+    {
         return refused();
     }
     let (_home, target) = match resolve_under_home(home, raw) {
@@ -320,7 +518,7 @@ fn fs_file_in(home: Option<&str>, raw: &str) -> (StatusCode, Json<serde_json::Va
         }
     };
     // The canonical name catches symlinks and `..`.
-    if is_private_path(&target) {
+    if is_private_path(&target) || private_folders.is_config_hard_link(&target) {
         return refused();
     }
     let target_str = target.to_string_lossy().to_string();
@@ -530,8 +728,12 @@ mod tests {
         "main.rs",
     ];
 
+    fn default_config(home: &std::path::Path) -> std::path::PathBuf {
+        home.join(".config/ocean-rs")
+    }
+
     fn file_in(home: &std::path::Path, raw: &str) -> (u16, serde_json::Value) {
-        let (status, Json(body)) = fs_file_in(home.to_str(), raw);
+        let (status, Json(body)) = fs_file_in(home.to_str(), &default_config(home), raw);
         (status.as_u16(), body)
     }
 
@@ -540,7 +742,7 @@ mod tests {
             path: None,
             files: Some("1".into()),
         };
-        let (status, Json(body)) = fs_dirs_in(home.to_str(), query);
+        let (status, Json(body)) = fs_dirs_in(home.to_str(), &default_config(home), query);
         assert_eq!(status, StatusCode::OK);
         body["files"]
             .as_array()
@@ -606,5 +808,248 @@ mod tests {
         assert_eq!(file_in(root, "~/notes.txt"), refusal());
         assert_eq!(file_in(root, "~/link.key"), refusal());
         assert_eq!(listed_files(root), ["main.rs"]);
+    }
+
+    fn write_in(home: &std::path::Path, rel: &str) {
+        let path = home.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "secret-value").unwrap();
+    }
+
+    fn listed_in(home: &std::path::Path, dir: &str) -> Vec<String> {
+        let query = FsDirsQuery {
+            path: Some(dir.into()),
+            files: Some("1".into()),
+        };
+        let (status, Json(body)) = fs_dirs_in(home.to_str(), &default_config(home), query);
+        assert_eq!(status, StatusCode::OK, "{dir}");
+        body["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn every_private_folder_is_refused_present_or_missing_in_any_case() {
+        for folder in PRIVATE_FOLDERS {
+            let home = tempfile::tempdir().unwrap();
+            let root = home.path();
+            let paths = [
+                format!("~/{folder}"),
+                format!("~/{folder}/config"),
+                format!("~/{folder}/deep/er"),
+                format!("~/{}/config", folder.to_uppercase()),
+                format!("{}/{folder}/config", root.display()),
+            ];
+            for raw in &paths[1..] {
+                assert_eq!(file_in(root, raw), refusal(), "missing {raw}");
+            }
+
+            write_in(root, &format!("{folder}/config"));
+            write_in(root, &format!("{folder}/deep/er"));
+            for raw in &paths {
+                assert_eq!(file_in(root, raw), refusal(), "present {raw}");
+            }
+            assert!(listed_in(root, &format!("~/{folder}")).is_empty());
+            assert!(listed_in(root, &format!("~/{folder}/deep")).is_empty());
+        }
+    }
+
+    #[test]
+    fn dot_dot_cannot_reach_or_probe_a_private_folder() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        write_in(root, ".ssh/sub/config");
+        write_in(root, "src/main.rs");
+
+        for raw in [
+            "~/src/../.ssh/config",
+            "~/nope/../.ssh/config",
+            "~/.ssh/sub/../../src/main.rs",
+            "~/.ssh/nope/../../src/main.rs",
+        ] {
+            assert_eq!(file_in(root, raw), refusal(), "{raw}");
+        }
+        assert_eq!(file_in(root, "~/.ssh/../src/main.rs").0, 200);
+    }
+
+    #[test]
+    fn look_alike_siblings_stay_readable_and_listed() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        for dir in [
+            ".sshfoo",
+            ".config/ghx",
+            "Library/Keychains-old",
+            "src/.ssh",
+        ] {
+            write_in(root, &format!("{dir}/notes"));
+            assert_eq!(file_in(root, &format!("~/{dir}/notes")).0, 200, "{dir}");
+            assert_eq!(listed_in(root, &format!("~/{dir}")), ["notes"], "{dir}");
+            assert_eq!(file_in(root, &format!("~/{dir}/nope")).0, 404, "{dir}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_into_a_private_folder_are_refused_and_not_listed() {
+        use std::os::unix::fs::symlink;
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        write_in(root, ".ssh/config");
+        write_in(root, "main.rs");
+        symlink(root.join(".ssh/config"), root.join("file-link")).unwrap();
+        symlink(root.join(".ssh"), root.join("dir-link")).unwrap();
+        symlink(".ssh/missing", root.join("dangling")).unwrap();
+        symlink(root.join("main.rs"), root.join(".ssh/out")).unwrap();
+
+        for raw in [
+            "~/file-link",
+            "~/dir-link/config",
+            "~/dir-link/missing",
+            "~/dangling",
+            "~/.ssh/out",
+        ] {
+            assert_eq!(file_in(root, raw), refusal(), "{raw}");
+        }
+        assert_eq!(listed_in(root, "~"), ["main.rs"]);
+        assert!(listed_in(root, "~/dir-link").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_folder_that_is_a_symlink_covers_its_target() {
+        use std::os::unix::fs::symlink;
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        write_in(root, "vault/ssh/config");
+        symlink(root.join("vault/ssh"), root.join(".ssh")).unwrap();
+        // Dangling: the target does not exist yet.
+        symlink(root.join("vault/aws"), root.join(".aws")).unwrap();
+        // A parent of a listed folder is the symlink.
+        write_in(root, "dotfiles/gh/hosts.yml");
+        symlink(root.join("dotfiles"), root.join(".config")).unwrap();
+
+        for raw in [
+            "~/vault/ssh/config",
+            "~/vault/ssh/missing",
+            "~/vault/aws/missing",
+            "~/.ssh/config",
+            "~/dotfiles/gh/hosts.yml",
+        ] {
+            assert_eq!(file_in(root, raw), refusal(), "{raw}");
+        }
+        assert!(listed_in(root, "~/vault/ssh").is_empty());
+        assert!(listed_in(root, "~/dotfiles/gh").is_empty());
+    }
+
+    fn config_status(home: &std::path::Path, config: &std::path::Path, raw: &str) -> u16 {
+        let (status, Json(body)) = fs_file_in(home.to_str(), config, raw);
+        if status == StatusCode::FORBIDDEN {
+            assert_eq!(body, refusal().1, "{raw}");
+        }
+        status.as_u16()
+    }
+
+    fn config_listing(home: &std::path::Path, config: &std::path::Path, dir: &str) -> Vec<String> {
+        let query = FsDirsQuery {
+            path: Some(dir.into()),
+            files: Some("1".into()),
+        };
+        let (status, Json(body)) = fs_dirs_in(home.to_str(), config, query);
+        assert_eq!(status, StatusCode::OK, "{dir}");
+        body["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn default_and_custom_config_folders_are_refused_present_or_missing() {
+        for folder in [".config/ocean-rs", "custom/ocean-home"] {
+            let home = tempfile::tempdir().unwrap();
+            let root = home.path();
+            let config = root.join(folder);
+            let paths = [
+                format!("~/{folder}/settings.toml"),
+                format!("~/{folder}/sessions/one.json"),
+                format!("~/{}/settings.toml", folder.to_uppercase()),
+                format!(
+                    "~/{folder}/../{}/settings.toml",
+                    config.file_name().unwrap().to_str().unwrap()
+                ),
+                format!("~/nope/../{folder}/settings.toml"),
+            ];
+            for raw in &paths {
+                assert_eq!(config_status(root, &config, raw), 403, "missing {raw}");
+            }
+
+            write_in(root, &format!("{folder}/settings.toml"));
+            write_in(root, &format!("{folder}/sessions/one.json"));
+            write_in(root, "src/main.rs");
+            for raw in &paths {
+                assert_eq!(config_status(root, &config, raw), 403, "present {raw}");
+            }
+            assert_eq!(config_status(root, &config, "~/src/main.rs"), 200);
+            assert!(config_listing(root, &config, &format!("~/{folder}")).is_empty());
+            assert!(config_listing(root, &config, &format!("~/{folder}/sessions")).is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_and_hard_links_to_config_files_are_refused_and_not_listed() {
+        use std::os::unix::fs::symlink;
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let outside = tempfile::tempdir().unwrap();
+        // The configured path is itself a symlink to a folder outside home.
+        let config = root.join("ocean-config");
+        symlink(outside.path(), &config).unwrap();
+        write_in(outside.path(), "settings.toml");
+        write_in(outside.path(), "sub/deeper/token");
+        std::fs::create_dir(root.join("project")).unwrap();
+        let project = root.join("project");
+        symlink(config.join("settings.toml"), project.join("soft")).unwrap();
+        std::fs::hard_link(outside.path().join("settings.toml"), project.join("hard")).unwrap();
+        std::fs::hard_link(
+            outside.path().join("sub/deeper/token"),
+            project.join("nested"),
+        )
+        .unwrap();
+        symlink(project.join("hard"), project.join("soft-to-hard")).unwrap();
+        write_in(root, "project/main.rs");
+        std::fs::hard_link(project.join("main.rs"), project.join("copy.rs")).unwrap();
+
+        for name in ["soft", "hard", "nested", "soft-to-hard"] {
+            let raw = format!("~/project/{name}");
+            assert_eq!(config_status(root, &config, &raw), 403, "{name}");
+        }
+        for name in ["main.rs", "copy.rs"] {
+            let raw = format!("~/project/{name}");
+            assert_eq!(config_status(root, &config, &raw), 200, "{name}");
+        }
+        assert_eq!(
+            config_listing(root, &config, "~/project"),
+            ["copy.rs", "main.rs"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_config_walk_does_not_follow_symlinked_subfolders() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let config = default_config(root);
+        write_in(root, "project/main.rs");
+        std::fs::hard_link(root.join("project/main.rs"), root.join("project/copy.rs")).unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        std::os::unix::fs::symlink(root.join("project"), config.join("link")).unwrap();
+
+        assert_eq!(config_status(root, &config, "~/project/main.rs"), 200);
     }
 }
