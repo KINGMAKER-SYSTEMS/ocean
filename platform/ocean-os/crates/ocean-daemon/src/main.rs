@@ -942,7 +942,12 @@ fn app_router(
         // Login hub relay (issue #970): stream a provider model through this
         // daemon's own credential. Operator-gated inside the handler, exactly
         // like the login surface below.
-        .route("/v1/hub/model-stream", post(hub_relay::model_stream))
+        .route(
+            "/v1/hub/model-stream",
+            post(hub_relay::model_stream).layer(axum::extract::DefaultBodyLimit::max(
+                hub_relay::MAX_BODY_BYTES,
+            )),
+        )
         // Operator-authenticated coding-plan login surface (web identity M3).
         .route("/v1/auth/providers", get(provider_auth::list))
         .route(

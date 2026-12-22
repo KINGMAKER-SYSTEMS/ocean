@@ -282,7 +282,8 @@ target.
   configured), 409 `hub_provider_not_ready` without a hub credential, 422 for
   `ocean-hub` relay chains, native-CLI providers and unknown provider names. A
   client disconnect cancels the upstream call; no request context or credential
-  is logged.
+  is logged. The route takes bodies up to 8 MiB (`MAX_BODY_BYTES`), since a chat
+  that fills a 1,000,000-token window is larger than Axum's 2 MiB default.
   Serialize start, cancel, and logout under an independent per-provider
   operation lease through cancel/bind/register or removal. Retain each attempt's
   OAuth publication fence even when an HTTP future drops; revoke and settle it

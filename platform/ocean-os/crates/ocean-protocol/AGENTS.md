@@ -129,7 +129,9 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   which only some tool calls carried it. Reasoning from another provider is never
   sent. With thinking off, no row carries the field.
   Two requests in a row must share the same message prefix, also across a new
-  user message, or the prompt cache is lost. Verify with
+  user message, or the prompt cache is lost. The one exception is a switch
+  between thinking on and off: it changes every assistant row, so the cache for
+  the chat can be lost once per switch. Verify with
   `cargo test --locked -p ocean-protocol --lib deepseek`.
 - GLM Chat Completions replay uses nonempty string content for text messages,
   omits private reasoning and visible assistant text alongside tool calls, and

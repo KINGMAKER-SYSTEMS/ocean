@@ -510,11 +510,12 @@ transcripts by session id.
   OpenAI-compatible routes retain the existing thinking-strip boundary;
   provider encoders still drop cross-provider thinking. Manual compaction sends
   no tools, so it strips DeepSeek thinking too: DeepSeek ignores it there, and it
-  must not use up the summary budget. When another provider is selected, a turn
-  and a compaction drop DeepSeek thinking before any size estimate, because that
-  model never receives it; the saved rows keep it for the next DeepSeek turn.
+  must not use up the summary budget. A turn and a compaction drop thinking that
+  the encoder never sends before any size estimate: DeepSeek's at another
+  provider, another provider's at DeepSeek, and on a DeepSeek turn with thinking
+  off its own too. The saved rows keep it for the next turn that sends it back.
   Verify with
-  `cargo test --locked -p ocean-agent --lib -- assistant_thinking compact_session deepseek_reasoning`.
+  `cargo test --locked -p ocean-agent --lib -- assistant_thinking compact_session unsent_reasoning`.
 - Public `SessionTranscriptEntry.text` and persisted history search project
   visible `Content::Text` only. Provider `Thinking` remains in raw persisted
   messages for compatible same-provider replay and never enters display/search
