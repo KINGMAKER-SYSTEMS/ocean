@@ -169,6 +169,8 @@ mod observatory_adapter;
 /// First Ocean Buddy attachment-event ingress and watch result-card response.
 mod ocean_buddy;
 
+/// Operator watch and take-over of leased browser computers.
+mod browser_boxes;
 /// Scoped observer authentication extractor and startup state.
 mod observatory_auth;
 /// Durable persistent-room HTTP lifecycle, paging, and auto-convene adapter.
@@ -220,9 +222,12 @@ mod turn_continuation;
 mod voice_realtime;
 /// Experimental Codex app-server realtime client.
 mod voice_realtime_codex;
-/// xAI STT + TTS endpoints (voice phase 4) — the daemon holds the xAI key
-/// so the surface proxy never needs it.
+/// xAI STT + TTS endpoints with OpenAI STT fallback — the daemon holds
+/// provider credentials so the surface proxy never needs them.
 mod voice_speech;
+#[cfg(test)]
+#[path = "../tests/voice_speech/stt_fallback.rs"]
+mod voice_stt_fallback_tests;
 #[cfg(windows)]
 mod windows_skill_file;
 /// Pure ordinary agent-turn and session-read cwd/workspace policy.
@@ -853,6 +858,10 @@ fn app_router(
             "/v1/voice/realtime/client-secret",
             post(voice_realtime_client_secret),
         )
+        // Voice realtime session: provider order from
+        // OCEAN_VOICE_REALTIME_PROVIDERS — codex-plan answers the browser's
+        // SDP offer through the app-server, openai-api mints a client secret.
+        .route("/v1/voice/realtime/session", post(voice_realtime_session))
         // Voice phase 4: STT + TTS endpoints. The daemon holds the xAI key;
         // the surface proxy forwards `/api/stt` and `/api/tts` here.
         .route("/v1/voice/stt", with_stt_body_limit(post(voice_stt)))
@@ -902,6 +911,13 @@ fn app_router(
         .route("/v1/fs/file", get(fs_file))
         .route("/v1/browser/screencast", get(browser_screencast))
         .route("/v1/browser/input", post(browser_input))
+        // Operator watch + take-over of leased browser computers. The two
+        // takeover methods are operator-gated inside the handlers.
+        .route("/v1/browser/boxes", get(browser_boxes::list))
+        .route(
+            "/v1/browser/boxes/{session_id}/takeover",
+            post(browser_boxes::takeover).delete(browser_boxes::release),
+        )
         .route("/v1/model", get(model_get).post(model_set))
         .route("/v1/models/load", post(model_load::model_load))
         .route("/v1/models", get(models_list))
@@ -1595,7 +1611,13 @@ async fn main() -> anyhow::Result<()> {
     // being ignored. `supervised_drain` enforces both; on the happy path it just
     // awaits `drain_request_tasks` and returns.
     supervised_drain(&drain_requests, shutdown_grace(), shutdown_hard_ceiling()).await;
-    plugin_shutdown.shutdown_plugins().await?;
+    // Plugin children are reaped first so that step always fits the service
+    // manager's exit window. Then close every per-session browser and give
+    // leased browser computers back to the pool (bounded; see
+    // `shutdown_browsers`), so nothing outlives the daemon.
+    let plugins = plugin_shutdown.shutdown_plugins().await;
+    plugin_shutdown.shutdown_browsers().await;
+    plugins?;
     Ok(())
 }
 
@@ -1893,6 +1915,7 @@ fn banner_routes() -> &'static [&'static str] {
         "POST /v1/agent/sessions/{id}/messages",
         "POST /v1/agent/sessions/{id}/steer",
         "POST /v1/voice/realtime/client-secret",
+        "POST /v1/voice/realtime/session",
         "POST /v1/voice/stt",
         "POST /v1/voice/tts",
         "GET /v1/events",
@@ -1991,6 +2014,9 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/fs/file",
         "GET /v1/browser/screencast",
         "POST /v1/browser/input",
+        "GET /v1/browser/boxes",
+        "POST /v1/browser/boxes/{session_id}/takeover",
+        "DELETE /v1/browser/boxes/{session_id}/takeover",
         "GET /v1/model",
         "POST /v1/model",
         "POST /v1/models/load",
@@ -2067,6 +2093,7 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "POST /v1/agent/sessions/{id}/messages",
             "POST /v1/agent/sessions/{id}/steer",
             "POST /v1/voice/realtime/client-secret",
+            "POST /v1/voice/realtime/session",
             "POST /v1/voice/stt",
             "POST /v1/voice/tts",
             "GET /v1/events",
@@ -2165,6 +2192,9 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/fs/file",
             "GET /v1/browser/screencast",
             "POST /v1/browser/input",
+            "GET /v1/browser/boxes",
+            "POST /v1/browser/boxes/{session_id}/takeover",
+            "DELETE /v1/browser/boxes/{session_id}/takeover",
             "GET /v1/model",
             "POST /v1/model",
             "POST /v1/models/load",
@@ -9638,6 +9668,424 @@ async fn voice_realtime_client_secret(
     }
 }
 
+/// Resolve the operator-ordered provider list for `POST /v1/voice/realtime/session`.
+fn realtime_provider_order() -> Vec<&'static str> {
+    let default = ["codex-plan", "openai-api"];
+    let Some(raw) = std::env::var(voice_realtime_codex::ENV_REALTIME_PROVIDERS)
+        .ok()
+        .map(|raw| raw.trim().to_owned())
+        .filter(|r| !r.is_empty())
+    else {
+        return default.to_vec();
+    };
+    let parsed: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+    let mut filtered: Vec<&'static str> = Vec::new();
+    for entry in parsed.iter().map(|s| s.trim()) {
+        let canonical = match entry {
+            "codex-plan" => "codex-plan",
+            "openai-api" => "openai-api",
+            _ => continue,
+        };
+        if !filtered.contains(&canonical) {
+            filtered.push(canonical);
+        }
+    }
+    if filtered.is_empty() {
+        default.to_vec()
+    } else {
+        filtered
+    }
+}
+
+/// Resolve the selected Codex account (`main` or `openai-codex#<label>`) via
+/// `provider_accounts` and return its child `CODEX_HOME` (or `None` for primary
+/// Ocean auth). Explicit backup labels without a CLI home are refused so they
+/// never silently spend the primary account.
+fn resolve_realtime_codex_home(
+    env: &ocean_providers::ProviderEnv,
+) -> Result<Option<std::path::PathBuf>, &'static str> {
+    let raw = env
+        .get(voice_realtime_codex::ENV_REALTIME_CODEX_ACCOUNT)
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let (target_label, explicit_backup) = match raw {
+        None | Some("main" | "openai-codex" | "openai-codex#main") => {
+            (ocean_providers::PRIMARY_ACCOUNT, false)
+        }
+        Some(label) => match label
+            .strip_prefix("openai-codex#")
+            .filter(|s| !s.is_empty())
+        {
+            Some(suffix) => (suffix, true),
+            None => {
+                return Err(
+                    "OCEAN_VOICE_REALTIME_CODEX_ACCOUNT named no usable openai-codex login",
+                );
+            }
+        },
+    };
+    let Some(account) =
+        ocean_providers::provider_accounts(env, &ocean_providers::ProviderId::OpenAiCodex)
+            .into_iter()
+            .find(|account| account.label == target_label)
+    else {
+        return Err(if explicit_backup {
+            "OCEAN_VOICE_REALTIME_CODEX_ACCOUNT named no usable openai-codex login"
+        } else {
+            "no openai-codex credential"
+        });
+    };
+    match &account.credential.source {
+        ocean_providers::CredentialSource::CodexCliAuthFile { path } => std::path::Path::new(path)
+            .parent()
+            .map(|dir| Some(dir.to_path_buf()))
+            .ok_or("openai-codex credential has no owning CLI home"),
+        _ if explicit_backup => Err("labeled openai-codex account has no Codex CLI home to bind"),
+        _ => Ok(None),
+    }
+}
+
+/// Strip URL query/fragments, userinfo, Bearer/Basic values, sensitive k=v
+/// params, and 32+ key-character runs from upstream error strings before logging.
+fn sanitize_realtime_error(raw: &str) -> String {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut redact_next = false;
+    for part in raw.split_whitespace() {
+        if redact_next {
+            tokens.push("[redacted]".into());
+            redact_next = false;
+        } else if matches!(part.to_ascii_lowercase().as_str(), "bearer" | "basic") {
+            tokens.push(part.to_string());
+            redact_next = true;
+        } else if let Some(scheme_end) = part.find("://") {
+            let rest = &part[scheme_end + 3..];
+            let host = rest.split_once('@').map(|(_, h)| h).unwrap_or(rest);
+            let clean = host.split(['?', '#']).next().unwrap_or(host);
+            tokens.push(format!("{}{clean}", &part[..scheme_end + 3]));
+        } else if let Some((key, _)) = part.split_once('=') {
+            let k = key
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+                .to_ascii_lowercase();
+            let sensitive = matches!(
+                k.as_str(),
+                "token" | "secret" | "password" | "signature" | "sig" | "cookie" | "set-cookie"
+            ) || k.ends_with("_key")
+                || k.ends_with("apikey");
+            tokens.push(if sensitive {
+                format!("{key}=[redacted]")
+            } else {
+                part.to_string()
+            });
+        } else if part.len() >= 32
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        {
+            tokens.push("[redacted]".into());
+        } else {
+            tokens.push(part.to_string());
+        }
+    }
+    let mut out = tokens.join(" ");
+    if out.len() > 256 {
+        let mut end = 256;
+        while !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+    }
+    out
+}
+
+/// `POST /v1/voice/realtime/session` — start a realtime voice session by
+/// provider order (`codex-plan` answers the browser's SDP offer via app-server
+/// and relays transcripts; `AuthOrLimit`/unavailable falls back to `openai-api`).
+async fn voice_realtime_session(
+    State(state): State<AppState>,
+    Json(req): Json<voice_realtime::RealtimeSessionRequest>,
+) -> (StatusCode, Json<Value>) {
+    let session_detail = req
+        .session_id
+        .as_deref()
+        .and_then(|raw| raw.parse::<SessionId>().ok())
+        .and_then(|id| state.runtime.session_detail(id).ok());
+
+    let planner = match req.purpose {
+        voice_realtime::RealtimePurpose::Conversation => {
+            if req.planner_context.is_some() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "planner_context is invalid for conversation purpose"})),
+                );
+            }
+            None
+        }
+        voice_realtime::RealtimePurpose::Planner => {
+            if req.session_id.is_some() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "session_id is invalid for planner purpose"})),
+                );
+            }
+            let Some(context) = req.planner_context.as_ref() else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "planner_context is required for planner purpose"})),
+                );
+            };
+            match validate_voice_planner_context(&state.runtime, context).await {
+                Ok(validated) => Some(validated),
+                Err(error) => return (StatusCode::BAD_REQUEST, Json(json!({"error": error}))),
+            }
+        }
+    };
+    if req.offer_sdp.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "offer_sdp must not be empty"})),
+        );
+    }
+    let conversation_workspace = if req.purpose == voice_realtime::RealtimePurpose::Conversation {
+        match session_detail.as_ref() {
+            Some(detail) => validated_conversation_workspace(&state.runtime, detail).await,
+            None => None,
+        }
+    } else {
+        None
+    };
+    let transcript: Vec<(String, String)> = session_detail
+        .as_ref()
+        .map(|detail| {
+            detail
+                .transcript
+                .iter()
+                .map(|entry| (entry.role.clone(), entry.text.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let model = req
+        .model
+        .as_deref()
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or(voice_realtime::DEFAULT_REALTIME_MODEL)
+        .to_string();
+    let instructions = if let Some(context) = planner {
+        voice_realtime::build_planner_instructions(&context.project_name, &context.workspace_root)
+    } else {
+        voice_realtime::build_instructions(&transcript, conversation_workspace.is_some())
+    };
+    let codex_instructions = voice_realtime::build_codex_instructions(&transcript);
+
+    let mut last_error: Option<String> = None;
+    let workspace_root_note = conversation_workspace
+        .as_ref()
+        .map(|context| context.workspace_root.clone());
+    let planner_request = req.purpose == voice_realtime::RealtimePurpose::Planner;
+    for provider in realtime_provider_order() {
+        match provider {
+            "codex-plan" if planner_request => {
+                last_error = Some("codex-plan cannot serve planner purpose yet".into());
+            }
+            "codex-plan" => {
+                let codex_env = ocean_providers::ProviderEnv::from_process();
+                let codex_home = match resolve_realtime_codex_home(&codex_env) {
+                    Ok(home) => home,
+                    Err(reason) => {
+                        last_error = Some(reason.into());
+                        continue;
+                    }
+                };
+                match start_codex_realtime_session(
+                    &state,
+                    &req,
+                    &codex_instructions,
+                    &model,
+                    codex_home,
+                )
+                .await
+                {
+                    Ok(answer_sdp) => {
+                        return (
+                            StatusCode::OK,
+                            Json(json!({"provider": "codex-plan", "answer_sdp": answer_sdp})),
+                        );
+                    }
+                    Err(voice_realtime_codex::Error::AuthOrLimit(msg)) => {
+                        let safe = sanitize_realtime_error(&msg);
+                        tracing::warn!(error = %safe, "codex-plan realtime unavailable; falling back to openai-api");
+                        last_error = Some(safe);
+                    }
+                    Err(voice_realtime_codex::Error::Unavailable(msg)) => {
+                        let safe = sanitize_realtime_error(&msg);
+                        tracing::warn!(error = %safe, "codex-plan executable unusable; falling back to openai-api");
+                        last_error = Some(safe);
+                    }
+                    Err(voice_realtime_codex::Error::Other(msg)) => {
+                        let safe = sanitize_realtime_error(&msg);
+                        tracing::warn!(error = %safe, "codex-plan realtime session failed");
+                        return (
+                            StatusCode::BAD_GATEWAY,
+                            Json(json!({"provider": "codex-plan", "error": safe})),
+                        );
+                    }
+                }
+            }
+            "openai-api" => {
+                let Some(credential) = ocean_providers::resolve_openai_realtime_api_key() else {
+                    last_error = Some("no OpenAI Realtime voice credential configured".into());
+                    continue;
+                };
+                let body = if planner_request {
+                    voice_realtime::planner_upstream_body(&model, &instructions)
+                } else {
+                    voice_realtime::upstream_body(
+                        &model,
+                        &instructions,
+                        workspace_root_note.is_some(),
+                    )
+                };
+                match voice_realtime::mint_client_secret(&credential, &model, &body).await {
+                    Ok(mut normalized) => {
+                        normalized["provider"] = json!("openai-api");
+                        if let Some(workspace_root) = &workspace_root_note {
+                            normalized["workspace_root"] = json!(workspace_root);
+                        }
+                        return (StatusCode::OK, Json(normalized));
+                    }
+                    Err(error) => last_error = Some(sanitize_realtime_error(&error)),
+                }
+            }
+            _ => {}
+        }
+    }
+    tracing::warn!(
+        error = %last_error.unwrap_or_else(|| "no realtime provider configured".into()),
+        "no realtime voice provider could serve the session"
+    );
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(json!({"error": "no realtime voice provider could serve the session"})),
+    )
+}
+
+async fn start_codex_realtime_session(
+    state: &AppState,
+    req: &voice_realtime::RealtimeSessionRequest,
+    instructions: &str,
+    model: &str,
+    codex_home: Option<std::path::PathBuf>,
+) -> Result<String, voice_realtime_codex::Error> {
+    let bin = voice_realtime_codex::resolve_bin();
+    let extra_env = codex_home
+        .map(|home| {
+            vec![(
+                "CODEX_HOME".to_string(),
+                home.to_string_lossy().into_owned(),
+            )]
+        })
+        .unwrap_or_default();
+    let mut client = voice_realtime_codex::Client::spawn_with_bin_and_env(&bin, &extra_env).await?;
+    let thread_id = match client.start_thread().await {
+        Ok(thread_id) => thread_id,
+        Err(error) => {
+            let _ = client.shutdown().await;
+            return Err(error);
+        }
+    };
+    let answer = client
+        .start(voice_realtime_codex::RealtimeStartParams {
+            thread_id: thread_id.clone(),
+            output_modality: "audio".into(),
+            transport: voice_realtime_codex::RealtimeTransport::webrtc(req.offer_sdp.clone()),
+            voice: "marin".into(),
+            model: model.to_string(),
+            prompt: instructions.to_string(),
+        })
+        .await;
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(error) => {
+            let _ = client.shutdown().await;
+            return Err(error);
+        }
+    };
+    let relay_state = state.clone();
+    let relay_session = req
+        .session_id
+        .as_deref()
+        .and_then(|raw| raw.parse::<SessionId>().ok());
+    let relay_shutdown = state.shutdown.clone();
+    tokio::spawn(relay_codex_realtime(
+        relay_state,
+        relay_session,
+        client,
+        relay_shutdown,
+    ));
+    Ok(answer.sdp)
+}
+
+const REALTIME_RELAY_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1800);
+const REALTIME_RELAY_LEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+async fn relay_codex_realtime(
+    state: AppState,
+    session_id: Option<SessionId>,
+    mut client: voice_realtime_codex::Client,
+    shutdown: CancellationToken,
+) {
+    let mut text = String::new();
+    loop {
+        let notification = tokio::select! {
+            _ = shutdown.cancelled() => break,
+            _ = tokio::time::sleep(REALTIME_RELAY_IDLE_TIMEOUT) => break,
+            notification = client.next_notification() => notification,
+        };
+        let Ok(notification) = notification else {
+            break;
+        };
+        match notification {
+            Some(voice_realtime_codex::RealtimeNotification::TranscriptDelta(delta)) => {
+                if delta.role.as_deref().unwrap_or("assistant") == "assistant" {
+                    text.push_str(&delta.delta);
+                }
+            }
+            Some(voice_realtime_codex::RealtimeNotification::TranscriptDone(done)) => {
+                let final_text = if done.role.as_deref().unwrap_or("assistant") == "assistant" {
+                    if done.text.trim().is_empty() {
+                        std::mem::take(&mut text)
+                    } else {
+                        text.clear();
+                        done.text.clone()
+                    }
+                } else {
+                    text.clear();
+                    continue;
+                };
+                if !final_text.trim().is_empty() {
+                    if let Some(session_id) = session_id {
+                        let lease = tokio::select! {
+                            _ = shutdown.cancelled() => break,
+                            _ = tokio::time::sleep(REALTIME_RELAY_LEASE_WAIT) => continue,
+                            lease = state.runtime.session_operation(session_id) => lease,
+                        };
+                        let note = format_session_append(Some("handoff"), &final_text);
+                        if state
+                            .runtime
+                            .append_session_message_with_lease(&lease, note)
+                            .unwrap_or(false)
+                        {
+                            emit_session_changed(&state.agent_events, sdk_sid(session_id));
+                        }
+                    }
+                }
+            }
+            Some(voice_realtime_codex::RealtimeNotification::Closed(_)) | None => break,
+            _ => {}
+        }
+    }
+    let _ = client.shutdown().await;
+}
+
 /// Raise Axum's 2 MiB default body limit on the STT route so 5-minute WAV
 /// dictation uploads are accepted, while still bounding the upload.
 fn with_stt_body_limit<S>(route: axum::routing::MethodRouter<S>) -> axum::routing::MethodRouter<S>
@@ -9649,16 +10097,80 @@ where
     ))
 }
 
-/// Transcribe raw audio bytes via xAI STT with OpenAI fallback (voice phase 4).
-/// The daemon holds the provider keys; the surface proxy forwards `/api/stt` here so the browser
-/// never touches the provider credential.
+/// Transcribe raw audio bytes via xAI STT with OpenAI transcription fallback
+/// (voice phase 4). The daemon holds the provider keys; the surface proxy
+/// forwards `/api/stt` here so the browser never touches the provider
+/// credential. Fallback order: xAI, then OpenAI (`resolve_openai_realtime_api_key`)
+/// when xAI is unconfigured or returns a transport/timeout/5xx error, then 503
+/// naming both.
 async fn voice_stt(
     State(_state): State<AppState>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> (StatusCode, Json<Value>) {
-    let xai_key = ocean_providers::resolve_xai_api_key();
-    let openai_key = ocean_providers::resolve_openai_realtime_api_key();
+    let attempt_timeout =
+        voice_speech::stt_timeout_for_clip_len(body.len()).min(voice_speech::STT_ATTEMPT_TIMEOUT);
+    voice_stt_inner(
+        &headers,
+        &body,
+        (voice_speech::STT_TOTAL_TIMEOUT, attempt_timeout),
+        startup::resolve_xai_stt_key_bounded,
+        startup::resolve_openai_stt_key_bounded,
+        |key, audio, format, timeout| async move {
+            voice_speech::transcribe(&key, audio, format, voice_speech::XAI_STT_URL, timeout).await
+        },
+        |key, audio, format| async move {
+            voice_speech::transcribe_openai(&key, audio, format).await
+        },
+    )
+    .await
+}
+
+async fn run_stt_attempt<E, F, Fut>(
+    deadline: tokio::time::Instant,
+    attempt_timeout: std::time::Duration,
+    timeout_err: impl FnOnce(&'static str) -> E,
+    run: F,
+) -> Result<String, E>
+where
+    F: FnOnce(std::time::Duration) -> Fut,
+    Fut: std::future::Future<Output = Result<String, E>>,
+{
+    let budget = deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .min(attempt_timeout);
+    if budget.is_zero() {
+        return Err(timeout_err("stt request deadline exhausted"));
+    }
+    tokio::time::timeout(budget, run(budget))
+        .await
+        .unwrap_or_else(|_| Err(timeout_err("stt upstream request timed out")))
+}
+
+async fn voice_stt_inner<'a, FXK, FXKF, FOK, FOKF, FX, FXF, FO, FOF>(
+    headers: &HeaderMap,
+    body: &'a [u8],
+    timeouts: (std::time::Duration, std::time::Duration),
+    resolve_xai_key: FXK,
+    resolve_openai_key: FOK,
+    call_xai: FX,
+    call_openai: FO,
+) -> (StatusCode, Json<Value>)
+where
+    FXK: FnOnce() -> FXKF,
+    FXKF: std::future::Future<Output = Option<String>>,
+    FOK: FnOnce() -> FOKF,
+    FOKF: std::future::Future<Output = Option<String>>,
+    FX: FnOnce(String, &'a [u8], voice_speech::SttAudioFormat, std::time::Duration) -> FXF,
+    FXF: std::future::Future<Output = Result<String, voice_speech::SttUpstreamError>>,
+    FO: FnOnce(String, &'a [u8], voice_speech::SttAudioFormat) -> FOF,
+    FOF: std::future::Future<Output = Result<String, voice_speech::SttError>>,
+{
+    let (total_timeout, attempt_timeout) = timeouts;
+    let deadline = tokio::time::Instant::now() + total_timeout;
+
+    let xai_key = resolve_xai_key().await;
+    let openai_key = resolve_openai_key().await;
     if xai_key.is_none() && openai_key.is_none() {
         let (status, body) = voice_speech::stt_response(voice_speech::SttOutcome::NoCredential);
         return (status, Json(body));
@@ -9676,22 +10188,28 @@ async fn voice_stt(
             .get(header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok()),
     );
-    let audio = &body[..];
     let outcome = voice_speech::transcribe_with_fallback(
         xai_key,
         openai_key,
         |key| async move {
-            voice_speech::transcribe(
-                &key,
-                audio,
-                audio_format,
-                voice_speech::XAI_STT_URL,
-                voice_speech::stt_timeout_for_clip_len(audio.len()),
+            run_stt_attempt(
+                deadline,
+                attempt_timeout,
+                |_| voice_speech::SttUpstreamError::Timeout,
+                |budget| call_xai(key, body, audio_format, budget),
             )
             .await
             .map_err(voice_speech::SttError::from_xai)
         },
-        |key| async move { voice_speech::transcribe_openai(&key, audio, audio_format).await },
+        |key| async move {
+            run_stt_attempt(
+                deadline,
+                attempt_timeout,
+                |msg| voice_speech::SttError::Transport(msg.into()),
+                |_| call_openai(key, body, audio_format),
+            )
+            .await
+        },
     )
     .await;
     let (status, body) = voice_speech::stt_response(outcome);
@@ -17046,7 +17564,7 @@ mod tests {
 
     /// Build a minimal AppState carrying real `requests`/`permissions`/`events`
     /// registries for direct handler-level tests. No runtime turn is run.
-    fn permission_test_state() -> AppState {
+    pub(super) fn permission_test_state() -> AppState {
         let tmp = tempfile::tempdir().expect("tempdir");
         std::env::set_var("OCEAN_MODEL", "fake-ok");
         // Inject this helper's on-disk root directly. Mutating the process-wide
@@ -31261,11 +31779,15 @@ esac
         let _g = process_env_guard_async().await;
         let _restore = crate::tests::TestEnvRestore::capture(&[
             "XAI_API_KEY",
+            "OCEAN_OPENAI_REALTIME_API_KEY",
+            "OPENAI_REALTIME_API_KEY",
             "DEEPGRAM_API_KEY",
             "OCEAN_AUTH_FILE",
             "OCEAN_MODEL",
         ]);
         std::env::remove_var("XAI_API_KEY");
+        std::env::remove_var("OCEAN_OPENAI_REALTIME_API_KEY");
+        std::env::remove_var("OPENAI_REALTIME_API_KEY");
         std::env::remove_var("DEEPGRAM_API_KEY");
         let auth = tempfile::tempdir().expect("auth dir");
         let auth_file = auth.path().join("auth.json");
@@ -31307,11 +31829,15 @@ esac
         let _g = process_env_guard_async().await;
         let _restore = crate::tests::TestEnvRestore::capture(&[
             "XAI_API_KEY",
+            "OCEAN_OPENAI_REALTIME_API_KEY",
+            "OPENAI_REALTIME_API_KEY",
             "DEEPGRAM_API_KEY",
             "OCEAN_AUTH_FILE",
             "OCEAN_MODEL",
         ]);
         std::env::remove_var("XAI_API_KEY");
+        std::env::remove_var("OCEAN_OPENAI_REALTIME_API_KEY");
+        std::env::remove_var("OPENAI_REALTIME_API_KEY");
         std::env::remove_var("DEEPGRAM_API_KEY");
         std::env::set_var("OCEAN_AUTH_FILE", "/nonexistent/ocean-auth.json");
 
@@ -32420,10 +32946,12 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 158 includes local background Ollama preloading (#1026).
+        // 162 = 158 (through local background Ollama preloading, #1026) plus
+        // the three browser-box watch and take-over routes and
+        // POST /v1/voice/realtime/session (#1760).
         assert_eq!(
             banner.len(),
-            158,
+            162,
             "route baseline changed; review the manifest"
         );
 
@@ -33233,6 +33761,60 @@ esac
              rule (per-reader room state, a roster-asserted identity, the daemon-held room \
              bearer, the invite code, the publish token or loopback trust)"
         );
+    }
+
+    /// The browser-box routes are mounted on the production router: the
+    /// listing reads like the session listing, both takeover methods refuse a
+    /// request without the operator header, and an operator asking about a
+    /// session with no leased browser gets the documented 404.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn router_contract_browser_boxes_listing_is_open_and_takeover_is_operator_gated() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = route_contract_state(&tmp).await;
+        let app =
+            app_router(BrowserOrigins::default(), AllowedHosts::default(), true).with_state(state);
+        let call = |method: &'static str, uri: &'static str, operator: Option<&'static str>| {
+            let app = app.clone();
+            async move {
+                let mut request = Request::builder().method(method).uri(uri);
+                if let Some(key) = operator {
+                    request = request.header("x-ocean-operator", key);
+                }
+                let response = app
+                    .oneshot(request.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body: serde_json::Value = serde_json::from_slice(
+                    &axum::body::to_bytes(response.into_body(), usize::MAX)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap_or(serde_json::Value::Null);
+                (status, body)
+            }
+        };
+
+        let (status, body) = call("GET", "/v1/browser/boxes", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({ "boxes": [] }));
+
+        for method in ["POST", "DELETE"] {
+            let uri = "/v1/browser/boxes/session-1/takeover";
+            let (status, body) = call(method, uri, None).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{method}");
+            assert_eq!(body["error"], "operator_credential_missing", "{method}");
+
+            let (status, _) = call(method, uri, Some("wrong-key")).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method}");
+
+            let (status, body) = call(method, uri, Some("test-room-operator")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method}");
+            assert_eq!(body["error"], "browser_box_not_found", "{method}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

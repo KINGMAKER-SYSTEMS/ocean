@@ -523,8 +523,10 @@ mod tests {
     }
 
     fn all_terminal_state() -> ObservatoryState {
-        let mut state = ObservatoryState::default();
-        state.integrity = IntegrityState::Live;
+        let mut state = ObservatoryState {
+            integrity: IntegrityState::Live,
+            ..ObservatoryState::default()
+        };
         for (id, phase) in [
             ("finished", ExecutionPhase::Finished),
             ("error", ExecutionPhase::Error),
@@ -537,8 +539,10 @@ mod tests {
     }
 
     fn mixed_state() -> ObservatoryState {
-        let mut state = ObservatoryState::default();
-        state.integrity = IntegrityState::Live;
+        let mut state = ObservatoryState {
+            integrity: IntegrityState::Live,
+            ..ObservatoryState::default()
+        };
         state.nodes.insert(
             "running".to_string(),
             execution("running", ExecutionPhase::Running),
@@ -595,5 +599,31 @@ mod tests {
         assert!(!state.needs_animation());
         state.integrity = IntegrityState::Historical;
         assert!(!state.needs_animation());
+    }
+
+    #[test]
+    fn execution_label_prefers_first_label_and_falls_back_to_short_id() {
+        let mut labeled = execution("exec-0123456789-abcd", ExecutionPhase::Running);
+        labeled.labels = vec!["first".to_string(), "second".to_string()];
+        assert_eq!(labeled.label(), "first");
+
+        let unlabeled = execution("exec-0123456789-abcd", ExecutionPhase::Running);
+        assert_eq!(unlabeled.label(), "exec-01234");
+
+        labeled.labels = vec!["   ".to_string()];
+        assert_eq!(labeled.label(), "exec-01234");
+
+        labeled.labels = vec![String::new(), "second".to_string()];
+        assert_eq!(labeled.label(), "exec-01234");
+    }
+
+    #[test]
+    fn execution_is_active_true_only_for_non_terminal_phases() {
+        assert!(execution("admitted", ExecutionPhase::Admitted).is_active());
+        assert!(execution("running", ExecutionPhase::Running).is_active());
+        assert!(!execution("finished", ExecutionPhase::Finished).is_active());
+        assert!(!execution("error", ExecutionPhase::Error).is_active());
+        assert!(!execution("canceled", ExecutionPhase::Canceled).is_active());
+        assert!(!execution("timed-out", ExecutionPhase::TimedOut).is_active());
     }
 }

@@ -681,11 +681,14 @@ mod tests {
 
     /// A finite loopback HTTP peer. It reads the complete small request before
     /// replying, and closes each connection so response truncation is observable.
-    async fn http_fixture(responses: Vec<String>) -> (McpClient, tokio::task::JoinHandle<()>) {
+    async fn http_fixture(
+        responses: Vec<String>,
+    ) -> (McpClient, tokio::task::JoinHandle<Vec<Value>>) {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
+            let mut requests = Vec::with_capacity(responses.len());
             for response in responses {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut socket = BufReader::new(socket);
@@ -704,10 +707,9 @@ mod tests {
                     content_length <= 4096,
                     "fixture accepts only small requests"
                 );
-                socket
-                    .read_exact(&mut vec![0; content_length])
-                    .await
-                    .unwrap();
+                let mut body = vec![0; content_length];
+                socket.read_exact(&mut body).await.unwrap();
+                requests.push(serde_json::from_slice(&body).expect("fixture request must be JSON"));
                 socket
                     .get_mut()
                     .write_all(response.as_bytes())
@@ -715,6 +717,7 @@ mod tests {
                     .unwrap();
                 socket.get_mut().shutdown().await.unwrap();
             }
+            requests
         });
         let transport = crate::transport::HttpTransport::connect(&format!("http://{addr}/mcp"))
             .await
@@ -730,6 +733,74 @@ mod tests {
             "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
+    }
+
+    #[tokio::test]
+    async fn call_raw_tool_preserves_result_and_sends_tool_params() {
+        let cases = [
+            ("no_content", json!({"query": "ocean"}), json!({"meta": 1})),
+            (
+                "empty_content",
+                json!({"limit": 2}),
+                json!({"content": [], "isError": true, "meta": 2}),
+            ),
+        ];
+        let responses = cases
+            .iter()
+            .enumerate()
+            .map(|(index, (_, _, result))| {
+                let body = json!({"jsonrpc": "2.0", "id": index + 1, "result": result});
+                http_response("200 OK", &body.to_string())
+            })
+            .collect();
+        let (client, server) = http_fixture(responses).await;
+
+        for (name, arguments, expected) in &cases {
+            let result = client
+                .call_raw_tool(
+                    name,
+                    arguments.clone(),
+                    Instant::now() + Duration::from_secs(3),
+                )
+                .await
+                .ok()
+                .expect("raw tool call should return the fixture result");
+            assert_eq!(&result, expected);
+        }
+
+        let requests = server.await.expect("HTTP fixture should finish");
+        assert_eq!(requests.len(), cases.len());
+        for (request, (name, arguments, _)) in requests.iter().zip(cases) {
+            assert_eq!(request["method"], "tools/call");
+            assert_eq!(
+                request["params"],
+                json!({"name": name, "arguments": arguments})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn call_raw_tool_rejects_a_past_deadline_promptly() {
+        let (client, server) = http_fixture(vec![http_response(
+            "200 OK",
+            r#"{"jsonrpc":"2.0","id":1,"result":{"content":[]}}"#,
+        )])
+        .await;
+        let past = Instant::now() - Duration::from_secs(1);
+        let outcome = timeout(
+            Duration::from_secs(3),
+            client.call_raw_tool("expired", json!({}), past),
+        )
+        .await;
+        server.abort();
+        let _ = server.await;
+
+        let error = outcome
+            .expect("a past deadline must fail before the 60s client timeout")
+            .expect_err("a past deadline must not return a result");
+        assert!(error
+            .downcast_ref::<McpUnavailable>()
+            .is_some_and(|error| { error.0 == "MCP request `tools/call` timed out" }));
     }
 
     #[tokio::test]
