@@ -1683,7 +1683,7 @@ pub fn resolve_provider_config(env: &ProviderEnv) -> Result<ProviderConfig, Prov
 // environment, what ready providers could serve this request, in what order?".
 
 /// Env var holding the ordered fallback list (OCEAN-275), comma-separated model
-/// aliases — e.g. `claude-sonnet-5-5,gpt-6-astra,deepseek-v4-pro`. Each alias is
+/// aliases — e.g. `claude-sonnet-5-6,gpt-6-astra,deepseek-v4-pro`. Each alias is
 /// resolved through the same [`resolve_provider_config`] path as a primary
 /// selection, so anything valid for `OCEAN_MODEL` is valid here. Unset ⇒
 /// [`DEFAULT_FALLBACK_ORDER`]. Unparseable/unknown entries are skipped (with a
@@ -1706,7 +1706,7 @@ pub const ENV_PROVIDER_FALLBACK: &str = "OCEAN_PROVIDER_FALLBACK";
 /// (`gpt-5.4` is refused for ChatGPT-account Codex, which is how an Anthropic
 /// rate limit surfaced as "The 'gpt-5.4' model is not supported").
 pub const DEFAULT_FALLBACK_ORDER: &[&str] = &[
-    "claude-sonnet-5-5", // claude-code oauth
+    "claude-sonnet-5-6", // claude-code oauth
     "gpt-6-astra",       // openai-codex
     "deepseek-flash",    // deepseek: the cheap model; pro is opt-in only
     "gemini-4-hydrogen", // google
