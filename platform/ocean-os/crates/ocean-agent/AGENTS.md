@@ -20,7 +20,7 @@ transcripts by session id.
 ## Local Contracts
 
 - `src/config.rs` owns daemon TOML configuration, including the optional typed
-  `[voice.stt]` surface; validate configuration before runtime consumption.
+  `[voice.stt]` and `[voice.tts]` surfaces; validate configuration before runtime consumption.
   Verify focused changes with `cargo test -p ocean-agent config::tests`.
 - `DeleteGuardSection::load` reads `[delete_guard]` from `ocean.toml` on its
   own, because a mistake elsewhere in that file must not drop protection. It

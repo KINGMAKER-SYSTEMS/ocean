@@ -45,7 +45,9 @@ pub struct DaemonConfig {
     ///
     /// A turn carrying `role = "fast"` (and no explicit `model_id`) is driven
     /// with the mapped alias. The special `advisor` role, when present, also
-    /// activates the post-turn advisor observer. Absent/empty `[roles]` →
+    /// activates the post-turn advisor observer. The special `voice` role is the
+    /// default for spoken turns and call answers that pick no model themselves.
+    /// Absent/empty `[roles]` →
     /// behavior is 100% unchanged and the advisor is off (zero cost).
     #[serde(default)]
     pub roles: HashMap<String, String>,
@@ -175,6 +177,59 @@ impl DeleteGuardSection {
 pub struct VoiceSection {
     #[serde(default)]
     pub stt: Option<VoiceSttConfig>,
+    /// Who speaks `POST /v1/voice/tts` replies. Absent → xAI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tts: Option<VoiceTtsConfig>,
+}
+
+/// The `[voice.tts]` table: the ordered providers that read replies aloud.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VoiceTtsConfig {
+    /// `local` and/or `xai`, tried in order. Omitted → `local` then `xai` when
+    /// `local_url` is set, else `xai`. Use `["local"]` to keep reply text on
+    /// your own machines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub providers: Option<Vec<String>>,
+    /// Base URL of a server that answers the OpenAI-style
+    /// `POST /v1/audio/speech` (Kokoro-FastAPI, speaches, Piper wrappers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_voice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_model: Option<String>,
+}
+
+impl VoiceTtsConfig {
+    pub fn effective_providers(&self) -> Vec<&str> {
+        match (&self.providers, &self.local_url) {
+            (Some(providers), _) => providers.iter().map(String::as_str).collect(),
+            (None, Some(_)) => vec!["local", "xai"],
+            (None, None) => vec!["xai"],
+        }
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let providers = self.effective_providers();
+        anyhow::ensure!(
+            !providers.is_empty(),
+            "[voice.tts] providers must not be empty"
+        );
+        for p in &providers {
+            anyhow::ensure!(
+                ["local", "xai"].contains(p),
+                "unknown [voice.tts] provider `{p}`"
+            );
+        }
+        if providers.contains(&"local") {
+            anyhow::ensure!(
+                self.local_url.as_deref().is_some_and(is_http_base_url),
+                "[voice.tts] local_url must be an absolute HTTP(S) URL with a host"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -744,6 +799,9 @@ impl DaemonConfig {
             if let Some(stt) = &voice.stt {
                 stt.validate()?;
             }
+            if let Some(tts) = &voice.tts {
+                tts.validate()?;
+            }
         }
         self.hooks.validate()?;
         Ok(())
@@ -757,6 +815,35 @@ pub(crate) fn valid_search_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_tts_config_picks_its_chain_and_refuses_bad_values() {
+        let parse = |body: &str| {
+            let cfg: DaemonConfig = toml::from_str(&format!("[voice.tts]\n{body}")).unwrap();
+            cfg.voice.unwrap().tts.unwrap()
+        };
+        for (body, chain) in [
+            ("", vec!["xai"]),
+            ("local_url='http://127.0.0.1:8880'", vec!["local", "xai"]),
+            (
+                "providers=['local']\nlocal_url='http://127.0.0.1:8880'\nlocal_voice='v'\nlocal_model='m'",
+                vec!["local"],
+            ),
+        ] {
+            let tts = parse(body);
+            assert_eq!(tts.effective_providers(), chain, "{body}");
+            tts.validate().unwrap();
+        }
+        for body in [
+            "providers=[]",
+            "providers=['openai']",
+            "providers=['local']",
+            "local_url='127.0.0.1:8880'",
+        ] {
+            assert!(parse(body).validate().is_err(), "{body}");
+        }
+        assert!(toml::from_str::<DaemonConfig>("[voice.tts]\nlocal_kind='x'").is_err());
+    }
 
     #[test]
     fn voice_stt_config_distinguishes_omitted_and_empty_providers() {
@@ -1011,6 +1098,45 @@ mod tests {
         // The advisor switch is derived from the same table.
         assert_eq!(cfg.advisor_model(), Some("anthropic/claude-sonnet-4"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_hands_role_can_name_either_local_engine_with_the_other_as_backup() {
+        let ollama = ("ollama/qwen4:35b", "http://127.0.0.1:11434/v1");
+        let llama_cpp = ("llama-cpp/deepseek-flash", "http://127.0.0.1:8110/v1");
+        for (first, backup) in [(ollama, llama_cpp), (llama_cpp, ollama)] {
+            let cfg: DaemonConfig =
+                toml::from_str(&format!("[roles]\nhands = \"{}\"\n", first.0)).unwrap();
+            let env = ocean_providers::ProviderEnv {
+                vars: [
+                    ("OCEAN_MODEL", cfg.role_model("hands").unwrap()),
+                    ("OCEAN_OLLAMA_BASE_URL", ollama.1),
+                    ("OCEAN_LLAMA_CPP_BASE_URL", llama_cpp.1),
+                    // The hosted entry is there to be refused.
+                    (
+                        ocean_providers::ENV_LOCAL_FALLBACK,
+                        &format!("anthropic/claude-sonnet-4, {}", backup.0),
+                    ),
+                    ("ANTHROPIC_API_KEY", "test-key"),
+                ]
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .into(),
+                ..Default::default()
+            };
+            let route = |s: &ocean_providers::ModelSelection| {
+                (
+                    format!("{}/{}", s.provider.as_str(), s.model),
+                    s.base_url.clone(),
+                )
+            };
+            let picked = ocean_providers::resolve_provider_config(&env).unwrap();
+            assert_eq!(route(&picked.selection), (first.0.into(), first.1.into()));
+            let next: Vec<_> = ocean_providers::fallback_candidates_for(&env, &picked.selection)
+                .iter()
+                .map(|c| route(&c.selection))
+                .collect();
+            assert_eq!(next, vec![(backup.0.into(), backup.1.into())]);
+        }
     }
 
     #[test]

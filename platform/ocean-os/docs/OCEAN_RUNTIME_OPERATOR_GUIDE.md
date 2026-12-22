@@ -677,6 +677,24 @@ See [Ops: Local Whisper transcription server](../ops/README.md#local-whisper-tra
 for prerequisites, model selection, idempotent re-runs, logs, offline verification,
 and uninstall/purge commands.
 
+### Local reply voice
+
+Ocean can read replies aloud with a speech server you run, instead of xAI. Any
+server that answers the OpenAI-style `POST /v1/audio/speech` works, such as
+Kokoro-FastAPI, speaches or a Piper wrapper. Add this to `ocean.toml` and restart
+the daemon:
+
+```toml
+[voice.tts]
+local_url = "http://127.0.0.1:8880"
+local_voice = "af_heart"   # optional; default "alloy"
+local_model = "kokoro"     # optional; default "tts-1"
+```
+
+If that server is down, the reply is sent to xAI instead. To keep reply text on
+your own machines, add `providers = ["local"]`. `GET /health` shows the order under
+`tts`. Phone calls still speak through xAI.
+
 ## HTTP API quick reference
 
 Full daemon route table, read from `crates/ocean-daemon/src/main.rs` (the
