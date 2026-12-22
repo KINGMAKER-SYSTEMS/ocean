@@ -1296,7 +1296,10 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
   redaction and fixed reroute codes, including case-insensitivity and precedence.
 
 - `cargo test -p ocean-daemon filesystem` checks sandbox error messages and
-  endpoint statuses, the file error envelope, and capped reads.
+  endpoint statuses, the file error envelope, capped reads, and the private
+  credential names that `/v1/fs/file` refuses (403, present or missing) and
+  `/v1/fs/dirs?files=1` omits, judged by requested name and canonical target
+  (`is_private_path`).
 
 - Room skill-layer fixtures in `room_agent_authority.rs` capture and resolve
   packages from their own temporary agents root, never installed agents or

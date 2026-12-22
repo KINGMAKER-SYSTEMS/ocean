@@ -5,15 +5,42 @@ use serde_json::json;
 /// Expand a leading `~` to `$HOME`. Returns the literal path unchanged when
 /// `HOME` is unset or the path doesn't start with `~`.
 pub(super) fn expand_tilde(path: &str) -> String {
+    expand_tilde_in(path, std::env::var("HOME").ok().as_deref())
+}
+
+/// [`expand_tilde`] with the home directory supplied by the caller.
+fn expand_tilde_in(path: &str, home: Option<&str>) -> String {
     if path.starts_with("~/") || path == "~" {
-        if let Ok(home) = std::env::var("HOME") {
+        if let Some(home) = home {
             if path == "~" {
-                return home;
+                return home.to_string();
             }
             return format!("{}/{}", home, &path[2..]);
         }
     }
     path.to_string()
+}
+
+/// True when the file name of `path` is one that conventionally holds
+/// credentials, so the fs endpoints must neither serve nor list it. Matching is
+/// case-insensitive.
+fn is_private_path(path: &std::path::Path) -> bool {
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    // Upper then lower also folds characters such as `ſ` that a
+    // case-insensitive filesystem treats as ASCII letters.
+    let name = name.to_string_lossy().to_uppercase().to_lowercase();
+    match name.as_str() {
+        ".env.example" | ".env.sample" | ".env.template" => false,
+        ".env" | ".netrc" | ".npmrc" | ".pypirc" | ".git-credentials" | "auth.json" => true,
+        _ => {
+            name.starts_with(".env.")
+                || [".pem", ".key", ".p12", ".pfx"]
+                    .iter()
+                    .any(|suffix| name.ends_with(suffix))
+        }
+    }
 }
 
 /// True when `child` is exactly `parent` or a direct descendant
@@ -88,13 +115,16 @@ impl FsResolveError {
 /// structured error each handler maps to its own status code. This is the ONE
 /// place the sandbox check is performed — `fs_dirs` and `fs/file` both go
 /// through it.
-fn resolve_under_home(raw: &str) -> Result<(String, std::path::PathBuf), FsResolveError> {
-    let home_raw = std::env::var("HOME").map_err(|_| FsResolveError::HomeUnset)?;
-    let home_canon = std::fs::canonicalize(&home_raw)
+fn resolve_under_home(
+    home: Option<&str>,
+    raw: &str,
+) -> Result<(String, std::path::PathBuf), FsResolveError> {
+    let home_raw = home.ok_or(FsResolveError::HomeUnset)?;
+    let home_canon = std::fs::canonicalize(home_raw)
         .map_err(|e| FsResolveError::HomeUnresolved(e.to_string()))?;
     let home_canon_str = home_canon.to_string_lossy().to_string();
 
-    let expanded = expand_tilde(raw);
+    let expanded = expand_tilde_in(raw, home);
     let target =
         std::fs::canonicalize(&expanded).map_err(|e| FsResolveError::NotFound(e.to_string()))?;
 
@@ -130,16 +160,21 @@ pub(super) struct FsDirsQuery {
 /// response also gains `files[]` — the regular files in the directory (dotfiles
 /// INCLUDED), each `{name, path, size}`, sorted by name; `files[]` is omitted
 /// entirely when the flag is unset, so callers that never ask for it see the
-/// same body they always have.
+/// same body they always have. Private credential files (`is_private_path`),
+/// by entry name or symlink target, are left out of `files[]`.
 pub(super) async fn fs_dirs(Query(q): Query<FsDirsQuery>) -> (StatusCode, Json<serde_json::Value>) {
+    fs_dirs_in(std::env::var("HOME").ok().as_deref(), q)
+}
+
+fn fs_dirs_in(home: Option<&str>, q: FsDirsQuery) -> (StatusCode, Json<serde_json::Value>) {
     // Default the path to `$HOME`; `resolve_under_home` reports HomeUnset
     // (→ 500 "HOME not set") when `$HOME` is unset, matching the old behavior.
     let raw = match q.path {
         Some(p) => p,
-        None => std::env::var("HOME").unwrap_or_default(),
+        None => home.unwrap_or_default().to_string(),
     };
 
-    let (home_canon_str, target) = match resolve_under_home(&raw) {
+    let (home_canon_str, target) = match resolve_under_home(home, &raw) {
         Ok(v) => v,
         Err(e) => {
             return (
@@ -186,6 +221,12 @@ pub(super) async fn fs_dirs(Query(q): Query<FsDirsQuery>) -> (StatusCode, Json<s
                         "git_branch": git_branch,
                     }));
                 } else if include_files && path.is_file() {
+                    // An entry whose target cannot be resolved is omitted too.
+                    if is_private_path(&path)
+                        || std::fs::canonicalize(&path).map_or(true, |t| is_private_path(&t))
+                    {
+                        continue;
+                    }
                     // Regular files — dotfiles INCLUDED; the workspace tree
                     // filters client-side. `size` falls back to 0 if stat fails.
                     let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
@@ -254,16 +295,34 @@ const FS_FILE_BINARY_SNIFF: usize = 8 * 1024;
 /// content). The response is a uniform envelope `{path, content, truncated,
 /// binary, size, error}` — `error` is `null` on success and the consumer's
 /// success predicate is `error.is_none()` (the daemon does NOT send an `ok`
-/// field on this route). Errors map to 403 (outside `$HOME`) or 404
-/// (missing/unreadable).
+/// field on this route). Errors map to 403 (outside `$HOME`, or a private
+/// credential file name) or 404 (missing/unreadable).
 pub(super) async fn fs_file(Query(q): Query<FsFileQuery>) -> (StatusCode, Json<serde_json::Value>) {
-    let raw = q.path;
-    let (_home, target) = match resolve_under_home(&raw) {
+    fs_file_in(std::env::var("HOME").ok().as_deref(), &q.path)
+}
+
+fn fs_file_in(home: Option<&str>, raw: &str) -> (StatusCode, Json<serde_json::Value>) {
+    let refused = || {
+        (
+            StatusCode::FORBIDDEN,
+            Json(fs_file_error_body("access denied: file is private")),
+        )
+    };
+    // The requested name is checked before resolving, so a missing private
+    // file answers exactly like a present one.
+    if is_private_path(std::path::Path::new(raw)) {
+        return refused();
+    }
+    let (_home, target) = match resolve_under_home(home, raw) {
         Ok(v) => v,
         Err(e) => {
             return (e.file_status(), Json(fs_file_error_body(&e.message())));
         }
     };
+    // The canonical name catches symlinks and `..`.
+    if is_private_path(&target) {
+        return refused();
+    }
     let target_str = target.to_string_lossy().to_string();
 
     // Stat first for an honest `size` and a clean 404 when the path is gone.
@@ -441,5 +500,111 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         assert_eq!(try_canonicalize(link.to_str().unwrap()), Ok(expected));
+    }
+
+    const PRIVATE_NAMES: &[&str] = &[
+        ".env",
+        ".env.local",
+        ".env.production",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        ".git-credentials",
+        "auth.json",
+        "server.pem",
+        "server.key",
+        "cert.p12",
+        "cert.pfx",
+        ".ENV",
+        ".Env.Local",
+        "AUTH.json",
+        "Server.PEM",
+        ".env.\u{17f}ample.bak",
+    ];
+
+    const PUBLIC_NAMES: &[&str] = &[
+        ".env.example",
+        ".env.sample",
+        ".env.template",
+        ".ENV.Example",
+        "main.rs",
+    ];
+
+    fn file_in(home: &std::path::Path, raw: &str) -> (u16, serde_json::Value) {
+        let (status, Json(body)) = fs_file_in(home.to_str(), raw);
+        (status.as_u16(), body)
+    }
+
+    fn listed_files(home: &std::path::Path) -> Vec<String> {
+        let query = FsDirsQuery {
+            path: None,
+            files: Some("1".into()),
+        };
+        let (status, Json(body)) = fs_dirs_in(home.to_str(), query);
+        assert_eq!(status, StatusCode::OK);
+        body["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn refusal() -> (u16, serde_json::Value) {
+        (403, fs_file_error_body("access denied: file is private"))
+    }
+
+    #[test]
+    fn private_names_are_refused_whether_present_or_missing() {
+        for name in PRIVATE_NAMES {
+            let home = tempfile::tempdir().unwrap();
+            let raw = format!("~/{name}");
+            assert_eq!(file_in(home.path(), &raw), refusal(), "missing {name}");
+
+            std::fs::write(home.path().join(name), "secret-value").unwrap();
+            assert_eq!(file_in(home.path(), &raw), refusal(), "present {name}");
+            assert!(listed_files(home.path()).is_empty(), "listed {name}");
+        }
+    }
+
+    #[test]
+    fn templates_and_source_files_are_served_and_listed() {
+        for name in PUBLIC_NAMES {
+            let home = tempfile::tempdir().unwrap();
+            std::fs::write(home.path().join(name), "hello").unwrap();
+
+            let (status, body) = file_in(home.path(), &format!("~/{name}"));
+            assert_eq!(status, 200, "{name}");
+            assert_eq!(body["content"], "hello", "{name}");
+            assert_eq!(body["error"], serde_json::Value::Null, "{name}");
+            assert_eq!(listed_files(home.path()), [*name]);
+        }
+    }
+
+    #[test]
+    fn dot_dot_cannot_get_around_the_private_check() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join("sub")).unwrap();
+        std::fs::write(home.path().join(".env"), "secret-value").unwrap();
+        std::fs::write(home.path().join("main.rs"), "hello").unwrap();
+
+        assert_eq!(file_in(home.path(), "~/sub/../.env"), refusal());
+        assert_eq!(file_in(home.path(), "~/sub/../main.rs").0, 200);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_judged_by_both_their_name_and_target() {
+        use std::os::unix::fs::symlink;
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        std::fs::write(root.join(".env"), "secret-value").unwrap();
+        std::fs::write(root.join("main.rs"), "hello").unwrap();
+        symlink(root.join(".env"), root.join("notes.txt")).unwrap();
+        symlink(root.join("main.rs"), root.join("link.key")).unwrap();
+
+        assert_eq!(file_in(root, "~/notes.txt"), refusal());
+        assert_eq!(file_in(root, "~/link.key"), refusal());
+        assert_eq!(listed_files(root), ["main.rs"]);
     }
 }
