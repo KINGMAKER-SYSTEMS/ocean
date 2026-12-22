@@ -17,6 +17,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::error::{Error, Result};
+use crate::failure::{in_stream_error, refuses_request, states_nothing};
 use crate::providers::Provider;
 use crate::retry::{
     classify_response, parse_retry_after, provider_error_body, with_retry_observed, Attempt,
@@ -495,6 +496,24 @@ struct ResponseError {
     code: String,
     #[serde(default)]
     message: String,
+}
+
+/// The error for a `response.failed` event. A failure that the table does not
+/// know and that does not refuse the request is the provider's own.
+fn failed_response(error: &Value) -> Error {
+    if let Some(error) = in_stream_error(error) {
+        return error;
+    }
+    if refuses_request(error) {
+        let code = error["code"].as_str().or(error["type"].as_str());
+        let code = code.unwrap_or_default();
+        let message = error["message"].as_str().unwrap_or_default();
+        return Error::InvalidResponse(format!("codex response response.failed: {code} {message}"));
+    }
+    Error::ProviderError {
+        status: 500,
+        body: json!({ "error": error }).to_string(),
+    }
 }
 
 #[derive(Default)]
@@ -976,6 +995,7 @@ impl Provider for CodexProvider {
                 }
                 // The Responses API names events via the SSE `event:` field, but
                 // also embeds `type` in the JSON payload. Prefer the payload type.
+                // A frame without one that states an error is an `error` event.
                 let value: Value = match serde_json::from_str(&ev.data) {
                     Ok(v) => v,
                     Err(e) => {
@@ -983,11 +1003,12 @@ impl Provider for CodexProvider {
                         continue;
                     }
                 };
-                let kind = value
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or(ev.event.as_str())
-                    .to_string();
+                let kind = match value["type"].as_str() {
+                    Some(kind) => kind,
+                    None if !states_nothing(&value["error"]) => "error",
+                    None => ev.event.as_str(),
+                }
+                .to_string();
 
                 match kind.as_str() {
                     "response.output_text.delta" => {
@@ -1178,14 +1199,7 @@ impl Provider for CodexProvider {
                         return;
                     }
                     "response.failed" => {
-                        let parsed = serde_json::from_value::<FailedEvent>(value).ok();
-                        let (code, message) = parsed
-                            .and_then(|f| f.response.error)
-                            .map(|e| (e.code, e.message))
-                            .unwrap_or_default();
-                        yield Err(Error::InvalidResponse(format!(
-                            "codex response {kind}: {code} {message}"
-                        )));
+                        yield Err(failed_response(&value["response"]["error"]));
                         return;
                     }
                     // Top-level transport/stream error event (distinct from the
@@ -1193,12 +1207,19 @@ impl Provider for CodexProvider {
                     // `error` event for stream-level failures; surface it instead
                     // of silently ending the turn.
                     "error" | "response.error" => {
-                        let message = value
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .or_else(|| value.get("error").and_then(|e| e.get("message")).and_then(Value::as_str))
-                            .unwrap_or("unknown stream error")
-                            .to_string();
+                        // The code is in the event itself or in its `error`.
+                        if let Some(error) = in_stream_error(&value)
+                            .or_else(|| in_stream_error(&value["error"]))
+                        {
+                            yield Err(error);
+                            return;
+                        }
+                        let error = &value["error"];
+                        let message = value["message"]
+                            .as_str()
+                            .or(error["message"].as_str())
+                            .or(error.as_str())
+                            .unwrap_or("unknown stream error");
                         yield Err(Error::InvalidResponse(format!(
                             "codex stream error: {message}"
                         )));
@@ -2366,10 +2387,10 @@ mod tests {
     // OCEAN-198: the failed/incomplete error envelope must decode even when the
     // nested `response.error` is absent — the handler does
     // `.and_then(|f| f.response.error)` and must get None (→ empty code/message),
-    // not a deserialize failure, for a `response.failed` frame with no error body.
+    // not a deserialize failure, for a `response.incomplete` frame with no error body.
     #[test]
     fn failed_event_without_error_body_decodes_to_none() {
-        let frame = json!({"type": "response.failed", "response": {}});
+        let frame = json!({"type": "response.incomplete", "response": {}});
         let parsed: Option<FailedEvent> = serde_json::from_value(frame).ok();
         let err = parsed.and_then(|f| f.response.error);
         assert!(

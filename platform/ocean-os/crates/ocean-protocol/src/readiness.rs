@@ -65,6 +65,10 @@ fn classify(error: &Error, model: &str) -> Option<ReadinessObservation> {
     let Error::ProviderError { status, body } = error.root() else {
         return None;
     };
+    // Refused content says nothing about the account, and the body can quote it.
+    if error.failure().class == FailureClass::Declined {
+        return None;
+    }
     let status = *status;
     if status == 429 {
         return classify_limit(error, body);
@@ -240,6 +244,21 @@ mod tests {
                 Some(ReadinessReason::Unauthenticated),
             ),
             (403, "content_filter", None),
+            (
+                403,
+                r#"{"error":{"code":403,"metadata":{"error_type":"content_policy_violation","flagged_input":"a billing plan"}}}"#,
+                None,
+            ),
+            (
+                403,
+                r#"{"error":{"code":403,"message":"an access plan","metadata":{"error_type":"refusal"}}}"#,
+                None,
+            ),
+            (
+                403,
+                r#"{"error":{"code":403,"message":"billing is not active"}}"#,
+                Some(ReadinessReason::NoBalance),
+            ),
             // A single 429 is a per-minute blip; never durable on its own.
             (429, "rate_limit_error", None),
             (500, "billing", None),
