@@ -6,13 +6,15 @@
 //! else never pause it.
 //!
 //! The state lives in one private file beside the session secret, so a restart
-//! keeps the count and the sessions. Tokens are stored only as digests.
+//! keeps the count and the sessions. Tokens are stored only as digests. One
+//! running proxy owns the file; any other keeps its own state in memory.
 
 use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
@@ -25,8 +27,12 @@ const PAUSE_AFTER: u32 = 5;
 /// The first pause. Each further failure doubles it, up to `MAX_PAUSE_SECONDS`.
 const FIRST_PAUSE_SECONDS: u64 = 30;
 const MAX_PAUSE_SECONDS: u64 = 15 * 60;
+/// This long without a failure starts a new count.
+const QUIET_SECONDS: u64 = 60 * 60 * 24;
 /// Browsers remembered as having signed in; the longest unused is forgotten.
 const MAX_KNOWN_BROWSERS: usize = 64;
+/// How long a starting proxy waits for the one it replaces to finish exiting.
+const OWNER_EXIT_WAIT: Duration = Duration::from_secs(1);
 
 /// Seconds since the Unix epoch. Tests supply their own.
 pub(super) type Clock = Box<dyn Fn() -> u64 + Send + Sync>;
@@ -51,6 +57,9 @@ pub(super) enum Attempt {
 struct Attempts {
     failures: u32,
     paused_until: u64,
+    /// Missing from files saved before it was recorded.
+    #[serde(default)]
+    last_failure: u64,
 }
 
 impl Attempts {
@@ -70,8 +79,12 @@ impl Attempts {
     }
 
     fn fail(&mut self, now: u64) {
+        if now.abs_diff(self.last_failure) >= QUIET_SECONDS {
+            self.failures = 0;
+        }
         self.failures = self.failures.saturating_add(1);
         self.paused_until = now + self.pause_seconds();
+        self.last_failure = now;
     }
 }
 
@@ -102,9 +115,40 @@ impl Stored {
     }
 }
 
+/// The state file, held by this process until it exits.
+struct StateFile {
+    path: PathBuf,
+    /// Dropping this releases the lock. The state file itself cannot carry it,
+    /// because every save replaces that file.
+    _lock: File,
+}
+
+impl StateFile {
+    /// Fails when another process holds `path`.
+    fn own(path: PathBuf) -> std::io::Result<Self> {
+        let mut options = OpenOptions::new();
+        options.create(true).truncate(false).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let lock = options.open(with_suffix(&path, ".lock"))?;
+        let contended = fs2::lock_contended_error().raw_os_error();
+        let deadline = Instant::now() + OWNER_EXIT_WAIT;
+        while let Err(error) = fs2::FileExt::try_lock_exclusive(&lock) {
+            if error.raw_os_error() != contended || Instant::now() >= deadline {
+                return Err(error);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(Self { path, _lock: lock })
+    }
+}
+
 pub(super) struct SignIn {
     state: Mutex<Stored>,
-    file: Option<PathBuf>,
+    file: Option<StateFile>,
     clock: Clock,
 }
 
@@ -123,22 +167,37 @@ impl SignIn {
 
     /// State kept in `file`. `login_token` is derived from the configured
     /// username and password, so changing either signs every browser out.
+    ///
+    /// While another proxy owns `file`, this one leaves it alone and starts
+    /// with nobody signed in: it could not see a session the owner ends.
     pub(super) fn open(file: PathBuf, login_token: &str, clock: Clock) -> Self {
+        let file = match StateFile::own(file) {
+            Ok(file) => file,
+            Err(error) => {
+                tracing::warn!(%error, "sign-in state is unavailable, probably in use by another proxy; sign-ins here last until this proxy stops");
+                return Self {
+                    state: Mutex::default(),
+                    file: None,
+                    clock,
+                };
+            }
+        };
         let login = digest(login_token);
         let mut state = Stored::default();
-        if !file.exists() {
+        if !file.path.exists() {
             // Earlier releases gave every browser `login_token` itself. Keep
             // it as one shared session for as long as those cookies can last.
             let expires = clock() + SESSION_MAX_AGE_SECONDS;
             state.sessions.insert(login.clone(), expires);
         } else {
-            match read_state(&file) {
+            match read_state(&file.path) {
                 Ok(stored) if stored.login == login => state = stored,
                 Ok(_) => tracing::info!("operator login changed; every browser must sign in again"),
                 Err(error) => {
                     tracing::warn!(%error, "sign-in state unreadable; every browser must sign in again");
                     // The count is unknown, so the next failure pauses.
                     state.attempts.failures = PAUSE_AFTER - 1;
+                    state.attempts.last_failure = clock();
                 }
             }
         }
@@ -237,7 +296,7 @@ impl SignIn {
 
     fn save(&self, state: &Stored) {
         let Some(file) = &self.file else { return };
-        if let Err(error) = write_state(file, state) {
+        if let Err(error) = write_state(&file.path, state) {
             tracing::warn!(%error, "sign-in state not saved; a restart will lose this change");
         }
     }

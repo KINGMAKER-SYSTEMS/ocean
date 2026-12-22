@@ -554,6 +554,10 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
+    // Bind before opening the sign-in state, so a start that fails because the
+    // port is taken leaves that state alone.
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+
     // Sessions survive deploys so an installed PWA remains signed in. The
     // mode-0600 server secret never reaches the browser; rotating the configured
     // username or password changes the derived token and ends prior sessions.
@@ -606,7 +610,6 @@ async fn main() -> anyhow::Result<()> {
     let app = build_app(state, &dist);
 
     tracing::info!(?bind, dist = %dist.display(), "ocean-surface-proxy listening");
-    let listener = tokio::net::TcpListener::bind(bind).await?;
     axum::serve(listener, app).await?;
     Ok(())
 }

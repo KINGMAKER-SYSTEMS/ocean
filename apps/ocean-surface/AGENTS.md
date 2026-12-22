@@ -165,15 +165,21 @@ Sign-in state is owned by the proxy's `src/sign_in.rs`:
 - Five wrong passwords in a row pause sign-in for 30 seconds. Each further
   failure doubles the pause, up to 15 minutes. While paused, `/login` and HTTP
   Basic answer 429 with `Retry-After` without checking the password, even a
-  correct one. Signing in through `/login` clears the count; HTTP Basic does not.
-- Existing sessions are never paused. A script that must keep working through a
-  pause signs in once and sends the session cookie, not the password.
+  correct one. A day without a failure starts a new count.
 - Failures are counted across all requests, never by peer or forwarded address.
   A browser that has signed in before carries an `ocean_browser` cookie, which
-  gives it a count of its own and no access.
+  gives it a count of its own and no access. Signing in through `/login` clears
+  that browser's own count, or the shared one if the browser is new; HTTP Basic
+  clears neither.
+- Existing sessions are never paused. A script that must keep working through a
+  pause signs in once and reuses that session, not the password. When it signs
+  in again it sends the `ocean_browser` cookie back: only the last 64 browsers
+  to sign in are remembered, and each sign-in without that cookie adds one.
 - The count and sessions are stored as digests in `<session secret>.sign-in.json`,
-  a private file replaced whole on each change. One running proxy owns it; a
-  second proxy with login enabled needs its own
+  a private file replaced whole on each change. One running proxy owns it,
+  through a lock on `<session secret>.sign-in.json.lock` that ends with the
+  process. A second proxy on the same secret logs a warning and keeps its own
+  sign-ins in memory; to keep them across restarts, give it its own
   `OCEAN_SURFACE_SESSION_SECRET_FILE`.
 - Verify: `cargo test -p ocean-surface-proxy sign_in_pause`.
 
