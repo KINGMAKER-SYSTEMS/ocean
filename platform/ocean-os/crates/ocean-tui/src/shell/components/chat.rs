@@ -498,6 +498,10 @@ pub struct ChatComponent {
     /// where the misleading bare "working" was shown, so the correction belongs
     /// there.
     retry_status: Option<String>,
+    /// Live "waiting for local model" line, set by `ProviderWaiting` while a
+    /// local-route turn sits at the model gate or for its first token. Cleared
+    /// the same way as `retry_status`: by the next delta or the turn's edges.
+    waiting_status: Option<String>,
     /// Monotonic local identity for optimistic user echoes. Daemon admission
     /// failures may arrive after unrelated stream events, so prompt text or a
     /// tail index alone cannot safely identify the row to roll back.
@@ -519,6 +523,11 @@ pub struct ChatComponent {
     /// corresponding `SteerFinished` HTTP response, scoped to the current
     /// session binding and active turn.
     early_delivered_steer_ids: VecDeque<String>,
+    /// Bounded set of `steer_id`s already added to the transcript from a
+    /// `SteeringDelivered` event, so a replay (for example after a reconnect)
+    /// never shows the same steer twice. Cleared only when the session
+    /// binding resets.
+    shown_delivered_steer_ids: VecDeque<String>,
     /// Byte-index cursor position in the composer. `None` means trailing
     /// (at `input.len()`), which is also the Default so `chat_with` and
     /// direct `input = …` writes all self-seat at the end.
@@ -2110,6 +2119,7 @@ impl ChatComponent {
         self.busy = false;
         // Another session's reconnect says nothing about this one.
         self.retry_status = None;
+        self.waiting_status = None;
     }
 
     /// Replace same-session history from a fenced authoritative snapshot while
@@ -2341,14 +2351,17 @@ impl ChatComponent {
     /// steers cannot stay pending.
     pub(crate) fn reset_session_steer_state(&mut self) {
         self.early_delivered_steer_ids.clear();
+        self.shown_delivered_steer_ids.clear();
         self.steer_turn_generation = self.steer_turn_generation.wrapping_add(1);
     }
 
     /// Mark the pending steer line with `steer_id` delivered. If delivery
-    /// arrives before `SteerFinished` creates its row, retain the id (bounded
-    /// and scoped to the current session binding/turn) so acceptance creates it
-    /// already delivered. Unknown ids never affect existing rows.
-    fn mark_steer_delivered(&mut self, steer_id: &str) {
+    /// arrives for an id with no row (a steer sent by another client, or one
+    /// that beat our own `SteerFinished`), add a delivered row with the
+    /// event's `text` and retain the id (bounded and scoped to the current
+    /// session binding/turn) so our own acceptance does not add a second row.
+    /// An id already shown is never added again, including on replay.
+    fn mark_steer_delivered(&mut self, steer_id: &str, text: &str) {
         const MAX_EARLY_DELIVERED_STEERS: usize = 64;
         let mut matched = false;
         for turn in &mut self.turns {
@@ -2364,18 +2377,30 @@ impl ChatComponent {
                 }
             }
         }
-        if !matched
-            && !self
-                .early_delivered_steer_ids
+        if matched
+            || self
+                .shown_delivered_steer_ids
                 .iter()
                 .any(|id| id == steer_id)
         {
-            if self.early_delivered_steer_ids.len() >= MAX_EARLY_DELIVERED_STEERS {
-                self.early_delivered_steer_ids.pop_front();
-            }
-            self.early_delivered_steer_ids
-                .push_back(steer_id.to_owned());
+            return;
         }
+        if self.shown_delivered_steer_ids.len() >= MAX_EARLY_DELIVERED_STEERS {
+            self.shown_delivered_steer_ids.pop_front();
+        }
+        self.shown_delivered_steer_ids
+            .push_back(steer_id.to_owned());
+        if self.early_delivered_steer_ids.len() >= MAX_EARLY_DELIVERED_STEERS {
+            self.early_delivered_steer_ids.pop_front();
+        }
+        self.early_delivered_steer_ids
+            .push_back(steer_id.to_owned());
+        self.turns.push(Turn::Steer {
+            steer_id: steer_id.to_owned(),
+            text: text.to_owned(),
+            pending: false,
+        });
+        self.scroll_back = 0;
     }
 
     fn take_early_delivered_steer(&mut self, steer_id: &str) -> bool {
@@ -2418,6 +2443,24 @@ impl ChatComponent {
         match steer_outcome(result) {
             SteerOutcome::Pending { steer_id } => {
                 let already_delivered = self.take_early_delivered_steer(&steer_id);
+                // The delivery event may already have added this row.
+                let mut existing = false;
+                for turn in &mut self.turns {
+                    if let Turn::Steer {
+                        steer_id: id,
+                        pending,
+                        ..
+                    } = turn
+                    {
+                        if *id == steer_id {
+                            *pending = false;
+                            existing = true;
+                        }
+                    }
+                }
+                if existing {
+                    return ("steering sent".into(), None);
+                }
                 let pending = !already_delivered
                     && self.busy
                     && turn_generation == self.steer_turn_generation;
@@ -2898,6 +2941,11 @@ impl ChatComponent {
         // degraded link while the daemon quietly burned its retry budget.
         if let Some(retry) = self.retry_status.as_deref() {
             return Some(retry);
+        }
+        // A local model's queue wait is the next most useful explanation for a
+        // quiet turn; it has no tool to name yet.
+        if let Some(waiting) = self.waiting_status.as_deref() {
+            return Some(waiting);
         }
         self.turns
             .iter()
@@ -4829,15 +4877,16 @@ impl Component for ChatComponent {
         }
         if let Action::AgentEvent(evt) = action {
             match evt.as_ref() {
-                AgentTurnEvent::SteeringDelivered { steer_id, .. } => {
-                    self.mark_steer_delivered(steer_id);
+                AgentTurnEvent::SteeringDelivered { steer_id, text, .. } => {
+                    self.mark_steer_delivered(steer_id, text);
                 }
                 AgentTurnEvent::TurnStarted { turn_id, model, .. } => {
                     // A fresh turn invalidates the previous throughput reading.
                     self.last_tok_per_s = None;
                     self.last_provider_footprint = None;
-                    // …and any reconnect notice from the turn before it.
+                    // …and any reconnect or queue notice from the turn before it.
                     self.retry_status = None;
+                    self.waiting_status = None;
                     if let Some(m) = model {
                         self.model = Some(m.clone());
                     }
@@ -4880,16 +4929,36 @@ impl Component for ChatComponent {
                     self.retry_status =
                         Some(format!("reconnecting {attempt}/{max_attempts} — {reason}"));
                 }
+                // Transient queue status, like a retry: no transcript card.
+                AgentTurnEvent::ProviderWaiting {
+                    phase,
+                    elapsed_s,
+                    ahead,
+                    ..
+                } => {
+                    let ahead = ahead
+                        .as_deref()
+                        .map(|bucket| format!(", ahead: {bucket}"))
+                        .unwrap_or_default();
+                    self.waiting_status = Some(format!(
+                        "waiting for local model ({phase}, {elapsed_s}s{ahead})"
+                    ));
+                }
                 AgentTurnEvent::AssistantTextDelta { delta, .. } => {
-                    // Progress: whatever we were retrying went through.
+                    // Progress: whatever we were retrying or queued for went through.
                     self.retry_status = None;
+                    self.waiting_status = None;
                     self.push_assistant(delta)
                 }
                 AgentTurnEvent::ThinkingDelta { delta, .. } => {
                     self.retry_status = None;
+                    self.waiting_status = None;
                     self.push_thinking(delta)
                 }
                 AgentTurnEvent::ToolCallStarted { call, .. } => {
+                    // A tool call is progress too, and often a model's first output.
+                    self.retry_status = None;
+                    self.waiting_status = None;
                     let name = call.name.to_string();
                     // Edit tools render as diff cards; a malformed payload yields
                     // `None` and falls back to the plain output card.
@@ -4993,6 +5062,7 @@ impl Component for ChatComponent {
                     // The turn is over either way — a reconnect notice must not
                     // outlive it and imply the next turn is struggling too.
                     self.retry_status = None;
+                    self.waiting_status = None;
                     let matches_accepted_submission = self.accepted_turn_id == Some(*turn_id);
                     let authoritative_finish = self.turn_finished_resolves_activity(*turn_id);
                     if matches_accepted_submission {
@@ -8197,6 +8267,126 @@ mod tests {
         assert_eq!(chat.activity(), Some("working"));
     }
 
+    // ── local-model queue visibility ───────────────────────────────────────
+
+    fn provider_waiting(phase: &str, elapsed_s: u64, ahead: Option<&str>) -> Action {
+        Action::AgentEvent(Box::new(AgentTurnEvent::ProviderWaiting {
+            session_id: AgentSessionId(Uuid::nil()),
+            turn_id: AgentTurnId(Uuid::nil()),
+            phase: phase.to_string(),
+            elapsed_s,
+            ahead: ahead.map(str::to_string),
+        }))
+    }
+
+    #[test]
+    fn waiting_names_the_phase_elapsed_time_and_queue_bucket() {
+        let mut chat = ChatComponent {
+            busy: true,
+            ..Default::default()
+        };
+        chat.update(&provider_waiting("gate", 30, Some("several")));
+        assert_eq!(
+            chat.activity(),
+            Some("waiting for local model (gate, 30s, ahead: several)")
+        );
+
+        chat.update(&provider_waiting("first_token", 4, None));
+        assert_eq!(
+            chat.activity(),
+            Some("waiting for local model (first_token, 4s)"),
+            "an unknown queue omits the bucket rather than inventing one"
+        );
+    }
+
+    #[test]
+    fn waiting_is_status_only_and_pushes_no_transcript_cards() {
+        let mut chat = ChatComponent {
+            busy: true,
+            ..Default::default()
+        };
+        let before = chat.turns.len();
+        for elapsed in 1..=10 {
+            chat.update(&provider_waiting("gate", elapsed, Some("0")));
+        }
+        assert_eq!(chat.turns.len(), before);
+    }
+
+    #[test]
+    fn a_reconnect_outranks_the_queue_wait() {
+        let mut chat = ChatComponent {
+            busy: true,
+            ..Default::default()
+        };
+        chat.update(&provider_waiting("gate", 12, None));
+        chat.update(&provider_retrying(1, 8, "connection failed"));
+        assert_eq!(
+            chat.activity(),
+            Some("reconnecting 1/8 — connection failed")
+        );
+    }
+
+    #[test]
+    fn first_token_clears_the_waiting_status() {
+        let mut chat = ChatComponent {
+            busy: true,
+            ..Default::default()
+        };
+        chat.update(&provider_waiting("first_token", 6, Some("1")));
+        assert!(chat
+            .activity()
+            .unwrap()
+            .starts_with("waiting for local model"));
+
+        chat.update(&text_delta("hello"));
+
+        assert_eq!(chat.activity(), Some("working"));
+    }
+
+    #[test]
+    fn a_tool_call_clears_the_waiting_status() {
+        let mut chat = ChatComponent {
+            busy: true,
+            ..Default::default()
+        };
+        chat.update(&provider_waiting("first_token", 6, None));
+        chat.update(&Action::AgentEvent(Box::new(
+            AgentTurnEvent::ToolCallStarted {
+                session_id: AgentSessionId(Uuid::nil()),
+                turn_id: AgentTurnId(Uuid::nil()),
+                call: ocean_agent_sdk::ToolCall {
+                    id: ocean_agent_sdk::ToolCallId::new_v4(),
+                    name: "bash".to_string(),
+                    args_json: serde_json::Value::Null,
+                },
+            },
+        )));
+        assert!(!chat
+            .activity()
+            .unwrap()
+            .starts_with("waiting for local model"));
+    }
+
+    #[test]
+    fn waiting_status_clears_at_turn_start_and_turn_end() {
+        let mut chat = ChatComponent {
+            busy: true,
+            ..Default::default()
+        };
+        chat.update(&provider_waiting("gate", 12, None));
+        // A fresh turn must not inherit the previous turn's queue wait.
+        chat.update(&Action::AgentEvent(Box::new(AgentTurnEvent::TurnStarted {
+            session_id: AgentSessionId(Uuid::nil()),
+            turn_id: AgentTurnId(Uuid::nil()),
+            model: None,
+        })));
+        assert_eq!(chat.activity(), Some("working"));
+
+        chat.update(&provider_waiting("first_token", 9, None));
+        chat.update(&turn_finished(AgentTurnStatus::Completed, None));
+        assert_eq!(chat.activity(), None, "turn over, queue wait gone");
+    }
+
     #[test]
     fn retrying_does_not_push_transcript_cards() {
         let mut chat = ChatComponent {
@@ -9360,16 +9550,25 @@ mod tests {
         chat.apply_steer_result("one".into(), &Ok("st-1".into()), gen);
         chat.apply_steer_result("two".into(), &Ok("st-2".into()), gen);
 
+        // An unknown id adds one delivered line and leaves existing rows alone.
         chat.update(&steering_delivered("st-unknown"));
         assert_eq!(
             chat.steer_pending_flags_for_test(),
-            vec![("st-1".into(), true), ("st-2".into(), true)]
+            vec![
+                ("st-1".into(), true),
+                ("st-2".into(), true),
+                ("st-unknown".into(), false)
+            ]
         );
 
         chat.update(&steering_delivered("st-2"));
         assert_eq!(
             chat.steer_pending_flags_for_test(),
-            vec![("st-1".into(), true), ("st-2".into(), false)]
+            vec![
+                ("st-1".into(), true),
+                ("st-2".into(), false),
+                ("st-unknown".into(), false)
+            ]
         );
         let rendered = render_chat_to_string(&mut chat, 80, 12);
         assert!(
@@ -9423,6 +9622,7 @@ mod tests {
         // binding cannot inherit them.
         chat.update(&steering_delivered("st-reused"));
         chat.reset_session_steer_state();
+        chat.turns.clear();
         let next_gen = chat.steer_turn_generation();
         chat.apply_steer_result(
             "new binding steer".into(),
@@ -9431,7 +9631,79 @@ mod tests {
         );
         assert_eq!(
             chat.steer_pending_flags_for_test(),
-            vec![("st-early".into(), false), ("st-reused".into(), true)]
+            vec![("st-reused".into(), true)]
+        );
+    }
+
+    #[test]
+    fn steering_delivered_unknown_id_adds_exactly_one_line_with_event_text() {
+        let mut chat = ChatComponent {
+            busy: true,
+            ..Default::default()
+        };
+        chat.update(&steering_delivered("st-other"));
+        assert_eq!(
+            chat.steer_pending_flags_for_test(),
+            vec![("st-other".into(), false)]
+        );
+        let rendered = render_chat_to_string(&mut chat, 80, 12);
+        assert!(
+            rendered.contains("steering: focus on tests"),
+            "got: {rendered:?}"
+        );
+    }
+
+    #[test]
+    fn steering_delivered_replay_adds_nothing_even_after_turn_end() {
+        let mut chat = ChatComponent {
+            busy: true,
+            ..Default::default()
+        };
+        chat.update(&steering_delivered("st-other"));
+        chat.update(&steering_delivered("st-other"));
+        assert_eq!(chat.steer_pending_flags_for_test().len(), 1);
+        chat.update(&turn_finished(AgentTurnStatus::Completed, None));
+        chat.update(&steering_delivered("st-other"));
+        assert_eq!(chat.steer_pending_flags_for_test().len(), 1);
+        // Even with the row gone, the shown set keeps the replay out.
+        chat.turns.clear();
+        chat.update(&steering_delivered("st-other"));
+        assert!(chat.steer_pending_flags_for_test().is_empty());
+    }
+
+    #[test]
+    fn steering_delivered_before_own_response_leaves_one_line() {
+        let mut chat = ChatComponent {
+            busy: true,
+            ..Default::default()
+        };
+        let gen = chat.steer_turn_generation();
+        chat.update(&steering_delivered("st-7"));
+        let (status, submit) =
+            chat.apply_steer_result("focus on tests".into(), &Ok("st-7".into()), gen);
+        assert_eq!(status, "steering sent");
+        assert!(submit.is_none());
+        assert_eq!(
+            chat.steer_pending_flags_for_test(),
+            vec![("st-7".into(), false)]
+        );
+    }
+
+    #[test]
+    fn reset_session_steer_state_lets_a_steer_id_show_again() {
+        let mut chat = ChatComponent {
+            busy: true,
+            ..Default::default()
+        };
+        chat.update(&steering_delivered("st-9"));
+        chat.update(&steering_delivered("st-9"));
+        assert_eq!(chat.steer_pending_flags_for_test().len(), 1);
+        chat.reset_session_steer_state();
+        chat.turns.clear();
+        chat.update(&steering_delivered("st-9"));
+        assert_eq!(
+            chat.steer_pending_flags_for_test(),
+            vec![("st-9".into(), false)]
         );
     }
 

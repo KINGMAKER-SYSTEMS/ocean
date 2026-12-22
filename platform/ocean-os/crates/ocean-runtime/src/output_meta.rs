@@ -519,6 +519,25 @@ mod tests {
     }
 
     #[test]
+    fn single_range_returns_the_kept_range_only_for_contiguous_shapes() {
+        let range = Range { start: 3, end: 7 };
+        assert_eq!(ShownRanges::Single { range }.single_range(), Some(range));
+
+        let split = ShownRanges::Split {
+            head: Range { start: 1, end: 4 },
+            tail: Range { start: 9, end: 11 },
+            elided_lines: 5,
+        };
+        assert_eq!(split.single_range(), None);
+
+        let head = Truncation::head(4, 10, 100, artifact("a1-7"));
+        assert_eq!(head.shown.single_range(), Some(Range { start: 1, end: 5 }));
+
+        let middle = Truncation::middle(3, 2, 10, 100, artifact("a1-7"));
+        assert_eq!(middle.shown.single_range(), None);
+    }
+
+    #[test]
     fn exact_fit_and_empty_ranges_are_explicit() {
         let fits = Truncation::head(10, 10, 100, artifact("a1-7"));
         assert_eq!(fits.next_offset, None, "no lines remain to advance to");

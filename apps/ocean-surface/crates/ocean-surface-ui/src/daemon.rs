@@ -285,8 +285,7 @@ pub struct ComponentEventRequest {
 // so this WASM crate can deserialize the EXACT JSON the daemon streams on a
 // `surface_patch` SSE frame — without taking a build dependency on the ocean-os
 // workspace (this crate already mirrors every other daemon wire type the same
-// way: `ToolCallSummary`, `ToolResult`, etc.). The GPUI shell carries the same
-// mirror in `ocean-gui/src/shell/canvas/patch.rs`; the wire contract is fixed in
+// way: `ToolCallSummary`, `ToolResult`, etc.). The wire contract is fixed in
 // `ocean-os/crates/ocean-agent-sdk/src/lib.rs`.
 //
 // Wire-contract notes (must match the SDK or patches silently route to `Other`):
@@ -519,7 +518,7 @@ impl SurfacePatch {
 
 // ---------------------------------------------------------------------------
 // Convergent-merge types (OCEAN-270) — mirror of
-// `ocean-agent-sdk::surface_merge`, exactly as the native `ocean-gui` mirror.
+// `ocean-agent-sdk::surface_merge`.
 //
 // The web surface folds the agent patch stream into a `WebCanvasLedger`; this is
 // the per-component LWW that makes two concurrent edits to the same component
@@ -696,10 +695,9 @@ pub struct SurfacePatchEnvelope {
     pub version: Option<ComponentVersion>,
 }
 
-/// One canvas patch the web surface has received and stored for rendering. The
-/// full GPUI-style canvas (a `CanvasLedger` with placement, hit-testing, and a
-/// rendered scene) is not yet ported to the web; this keeps the daemon's patch
-/// stream visible (and inspectable) on the web surface instead of dropping it.
+/// One canvas patch the web surface has received and stored for rendering. This
+/// keeps the daemon's patch stream visible (and inspectable) on the web surface
+/// instead of dropping it; `crate::canvas` folds the entries into a scene.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CanvasPatchEntry {
     /// Canvas this patch targets (e.g. `canvas:main`).
@@ -818,8 +816,7 @@ pub enum AgentEvent {
     /// The agent applied one or more validated patches to a canvas surface
     /// (GPUI Masterbuild Slice 3, daemon side). Each patch is a fully-stamped
     /// [`SurfacePatchEnvelope`] (session/surface/canvas/actor/timestamp). The
-    /// GPUI native shell applies these to its `CanvasLedger`; the web surface
-    /// records them into `canvas_patches` and renders a basic representation.
+    /// surface records them into `canvas_patches` and renders them.
     ///
     /// This mirrors the daemon's `AgentTurnEvent::SurfacePatch` wire shape
     /// exactly (`ocean-os/crates/ocean-agent-sdk/src/lib.rs`, internally tagged
@@ -917,6 +914,17 @@ pub enum AgentEvent {
         #[serde(default)]
         reason: String,
     },
+    /// A local-route turn is waiting at the model gate. Transient status, not
+    /// transcript content: the reducer shows a short "Waiting for local model…"
+    /// line for the live turn and clears it on the next progress, and voice says
+    /// one line after a grace period (see `wait_notice`).
+    ProviderWaiting {
+        #[serde(default)]
+        session_id: String,
+        turn_id: String,
+        #[serde(default)]
+        elapsed_s: u64,
+    },
     #[serde(other)]
     Other,
 }
@@ -972,6 +980,7 @@ pub(crate) const AGENT_EVENT_NAMES: &[&str] = &[
     "model_rerouted",
     "account_switched",
     "provider_retrying",
+    "provider_waiting",
 ];
 
 /// Status-line infix for a `model_rerouted` notice. The notice text starts with
@@ -988,6 +997,7 @@ const ACCOUNT_STATUS_MARKER: &str = " → ";
 fn clear_transient_status(status: RwSignal<String>) {
     let stale = status.with_untracked(|s| {
         s.starts_with(RETRY_STATUS_PREFIX)
+            || s.as_str() == WAITING_STATUS
             || s.contains(REROUTE_STATUS_MARKER)
             || s.contains(ACCOUNT_STATUS_MARKER)
     });
@@ -999,6 +1009,10 @@ fn clear_transient_status(status: RwSignal<String>) {
 /// Prefix of the transient retry line in the status chip, matched by
 /// [`clear_transient_status`].
 const RETRY_STATUS_PREFIX: &str = "Retrying…";
+
+/// The status line shown while a local-route turn waits at the model gate.
+/// Matched exactly by [`clear_transient_status`].
+const WAITING_STATUS: &str = "Waiting for local model…";
 
 /// The short status line shown while a provider call is retried, e.g.
 /// `Retrying… (connection failed, attempt 1 of 4)`. Shown, never spoken: a
@@ -1039,7 +1053,8 @@ impl AgentEvent {
             | AgentEvent::SteeringDelivered { session_id, .. }
             | AgentEvent::ModelRerouted { session_id, .. }
             | AgentEvent::AccountSwitched { session_id, .. }
-            | AgentEvent::ProviderRetrying { session_id, .. } => session_id.as_str(),
+            | AgentEvent::ProviderRetrying { session_id, .. }
+            | AgentEvent::ProviderWaiting { session_id, .. } => session_id.as_str(),
             // An extension event's scope (when set) is its session id; a
             // council-wide one has no scope and is treated as unscoped.
             AgentEvent::Extension { scope, .. } => scope.as_deref().unwrap_or(""),
@@ -2338,6 +2353,9 @@ pub struct Daemon {
     /// turn_id of the in-flight turn, captured from TurnStarted — the halt
     /// button cancels this via POST /v1/requests/{id}/cancel.
     pub active_turn_id: RwSignal<Option<String>>,
+    /// Latest `provider_waiting` report as (turn_id, elapsed_s). The voice path
+    /// in `app.rs` turns it into at most one spoken notice per turn.
+    pub provider_wait: RwSignal<Option<(String, u64)>>,
     /// True while Ocean is actively driving the browser. Set from the daemon's
     /// `browser_activity` SSE event. The extension side panel uses this to take
     /// focus during browser work and release afterward; other surfaces can show
@@ -2459,10 +2477,8 @@ pub struct Daemon {
     /// re-sending on every signal tick.
     queue_retry_pending: RwSignal<bool>,
     /// Canvas patches the agent has applied this session, oldest first
-    /// (OCEAN-178). Populated from the daemon's `surface_patch` SSE event. The
-    /// GPUI native shell renders these on a full `CanvasLedger`; the web surface
-    /// renders a basic representation of the patch stream so the data is no
-    /// longer silently dropped at the transport layer. Reset on session change.
+    /// (OCEAN-178). Populated from the daemon's `surface_patch` SSE event and
+    /// rendered by `crate::canvas`. Reset on session change.
     pub canvas_patches: RwSignal<Vec<CanvasPatchEntry>>,
     /// Pinned widgets docked in the persistent rail (map/player/metrics that
     /// stay visible across turns, outside the chat scroll). A `component_render`
@@ -2917,6 +2933,7 @@ impl Daemon {
             project: RwSignal::new(load_persisted_project()),
             projects: RwSignal::new(Vec::new()),
             active_turn_id: RwSignal::new(None),
+            provider_wait: RwSignal::new(None),
             browser_active: RwSignal::new(false),
             browser_last_action: RwSignal::new(None),
             permission_view: RwSignal::new(PermissionView::default()),
@@ -3017,6 +3034,7 @@ impl Daemon {
             project: RwSignal::new(None),
             projects: RwSignal::new(Vec::new()),
             active_turn_id: RwSignal::new(None),
+            provider_wait: RwSignal::new(None),
             browser_active: RwSignal::new(false),
             browser_last_action: RwSignal::new(None),
             permission_view: RwSignal::new(PermissionView::default()),
@@ -3532,6 +3550,14 @@ impl Daemon {
                     if let AgentEvent::SteeringDelivered { steer_id, text, .. } = &evt {
                         daemon.deliver_steering(steer_id, text);
                         continue;
+                    }
+                    if let AgentEvent::ProviderWaiting {
+                        turn_id, elapsed_s, ..
+                    } = &evt
+                    {
+                        daemon
+                            .provider_wait
+                            .set(Some((turn_id.clone(), *elapsed_s)));
                     }
                     if let AgentEvent::TurnFinished { turn_id, .. } = &evt {
                         if active_turn_id.get_untracked().as_deref() == Some(turn_id.as_str()) {
@@ -7667,8 +7693,8 @@ fn apply_event(
             // Surface a failed turn instead of silently flipping `streaming`
             // off. The daemon reports `status`/`error` on the finish frame; a
             // turn that errored or was cancelled previously just stopped with no
-            // feedback, leaving the user staring at a dead composer. Mirror the
-            // GPUI shell, which puts the error in its status line (OCEAN-100).
+            // feedback, leaving the user staring at a dead composer. Put the
+            // error in the status line (OCEAN-100).
             // Daemon `AgentTurnStatus` is one of completed/failed/cancelled.
             //
             // The header status line is part of the live-turn projection, so
@@ -7830,12 +7856,9 @@ fn apply_event(
         AgentEvent::SurfacePatch {
             canvas_id, patches, ..
         } => {
-            // The agent applied canvas patches this turn (OCEAN-178). The GPUI
-            // native shell replays each envelope through a full `CanvasLedger`;
-            // the web surface doesn't have that ledger/renderer yet, so we record
-            // each patch into `canvas_patches` and render a basic representation.
-            // The point of this ticket is that these frames are no longer dropped
-            // at the transport layer — the data is now visible on the web surface.
+            // The agent applied canvas patches this turn (OCEAN-178). Record each
+            // patch into `canvas_patches`; `crate::canvas` folds and draws them, so
+            // these frames are not dropped at the transport layer.
             canvas_patches.update(|entries| {
                 for envelope in patches {
                     entries.push(CanvasPatchEntry {
@@ -7902,6 +7925,13 @@ fn apply_event(
             // older turn must not overwrite the current turn's status line.
             if active_turn_id.get_untracked().as_deref() == Some(turn_id.as_str()) {
                 status.set(retry_status_line(*attempt, *max_attempts, reason));
+            }
+        }
+        AgentEvent::ProviderWaiting { turn_id, .. } => {
+            // Same live-turn gate as `ProviderRetrying`: a stale frame from an
+            // older turn must not overwrite the current status line.
+            if active_turn_id.get_untracked().as_deref() == Some(turn_id.as_str()) {
+                status.set(WAITING_STATUS.into());
             }
         }
         AgentEvent::Other => {
@@ -10239,6 +10269,79 @@ mod tests {
         apply_test_event(&daemon, provider_retrying_frame("s1", "t-old"));
 
         assert_eq!(daemon.status.get_untracked(), "connected");
+    }
+
+    /// The daemon's `provider_waiting` frame (wire shape pinned by
+    /// `ocean-agent-sdk`'s `captured_provider_waiting_frame_decodes`), with the
+    /// ids swapped for this test's session and turn.
+    fn provider_waiting_frame(session_id: &str, turn_id: &str) -> AgentEvent {
+        let raw = serde_json::json!({
+            "type": "provider_waiting",
+            "session_id": session_id,
+            "turn_id": turn_id,
+            "phase": "gate",
+            "elapsed_s": 30,
+            "ahead": "several",
+        });
+        serde_json::from_value(raw).expect("provider_waiting frame decodes")
+    }
+
+    #[test]
+    fn provider_waiting_shows_a_local_model_status_for_the_active_turn() {
+        let daemon = daemon_with_session("s1");
+        daemon.active_turn_id.set(Some("t1".into()));
+        daemon.streaming.set(true);
+        daemon.status.set("connected".into());
+        let turns_before = daemon.turns.get_untracked().len();
+
+        apply_test_event(&daemon, provider_waiting_frame("s1", "t1"));
+
+        assert_eq!(daemon.status.get_untracked(), WAITING_STATUS);
+        // Non-blocking: no transcript block, the turn keeps running.
+        assert_eq!(daemon.turns.get_untracked().len(), turns_before);
+        assert!(daemon.streaming.get_untracked());
+        assert_eq!(daemon.active_turn_id.get_untracked().as_deref(), Some("t1"));
+    }
+
+    #[test]
+    fn provider_waiting_status_clears_when_the_turn_makes_progress() {
+        let daemon = daemon_with_session("s1");
+        daemon.active_turn_id.set(Some("t1".into()));
+        daemon.streaming.set(true);
+        daemon.status.set("connected".into());
+
+        apply_test_event(&daemon, provider_waiting_frame("s1", "t1"));
+        assert_eq!(daemon.status.get_untracked(), WAITING_STATUS);
+
+        apply_test_event(
+            &daemon,
+            AgentEvent::AssistantTextDelta {
+                session_id: "s1".into(),
+                turn_id: "t1".into(),
+                delta: "hi".into(),
+            },
+        );
+        assert_eq!(daemon.status.get_untracked(), "connected");
+    }
+
+    #[test]
+    fn provider_waiting_for_another_turn_leaves_the_status_alone() {
+        let daemon = daemon_with_session("s1");
+        daemon.active_turn_id.set(Some("t-live".into()));
+        daemon.status.set("connected".into());
+
+        apply_test_event(&daemon, provider_waiting_frame("s1", "t-old"));
+
+        assert_eq!(daemon.status.get_untracked(), "connected");
+    }
+
+    #[test]
+    fn provider_waiting_and_retrying_are_subscribed_on_the_sse_stream() {
+        // gloo's EventSource drops any frame whose name was not subscribed, so
+        // both provider status events must be in the allow-list. The drift test
+        // `agent_event_names_map_to_real_variants` covers every daemon name.
+        assert!(AGENT_EVENT_NAMES.contains(&"provider_waiting"));
+        assert!(AGENT_EVENT_NAMES.contains(&"provider_retrying"));
     }
 
     fn start_running_tool(daemon: &Daemon, session_id: &str, turn_id: &str, call_id: &str) {

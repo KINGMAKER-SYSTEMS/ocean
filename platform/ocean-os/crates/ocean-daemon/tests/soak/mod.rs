@@ -338,11 +338,114 @@ pub trait Fault {
     fn verify_next_turn(&self) -> bool {
         false
     }
+    /// Submit a turn while the fault is active, before it is restored. A silent
+    /// stall there fails the fault; a visible failure is recorded and the run
+    /// continues to the post-restore turn.
+    fn probe_during(&self) -> bool {
+        false
+    }
+    /// How long the fault stays active. `Some` makes the harness wait that
+    /// long (a sleep, never an assertion on elapsed time) and then call
+    /// [`Fault::restore`] before the final turn, instead of after it.
+    fn window(&self) -> Option<Duration> {
+        None
+    }
     /// Runs before the post-fault turn is submitted.
     async fn prepare(&self, _env: &FaultEnv<'_>) {}
     async fn inject(&self, env: &FaultEnv<'_>);
-    /// Runs once the post-fault turn is classified.
+    /// Runs once the post-fault turn is classified (or, for a fault with a
+    /// [`Fault::window`], when the window ends).
     async fn restore(&self, _env: &FaultEnv<'_>) {}
+}
+
+/// Model unload/reload (#2220): the stub answers the way LM Studio/Ollama do
+/// for an unloaded model for `window`, then serves again. A turn submitted
+/// inside the window must fail visibly with a reason; the next turn after the
+/// model is back must complete on the same session.
+pub struct ModelReloadFault {
+    pub window: Duration,
+}
+
+#[async_trait::async_trait(?Send)]
+impl Fault for ModelReloadFault {
+    fn kind(&self) -> FaultKind {
+        FaultKind::ModelReload
+    }
+    async fn inject(&self, env: &FaultEnv<'_>) {
+        env.stub.set(StubMode::Unloaded);
+    }
+    fn probe_during(&self) -> bool {
+        true
+    }
+    fn window(&self) -> Option<Duration> {
+        Some(self.window)
+    }
+    async fn restore(&self, env: &FaultEnv<'_>) {
+        env.stub.set(StubMode::Normal);
+    }
+}
+
+/// Simulated sleep/wake (#2220): the stub pauses for `window`; on unix the
+/// daemon child is also SIGSTOPped, then SIGCONTed on wake. Without
+/// `signal_daemon` (non-unix CI, or [`SleepWakeFault::stub_only`]) only the
+/// stub pauses. The daemon's clock is its own process clock, so the wake is a
+/// real jump in wall time for it; the harness never reads the wall clock.
+pub struct SleepWakeFault {
+    pub window: Duration,
+    pub signal_daemon: bool,
+}
+
+impl SleepWakeFault {
+    pub fn new(window: Duration) -> Self {
+        Self {
+            window,
+            signal_daemon: cfg!(unix),
+        }
+    }
+
+    pub fn stub_only(window: Duration) -> Self {
+        Self {
+            window,
+            signal_daemon: false,
+        }
+    }
+}
+
+/// Send SIGSTOP/SIGCONT to the daemon child (unix only; a no-op elsewhere).
+pub fn signal_daemon(pid: u32, signal: &str) {
+    #[cfg(unix)]
+    {
+        let status = Command::new("kill")
+            .arg(format!("-{signal}"))
+            .arg(pid.to_string())
+            .status()
+            .expect("run kill");
+        assert!(status.success(), "kill -{signal} {pid} failed");
+    }
+    #[cfg(not(unix))]
+    let _ = (pid, signal);
+}
+
+#[async_trait::async_trait(?Send)]
+impl Fault for SleepWakeFault {
+    fn kind(&self) -> FaultKind {
+        FaultKind::SleepWake
+    }
+    async fn inject(&self, env: &FaultEnv<'_>) {
+        env.stub.set(StubMode::Paused);
+        if self.signal_daemon {
+            signal_daemon(env.daemon.pid(), "STOP");
+        }
+    }
+    fn window(&self) -> Option<Duration> {
+        Some(self.window)
+    }
+    async fn restore(&self, env: &FaultEnv<'_>) {
+        if self.signal_daemon {
+            signal_daemon(env.daemon.pid(), "CONT");
+        }
+        env.stub.set(StubMode::Normal);
+    }
 }
 
 /// Placeholder: injects nothing, so the session must simply keep going.
@@ -518,26 +621,36 @@ pub enum StubMode {
     Freeze = 1,
     /// Answer with a clear provider error (HTTP 429, retried, then terminal).
     Error = 2,
+    /// Model not loaded: the HTTP 404 `model_not_found` shape LM Studio and
+    /// Ollama return for an unloaded model (terminal, not retried).
+    Unloaded = 3,
+    /// Hold every request until the mode changes (simulated sleep).
+    Paused = 4,
+}
+
+#[derive(Default)]
+struct StubState {
+    mode: AtomicU8,
+    hits: AtomicUsize,
+    /// Soak tokens of every user message in the latest request served.
+    history: Mutex<Vec<String>>,
 }
 
 #[derive(Clone, Default)]
-pub struct StubControl {
-    mode: Arc<AtomicU8>,
-    hits: Arc<AtomicUsize>,
-}
+pub struct StubControl(Arc<StubState>);
 
 impl StubControl {
     pub fn set(&self, mode: StubMode) {
-        self.mode.store(mode as u8, Ordering::SeqCst);
+        self.0.mode.store(mode as u8, Ordering::SeqCst);
     }
 
     /// Chat requests the stub has received (answered or not).
     pub fn hits(&self) -> usize {
-        self.hits.load(Ordering::SeqCst)
+        self.0.hits.load(Ordering::SeqCst)
     }
 
     pub fn reset_hits(&self) {
-        self.hits.store(0, Ordering::SeqCst);
+        self.0.hits.store(0, Ordering::SeqCst);
     }
 
     /// Wait until the stub has received `n` requests: the turn is really in
@@ -553,30 +666,46 @@ impl StubControl {
     }
 
     fn mode(&self) -> StubMode {
-        match self.mode.load(Ordering::SeqCst) {
+        match self.0.mode.load(Ordering::SeqCst) {
             1 => StubMode::Freeze,
             2 => StubMode::Error,
+            3 => StubMode::Unloaded,
+            4 => StubMode::Paused,
             _ => StubMode::Normal,
         }
     }
+
+    /// Soak tokens of the user messages in the last request the stub answered:
+    /// the session transcript as the model saw it.
+    pub fn last_history(&self) -> Vec<String> {
+        self.0.history.lock().unwrap().clone()
+    }
 }
 
-fn soak_token(request: &Value) -> String {
-    let prompt = request["messages"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .rev()
-        .find(|m| m["role"] == "user")
-        .map(|m| m["content"].to_string())
-        .unwrap_or_default();
-    match prompt.find("soak-") {
-        Some(at) => prompt[at..]
+fn token_in(prompt: &str) -> Option<String> {
+    let at = prompt.find("soak-")?;
+    Some(
+        prompt[at..]
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
             .collect(),
-        None => "unknown".to_string(),
-    }
+    )
+}
+
+fn user_tokens(request: &Value) -> Vec<String> {
+    request["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m["role"] == "user")
+        .filter_map(|m| token_in(&m["content"].to_string()))
+        .collect()
+}
+
+fn soak_token(request: &Value) -> String {
+    user_tokens(request)
+        .pop()
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 fn sse_chunk(content: &str) -> Bytes {
@@ -587,8 +716,24 @@ fn sse_chunk(content: &str) -> Bytes {
 }
 
 async fn stub_handler(control: StubControl, Json(request): Json<Value>) -> Response {
-    control.hits.fetch_add(1, Ordering::SeqCst);
-    match control.mode() {
+    control.0.hits.fetch_add(1, Ordering::SeqCst);
+    let mut mode = control.mode();
+    while mode == StubMode::Paused {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        mode = control.mode();
+    }
+    match mode {
+        StubMode::Paused => unreachable!("waited out above"),
+        StubMode::Unloaded => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": {
+                "message": "No models loaded. Please load a model in the developer page or use the 'lms load' command.",
+                "type": "invalid_request_error",
+                "param": "model",
+                "code": "model_not_found",
+            }})),
+        )
+            .into_response(),
         StubMode::Freeze => std::future::pending().await,
         StubMode::Error => (
             StatusCode::TOO_MANY_REQUESTS,
@@ -597,6 +742,7 @@ async fn stub_handler(control: StubControl, Json(request): Json<Value>) -> Respo
         )
             .into_response(),
         StubMode::Normal => {
+            *control.0.history.lock().unwrap() = user_tokens(&request);
             let finish = Bytes::from_static(
                 b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
             );
@@ -1181,6 +1327,8 @@ impl Harness {
         }
         let generation = self.daemon.generation();
         fault.prepare(&self.fault_env()).await;
+        let window = fault.window();
+        let mut during = None;
         let mut result = if fault.mid_turn() {
             match self.submit_turn().await {
                 Ok(expect) => {
@@ -1192,9 +1340,34 @@ impl Harness {
             }
         } else {
             fault.inject(&self.fault_env()).await;
+            if fault.probe_during() {
+                let probe = self.run_turn(deadline).await;
+                if probe.outcome == FaultOutcome::SilentStall {
+                    fault.restore(&self.fault_env()).await;
+                    self.stub.set(StubMode::Normal);
+                    return Classification::new(
+                        FaultOutcome::SilentStall,
+                        format!("during fault: {}", probe.detail),
+                    );
+                }
+                during = Some(probe);
+            }
+            if let Some(window) = window {
+                tokio::time::sleep(window).await;
+                fault.restore(&self.fault_env()).await;
+            }
             self.run_turn(deadline).await
         };
-        fault.restore(&self.fault_env()).await;
+        // A windowed fault was already restored when its window ended.
+        if window.is_none() {
+            fault.restore(&self.fault_env()).await;
+        }
+        if let (Some(probe), FaultOutcome::Resumed) = (during, result.outcome) {
+            result.detail = format!(
+                "{}; during the fault: {:?}: {}",
+                result.detail, probe.outcome, probe.detail
+            );
+        }
         self.stub.set(StubMode::Normal);
         if result.outcome == FaultOutcome::Escalated && fault.verify_next_turn() {
             // A visible failure is only acceptable if the session is not wedged.
@@ -1247,6 +1420,11 @@ impl Harness {
             interval_secs: schedule.interval_secs,
             faults,
         }
+    }
+
+    /// The stub's control handle, for assertions on what the model saw.
+    pub fn stub(&self) -> &StubControl {
+        &self.stub
     }
 
     /// Where reports go: `OCEAN_SOAK_REPORT_DIR` if set, else the test temp dir.

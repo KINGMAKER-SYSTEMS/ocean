@@ -92,7 +92,6 @@ Root GitHub Actions builds for the public Ocean monorepo.
 - Surface builds the real Trunk web bundle, proxy, Tauri executable and VSCode
   extension. The native shell consumes that generated bundle.
 - Use read-only workflow permissions, bounded jobs and same-ref cancellation.
-- Keep the abandoned `ocean-gui` client outside build commands.
 
 ## Work Guidance
 

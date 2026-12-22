@@ -1296,7 +1296,10 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
   redaction and fixed reroute codes, including case-insensitivity and precedence.
 
 - `cargo test -p ocean-daemon filesystem` checks sandbox error messages and
-  endpoint statuses, the file error envelope, and capped reads.
+  endpoint statuses, the file error envelope, capped reads, and the private
+  credential names that `/v1/fs/file` refuses (403, present or missing) and
+  `/v1/fs/dirs?files=1` omits, judged by requested name and canonical target
+  (`is_private_path`).
 
 - Room skill-layer fixtures in `room_agent_authority.rs` capture and resolve
   packages from their own temporary agents root, never installed agents or
@@ -1523,6 +1526,7 @@ time on a seeded virtual-second `Schedule` (`OCEAN_SOAK_SECS`, default 120;
 report), and classifies each result through `/v1/agent/events` `Last-Event-ID`
 replay as `Resumed`, `Escalated`, or `SilentStall`. The soak fails on any
 `SilentStall`. Run it with `cargo test -p ocean-daemon --test soak_faults`.
+The `#[ignore]`d `long_soak` test reuses the same schedule and all four faults for 8h or more; see `docs/RELIABILITY_SOAK.md`.
 
 Issue #2219 adds the real `Restart` and `NetworkLoss` faults to that harness
 (`RestartFault`, `NetworkLossFault`). The model stub sits behind a controllable

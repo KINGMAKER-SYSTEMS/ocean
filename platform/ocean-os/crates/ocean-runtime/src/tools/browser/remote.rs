@@ -1114,6 +1114,19 @@ mod tests {
     }
 
     #[test]
+    fn is_address_matches_host_port_pairs_and_bare_ipv4_only() {
+        assert!(is_address("10.0.0.5"));
+        assert!(is_address("10.0.0.5:7790"));
+        assert!(is_address("pool.internal:7790"));
+        assert!(is_address("[::1]:8080"));
+        assert!(!is_address("pool.internal"));
+        assert!(!is_address("1.2.3"));
+        assert!(!is_address("host:abc"));
+        assert!(!is_address("word"));
+        assert!(!is_address(""));
+    }
+
+    #[test]
     fn debug_output_never_shows_capability_links() {
         let lease: BrowserLease = serde_json::from_value(lease_json(9)).unwrap();
         let takeover = Takeover {

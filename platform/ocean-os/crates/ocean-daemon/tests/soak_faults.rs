@@ -1,12 +1,21 @@
 //! Soak harness core tests (#2218): real `ocean-daemon` + loopback model stub,
 //! one injected fault at a time, silent-stall detection.
 //!
-//! Short defaults (120s, a fault every 30s) take about two minutes; raise
-//! `OCEAN_SOAK_SECS` / `OCEAN_SOAK_INTERVAL_SECS` for long runs.
+//! Short defaults (120s, a fault every 30s) take about two minutes; the
+//! `#[ignore]`d `long_soak` reuses the same schedule for 8h or more
+//! (`OCEAN_SOAK_SECS` / `OCEAN_SOAK_INTERVAL_SECS`). See
+//! `platform/ocean-os/docs/RELIABILITY_SOAK.md`.
 
 mod soak;
 
+/// Minimum duration of a long soak run: 8 hours.
+const LONG_SOAK_SECS: u64 = 8 * 60 * 60;
+
 use std::collections::HashSet;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Duration;
 
 use soak::*;
@@ -45,6 +54,14 @@ fn one_fault_schedule() -> Schedule {
 
 async fn run_one(fault: fn() -> Box<dyn Fault>, deadline: Duration) -> SoakReport {
     let mut harness = Harness::start().await;
+    run_one_on(&mut harness, fault, deadline).await
+}
+
+async fn run_one_on(
+    harness: &mut Harness,
+    fault: fn() -> Box<dyn Fault>,
+    deadline: Duration,
+) -> SoakReport {
     let report = harness
         .run(
             &one_fault_schedule(),
@@ -63,21 +80,22 @@ async fn run_one(fault: fn() -> Box<dyn Fault>, deadline: Duration) -> SoakRepor
     report
 }
 
-#[tokio::test]
-async fn soak_default_schedule_has_zero_silent_stalls() {
-    let schedule = Schedule::from_env();
+/// Real fault for each kind, shared by the short and the long soak.
+fn soak_fault(kind: FaultKind) -> Box<dyn Fault> {
+    match kind {
+        FaultKind::Restart => Box::new(RestartFault { twice: false }),
+        FaultKind::NetworkLoss => Box::new(NetworkLossFault { outage: None }),
+        FaultKind::ModelReload => Box::new(ModelReloadFault { window: WINDOW }),
+        FaultKind::SleepWake => Box::new(SleepWakeFault::new(WINDOW)),
+    }
+}
+
+/// Run `schedule` against the real daemon with all four faults and assert that
+/// every fault resumed (or escalated, for a cut link) and none went silent.
+async fn run_soak(schedule: &Schedule) {
     let mut harness = Harness::start().await;
     let report = harness
-        .run(
-            &schedule,
-            Pacing::Real,
-            DEFAULT_DEADLINE,
-            &|kind| match kind {
-                FaultKind::Restart => Box::new(RestartFault { twice: false }),
-                FaultKind::NetworkLoss => Box::new(NetworkLossFault { outage: None }),
-                _ => Box::new(NoopFault(kind)),
-            },
-        )
+        .run(schedule, Pacing::Real, DEFAULT_DEADLINE, &soak_fault)
         .await;
     let path = harness.write_report(&report);
     let written: serde_json::Value =
@@ -95,6 +113,30 @@ async fn soak_default_schedule_has_zero_silent_stalls() {
         "faults must resume, or escalate where the link is cut: {report:?}"
     );
     report.assert_no_silent_stall();
+}
+
+/// Short mode: the default schedule (120s, a fault every 30s) unless
+/// `OCEAN_SOAK_SECS` / `OCEAN_SOAK_INTERVAL_SECS` override it.
+#[tokio::test]
+async fn soak_default_schedule_has_zero_silent_stalls() {
+    run_soak(&Schedule::from_env()).await;
+}
+
+/// Long mode (8h or more), run by hand; see platform/ocean-os/docs/RELIABILITY_SOAK.md.
+/// Same schedule and faults as short mode; `OCEAN_SOAK_SECS` defaults to 8 hours here.
+#[tokio::test]
+#[ignore = "long soak: run with OCEAN_SOAK_SECS=28800 and --ignored long_soak"]
+async fn long_soak() {
+    let mut schedule = Schedule::from_env();
+    if std::env::var_os("OCEAN_SOAK_SECS").is_none_or(|v| v.is_empty()) {
+        schedule.duration_secs = LONG_SOAK_SECS;
+    }
+    assert!(
+        schedule.duration_secs >= LONG_SOAK_SECS,
+        "long_soak needs OCEAN_SOAK_SECS of at least {LONG_SOAK_SECS} (8h), got {}",
+        schedule.duration_secs
+    );
+    run_soak(&schedule).await;
 }
 
 #[tokio::test]
@@ -326,4 +368,181 @@ async fn network_loss_mid_turn_escalates_with_a_provider_failure() {
         "{record:?}"
     );
     report.assert_no_silent_stall();
+}
+
+// ---------------------------------------------------------------------------
+// Model unload/reload and simulated sleep/wake (#2220)
+// ---------------------------------------------------------------------------
+
+const WINDOW: Duration = Duration::from_millis(300);
+
+/// Unload with no reload: every turn keeps failing visibly.
+struct NeverReloadedFault;
+
+#[async_trait::async_trait(?Send)]
+impl Fault for NeverReloadedFault {
+    fn kind(&self) -> FaultKind {
+        FaultKind::ModelReload
+    }
+    async fn inject(&self, env: &FaultEnv<'_>) {
+        env.stub.set(StubMode::Unloaded);
+    }
+}
+
+/// A model that hangs while "reloading" instead of answering the unload error.
+struct HangWhileReloadingFault;
+
+#[async_trait::async_trait(?Send)]
+impl Fault for HangWhileReloadingFault {
+    fn kind(&self) -> FaultKind {
+        FaultKind::ModelReload
+    }
+    async fn inject(&self, env: &FaultEnv<'_>) {
+        env.stub.set(StubMode::Freeze);
+    }
+    fn probe_during(&self) -> bool {
+        true
+    }
+}
+
+/// Sleep that is never followed by a wake: the stub stays paused.
+struct NeverWakesFault;
+
+#[async_trait::async_trait(?Send)]
+impl Fault for NeverWakesFault {
+    fn kind(&self) -> FaultKind {
+        FaultKind::SleepWake
+    }
+    async fn inject(&self, env: &FaultEnv<'_>) {
+        env.stub.set(StubMode::Paused);
+    }
+}
+
+/// Wraps [`SleepWakeFault`] and records whether the daemon really was stopped
+/// (`T` in `ps`) right before the wake.
+struct ObservedSleepFault {
+    inner: SleepWakeFault,
+    was_stopped: Arc<AtomicBool>,
+}
+
+#[async_trait::async_trait(?Send)]
+impl Fault for ObservedSleepFault {
+    fn kind(&self) -> FaultKind {
+        self.inner.kind()
+    }
+    async fn inject(&self, env: &FaultEnv<'_>) {
+        self.inner.inject(env).await;
+    }
+    fn window(&self) -> Option<Duration> {
+        self.inner.window()
+    }
+    async fn restore(&self, env: &FaultEnv<'_>) {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &env.daemon.pid().to_string()])
+            .output()
+            .expect("run ps");
+        let stat = String::from_utf8_lossy(&out.stdout);
+        self.was_stopped
+            .store(stat.trim_start().starts_with('T'), Ordering::SeqCst);
+        self.inner.restore(env).await;
+    }
+}
+
+fn assert_transcript_intact(harness: &Harness) {
+    let history = harness.stub().last_history();
+    let tokens: Vec<_> = history.iter().map(String::as_str).collect();
+    assert!(
+        tokens.contains(&"soak-turn-1")
+            && tokens.last().is_some_and(|t| t.starts_with("soak-turn-")),
+        "session transcript lost across the fault: {tokens:?}"
+    );
+    assert!(tokens.len() >= 2, "{tokens:?}");
+}
+
+#[tokio::test]
+async fn model_reload_resumes_with_transcript_intact() {
+    let mut harness = Harness::start().await;
+    let report = run_one_on(
+        &mut harness,
+        || Box::new(ModelReloadFault { window: WINDOW }),
+        DEFAULT_DEADLINE,
+    )
+    .await;
+    let record = &report.faults[0];
+    assert_eq!(record.kind, FaultKind::ModelReload);
+    assert_eq!(record.outcome, FaultOutcome::Resumed, "{record:?}");
+    // The in-window turn failed visibly rather than silently.
+    assert!(
+        record.detail.contains("during the fault: Escalated"),
+        "{record:?}"
+    );
+    assert_transcript_intact(&harness);
+    report.assert_no_silent_stall();
+}
+
+#[tokio::test]
+async fn model_reload_never_back_is_escalated_with_a_reason() {
+    let report = run_one(|| Box::new(NeverReloadedFault), DEFAULT_DEADLINE).await;
+    let record = &report.faults[0];
+    assert_eq!(record.outcome, FaultOutcome::Escalated, "{record:?}");
+    assert!(!record.detail.is_empty() && !record.detail.starts_with("baseline"));
+    report.assert_no_silent_stall();
+}
+
+#[tokio::test]
+async fn model_reload_hang_is_silent_stall() {
+    let report = run_one(|| Box::new(HangWhileReloadingFault), Duration::from_secs(8)).await;
+    let record = &report.faults[0];
+    assert_eq!(record.outcome, FaultOutcome::SilentStall, "{record:?}");
+    assert!(record.detail.starts_with("during fault:"), "{record:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sleep_wake_sigstop_resumes_via_last_event_id_replay() {
+    let was_stopped = Arc::new(AtomicBool::new(false));
+    let observed = was_stopped.clone();
+    let mut harness = Harness::start().await;
+    let make = move || -> Box<dyn Fault> {
+        Box::new(ObservedSleepFault {
+            inner: SleepWakeFault::new(WINDOW),
+            was_stopped: observed.clone(),
+        })
+    };
+    let report = harness
+        .run(
+            &one_fault_schedule(),
+            Pacing::Instant,
+            DEFAULT_DEADLINE,
+            &move |_| make(),
+        )
+        .await;
+    let record = &report.faults[0];
+    assert_eq!(record.kind, FaultKind::SleepWake);
+    assert_eq!(record.outcome, FaultOutcome::Resumed, "{record:?}");
+    assert!(
+        was_stopped.load(Ordering::SeqCst),
+        "daemon was not SIGSTOPped during the window"
+    );
+    assert_transcript_intact(&harness);
+    report.assert_no_silent_stall();
+}
+
+#[tokio::test]
+async fn sleep_wake_stub_pause_fallback_resumes() {
+    let report = run_one(
+        || Box::new(SleepWakeFault::stub_only(WINDOW)),
+        DEFAULT_DEADLINE,
+    )
+    .await;
+    let record = &report.faults[0];
+    assert_eq!(record.outcome, FaultOutcome::Resumed, "{record:?}");
+    report.assert_no_silent_stall();
+}
+
+#[tokio::test]
+async fn sleep_wake_without_wake_is_silent_stall() {
+    let report = run_one(|| Box::new(NeverWakesFault), Duration::from_secs(8)).await;
+    let record = &report.faults[0];
+    assert_eq!(record.outcome, FaultOutcome::SilentStall, "{record:?}");
 }

@@ -889,10 +889,9 @@ fn stream_with_executable(
     let prompt = if antigravity {
         antigravity_prompt(context.system_prompt.as_deref(), &context.messages)?
     } else {
-        serde_json::to_string(&serde_json::json!({
-            "system": context.system_prompt, "conversation": context.messages,
-            "instruction": NATIVE_INSTRUCTION
-        }))?
+        // Over the host's input limit the older turns are compacted into a summary
+        // so the newest request always arrives whole.
+        super::native_prompt::build(context)?
     };
     let prompt_file = if model.provider == "grok" {
         // Grok treats *.json as ACP content blocks. Keep the prompt private and plain text.
@@ -1052,6 +1051,100 @@ fn stream_with_executable(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assistant_with(content: Vec<Content>) -> Message {
+        Message::Assistant(AssistantMessage {
+            content,
+            api: "test".into(),
+            provider: "antigravity".into(),
+            model: "test-model".into(),
+            usage: Usage::default(),
+            stop_reason: StopReason::ToolUse,
+            error_message: None,
+            timestamp: 0,
+        })
+    }
+
+    fn tool_result(id: &str, text: &str) -> Message {
+        Message::ToolResult(ToolResultMessage {
+            tool_call_id: id.into(),
+            tool_name: "bash".into(),
+            content: vec![Content::text(text)],
+            is_error: false,
+            timestamp: 0,
+        })
+    }
+
+    #[test]
+    fn tool_call_ids_lists_assistant_tool_calls_in_order() {
+        let call = |id: &str| Content::ToolCall {
+            id: id.into(),
+            name: "bash".into(),
+            arguments: Value::Null,
+            thought_signature: None,
+        };
+        let message = assistant_with(vec![
+            Content::text("working"),
+            call("call-a"),
+            call("call-b"),
+        ]);
+        assert_eq!(tool_call_ids(&message), vec!["call-a", "call-b"]);
+        assert!(tool_call_ids(&Message::user_text("call-a")).is_empty());
+        assert!(tool_call_ids(&tool_result("call-a", "ok")).is_empty());
+    }
+
+    #[test]
+    fn tool_result_id_is_set_only_for_tool_results() {
+        assert_eq!(tool_result_id(&tool_result("call-a", "ok")), Some("call-a"));
+        assert_eq!(tool_result_id(&Message::user_text("call-a")), None);
+        assert_eq!(tool_result_id(&assistant_with(vec![])), None);
+    }
+
+    #[test]
+    fn shortened_tool_result_ignores_non_results_and_small_results() {
+        assert!(shortened_tool_result(&Message::user_text("x".repeat(20_000))).is_none());
+        assert!(shortened_tool_result(&tool_result("call-a", "small output")).is_none());
+    }
+
+    #[test]
+    fn shortened_tool_result_keeps_head_on_a_char_boundary_and_the_id() {
+        // Three-byte characters: 3_000 of them is 9_000 bytes, over the 8_000-byte threshold.
+        let big = "界".repeat(3_000);
+        let Some(Message::ToolResult(short)) = shortened_tool_result(&tool_result("call-a", &big))
+        else {
+            panic!("large tool result must be shortened");
+        };
+        assert_eq!(short.tool_call_id, "call-a");
+        assert_eq!(short.content.len(), 1);
+        let text = short.content[0].as_text().unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "{}{}",
+                "界".repeat(ANTIGRAVITY_TOOL_RESULT_HEAD),
+                ANTIGRAVITY_TOOL_RESULT_NOTE
+            )
+        );
+        assert!(text.starts_with("界"));
+        assert!(text.contains("[Ocean: tool result shortened"));
+    }
+
+    #[test]
+    fn removed_note_uses_singular_and_plural_wording_as_user_role() {
+        let one = removed_note(1);
+        assert_eq!(one["role"], "user");
+        let one_text = one["content"][0]["text"].as_str().unwrap();
+        assert!(one_text.contains("1 older message to fit"), "{one_text}");
+        assert!(!one_text.contains("messages"), "{one_text}");
+
+        let three = removed_note(3);
+        assert_eq!(three["role"], "user");
+        let three_text = three["content"][0]["text"].as_str().unwrap();
+        assert!(
+            three_text.contains("3 older messages to fit"),
+            "{three_text}"
+        );
+    }
 
     #[test]
     fn antigravity_effort_picks_the_matching_listed_model() {

@@ -115,7 +115,12 @@ It now only accepts:
 - Loopback web origins on **any** port — `http(s)://localhost`, `http(s)://127.0.0.1`,
   `http(s)://[::1]` (covers `trunk serve` :8080, vite :5173, the surface proxy
   :8790, and the daemon itself).
-- `chrome-extension://…` origins — the Ocean side-panel runs from a per-install extension id and already declares the daemon in its MV3 `host_permissions`.
+- The Ocean side-panel extension, `chrome-extension://iceinejoihmodmloohgboeheflhcdgmg`
+  (its ID is fixed by the public `key` in its `manifest.json`). Every other
+  extension is refused like any unknown website, for reads and writes; add its
+  full origin to `OCEAN_ALLOWED_ORIGINS` to allow it. A side panel installed
+  before the ID was fixed must be reloaded once
+  (see [Ocean-Chrome](OCEAN_CHROME.md#extension-id-and-the-one-time-reload)).
 - Tauri webview origins `tauri://localhost` and `https://tauri.localhost`.
 - Anything listed in `OCEAN_ALLOWED_ORIGINS` (comma-separated, exact match,
   trailing slash optional) — e.g. a tunnel hostname for phone access.

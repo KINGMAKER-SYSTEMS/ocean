@@ -1594,4 +1594,42 @@ mod tests {
         assert!(stuck.boxes().is_empty());
         held.abort();
     }
+
+    /// An RFC 3339 time `seconds` from now (negative for the past).
+    fn from_now(seconds: i64) -> String {
+        (chrono::Utc::now() + chrono::Duration::seconds(seconds)).to_rfc3339()
+    }
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn ends_within_is_true_for_a_time_already_past() {
+        assert!(ends_within(&from_now(-3600), MINUTE));
+    }
+
+    #[test]
+    fn ends_within_is_true_inside_the_window() {
+        assert!(ends_within(&from_now(30), MINUTE));
+    }
+
+    #[test]
+    fn ends_within_is_false_beyond_the_window() {
+        assert!(!ends_within(&from_now(3600), MINUTE));
+    }
+
+    #[test]
+    fn ends_within_is_true_for_an_unreadable_time() {
+        assert!(ends_within("not a date", MINUTE));
+        assert!(ends_within("", MINUTE));
+    }
+
+    #[test]
+    fn ends_within_reads_a_non_utc_offset() {
+        let offset = chrono::FixedOffset::east_opt(2 * 3600).expect("valid offset");
+        let far = (chrono::Utc::now() + chrono::Duration::days(365))
+            .with_timezone(&offset)
+            .to_rfc3339();
+        assert!(far.ends_with("+02:00"), "{far}");
+        assert!(!ends_within(&far, MINUTE));
+    }
 }

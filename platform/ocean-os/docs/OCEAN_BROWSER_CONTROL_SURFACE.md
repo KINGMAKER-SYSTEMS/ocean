@@ -49,6 +49,32 @@ We embed Chromium (CEF / WebView2 / equivalent), we do **not** fork the engine.
 
 **Status: ~90%.** Gaps: accessibility tree and structured storage/cookie reads.
 
+### Element refs
+
+A read marks each element it lists with `data-ocean-ref="<read>-<n>"`, and that
+attribute selector is the element's `ref`. `<read>` is random for each read, and
+a new read removes the older marks. So:
+
+- a ref matches one element of one read, never a look-alike;
+- after the page redraws the element, or is read again, the old ref matches
+  nothing and the click answers "page changed since it was read";
+- a selector that matches several elements clicks nothing and says how many.
+
+If an element refuses the attribute, its ref falls back to a CSS path, checked
+the same way. Elements inside shadow roots and iframes are not listed.
+
+### Size of a read and a picture
+
+A page read is sized to the model's context window: up to 40 elements and 1,500
+characters of text at 16K tokens or less, 80 and 3,000 up to 64K, 120 and 6,000
+above that. When something is left out, `truncated` gives the totals.
+
+A screenshot is a JPEG at most 1280 pixels wide and never larger than its CSS
+size. If it is still too big for a tool result it is taken again at 960 pixels
+and lower quality; if that is too big as well, the tool says so. The result
+states the image size, the page area it shows, and the factor that turns image
+pixels into the CSS pixels a click uses.
+
 ## Layer 2 — Actuation (what the agent can *do* on a page)
 
 | Mechanic | Today | Notes |
@@ -67,6 +93,24 @@ We embed Chromium (CEF / WebView2 / equivalent), we do **not** fork the engine.
 
 **Status: ~95%.** Gaps: drag/drop, hover, clipboard, and **network interception**
 (the highest-value missing actuation for scraping/automation).
+
+### Action result delta
+
+Click, type, key and scroll wait for the page to settle (three equal reads,
+100 ms apart, of a fully loaded page; two seconds at most), then answer with the
+action on the first line and what it changed below, one line for each:
+
+- `url: <before> → <after>`
+- `title: "<new title>"`
+- `focused: <tag>#<name or id> (<input type>) value="<text>"`, or `focused: nothing`
+- `clicked element is gone`
+- `no change to the address, title or focus`, when there is none of the above
+- `(page state unavailable)`, when the page could not be read; the action itself
+  still counts as done
+
+Each value is cut at 120 characters and the whole at 600. Text in password,
+one-time-code and card fields never leaves the page: its value reads
+`<8 chars, hidden>`. A page read leaves out password values too.
 
 ## Layer 3 — Browser shell (the biggest jump from embedding)
 
