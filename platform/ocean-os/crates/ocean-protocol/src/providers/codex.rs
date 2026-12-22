@@ -1746,6 +1746,37 @@ mod tests {
     // not carry), so the documented behavior is an intentional drop: the thinking
     // text must NOT leak into any emitted item, while the text message and
     // function_call items survive in order.
+    /// After a switch to this provider, a refused call replays as a JSON string
+    /// that is still an object, and still marked as refused.
+    #[test]
+    fn marker_replays_as_a_json_string_function_call() {
+        let marker = crate::tool_args::finalize_tool_arguments("{\"path\": \"a");
+        let messages = vec![Message::Assistant(AssistantMessage {
+            content: vec![Content::ToolCall {
+                id: "call_1".into(),
+                name: "read".into(),
+                arguments: marker.clone(),
+                thought_signature: None,
+            }],
+            api: "openai-completions".into(),
+            provider: "ollama".into(),
+            model: "fixture".into(),
+            usage: Usage::default(),
+            stop_reason: StopReason::ToolUse,
+            error_message: None,
+            timestamp: now_ms(),
+        })];
+        let out = convert_input(&messages, None);
+        let call = out
+            .iter()
+            .find(|item| item["type"] == "function_call")
+            .expect("the call is replayed");
+        let arguments = call["arguments"].as_str().expect("a JSON string");
+        let parsed: serde_json::Map<String, Value> = serde_json::from_str(arguments).unwrap();
+        assert_eq!(Value::Object(parsed), marker);
+        assert_eq!(crate::tool_args::finalize_tool_arguments(arguments), marker);
+    }
+
     #[test]
     fn assistant_thinking_is_explicitly_dropped() {
         let messages = vec![Message::Assistant(AssistantMessage {
