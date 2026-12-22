@@ -54,7 +54,11 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   Regressions: `cargo test --locked -p ocean-runtime --test artifact_spill_wiring`,
   and `--lib` filters `artifacts::tests`, `tools::artifact_resource::tests`,
   `tools::read::tests`, `capability::session_store_tests`, `output_economy::tests`;
-  text-pin compatibility: `--test m2a_characterization --test m2b_command_minimization`.
+  text-pin compatibility: `--test m2a_characterization --test m2b_command_minimization`
+  (m2a pins the #520 byte envelope for a bash with no artifact store).
+- Browser tool schemas are frozen and always registered. On a local or
+  small-context route `ocean-agent` leaves out the tools whose provider sets
+  `omit_when_unavailable` and reports `Unavailable`; other routes send them all.
 - Permission gates are mandatory; do not add execution paths that bypass them.
   `PermissionPolicy::should_check` owns the approval-mode boundary: manual may
   broaden checks to all known tools, automatic follows each tool's conservative
@@ -68,7 +72,8 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   offered tools (one edit away for names under four characters). Because the
   check reads each tool's own schema, a schema's `required` list must match
   what `execute` really needs; MCP and plugin schemas are enforced as
-  advertised (top-level `required` only). Regressions: `--lib tool_hints`,
+  advertised (top-level `required` only). `--test required_args_guard` runs every
+  built-in without each of its required keys. Regressions: `--lib tool_hints`,
   `--lib tools::component` and `--test agent_loop_e2e unknown_tool_hint
   missing_required component_render`.
 - `src/repeat_guard.rs` watches for tool rounds identical to the previous one
@@ -80,7 +85,8 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   least `WAITING_ROUND` (10 s) with at least one successful result is waiting
   on real work and resets the count; a slow round where every call failed
   still counts, and a fast poll (under 10 s) counts as a repeat by design.
-  The machine `stop_reason` stays `max_turns`. No call is skipped or
+  The machine `stop_reason` is `repeat` (a real step limit stays `max_turns`);
+  every consumer handles the two alike. No call is skipped or
   rewritten. Regressions: `--lib repeat_guard` and `--test agent_loop_e2e
   repeated_identical slow_identical forced_synthesis`.
 - `src/tools/citation.rs` owns the shared source link type for tool output.
