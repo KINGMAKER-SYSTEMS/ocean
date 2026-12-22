@@ -20,6 +20,7 @@ manual_pop_if = "allow"
 [dependencies]
 # Freefall's rules use look-around, which `regex` does not have.
 fancy-regex = "0.16"
+regex.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
