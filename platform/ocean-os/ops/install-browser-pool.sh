@@ -244,6 +244,9 @@ if [[ "$UNINSTALL" == 1 ]]; then
       else
         echo "WARNING: cannot prove colima ssh reaches the $PROFILE VM; stopping it without guest commands." >&2
         "${VM_FORCE_STOP[@]}" || fail "Cannot stop the $PROFILE VM."
+        # colima stop would remove this; left behind, a reinstall under another
+        # COLIMA_HOME would keep using its dead socket.
+        docker context rm --force "$CONTEXT" >/dev/null 2>&1 || true
       fi
       echo "Stopped the $PROFILE VM."
     fi

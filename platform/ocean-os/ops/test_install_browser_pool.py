@@ -842,6 +842,7 @@ class BrowserPoolInstaller(unittest.TestCase):
         result = self.run_script("--uninstall")
         self.assertIn("without guest commands", result.stderr)
         self.assertEqual(self.calls("limactl"), [["stop", "--force", "colima-ocean-browsers"]])
+        self.assertIn(["context", "rm", "--force", "colima-ocean-browsers"], self.calls("docker"))
         self.assertEqual(self.calls("colima", "stop"), [])  # it runs systemctl in the guest, even with --force
 
     def test_uninstall_unloads_agent_and_stops_vm_but_keeps_token(self):

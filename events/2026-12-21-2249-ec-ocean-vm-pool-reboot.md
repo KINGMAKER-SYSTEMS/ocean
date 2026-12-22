@@ -17,6 +17,7 @@
   every box, so it happens at most once an hour, also across service restarts.
 - The forced stop, here and in uninstall, is now Lima's own. `colima stop
   --force` runs commands in the guest first, which uninstall promised not to do.
+  Uninstall then removes the VM's docker context itself.
 - One failed sweep now withdraws the isolation proof, whoever brings the VM
   back. A box whose launch overlaps the loss is removed, not leased.
 - The command is rendered by the installer, so `--mount none` and the caps match.
