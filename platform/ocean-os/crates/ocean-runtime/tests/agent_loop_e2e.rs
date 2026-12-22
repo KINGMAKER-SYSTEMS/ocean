@@ -1844,6 +1844,42 @@ async fn tool_discovery_reduces_context_and_preserves_active_tools_across_retry(
 }
 
 #[tokio::test]
+async fn a_blank_tool_search_activates_the_tool_the_user_named() {
+    let mut tools = ocean_runtime::CapabilityRegistry::builtin_only()
+        .tools_for_session(&ocean_runtime::SessionContext::default())
+        .await;
+    let ran = Arc::new(AtomicUsize::new(0));
+    tools.push(Arc::new(EchoTool { ran: ran.clone() }));
+    let provider = Arc::new(MockProvider::new(vec![
+        vec![done(
+            vec![tool_call("blank", "search_tools", serde_json::json!({}))],
+            StopReason::ToolUse,
+        )],
+        vec![done(
+            vec![tool_call("use", "echo", Value::Null)],
+            StopReason::ToolUse,
+        )],
+        vec![done(vec![Content::text("done")], StopReason::Stop)],
+    ]));
+    let config = base_config(provider.clone())
+        .with_tools(tools)
+        .with_tool_discovery(true)
+        .with_max_turns(4);
+    ocean_runtime::run_agent(&config, user("Call echo and report back"), None)
+        .await
+        .unwrap();
+    let offered = |round: usize| {
+        provider.contexts()[round]
+            .tools
+            .iter()
+            .any(|tool| tool.name == "echo")
+    };
+    assert!(!offered(0));
+    assert!(offered(1));
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn tool_discovery_rebuilds_schema_metadata_on_same_session_after_upgrade() {
     struct VersionedTool(AtomicUsize);
     #[async_trait]

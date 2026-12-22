@@ -272,6 +272,9 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   The exact offered set gates calls before the normal permission check.
   Each search returns up to eight matches and shares the schema budgets below.
   A search requires one more tool-use round before final synthesis.
+  When `query` is missing or blank, search the newest user message instead,
+  with the tools it names first; the result says so in `note` and never copies
+  the message. Only already permitted tools can match.
 - Exact `kimi`/`kimi-k3` turns use bounded dynamic tool discovery: expose only
   the synthetic permission-free `search_tools` globally and return at most eight
   deterministic matches per search. Durable search results persist names only;
