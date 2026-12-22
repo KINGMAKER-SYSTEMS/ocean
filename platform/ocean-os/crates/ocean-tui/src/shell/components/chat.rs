@@ -3548,6 +3548,17 @@ impl ChatComponent {
             .collect()
     }
 
+    #[cfg(test)]
+    pub(crate) fn steer_row_texts_for_test(&self) -> Vec<(String, String)> {
+        self.turns
+            .iter()
+            .filter_map(|turn| match turn {
+                Turn::Steer { steer_id, text, .. } => Some((steer_id.clone(), text.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn last_reply(&self) -> Option<String> {
         // The newest assistant block, plus an older block when one of Ocean's
         // own notices is what split it off: a notice pushed while a reply

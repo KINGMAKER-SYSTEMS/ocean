@@ -60,7 +60,8 @@ async fn steering_delivered_event_marks_bound_session_steer_and_settles_on_turn_
         });
     }
 
-    // Different session and unknown steer id on bound session are ignored.
+    // A SteeringDelivered with an unknown id on the bound session adds one
+    // delivered row with the event's text.
     app.dispatch(steer_delivered_event(
         AgentSessionId::new_v4(),
         active_turn,
@@ -81,6 +82,7 @@ async fn steering_delivered_event_marks_bound_session_steer_and_settles_on_turn_
             ("st-unknown".into(), false)
         ]
     );
+    assert_eq!(app.chat.steer_row_texts_for_test().len(), 3);
 
     // Matching steer id flips only that line.
     app.dispatch(steer_delivered_event(bound, active_turn, "st-1", "first"));
@@ -459,5 +461,103 @@ async fn steering_delivered_late_turn_accepted_settles_if_newer_observed_turn_al
     assert_eq!(
         app.chat.steer_pending_flags_for_test(),
         vec![("st-b".into(), false)]
+    );
+}
+
+#[tokio::test]
+async fn steering_delivered_other_session_event_adds_no_row() {
+    let mut app = offline_app();
+    let bound = AgentSessionId::new_v4();
+    let other = AgentSessionId::new_v4();
+    app.session_id = Some(bound);
+
+    // The app.rs session filter drops events from a different session before
+    // chat state ever sees them.
+    app.dispatch(steer_delivered_event(
+        other,
+        ocean_agent_sdk::AgentTurnId::new_v4(),
+        "st-other",
+        "from another client's session",
+    ));
+    assert!(app.chat.steer_pending_flags_for_test().is_empty());
+
+    // The bound session still renders its own deliveries.
+    app.dispatch(steer_delivered_event(
+        bound,
+        ocean_agent_sdk::AgentTurnId::new_v4(),
+        "st-mine",
+        "mine",
+    ));
+    assert_eq!(
+        app.chat.steer_pending_flags_for_test(),
+        vec![("st-mine".into(), false)]
+    );
+    assert_eq!(
+        app.chat.steer_row_texts_for_test(),
+        vec![("st-mine".into(), "mine".into())]
+    );
+}
+
+#[tokio::test]
+async fn steering_delivered_replay_adds_row_once() {
+    let mut app = offline_app();
+    let bound = AgentSessionId::new_v4();
+    let active_turn = ocean_agent_sdk::AgentTurnId::new_v4();
+    app.bind_session(bound);
+    app.chat.seed_pending_submission_for_test(1);
+    app.dispatch(Action::TurnAccepted {
+        submission_id: 1,
+        turn_id: active_turn,
+    });
+
+    // Replay after reconnect: the same delivery twice must keep one row.
+    app.dispatch(steer_delivered_event(bound, active_turn, "st-echo", "echo"));
+    app.dispatch(steer_delivered_event(bound, active_turn, "st-echo", "echo"));
+    assert_eq!(
+        app.chat.steer_pending_flags_for_test(),
+        vec![("st-echo".into(), false)]
+    );
+    assert_eq!(
+        app.chat.steer_row_texts_for_test(),
+        vec![("st-echo".into(), "echo".into())]
+    );
+}
+
+#[tokio::test]
+async fn steering_delivered_before_steer_finished_keeps_one_row() {
+    let mut app = offline_app();
+    let bound = AgentSessionId::new_v4();
+    let active_turn = ocean_agent_sdk::AgentTurnId::new_v4();
+    app.bind_session(bound);
+    app.chat.seed_pending_submission_for_test(1);
+    app.dispatch(Action::TurnAccepted {
+        submission_id: 1,
+        turn_id: active_turn,
+    });
+    let generation = app.session_binding_generation;
+    let turn_generation = app.chat.steer_turn_generation();
+
+    // Delivery arrives before the steer's own HTTP acceptance, then the
+    // acceptance reconciles with the row already on the transcript.
+    app.dispatch(steer_delivered_event(
+        bound,
+        active_turn,
+        "st-early",
+        "early",
+    ));
+    app.dispatch(Action::SteerFinished {
+        session_id: bound,
+        binding_generation: generation,
+        turn_generation,
+        text: "early".into(),
+        result: Ok("st-early".into()),
+    });
+    assert_eq!(
+        app.chat.steer_pending_flags_for_test(),
+        vec![("st-early".into(), false)]
+    );
+    assert_eq!(
+        app.chat.steer_row_texts_for_test(),
+        vec![("st-early".into(), "early".into())]
     );
 }
