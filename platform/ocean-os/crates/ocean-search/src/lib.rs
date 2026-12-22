@@ -97,6 +97,9 @@ pub struct SearchLimits {
     pub max_file_bytes: usize,
     pub max_global_matches: u64,
     pub max_global_items: usize,
+    /// The most files that a folder search accepts, from 1 to 1,000,000. When unset,
+    /// `max_global_items` is that limit too.
+    pub max_candidates: Option<usize>,
     pub max_matches_per_file: usize,
     pub max_reported_files: usize,
     pub max_context_lines: usize,
@@ -115,6 +118,7 @@ impl Default for SearchLimits {
             max_file_bytes: 4 * 1024 * 1024,
             max_global_matches: 100_000,
             max_global_items: 10_000,
+            max_candidates: None,
             max_matches_per_file: 1_000,
             max_reported_files: 10_000,
             max_context_lines: 100,
@@ -136,6 +140,9 @@ impl SearchLimits {
             || self.max_file_bytes > ABSOLUTE_FILE_BYTES
             || self.max_global_matches > ABSOLUTE_MATCHES
             || self.max_global_items > ABSOLUTE_ITEMS
+            || self
+                .max_candidates
+                .is_some_and(|max| max == 0 || max > ABSOLUTE_ITEMS)
             || self.max_matches_per_file > ABSOLUTE_ITEMS
             || self.max_reported_files > ABSOLUTE_ITEMS
             || self.max_context_lines > ABSOLUTE_CONTEXT_LINES
@@ -525,6 +532,20 @@ pub struct SearchSummary {
     pub skipped: SkipCounters,
 }
 
+impl SearchSummary {
+    fn add_file(&mut self, work: &FileWork) {
+        self.limit_reached |= work.limited;
+        self.skipped.add_assign(work.skipped);
+        if work.searched {
+            self.files_searched = self.files_searched.saturating_add(1);
+        }
+        if work.match_count > 0 {
+            self.files_with_matches = self.files_with_matches.saturating_add(1);
+        }
+        self.matches_seen = self.matches_seen.saturating_add(work.match_count);
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MemorySearchResult {
     pub interpretation: PatternInterpretation,
@@ -536,6 +557,28 @@ pub struct MemorySearchResult {
 pub struct PathSearchResult {
     pub interpretation: PatternInterpretation,
     pub output: PathOutput,
+    pub summary: SearchSummary,
+}
+
+/// What [`visit_path_matches`] delivers, file by file in path order.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PathEvent<'a> {
+    /// The next match of a file, in content mode only.
+    Match {
+        file: &'a FileIdentity,
+        matched: ContentMatch,
+    },
+    /// The end of a file that has a match. `matches` is exact in content and count modes. In files
+    /// mode it is 1 and means at least one.
+    FileDone {
+        file: &'a FileIdentity,
+        matches: u64,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PathVisitResult {
+    pub interpretation: PatternInterpretation,
     pub summary: SearchSummary,
 }
 
@@ -573,6 +616,7 @@ where
         options,
         &matcher,
         options.limits.max_result_text_bytes,
+        None,
         heartbeat,
     )?;
     summary.skipped.add_assign(file.skipped);
@@ -608,6 +652,89 @@ pub fn search_path_with_heartbeat<H>(
 where
     H: Fn() -> Result<(), Interruption> + Sync,
 {
+    let mut output = empty_path_output(options.search.output_mode);
+    let (interpretation, summary) = search_windows(
+        options,
+        false,
+        heartbeat,
+        |candidate, work, _matcher, summary| {
+            commit_file(
+                &candidate.identity,
+                work,
+                &options.search,
+                &mut output,
+                summary,
+                heartbeat,
+            )
+        },
+    )?;
+    Ok(PathSearchResult {
+        interpretation,
+        output,
+        summary,
+    })
+}
+
+/// Search like [`search_path_with_heartbeat`], but pass every match to `visit` instead of
+/// collecting them. `visit` runs on the calling thread.
+///
+/// The offset, the limit and the limits on global matches, reported files and result text do not
+/// end the search. A file with more matches or text than one window may keep for it is read again
+/// when its turn comes, and its matches are passed on as they are found. Everything reported about
+/// such a file comes from that second read.
+///
+/// After an error, the events delivered so far are not a complete result.
+pub fn visit_path_matches<H>(
+    options: &PathOptions,
+    heartbeat: &H,
+    mut visit: impl FnMut(PathEvent<'_>),
+) -> Result<PathVisitResult, SearchError>
+where
+    H: Fn() -> Result<(), Interruption> + Sync,
+{
+    // An ignored offset or limit must not make the request invalid either.
+    let mut options = options.clone();
+    options.search.offset = 0;
+    options.search.limit = 0;
+    let (interpretation, summary) = search_windows(
+        &options,
+        true,
+        heartbeat,
+        |candidate, work, matcher, summary| {
+            visit_file(
+                candidate,
+                work,
+                &options.search,
+                matcher,
+                summary,
+                heartbeat,
+                &mut visit,
+            )
+        },
+    )?;
+    Ok(PathVisitResult {
+        interpretation,
+        summary,
+    })
+}
+
+/// Search all candidates window by window and pass each file's work to `commit` in path order.
+/// With `every_match`, no output limit ends the search, and work over the limits of one file is
+/// passed on as `limited` and without its rows.
+fn search_windows<H>(
+    options: &PathOptions,
+    every_match: bool,
+    heartbeat: &H,
+    mut commit: impl FnMut(
+        &Candidate,
+        FileWork,
+        &RegexMatcher,
+        &mut SearchSummary,
+    ) -> Result<(), SearchError>,
+) -> Result<(PatternInterpretation, SearchSummary), SearchError>
+where
+    H: Fn() -> Result<(), Interruption> + Sync,
+{
     beat(heartbeat)?;
     options.search.validate()?;
     if let Some(filter) = &options.type_filter {
@@ -629,6 +756,7 @@ where
     let mut summary = SearchSummary::default();
     let mut candidates = collect_candidates(
         options,
+        every_match,
         &root,
         compiled_globs.as_ref(),
         heartbeat,
@@ -646,7 +774,6 @@ where
     });
     summary.candidates = u64::try_from(candidates.len()).unwrap_or(u64::MAX);
 
-    let mut output = empty_path_output(options.search.output_mode);
     let window_size = options.search.limits.path_window;
     let stage_budget = options.search.path_stage_budget_per_candidate();
     for (window_index, window) in candidates.chunks(window_size).enumerate() {
@@ -658,13 +785,20 @@ where
                 .iter()
                 .position(|candidate| candidate.identity.absolute == walker_candidate.path)
                 .expect("window candidate identity is preserved");
-            let work = search_candidate(
+            let mut work = search_candidate(
                 &window[ordinal],
                 &options.search,
                 &matcher,
                 stage_budget,
+                None,
                 heartbeat,
             )?;
+            if every_match && (work.limited || work.cut) {
+                work = FileWork {
+                    limited: true,
+                    ..FileWork::default()
+                };
+            }
             slots
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -677,30 +811,22 @@ where
         completed.sort_by_key(|(ordinal, _)| *ordinal);
         for (ordinal, work) in completed {
             beat(heartbeat)?;
-            commit_file(
-                &window[ordinal].identity,
-                work,
-                &options.search,
-                &mut output,
-                &mut summary,
-                heartbeat,
-            )?;
+            commit(&window[ordinal], work, &matcher, &mut summary)?;
         }
         let admitted = window_index
             .saturating_add(1)
             .saturating_mul(window_size)
             .min(candidates.len());
-        if path_output_saturated(&options.search, &summary) && admitted < candidates.len() {
+        if !every_match
+            && path_output_saturated(&options.search, &summary)
+            && admitted < candidates.len()
+        {
             summary.limit_reached = true;
             break;
         }
     }
     beat(heartbeat)?;
-    Ok(PathSearchResult {
-        interpretation,
-        output,
-        summary,
-    })
+    Ok((interpretation, summary))
 }
 
 fn beat<H>(heartbeat: &H) -> Result<(), SearchError>
@@ -833,6 +959,7 @@ impl Candidate {
 
 fn collect_candidates<H>(
     options: &PathOptions,
+    every_match: bool,
     root: &Path,
     globs: Option<&CompiledWalkGlob>,
     heartbeat: &H,
@@ -854,7 +981,8 @@ where
         summary.skipped.special = 1;
         return Ok(Vec::new());
     }
-    if options.search.limit == 0 || options.search.limits.max_global_items == 0 {
+    let limits = &options.search.limits;
+    if !every_match && (options.search.limit == 0 || limits.max_global_items == 0) {
         beat(heartbeat)?;
         return Ok(Vec::new());
     }
@@ -934,7 +1062,7 @@ where
                     summary.skipped.filtered = summary.skipped.filtered.saturating_add(1);
                     return Ok(ocean_walker::WalkDecision::Include);
                 }
-                if candidates.len() >= options.search.limits.max_global_items {
+                if candidates.len() >= limits.max_candidates.unwrap_or(limits.max_global_items) {
                     exceeded = true;
                     return Ok(ocean_walker::WalkDecision::Stop);
                 }
@@ -971,9 +1099,10 @@ where
             other => SearchError::Walk(other.to_string()),
         })?;
     if exceeded {
-        return Err(SearchError::InvalidRequest(
-            "candidate count exceeds max_global_items".into(),
-        ));
+        return Err(SearchError::InvalidRequest(match limits.max_candidates {
+            Some(max) => format!("more than {max} files to search; search a narrower folder"),
+            None => "candidate count exceeds max_global_items".into(),
+        }));
     }
     Ok(candidates)
 }
@@ -1001,14 +1130,19 @@ struct FileWork {
     matches: Vec<ContentMatch>,
     match_count: u64,
     limited: bool,
+    /// A line was cut to what was left of the text budget.
+    cut: bool,
     skipped: SkipCounters,
 }
 
+/// With `deliver`, a content search passes each match on when it finds the next one, without a
+/// limit on their number, and returns only the last one.
 fn search_candidate<H>(
     candidate: &Candidate,
     options: &SearchOptions,
     matcher: &RegexMatcher,
     stage_budget: usize,
+    deliver: Option<&mut dyn FnMut(ContentMatch)>,
     heartbeat: &H,
 ) -> Result<FileWork, SearchError>
 where
@@ -1084,7 +1218,7 @@ where
             ..FileWork::default()
         });
     }
-    search_loaded(&bytes, options, matcher, stage_budget, heartbeat)
+    search_loaded(&bytes, options, matcher, stage_budget, deliver, heartbeat)
 }
 
 #[derive(Clone, Copy)]
@@ -1146,6 +1280,7 @@ fn search_loaded<H>(
     options: &SearchOptions,
     matcher: &RegexMatcher,
     stage_budget: usize,
+    deliver: Option<&mut dyn FnMut(ContentMatch)>,
     heartbeat: &H,
 ) -> Result<FileWork, SearchError>
 where
@@ -1192,10 +1327,12 @@ where
         max_line_bytes: options.limits.max_line_bytes,
         stage_budget,
         staged_bytes: 0,
+        deliver,
         matches: Vec::new(),
         count: 0,
         before: Vec::new(),
         limited: false,
+        cut: false,
         interrupted: None,
     };
     if searcher.search_slice(matcher, &content, &mut sink).is_err() {
@@ -1217,6 +1354,7 @@ where
         matches: sink.matches,
         match_count: sink.count,
         limited: sink.limited,
+        cut: sink.cut,
         skipped: SkipCounters::default(),
     })
 }
@@ -1227,7 +1365,7 @@ impl SearchOptions {
     }
 }
 
-struct CollectSink<'a, H> {
+struct CollectSink<'a, 'd, H> {
     heartbeat: &'a H,
     collect_content: bool,
     stop_after: usize,
@@ -1235,14 +1373,16 @@ struct CollectSink<'a, H> {
     max_line_bytes: usize,
     stage_budget: usize,
     staged_bytes: usize,
+    deliver: Option<&'d mut dyn FnMut(ContentMatch)>,
     matches: Vec<ContentMatch>,
     count: u64,
     before: Vec<TextLine>,
     limited: bool,
+    cut: bool,
     interrupted: Option<Interruption>,
 }
 
-impl<H> CollectSink<'_, H>
+impl<H> CollectSink<'_, '_, H>
 where
     H: Fn() -> Result<(), Interruption> + Sync,
 {
@@ -1272,11 +1412,12 @@ where
         };
         let line = text_line(line_number, bytes, self.max_line_bytes.min(remaining));
         self.staged_bytes = self.staged_bytes.saturating_add(line.text.len());
+        self.cut |= line.truncation.is_some() && remaining < self.max_line_bytes;
         Some(line)
     }
 }
 
-impl<H> Sink for CollectSink<'_, H>
+impl<H> Sink for CollectSink<'_, '_, H>
 where
     H: Fn() -> Result<(), Interruption> + Sync,
 {
@@ -1296,7 +1437,10 @@ where
                 usize::try_from(self.count).is_ok_and(|count| count < self.stop_after)
             });
         }
-        if self.matches.len() >= self.stop_after {
+        if let Some(deliver) = &mut self.deliver {
+            // The match before this one has all its context now.
+            self.matches.drain(..).for_each(deliver);
+        } else if self.matches.len() >= self.stop_after {
             self.before.clear();
             self.limited = true;
             return Ok(false);
@@ -1493,15 +1637,7 @@ where
     H: Fn() -> Result<(), Interruption> + Sync,
 {
     beat(heartbeat)?;
-    summary.limit_reached |= work.limited;
-    summary.skipped.add_assign(work.skipped);
-    if work.searched {
-        summary.files_searched = summary.files_searched.saturating_add(1);
-    }
-    if work.match_count > 0 {
-        summary.files_with_matches = summary.files_with_matches.saturating_add(1);
-    }
-    summary.matches_seen = summary.matches_seen.saturating_add(work.match_count);
+    summary.add_file(&work);
     match output {
         PathOutput::Content(rows) => {
             let mut reported_this_file = false;
@@ -1579,6 +1715,54 @@ where
                 summary.limit_reached = true;
             }
         }
+    }
+    Ok(())
+}
+
+/// Pass a file's matches and its end to `visit`. A `limited` file is read again, because its rows
+/// were dropped.
+fn visit_file<H>(
+    candidate: &Candidate,
+    mut work: FileWork,
+    options: &SearchOptions,
+    matcher: &RegexMatcher,
+    summary: &mut SearchSummary,
+    heartbeat: &H,
+    visit: &mut impl FnMut(PathEvent<'_>),
+) -> Result<(), SearchError>
+where
+    H: Fn() -> Result<(), Interruption> + Sync,
+{
+    beat(heartbeat)?;
+    let file = &candidate.identity;
+    let mut text_bytes = 0u64;
+    let mut deliver = |matched: ContentMatch| {
+        text_bytes = text_bytes.saturating_add(content_text_bytes(&matched) as u64);
+        visit(PathEvent::Match { file, matched });
+    };
+    if work.limited {
+        work = search_candidate(
+            candidate,
+            options,
+            matcher,
+            usize::MAX,
+            Some(&mut deliver),
+            heartbeat,
+        )?;
+    }
+    for matched in work.matches.drain(..) {
+        beat(heartbeat)?;
+        deliver(matched);
+    }
+    summary.add_file(&work);
+    summary.result_text_bytes = summary.result_text_bytes.saturating_add(text_bytes);
+    if work.match_count > 0 {
+        summary.units_returned = summary.units_returned.saturating_add(work.match_count);
+        summary.reported_files = summary.reported_files.saturating_add(1);
+        visit(PathEvent::FileDone {
+            file,
+            matches: work.match_count,
+        });
     }
     Ok(())
 }

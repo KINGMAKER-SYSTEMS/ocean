@@ -7359,52 +7359,23 @@ pub(crate) async fn agent_turn_admission(
     // Mint one request-scoped atomic terminal authority and distribute clones
     // to normal completion and the orphan/panic guard. No terminal lifecycle
     // API exists without this exact authority. Capacity is normally impossible
-    // because the turn limiter is clamped below the authority cap; still reject
-    // fail-closed if bookkeeping cannot be minted rather than admitting a turn
-    // that can never publish its required terminal lifecycle fact.
-    let Some(lifecycle_terminal_authority) =
-        state.extension_lifecycle.register_request(lifecycle_scope)
-    else {
-        let message = session_messages::LIFECYCLE_UNAVAILABLE_MESSAGE;
-        let failure = turn_failure(
-            request_id,
-            core_sid(session_id),
-            session_messages::LIFECYCLE_UNAVAILABLE,
+    // because the turn limiter is clamped below the authority cap. A turn that
+    // gets no authority still runs, but publishes no turn-scoped fact, so an
+    // observer never sees a turn that starts and never ends.
+    let lifecycle_authority = state.extension_lifecycle.register_request(lifecycle_scope);
+    let lifecycle_observed = lifecycle_authority.is_some();
+    if !lifecycle_observed {
+        tracing::warn!(
+            %turn_id,
+            %request_id,
+            %session_id,
+            reason = "lifecycle_unavailable",
+            "agent_turn: no lifecycle bookkeeping slot; running without extension lifecycle events"
         );
-        durable.finish(&session_lease, &failure);
-        durable.finish_message(&failure).await;
-        let _ = update_request_finished(
-            &state.requests,
-            request_id,
-            Some(core_sid(session_id)),
-            RequestState::Errored,
-            message.into(),
-            |_| {},
-        )
-        .await;
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(AgentTurnResponse {
-                ok: false,
-                turn_id,
-                session_id,
-                status: AgentTurnStatus::Failed,
-                event_id_prefix: event_prefix,
-                error: Some(message.into()),
-                output_tokens: None,
-                input_tokens: None,
-                cache_read_tokens: None,
-                tokens_per_second: None,
-                context_usage: None,
-                wall_ms: None,
-                message_id,
-                repeated: false,
-            }),
-        );
-    };
-    let lifecycle_terminal = Some(LifecycleTerminalContext {
+    }
+    let lifecycle_terminal = lifecycle_authority.map(|authority| LifecycleTerminalContext {
         dispatcher: Arc::clone(&state.extension_lifecycle),
-        authority: lifecycle_terminal_authority,
+        authority,
         project_id: lifecycle_project_id,
         session_id: session_id.inner(),
         turn_id: turn_id.inner(),
@@ -7424,17 +7395,37 @@ pub(crate) async fn agent_turn_admission(
     );
     let mut turn_guard = turn_guard;
     turn_guard.durable = Some(durable);
-    state
-        .extension_lifecycle
-        .publish(LifecycleSource::OrdinaryTurnAdmission {
-            admitted: true,
-            new_session: is_new_session,
-            scope: lifecycle_scope,
-            session_stamp: lifecycle_stamp(),
-            turn_stamp: lifecycle_stamp(),
-            title: prompt.chars().take(60).collect(),
-            cwd: prompt_req.cwd.clone(),
-        });
+    if lifecycle_observed {
+        state
+            .extension_lifecycle
+            .publish(LifecycleSource::OrdinaryTurnAdmission {
+                admitted: true,
+                new_session: is_new_session,
+                scope: lifecycle_scope,
+                session_stamp: lifecycle_stamp(),
+                turn_stamp: lifecycle_stamp(),
+                title: prompt.chars().take(60).collect(),
+                cwd: prompt_req.cwd.clone(),
+            });
+    } else if is_new_session {
+        // The session outlives this turn. Announce it without the turn's ids.
+        let session_scope = state.extension_lifecycle.source_scope(
+            lifecycle_project_id,
+            Some(session_id.inner()),
+            None,
+            None,
+            None,
+        );
+        state
+            .extension_lifecycle
+            .publish(LifecycleSource::ExplicitSessionCreated {
+                succeeded: true,
+                scope: session_scope,
+                stamp: lifecycle_stamp(),
+                title: prompt.chars().take(60).collect(),
+                cwd: prompt_req.cwd.clone(),
+            });
+    }
     if is_new_session {
         emit_agent(
             &state.events,
@@ -7604,9 +7595,10 @@ pub(crate) async fn agent_turn_admission(
                 } => {
                     let call_id = ToolCallId(Uuid::new_v4());
                     tool_call_ids.insert(tool_call_id.clone(), call_id.clone());
-                    if let Ok(lifecycle_tool_name) =
-                        ocean_agent_sdk::extension_lifecycle::ToolName::new(tool_name.clone())
-                    {
+                    if let (true, Ok(lifecycle_tool_name)) = (
+                        lifecycle_observed,
+                        ocean_agent_sdk::extension_lifecycle::ToolName::new(tool_name.clone()),
+                    ) {
                         let scope = bridge_lifecycle.source_scope(
                             bridge_project_id,
                             Some(bridge_session_id.inner()),
@@ -7645,29 +7637,31 @@ pub(crate) async fn agent_turn_admission(
                 } => {
                     let call_id = tool_call_ids.remove(&tool_call_id);
                     let output = render_tool_output(&content);
-                    let scope = bridge_lifecycle.source_scope(
-                        bridge_project_id,
-                        Some(bridge_session_id.inner()),
-                        Some(bridge_turn_id.inner()),
-                        Some(request_id),
-                        None,
-                    );
-                    bridge_lifecycle.publish(LifecycleSource::ToolExecutionEnd {
-                        scope,
-                        runtime_tool_call_id: tool_call_id,
-                        is_error,
-                        rendered_output: output.as_bytes().to_vec(),
-                        details: LifecycleToolEndDetails {
-                            cancelled: details
-                                .get("cancelled")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
-                            private: details.clone(),
-                        },
-                        ended_at_ms: u64::try_from(Utc::now().timestamp_millis())
-                            .unwrap_or_default(),
-                        stamp: lifecycle_stamp(),
-                    });
+                    if lifecycle_observed {
+                        let scope = bridge_lifecycle.source_scope(
+                            bridge_project_id,
+                            Some(bridge_session_id.inner()),
+                            Some(bridge_turn_id.inner()),
+                            Some(request_id),
+                            None,
+                        );
+                        bridge_lifecycle.publish(LifecycleSource::ToolExecutionEnd {
+                            scope,
+                            runtime_tool_call_id: tool_call_id,
+                            is_error,
+                            rendered_output: output.as_bytes().to_vec(),
+                            details: LifecycleToolEndDetails {
+                                cancelled: details
+                                    .get("cancelled")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
+                                private: details.clone(),
+                            },
+                            ended_at_ms: u64::try_from(Utc::now().timestamp_millis())
+                                .unwrap_or_default(),
+                            stamp: lifecycle_stamp(),
+                        });
+                    }
                     let call_id = call_id.unwrap_or_else(|| ToolCallId(Uuid::new_v4()));
                     bridge_bus.emit(AgentTurnEvent::ToolCallFinished {
                         session_id: bridge_session_id,
@@ -7688,10 +7682,12 @@ pub(crate) async fn agent_turn_admission(
                 AgentEvent::PermissionDenied {
                     tool_name, reason, ..
                 } => {
-                    bridge_lifecycle.publish(LifecycleSource::CompatibilityPermissionDenied {
-                        tool_name: tool_name.clone(),
-                        reason: reason.clone(),
-                    });
+                    if lifecycle_observed {
+                        bridge_lifecycle.publish(LifecycleSource::CompatibilityPermissionDenied {
+                            tool_name: tool_name.clone(),
+                            reason: reason.clone(),
+                        });
+                    }
                     // OCEAN-317: emit a paired Started→Finished so clients can
                     // correlate the denial with the tool call that triggered it.
                     // A lone Finished (no Started) leaves TUI blocks in a
@@ -7892,7 +7888,7 @@ pub(crate) async fn agent_turn_admission(
         permission_mode,
         cancel,
         decision_token,
-        Some(LifecyclePermissionContext {
+        lifecycle_observed.then(|| LifecyclePermissionContext {
             dispatcher: Arc::clone(&state.extension_lifecycle),
             project_id: lifecycle_project_id,
             session_id: Some(session_id.inner()),
@@ -20287,6 +20283,228 @@ esac
         })
         .await
         .expect("turn lifecycle did not converge");
+    }
+
+    /// Take every lifecycle bookkeeping slot, so that no turn gets one until
+    /// the returned owners are dropped.
+    pub(super) fn fill_lifecycle_bookkeeping(state: &AppState) -> Vec<LifecycleTerminalAuthority> {
+        let lifecycle = &state.extension_lifecycle;
+        let id = || Some(Uuid::new_v4());
+        let held: Vec<_> = std::iter::from_fn(|| {
+            lifecycle.register_request(lifecycle.source_scope(None, id(), id(), id(), None))
+        })
+        .collect();
+        assert_eq!(
+            held.len(),
+            extension_lifecycle::MAX_ACTIVE_TERMINAL_AUTHORITIES
+        );
+        held
+    }
+
+    /// The turn task gives its session up last, after its terminal records.
+    async fn wait_for_turn_end(state: &AppState, session: AgentSessionId) {
+        let lane = state.runtime.session_operation(core_sid(session));
+        tokio::time::timeout(std::time::Duration::from_secs(20), lane)
+            .await
+            .expect("turn finishes");
+    }
+
+    const UNOBSERVED_TURN_ENV: &[&str] = &[
+        "OCEAN_AUTH_FILE",
+        "OCEAN_CODEX_AUTH_FILE",
+        "OCEAN_CONFIG_DIR",
+        "OCEAN_LONGHOUSE_PREPARE",
+        "OCEAN_MODEL",
+        "OCEAN_YOLO",
+    ];
+
+    #[tokio::test]
+    async fn a_turn_without_lifecycle_bookkeeping_runs_and_announces_only_its_session() {
+        use ocean_agent_sdk::extension_lifecycle::LifecycleEventKind;
+
+        let _guard = process_env_guard_async().await;
+        let _env = TestEnvRestore::capture(UNOBSERVED_TURN_ENV);
+        let tmp = tempfile::tempdir().unwrap();
+        let state = isolated_room_fixture_state(&tmp);
+        std::env::set_var("OCEAN_LONGHOUSE_PREPARE", "0");
+        let mut turn = sample_agent_turn();
+        turn.cwd = canonical_test_workspace(tmp.path());
+        let mut held = fill_lifecycle_bookkeeping(&state);
+
+        // A new session, the same session again, and once more with free slots.
+        for round in 0..3 {
+            if round == 2 {
+                held.clear();
+            }
+            let (status, ack) = agent_turn(State(state.clone()), turn.clone().into()).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{round}: {:?}", ack.error);
+            assert!(ack.ok);
+            wait_for_turn_end(&state, ack.session_id).await;
+            let detail = state
+                .runtime
+                .session_detail(core_sid(ack.session_id))
+                .unwrap();
+            assert_eq!(detail.last_turn_status.as_deref(), Some("completed"));
+            assert_eq!(
+                state.requests.read().await[&ack.turn_id.0].status.state,
+                RequestState::Completed
+            );
+
+            let facts = state.extension_lifecycle.attach().retained;
+            assert_eq!(facts[0].kind, LifecycleEventKind::SessionStarted);
+            assert_eq!(facts[0].scope.session_id, Some(ack.session_id.inner()));
+            assert_eq!(facts[0].scope.turn_id, None);
+            assert_eq!(facts[0].scope.request_id, None);
+            let later: Vec<_> = facts[1..].iter().map(|fact| fact.kind).collect();
+            if round < 2 {
+                assert_eq!(later, [], "{round}");
+            } else {
+                assert_eq!(
+                    later,
+                    [
+                        LifecycleEventKind::TurnStarted,
+                        LifecycleEventKind::TurnFinished
+                    ]
+                );
+            }
+            turn.session_id = Some(ack.session_id);
+        }
+    }
+
+    /// A model that asks once to write this file and then says it is done.
+    struct WritesOnce(std::path::PathBuf);
+
+    #[async_trait::async_trait]
+    impl ocean_protocol::Provider for WritesOnce {
+        async fn stream(
+            &self,
+            _model: &ocean_protocol::Model,
+            context: &ocean_protocol::Context,
+            _options: &ocean_protocol::StreamOptions,
+        ) -> ocean_protocol::Result<ocean_protocol::AssistantMessageEventStream> {
+            use ocean_protocol::{
+                AssistantMessage, AssistantMessageEvent, Content, Message, StopReason,
+            };
+            let answered = context
+                .messages
+                .iter()
+                .any(|message| matches!(message, Message::ToolResult(_)));
+            let (content, reason) = if answered {
+                (Content::text("done"), StopReason::Stop)
+            } else {
+                let call = Content::ToolCall {
+                    id: "write-1".into(),
+                    name: "write".into(),
+                    arguments: json!({"path": self.0, "content": "ok"}),
+                    thought_signature: None,
+                };
+                (call, StopReason::ToolUse)
+            };
+            let message = AssistantMessage {
+                content: vec![content],
+                api: "fake".into(),
+                provider: "fake".into(),
+                model: ocean_runtime::FAKE_TOOL_MODEL.into(),
+                usage: Default::default(),
+                stop_reason: reason,
+                error_message: None,
+                timestamp: 0,
+            };
+            Ok(Box::pin(futures::stream::iter(vec![Ok(
+                AssistantMessageEvent::Done { reason, message },
+            )])))
+        }
+    }
+
+    /// Run one new-session turn that waits for a permission, answer it, and
+    /// return what its client and what an observer saw.
+    async fn gated_write_turn(
+        decision: &str,
+        bookkeeping_full: bool,
+    ) -> (
+        Vec<(Value, Value)>,
+        Vec<ocean_agent_sdk::extension_lifecycle::LifecycleEventKind>,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = isolated_room_fixture_state(&tmp);
+        std::env::set_var("OCEAN_LONGHOUSE_PREPARE", "0");
+        std::env::set_var("OCEAN_YOLO", "0");
+        let file = tmp.path().join("written.txt");
+        Arc::get_mut(&mut state.runtime)
+            .expect("runtime not yet shared")
+            .set_test_turn_provider(Arc::new(WritesOnce(file.clone())));
+        let _held = bookkeeping_full.then(|| fill_lifecycle_bookkeeping(&state));
+
+        let mut turn = sample_agent_turn();
+        turn.cwd = canonical_test_workspace(tmp.path());
+        turn.model_id = Some(ocean_runtime::FAKE_TOOL_MODEL.into());
+        let (status, ack) = agent_turn(State(state.clone()), turn.into()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{:?}", ack.error);
+        let permission_id = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                if let Some(id) = state.permissions.read().await.keys().next().copied() {
+                    break id;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the write waits for a permission");
+        if decision == "cancel" {
+            let Json(cancelled) = cancel_request(State(state.clone()), Path(ack.turn_id.0)).await;
+            assert!(cancelled.ok, "{}", cancelled.message);
+        } else {
+            let answer = json!({"permission_id": permission_id, "decision": decision});
+            let answer = Json(serde_json::from_value(answer).unwrap());
+            let (status, _) =
+                permission_decision(State(state.clone()), Path(permission_id), answer).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        wait_for_turn_end(&state, ack.session_id).await;
+        assert_eq!(file.exists(), decision == "allow");
+
+        let (events, _) = state.agent_events.subscribe_with_full_replay();
+        let client = events
+            .iter()
+            .map(|envelope| serde_json::to_value(&envelope.event).unwrap())
+            .map(|event| (event["type"].clone(), event["status"].clone()))
+            .collect();
+        let facts = state.extension_lifecycle.attach().retained;
+        (client, facts.iter().map(|fact| fact.kind).collect())
+    }
+
+    #[tokio::test]
+    async fn a_turn_without_lifecycle_bookkeeping_keeps_tool_and_permission_facts_back() {
+        use ocean_agent_sdk::extension_lifecycle::LifecycleEventKind::{
+            PermissionRequested, PermissionResolved, SessionStarted, ToolFinished, ToolStarted,
+            TurnFinished, TurnStarted,
+        };
+
+        let _guard = process_env_guard_async().await;
+        let _env = TestEnvRestore::capture(UNOBSERVED_TURN_ENV);
+        for (decision, ended, tool_facts) in [
+            ("allow", "completed", &[ToolStarted, ToolFinished][..]),
+            ("deny", "completed", &[]),
+            ("cancel", "cancelled", &[]),
+        ] {
+            // The same turn with a free slot shows what is being kept back.
+            let (observed_client, observed) = gated_write_turn(decision, false).await;
+            let mut expected = vec![
+                SessionStarted,
+                TurnStarted,
+                PermissionRequested,
+                PermissionResolved,
+            ];
+            expected.extend(tool_facts);
+            expected.push(TurnFinished);
+            assert_eq!(observed, expected, "{decision}");
+
+            let (client, facts) = gated_write_turn(decision, true).await;
+            assert_eq!(facts, [SessionStarted], "{decision}");
+            assert_eq!(client, observed_client, "{decision}");
+            let last = (json!("turn_finished"), json!(ended));
+            assert_eq!(client.last(), Some(&last), "{decision}");
+        }
     }
 
     /// A finished turn releases its permit: after a turn runs to completion on the
