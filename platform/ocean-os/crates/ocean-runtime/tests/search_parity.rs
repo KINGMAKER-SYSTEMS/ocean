@@ -17,8 +17,8 @@ use std::time::Instant;
 use ocean_runtime::tools::grep::GrepTool;
 use ocean_runtime::types::AgentTool;
 use ocean_search::{
-    search_path, PathOptions, PathOutput, PatternInterpretation, PatternMode, SearchError,
-    SearchLimits, SearchOptions,
+    search_path, IgnoreRules, LineRule, PathOptions, PathOutput, PatternInterpretation,
+    PatternMode, SearchError, SearchLimits, SearchOptions,
 };
 use serde_json::{json, Value};
 
@@ -183,6 +183,7 @@ fn engine_page(
         SearchOptions {
             pattern: pattern.to_owned(),
             pattern_mode: PatternMode::RegexOrLiteral,
+            line_rule: LineRule::RustLines,
             offset: offset as u64,
             limit: limit as u64,
             limits: limits.clone(),
@@ -191,6 +192,9 @@ fn engine_page(
     );
     options.include_hidden = false;
     options.use_gitignore = true;
+    options.ignore_rules = IgnoreRules::Git;
+    options.skip_node_modules = false;
+    options.resolve_root = true;
     let result = match search_path(&options) {
         Ok(result) => result,
         Err(error) => {
@@ -208,6 +212,10 @@ fn engine_page(
         unreachable!("content was requested");
     };
     let skipped = result.summary.skipped;
+    let failed = skipped.directory_errors
+        + skipped.open_errors
+        + skipped.read_errors
+        + skipped.search_errors;
     Found {
         rows: rows
             .into_iter()
@@ -220,8 +228,7 @@ fn engine_page(
         total: result.summary.matches_seen as usize,
         exact: !result.summary.limit_reached,
         literal: result.interpretation != PatternInterpretation::Regex,
-        failure: (skipped.open_errors + skipped.read_errors + skipped.search_errors > 0)
-            .then_some("incomplete"),
+        failure: (failed > 0).then_some("incomplete"),
     }
 }
 
@@ -422,30 +429,18 @@ fn ignore_rules() -> Vec<Case> {
         case(
             ".gitignore outside a repository",
             ".gitignore=skip skip=foo keep=foo",
-            Differs(
-                "only the engine applies .gitignore outside a repository",
-                &["keep:1:foo", "skip:1:foo"],
-                &["keep:1:foo"],
-            ),
+            Same(&["keep:1:foo", "skip:1:foo"]),
         ),
         case(
             "nested repository",
             ".git/HEAD=x .gitignore=outer in/.git/HEAD=x in/.gitignore=inner in/outer=foo in/inner=foo",
-            Differs(
-                "the engine applies the outer repository's rules in the inner one",
-                &["in/outer:1:foo"],
-                NONE,
-            ),
+            Same(&["in/outer:1:foo"]),
         ),
         case(
             "info/exclude of a linked worktree",
             "main/.git/HEAD=x main/.git/info/exclude=skip main/.git/worktrees/t/commondir=../.. \
              tree/skip=foo tree/keep=foo",
-            Differs(
-                "the engine does not find the exclude file of a linked worktree",
-                &["keep:1:foo"],
-                &["keep:1:foo", "skip:1:foo"],
-            ),
+            Same(&["keep:1:foo"]),
         )
         .at("tree")
         .extra(|dir| {
@@ -455,21 +450,13 @@ fn ignore_rules() -> Vec<Case> {
         case(
             ".ignore above the root",
             ".ignore=skip root/skip=foo root/keep=foo",
-            Differs(
-                "the engine does not look for .ignore above the root",
-                &["keep:1:foo"],
-                &["keep:1:foo", "skip:1:foo"],
-            ),
+            Same(&["keep:1:foo"]),
         )
         .at("root"),
         case(
             "re-included hidden file",
             ".ignore=!.shown .shown=foo .hidden=foo",
-            Differs(
-                "the engine skips hidden files that a rule includes again",
-                &[".shown:1:foo"],
-                NONE,
-            ),
+            Same(&[".shown:1:foo"]),
         ),
         case(
             "!.* with a .git folder",
@@ -495,39 +482,30 @@ fn ignore_rules() -> Vec<Case> {
         case(
             "naming a folder inside an ignored one, rule target/**",
             ".git/HEAD=x .gitignore=target/** target/debug/out=foo",
-            Differs(
-                "the engine drops a rule that matches the root itself",
-                NONE,
-                &["out:1:foo"],
-            ),
+            Same(NONE),
         )
         .at("target/debug"),
         case(
             "node_modules that is not ignored",
             "node_modules/m/index.js=foo",
-            Differs(
-                "the engine always skips node_modules",
-                &["node_modules/m/index.js:1:foo"],
-                NONE,
-            ),
+            Same(&["node_modules/m/index.js:1:foo"]),
         ),
     ]
 }
 
 fn typed_paths() -> Vec<Case> {
-    const TYPED: &str = "the engine looks for rules along the path as typed";
     vec![
         case(
             "a rule beside a folder that the path leaves again",
             ".git/HEAD=x s/pkg/.gitignore=a s/lib/a=foo",
-            Differs(TYPED, &["a:1:foo"], NONE),
+            Same(&["a:1:foo"]),
         )
         .at("s/pkg/../lib"),
         case(
             "a folder below a linked folder",
             ".git/HEAD=x real/.gitignore=one real/folder/sub/one=foo real/folder/sub/two=foo \
              links/.gitignore=two links/link->../real/folder",
-            Differs(TYPED, &["two:1:foo"], &["one:1:foo"]),
+            Same(&["two:1:foo"]),
         )
         .at("links/link/sub"),
     ]
@@ -611,7 +589,13 @@ fn links() -> Vec<Case> {
         case(
             "the root is a link",
             "real/a=foo link->real",
-            Differs("the engine does not follow the root", &["a:1:foo"], NONE),
+            Same(&["a:1:foo"]),
+        )
+        .at("link"),
+        case(
+            "the root is a link to a file",
+            "a=foo link->a",
+            Same(&["link:1:foo"]),
         )
         .at("link"),
     ]
@@ -692,14 +676,13 @@ fn carriage_returns() -> Vec<Case> {
     const FOO: &[&str] = &["a:1:foo"];
     const FOO_R: &[&str] = &["a:1:foo\\r"];
     const FOO_BAR: &[&str] = &["a:1:foo\\rbar"];
-    const KEPT: &str = "the engine keeps the carriage return of a Windows line ending";
     [
-        ("foo\r\n", "foo$", Differs(KEPT, FOO, NONE)),
+        ("foo\r\n", "foo$", Same(FOO)),
         ("foo\r\n", "^bar", Same(NONE)),
         ("foo\r\n", "foo.bar", Same(NONE)),
-        ("foo\r\n", "foo\\s", Differs(KEPT, NONE, FOO)),
+        ("foo\r\n", "foo\\s", Same(NONE)),
         ("foo\r\n", "foo[^z]bar", Same(NONE)),
-        ("foo\r\n", "foo\\r", Differs(KEPT, NONE, FOO)),
+        ("foo\r\n", "foo\\r", Same(NONE)),
         ("foo\rbar\n", "foo$", Same(NONE)),
         ("foo\rbar\n", "^bar", Same(NONE)),
         ("foo\rbar\n", "foo.bar", Same(FOO_BAR)),
@@ -729,7 +712,6 @@ fn carriage_returns() -> Vec<Case> {
 }
 
 fn patterns() -> Vec<Case> {
-    const NEWLINE: &str = "the engine reads \\n as plain text";
     const GROUP: &str = "the engine compiles a pattern inside a group, which closes this one";
     [
         ("^foo", Same(&["a:1:foo", "a:4:foo( a)|(b"])),
@@ -745,11 +727,8 @@ fn patterns() -> Vec<Case> {
                 "a:6:\u{e9}",
             ]),
         ),
-        ("foo\\nbar", Differs(NEWLINE, NONE, &["literal"])),
-        (
-            "foo\\n?",
-            Differs(NEWLINE, &["a:1:foo", "a:4:foo( a)|(b"], &["literal"]),
-        ),
+        ("foo\\nbar", Same(NONE)),
+        ("foo\\n?", Same(&["a:1:foo", "a:4:foo( a)|(b"])),
         ("foo(", Same(&["a:4:foo( a)|(b", "literal"])),
         (
             "a)|(b",
@@ -799,11 +778,7 @@ fn errors() -> Vec<Case> {
             case(
                 "unreadable folder",
                 "a=foo locked/b=foo",
-                Differs(
-                    "the engine does not report a folder that it cannot read",
-                    &["a:1:foo", "incomplete"],
-                    &["a:1:foo"],
-                ),
+                Same(&["a:1:foo", "incomplete"]),
             )
             .extra(|dir| {
                 let locked = fs::Permissions::from_mode(0o000);
@@ -1032,9 +1007,9 @@ fn replay_output_is_private() {
         write(&root, "secret-folder/secret-a", secret);
         write(&root, "secret-folder/secret-zero", "secret-word\0\n");
         symlink("secret-a", root.join("secret-folder/secret-link")).unwrap();
-        // The planted difference: only the engine applies this rule here.
-        write(&root, "secret-folder/.gitignore", "secret-ignored\n");
-        write(&root, "secret-folder/secret-ignored", secret.repeat(2));
+        // The planted difference: only grep searches a .git folder.
+        write(&root, "secret-folder/.ignore", "!.*\n");
+        write(&root, "secret-folder/.git/secret-note", secret.repeat(2));
         let searches = [
             r#"{"pattern": "secret-word", "path": "secret-folder"}"#,
             r#"{"pattern": "secret-word", "path": "secret-missing"}"#,
