@@ -31,7 +31,7 @@ Profile drift validation is manual: from the monorepo root run
 `make -C packages/ocean-agents assistants-check`. The nested
 `.github/workflows/assistants-compose-check.yml` and `.pre-commit-config.yaml`
 are historical standalone-repository configs, not active monorepo gates.
-Routine root CI is build-only.
+Routine root CI does not check profile drift.
 
 ## Couriers
 

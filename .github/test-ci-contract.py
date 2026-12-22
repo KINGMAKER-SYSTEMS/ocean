@@ -31,7 +31,8 @@ AUTOMATIC_TRIGGERS = {
     "auto-release.yml": {"schedule"},
 }
 
-# The test suites each build job runs, in order, without their --skip lists.
+# The test commands each build job runs, exactly and in order. None filters or
+# skips a test: fix a failing test instead.
 OCEAN_SUITES = [
     "cargo test --locked -p ocean-tui",
     "cargo test --locked -p ocean-daemon",
@@ -41,17 +42,6 @@ OCEAN_SUITES = [
 SURFACE_SUITES = [
     "cargo test --locked -p ocean-surface-ui -p ocean-surface-proxy",
 ]
-
-# Daemon tests that failed when the suite first ran in CI (issue #687) and have
-# no recorded Linux pass since their fix. Names leave the workflow's skip list
-# once they pass there; none may join it.
-SKIPPED_DAEMON_TESTS = {
-    "device_actions::ssh::tests::exact_arguments_exclusive_identity_and_json_output",
-    "persistent_rooms::tests::every_store_audit_writer_has_a_render_rule",
-    "tests::skills_fetch_returns_full_body_for_a_queried_id",
-    "tests::skills_query_honors_top_n_cap",
-    "tests::workflows_prepare_returns_matching_workflows_from_cwd",
-}
 
 
 def source(name: str) -> str:
@@ -171,18 +161,12 @@ class BuildWorkflowContract(unittest.TestCase):
             "- run: cargo build --locked -p ocean-daemon -p ocean-tui -p ocean-cli "
             "-p ocean-acp -p ocean-mcp",
         ], "Build Ocean must stay a single locked build step")
-        suites = [command.split(" -- ")[0] for command in cargo_tests(self.jobs["ocean-os"])]
-        self.assertEqual(suites, OCEAN_SUITES)
+        self.assertEqual(cargo_tests(self.jobs["ocean-os"]), OCEAN_SUITES)
 
-    def test_only_the_recorded_daemon_tests_are_skipped(self):
-        for job in self.jobs.values():
-            for command in cargo_tests(job):
-                suite, _, arguments = command.partition(" -- ")
-                skipped = set(re.findall(r"--skip (\S+)", arguments))
-                if suite == "cargo test --locked -p ocean-daemon":
-                    self.assertLessEqual(skipped, SKIPPED_DAEMON_TESTS)
-                else:
-                    self.assertEqual(arguments, "", f"{suite} must run every test")
+    def test_no_step_is_conditional_or_allowed_to_fail(self):
+        for name, job in self.jobs.items():
+            # Steps sit at six spaces; the job's own `if:` is at four.
+            self.assertIsNone(re.search(r"^ {6,}(?:- )?if:", job, re.M), name)
         self.assertNotIn("continue-on-error", self.text)
         self.assertNotIn("|| true", self.text)
 

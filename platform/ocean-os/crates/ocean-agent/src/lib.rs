@@ -8318,6 +8318,23 @@ mod tests {
         path
     }
 
+    /// A Stop hook that runs `script` through `/bin/sh`. Running a script this
+    /// process has just written directly can fail with ETXTBSY on Linux while
+    /// another test forks, and a hook that fails to start is ignored.
+    fn stop_hook(script: &Path, args: &[&Path]) -> ocean_hooks::HooksConfig {
+        ocean_hooks::HooksConfig {
+            stop: vec![ocean_hooks::HookCommand {
+                command: "/bin/sh".into(),
+                args: std::iter::once(&script)
+                    .chain(args)
+                    .map(|path| path.display().to_string())
+                    .collect(),
+                timeout_secs: 10,
+                enabled: true,
+            }],
+        }
+    }
+
     /// Build a `Some(ttl)` from a day count for the GC tests. The GC takes its
     /// TTL as a parameter now (OCEAN-211), so tests pass it explicitly and never
     /// touch the process-global env — no env races, no EnvVarGuard needed.
@@ -9517,7 +9534,6 @@ mod tests {
     #[tokio::test]
     async fn stop_hook_continuations_share_max_turns_budget() {
         use ocean_protocol::{AssistantMessageEvent, StopReason};
-        use std::os::unix::fs::PermissionsExt;
 
         let config_dir = temp_config_dir("stop-hook-max-turns-budget");
         std::fs::create_dir_all(&config_dir).unwrap();
@@ -9528,7 +9544,6 @@ mod tests {
             "#!/bin/sh\ncat >/dev/null\nprintf 'hit\\n' >> \"$1\"\nprintf '{\"decision\":\"block\",\"reason\":\"keep going\"}\\n'\n",
         )
         .unwrap();
-        std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut tool_round = scripted_assistant("");
         tool_round.content = vec![Content::ToolCall {
             id: "call-hook".into(),
@@ -9595,14 +9610,7 @@ mod tests {
                 config_dir.clone(),
                 provider_config(ProviderId::Fake, ocean_runtime::FAKE_TOOL_MODEL, false),
             );
-            runtime.hooks = ocean_hooks::HooksConfig {
-                stop: vec![ocean_hooks::HookCommand {
-                    command: hook_path.display().to_string(),
-                    args: vec![hook_log.display().to_string()],
-                    timeout_secs: 10,
-                    enabled: true,
-                }],
-            };
+            runtime.hooks = stop_hook(&hook_path, &[&hook_log]);
             let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             runtime.test_turn_provider =
                 Some(TestCompactProvider(Arc::new(ScriptedTurnProvider {
@@ -9900,23 +9908,11 @@ mod tests {
             "#!/bin/sh\ninput=$(cat)\ncase \"$input\" in\n  *'\"stop_hook_active\":true'*) exit 0 ;;\nesac\nprintf '{\"decision\":\"block\",\"reason\":\"hook continuation ping\"}\\n'\n",
         )
         .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
         let mut runtime = runtime(
             config_dir.clone(),
             provider_config(ProviderId::Fake, ocean_runtime::FAKE_TOOL_MODEL, false),
         );
-        runtime.hooks = ocean_hooks::HooksConfig {
-            stop: vec![ocean_hooks::HookCommand {
-                command: hook_path.display().to_string(),
-                args: vec![],
-                timeout_secs: 10,
-                enabled: true,
-            }],
-        };
+        runtime.hooks = stop_hook(&hook_path, &[]);
 
         let round = |content: Vec<Content>, stop_reason, total_tokens: u64| {
             ocean_protocol::AssistantMessage {
@@ -13443,24 +13439,12 @@ done
             "#!/bin/sh\ninput=$(cat)\ncase \"$input\" in\n  *'\"stop_hook_active\":true'*) exit 0 ;;\nesac\nprintf '{\"decision\":\"block\",\"reason\":\"hook continuation ping\"}\\n'\n",
         )
         .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
 
         let mut runtime = runtime(
             config_dir.clone(),
             provider_config(ProviderId::Fake, "fake-ok", false),
         );
-        runtime.hooks = ocean_hooks::HooksConfig {
-            stop: vec![ocean_hooks::HookCommand {
-                command: hook_path.display().to_string(),
-                args: vec![],
-                timeout_secs: 10,
-                enabled: true,
-            }],
-        };
+        runtime.hooks = stop_hook(&hook_path, &[]);
 
         let res = runtime
             .prompt(

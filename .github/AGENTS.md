@@ -57,8 +57,8 @@ Root GitHub Actions builds for the public Ocean monorepo.
 - `build-scope.py` selects changed components; `test-build-scope.py` checks scope decisions, including NUL-terminated Git output. Unknown or unavailable diffs build both.
 - `test-ci-contract.py` checks the automatic CI contract: the automatic
   trigger allowlist across `workflows/*.yml`, the scope job plus the two named
-  build jobs, locked builds, the exact test suites each job runs, the recorded
-  daemon skip list, the 5/60/60-minute timeouts, read-only permissions and
+  build jobs, locked builds, the exact test commands each job runs, no
+  conditional steps, the 5/60/60-minute timeouts, read-only permissions and
   same-ref cancellation. Its `AUTOMATIC_TRIGGERS` table is the single
   authorization source for automatic triggers. No workflow runs this check;
   run it when changing a workflow or this contract.
@@ -86,7 +86,7 @@ Root GitHub Actions builds for the public Ocean monorepo.
   job's compiled dependencies. This replaces the build-only rule recorded on
   issue #712; that issue's trigger allowlist still applies.
 - Build Ocean (Linux) runs `cargo test --locked -p ocean-tui`,
-  `cargo test --locked -p ocean-daemon` with its recorded skip list,
+  `cargo test --locked -p ocean-daemon`,
   `cargo test --locked -p ocean-agent -p ocean-runtime -p ocean-protocol -p ocean-providers`
   and, from `apps/ocean-surface`, `cargo test --locked -p ocean-surface-ui`.
   Build Surface (macOS) runs
@@ -94,8 +94,8 @@ Root GitHub Actions builds for the public Ocean monorepo.
 - Surface's native tests read the daemon's source (event names, browser keys,
   room fixtures), so both jobs run them: a daemon change checks them on Linux
   without the macOS build, and a Surface change checks them in Build Surface.
-- A skipped test is named exactly and has a recorded issue. Remove its name
-  once it passes on Linux; never add one to make a pull request pass.
+- No suite filters or skips a test. Fix a failing test; never skip it to make a
+  pull request pass.
 - Build with the repository's Rust pin and locked dependencies from explicit
   component working directories; genuine compilation failures must remain visible.
 - Routine CI uses development profiles and builds Ocean daemon, TUI, CLI, ACP and MCP with their transitive dependencies; release packaging retains its own release profiles.

@@ -219,7 +219,7 @@ fn quote_remote_word(word: &str) -> String {
 mod tests {
     use super::*;
     #[cfg(unix)]
-    use std::{os::unix::fs::PermissionsExt, path::PathBuf};
+    use std::path::PathBuf;
 
     #[test]
     fn valid_alias_checks_length_and_ascii_characters() {
@@ -331,27 +331,31 @@ mod tests {
         assert_eq!(actual, words);
     }
 
+    /// A child process writes the stub. If this process did, a test forking at
+    /// that moment could hold it open and make its exec fail with ETXTBSY.
     #[cfg(unix)]
     fn stub(contents: &str) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ssh-stub");
-        std::fs::write(&path, contents).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let written = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"printf '%s' "$1" > "$0" && chmod 700 "$0""#])
+            .arg(&path)
+            .arg(contents)
+            .status()
+            .unwrap();
+        assert!(written.success());
         (dir, path)
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn exact_arguments_exclusive_identity_and_json_output() {
-        let (dir, program) = stub("#!/bin/sh\n");
-        let capture = dir.path().join("args");
-        // Command's cleared environment is intentional; the stub writes to a
-        // deterministic sibling path passed through its own executable.
-        let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf '%s\\n' '{{\"ok\":true}}'",
-            capture.display()
+        // Command's cleared environment is intentional; the stub writes beside
+        // its own executable.
+        let (dir, program) = stub(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"${0%/*}/args\"\nprintf '%s\\n' '{\"ok\":true}'",
         );
-        std::fs::write(&program, script).unwrap();
+        let capture = dir.path().join("args");
         let identity = dir.path().join("key");
         let result = run_with_program(
             program.to_str().unwrap(),

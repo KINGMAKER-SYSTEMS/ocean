@@ -82,8 +82,8 @@ parity, deployment, or live verification.
 - Keep private records, historical ledgers, research, deployment destinations, and
   mixed ancestry in the private companion repository.
 - Read every affected component/crate devlog before editing its source.
-- Reconcile in bounded units with relevant tests and builds; preserve root
-  build-only CI instead of importing the personal CI matrices.
+- Reconcile in bounded units with relevant tests and builds; preserve the
+  small root CI instead of importing the personal CI matrices.
 - Runtime logic, security, protocol, and architecture changes require fresh
   reviewer acknowledgement under the runtime component contract before landing.
 - Keep the source-tip table current when reconciliation actually lands.

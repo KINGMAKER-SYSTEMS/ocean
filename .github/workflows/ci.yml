@@ -57,17 +57,8 @@ jobs:
       # same job, so they reuse its compiled dependencies.
       - name: Test TUI
         run: cargo test --locked -p ocean-tui
-      # The skipped daemon tests failed on this runner (issue #687). They have
-      # since been fixed, but have no recorded Linux pass: remove a name once
-      # its test passes there, and never add one to make a pull request pass.
       - name: Test daemon
-        run: |
-          cargo test --locked -p ocean-daemon -- --exact \
-            --skip device_actions::ssh::tests::exact_arguments_exclusive_identity_and_json_output \
-            --skip persistent_rooms::tests::every_store_audit_writer_has_a_render_rule \
-            --skip tests::skills_fetch_returns_full_body_for_a_queried_id \
-            --skip tests::skills_query_honors_top_n_cap \
-            --skip tests::workflows_prepare_returns_matching_workflows_from_cwd
+        run: cargo test --locked -p ocean-daemon
       # One command for the four crates, so the dependencies they share compile
       # for one feature set instead of once per crate.
       - name: Test agent, runtime, protocol and providers
