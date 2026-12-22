@@ -28,7 +28,7 @@ use ratatui::{
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::shell::{
-    action::{Action, LoginTarget, Nav, SurfaceTarget},
+    action::{Action, ComponentAnswer, LoginTarget, Nav, SurfaceTarget},
     client::SteerError,
     component::Component,
     diff::{self, DiffKind, DiffRow},
@@ -44,6 +44,9 @@ use crate::shell::{
 /// first); older rows collapse behind a "… N earlier lines" marker. Bounds
 /// live-streamed output so one huge result never floods the transcript. This
 /// is a per-drawer tail; ⌃O remains the global open-all override.
+/// Component kinds the operator answers through `/v1/component/event`.
+const ANSWERABLE_KINDS: &[&str] = &["confirm"];
+
 const DRAWER_BODY_ROWS: usize = 40;
 
 /// Kill-ring depth (⌃U / ⌃K push, ⌃Y yanks the newest).
@@ -198,10 +201,10 @@ enum Turn {
         id: String,
         kind: String,
         props: serde_json::Value,
-        /// For `confirm` components: None while waiting, including while the
-        /// answer's POST is in flight; Some(true/false) once the daemon accepts
-        /// the answer. Non-confirm components leave this None.
-        resolved: Option<bool>,
+        /// For answerable components: None while waiting, including while the
+        /// answer's POST is in flight; Some(answer) once the daemon accepts
+        /// it. Other components leave this None.
+        resolved: Option<ComponentAnswer>,
     },
 }
 
@@ -615,16 +618,16 @@ pub struct ChatComponent {
     /// Operator-controlled visibility. `/pinned hide` preserves the artifact so
     /// `/pinned show` can restore it without asking the agent to re-render.
     pinned_visible: bool,
-    /// Confirm mount identity across inline turns and the pinned slot:
-    /// component id -> sequence stamped by its latest `confirm` render. A
+    /// Answerable mount identity across inline turns and the pinned slot:
+    /// component id -> sequence stamped by its latest answerable render. A
     /// replaced card gets a new sequence, so an answer submitted for the
     /// previous mount cannot settle it.
-    confirm_mounts: HashMap<String, u64>,
-    /// Monotonic source for `confirm_mounts` sequences.
-    confirm_seq: u64,
-    /// Confirm answers whose `/v1/component/event` POST is in flight:
+    answer_mounts: HashMap<String, u64>,
+    /// Monotonic source for `answer_mounts` sequences.
+    answer_seq: u64,
+    /// Answers whose `/v1/component/event` POST is in flight:
     /// component id -> the mount sequence that submitted it.
-    confirm_in_flight: HashMap<String, u64>,
+    answer_in_flight: HashMap<String, u64>,
     /// Focused button per unresolved confirm: component id -> `true` for
     /// `[Y]`, `false` for `[N]`. Absent means the default `[Y]` focus; a new
     /// mount resets it.
@@ -2107,7 +2110,7 @@ impl ChatComponent {
         self.clear_tool_ui_state();
         self.pinned = None;
         self.pinned_visible = true;
-        self.clear_confirm_tracking();
+        self.clear_answer_tracking();
         self.pending_submission_id = None;
         self.accepted_submission_id = None;
         self.accepted_turn_id = None;
@@ -3248,7 +3251,7 @@ impl ChatComponent {
                     self.queued_prompts.clear();
                     self.clear_queue_pause();
                 }
-                self.prune_confirm_tracking();
+                self.prune_answer_tracking();
                 self.md.clear();
                 self.clear_tool_ui_state();
                 self.last_wrapped_rows = None;
@@ -3411,28 +3414,28 @@ impl ChatComponent {
         self.clear_queue_pause();
     }
 
-    /// Stamp the next mount sequence on a confirm id.
-    fn stamp_confirm(&mut self, component_id: &str) -> u64 {
-        self.confirm_seq += 1;
-        self.confirm_mounts
-            .insert(component_id.to_string(), self.confirm_seq);
-        self.confirm_seq
+    /// Stamp the next mount sequence on an answerable component id.
+    fn stamp_answer(&mut self, component_id: &str) -> u64 {
+        self.answer_seq += 1;
+        self.answer_mounts
+            .insert(component_id.to_string(), self.answer_seq);
+        self.answer_seq
     }
 
-    fn forget_confirm(&mut self, component_id: &str) {
-        self.confirm_mounts.remove(component_id);
-        self.confirm_in_flight.remove(component_id);
+    fn forget_answer(&mut self, component_id: &str) {
+        self.answer_mounts.remove(component_id);
+        self.answer_in_flight.remove(component_id);
         self.confirm_focus.remove(component_id);
     }
 
-    fn clear_confirm_tracking(&mut self) {
-        self.confirm_mounts.clear();
-        self.confirm_in_flight.clear();
+    fn clear_answer_tracking(&mut self) {
+        self.answer_mounts.clear();
+        self.answer_in_flight.clear();
         self.confirm_focus.clear();
     }
 
-    /// Drop confirm tracking for ids no longer shown inline or pinned.
-    fn prune_confirm_tracking(&mut self) {
+    /// Drop answer tracking for ids no longer shown inline or pinned.
+    fn prune_answer_tracking(&mut self) {
         let live: HashSet<String> = self
             .turns
             .iter()
@@ -3442,37 +3445,38 @@ impl ChatComponent {
                 _ => None,
             })
             .collect();
-        self.confirm_mounts.retain(|id, _| live.contains(id));
-        self.confirm_in_flight.retain(|id, _| live.contains(id));
+        self.answer_mounts.retain(|id, _| live.contains(id));
+        self.answer_in_flight.retain(|id, _| live.contains(id));
         self.confirm_focus.retain(|id, _| live.contains(id));
     }
 
     /// The confirm that answer keys target and its focused button (`true`
     /// for `[Y]`), for highlighting.
     fn focused_confirm(&self) -> Option<(String, bool)> {
-        let id = self.newest_pending_confirm()?;
-        let focus = self.confirm_focus.get(&id).copied().unwrap_or(true);
-        Some((id, focus))
+        let (id, _, _) = self.newest_pending(Some("confirm"))?;
+        let focus = self.confirm_focus.get(id).copied().unwrap_or(true);
+        Some((id.clone(), focus))
     }
 
-    /// Mark a confirm answer in flight for its current mount and ask App to
-    /// post it. The card settles only on `ComponentConfirmResult` `Ok`.
-    fn submit_confirm(&mut self, component_id: String, confirmed: bool) -> Action {
-        let seq = match self.confirm_mounts.get(&component_id) {
+    /// Mark an answer in flight for its current mount and ask App to post it.
+    /// The card settles only on `ComponentAnswerResult` `Ok`.
+    fn submit_answer(&mut self, component_id: String, answer: ComponentAnswer) -> Action {
+        let seq = match self.answer_mounts.get(&component_id) {
             Some(seq) => *seq,
-            None => self.stamp_confirm(&component_id),
+            None => self.stamp_answer(&component_id),
         };
-        self.confirm_in_flight.insert(component_id.clone(), seq);
-        Action::ComponentConfirm {
+        self.answer_in_flight.insert(component_id.clone(), seq);
+        Action::ComponentAnswer {
             component_id,
-            confirmed,
+            answer,
         }
     }
 
-    /// The newest unresolved confirm across the transcript and the pinned
-    /// slot: highest mount sequence first; an unstamped card falls back to its
-    /// transcript index, with the pinned slot after every turn.
-    fn newest_pending_confirm(&self) -> Option<String> {
+    /// The newest unresolved answerable component (restricted to kind `only`
+    /// when given) across the transcript and the pinned slot: highest mount
+    /// sequence first; an unstamped card falls back to its transcript index,
+    /// with the pinned slot after every turn. Returns `(id, kind, props)`.
+    fn newest_pending(&self, only: Option<&str>) -> Option<(&String, &String, &serde_json::Value)> {
         let pinned_pos = self.turns.len();
         self.turns
             .iter()
@@ -3482,24 +3486,32 @@ impl ChatComponent {
                 Turn::Component {
                     id,
                     kind,
+                    props,
                     resolved: None,
-                    ..
-                } if kind == "confirm" => Some(((self.confirm_mounts.get(id).copied(), pos), id)),
+                } if ANSWERABLE_KINDS.contains(&kind.as_str())
+                    && only.map_or(true, |only| only == kind) =>
+                {
+                    Some((
+                        (self.answer_mounts.get(id).copied(), pos),
+                        (id, kind, props),
+                    ))
+                }
                 _ => None,
             })
             .max_by_key(|(key, _)| *key)
-            .map(|(_, id)| id.clone())
+            .map(|(_, found)| found)
     }
 
-    /// Settle the newest unresolved confirm with this id, pinned first.
-    fn settle_confirm(&mut self, component_id: &str, confirmed: bool) -> bool {
+    /// Settle the newest unresolved component of the answer's kind with this
+    /// id, pinned first.
+    fn settle_answer(&mut self, component_id: &str, answer: &ComponentAnswer) -> bool {
         for turn in self.pinned.iter_mut().chain(self.turns.iter_mut().rev()) {
             if let Turn::Component {
                 id, kind, resolved, ..
             } = turn
             {
-                if id == component_id && kind == "confirm" && resolved.is_none() {
-                    *resolved = Some(confirmed);
+                if id == component_id && kind == answer.kind() && resolved.is_none() {
+                    *resolved = Some(answer.clone());
                     return true;
                 }
             }
@@ -3515,7 +3527,7 @@ impl ChatComponent {
         self.clear_tool_ui_state();
         self.pinned = None;
         self.pinned_visible = true;
-        self.clear_confirm_tracking();
+        self.clear_answer_tracking();
         self.queued_prompts.clear();
         self.clear_queue_pause();
         self.last_wrapped_rows = None;
@@ -4017,11 +4029,14 @@ impl Component for ChatComponent {
             // Ctrl-Y/Ctrl-N stay on the permission and yank path; Alt is not
             // a confirm answer.
             if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT {
-                if let Some(component_id) = self.newest_pending_confirm() {
-                    if self.confirm_in_flight.contains_key(&component_id) {
+                if let Some((component_id, _, _)) = self.newest_pending(Some("confirm")) {
+                    let component_id = component_id.clone();
+                    if self.answer_in_flight.contains_key(&component_id) {
                         return None;
                     }
-                    return Some(self.submit_confirm(component_id, confirmed));
+                    return Some(
+                        self.submit_answer(component_id, ComponentAnswer::Confirm(confirmed)),
+                    );
                 }
             }
         }
@@ -4036,9 +4051,11 @@ impl Component for ChatComponent {
             && !self.dictation.replaces_composer()
         {
             if let Some((component_id, focus)) = self.focused_confirm() {
-                if !self.confirm_in_flight.contains_key(&component_id) {
+                if !self.answer_in_flight.contains_key(&component_id) {
                     if key.code == KeyCode::Enter {
-                        return Some(self.submit_confirm(component_id, focus));
+                        return Some(
+                            self.submit_answer(component_id, ComponentAnswer::Confirm(focus)),
+                        );
                     }
                     self.confirm_focus.insert(component_id, !focus);
                     return None;
@@ -4532,19 +4549,19 @@ impl Component for ChatComponent {
                 self.push_beam(url);
                 return None;
             }
-            Action::ComponentConfirmResult {
+            Action::ComponentAnswerResult {
                 component_id,
-                confirmed,
+                answer,
                 result,
             } => {
-                let submitted = self.confirm_in_flight.remove(component_id);
+                let submitted = self.answer_in_flight.remove(component_id);
                 // Only the mount that submitted the answer may settle; a
                 // replacement card stays answerable. Errors leave the card
                 // unresolved so the operator can answer again.
                 if result.is_ok()
                     && submitted.is_some()
-                    && submitted == self.confirm_mounts.get(component_id).copied()
-                    && self.settle_confirm(component_id, *confirmed)
+                    && submitted == self.answer_mounts.get(component_id).copied()
+                    && self.settle_answer(component_id, answer)
                 {
                     self.scroll_back = 0;
                 }
@@ -5057,14 +5074,14 @@ impl Component for ChatComponent {
                             resolved: None,
                         });
                     }
-                    if kind == "confirm" {
+                    if ANSWERABLE_KINDS.contains(&kind.as_str()) {
                         // A new mount must not be settled by the previous
                         // mount's answer.
-                        self.confirm_in_flight.remove(component_id);
+                        self.answer_in_flight.remove(component_id);
                         self.confirm_focus.remove(component_id);
-                        self.stamp_confirm(component_id);
+                        self.stamp_answer(component_id);
                     } else {
-                        self.forget_confirm(component_id);
+                        self.forget_answer(component_id);
                     }
                 }
                 AgentTurnEvent::ComponentUnmount { component_id, .. } => {
@@ -5076,7 +5093,7 @@ impl Component for ChatComponent {
                     self.turns.retain(
                         |turn| !matches!(turn, Turn::Component { id, .. } if id == component_id),
                     );
-                    self.forget_confirm(component_id);
+                    self.forget_answer(component_id);
                 }
                 AgentTurnEvent::TurnFinished {
                     turn_id,
@@ -5253,7 +5270,7 @@ impl Component for ChatComponent {
 
         // ── pinned component (between transcript and composer) ───────────────
         let focused_confirm = self.focused_confirm();
-        let confirm_focus_of = |id: &str, kind: &str, resolved: &Option<bool>| {
+        let confirm_focus_of = |id: &str, kind: &str, resolved: &Option<ComponentAnswer>| {
             focused_confirm
                 .as_ref()
                 .filter(|(fid, _)| fid == id && kind == "confirm" && resolved.is_none())
@@ -5473,8 +5490,8 @@ impl Component for ChatComponent {
                     props,
                     resolved,
                 } => {
-                    if kind == "confirm" && resolved.is_some() {
-                        let confirmed = resolved.unwrap_or(false);
+                    if let Some(ComponentAnswer::Confirm(confirmed)) = resolved {
+                        let confirmed = *confirmed;
                         let (mark, color) = if confirmed {
                             (g("✓", "+"), theme::GREEN)
                         } else {
@@ -11339,22 +11356,22 @@ mod tests {
         }))
     }
 
-    fn confirm_result(id: &str, confirmed: bool, result: Result<(), String>) -> Action {
-        Action::ComponentConfirmResult {
+    fn answer_result(id: &str, confirmed: bool, result: Result<(), String>) -> Action {
+        Action::ComponentAnswerResult {
             component_id: id.into(),
-            confirmed,
+            answer: ComponentAnswer::Confirm(confirmed),
             result,
         }
     }
 
-    fn confirm_state(chat: &ChatComponent, id: &str) -> Option<bool> {
+    fn answer_state(chat: &ChatComponent, id: &str) -> Option<ComponentAnswer> {
         chat.turns
             .iter()
             .chain(chat.pinned.iter())
             .find_map(|turn| match turn {
                 Turn::Component {
                     id: cid, resolved, ..
-                } if cid == id => Some(*resolved),
+                } if cid == id => Some(resolved.clone()),
                 _ => None,
             })
             .expect("confirm mounted")
@@ -11363,8 +11380,8 @@ mod tests {
     fn is_confirm(action: &Option<Action>, id: &str, want: bool) -> bool {
         matches!(
             action,
-            Some(Action::ComponentConfirm { component_id, confirmed })
-                if component_id == id && *confirmed == want
+            Some(Action::ComponentAnswer { component_id, answer })
+                if component_id == id && *answer == ComponentAnswer::Confirm(want)
         )
     }
 
@@ -11375,11 +11392,11 @@ mod tests {
 
         let first = chat.handle_key(key(KeyCode::Char('y')));
         assert!(is_confirm(&first, "c1", true), "{first:?}");
-        assert_eq!(confirm_state(&chat, "c1"), None);
+        assert_eq!(answer_state(&chat, "c1"), None);
 
         assert!(chat.handle_key(key(KeyCode::Char('y'))).is_none());
         assert!(chat.handle_key(key(KeyCode::Char('n'))).is_none());
-        assert_eq!(confirm_state(&chat, "c1"), None);
+        assert_eq!(answer_state(&chat, "c1"), None);
         assert!(chat.input.is_empty(), "{:?}", chat.input);
     }
 
@@ -11394,7 +11411,7 @@ mod tests {
         chat.update(&confirm_render("c2", "drop it", false));
         let n = chat.handle_key(key(KeyCode::Char('n')));
         assert!(is_confirm(&n, "c2", false), "{n:?}");
-        assert_eq!(confirm_state(&chat, "c2"), None);
+        assert_eq!(answer_state(&chat, "c2"), None);
     }
 
     #[test]
@@ -11403,15 +11420,15 @@ mod tests {
         chat.update(&confirm_render("c1", "ship it", false));
         let ctrl_y = chat.handle_key(ctrl('y'));
         assert!(
-            !matches!(ctrl_y, Some(Action::ComponentConfirm { .. })),
+            !matches!(ctrl_y, Some(Action::ComponentAnswer { .. })),
             "{ctrl_y:?}"
         );
         let alt_y = chat.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT));
         assert!(
-            !matches!(alt_y, Some(Action::ComponentConfirm { .. })),
+            !matches!(alt_y, Some(Action::ComponentAnswer { .. })),
             "{alt_y:?}"
         );
-        assert_eq!(confirm_state(&chat, "c1"), None);
+        assert_eq!(answer_state(&chat, "c1"), None);
         // Neither key put the card in flight: a plain Y still answers it.
         let y = chat.handle_key(key(KeyCode::Char('y')));
         assert!(is_confirm(&y, "c1", true), "{y:?}");
@@ -11429,8 +11446,11 @@ mod tests {
             assert!(is_confirm(&action, "c1", confirmed), "{action:?}");
             chat.scroll_back = 5;
 
-            chat.update(&confirm_result("c1", confirmed, Ok(())));
-            assert_eq!(confirm_state(&chat, "c1"), Some(confirmed));
+            chat.update(&answer_result("c1", confirmed, Ok(())));
+            assert_eq!(
+                answer_state(&chat, "c1"),
+                Some(ComponentAnswer::Confirm(confirmed))
+            );
             assert_eq!(chat.scroll_back, 0);
             let screen = render_chat_to_string(&mut chat, 80, 20);
             assert!(screen.contains(&label), "{screen}");
@@ -11448,8 +11468,8 @@ mod tests {
         assert!(is_confirm(&first, "c1", true), "{first:?}");
         chat.scroll_back = 3;
 
-        chat.update(&confirm_result("c1", true, Err("HTTP 500".into())));
-        assert_eq!(confirm_state(&chat, "c1"), None);
+        chat.update(&answer_result("c1", true, Err("HTTP 500".into())));
+        assert_eq!(answer_state(&chat, "c1"), None);
         assert_eq!(chat.scroll_back, 3);
 
         let retry = chat.handle_key(key(KeyCode::Char('n')));
@@ -11464,8 +11484,11 @@ mod tests {
 
         let first = chat.handle_key(key(KeyCode::Char('y')));
         assert!(is_confirm(&first, "pin", true), "{first:?}");
-        chat.update(&confirm_result("pin", true, Ok(())));
-        assert_eq!(confirm_state(&chat, "pin"), Some(true));
+        chat.update(&answer_result("pin", true, Ok(())));
+        assert_eq!(
+            answer_state(&chat, "pin"),
+            Some(ComponentAnswer::Confirm(true))
+        );
 
         let second = chat.handle_key(key(KeyCode::Char('n')));
         assert!(is_confirm(&second, "inline", false), "{second:?}");
@@ -11479,8 +11502,8 @@ mod tests {
         assert!(is_confirm(&first, "c1", true), "{first:?}");
 
         chat.update(&confirm_render("c1", "second", false));
-        chat.update(&confirm_result("c1", true, Ok(())));
-        assert_eq!(confirm_state(&chat, "c1"), None);
+        chat.update(&answer_result("c1", true, Ok(())));
+        assert_eq!(answer_state(&chat, "c1"), None);
 
         let retry = chat.handle_key(key(KeyCode::Char('n')));
         assert!(is_confirm(&retry, "c1", false), "{retry:?}");
@@ -11489,7 +11512,7 @@ mod tests {
     // ── confirm button focus (#1732) ────────────────────────────────────────
 
     fn is_any_confirm(action: &Option<Action>) -> bool {
-        matches!(action, Some(Action::ComponentConfirm { .. }))
+        matches!(action, Some(Action::ComponentAnswer { .. }))
     }
 
     #[test]
@@ -11500,7 +11523,7 @@ mod tests {
 
         let enter = chat.handle_key(key(KeyCode::Enter));
         assert!(is_confirm(&enter, "c1", true), "{enter:?}");
-        assert_eq!(confirm_state(&chat, "c1"), None);
+        assert_eq!(answer_state(&chat, "c1"), None);
 
         // In flight: focus keys and Enter no longer drive the card.
         assert!(!is_any_confirm(&chat.handle_key(key(KeyCode::Enter))));
@@ -11518,7 +11541,7 @@ mod tests {
         assert!(is_confirm(&decline, "c1", false), "{decline:?}");
 
         // A failed post leaves the card answerable with its focus kept.
-        chat.update(&confirm_result("c1", false, Err("HTTP 500".into())));
+        chat.update(&answer_result("c1", false, Err("HTTP 500".into())));
         assert_eq!(chat.focused_confirm(), Some(("c1".to_string(), false)));
         assert!(chat.handle_key(key(KeyCode::Left)).is_none());
         let confirm = chat.handle_key(key(KeyCode::Enter));
@@ -11570,14 +11593,20 @@ mod tests {
         chat.update(&confirm_render("c1", "ship it", false));
         let enter = chat.handle_key(key(KeyCode::Enter));
         assert!(is_confirm(&enter, "c1", true), "{enter:?}");
-        chat.update(&confirm_result("c1", true, Ok(())));
-        assert_eq!(confirm_state(&chat, "c1"), Some(true));
+        chat.update(&answer_result("c1", true, Ok(())));
+        assert_eq!(
+            answer_state(&chat, "c1"),
+            Some(ComponentAnswer::Confirm(true))
+        );
         assert_eq!(chat.focused_confirm(), None);
 
         for code in [KeyCode::Left, KeyCode::Right, KeyCode::Enter] {
             assert!(!is_any_confirm(&chat.handle_key(key(code))), "{code:?}");
         }
-        assert_eq!(confirm_state(&chat, "c1"), Some(true));
+        assert_eq!(
+            answer_state(&chat, "c1"),
+            Some(ComponentAnswer::Confirm(true))
+        );
     }
 
     #[test]
@@ -11590,6 +11619,6 @@ mod tests {
         assert_eq!(chat.cursor, Some(4));
         assert_eq!(chat.focused_confirm(), Some(("c1".to_string(), true)));
         assert!(!is_any_confirm(&chat.handle_key(key(KeyCode::Enter))));
-        assert_eq!(confirm_state(&chat, "c1"), None);
+        assert_eq!(answer_state(&chat, "c1"), None);
     }
 }

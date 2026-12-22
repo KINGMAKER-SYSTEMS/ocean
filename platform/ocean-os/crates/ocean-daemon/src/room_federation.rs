@@ -12258,3 +12258,24 @@ mod tests {
         server.abort();
     }
 }
+
+#[cfg(test)]
+mod cursor_candidate_retry_tests {
+    use super::cursor_candidate_is_newer_than_stale_mirror;
+
+    #[test]
+    fn cursor_candidate_is_newer_than_stale_mirror_only_retries_strictly_newer_some() {
+        // An authoritative clear observed as None is never resurrected.
+        assert!(!cursor_candidate_is_newer_than_stale_mirror(None, 5));
+        // Strictly newer than the observed cursor is retried.
+        assert!(cursor_candidate_is_newer_than_stale_mirror(Some(4), 5));
+        // Equal or older candidates are not retried.
+        assert!(!cursor_candidate_is_newer_than_stale_mirror(Some(5), 5));
+        assert!(!cursor_candidate_is_newer_than_stale_mirror(Some(6), 5));
+        // Boundary: any Some below u64::MAX is exceeded by u64::MAX.
+        assert!(cursor_candidate_is_newer_than_stale_mirror(
+            Some(0),
+            u64::MAX
+        ));
+    }
+}
