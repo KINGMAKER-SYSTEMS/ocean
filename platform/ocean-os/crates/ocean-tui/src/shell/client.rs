@@ -1125,6 +1125,26 @@ pub fn confirm_component_event_body(
     component_event_body(session_id, component_id, confirm_event_payload(confirmed))
 }
 
+/// Build the `POST /v1/component/event` JSON payload for a `choice`
+/// component submit. `selected` keeps its order; `other` is included only
+/// when `Some`.
+pub fn choice_component_event_body(
+    session_id: AgentSessionId,
+    component_id: &str,
+    selected: &[String],
+    other: Option<&str>,
+) -> serde_json::Value {
+    let data = match other {
+        Some(other) => serde_json::json!({ "selected": selected, "other": other }),
+        None => serde_json::json!({ "selected": selected }),
+    };
+    component_event_body(
+        session_id,
+        component_id,
+        serde_json::json!({ "type": "submit", "data": data }),
+    )
+}
+
 fn extract_component_event_error(body: &str) -> Option<String> {
     let raw = if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
         value
@@ -3805,6 +3825,57 @@ pub(crate) mod tests {
         assert_eq!(body["session_id"], session_id.to_string());
         assert_eq!(body["component_id"], "cmp-select-1");
         assert_eq!(body["event"], event);
+    }
+
+    #[test]
+    fn choice_component_event_body_keeps_selected_order() {
+        let session_id = AgentSessionId(uuid::Uuid::from_u128(0x2502));
+        let selected = vec!["zeta".to_string(), "alpha".to_string(), "mid".to_string()];
+
+        let body = choice_component_event_body(session_id, "cmp-choice-1", &selected, None);
+
+        assert_eq!(body["session_id"], session_id.to_string());
+        assert_eq!(body["component_id"], "cmp-choice-1");
+        assert_eq!(body["event"]["type"], "submit");
+        assert_eq!(
+            body["event"]["data"]["selected"],
+            serde_json::json!(["zeta", "alpha", "mid"])
+        );
+    }
+
+    #[test]
+    fn choice_component_event_body_omits_other_when_none() {
+        let session_id = AgentSessionId(uuid::Uuid::from_u128(0x2503));
+        let selected = vec!["a".to_string()];
+
+        let body = choice_component_event_body(session_id, "cmp-choice-2", &selected, None);
+
+        assert_eq!(
+            body["event"],
+            serde_json::json!({ "type": "submit", "data": { "selected": ["a"] } })
+        );
+        assert!(body["event"]["data"].get("other").is_none());
+    }
+
+    #[test]
+    fn choice_component_event_body_includes_other_when_some() {
+        let session_id = AgentSessionId(uuid::Uuid::from_u128(0x2504));
+        let selected: Vec<String> = Vec::new();
+
+        let body = choice_component_event_body(
+            session_id,
+            "cmp-choice-3",
+            &selected,
+            Some("write-in answer"),
+        );
+
+        assert_eq!(
+            body["event"],
+            serde_json::json!({
+                "type": "submit",
+                "data": { "selected": [], "other": "write-in answer" }
+            })
+        );
     }
 
     fn model_with_levels(levels: &[&str]) -> ModelEntry {
