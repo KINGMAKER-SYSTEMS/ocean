@@ -327,6 +327,15 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 
 - Run `cargo test -p ocean-runtime context_checkpoint::` for repeated compaction, tool-result boundaries, checkpoints and rewinds.
 
+- `tests/search_parity.rs` runs `grep` and the standalone `ocean-search` engine
+  on the same folders and records every difference. `ocean-search` is a
+  dev-dependency for this test only. A change to either side that alters a
+  recorded result updates its case. Run
+  `cargo test --locked -p ocean-runtime --test search_parity`, with a temporary
+  folder that is outside every git repository. The ignored
+  `real_folder` test replays a private list of searches; keep that list out of
+  the repository.
+
 - Run `cargo test -p ocean-runtime error::tests` for HTTP status propagation and the max-turn and timeout messages.
 
 - Run `cargo test -p ocean-runtime resource_uri` for scheme parsing, kind lookup,
