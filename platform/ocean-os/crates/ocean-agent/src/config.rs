@@ -412,8 +412,40 @@ impl BrowserSection {
                 anyhow::bail!("[browser] backend = \"remote\" needs an http(s) pool_url");
             }
         }
+        if let Some(seed) = &self.seed_profile {
+            if is_everyday_chrome_profile(seed) {
+                anyhow::bail!(
+                    "[browser] seed_profile must not be an everyday Chrome profile; \
+                     copy it to a dedicated directory first"
+                );
+            }
+            // The remote backend sends the path to the pool, which resolves it
+            // on its own host, so only a local seed must exist here.
+            if self.backend == BrowserBackend::Local && !seed.is_dir() {
+                anyhow::bail!(
+                    "[browser] seed_profile {} must be an existing directory",
+                    seed.display()
+                );
+            }
+        }
         Ok(())
     }
+}
+
+/// True when `path` is (or sits inside) a location where the operator's
+/// everyday Chrome keeps its profile on macOS, Linux or Windows.
+fn is_everyday_chrome_profile(path: &Path) -> bool {
+    let normalized = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    [
+        "library/application support/google/chrome",
+        ".config/google-chrome",
+        "appdata/local/google/chrome/user data",
+    ]
+    .iter()
+    .any(|marker| normalized.contains(marker))
 }
 
 /// The `[offshore]` table: the remote Ocean daemon the offshore tool family
@@ -950,10 +982,41 @@ mod tests {
             ("[browser]\nbackend = \"cloud\"", "unknown variant"),
             ("[browser]\nlocal_mode = \"private\"", "unknown variant"),
             ("[browser]\ntoken = \"secret\"", "unknown field"),
+            (
+                "[browser]\nseed_profile = \"/definitely/not/here\"",
+                "existing directory",
+            ),
+            (
+                "[browser]\nseed_profile = \"/home/u/.config/google-chrome/Default\"",
+                "everyday Chrome profile",
+            ),
+            (
+                "[browser]\nseed_profile = \"/Users/u/Library/Application Support/Google/Chrome\"",
+                "everyday Chrome profile",
+            ),
+            (
+                "[browser]\nseed_profile = \"C:\\\\Users\\\\u\\\\AppData\\\\Local\\\\Google\\\\Chrome\\\\User Data\"",
+                "everyday Chrome profile",
+            ),
         ] {
             let error = format!("{:#}", load_toml(body).unwrap_err());
             assert!(error.contains(expected), "{body}: {error}");
         }
+    }
+
+    #[test]
+    fn browser_section_accepts_an_existing_seed_profile_directory() {
+        let seed = std::env::temp_dir().join(format!("ocean-cfg-seed-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&seed).unwrap();
+        let body = format!(
+            "[browser]\nheadful = true\nseed_profile = {:?}\nmax_sessions = 2\nidle_secs = 30",
+            seed.to_string_lossy()
+        );
+        let browser = load_toml(&body).unwrap().browser;
+        let _ = std::fs::remove_dir_all(&seed);
+        assert!(browser.headful);
+        assert_eq!(browser.seed_profile.as_deref(), Some(seed.as_path()));
+        assert_eq!((browser.max_sessions, browser.idle_secs), (2, 30));
     }
 
     #[test]
