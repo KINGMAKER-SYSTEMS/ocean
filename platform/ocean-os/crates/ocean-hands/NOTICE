@@ -1,0 +1,13 @@
+# Notices
+
+`ocean-hands` copies code and tests from the MIT-licensed Freefall project,
+<https://github.com/walidboulanouar/freefall>, pinned at commit `67d3757`:
+
+- `src/lines/` and `tests/lines_*.rs` from `clients/brain/lines`
+- `src/pycompat/` from `clients/brain/pycompat`
+
+Copyright (c) 2026 Freefall contributors
+
+The copies differ from their source only in module paths, comments, and one
+type name in `src/pycompat/re.rs`, so they build with the `fancy-regex` version
+Ocean already uses. See `LICENSE` for the MIT terms.

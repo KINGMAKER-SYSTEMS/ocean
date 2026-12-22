@@ -1,0 +1,27 @@
+[package]
+name = "ocean-hands"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Computer-control parts for Ocean OS: the command lines a model writes to act on a screen"
+
+[lints.rust]
+warnings = "deny"
+
+# Style only: Freefall supports Rust 1.85, which lacks the newer helpers these
+# lints suggest. Allowed so the copies keep matching their source.
+[lints.clippy]
+manual_is_multiple_of = "allow"
+manual_pop_if = "allow"
+
+[dependencies]
+# Freefall's rules use look-around, which `regex` does not have.
+fancy-regex = "0.16"
+serde_json.workspace = true
+
+[dev-dependencies]
+# The fixture's floats must parse to the exact doubles Python wrote.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
