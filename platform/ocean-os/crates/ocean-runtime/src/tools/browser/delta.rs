@@ -146,7 +146,7 @@ fn render_delta(before: Option<&PageState>, after: Option<&PageState>) -> String
         lines.push("clicked element is gone".into());
     }
     if lines.is_empty() {
-        lines.push("no visible change".into());
+        lines.push("no change to the address, title or focus".into());
     }
     let text = lines.join("\n");
     match text.char_indices().nth(MAX_DELTA_CHARS) {
@@ -205,7 +205,7 @@ mod tests {
         let long = "é".repeat(200);
         let cut_value = format!("focused: input#email (text) value=\"{}…\"", "é".repeat(120));
         for (after, expected) in [
-            (page(), "no visible change"),
+            (page(), "no change to the address, title or focus"),
             (
                 PageState {
                     url: "http://site.test/b".into(),

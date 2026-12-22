@@ -104,7 +104,7 @@ action on the first line and what it changed below, one line for each:
 - `title: "<new title>"`
 - `focused: <tag>#<name or id> (<input type>) value="<text>"`, or `focused: nothing`
 - `clicked element is gone`
-- `no visible change`, when there is none of the above
+- `no change to the address, title or focus`, when there is none of the above
 - `(page state unavailable)`, when the page could not be read; the action itself
   still counts as done
 
