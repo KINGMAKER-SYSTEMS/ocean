@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import AVFoundation
 import Darwin
 
 /// Shutdown: release everything, hide the overlay, stop audio, clean the cache.
@@ -76,6 +77,21 @@ while let a = argv.next() {
     case "--guard-ms":
         guard let v = argv.next(), let d = Double(v) else { dlog("--guard-ms needs a number"); exit(2) }
         Safety.shared.setGuardMs(d)
+    case "--ask-access":
+        // Only ever run by the person, to set a Mac up: macOS shows its own prompts
+        // (or lists the app in System Settings) and the person decides. Nothing here
+        // grants anything, and normal running never asks.
+        _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+        _ = CGRequestScreenCaptureAccess()
+        _ = CGRequestListenEventAccess()
+        _ = CGRequestPostEventAccess()
+        let answered = DispatchSemaphore(value: 0)
+        AVCaptureDevice.requestAccess(for: .audio) { _ in answered.signal() }
+        _ = answered.wait(timeout: .now() + 90)
+        let have = [("Accessibility", AXIsProcessTrusted()), ("Screen Recording", CGPreflightScreenCaptureAccess()),
+                    ("Input Monitoring", CGPreflightListenEventAccess()), ("Microphone", Listener.micStatus() == "granted")]
+        for (name, ok) in have { print("\(ok ? "ok     " : "MISSING")  \(name)") }
+        exit(have.allSatisfy { $0.1 } ? 0 : 1)
     case "--selftest-pure":
         // Table-driven checks of the pure safety decisions (Policy.swift).
         // Shows nothing, posts nothing, reads nothing from the screen.
@@ -84,7 +100,7 @@ while let a = argv.next() {
         FileHandle.standardError.write(Data("deskd \(deskdVersion)\n".utf8))
         exit(0)
     case "-h", "--help":
-        FileHandle.standardError.write(Data("usage: deskd [--socket PATH [--socket-only]] [--guard-ms N] | --selftest-pure\n".utf8))
+        FileHandle.standardError.write(Data("usage: deskd [--socket PATH [--socket-only]] [--guard-ms N] | --ask-access | --selftest-pure\n".utf8))
         exit(0)
     default:
         dlog("unknown argument \(a)")

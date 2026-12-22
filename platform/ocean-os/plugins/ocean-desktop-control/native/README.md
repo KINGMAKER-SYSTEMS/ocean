@@ -99,7 +99,9 @@ responsible for itself and needs its own grants, keyed to its code signature: ad
 the identity on every rebuild, so sign it with a stable identity or wrap it in an app bundle before asking for grants. The
 embedded Info.plist (bundle id `systems.kingmaker.ocean.deskd`, microphone and speech usage strings) is there so a future
 microphone prompt does not abort the process. deskd never asks for Microphone or Speech Recognition; `hello` reports their
-status and `listen.start` refuses with `not_permitted` until they are granted elsewhere.
+status and `listen.start` refuses with `not_permitted` until they are granted elsewhere. The one exception is
+`deskd --ask-access`, run by the person to set a Mac up: it has macOS show its own prompts for Accessibility, Screen
+Recording, Input Monitoring and the microphone, prints what is still missing, and exits.
 
 ## Known limits
 
