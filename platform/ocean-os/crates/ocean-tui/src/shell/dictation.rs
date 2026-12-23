@@ -40,6 +40,50 @@ pub fn max_capture_secs() -> u64 {
     max_capture_secs_from(raw.as_deref())
 }
 
+/// When a finished transcript should submit through the same path as Enter.
+///
+/// `Hold` (the default) sends only hold-to-talk captures. `Always` sends every
+/// finished transcript. `Never` leaves the text in the composer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VoiceSend {
+    #[default]
+    Hold,
+    Always,
+    Never,
+}
+
+impl VoiceSend {
+    /// Parse `OCEAN_VOICE_SEND`. Trimmed and case-insensitive.
+    /// `always`/`on`/`1`/`true` → [`Always`](Self::Always);
+    /// `never`/`off`/`0`/`false` → [`Never`](Self::Never);
+    /// unset or unknown → [`Hold`](Self::Hold).
+    pub fn from_raw(raw: Option<&str>) -> Self {
+        let Some(value) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+            return Self::Hold;
+        };
+        match value.to_ascii_lowercase().as_str() {
+            "always" | "on" | "1" | "true" => Self::Always,
+            "never" | "off" | "0" | "false" => Self::Never,
+            _ => Self::Hold,
+        }
+    }
+
+    /// Read [`from_raw`](Self::from_raw) from `OCEAN_VOICE_SEND`.
+    pub fn from_env() -> Self {
+        let raw = std::env::var("OCEAN_VOICE_SEND").ok();
+        Self::from_raw(raw.as_deref())
+    }
+
+    /// `Hold` sends only hold-to-talk (`!toggle`). `Always` sends. `Never` does not.
+    pub fn sends(self, toggle: bool) -> bool {
+        match self {
+            Self::Hold => !toggle,
+            Self::Always => true,
+            Self::Never => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum CaptureCommand {
     Finish,
@@ -720,5 +764,31 @@ mod tests {
         assert_eq!(terminal_app_name_from(Some("tmux")), None);
         assert_eq!(terminal_app_name_from(Some("  ")), None);
         assert_eq!(terminal_app_name_from(None), None);
+    }
+
+    #[test]
+    fn voice_send_from_raw_parses_known_values_and_defaults_unknown() {
+        assert_eq!(VoiceSend::from_raw(None), VoiceSend::Hold);
+        assert_eq!(VoiceSend::from_raw(Some("")), VoiceSend::Hold);
+        assert_eq!(VoiceSend::from_raw(Some("   ")), VoiceSend::Hold);
+        assert_eq!(VoiceSend::from_raw(Some("hold")), VoiceSend::Hold);
+        assert_eq!(VoiceSend::from_raw(Some("maybe")), VoiceSend::Hold);
+        for raw in ["always", "ALWAYS", " on ", "1", "True"] {
+            assert_eq!(VoiceSend::from_raw(Some(raw)), VoiceSend::Always, "{raw}");
+        }
+        for raw in ["never", "NEVER", " off ", "0", "False"] {
+            assert_eq!(VoiceSend::from_raw(Some(raw)), VoiceSend::Never, "{raw}");
+        }
+        assert_eq!(VoiceSend::default(), VoiceSend::Hold);
+    }
+
+    #[test]
+    fn voice_send_sends_hold_only_for_hold_to_talk() {
+        assert!(VoiceSend::Hold.sends(false));
+        assert!(!VoiceSend::Hold.sends(true));
+        assert!(VoiceSend::Always.sends(false));
+        assert!(VoiceSend::Always.sends(true));
+        assert!(!VoiceSend::Never.sends(false));
+        assert!(!VoiceSend::Never.sends(true));
     }
 }
