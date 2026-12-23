@@ -220,7 +220,12 @@ async fn terminal_provider_error_is_visible_in_request_and_session() {
 
         let ack: Value = client
             .post(format!("{base}/v1/agent/turns"))
-            .json(&json!({"prompt": "ping", "cwd": root, "client_type": "test"}))
+            .json(&json!({
+                "prompt": "ping",
+                "cwd": root,
+                "client_type": "test",
+                "message_id": uuid::Uuid::new_v4(),
+            }))
             .send()
             .await
             .unwrap()
@@ -297,6 +302,30 @@ async fn terminal_provider_error_is_visible_in_request_and_session() {
         let session: Value = serde_json::from_str(&stored).unwrap();
         assert_eq!(session["last_turn_error"], persisted);
         assert!(!stored.contains("fixture rate limit"));
+
+        // The same holds for the turn's message and its saved row.
+        let message: Value = client
+            .get(format!(
+                "{base}/v1/messages/{}",
+                ack["message_id"].as_str().unwrap()
+            ))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(message["state"], "failed", "{message}");
+        assert_eq!(message["result"]["error"], error, "{message}");
+        let saved: String = rusqlite::Connection::open(root.join("config/rooms.db"))
+            .unwrap()
+            .query_row("SELECT result FROM session_messages", [], |row| row.get(0))
+            .unwrap();
+        assert!(!saved.contains("fixture rate limit"), "{saved}");
+        let saved: Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(saved["error"], persisted);
         drop(daemon);
         server.abort();
     }

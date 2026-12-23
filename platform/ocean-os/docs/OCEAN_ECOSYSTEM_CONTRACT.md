@@ -141,9 +141,69 @@ again, also after a daemon restart:
   does not know whether the turn has run. Send the same request with the same id
   again, never under a new one. `status` and `session_id` say nothing here.
 
-A turn that a restart cut off is reported as `failed`. Ocean may still continue
-that work once by itself, as a new turn with an id of its own, so check the
-session before sending the work again under a new id.
+A turn that a restart cut off is reported as `failed`, and as `interrupted` by
+`GET /v1/messages/{id}`. Ocean may still continue that work once by itself, as a
+new turn with an id of its own, so check the session before sending the work
+again under a new id.
+
+### Waiting for a turn and reading its result
+
+A caller can wait for a turn that it sent with a `message_id`, and read how it
+ended for 90 days, also after a daemon restart. Use this when `GET /health`
+reports `session_messages` of `2` or more.
+
+```text
+GET /v1/messages/6f1c0c1e-8d0b-4b8e-9a51-0d6a6a0f7b11?after=a81f20c4d97be350&wait=30
+
+200 { "ok": true,
+      "id": "6f1c0c1e-8d0b-4b8e-9a51-0d6a6a0f7b11",
+      "rev": "c07e51b2a3f4d680",    # send it as `after` to wait for the next change
+      "state": "done",              # running, done, failed, cancelled or interrupted
+      "reason": null,               # why, when the turn is not done
+      "session_id": "<id>",
+      "turn_id": "<id>",
+      "attempt": 1,
+      "from_label": "acp-zed",      # the client_type of the request
+      "created_ms": 1797940800000,
+      "started_ms": 1797940800000,
+      "finished_ms": 1797940860412,
+      "question": null,             # always null for now
+      "permissions": [],            # this turn's part of GET /v1/permissions
+      "result": {                   # null while the turn runs
+        "text": "All tests pass now.\n",
+        "error": null,              # the message of a failed turn
+        "truncated": false,
+        "stop_reason": "completed",
+        "model_rounds": 3,
+        "usage": { "input": 1200, "output": 85, ... },
+        "wall_ms": 60412 } }
+```
+
+- Without `after` the answer comes at once. With `after=<rev>&wait=<seconds>`
+  (at most 55) it comes when the `rev` is another one, and otherwise when the
+  time is up. The `rev` changes when the turn ends or asks for a permission, and
+  when a permission is no longer pending. Always send the `rev` of the last
+  answer, so that a caller who can do nothing about it is held again. A daemon
+  that shuts down answers held requests at once.
+- Every state but `running` is final. The state is Ocean's own verdict: a turn
+  that stopped at its round limit is `done` with `stop_reason` `max_turns`, and
+  one that kept repeating the same step is `done` with `repeat`. What that means
+  is up to the caller.
+- `text` is all that the agent said in the turn. Of more than 32 KiB only the
+  end is kept, and `truncated` is true. The session has the whole text.
+- `error` is the message that `GET /v1/requests` shows. A provider's own error
+  text is never saved, so after an hour or a restart `error` is only the kind of
+  failure, such as `provider returned an error (status 429)`.
+- `result` is cleared 7 days after the turn. It is also null when Ocean stopped
+  before it had saved the result. The session still has the text.
+- After 90 days the message is removed, and its id would start a new turn. An
+  unknown id answers `404` `message_not_found`, and so does the id of a refused
+  turn. `503` `message_lookup_failed` means that Ocean could not read the
+  message: ask again.
+
+`GET /v1/messages?session=<id>&state=<state>&limit=<n>` lists messages, newest
+first and at most 200, without `rev`, `question`, `permissions` and `result`.
+All three parameters are optional.
 
 ### Events of note
 

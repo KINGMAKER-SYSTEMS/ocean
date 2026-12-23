@@ -249,6 +249,20 @@ impl PromptResponse {
     pub fn failure_message(&self) -> &str {
         self.terminal_error.as_deref().unwrap_or(&self.stderr)
     }
+
+    /// What may be saved about a failure: the kind, and the HTTP status of a
+    /// provider's refusal, but never the body the provider sent.
+    pub fn saved_failure(&self) -> Option<String> {
+        if self.ok {
+            return None;
+        }
+        Some(match self.code {
+            Some(code) if self.stop_reason == "provider_rejected" => {
+                format!("provider returned an error (status {code})")
+            }
+            _ => self.stop_reason.clone(),
+        })
+    }
 }
 
 /// Response payload for `POST /v1/sessions/{id}/compact`.
@@ -2349,6 +2363,22 @@ mod tests {
             "timeout"
         );
         assert_eq!(failure_response(None, "").failure_message(), "");
+    }
+
+    #[test]
+    fn prompt_response_saved_failure_never_has_the_provider_body() {
+        let body = "provider returned an error (status 429): private body";
+        let mut response = failure_response(Some(body), body);
+        response.code = Some(429);
+        response.stop_reason = "provider_rejected".into();
+        assert_eq!(
+            response.saved_failure().as_deref(),
+            Some("provider returned an error (status 429)")
+        );
+        response.stop_reason = "provider_error".into();
+        assert_eq!(response.saved_failure().as_deref(), Some("provider_error"));
+        response.ok = true;
+        assert_eq!(response.saved_failure(), None);
     }
 
     #[test]

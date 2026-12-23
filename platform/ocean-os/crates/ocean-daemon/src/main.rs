@@ -824,6 +824,8 @@ fn app_router(
         // read from /proc at request time. Credential-free.
         .route("/v1/host", get(host::host))
         .route("/v1/agent/turns", post(agent_turn))
+        .route("/v1/messages", get(session_messages::list))
+        .route("/v1/messages/{id}", get(session_messages::get))
         .route("/v1/agent/voice", post(agent_voice))
         .route("/v1/agent/events", get(agent_events))
         .route("/v1/ocean-buddy/events", post(ocean_buddy_event))
@@ -1466,6 +1468,13 @@ async fn main() -> anyhow::Result<()> {
         state.shutdown.clone(),
     ));
 
+    tokio::spawn(
+        state
+            .session_messages
+            .clone()
+            .clean_up_daily(state.shutdown.clone()),
+    );
+
     // Mesh peers' readiness counts from their last answer: re-list them on a
     // timer so a quiet daemon's picker does not report them unavailable.
     tokio::spawn(local_model_discovery::keep_mesh_peers_warm(
@@ -1995,6 +2004,8 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/identity",
         "GET /v1/host",
         "POST /v1/agent/turns",
+        "GET /v1/messages",
+        "GET /v1/messages/{id}",
         "POST /v1/agent/voice",
         "GET /v1/agent/events",
         "POST /v1/ocean-buddy/events",
@@ -2175,6 +2186,8 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/identity",
             "GET /v1/host",
             "POST /v1/agent/turns",
+            "GET /v1/messages",
+            "GET /v1/messages/{id}",
             "POST /v1/agent/voice",
             "GET /v1/agent/events",
             "POST /v1/ocean-buddy/events",
@@ -2388,7 +2401,8 @@ struct HealthEnvelope {
     /// retention window that never got set looks exactly like a healthy
     /// daemon with nothing to collect.
     room_maintenance: room_maintenance::RoomMaintenanceReport,
-    /// Level of `message_id` support, `1` or more when it is honoured.
+    /// Level of `message_id` support, `1` or more when it is honoured and `2`
+    /// or more when `/v1/messages` serves results.
     session_messages: u32,
     /// Turn outcomes not saved to their message row yet; `0` when healthy.
     message_writes_pending: usize,
@@ -3339,27 +3353,6 @@ fn build_prompt_control(
     cancel: CancellationToken,
     decision_token: Option<String>,
 ) -> PromptControl {
-    build_prompt_control_with_lifecycle(
-        state,
-        request_id,
-        session_id,
-        mode,
-        cancel,
-        decision_token,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_prompt_control_with_lifecycle(
-    state: &AppState,
-    request_id: RequestId,
-    session_id: Option<SessionId>,
-    mode: PermissionMode,
-    cancel: CancellationToken,
-    decision_token: Option<String>,
-    lifecycle: Option<LifecyclePermissionContext>,
-) -> PromptControl {
     build_prompt_control_inner(
         state,
         request_id,
@@ -3367,7 +3360,7 @@ fn build_prompt_control_with_lifecycle(
         mode,
         cancel,
         decision_token,
-        lifecycle,
+        None,
         None,
     )
 }
@@ -6306,8 +6299,9 @@ async fn persist_abandoned_session_turn(
     let lease = runtime.session_operation(session_id).await;
     let result = turn_failure(request_id, session_id, "interrupted");
     persist_session_turn_result(&runtime, &lease, &result);
-    if let Some(message) = message {
+    if let Some(mut message) = message {
         message.finish(&result).await;
+        drop(lease);
     }
 }
 
@@ -6426,11 +6420,14 @@ impl DurableTurnGuard {
     }
 
     /// Settle the caller's message row after [`Self::finish`], while the same
-    /// lease is still held.
-    async fn finish_message(&mut self, result: &ocean_core::PromptResponse) {
-        if let Some(message) = self.message.take() {
-            message.finish(result).await;
-        }
+    /// lease is still held. Drop the message after the lease.
+    async fn finish_message(
+        &mut self,
+        result: &ocean_core::PromptResponse,
+    ) -> Option<session_messages::RunningMessage> {
+        let mut message = self.message.take()?;
+        message.finish(result).await;
+        Some(message)
     }
 }
 
@@ -7986,7 +7983,7 @@ pub(crate) async fn agent_turn_admission(
             .is_some_and(|ctx| ctx.structural_edit_previews),
         decision_token.is_some(),
     );
-    let control = build_prompt_control_with_lifecycle(
+    let control = build_prompt_control_inner(
         &state,
         request_id,
         Some(core_sid(session_id)),
@@ -8000,6 +7997,7 @@ pub(crate) async fn agent_turn_admission(
             turn_id: Some(turn_id.inner()),
             request_id,
         }),
+        message_id.map(|_| state.session_messages.permission_hook()),
     )
     // TASK-40: label the session from the ORIGINAL `prompt` — captured before
     // `guided_prompt` layered on the room/operator guidance, folder-as-agent
@@ -8110,7 +8108,7 @@ pub(crate) async fn agent_turn_admission(
             .await;
         let durable = turn_guard.durable.as_mut().unwrap();
         durable.finish(&session_lease, &res);
-        durable.finish_message(&res).await;
+        let settled_message = durable.finish_message(&res).await;
         drop(steering);
         // Turn is done: drop the in-flight guard before the bridge drain and
         // post-processing so the gauge reflects only executing turns, then fold
@@ -8293,6 +8291,9 @@ pub(crate) async fn agent_turn_admission(
                 }
             }
         }
+        // Whoever waited for this turn may send the session's next one at once.
+        drop(session_lease);
+        drop(settled_message);
     });
     attach_request_handle(&state.requests, request_id, handle).await;
 
@@ -34393,13 +34394,13 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 164 = 158 (through local background Ollama preloading, #1026) plus
+        // 166 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
-        // POST /v1/voice/realtime/session (#1760) and the extension list and
-        // status reads.
+        // POST /v1/voice/realtime/session (#1760), the extension list and
+        // status reads and the two message reads.
         assert_eq!(
             banner.len(),
-            164,
+            166,
             "route baseline changed; review the manifest"
         );
 

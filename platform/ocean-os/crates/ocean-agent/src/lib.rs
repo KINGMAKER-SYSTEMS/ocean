@@ -3031,15 +3031,7 @@ impl AgentRuntime {
             }
             .into(),
         );
-        session.last_turn_error = (!result.ok).then(|| {
-            // Persist the terminal HTTP status, never a raw provider body.
-            if result.stop_reason == "provider_rejected" {
-                if let Some(code) = result.code {
-                    return format!("provider returned an error (status {code})");
-                }
-            }
-            result.stop_reason.clone()
-        });
+        session.last_turn_error = result.saved_failure();
         session.last_turn_model_rounds = Some(result.model_rounds);
         session::save(&self.config_dir, &session)?;
         Ok(())

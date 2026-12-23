@@ -1191,6 +1191,19 @@ impl Harness {
         (status, response.json().await.expect("turn answer JSON"))
     }
 
+    /// Read a turn by its message id; returns the status and the answer.
+    pub async fn get_message(&self, id: &str) -> (u16, Value) {
+        let response = self
+            .client
+            .get(format!("{}/v1/messages/{id}", self.base))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .expect("message read");
+        let status = response.status().as_u16();
+        (status, response.json().await.expect("message JSON"))
+    }
+
     /// Submit a turn; returns its id and the text a healthy stub answers with.
     async fn submit_turn(&mut self) -> Result<Expect, String> {
         self.turns += 1;

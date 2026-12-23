@@ -18,6 +18,7 @@ This crate owns shared protocol types used across Ocean clients, daemon, runtime
   failures retain the existing `message` field.
   Verify `cargo test --locked -p ocean-core request_status_error_is_additive_and_optional`.
 - Prompt responses include a stable terminal reason and integer result code; decode older daemons without either field.
+- `PromptResponse::failure_message` can hold what a provider sent back, so it stays in memory. Whatever is written to disk takes `PromptResponse::saved_failure`.
 - Treat public type changes as cross-crate contract changes.
 - `RoomAgentSchedule.quiet_hours` is optional and defaults absent on legacy
   settings; the UTC window includes both endpoints and can wrap midnight.

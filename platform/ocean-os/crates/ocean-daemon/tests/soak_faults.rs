@@ -350,6 +350,43 @@ async fn message_id_repeated_after_a_kill_returns_the_first_turn() {
     assert_eq!(env.stub.hits(), 3, "a repeat must not reach the model");
 }
 
+/// The result of a turn that finished is still there after the daemon was
+/// killed and came back.
+#[tokio::test]
+async fn message_id_of_a_finished_turn_reads_its_result_after_a_kill() {
+    let harness = Harness::start().await;
+    let env = harness.fault_env();
+    let id = uuid::Uuid::new_v4().to_string();
+    let (status, turn) = harness
+        .post_turn(&serde_json::json!({
+            "message_id": id,
+            "prompt": "soak-turn-1",
+            "cwd": harness.root,
+            "client_type": "test",
+        }))
+        .await;
+    assert_eq!(status, 202, "{turn}");
+    let before = tokio::time::timeout(DEFAULT_DEADLINE, async {
+        loop {
+            let (status, message) = harness.get_message(&id).await;
+            assert_eq!(status, 200, "{message}");
+            if message["state"] != "running" {
+                return message;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the turn never ended");
+    assert_eq!(before["state"], "done", "{before}");
+    assert_eq!(before["result"]["text"], "reply:soak-turn-1\n", "{before}");
+    assert_eq!(before["session_id"], turn["session_id"], "{before}");
+
+    env.daemon.kill();
+    env.daemon.respawn().await;
+    assert_eq!(harness.get_message(&id).await, (200, before));
+}
+
 #[test]
 fn restart_classifier_accepts_one_continuation_and_flags_a_second() {
     let frame = |id: &str, data: serde_json::Value| Frame {

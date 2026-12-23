@@ -262,6 +262,16 @@ target.
   `SessionMessages::open` settles rows a dead daemon left `running` from the
   session file, before intake. A restart may still continue the interrupted
   turn (`turn_continuation.rs`) under a new turn id; the row does not follow it.
+  The final state is saved in one update with the turn's result, which
+  `GET /v1/messages/{id}` returns. A result holds at most 32 KiB of text and
+  never a provider's error body (`PromptResponse::saved_failure`); the live
+  message comes from the request list while that has it. A request held with
+  `after` and `wait` listens to one `Notify` and reads again, and never polls.
+  The permission hook of the turn notifies, and so does dropping the settled
+  `RunningMessage`, which the turn task does last: a waiting caller finds the
+  request list final and the session free. Whatever else changes a `rev` has to
+  notify too. Results go after 7 days and rows after 90 (`clean_up_daily`). The
+  Surface proxy does not forward these routes.
   Turns without a `message_id` use none of this. Verify with
   `cargo test --locked -p ocean-daemon --bin ocean-daemon session_messages` and
   `cargo test --locked -p ocean-daemon --test soak_faults message_id`.

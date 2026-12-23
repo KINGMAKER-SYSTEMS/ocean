@@ -11,6 +11,11 @@
 //!   `message_writes_pending`.
 //! - A row a dead daemon left `running` takes its outcome from the session
 //!   file before the next daemon accepts requests.
+//! - The final state is saved together with the turn's result, so
+//!   `GET /v1/messages/{id}` tells how a turn ended, also after a restart. It
+//!   can wait for the turn to end or to need a permission. A provider's own
+//!   words about a failure are shown while the request list has them and never
+//!   saved.
 //!
 //! A turn without `message_id` never touches any of this.
 
@@ -24,7 +29,10 @@ use std::{
 use anyhow::Context;
 use axum::{
     body::{Body, Bytes},
-    extract::{rejection::JsonRejection, FromRequest, Request},
+    extract::{
+        rejection::{JsonRejection, QueryRejection},
+        FromRequest, Path as UrlPath, Query, Request, State,
+    },
     http::StatusCode,
     Json,
 };
@@ -33,23 +41,37 @@ use ocean_agent::AgentRuntime;
 use ocean_agent_sdk::{
     AgentSessionId, AgentTurnId, AgentTurnRequest, AgentTurnResponse, AgentTurnStatus,
 };
-use ocean_core::{PromptResponse, SessionDetail};
+use ocean_core::{PermissionStatus, PromptResponse, RequestId, SessionDetail, SessionId};
 use ocean_store::{RoomStoreError, SessionMessage, SessionMessageState, SessionMessageStore};
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tokio::{sync::Notify, time::Instant};
 use tokio_stream::StreamExt;
+use tokio_util::sync::CancellationToken;
 
-use super::RequestRegistry;
+use super::{
+    pending_permissions_snapshot, turn_failure, AppState, PermissionWaitHook, RequestRegistry,
+};
 
 /// Reported by `/health` as `session_messages`, so a caller can tell whether
-/// this daemon honours `message_id`.
-pub(crate) const VERSION: u32 = 1;
+/// this daemon honours `message_id` (1) and serves `/v1/messages` (2).
+pub(crate) const VERSION: u32 = 2;
 
 /// The id could not be saved, so nothing ran.
 const NOT_SAVED: &str = "message_not_saved";
 /// The id could not be looked up, so its turn may have run.
 const LOOKUP_FAILED: &str = "message_lookup_failed";
 const CONFLICT: &str = "message_id_conflict";
+const NOT_FOUND: &str = "message_not_found";
+
+/// The most bytes a result keeps of the turn's text. The session has all of it.
+const RESULT_TEXT_LIMIT: usize = 32 * 1024;
+const LONGEST_WAIT_SECS: u64 = 55;
+const LONGEST_LIST: u32 = 200;
+
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+const RESULT_DAYS: u32 = 7;
+const ROW_DAYS: u32 = 90;
 
 const FIRST_RETRY: Duration = Duration::from_secs(1);
 const LAST_RETRY: Duration = Duration::from_secs(60);
@@ -138,6 +160,8 @@ enum Outcome {
     Finished {
         state: SessionMessageState,
         reason: Option<String>,
+        /// JSON for the row; `None` when only the session file knows the end.
+        result: Option<String>,
         finished_ms: i64,
     },
     /// Admission refused before the turn existed: the row goes away.
@@ -154,6 +178,7 @@ impl Outcome {
         Self::Finished {
             state,
             reason: (!result.ok).then(|| result.stop_reason.clone()),
+            result: Some(saved_result(result, state)),
             finished_ms: Utc::now().timestamp_millis(),
         }
     }
@@ -169,6 +194,7 @@ impl Outcome {
             return Self::Finished {
                 state: SessionMessageState::Interrupted,
                 reason: Some("daemon_restarted".into()),
+                result: None,
                 finished_ms: Utc::now().timestamp_millis(),
             };
         };
@@ -182,9 +208,33 @@ impl Outcome {
         Self::Finished {
             state,
             reason,
+            result: None,
             finished_ms,
         }
     }
+}
+
+/// What a row keeps of how its turn ended. The stop reason is the runtime's
+/// own, so a turn stopped at its round limit is `done` with `max_turns`.
+fn saved_result(turn: &PromptResponse, state: SessionMessageState) -> String {
+    // The answer comes last, so a long text loses its beginning.
+    let text = &turn.stdout;
+    let mut start = text.len().saturating_sub(RESULT_TEXT_LIMIT);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    // As in `/v1/requests`, only a failed turn has an error.
+    let failed = state == SessionMessageState::Failed;
+    json!({
+        "text": &text[start..],
+        "error": turn.saved_failure().filter(|_| failed),
+        "truncated": start > 0,
+        "stop_reason": turn.stop_reason,
+        "model_rounds": turn.model_rounds,
+        "usage": turn.usage,
+        "wall_ms": turn.wall_ms,
+    })
+    .to_string()
 }
 
 pub(crate) struct SessionMessages {
@@ -193,6 +243,8 @@ pub(crate) struct SessionMessages {
     admissions: Mutex<HashMap<AgentTurnId, Weak<tokio::sync::Mutex<()>>>>,
     /// Outcomes whose row could not be written yet.
     unsaved: Mutex<HashMap<AgentTurnId, Outcome>>,
+    /// Wakes the held requests when a turn has ended or its permissions change.
+    changed: Notify,
 }
 
 impl SessionMessages {
@@ -201,6 +253,7 @@ impl SessionMessages {
             store: Arc::new(Mutex::new(store)),
             admissions: Mutex::default(),
             unsaved: Mutex::default(),
+            changed: Notify::new(),
         })
     }
 
@@ -251,8 +304,15 @@ impl SessionMessages {
             Outcome::Finished {
                 state,
                 reason,
+                result,
                 finished_ms,
-            } => store.finish(id.0, state, reason.as_deref(), finished_ms),
+            } => store.finish(
+                id.0,
+                state,
+                reason.as_deref(),
+                result.as_deref(),
+                finished_ms,
+            ),
             Outcome::Refused => store.delete(id.0),
         })
         .await
@@ -280,6 +340,53 @@ impl SessionMessages {
         });
     }
 
+    /// For the permission policy of a turn that has a row.
+    pub(crate) fn permission_hook(self: &Arc<Self>) -> PermissionWaitHook {
+        let messages = Arc::clone(self);
+        Arc::new(move |_| messages.changed.notify_waiters())
+    }
+
+    /// Clear old results and remove old rows, now and then every day.
+    pub(crate) async fn clean_up_daily(self: Arc<Self>, shutdown: CancellationToken) {
+        loop {
+            let now = Utc::now();
+            let before = |days: u32| (now - DAY * days).timestamp_millis();
+            let (results, rows) = (before(RESULT_DAYS), before(ROW_DAYS));
+            let cleaned = self.with_store(move |store| store.clean_up(results, rows));
+            if let Err(error) = cleaned.await {
+                tracing::warn!(%error, "could not clean up old messages");
+            }
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                () = tokio::time::sleep(DAY) => {}
+            }
+        }
+    }
+
+    /// The row with an outcome that is not saved yet, and whether it is one of
+    /// a refused turn that is still to be removed.
+    async fn lookup(&self, id: AgentTurnId) -> anyhow::Result<(Option<SessionMessage>, bool)> {
+        // Before the row: a retry writes the row first and forgets the outcome
+        // after it, so the other order can miss both.
+        let unsaved = lock(&self.unsaved).get(&id).cloned();
+        let mut row = self.with_store(move |store| store.get(id.0)).await?;
+        let refused = matches!(unsaved, Some(Outcome::Refused));
+        if let (
+            Some(row),
+            Some(Outcome::Finished {
+                state,
+                reason,
+                result,
+                finished_ms,
+            }),
+        ) = (&mut row, unsaved)
+        {
+            (row.state, row.reason, row.result) = (state, reason, result);
+            row.finished_ms = Some(finished_ms);
+        }
+        Ok((row, refused))
+    }
+
     /// Look a message id up. Waits while another request with the same id is
     /// being admitted, so a repeat gets that request's answer.
     pub(crate) async fn claim(
@@ -300,35 +407,27 @@ impl SessionMessages {
         };
         let admission = admission.lock_owned().await;
         let session_id = submission.request.session_id;
-        // Before the row: a retry writes the row first and forgets the outcome
-        // after it, so the other order can miss both.
-        let unsaved = lock(&self.unsaved).get(&id).cloned();
-        let row = match self.with_store(move |store| store.get(id.0)).await {
-            Ok(row) => row,
+        let (row, refused) = match self.lookup(id).await {
+            Ok(found) => found,
             Err(error) => {
                 tracing::warn!(message_id = %id, %error, "could not look up a message id");
                 let status = StatusCode::SERVICE_UNAVAILABLE;
                 return Claim::refused(status, id, session_id, LOOKUP_FAILED);
             }
         };
-        match (row, unsaved) {
-            (_, Some(Outcome::Refused)) => {
+        match row {
+            _ if refused => {
                 Claim::refused(StatusCode::SERVICE_UNAVAILABLE, id, session_id, NOT_SAVED)
             }
-            (Some(row), _) if row.body_hash != submission.body_hash => {
+            Some(row) if row.body_hash != submission.body_hash => {
                 Claim::refused(StatusCode::CONFLICT, id, session_id, CONFLICT)
             }
-            (Some(mut row), unsaved) => {
-                if let Some(Outcome::Finished { state, reason, .. }) = unsaved {
-                    (row.state, row.reason) = (state, reason);
-                }
-                Claim::repeated(&row)
-            }
+            Some(row) => Claim::repeated(&row),
             // The id names a turn that was sent without one.
-            (None, _) if requests.read().await.contains_key(&id.0) => {
+            None if requests.read().await.contains_key(&id.0) => {
                 Claim::refused(StatusCode::CONFLICT, id, session_id, CONFLICT)
             }
-            (None, _) => Claim::New(MessageClaim {
+            None => Claim::New(MessageClaim {
                 messages: Arc::clone(self),
                 id,
                 body_hash: submission.body_hash.clone(),
@@ -427,6 +526,7 @@ impl MessageClaim {
             created_ms: now,
             started_ms: Some(now),
             finished_ms: None,
+            result: None,
         };
         let saved = self
             .messages
@@ -448,6 +548,9 @@ impl MessageClaim {
 
 /// The saved row of a turn that has not ended. Settle it under the session
 /// lease, so the next turn cannot replace the session file's record first.
+///
+/// Drop it after the lease: that wakes the callers who wait for the turn, and
+/// they may send the session's next one at once.
 pub(crate) struct RunningMessage {
     messages: Arc<SessionMessages>,
     id: AgentTurnId,
@@ -455,38 +558,177 @@ pub(crate) struct RunningMessage {
 }
 
 impl RunningMessage {
-    pub(crate) async fn finish(self, result: &PromptResponse) {
+    pub(crate) async fn finish(&mut self, result: &PromptResponse) {
         self.settle(Outcome::of(result)).await;
     }
 
     /// Admission refused before the session file recorded the turn.
-    pub(crate) async fn refuse(self) {
+    pub(crate) async fn refuse(mut self) {
         self.settle(Outcome::Refused).await;
     }
 
-    async fn settle(mut self, outcome: Outcome) {
+    async fn settle(&mut self, outcome: Outcome) {
         self.settled = true;
         self.messages.settle(self.id, outcome).await;
     }
 }
 
 impl Drop for RunningMessage {
-    /// Nobody settled the row, such as when admission panicked. The session
-    /// file may have recorded the turn, so the id is spent and the turn failed.
     fn drop(&mut self) {
         if self.settled {
+            self.messages.changed.notify_waiters();
             return;
         }
+        // Nobody settled the row, such as when admission panicked. The session
+        // file may have recorded the turn, so the id is spent and the turn failed.
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let (messages, id) = (Arc::clone(&self.messages), self.id);
-            let outcome = Outcome::Finished {
-                state: SessionMessageState::Failed,
-                reason: Some("interrupted".into()),
-                finished_ms: Utc::now().timestamp_millis(),
-            };
-            handle.spawn(async move { messages.settle(id, outcome).await });
+            let turn = turn_failure(id.0, SessionId::default(), "interrupted");
+            handle.spawn(async move {
+                messages.settle(id, Outcome::of(&turn)).await;
+                messages.changed.notify_waiters();
+            });
         }
     }
+}
+
+type ReadError = (StatusCode, Json<Value>);
+
+fn read_error(status: StatusCode, error: &str) -> ReadError {
+    (status, Json(json!({ "ok": false, "error": error })))
+}
+
+fn invalid_query(error: QueryRejection) -> ReadError {
+    let error = format!("invalid query parameters: {error}");
+    read_error(StatusCode::BAD_REQUEST, &error)
+}
+
+fn lookup_failed(error: &anyhow::Error) -> ReadError {
+    tracing::warn!(%error, "could not read messages");
+    read_error(StatusCode::SERVICE_UNAVAILABLE, LOOKUP_FAILED)
+}
+
+/// A row as a list shows it.
+fn listed(row: &SessionMessage) -> Value {
+    json!({
+        "id": row.id,
+        "from_label": row.from_label,
+        "session_id": row.to_session,
+        "state": row.state.as_str(),
+        "reason": row.reason,
+        "turn_id": row.turn_id,
+        "attempt": row.attempt,
+        "created_ms": row.created_ms,
+        "started_ms": row.started_ms,
+        "finished_ms": row.finished_ms,
+    })
+}
+
+/// A short value that differs once the state, the turn or its pending
+/// permissions do. The same tool call asked again has the same permission id,
+/// so the time it was asked counts too.
+fn rev(row: &SessionMessage, permissions: &[PermissionStatus]) -> String {
+    let mut parts: Vec<_> = permissions
+        .iter()
+        .map(|asked| format!("{} {}", asked.permission_id, asked.created_at))
+        .collect();
+    parts.sort();
+    parts.push(format!("{} {}", row.state.as_str(), row.turn_id));
+    let mut rev = format!("{:x}", Sha256::digest(parts.join("\n")));
+    rev.truncate(16);
+    rev
+}
+
+/// The answer to `GET /v1/messages/{id}` as of now.
+async fn show(state: &AppState, id: AgentTurnId) -> Result<Value, ReadError> {
+    let row = match state.session_messages.lookup(id).await {
+        Ok((Some(row), false)) => row,
+        Ok(_) => return Err(read_error(StatusCode::NOT_FOUND, NOT_FOUND)),
+        Err(error) => return Err(lookup_failed(&error)),
+    };
+    let mut pending = Vec::new();
+    if row.state == SessionMessageState::Running {
+        pending = pending_permissions_snapshot(&state.permissions).await;
+        pending.retain(|permission| permission.request_id == row.turn_id);
+    }
+    let mut message = listed(&row);
+    message["ok"] = json!(true);
+    message["rev"] = json!(rev(&row, &pending));
+    message["question"] = Value::Null;
+    message["permissions"] = json!(pending);
+    message["result"] = row
+        .result
+        .and_then(|result| serde_json::from_str(&result).ok())
+        .unwrap_or_default();
+    if !message["result"]["error"].is_null() {
+        // The whole message is only in memory, as for `GET /v1/sessions/{id}`.
+        let requests = state.requests.read().await;
+        let request = requests.get(&row.turn_id);
+        if let Some(error) = request.and_then(|request| request.status.error.as_ref()) {
+            message["result"]["error"] = json!(error);
+        }
+    }
+    Ok(message)
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct WaitQuery {
+    after: Option<String>,
+    wait: Option<u64>,
+}
+
+/// `GET /v1/messages/{id}`: how a turn is doing, or how it ended. With `after`
+/// the answer waits up to `wait` seconds until the message has another `rev`.
+pub(crate) async fn get(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<RequestId>,
+    query: Result<Query<WaitQuery>, QueryRejection>,
+) -> Result<Json<Value>, ReadError> {
+    let Query(WaitQuery { after, wait }) = query.map_err(invalid_query)?;
+    let after = after.as_deref();
+    let wait = wait.unwrap_or(0).min(LONGEST_WAIT_SECS);
+    let until = Instant::now() + Duration::from_secs(wait);
+    let mut waited = wait == 0;
+    loop {
+        // Listen before reading, so a change during the read counts as well.
+        let changed = state.session_messages.changed.notified();
+        let message = show(&state, AgentTurnId(id)).await?;
+        if waited || after.is_none_or(|rev| message["rev"] != rev) {
+            return Ok(Json(message));
+        }
+        tokio::select! {
+            () = changed => {}
+            () = tokio::time::sleep_until(until) => waited = true,
+            () = state.shutdown.cancelled() => waited = true,
+        }
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct ListQuery {
+    session: Option<SessionId>,
+    state: Option<String>,
+    limit: Option<u32>,
+}
+
+/// `GET /v1/messages`: the newest rows as they are saved, without results.
+pub(crate) async fn list(
+    State(state): State<AppState>,
+    query: Result<Query<ListQuery>, QueryRejection>,
+) -> Result<Json<Value>, ReadError> {
+    let Query(query) = query.map_err(invalid_query)?;
+    let filter = query.state.as_deref().map(SessionMessageState::parse);
+    let filter = filter.transpose().map_err(|_| {
+        let error =
+            "invalid state filter: expected running, done, failed, cancelled or interrupted";
+        read_error(StatusCode::BAD_REQUEST, error)
+    })?;
+    let limit = query.limit.unwrap_or(LONGEST_LIST).min(LONGEST_LIST);
+    let messages = state.session_messages;
+    let rows = messages.with_store(move |store| store.list(query.session, filter, limit));
+    let rows = rows.await.map_err(|error| lookup_failed(&error))?;
+    let rows: Vec<_> = rows.iter().map(listed).collect();
+    Ok(Json(json!({ "ok": true, "messages": rows })))
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -497,17 +739,20 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use super::*;
     use crate::{
-        agent_turn, agent_turn_admission, health,
+        agent_turn, agent_turn_admission, app_router,
+        cors::BrowserOrigins,
+        health,
+        host_guard::AllowedHosts,
         tests::{
             canonical_test_workspace, fill_lifecycle_bookkeeping, isolated_room_fixture_state,
             process_env_guard_async, TestEnvRestore,
         },
-        turn_failure, AppState,
+        ORPHANED_TURN_ERROR,
     };
-    use axum::{extract::State, response::IntoResponse, routing::post, Router};
+    use axum::{response::IntoResponse, routing::post, Router};
     use ocean_agent_sdk::AgentTurnEvent;
-    use serde_json::json;
     use std::{future::Future, task::Poll};
+    use tokio::task::JoinHandle;
     use tower::ServiceExt;
     use uuid::Uuid;
 
@@ -581,6 +826,47 @@ mod tests {
             .await
         }
 
+        async fn get(&self, path: &str) -> (StatusCode, Value) {
+            get_from(self.state.clone(), path.to_owned()).await
+        }
+
+        /// The message as a caller reads it.
+        async fn message(&self, id: Uuid) -> Value {
+            let (status, message) = self.get(&format!("/v1/messages/{id}")).await;
+            assert_eq!(status, StatusCode::OK, "{message}");
+            message
+        }
+
+        /// Ask for the message again once it is no longer as `seen`.
+        fn wait_after(&self, seen: &Value) -> JoinHandle<(StatusCode, Value)> {
+            let id = seen["id"].as_str().unwrap();
+            let rev = seen["rev"].as_str().unwrap();
+            let path = format!("/v1/messages/{id}?after={rev}&wait=55");
+            tokio::spawn(get_from(self.state.clone(), path))
+        }
+
+        /// [`Self::wait_after`], with the request already being held.
+        async fn hold(&self, seen: &Value) -> JoinHandle<(StatusCode, Value)> {
+            let held = self.wait_after(seen);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(!held.is_finished(), "nothing has changed yet");
+            held
+        }
+
+        /// The saved row of a turn that the test ends itself.
+        async fn begin(&self, id: Uuid) -> RunningMessage {
+            let request: AgentTurnRequest = serde_json::from_value(self.body(id)).unwrap();
+            let messages = &self.state.session_messages;
+            let claim = messages
+                .claim(AgentTurnId(id), &request.into(), &self.state.requests)
+                .await;
+            let Claim::New(claim) = claim else {
+                panic!("a new id is claimed");
+            };
+            let session = AgentSessionId::new_v4();
+            claim.record(session, Some("test")).await.unwrap()
+        }
+
         fn turns_started(&self) -> usize {
             let (events, _) = self.state.agent_events.subscribe_with_full_replay();
             events
@@ -602,6 +888,41 @@ mod tests {
             .unwrap();
         let app = Router::new().route("/", post(agent_turn)).with_state(state);
         read(app.oneshot(request).await.unwrap()).await
+    }
+
+    async fn get_from(state: AppState, path: String) -> (StatusCode, Value) {
+        let request = Request::get(path).body(Body::empty()).unwrap();
+        send(state, request).await
+    }
+
+    /// Through the daemon's whole router, as a caller comes in.
+    async fn send(state: AppState, request: Request) -> (StatusCode, Value) {
+        let app = app_router(BrowserOrigins::default(), AllowedHosts::default(), true);
+        let response = app.with_state(state).oneshot(request).await.unwrap();
+        let (status, body) = read(response).await;
+        (status, serde_json::from_str(&body).unwrap_or(json!(body)))
+    }
+
+    /// The answer to a held request. The limit is far from any normal delay,
+    /// but ends before the request would be answered without a change.
+    async fn answer(held: JoinHandle<(StatusCode, Value)>) -> (StatusCode, Value) {
+        let answer = tokio::time::timeout(Duration::from_secs(45), held).await;
+        answer.expect("the held request was not answered").unwrap()
+    }
+
+    async fn answered(held: JoinHandle<(StatusCode, Value)>) -> Value {
+        let (status, message) = answer(held).await;
+        assert_eq!(status, StatusCode::OK, "{message}");
+        message
+    }
+
+    /// How the runtime reports a turn that ended.
+    fn ended(ok: bool, stop_reason: &str, text: &str) -> PromptResponse {
+        PromptResponse {
+            ok,
+            stdout: text.into(),
+            ..turn_failure(Uuid::nil(), Uuid::nil(), stop_reason)
+        }
     }
 
     async fn read(response: axum::response::Response) -> (StatusCode, String) {
@@ -952,7 +1273,7 @@ mod tests {
             let Json(health) = health(State(fixture.state.clone())).await;
             serde_json::to_value(health).unwrap()
         };
-        assert_eq!(health().await["session_messages"], 1);
+        assert_eq!(health().await["session_messages"], 2);
         assert_eq!(health().await["message_writes_pending"], 0);
         fixture.sql(
             "CREATE TRIGGER block BEFORE UPDATE ON session_messages
@@ -973,10 +1294,16 @@ mod tests {
         let (_, repeat) = fixture.post(&fixture.body(id)).await;
         assert!(repeat.repeated);
         assert_eq!(repeat.status, AgentTurnStatus::Completed);
+        // So does a caller that reads the message, with the result.
+        let unsaved = fixture.message(id).await;
+        assert_eq!(unsaved["state"], "done", "{unsaved}");
+        assert_eq!(unsaved["result"]["error"], Value::Null, "{unsaved}");
+        assert!(unsaved["finished_ms"].is_i64(), "{unsaved}");
 
         fixture.sql("DROP TRIGGER block;");
         assert_eq!(fixture.ended_row(id).await.state, SessionMessageState::Done);
         wait_for(async || (messages.writes_pending() == 0).then_some(())).await;
+        assert_eq!(fixture.message(id).await, unsaved);
     }
 
     #[tokio::test]
@@ -1022,9 +1349,12 @@ mod tests {
             panic!("a new id is claimed");
         };
         let running = claim.record(AgentSessionId::new_v4(), None).await.unwrap();
+        let seen = fixture.message(id.0).await;
+        let held = fixture.hold(&seen).await;
         running.refuse().await;
         drop(claim);
         assert_eq!(messages.writes_pending(), 1);
+        assert_eq!(answer(held).await.0, StatusCode::NOT_FOUND);
 
         // The repeat has begun its lookup when the retry removes the row.
         let mut repeat = std::pin::pin!(messages.claim(id, &submission, requests));
@@ -1063,6 +1393,8 @@ mod tests {
         let row = fixture.ended_row(id.0).await;
         assert_eq!(row.state, SessionMessageState::Failed);
         assert_eq!(row.reason.as_deref(), Some("interrupted"));
+        let result = &fixture.message(id.0).await["result"];
+        assert_eq!(result["error"], "interrupted", "{result}");
         let (_, repeat) = fixture.post(&fixture.body(id.0)).await;
         assert!(repeat.repeated);
         assert_eq!(repeat.status, AgentTurnStatus::Failed);
@@ -1104,6 +1436,12 @@ mod tests {
         let row = fixture.ended_row(id).await;
         assert_eq!(row.state, SessionMessageState::Failed);
         assert_eq!(row.reason.as_deref(), Some("interrupted"));
+        // The request list has the words for it, maybe a moment later.
+        wait_for(async || {
+            let message = fixture.message(id).await;
+            (message["result"]["error"] == ORPHANED_TURN_ERROR).then_some(())
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -1119,7 +1457,7 @@ mod tests {
             panic!("a new id is claimed");
         };
         let session = AgentSessionId::new_v4();
-        let running = claim.record(session, Some("test")).await.unwrap();
+        let mut running = claim.record(session, Some("test")).await.unwrap();
         running
             .finish(&turn_failure(id.0, session.0, "cancelled"))
             .await;
@@ -1130,6 +1468,370 @@ mod tests {
         let (_, repeat) = fixture.post(&fixture.body(id.0)).await;
         assert!(repeat.repeated);
         assert_eq!(repeat.status, AgentTurnStatus::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn a_finished_turn_is_read_with_its_result_also_after_a_restart() {
+        let mut fixture = Fixture::new().await;
+        let id = Uuid::new_v4();
+        let (status, turn) = fixture.post(&fixture.body(id)).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        fixture.ended_row(id).await;
+
+        let message = fixture.message(id).await;
+        let session = turn.session_id.0;
+        for (field, expected) in [
+            ("ok", json!(true)),
+            ("id", json!(id)),
+            ("state", json!("done")),
+            ("reason", Value::Null),
+            ("attempt", json!(1)),
+            ("session_id", json!(session)),
+            ("turn_id", json!(id)),
+            ("question", Value::Null),
+            ("permissions", json!([])),
+        ] {
+            assert_eq!(message.get(field), Some(&expected), "{field}: {message}");
+        }
+        let detail = fixture.state.runtime.session_detail(session).unwrap();
+        let reply = detail.messages.last().unwrap().to_string();
+        let result = &message["result"];
+        let text = result["text"].as_str().unwrap();
+        assert!(!text.is_empty() && reply.contains(text.trim()), "{message}");
+        assert_eq!(result["error"], Value::Null);
+        assert_eq!(result["truncated"], false);
+        assert_eq!(result["model_rounds"], json!(detail.last_turn_model_rounds));
+        assert!(result["stop_reason"].is_string() && result["wall_ms"].is_u64());
+        assert!(result["usage"]["total_tokens"].is_u64(), "{message}");
+        assert!(message.get("body_hash").is_none());
+
+        let path = fixture.dir.path().join("m.db");
+        let runtime = &fixture.state.runtime;
+        fixture.state.session_messages = SessionMessages::open(&path, runtime).await.unwrap();
+        assert_eq!(fixture.message(id).await, message);
+    }
+
+    #[tokio::test]
+    async fn a_result_keeps_the_runtimes_verdict_but_not_a_providers_words() {
+        let fixture = Fixture::new().await;
+        let rejected = PromptResponse {
+            code: Some(429),
+            terminal_error: Some("provider returned an error (status 429): private".into()),
+            ..ended(false, "provider_rejected", "half an ans")
+        };
+        for (turn, state, reason, error) in [
+            (ended(true, "completed", "all"), "done", None, None),
+            (ended(true, "max_turns", "summary"), "done", None, None),
+            (ended(true, "repeat", "summary"), "done", None, None),
+            (
+                rejected,
+                "failed",
+                Some("provider_rejected"),
+                Some("provider returned an error (status 429)"),
+            ),
+            (
+                ended(false, "cancelled", "half"),
+                "cancelled",
+                Some("cancelled"),
+                None,
+            ),
+        ] {
+            let id = Uuid::new_v4();
+            fixture.begin(id).await.finish(&turn).await;
+            let message = fixture.message(id).await;
+            assert_eq!(message["state"], state, "{message}");
+            assert_eq!(message["reason"], json!(reason), "{message}");
+            let result = &message["result"];
+            assert_eq!(result["error"], json!(error), "{message}");
+            assert_eq!(result["stop_reason"], turn.stop_reason, "{message}");
+            assert_eq!(result["text"], turn.stdout, "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_long_text_keeps_its_end_and_is_marked() {
+        let fixture = Fixture::new().await;
+        let limit = 32 * 1024;
+        for (text, kept) in [
+            ("a".repeat(limit), limit),
+            (format!("b{}", "a".repeat(limit)), limit),
+            // Two bytes each, so the limit falls inside a character.
+            (format!("{}.", "é".repeat(limit)), limit - 1),
+        ] {
+            let id = Uuid::new_v4();
+            let turn = ended(true, "completed", &text);
+            fixture.begin(id).await.finish(&turn).await;
+            let result = &fixture.message(id).await["result"];
+            assert_eq!(result["text"], text[text.len() - kept..]);
+            assert_eq!(result["truncated"], kept < text.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_held_request_is_answered_when_the_turn_ends() {
+        let fixture = Fixture::new().await;
+        let id = Uuid::new_v4();
+        let mut running = fixture.begin(id).await;
+        let seen = fixture.message(id).await;
+        assert_eq!(seen["state"], "running", "{seen}");
+        assert_eq!(seen["result"], Value::Null, "{seen}");
+        // Without a wait, and for a caller that is behind, there is no holding.
+        for query in [
+            format!("?after={}", seen["rev"].as_str().unwrap()),
+            "?wait=55".into(),
+            "?after=older&wait=55".into(),
+        ] {
+            let (_, again) = fixture.get(&format!("/v1/messages/{id}{query}")).await;
+            assert_eq!(again, seen, "{query}");
+        }
+
+        let held = fixture.hold(&seen).await;
+        running.finish(&ended(true, "completed", "answer")).await;
+        drop(running);
+        let message = answered(held).await;
+        assert_eq!(message["state"], "done", "{message}");
+        assert_eq!(message["result"]["text"], "answer", "{message}");
+        assert_ne!(message["rev"], seen["rev"]);
+        assert_eq!(fixture.message(id).await, message);
+    }
+
+    #[tokio::test]
+    async fn a_held_request_is_answered_once_the_session_is_free() {
+        let fixture = Fixture::new().await;
+        let id = Uuid::new_v4();
+        admit_unpolled(&fixture, id).await;
+        let mut woken = std::pin::pin!(fixture.state.session_messages.changed.notified());
+        // Without the request list the turn can save its row, but not finish.
+        let requests = fixture.state.requests.read().await;
+        let session = fixture.ended_row(id).await.to_session.unwrap();
+        let runtime = &fixture.state.runtime;
+        assert!(runtime.try_session_operation(session).is_err());
+        let early = tokio::time::timeout(Duration::from_millis(200), woken.as_mut()).await;
+        assert!(early.is_err(), "the turn still has its session");
+
+        drop(requests);
+        let woken = tokio::time::timeout(Duration::from_secs(15), woken).await;
+        woken.expect("nobody was told that the turn is over");
+        assert!(runtime.try_session_operation(session).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_held_request_is_answered_when_the_turn_needs_a_permission() {
+        let mut fixture = Fixture::new().await;
+        std::env::set_var("OCEAN_MODEL", ocean_runtime::FAKE_TOOL_MODEL);
+        std::env::set_var("OCEAN_YOLO", "0");
+        let runtime = AgentRuntime::with_config_dir(fixture.dir.path().to_path_buf());
+        fixture.state.runtime = Arc::new(runtime.unwrap());
+        let id = Uuid::new_v4();
+        let mut body = fixture.body(id);
+        body["decision_token"] = json!("fixture-token");
+        assert_eq!(fixture.post(&body).await.0, StatusCode::ACCEPTED);
+
+        let mut seen = fixture.message(id).await;
+        while seen["permissions"] == json!([]) {
+            assert_eq!(seen["state"], "running", "{seen}");
+            seen = answered(fixture.wait_after(&seen)).await;
+        }
+        assert_eq!(seen["state"], "running", "{seen}");
+        let (_, pending) = fixture.get("/v1/permissions").await;
+        assert_eq!(seen["permissions"], pending["permissions"]);
+        assert_eq!(seen["permissions"].as_array().unwrap().len(), 1);
+
+        // A caller that cannot decide is held again instead of spinning.
+        let held = fixture.hold(&seen).await;
+        let permission = seen["permissions"][0]["permission_id"].as_str().unwrap();
+        let decision = json!({
+            "permission_id": permission,
+            "decision": "deny",
+            "decision_token": "fixture-token",
+        });
+        let request = Request::post(format!("/v1/permissions/{permission}/decision"))
+            .header("content-type", "application/json")
+            .body(Body::from(decision.to_string()))
+            .unwrap();
+        let (status, decided) = send(fixture.state.clone(), request).await;
+        assert_eq!(status, StatusCode::OK, "{decided}");
+        let mut message = answered(held).await;
+        assert_eq!(message["permissions"], json!([]), "{message}");
+        assert_ne!(message["rev"], seen["rev"]);
+        while message["state"] == "running" {
+            message = answered(fixture.wait_after(&message)).await;
+        }
+        assert_eq!(message["state"], "done", "{message}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn fifty_held_requests_do_not_block_turns() {
+        let fixture = Fixture::new().await;
+        let (id, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut running = fixture.begin(id).await;
+        let seen = fixture.message(id).await;
+        let held: Vec<_> = (0..50).map(|_| fixture.wait_after(&seen)).collect();
+        fixture.hold(&seen).await.abort();
+
+        let (status, _) = fixture.post(&fixture.body(other)).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(
+            fixture.ended_row(other).await.state,
+            SessionMessageState::Done
+        );
+        assert!(held.iter().all(|held| !held.is_finished()));
+        running.finish(&ended(true, "completed", "answer")).await;
+        drop(running);
+        for held in held {
+            assert_eq!(answered(held).await["state"], "done");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_held_request_ends_when_the_daemon_shuts_down() {
+        let fixture = Fixture::new().await;
+        let id = Uuid::new_v4();
+        let _running = fixture.begin(id).await;
+        let seen = fixture.message(id).await;
+        let held = fixture.hold(&seen).await;
+        fixture.state.shutdown.cancel();
+        assert_eq!(answered(held).await, seen);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_is_held_for_the_time_it_asks_and_never_over_55_seconds() {
+        let fixture = Fixture::new().await;
+        let id = Uuid::new_v4();
+        let _running = fixture.begin(id).await;
+        let seen = fixture.message(id).await;
+        for (wait, held) in [(5, 5), (55, 55), (3600, 55)] {
+            let rev = seen["rev"].as_str().unwrap();
+            let started = tokio::time::Instant::now();
+            let path = format!("/v1/messages/{id}?after={rev}&wait={wait}");
+            let (status, message) = fixture.get(&path).await;
+            assert_eq!((status, &message), (StatusCode::OK, &seen));
+            assert_eq!(started.elapsed().as_secs(), held);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_that_cannot_be_shown_says_why() {
+        let fixture = Fixture::new().await;
+        let (id, unknown) = (Uuid::new_v4(), Uuid::new_v4());
+        fixture
+            .begin(id)
+            .await
+            .finish(&ended(true, "completed", ""))
+            .await;
+        for query in ["", "?after=any&wait=55"] {
+            let (status, body) = fixture.get(&format!("/v1/messages/{unknown}{query}")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert_eq!(body, json!({"ok": false, "error": "message_not_found"}));
+        }
+        for path in [
+            format!("/v1/messages/{id}?wait=soon"),
+            "/v1/messages?state=lost".into(),
+            "/v1/messages?session=lost".into(),
+            "/v1/messages?limit=-1".into(),
+        ] {
+            let (status, body) = fixture.get(&path).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+            assert_eq!(body["ok"], false, "{path}: {body}");
+            assert!(body["error"].is_string(), "{path}: {body}");
+        }
+        fixture.sql("ALTER TABLE session_messages RENAME TO away;");
+        for path in [format!("/v1/messages/{id}"), "/v1/messages".into()] {
+            let (status, body) = fixture.get(&path).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(body, json!({"ok": false, "error": LOOKUP_FAILED}));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_list_is_newest_first_and_carries_no_results() {
+        let fixture = Fixture::new().await;
+        let ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        let list = async |query: &str| {
+            let (status, body) = fixture.get(&format!("/v1/messages{query}")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["ok"], true);
+            body["messages"].as_array().unwrap().clone()
+        };
+        let listed = async |query: &str| -> Vec<Value> {
+            let messages = list(query).await;
+            messages.iter().map(|row| row["id"].clone()).collect()
+        };
+        assert!(list("").await.is_empty());
+        let mut turns = Vec::new();
+        for id in ids {
+            turns.push(fixture.begin(id).await);
+        }
+        turns[1].finish(&ended(true, "completed", "answer")).await;
+
+        let [first, second, third] = ids.map(|id| json!(id));
+        assert_eq!(
+            listed("").await,
+            [&third, &second, &first].map(Clone::clone)
+        );
+        assert_eq!(listed("?state=running").await, [third.clone(), first]);
+        assert_eq!(listed("?limit=1").await, [third]);
+        let finished = list("?state=done").await;
+        assert_eq!(finished.len(), 1);
+        for field in ["result", "body_hash", "permissions"] {
+            assert!(finished[0].get(field).is_none(), "{field}");
+        }
+        let session = finished[0]["session_id"].as_str().unwrap();
+        assert_eq!(listed(&format!("?session={session}")).await, [second]);
+        assert!(listed(&format!("?session={session}&state=failed"))
+            .await
+            .is_empty());
+
+        fixture.sql(
+            "INSERT INTO session_messages (id, body_hash, from_label, state, turn_id, created_ms)
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 250)
+             SELECT printf('00000000-0000-4000-8000-%012d', i), 'hash', 'test', 'done',
+                    printf('00000000-0000-4000-8000-%012d', i), i FROM n;",
+        );
+        for query in ["", "?limit=1000"] {
+            assert_eq!(list(query).await.len(), 200, "{query}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn old_results_and_rows_are_cleaned_up_at_startup_and_every_day() {
+        let fixture = Fixture::new().await;
+        let messages = &fixture.state.session_messages;
+        let finished = async |days: i64| {
+            let id = Uuid::new_v4();
+            fixture
+                .begin(id)
+                .await
+                .finish(&ended(true, "completed", ""))
+                .await;
+            fixture.sql(&format!(
+                "UPDATE session_messages SET finished_ms = finished_ms - {days} * 86400000
+                 WHERE id = '{id}'"
+            ));
+            id
+        };
+        let running = Uuid::new_v4();
+        let _running = fixture.begin(running).await;
+        let shutdown = fixture.state.shutdown.clone();
+        let mut clean_up = None;
+        for _ in 0..2 {
+            let fresh = finished(6).await;
+            let (old, oldest) = (finished(8).await, finished(91).await);
+            clean_up.get_or_insert_with(|| {
+                tokio::spawn(Arc::clone(messages).clean_up_daily(shutdown.clone()))
+            });
+            tokio::time::sleep(DAY).await;
+            wait_for(async || fixture.row(oldest).await.is_none().then_some(())).await;
+            let old = fixture.message(old).await;
+            assert_eq!(
+                (&old["state"], &old["result"]),
+                (&json!("done"), &Value::Null)
+            );
+            assert!(fixture.message(fresh).await["result"].is_object());
+            assert_eq!(fixture.message(running).await["state"], "running");
+        }
+        shutdown.cancel();
+        clean_up.unwrap().await.unwrap();
     }
 
     #[tokio::test]
@@ -1149,6 +1851,7 @@ mod tests {
             created_ms: 1,
             started_ms: Some(1),
             finished_ms: None,
+            result: None,
         };
         // Each session's newest recorded turn, and how it ended.
         let recorded = |reason: Option<&str>| {

@@ -114,8 +114,8 @@ transcripts by session id.
   lease. Use `last_turn_status: "max_turns"` when the runtime exhausts its round
   budget, and `"repeat"` when it ends a turn that kept repeating the same step
   (handled the same way). Store the failure classification (including the terminal HTTP status,
-  even when wrapped by exhausted provider retries) without retaining raw provider
-  error text. Verify with
+  even when wrapped by exhausted provider retries) from `PromptResponse::saved_failure`,
+  without retaining raw provider error text. Verify with
   `cargo test --locked -p ocean-agent --lib turn_limit_reports_the_outcome_and_persists_the_reply`.
 - A terminal provider failure returns streamed partial output and accumulated
   checkpoint usage without replaying the turn. The failed prompt response keeps

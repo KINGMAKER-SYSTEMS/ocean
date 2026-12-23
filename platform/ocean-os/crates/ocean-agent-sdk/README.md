@@ -56,7 +56,8 @@ implicitly (submit a turn with `session_id: None`).
   Other optional fields include `guidance`, `project_id`, `client_type`,
   `agent`, `thinking_level`, `model_id`, `role`, `images`, `decision_token`,
   `client_context`, `advisor`, and `message_id`. With a `message_id` of your
-  own you can send the same request again after a lost reply; see
+  own you can send the same request again after a lost reply, wait for the turn
+  and read its result with `GET /v1/messages/{id}`; see
   [the ecosystem contract](../../docs/OCEAN_ECOSYSTEM_CONTRACT.md#sending-a-turn-again-after-a-lost-reply).
 - Response: [`AgentTurnResponse`] — `{ ok, turn_id, session_id, status,
   event_id_prefix, error?, message_id?, repeated? }`. `event_id_prefix` is the first 8 chars of the
