@@ -195,6 +195,16 @@ impl Hands {
 
     /// Capture one frame, and the target app's controls when bound to an app.
     pub fn look(&mut self) -> Result<Look, String> {
+        self.see(true)
+    }
+
+    /// [`Self::look`], but with no picture where the backend can do without: taking
+    /// one is most of the time a look needs. A full-screen look always has one.
+    pub fn glance(&mut self) -> Result<Look, String> {
+        self.see(false)
+    }
+
+    fn see(&mut self, picture: bool) -> Result<Look, String> {
         // A failed look leaves nothing to act on.
         self.seen = None;
         let interrupts = self.interrupt.count();
@@ -210,7 +220,19 @@ impl Hands {
         let bounds = self.b.capture.display_bounds(display).ok_or("unknown display")?;
         let plan = privacy::plan_capture(&self.cfg.scope, bounds, &self.b.capture.windows())
             .map_err(|why| format!("no screen: {why:?}"))?;
-        let frame = self.b.capture.grab(display, &plan)?;
+        let known = match self.cfg.scope.binding() {
+            Some(target) if !picture => self.b.capture.frame_size(display, &plan).map(|size| (target, size)),
+            _ => None,
+        };
+        let frame = match known {
+            Some((target, [width, height])) => Frame {
+                jpeg: Vec::new(),
+                width,
+                height,
+                owner: Some(target),
+            },
+            None => self.b.capture.grab(display, &plan)?,
+        };
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             return Err(format!("no screen: {}", self.guard.tripped().unwrap_or("guard")));
         }
@@ -247,10 +269,10 @@ impl Hands {
         })
     }
 
-    /// [`Self::look`], but an interrupt since `interrupts` was read still counts:
+    /// [`Self::glance`], but an interrupt since `interrupts` was read still counts:
     /// a new look would forgive it.
     pub(crate) fn look_on(&mut self, interrupts: u64) -> Result<Look, String> {
-        let look = self.look()?;
+        let look = self.glance()?;
         if self.interrupt.count() != interrupts {
             self.seen = None;
             return Err("interrupted: look at the screen again before acting".into());

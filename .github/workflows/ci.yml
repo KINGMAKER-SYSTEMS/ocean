@@ -63,6 +63,9 @@ jobs:
       # for one feature set instead of once per crate.
       - name: Test agent, runtime, protocol and providers
         run: cargo test --locked -p ocean-agent -p ocean-runtime -p ocean-protocol -p ocean-providers
+      # Its safety rules, and a limit on its own time per step.
+      - name: Test computer control
+        run: cargo test --locked -p ocean-hands
       # Surface's native tests read the daemon's source (event names, browser
       # keys, room fixtures), so a daemon change can break them. Running them
       # here on Linux spares daemon pull requests the macOS build; Surface

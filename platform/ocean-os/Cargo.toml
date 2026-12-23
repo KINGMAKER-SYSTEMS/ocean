@@ -150,3 +150,23 @@ ignore = "0.4"
 rayon = "1.12"
 libc = "0.2"
 windows-sys = "0.61"
+
+# ocean-hands checks thousands of texts against its safety rules. Its tests take
+# three times as long when these are not optimised.
+[profile.dev.package.ocean-hands]
+opt-level = 2
+
+[profile.dev.package.fancy-regex]
+opt-level = 2
+
+[profile.dev.package.regex-automata]
+opt-level = 2
+
+[profile.dev.package.regex-syntax]
+opt-level = 2
+
+[profile.dev.package.aho-corasick]
+opt-level = 2
+
+[profile.dev.package.memchr]
+opt-level = 2
