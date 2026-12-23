@@ -181,6 +181,15 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   tasks, tokens and time with and without it before `takes_back_reasoning`
   includes GLM.
 - Ollama and llama.cpp reuse OpenAI Chat Completions streaming and can send keyless requests. These routes never inherit the OpenAI API key.
+- All provider streams share one client per process (`http::streaming_client`,
+  `local_client` in `openai.rs`, and the hub's own), so a round finds the
+  connection of the round before. Never build a client for a request: that can
+  read the system's certificates each time, a tenth of a second on a Mac. A
+  collector that stops at the last event gives the rest of the response to
+  `http::read_to_end`, because a connection serves another request only after its
+  response was read to the end. An idle connection closes after four seconds,
+  before common model servers close theirs. Verify with
+  `cargo test --locked -p ocean-protocol --test kept_connection`.
 - Ollama reads MiMo V2 tool arguments only as `<parameter=...>` tags and drops
   the JSON form without an error, so `build_body` names the format in the system
   message for `ollama` and `mesh` models named `mimo-v2*` when tools are sent.

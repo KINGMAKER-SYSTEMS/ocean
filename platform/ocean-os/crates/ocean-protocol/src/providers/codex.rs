@@ -1160,6 +1160,7 @@ impl Provider for CodexProvider {
                     }
                     "response.completed" => {
                         apply_terminal_usage(&mut usage, value);
+                        crate::http::read_to_end(sse);
                         saw_terminal = true;
                         break;
                     }
@@ -1204,6 +1205,7 @@ impl Provider for CodexProvider {
                             // reported zero tokens for the most expensive rounds.
                             apply_terminal_usage(&mut usage, value);
                             stop = StopReason::Length;
+                            crate::http::read_to_end(sse);
                             saw_terminal = true;
                             break;
                         }

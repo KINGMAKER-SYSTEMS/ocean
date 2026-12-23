@@ -400,11 +400,6 @@ struct CompletionTokensDetails {
 
 pub struct OpenAiProvider {
     client: reqwest::Client,
-    /// For local routes: the transport idle window is the local first-token
-    /// window, so a long prefill or a model loading its weights is waited for.
-    /// Once tokens flow, the stream loop enforces the normal stall window
-    /// between them.
-    local_client: reqwest::Client,
 }
 
 /// Longest a local route may stay silent before its first token:
@@ -521,16 +516,28 @@ pub fn gate_queue_ahead(_provider: &str, _base_url: &str, _model: &str) -> Optio
     None
 }
 
+/// The streaming client of local routes. Its transport idle window is the local
+/// first-token window, so a long prefill or a model loading its weights is
+/// waited for. Once tokens flow, the stream loop enforces the normal stall
+/// window between them.
+fn local_client() -> reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            crate::http::streaming_client_builder()
+                .read_timeout(local_first_token_window())
+                .build()
+                .expect("build local streaming reqwest client")
+        })
+        .clone()
+}
+
 impl OpenAiProvider {
     pub fn new() -> Self {
         // OCEAN-221: streaming SSE client with connect + idle (read) timeouts
         // and NO total request timeout, so long completions are never cut off.
         Self {
             client: crate::http::streaming_client(),
-            local_client: crate::http::streaming_client_builder()
-                .read_timeout(local_first_token_window())
-                .build()
-                .expect("build local streaming reqwest client"),
         }
     }
 }
@@ -1830,17 +1837,18 @@ impl Provider for OpenAiProvider {
         let stall = crate::http::StreamingTimeouts::from_env().stall;
         // Held until the response stream ends or is dropped.
         let turn = take_turn(&model.provider, &base_url, &model.id, cancel.as_ref()).await?;
+        let client = if local_route {
+            local_client()
+        } else {
+            self.client.clone()
+        };
 
         let resp = with_retry_observed(
             options.effective_retry_config(),
             cancel.as_ref(),
             options.retry_observer.as_ref(),
             |_| {
-                let client = if local_route {
-                    self.local_client.clone()
-                } else {
-                    self.client.clone()
-                };
+                let client = client.clone();
                 let model_id = model.id.clone();
                 let url = url.clone();
                 let api_key = api_key.clone();
@@ -1988,6 +1996,7 @@ impl Provider for OpenAiProvider {
                     }
                 };
                 if ev.data == "[DONE]" {
+                    crate::http::read_to_end(sse);
                     saw_terminal = true;
                     break;
                 }

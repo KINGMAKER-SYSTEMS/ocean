@@ -1,6 +1,6 @@
 //! Wire types and client for relaying model streams through the Ocean hub.
 
-use std::time::Duration;
+use std::{sync::OnceLock, time::Duration};
 
 use async_stream::stream;
 use async_trait::async_trait;
@@ -27,17 +27,23 @@ pub struct HubProvider {
 
 impl HubProvider {
     pub fn new() -> Self {
-        let connect_timeout = std::env::var(ENV_HUB_CONNECT_TIMEOUT_SECS)
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(DEFAULT_HUB_CONNECT_TIMEOUT_SECS);
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(connect_timeout))
-            .build()
-            .expect("hub HTTP client configuration is valid");
-        Self { client }
+        static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+        let client = CLIENT.get_or_init(|| {
+            let connect_timeout = std::env::var(ENV_HUB_CONNECT_TIMEOUT_SECS)
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(DEFAULT_HUB_CONNECT_TIMEOUT_SECS);
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .connect_timeout(Duration::from_secs(connect_timeout))
+                .pool_idle_timeout(crate::http::IDLE_CONNECTION)
+                .build()
+                .expect("hub HTTP client configuration is valid")
+        });
+        Self {
+            client: client.clone(),
+        }
     }
 }
 
@@ -133,7 +139,6 @@ impl Provider for HubProvider {
         Ok(stream! {
             let mut chunks = response.bytes_stream();
             let mut pending = Vec::new();
-            let mut terminal = false;
             loop {
                 let next = match cancel.as_ref() {
                     Some(cancel) => tokio::select! {
@@ -154,9 +159,12 @@ impl Provider for HubProvider {
                     rest.truncate(newline);
                     match parse_line(&rest) {
                         Ok(Some(event)) => {
-                            terminal = matches!(event, AssistantMessageEvent::Done { .. } | AssistantMessageEvent::Error { .. });
+                            if matches!(event, AssistantMessageEvent::Done { .. } | AssistantMessageEvent::Error { .. }) {
+                                crate::http::read_to_end(chunks);
+                                yield Ok(event);
+                                return;
+                            }
                             yield Ok(event);
-                            if terminal { return; }
                         }
                         Ok(None) => {}
                         Err(error) => { yield Err(error); return; }
@@ -167,6 +175,7 @@ impl Provider for HubProvider {
                     return;
                 }
             }
+            let mut terminal = false;
             if !pending.is_empty() {
                 match parse_line(&pending) {
                     Ok(Some(event)) => {
