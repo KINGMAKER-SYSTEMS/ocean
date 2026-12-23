@@ -1043,6 +1043,44 @@ async fn bash_shows_both_ends_of_a_long_timed_out_output() {
     panic!("the command never printed its output in time");
 }
 
+/// The end of a result says what is still running, and is what the wrapper would
+/// cut off if the result were too long.
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_does_not_lose_the_note_on_a_background_process() {
+    let state = tempfile::tempdir().unwrap();
+    let registry = durable_registry(state.path(), "");
+    let ctx = spill_ctx("bash-background");
+    let bash = tool_named(&registry, &ctx, "bash").await;
+    let read = tool_named(&registry, &ctx, "read").await;
+    for size in [SPILL_THRESHOLD_BYTES - 100, 40_000] {
+        let command = format!("head -c {size} /dev/zero | tr '\\0' x; sleep 60 &");
+        let result = bash
+            .execute("c", json!({ "command": command }))
+            .await
+            .unwrap();
+        let text = body(&result);
+        let (_, note) = text
+            .rsplit_once("\n[exit 0; a background process is still running; stop it with: ")
+            .unwrap_or_else(|| panic!("no note at the end: {}", &text[text.len() - 300..]));
+        let (stop, log) = note
+            .split_once("; any further output goes to ")
+            .expect("the note names the log");
+        let stopped = std::process::Command::new("bash")
+            .args(["-c", stop])
+            .status();
+        assert!(stopped.unwrap().success(), "{stop}");
+        assert!(text.len() <= SPILL_THRESHOLD_BYTES);
+
+        let stdout = &result.details["streams"]["stdout"];
+        assert_eq!(stdout["capture_complete"], true);
+        let id = stdout["recovery"]["id"].as_str().unwrap();
+        let exact = vec![b'x'; size];
+        assert_eq!(read_bytes(&read, &format!("artifact://{id}")).await, exact);
+        std::fs::remove_file(log.trim_end_matches(']')).unwrap();
+    }
+}
+
 #[tokio::test]
 async fn filesystem_record_windows_recover_exact_order_after_restart() {
     let dir = tempfile::tempdir().unwrap();

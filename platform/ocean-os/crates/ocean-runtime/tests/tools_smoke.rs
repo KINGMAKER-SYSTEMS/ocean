@@ -920,6 +920,207 @@ async fn bash_halt_leaves_nothing_behind() {
     }
 }
 
+/// What a command left running, as its result describes it. Stopped at the end
+/// of the test.
+#[cfg(unix)]
+struct Background {
+    stop: Option<String>,
+    log: PathBuf,
+}
+
+#[cfg(unix)]
+impl Background {
+    /// Run a command that ends with `code` but leaves something running. Returns
+    /// what the result shows of its output.
+    async fn start(dir: &std::path::Path, command: &str, code: i32) -> (String, Self) {
+        let start = std::time::Instant::now();
+        let result = bash::BashTool::for_cwd(dir.to_path_buf())
+            .execute("1", json!({ "command": command, "timeout_ms": 30_000 }))
+            .await
+            .unwrap_or_else(|error| panic!("`{command}`: {error}"));
+        // Login files can take seconds on a hosted runner.
+        let budget = std::time::Duration::from_secs(20);
+        assert!(start.elapsed() < budget, "`{command}` waited for its limit");
+        let text = result.content[0].as_text().unwrap();
+        let note = format!("\n[exit {code}; a background process is still running");
+        let (output, note) = text
+            .rsplit_once(&note)
+            .unwrap_or_else(|| panic!("`{command}` left nothing running: {text}"));
+        let (stop, log) = note
+            .strip_suffix(']')
+            .and_then(|note| note.split_once("; any further output goes to "))
+            .unwrap_or_else(|| panic!("unexpected note: {note}"));
+        let stop = stop.strip_prefix("; stop it with: ").map(str::to_owned);
+        let log = PathBuf::from(log);
+        (output.to_owned(), Self { stop, log })
+    }
+
+    /// Run the command that the result names. Returns whether there was
+    /// something to stop.
+    fn stop(&self) -> bool {
+        self.stop.as_ref().is_some_and(|stop| {
+            let mut bash = std::process::Command::new("bash");
+            bash.args(["-c", stop]).output().unwrap().status.success()
+        })
+    }
+
+    /// The log, once nothing can print to it any more.
+    async fn finished_log(&self) -> String {
+        for _ in 0..500 {
+            let log = std::fs::read_to_string(&self.log).unwrap();
+            let end = "\n[background process ended, or closed its output]\n";
+            if let Some(log) = log.strip_suffix(end) {
+                return log.to_owned();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("the background process did not end");
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Background {
+    fn drop(&mut self) {
+        self.stop();
+        let _ = std::fs::remove_file(&self.log);
+    }
+}
+
+/// Waits for a file, but not for ever, so that nothing is left when a test fails.
+#[cfg(unix)]
+const WAIT_FOR_GO: &str = "for i in $(seq 600); do [ -e go ] && break; sleep 0.1; done";
+
+/// A server in the background keeps the output of its command open. A subshell
+/// around it does so too, even when the server prints elsewhere.
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_does_not_wait_for_a_background_process() {
+    for (command, code) in [
+        ("cd / && nohup sleep 60 > /dev/null 2>&1 & echo started", 0),
+        ("sleep 60 & echo started; exit 3", 3),
+    ] {
+        let (output, background) = Background::start(&scratch_dir(), command, code).await;
+        assert_eq!(output, "started\n", "{command}");
+        assert!(background.stop(), "`{command}` was killed");
+        assert_eq!(background.finished_log().await, "started\n", "{command}");
+    }
+}
+
+/// The log has what the result shows, and then what is printed later.
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_logs_what_a_background_process_prints() {
+    let dir = scratch_dir();
+    let command = format!("echo now; ({WAIT_FOR_GO}; echo later; echo oops >&2) &");
+    let (output, background) = Background::start(&dir, &command, 0).await;
+    assert_eq!(output, "now\n");
+    std::fs::write(dir.join("go"), "").unwrap();
+    let log = background.finished_log().await;
+    // The two streams have no order.
+    assert!(
+        ["now\nlater\noops\n", "now\noops\nlater\n"].contains(&log.as_str()),
+        "{log}"
+    );
+}
+
+/// The result names the process groups that are still there, which need not be
+/// that of the shell.
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_says_how_to_stop_a_background_process() {
+    let command = "set -m; sleep 60 & echo $!";
+    let (output, background) = Background::start(&scratch_dir(), command, 0).await;
+    let stop = format!("kill -- -{}", output.trim_end());
+    assert_eq!(background.stop, Some(stop));
+
+    // Nothing is known about what has a session of its own.
+    let dir = scratch_dir();
+    let command = format!(
+        "perl -MPOSIX -e 'setsid; exec @ARGV' sh -c 'echo $$ > pid; {WAIT_FOR_GO}; echo bye' & \
+         until [ -s pid ]; do sleep 0.1; done"
+    );
+    let (_, background) = Background::start(&dir, &command, 0).await;
+    let pid = wait_for_pid(&dir.join("pid")).await;
+    let mut cleanup = PidCleanup {
+        process_group: pid,
+        pids: vec![pid],
+        armed: true,
+    };
+    assert_eq!(background.stop, None);
+    std::fs::write(dir.join("go"), "").unwrap();
+    assert_eq!(background.finished_log().await, "bye\n");
+    cleanup.disarm();
+}
+
+/// What ends with the shell, or a moment later, was not left running.
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_waits_for_what_ends_with_the_shell() {
+    for (command, expected) in [
+        ("sleep 1 & wait", "\n[exit 0]"),
+        ("echo late > >(sleep 0.2; cat)", "late\n\n[exit 0]"),
+    ] {
+        let result = bash::BashTool::new()
+            .execute("1", json!({ "command": command }))
+            .await
+            .unwrap();
+        assert_eq!(result.content[0].as_text(), Some(expected), "{command}");
+    }
+}
+
+/// Output without a pause hides neither the time limit nor the end of the shell,
+/// and does not fill the disk.
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_keeps_time_while_a_command_prints_without_a_pause() {
+    let dir = scratch_dir();
+    time_out(&dir, "yes", |rest| rest.starts_with("\n[stdout]\ny\ny\n")).await;
+
+    let (output, background) = Background::start(&dir, "yes & sleep 0.1", 0).await;
+    assert!(output.starts_with("[stdout]\ny\ny\n"));
+    assert!(output.len() < 24_000, "{} bytes", output.len());
+    assert!(background.stop());
+    let log = background.finished_log().await;
+    assert!(log.ends_with("\ny\ny\n"));
+    assert!(log.len() < 9 * 1024 * 1024, "{} bytes", log.len());
+}
+
+/// Halt stops everything until the call has returned, also when the shell has
+/// ended already.
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_halt_kills_what_an_ended_shell_left_running() {
+    let dir = scratch_dir();
+    let (shell_file, child_file) = (dir.join("shell"), dir.join("child"));
+    let command = "sleep 60 & echo $! > child; echo $$ > shell";
+    let mut task = AbortTaskOnDrop::new(tokio::spawn(async move {
+        bash::BashTool::for_cwd(dir)
+            .execute("halt-background", json!({ "command": command }))
+            .await
+    }));
+    let shell = wait_for_pid(&shell_file).await;
+    let child = wait_for_pid(&child_file).await;
+    let mut cleanup = PidCleanup {
+        process_group: shell,
+        pids: vec![child],
+        armed: true,
+    };
+    assert!(wait_until_not_running(shell).await);
+    assert!(process_is_running(child));
+
+    task.abort();
+    let join = task
+        .join()
+        .await
+        .expect_err("aborted tool future must not complete");
+    assert!(join.is_cancelled());
+    assert!(
+        wait_until_not_running(child).await,
+        "background process {child} survived Halt cancellation"
+    );
+    cleanup.disarm();
+}
+
 /// stdin is closed, not inherited: a command that reads stdin terminates
 /// (EOF) instead of hanging until the timeout.
 ///

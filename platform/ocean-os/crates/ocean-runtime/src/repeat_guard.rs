@@ -1,8 +1,9 @@
 //! Notice when a model repeats the same tool round and stop it early.
 //!
 //! A round "repeats" when the model made exactly the same tool calls (names and
-//! arguments) and got exactly the same results as the previous round (of a
-//! timed-out bash command only the sentence that says so counts). After
+//! arguments) and got exactly the same results as the previous round, except for
+//! what is new in every bash result: the output of a timed-out command, and the
+//! process and log of one that still runs in the background. After
 //! [`NOTE_AFTER`] identical rounds in a row the next round's system prompt tells
 //! the model it is looping; after [`SYNTHESIZE_AFTER`] the loop switches to the
 //! existing tools-off final synthesis round for the rest of the turn. Nothing is
@@ -13,7 +14,7 @@ use std::hash::{Hash, Hasher};
 
 use ocean_protocol::{Content, Message, ToolResultMessage};
 
-use crate::tools::bash::TIMED_OUT;
+use crate::tools::bash::{STILL_RUNNING, TIMED_OUT};
 
 pub(crate) const NOTE_AFTER: u32 = 3;
 pub(crate) const SYNTHESIZE_AFTER: u32 = 6;
@@ -85,13 +86,21 @@ fn round_all_errors(messages: &[Message]) -> bool {
 
 /// The part of a result that counts. Of a timed-out bash command that is the
 /// text up to the end of the timeout sentence: the output after it can hold a
-/// time or a new artifact id although nothing else changed.
+/// time or a new artifact id although nothing else changed. With a background
+/// process, it is the text up to the note that names its process group and log.
 fn compared<'a>(result: &ToolResultMessage, text: &'a str) -> &'a str {
-    if !result.is_error || result.tool_name != "bash" {
+    if result.tool_name != "bash" {
         return text;
     }
-    let sentence = text.find(TIMED_OUT);
-    let end = sentence.and_then(|start| Some(start + text[start..].find('\n')?));
+    let timed_out = || {
+        let sentence = text.find(TIMED_OUT).filter(|_| result.is_error)?;
+        Some(sentence + text[sentence..].find('\n')?)
+    };
+    let in_background = || {
+        let trailer = text.rfind("\n[exit ")?;
+        Some(trailer + text[trailer..].find(STILL_RUNNING)?)
+    };
+    let end = timed_out().or_else(in_background);
     &text[..end.unwrap_or(text.len())]
 }
 
@@ -216,6 +225,22 @@ mod tests {
             let round = timed_out(format!("ocean: refused: rm\n\n{output}"));
             assert_eq!(guard.observe(&round, false), 1, "another error");
         }
+    }
+
+    #[test]
+    fn a_new_background_process_does_not_reset() {
+        let mut guard = RepeatGuard::default();
+        let mut started = |printed: &str, group: u32| {
+            let note = format!("{STILL_RUNNING}; stop it with: kill -- -{group}");
+            let text = format!("{printed}\n[exit 0{note}; any further output goes to /{group}]");
+            let mut round = round(json!({"command": "server &"}), &text);
+            set_last_result(&mut round, |r| r.tool_name = "bash".into());
+            guard.observe(&round, false)
+        };
+        assert_eq!(started("listening", 70), 1);
+        assert_eq!(started("listening", 71), 2);
+        assert_eq!(started("listening", 72), 3);
+        assert_eq!(started("port in use", 73), 1, "another output");
     }
 
     #[test]

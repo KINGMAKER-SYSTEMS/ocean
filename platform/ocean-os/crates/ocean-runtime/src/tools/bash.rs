@@ -1,16 +1,17 @@
 use std::ffi::OsStr;
+use std::fs::File;
 use std::future::Future;
+use std::io::Write as _;
 use std::path::PathBuf;
-use std::pin::pin;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use futures::future::maybe_done;
 use serde_json::{json, Value};
-use tokio::io::AsyncReadExt;
-use tokio::process::Command;
-use tokio::time::{timeout, Duration};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::{ChildStderr, ChildStdout, Command};
+use tokio::time::{sleep, timeout, Duration};
 
 use crate::artifacts::{SharedArtifacts, MAX_DURABLE_ENTRY_BYTES};
 use crate::output_meta::OutputMeta;
@@ -36,6 +37,16 @@ pub(crate) const TIMED_OUT: &str = "command timed out after";
 #[cfg(unix)]
 const FILTER_LIMIT: Duration = Duration::from_millis(500);
 const KILL_LIMIT: Duration = Duration::from_millis(200);
+
+/// How long the output of a command may stay open after the command itself has
+/// ended. What has it open after that is a background process.
+const BACKGROUND_AFTER: Duration = Duration::from_secs(1);
+
+/// The log of a background process starts over when it is longer than this.
+const LOG_BYTES: u64 = 8 * 1024 * 1024;
+
+/// How the note on a background process starts, after the exit code.
+pub(crate) const STILL_RUNNING: &str = "; a background process is still running";
 
 /// Programs that end by themselves when their input does, and may only then
 /// print.
@@ -239,7 +250,7 @@ pub(crate) fn minimizer_argv(args: &Value) -> Option<Vec<String>> {
 /// PID. Non-Unix platforms retain direct-child `kill_on_drop` behavior.
 struct ProcessTreeGuard {
     /// The direct child, whose id is also that of the session and of its first
-    /// process group. `None` once the command has ended.
+    /// process group. `None` once it has ended and what is left may go on.
     #[cfg(unix)]
     leader: Option<i32>,
 }
@@ -261,6 +272,54 @@ impl ProcessTreeGuard {
         }
     }
 
+    /// Whether the leader has ended. This does not reap it, so its id stays its
+    /// own. Never true without Unix sessions.
+    fn leader_has_ended(&self) -> bool {
+        #[cfg(unix)]
+        if let Some(leader) = self.leader {
+            let question = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+            // SAFETY: zeros are a valid `siginfo_t`, and the system writes to
+            // nothing else. It leaves them while the leader is running.
+            return unsafe {
+                let mut answer: libc::siginfo_t = std::mem::zeroed();
+                libc::waitid(libc::P_PID, leader as libc::id_t, &mut answer, question) == 0
+                    && answer.si_signo != 0
+            };
+        }
+        false
+    }
+
+    /// Wait until the command has had its time: `limit`, or `BACKGROUND_AFTER`
+    /// from the end of its leader. Returns whether the leader has ended.
+    async fn out_of_time(&self, limit: Duration) -> bool {
+        let end = async {
+            while !self.leader_has_ended() {
+                sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let ended = timeout(limit, end).await.is_ok() || self.leader_has_ended();
+        if ended {
+            sleep(BACKGROUND_AFTER).await;
+        }
+        ended
+    }
+
+    /// The shell command that stops what is still running, if that is in the
+    /// session of the command.
+    fn stop_command(&self) -> Option<String> {
+        #[cfg(unix)]
+        if let Some(leader) = self.leader {
+            // SAFETY: this call only takes a number.
+            let group = |member: Process| unsafe { libc::getpgid(member.pid) };
+            let groups = members(leader).into_iter().map(group);
+            // The answer for a process that has just ended is -1.
+            let groups: std::collections::BTreeSet<i32> = groups.filter(|id| *id > 1).collect();
+            let groups: String = groups.iter().map(|id| format!(" -{id}")).collect();
+            return (!groups.is_empty()).then(|| format!("kill --{groups}"));
+        }
+        None
+    }
+
     /// Kill a command that ran out of time, but let its pipe filters print:
     /// `cmd | tail` does so only once `cmd` has ended. Returns when `output` is
     /// complete or its time is up, with every process of the command killed. The
@@ -273,7 +332,7 @@ impl ProcessTreeGuard {
             let filters = async {
                 let mut pause = Duration::from_millis(10);
                 while self.kill_once(true) {
-                    tokio::time::sleep(pause).await;
+                    sleep(pause).await;
                     pause *= 2;
                 }
             };
@@ -581,7 +640,7 @@ fn lock(capture: &Mutex<Capture>) -> MutexGuard<'_, Capture> {
     capture.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-async fn read_capped<R: tokio::io::AsyncRead + Unpin>(stream: R, cap: usize) -> Capture {
+async fn read_capped(stream: impl AsyncRead + Unpin, cap: usize) -> Capture {
     let capture = Mutex::default();
     drain(stream, cap, &capture).await;
     capture.into_inner().unwrap_or_else(PoisonError::into_inner)
@@ -589,11 +648,7 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(stream: R, cap: usize) -> 
 
 /// Read `stream` to its end. What it gave so far is in `capture` even when this
 /// future is dropped first.
-async fn drain<R: tokio::io::AsyncRead + Unpin>(
-    mut stream: R,
-    cap: usize,
-    capture: &Mutex<Capture>,
-) {
+async fn drain(mut stream: impl AsyncRead + Unpin, cap: usize, capture: &Mutex<Capture>) {
     let mut buf = [0u8; 8192];
     loop {
         let read = stream.read(&mut buf).await;
@@ -611,6 +666,49 @@ async fn drain<R: tokio::io::AsyncRead + Unpin>(
             }
         }
     }
+}
+
+/// Go on reading what a background process prints, because it would stop at a
+/// full pipe and could end at a closed one. Saves that in a log file, after what
+/// was `printed` already, and returns the path of the file.
+fn read_in_background(
+    stdout: ChildStdout,
+    stderr: ChildStderr,
+    printed: [&Capture; 2],
+) -> std::io::Result<PathBuf> {
+    let mut log = tempfile::Builder::new();
+    log.prefix("ocean-bash-").suffix(".log").append(true);
+    let (log, path) = log.tempfile()?.keep()?;
+    for capture in printed {
+        append(&log, &capture.bytes);
+        let missing = capture.total - capture.bytes.len();
+        if missing > 0 {
+            let note = format!("\n[... {missing} bytes not kept ...]\n");
+            append(&log, note.as_bytes());
+        }
+    }
+    tokio::spawn(async move {
+        tokio::join!(save(stdout, &log), save(stderr, &log));
+        let end = "\n[background process ended, or closed its output]\n";
+        append(&log, end.as_bytes());
+    });
+    Ok(path)
+}
+
+async fn save(mut stream: impl AsyncRead + Unpin, log: &File) {
+    let mut buf = [0u8; 8192];
+    while let Ok(n @ 1..) = stream.read(&mut buf).await {
+        append(log, &buf[..n]);
+    }
+}
+
+/// Add `text` to a log. When the log is too long, it starts over, because its end
+/// says more than its beginning. Nobody is left who could be told of an error.
+fn append(mut log: &File, text: &[u8]) {
+    if log.metadata().is_ok_and(|file| file.len() > LOG_BYTES) && log.set_len(0).is_ok() {
+        let _ = log.write_all(b"[earlier output was removed]\n");
+    }
+    let _ = log.write_all(text);
 }
 
 /// Where to cut a text of more than `SHOWN_BYTES`: the end of its first part
@@ -906,8 +1004,8 @@ async fn resolve_login_path_probe(
 
 impl BashTool {
     /// Shared capture path for both modes: cwd, closed stdin, piped streams,
-    /// timeout, Unix session, `kill_on_drop`, exact byte capture, and
-    /// bounded stream previews.
+    /// timeout, Unix session, `kill_on_drop`, exact byte capture, bounded
+    /// stream previews, and background processes.
     pub(super) async fn run_captured(
         &self,
         mut command: Command,
@@ -936,8 +1034,8 @@ impl BashTool {
         if let Some(launch) = launch {
             launch.started(child.id());
         }
-        let stdout_pipe = child.stdout.take().expect("stdout piped above");
-        let stderr_pipe = child.stderr.take().expect("stderr piped above");
+        let mut stdout_pipe = child.stdout.take().expect("stdout piped above");
+        let mut stderr_pipe = child.stderr.take().expect("stderr piped above");
 
         let capture_cap = if self.artifacts.is_some() {
             MAX_DURABLE_ENTRY_BYTES
@@ -945,66 +1043,97 @@ impl BashTool {
             MAX_CAPTURE_BYTES
         };
         let (stdout, stderr) = (Mutex::default(), Mutex::default());
-        let mut output = pin!(maybe_done(async {
+        let captured = || [&stdout, &stderr].map(|c| std::mem::take(&mut *lock(c)));
+        let mut output = Box::pin(maybe_done(async {
             tokio::join!(
-                drain(stdout_pipe, capture_cap, &stdout),
-                drain(stderr_pipe, capture_cap, &stderr)
+                drain(&mut stdout_pipe, capture_cap, &stdout),
+                drain(&mut stderr_pipe, capture_cap, &stderr)
             );
         }));
-        let finished = timeout(Duration::from_millis(timeout_ms), async {
-            // Drain both pipes before reaping the session leader. A descendant
-            // can inherit a pipe and then leave the session; retaining the
-            // unreaped leader prevents its PID/PGID from being reused while the
-            // guard remains armed and the inherited pipe stays open.
+        let in_background = tokio::select! {
+            // The timer goes first. Tokio holds back even a timer once a task has
+            // done much in one go, and output without a pause could always do that.
+            biased;
+            ended = process_tree.out_of_time(Duration::from_millis(timeout_ms)) => ended,
+            status = async {
+                // Drain both pipes before reaping the session leader. A descendant
+                // can inherit a pipe and then leave the session; retaining the
+                // unreaped leader prevents its PID/PGID from being reused while the
+                // guard remains armed and the inherited pipe stays open.
+                output.as_mut().await;
+                child.wait().await
+            } => {
+                let status = status.map_err(|error| format!("wait: {error}"))?;
+                // child.wait() succeeded, so this PID/PGID can eventually be
+                // reused; never let the guard signal it after this point.
+                process_tree.disarm();
+                let [stdout, stderr] = captured();
+                let code = status.code().unwrap_or(-1);
+                return Ok(self.render(stdout, stderr, Some(code), ""));
+            }
+        };
+
+        if in_background {
+            // The command has ended, but something it started has its output open.
+            // Let that run, as it would with its output in a file. Nothing here
+            // awaits, so a halt stops either everything or nothing.
+            drop(output);
+            // The result is complete with what was printed until now.
+            let [stdout, stderr] = captured().map(|capture| Capture {
+                eof: true,
+                ..capture
+            });
+            let log = read_in_background(stdout_pipe, stderr_pipe, [&stdout, &stderr]).map_err(
+                |error| format!("background process stopped: no log for its output: {error}"),
+            )?;
+            let stop = process_tree.stop_command();
+            let stop = stop.map_or(String::new(), |stop| format!("; stop it with: {stop}"));
+            let status = child.try_wait().map_err(|error| format!("wait: {error}"))?;
+            process_tree.disarm();
+            let code = status.and_then(|status| status.code()).unwrap_or(-1);
+            let log = log.display();
+            let note = format!("{STILL_RUNNING}{stop}; any further output goes to {log}");
+            return Ok(self.render(stdout, stderr, Some(code), &note));
+        }
+
+        process_tree.stop(output.as_mut()).await;
+        // Without Unix sessions, this is all there is to kill.
+        let _ = child.start_kill();
+        let reaped = timeout(KILL_LIMIT, async {
             output.as_mut().await;
             child.wait().await
         })
         .await;
-        if finished.is_err() {
-            process_tree.stop(output.as_mut()).await;
-            // Without Unix sessions, this is all there is to kill.
-            let _ = child.start_kill();
-            let reaped = timeout(KILL_LIMIT, async {
-                output.as_mut().await;
-                child.wait().await
-            })
-            .await;
-            // Otherwise the guard kills the process tree once more and
-            // kill_on_drop also targets the direct child.
-            if let Ok(Ok(_)) = reaped {
-                process_tree.disarm();
-            }
+        // Otherwise the guard kills the process tree once more and
+        // kill_on_drop also targets the direct child.
+        if let Ok(Ok(_)) = reaped {
+            process_tree.disarm();
         }
-        let [stdout, stderr] = [&stdout, &stderr].map(|c| std::mem::take(&mut *lock(c)));
-        let status = match finished {
-            Ok(Ok(status)) => {
-                // child.wait() succeeded, so this PID/PGID can eventually be
-                // reused; never let the guard signal it after this point.
-                process_tree.disarm();
-                status
-            }
-            Ok(Err(error)) => return Err(format!("wait: {error}")),
-            Err(_) => {
-                let mut error = format!("{TIMED_OUT} {reported_timeout_ms}ms");
-                if stdout.total > 0 || stderr.total > 0 {
-                    error.push('\n');
-                    let result = self.render(stdout, stderr, None);
-                    error.extend(result.content.iter().filter_map(|part| part.as_text()));
-                }
-                return Err(error);
-            }
-        };
-        Ok(self.render(stdout, stderr, Some(status.code().unwrap_or(-1))))
+        let mut error = format!("{TIMED_OUT} {reported_timeout_ms}ms");
+        let [stdout, stderr] = captured();
+        if stdout.total > 0 || stderr.total > 0 {
+            error.push('\n');
+            let result = self.render(stdout, stderr, None, "");
+            error.extend(result.content.iter().filter_map(|part| part.as_text()));
+        }
+        Err(error)
     }
 
     /// The result of a command that ended with the exit code `exit`, or that
     /// timed out (`None`). Bounded, because nothing shortens an error later.
-    fn render(&self, stdout: Capture, stderr: Capture, exit: Option<i32>) -> AgentToolResult {
-        let trailer = exit.map_or(String::new(), |code| format!("\n[exit {code}]"));
+    fn render(
+        &self,
+        stdout: Capture,
+        stderr: Capture,
+        exit: Option<i32>,
+        note: &str,
+    ) -> AgentToolResult {
+        let trailer = exit.map_or(String::new(), |code| format!("\n[exit {code}{note}]"));
         // Preserve the ordinary text envelope for small complete UTF-8
         // captures, so eligible argv output can still be minimized.
-        let small = stdout.total.saturating_add(stderr.total).saturating_add(64)
-            <= crate::capability::SPILL_THRESHOLD_BYTES;
+        let printed = stdout.total.saturating_add(stderr.total);
+        let small =
+            printed.saturating_add(64 + note.len()) <= crate::capability::SPILL_THRESHOLD_BYTES;
         if let (true, Some(stdout), Some(stderr)) = (small, stdout.text(), stderr.text()) {
             let mut combined = stdout.to_owned();
             if !stderr.is_empty() {
@@ -1182,6 +1311,40 @@ mod tests {
 
         let (head, tail) = head_and_tail(&"x".repeat(SHOWN_BYTES + 1));
         assert_eq!((head, tail), (3_000, 3_001));
+    }
+
+    /// The limit ends here while the call waits for the last output.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_that_ended_in_time_has_not_timed_out() {
+        let limit = BACKGROUND_AFTER.as_millis() as u64 - 100;
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 60 & echo now"]);
+        let result = BashTool::new()
+            .run_captured(command, None, limit, limit)
+            .await
+            .unwrap();
+        let text = result.content[0].as_text().unwrap();
+        let note = format!("now\n\n[exit 0{STILL_RUNNING}; stop it with: ");
+        let note = text.strip_prefix(&note).expect(text);
+        let (stop, log) = note.split_once("; any further output goes to ").unwrap();
+        let stopped = Command::new("sh").args(["-c", stop]).status().await;
+        assert!(stopped.unwrap().success(), "{stop}");
+        std::fs::remove_file(log.trim_end_matches(']')).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_long_log_starts_over() {
+        let log = tempfile::Builder::new().append(true).tempfile().unwrap();
+        append(log.as_file(), &vec![b'x'; LOG_BYTES as usize]);
+        append(log.as_file(), b"y");
+        let size = || log.as_file().metadata().unwrap().len();
+        assert_eq!(size(), LOG_BYTES + 1);
+        append(log.as_file(), b"z\n");
+        append(log.as_file(), b"end");
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        assert_eq!(text, "[earlier output was removed]\nz\nend");
     }
 
     #[cfg(unix)]

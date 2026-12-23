@@ -938,6 +938,34 @@ fn refusals_are_recorded_and_counted() {
 }
 
 #[test]
+fn a_background_process_is_guarded_after_its_call() {
+    in_sample_home(
+        "a_background_process_is_guarded_after_its_call",
+        |bed| async move {
+            let before = bed.snapshot();
+            let wait = "for i in $(seq 300); do [ -e \"$TMPDIR/go\" ] && break; sleep 0.1; done";
+            let command = format!("({wait}; rm -rf ~/.config/gh) &");
+            let text = bed.bash(&command).await.unwrap();
+            let (_, log) = text.split_once("any further output goes to ").expect(&text);
+            std::fs::write(bed.root.join("tmp/go"), "").unwrap();
+            let log = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    let log = std::fs::read_to_string(log.trim_end_matches(']')).unwrap();
+                    if log.ends_with("[background process ended, or closed its output]\n") {
+                        return log;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+            let log = log.await.expect("the background process did not end");
+            assert!(log.contains("ocean: refused: this rm would "), "{log}");
+            assert_eq!(bed.snapshot(), before);
+            assert_eq!(bed.guard.status().refusals_since_start, 1);
+        },
+    );
+}
+
+#[test]
 fn settings_add_protection() {
     in_sample_home("settings_add_protection", |mut bed| async move {
         std::fs::create_dir_all(bed.root.join("data/sub")).unwrap();
