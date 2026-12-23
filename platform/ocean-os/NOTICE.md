@@ -158,3 +158,9 @@ Poppins fonts.
 
 Third-party names and marks belong to their respective owners. Inclusion here
 does not imply endorsement of Ocean OS or Rising Tides.
+
+## JPEG encoder
+
+`ocean-runtime` uses the `jpeg-encoder` crate (<https://crates.io/crates/jpeg-encoder>,
+MIT OR Apache-2.0, with parts under the IJG license). This software is based in
+part on the work of the Independent JPEG Group.

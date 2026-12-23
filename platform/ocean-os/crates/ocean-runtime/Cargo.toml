@@ -23,11 +23,14 @@ chrono.workspace = true
 futures = "0.3"
 glob = "0.3"
 ignore = "0.4"
+# Desktop and phone screenshots too big to send as PNG go to the model as JPEG.
+jpeg-encoder = "=0.6.1"
 libc = "0.2"
 ocean-protocol = { path = "../ocean-protocol" }
 ocean-agent-sdk = { workspace = true }
 ocean-browser = { workspace = true, optional = true }
 ocean-hashline = { path = "../ocean-hashline" }
+png = "0.17.16"
 regex.workspace = true
 reqwest.workspace = true
 serde.workspace = true
