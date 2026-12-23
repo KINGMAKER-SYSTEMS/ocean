@@ -252,10 +252,10 @@ target.
   holds a per-id lock through admission, so a repeat gets the first answer. The
   id is the turn id. The row is written under the session lease before
   `DurableTurnGuard` records the turn, and settled under the same lease through
-  `DurableTurnGuard::finish_message` or its abandoned path. A refusal before
-  the session file recorded the turn deletes the row; `lifecycle_unavailable`
-  comes after it and is repeated. Failed writes stay in memory, are retried
-  after 1 to 60 seconds and count as `message_writes_pending` in `/health`.
+  `DurableTurnGuard::finish_message` or its abandoned path. Admission refuses
+  only before the session file records the turn, and a refusal deletes the row.
+  Failed writes stay in memory, are retried after 1 to 60 seconds and count as
+  `message_writes_pending` in `/health`.
   A row whose admission unwound is settled as failed when `RunningMessage` is
   dropped. `message_not_saved` promises that nothing ran; an id that cannot be
   looked up answers `message_lookup_failed` instead.
@@ -282,7 +282,8 @@ target.
   configured), 409 `hub_provider_not_ready` without a hub credential, 422 for
   `ocean-hub` relay chains, native-CLI providers and unknown provider names. A
   client disconnect cancels the upstream call; no request context or credential
-  is logged.
+  is logged. The route takes bodies up to 8 MiB (`MAX_BODY_BYTES`), since a chat
+  that fills a 1,000,000-token window is larger than Axum's 2 MiB default.
   Serialize start, cancel, and logout under an independent per-provider
   operation lease through cancel/bind/register or removal. Retain each attempt's
   OAuth publication fence even when an HTTP future drops; revoke and settle it
@@ -711,9 +712,13 @@ target.
   request, mints terminal authority, and constructs/captures the orphan guard
   before lifecycle admission; abort-before-first-poll therefore still settles
   exactly one terminal fact. The configured turn permit pool is clamped below
-  terminal-authority capacity, and authority-mint failure rejects admission
-  rather than running a turn without exactly-once terminal bookkeeping. Explicit project identity must match the resolved
-  workspace/session scope; mismatches fail before lifecycle publication. Every
+  terminal-authority capacity. A turn that still gets no authority runs and
+  logs one warning: it publishes no turn, tool or permission fact, and a new
+  session is announced through `ExplicitSessionCreated` without the turn's ids.
+  Verify with
+  `cargo test --locked -p ocean-daemon --bin ocean-daemon lifecycle_bookkeeping`.
+  Explicit project identity must match the resolved workspace/session scope;
+  mismatches fail before lifecycle publication. Every
   mutation path emits a scoped agent-rail lifecycle event or
   `ocean.session_changed` invalidation while leased, making synchronized
   snapshots replay-safe even if execution aborts.
@@ -1347,8 +1352,15 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
 ## Verification
 
 - Legacy Chromium URL filtering and frame timestamp tests live in
-  `browser_stream.rs`. Run `cargo test --locked -p ocean-daemon --bin ocean-daemon --features legacy-chromium browser_stream`;
+  `browser_stream.rs`. `GET /v1/browser/screencast` takes an optional
+  `session_id` query and `POST /v1/browser/input` an optional `session_id`
+  field. A named session attaches only to that session's live profile
+  (`attach_running_dir`); an unknown id answers `no-browser`. Omitting it
+  follows the active session, or the shared profile while agents still share
+  one Chrome. Idle session browsers are reaped until shutdown, and graceful
+  exit calls `shutdown_browsers`. Run `cargo test --locked -p ocean-daemon --bin ocean-daemon --features legacy-chromium browser_stream`;
   without the feature, the filter runs against `browser_stream_stub.rs` instead.
+  Per-session tab isolation and profile cleanup: `cargo test -p ocean-runtime --features legacy-chromium --test browser_isolation`.
 
 - `cargo test -p ocean-daemon observatory_adapter::tests` checks the adapter's
   redaction and fixed reroute codes, including case-insensitivity and precedence.

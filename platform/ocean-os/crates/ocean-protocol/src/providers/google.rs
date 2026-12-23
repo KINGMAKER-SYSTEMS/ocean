@@ -19,6 +19,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::error::{Error, Result};
+use crate::failure::{in_stream_error, stated_error};
 use crate::providers::Provider;
 use crate::retry::{classify_response, parse_retry_after, with_retry_observed, Attempt};
 use crate::stream::AssistantMessageEventStream;
@@ -43,6 +44,19 @@ struct Chunk {
     usage_metadata: Option<UsageMetadata>,
     #[serde(default)]
     model_version: Option<String>,
+    /// A failure sent inside the stream instead of an HTTP status.
+    #[serde(default, deserialize_with = "stated_error")]
+    error: Option<Value>,
+    /// Says why a blocked prompt gets no candidates.
+    #[serde(default)]
+    prompt_feedback: Option<PromptFeedback>,
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+struct PromptFeedback {
+    #[serde(default)]
+    block_reason: Option<String>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -606,6 +620,21 @@ impl GoogleProvider {
             // Set by a candidate `finishReason`. A stream that ends without one
             // was cut off by the transport — see `unterminated_stream_error`.
             let mut saw_terminal = false;
+            let error_event = |message: String, response_model: &Option<String>, usage: &Usage| {
+                AssistantMessageEvent::Error {
+                    reason: StopReason::Error,
+                    error: AssistantMessage {
+                        content: vec![],
+                        api: api.clone(),
+                        provider: provider.clone(),
+                        model: response_model.clone().unwrap_or_else(|| model_id.clone()),
+                        usage: usage.clone(),
+                        stop_reason: StopReason::Error,
+                        error_message: Some(message),
+                        timestamp: now_ms(),
+                    },
+                }
+            };
 
             while let Some(ev) = sse.next().await {
                 if let Some(c) = &cancel_for_stream {
@@ -627,6 +656,25 @@ impl GoogleProvider {
                 if let Some(m) = chunk.model_version { response_model = Some(m); }
                 if let Some(u) = chunk.usage_metadata {
                     apply_usage_metadata(&mut usage, &u);
+                }
+                if let Some(error) = chunk.error {
+                    if let Some(error) = in_stream_error(&error) {
+                        yield Err(error);
+                        return;
+                    }
+                    let message = error.as_str().or(error["message"].as_str()).unwrap_or("unknown stream error");
+                    yield Ok(error_event(format!("Gemini stream error: {message}"), &response_model, &usage));
+                    return;
+                }
+                // A blocked prompt is final. Left alone, the stream would end
+                // without a `finishReason` and the prompt would be sent again.
+                if let Some(reason) = chunk
+                    .prompt_feedback
+                    .and_then(|feedback| feedback.block_reason)
+                    .filter(|reason| !matches!(reason.as_str(), "" | "BLOCK_REASON_UNSPECIFIED"))
+                {
+                    yield Ok(error_event(format!("Gemini blocked the prompt (blockReason: {reason})"), &response_model, &usage));
+                    return;
                 }
                 for cand in chunk.candidates {
                     if let Some(reason) = cand.finish_reason {
@@ -743,19 +791,7 @@ impl GoogleProvider {
             // silently-empty success (OCEAN-101).
             if let Some(reason) = &block_reason {
                 if !text_started && tool_blocks.is_empty() {
-                    let am = AssistantMessage {
-                        content: vec![],
-                        api: api.clone(),
-                        provider: provider.clone(),
-                        model: response_model.clone().unwrap_or_else(|| model_id.clone()),
-                        usage: usage.clone(),
-                        stop_reason: StopReason::Error,
-                        error_message: Some(format!(
-                            "Gemini blocked the response (finishReason: {reason})"
-                        )),
-                        timestamp: now_ms(),
-                    };
-                    yield Ok(AssistantMessageEvent::Error { reason: StopReason::Error, error: am });
+                    yield Ok(error_event(format!("Gemini blocked the response (finishReason: {reason})"), &response_model, &usage));
                     return;
                 }
             }

@@ -15,6 +15,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::error::{Error, Result};
+use crate::failure::in_stream_error;
 use crate::providers::Provider;
 use crate::retry::{
     classify_response, parse_retry_after, provider_error_body, with_retry_observed, Attempt,
@@ -310,19 +311,6 @@ struct ErrorBody {
     #[serde(rename = "type")]
     kind: String,
     message: String,
-}
-
-// Anthropic can report availability failures inside an HTTP-200 SSE stream.
-// Preserve their status class for clean-round retries and pre-output failover.
-// Caller/content and unknown errors remain terminal message events.
-fn transient_sse_status(kind: &str) -> Option<u16> {
-    match kind {
-        "rate_limit_error" => Some(429),
-        "api_error" => Some(500),
-        "timeout_error" => Some(504),
-        "overloaded_error" => Some(529),
-        _ => None,
-    }
 }
 
 pub struct AnthropicProvider {
@@ -1087,12 +1075,15 @@ impl Provider for AnthropicProvider {
                         saw_terminal = true;
                     }
                     SseEvent::Error { error } => {
-                        let status = transient_sse_status(&error.kind);
-                        let err_msg = format!("{}: {}", error.kind, error.message);
-                        if let Some(status) = status {
-                            yield Err(Error::ProviderError { status, body: err_msg });
+                        // Anthropic can report availability failures inside
+                        // an HTTP-200 SSE stream. Caller/content and unknown
+                        // errors remain terminal message events.
+                        let sent = json!({"type": error.kind, "message": error.message});
+                        if let Some(error) = in_stream_error(&sent) {
+                            yield Err(error);
                             return;
                         }
+                        let err_msg = format!("{}: {}", error.kind, error.message);
                         usage.total_tokens = total_tokens(&usage);
                         let am = AssistantMessage {
                             content: vec![],
@@ -1178,21 +1169,6 @@ mod tests {
 
     fn anthropic_model() -> Model {
         Model::anthropic_claude_sonnet_4_6()
-    }
-
-    #[test]
-    fn transient_sse_status_maps_retryable_kinds_and_leaves_others_terminal() {
-        for (kind, expected) in [
-            ("rate_limit_error", Some(429)),
-            ("api_error", Some(500)),
-            ("timeout_error", Some(504)),
-            ("overloaded_error", Some(529)),
-            ("invalid_request_error", None),
-            ("authentication_error", None),
-            ("", None),
-        ] {
-            assert_eq!(transient_sse_status(kind), expected, "kind {kind:?}");
-        }
     }
 
     #[test]

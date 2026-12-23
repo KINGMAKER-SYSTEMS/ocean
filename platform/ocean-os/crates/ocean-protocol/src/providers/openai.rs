@@ -15,6 +15,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::error::{Error, Result};
+use crate::failure::{in_stream_error, stated_error};
 use crate::providers::Provider;
 use crate::retry::{
     classify_response, parse_retry_after, provider_error_body, with_retry_observed, Attempt,
@@ -37,38 +38,27 @@ struct Chunk {
     /// mid-stream failure as a data frame carrying an `error` object instead of
     /// an HTTP status — `{"error": {"message": "...", ...}}`. Without capturing
     /// it the chunk parses with empty `choices` and the turn ends as a clean but
-    /// empty success, hiding the real failure (OCEAN-101).
-    #[serde(default)]
-    error: Option<StreamError>,
+    /// empty success, hiding the real failure (OCEAN-101). Some servers send a
+    /// plain string. No other field is read as a failure.
+    #[serde(default, deserialize_with = "stated_error")]
+    error: Option<Value>,
 }
 
-#[derive(Deserialize, Debug, Default)]
-struct StreamError {
-    #[serde(default)]
-    message: String,
-    #[serde(default)]
-    code: Option<Value>,
-    #[serde(default, rename = "type")]
-    kind: Option<String>,
-}
-
-impl StreamError {
-    fn describe(&self) -> String {
-        let mut s = String::new();
-        if let Some(k) = &self.kind {
-            s.push_str(k);
-            s.push_str(": ");
-        }
-        if self.message.is_empty() {
-            s.push_str("provider returned an in-stream error");
-        } else {
-            s.push_str(&self.message);
-        }
-        if let Some(c) = &self.code {
-            s.push_str(&format!(" (code: {c})"));
-        }
-        s
+/// The text of an in-stream error that `in_stream_error` does not know.
+fn describe_stream_error(error: &Value) -> String {
+    let mut s = String::new();
+    if let Some(k) = error["type"].as_str() {
+        s.push_str(k);
+        s.push_str(": ");
     }
+    match error.as_str().or(error["message"].as_str()) {
+        Some(message) if !message.is_empty() => s.push_str(message),
+        _ => s.push_str("provider returned an in-stream error"),
+    }
+    if !error["code"].is_null() {
+        s.push_str(&format!(" (code: {})", error["code"]));
+    }
+    s
 }
 
 #[derive(Deserialize, Debug)]
@@ -555,6 +545,7 @@ fn convert_messages(
 ) -> Vec<Value> {
     let supports_images = model.supports_images;
     let replay_kimi_reasoning = model.supports_dynamic_tools();
+    let replay_deepseek_reasoning = model.provider == "deepseek";
     let mut out: Vec<Value> = Vec::new();
     if let Some(sp) = system_prompt {
         out.push(json!({"role": "system", "content": sp}));
@@ -641,12 +632,19 @@ fn convert_messages(
                         // Kimi K3 requires the complete prior assistant message,
                         // including `reasoning_content`, on multi-round tool calls.
                         // Reconstruct it only for same-provider, same-model K3
-                        // history; every other Chat Completions backend retains
-                        // Ocean's explicit private-reasoning drop.
+                        // history. DeepSeek puts the reasoning of all earlier
+                        // turns into the context of a request with tools and
+                        // wants it back; without it the prompt prefix changes
+                        // at a new user message and the cache is lost. Only the
+                        // provider counts there, so a switch between two
+                        // DeepSeek models does not rewrite the history. Every
+                        // other Chat Completions backend retains Ocean's
+                        // explicit private-reasoning drop.
                         Content::Thinking { thinking, .. }
-                            if replay_kimi_reasoning
+                            if (replay_kimi_reasoning
                                 && a.provider == "kimi"
-                                && a.model == "kimi-k3" =>
+                                && a.model == "kimi-k3")
+                                || (replay_deepseek_reasoning && a.provider == "deepseek") =>
                         {
                             reasoning.push_str(thinking);
                         }
@@ -656,7 +654,9 @@ fn convert_messages(
                     }
                 }
                 let mut msg = json!({"role": "assistant", "content": text});
-                if !reasoning.is_empty() {
+                // Empty at DeepSeek when the row has none: it answers 400 to a
+                // running turn in which only some tool calls carry the field.
+                if !reasoning.is_empty() || replay_deepseek_reasoning {
                     msg["reasoning_content"] = json!(reasoning);
                 }
                 if !tool_calls.is_empty() {
@@ -870,9 +870,15 @@ fn apply_reasoning(body: &mut Value, model: &Model, level: ThinkingLevel) {
             Some(effort) => {
                 body["thinking"] = json!({"type": "enabled", "reasoning_effort": effort});
             }
-            // Off — must be explicit; see the note above.
+            // Off — must be explicit; see the note above. Earlier reasoning is
+            // for a thinking request only.
             None => {
                 body["thinking"] = json!({"type": "disabled"});
+                for message in body["messages"].as_array_mut().into_iter().flatten() {
+                    if let Some(message) = message.as_object_mut() {
+                        message.remove("reasoning_content");
+                    }
+                }
             }
         },
         // GLM thinks by default, so Off has to be said out loud (an omitted
@@ -2029,9 +2035,18 @@ impl Provider for OpenAiProvider {
                     }
                 };
                 // Mid-stream error frame (OpenRouter/Together/etc.). Surface it
-                // rather than ending the turn as a clean empty success.
-                if let Some(err) = chunk.error {
-                    let msg = err.describe();
+                // rather than ending the turn as a clean empty success. The
+                // finish reason `error` is a failure whatever `error` states.
+                let failed = chunk
+                    .choices
+                    .iter()
+                    .any(|choice| choice.finish_reason.as_deref() == Some("error"));
+                if let Some(error) = chunk.error.or(failed.then(|| json!({}))) {
+                    if let Some(error) = in_stream_error(&error) {
+                        yield Err(error);
+                        return;
+                    }
+                    let msg = describe_stream_error(&error);
                     tracing::warn!(error = %msg, "OpenAI-compatible stream returned an in-stream error");
                     let am = AssistantMessage {
                         content: vec![],
@@ -3320,7 +3335,7 @@ mod tests {
         let err = chunk
             .error
             .expect("error object must be captured, not dropped");
-        let desc = err.describe();
+        let desc = describe_stream_error(&err);
         assert!(desc.contains("rate limited"), "message lost: {desc}");
         assert!(desc.contains("rate_limit_error"), "type lost: {desc}");
         assert!(desc.contains("429"), "code lost: {desc}");
@@ -4001,6 +4016,158 @@ mod tests {
             body["thinking"].get("reasoning_effort").is_none(),
             "disabled thinking must not carry an effort: {body}"
         );
+    }
+
+    fn assistant_row(provider: &str, model: &str, content: Vec<Content>) -> Message {
+        Message::Assistant(AssistantMessage {
+            content,
+            api: "openai-completions".into(),
+            provider: provider.into(),
+            model: model.into(),
+            usage: Usage::default(),
+            stop_reason: StopReason::Stop,
+            error_message: None,
+            timestamp: now_ms(),
+        })
+    }
+
+    fn thinking(text: &str) -> Content {
+        Content::Thinking {
+            thinking: text.into(),
+            thinking_signature: None,
+        }
+    }
+
+    fn read_tool() -> crate::types::Tool {
+        crate::types::Tool {
+            name: "read".into(),
+            description: "Read a file".into(),
+            parameters: json!({"type": "object"}),
+        }
+    }
+
+    #[test]
+    fn deepseek_replays_reasoning_of_deepseek_rows_only() {
+        let context = Context {
+            messages: vec![
+                Message::user_text("one"),
+                assistant_row(
+                    "deepseek",
+                    "deepseek-reasoner",
+                    vec![thinking("own reasoning"), Content::text("first")],
+                ),
+                assistant_row(
+                    "deepseek",
+                    "deepseek-v4-pro",
+                    vec![thinking("sibling reasoning"), Content::text("second")],
+                ),
+                assistant_row(
+                    "deepseek",
+                    "deepseek-reasoner",
+                    vec![Content::text("third")],
+                ),
+                assistant_row(
+                    "kimi",
+                    "kimi-k3",
+                    vec![thinking("foreign reasoning"), Content::text("fourth")],
+                ),
+                Message::user_text("two"),
+            ],
+            tools: vec![read_tool()],
+            ..Default::default()
+        };
+
+        let body = test_body(&deepseek_model(), &context, &StreamOptions::default());
+        assert_eq!(body["tools"].as_array().map(Vec::len), Some(1));
+        let messages = body["messages"].as_array().expect("messages");
+        assert_eq!(messages[1]["reasoning_content"], "own reasoning");
+        assert_eq!(messages[1]["content"], "first");
+        // Only the provider counts: a switch between two DeepSeek models must
+        // not rewrite the history.
+        assert_eq!(messages[2]["reasoning_content"], "sibling reasoning");
+        // DeepSeek refuses a running turn in which only some tool calls carry
+        // the field, so a row without its own reasoning sends it empty.
+        for message in &messages[3..=4] {
+            assert_eq!(message["reasoning_content"], "", "{message}");
+        }
+        assert!(!body.to_string().contains("foreign reasoning"));
+        for message in [&messages[0], &messages[5]] {
+            assert!(message.get("reasoning_content").is_none(), "{message}");
+        }
+
+        // With thinking off, no row carries the field.
+        let off = StreamOptions {
+            reasoning: Some(ThinkingLevel::Off),
+            ..Default::default()
+        };
+        let body = test_body(&deepseek_model(), &context, &off);
+        assert_eq!(body["thinking"], json!({"type": "disabled"}));
+        assert_eq!(body["messages"][1]["content"], "first");
+        assert!(!body.to_string().contains("reasoning_content"), "{body}");
+
+        for other in [openai_model(), kimi_model("kimi-k3"), glm_model()] {
+            let body = test_body(&other, &context, &StreamOptions::default()).to_string();
+            assert!(
+                !body.contains("own reasoning") && !body.contains("sibling reasoning"),
+                "{} must not receive DeepSeek reasoning: {body}",
+                other.provider
+            );
+        }
+    }
+
+    #[test]
+    fn deepseek_message_prefix_survives_a_new_user_message() {
+        let mut context = Context {
+            system_prompt: Some("You are a coding assistant.".into()),
+            messages: vec![
+                Message::user_text("Read the status file."),
+                assistant_row(
+                    "deepseek",
+                    "deepseek-reasoner",
+                    vec![
+                        thinking("The file has to be read first."),
+                        Content::ToolCall {
+                            id: "call-read".into(),
+                            name: "read".into(),
+                            arguments: json!({"path": "STATUS.md"}),
+                            thought_signature: None,
+                        },
+                    ],
+                ),
+                Message::ToolResult(crate::types::ToolResultMessage {
+                    tool_call_id: "call-read".into(),
+                    tool_name: "read".into(),
+                    content: vec![Content::text("status: green")],
+                    is_error: false,
+                    timestamp: now_ms(),
+                }),
+            ],
+            tools: vec![read_tool()],
+            ..Default::default()
+        };
+        let in_turn = test_body(&deepseek_model(), &context, &StreamOptions::default());
+
+        context.messages.extend([
+            assistant_row(
+                "deepseek",
+                "deepseek-reasoner",
+                vec![
+                    thinking("It is green."),
+                    Content::text("The status is green."),
+                ],
+            ),
+            Message::user_text("And yesterday?"),
+        ]);
+        let follow_up = test_body(&deepseek_model(), &context, &StreamOptions::default());
+
+        let in_turn = in_turn["messages"].as_array().expect("messages");
+        let follow_up = follow_up["messages"].as_array().expect("messages");
+        assert_eq!(in_turn[..], follow_up[..in_turn.len()]);
+        assert_eq!(
+            follow_up[2]["reasoning_content"],
+            "The file has to be read first."
+        );
+        assert_eq!(follow_up[4]["reasoning_content"], "It is green.");
     }
 
     fn glm_model() -> Model {
@@ -5542,7 +5709,7 @@ mod tests {
         // Fully populated.
         let raw = r#"{"error":{"message":"boom","type":"server_error","code":"e_500"}}"#;
         let chunk: Chunk = serde_json::from_str(raw).expect("parses");
-        let d = chunk.error.unwrap().describe();
+        let d = describe_stream_error(&chunk.error.unwrap());
         assert!(
             d.contains("server_error") && d.contains("boom") && d.contains("e_500"),
             "full: {d}"
@@ -5551,17 +5718,17 @@ mod tests {
         // Message only — no type, no code.
         let raw = r#"{"error":{"message":"just a message"}}"#;
         let chunk: Chunk = serde_json::from_str(raw).expect("parses");
-        let d = chunk.error.unwrap().describe();
+        let d = describe_stream_error(&chunk.error.unwrap());
         assert_eq!(
             d, "just a message",
             "message-only must be exactly the message: {d}"
         );
 
-        // Completely empty error object — must still produce a non-empty,
+        // No message, type or code — must still produce a non-empty,
         // human-readable fallback, not "".
-        let raw = r#"{"error":{}}"#;
+        let raw = r#"{"error":{"param":"model"}}"#;
         let chunk: Chunk = serde_json::from_str(raw).expect("parses");
-        let d = chunk.error.unwrap().describe();
+        let d = describe_stream_error(&chunk.error.unwrap());
         assert!(!d.is_empty(), "empty error must still describe itself");
         assert!(
             d.contains("in-stream error"),

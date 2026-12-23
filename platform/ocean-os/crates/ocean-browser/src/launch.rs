@@ -145,6 +145,22 @@ pub async fn attach_running(cfg: &LaunchConfig) -> Option<Browser> {
     }
 }
 
+/// Attach to the Chrome already running on `profile_dir`. Same as
+/// [`attach_running`]: a second CDP client, no launch, and dropping the
+/// browser does not kill that Chrome. `None` when that profile has no live
+/// DevTools endpoint.
+pub async fn attach_running_dir(profile_dir: &std::path::Path) -> Option<Browser> {
+    attach_running(&LaunchConfig {
+        profile_dir: profile_dir.to_path_buf(),
+        profile_directory: None,
+        extension_dir: None,
+        chrome_executable: None,
+        headless: false,
+        port: 0,
+    })
+    .await
+}
+
 /// Connect to (attach) or launch Chrome. ATTACH-FIRST: if a Chrome is already
 /// alive on this profile we connect to it over CDP rather than launching a
 /// second instance (which would fail on the profile's SingletonLock). Only when
@@ -196,6 +212,12 @@ async fn launch_fresh(cfg: &LaunchConfig) -> Result<LaunchedChrome, BrowserError
         builder = builder.arg("headless=new");
     } else {
         builder = builder.with_head();
+    }
+    // Locked-down hosts (no user namespaces) cannot start Chrome's sandbox.
+    // Off unless the operator or a test sets this. Production launches stay
+    // sandboxed.
+    if std::env::var_os("OCEAN_BROWSER_NO_SANDBOX").is_some() {
+        builder = builder.arg("no-sandbox").arg("disable-dev-shm-usage");
     }
     if let Some(ext) = &cfg.extension_dir {
         builder = builder.extension(ext.display().to_string());
@@ -911,6 +933,84 @@ mod tests {
         let expected_temp = std::env::temp_dir().canonicalize().unwrap();
         assert!(default.path().starts_with(expected_temp));
         drop(default);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Scratch-based coverage of the public entry point: every session it
+    /// hands out is unique, private (0700) and carries the copied seed tree.
+    #[cfg(unix)]
+    #[test]
+    fn prepare_isolated_profile_sessions_are_unique_and_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = scratch_dir();
+        let seed = root.join("seed");
+        seed_file(&seed.join("Default/Preferences"), b"{}");
+        let a = prepare_isolated_profile(Some(&root), Some(&seed)).unwrap();
+        let b = prepare_isolated_profile(Some(&root), Some(&seed)).unwrap();
+        assert_ne!(a.path(), b.path());
+        let expected_root = root.canonicalize().unwrap();
+        for dir in [&a, &b] {
+            assert!(dir.path().starts_with(&expected_root) && dir.path().is_dir());
+            let mode = std::fs::metadata(dir.path()).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+            assert_eq!(
+                std::fs::read(dir.path().join("Default/Preferences")).unwrap(),
+                b"{}"
+            );
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Dropping the returned guard removes the session directory, contents
+    /// included, while the scratch root itself survives.
+    #[cfg(unix)]
+    #[test]
+    fn prepare_isolated_profile_drop_removes_directory() {
+        let root = scratch_dir();
+        let seed = root.join("seed");
+        seed_file(&seed.join("Default/Preferences"), b"{}");
+        let dir = prepare_isolated_profile(Some(&root), Some(&seed)).unwrap();
+        let path = dir.path().to_path_buf();
+        std::fs::write(path.join("session-state"), b"live").unwrap();
+        drop(dir);
+        assert!(!path.exists());
+        assert!(root.is_dir());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A seed copy that fails partway removes the destination and leaves the
+    /// seed byte-for-byte intact.
+    #[cfg(unix)]
+    #[test]
+    fn prepare_isolated_profile_seed_error_cleans_up() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = scratch_dir();
+        let seed = root.join("seed");
+        seed_file(&seed.join("readable"), b"ok");
+        seed_file(&seed.join("Default/locked"), b"secret");
+        let locked = seed.join("Default/locked");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // A privileged process ignores the mode bit; the forced error is only
+        // provable for ordinary users.
+        if std::fs::read(&locked).is_ok() {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::remove_dir_all(&root).unwrap();
+            return;
+        }
+        let error = prepare_isolated_profile(Some(&root), Some(&seed)).unwrap_err();
+        assert!(error.to_string().contains("could not copy seed profile"));
+        // The guard was dropped mid-copy: only the seed itself remains under
+        // the scratch root, and its contents are unchanged.
+        let remaining = std::fs::read_dir(&root)
+            .unwrap()
+            .flat_map(Result::ok)
+            .count();
+        assert_eq!(remaining, 1);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(std::fs::read(seed.join("readable")).unwrap(), b"ok");
+        assert_eq!(std::fs::read(&locked).unwrap(), b"secret");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
