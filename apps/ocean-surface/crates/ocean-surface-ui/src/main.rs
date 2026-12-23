@@ -30,6 +30,7 @@ mod markdown_stream;
 mod model;
 mod model_control;
 mod observatory;
+mod older;
 mod palette;
 mod place_call;
 mod room_attention;

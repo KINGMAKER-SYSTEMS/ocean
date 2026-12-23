@@ -2021,7 +2021,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             slash: Some("/clear"),
             enabled: always,
             run: Callback::new(move |_| {
-                daemon_clear.turns.set(Vec::new());
+                daemon_clear.clear_transcript();
                 daemon_clear.status.set("transcript cleared".into());
             }),
         });

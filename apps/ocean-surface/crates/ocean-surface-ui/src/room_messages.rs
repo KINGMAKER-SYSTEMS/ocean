@@ -88,12 +88,13 @@ pub(crate) fn is_convene_audit(msg: &RoomMessage) -> bool {
             .any(|label| audit_agent(&msg.body, label).is_some()))
 }
 
-/// Count rows that can add visible conversation content (including replies).
-pub(crate) fn conversation_len(messages: &[RoomMessage]) -> usize {
+/// The newest row that can add visible conversation content (including replies).
+pub(crate) fn newest_conversation_seq(messages: &[RoomMessage]) -> Option<u64> {
     messages
         .iter()
-        .filter(|message| !is_convene_audit(message))
-        .count()
+        .rev()
+        .find(|message| !is_convene_audit(message))
+        .map(|message| message.seq)
 }
 
 /// Authority records are signals to re-read the daemon, never authority to

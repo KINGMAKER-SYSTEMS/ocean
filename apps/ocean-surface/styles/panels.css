@@ -176,7 +176,8 @@
 }
 
 :is(.sessions-panel__close, .rooms-panel__close, .sessions-panel__new-btn, .sessions-item,
-   .rooms-panel__create-input, .rooms-panel__create-btn, .rooms-policy__row input[type="checkbox"],
+   .sessions-group__more, .rooms-panel__create-input, .rooms-panel__create-btn,
+   .rooms-policy__row input[type="checkbox"],
    .rooms-policy__cron, .rooms-item, .room-stage__join, .room-stage__leave, .room-stage__back,
    .room-stage__addagent-toggle, .rooms-addagent__input,
    .rooms-mention-hint__chip, .rooms-composer__input, .rooms-composer__send):focus-visible {
@@ -622,6 +623,28 @@
   padding: 2px 0 0;
 }
 
+/* The way to the rest of a long list. */
+.sessions-group__more {
+  appearance: none;
+  display: block;
+  width: 100%;
+  margin: 0;
+  padding: 12px;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--fg-3);
+  font-family: var(--font);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+
+.sessions-group__more:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+
 .worktree-group {
   margin: 4px 0 8px 10px;
   padding-left: 10px;
@@ -666,10 +689,6 @@
   margin-right: 4px;
   font-size: 10px;
   vertical-align: -1px;
-}
-
-.worktree-group__branch--hidden {
-  display: none;
 }
 
 .worktree-group__count {
