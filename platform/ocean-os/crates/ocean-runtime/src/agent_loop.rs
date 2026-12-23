@@ -574,7 +574,7 @@ fn search_dynamic_tools(
     let mut excluded_count = 0usize;
     let matched: HashSet<&str> = ranked.iter().map(|(_, tool)| tool.name.as_str()).collect();
     let mut unloaded = Vec::new();
-    for (_, tool) in ranked {
+    for &(_, tool) in &ranked {
         unloaded.extend(loaded.make_room(tool, &matched));
         let was_loaded = match loaded.try_add(tool) {
             Ok(was_loaded) => was_loaded,
@@ -596,6 +596,10 @@ fn search_dynamic_tools(
             "loaded": true,
             "already_loaded": was_loaded
         }));
+    }
+    // Of one search's matches, the weakest is dropped first.
+    for (_, tool) in ranked.iter().rev() {
+        loaded.touch(&tool.name);
     }
     let mut result = serde_json::json!({
         "query": query,
@@ -3842,11 +3846,11 @@ mod tests {
         assert!(search(&catalog, &mut loaded, "beta")["unloaded"].is_null());
         assert_eq!(loaded.names.len(), MAX_DYNAMIC_TOOLS);
 
-        // alpha_0 was called, so alpha_1 is now the one used longest ago.
-        loaded.touch("alpha_0");
+        // alpha_7 is the weakest match of the older search, but it was called.
+        loaded.touch("alpha_7");
         let json = search(&catalog, &mut loaded, "navigate");
         assert_eq!(json["matches"][0]["loaded"], true);
-        assert_eq!(json["unloaded"], serde_json::json!(["alpha_1"]));
+        assert_eq!(json["unloaded"], serde_json::json!(["alpha_6"]));
         assert_eq!(json["loaded_count"], MAX_DYNAMIC_TOOLS);
         assert_eq!(json["excluded_count"], 0);
         assert_eq!(loaded.names.last().unwrap(), "navigate");
@@ -3876,8 +3880,8 @@ mod tests {
         assert_eq!(json["matches"][0]["excluded_reason"], "schema_too_large");
         assert!(json["unloaded"].is_null());
         let json = search(&catalog, &mut loaded, "other");
-        assert_eq!(json["unloaded"], serde_json::json!(["big_0"]));
-        assert_eq!(loaded.names, ["big_1", "big_2", "big_3", "other"]);
+        assert_eq!(json["unloaded"], serde_json::json!(["big_3"]));
+        assert_eq!(loaded.names, ["big_0", "big_1", "big_2", "other"]);
     }
 
     #[test]

@@ -1878,7 +1878,7 @@ async fn a_search_with_a_full_tool_list_keeps_the_tool_called_beside_it() {
         vec![done(
             vec![
                 search_call("n", "navigate"),
-                tool_call("use", "alpha_0", Value::Null),
+                tool_call("use", "alpha_7", Value::Null),
             ],
             StopReason::ToolUse,
         )],
@@ -1893,10 +1893,10 @@ async fn a_search_with_a_full_tool_list_keeps_the_tool_called_beside_it() {
         .unwrap();
     let contexts = provider.contexts();
     let offered = |round: usize, name: &str| contexts[round].tools.iter().any(|t| t.name == name);
-    assert!(offered(1, "alpha_0") && offered(1, "alpha_1") && !offered(1, "navigate"));
+    assert!(offered(1, "alpha_7") && offered(1, "alpha_6") && !offered(1, "navigate"));
     assert!(offered(2, "navigate"), "a full list makes room");
-    assert!(offered(2, "alpha_0"), "just called");
-    assert!(!offered(2, "alpha_1"), "the one used longest ago");
+    assert!(offered(2, "alpha_7"), "just called");
+    assert!(!offered(2, "alpha_6"), "weakest match of the oldest search");
 }
 
 #[tokio::test]
