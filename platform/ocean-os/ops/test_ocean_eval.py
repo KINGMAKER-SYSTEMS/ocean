@@ -268,7 +268,7 @@ class EvaluationTest(unittest.TestCase):
         self.assertIn("unknown search engine: 'nativ'", error.getvalue())
 
     @unittest.skipUnless(os.environ.get("OCEAN_EVAL_TEST_DAEMON"), "requires a local daemon build")
-    def test_real_daemon_searches_with_either_engine_and_the_same_tools(self):
+    def test_real_daemon_searches_with_either_engine_and_keeps_its_tools(self):
         self.grep_case()
         suite = self.root / "suite.json"
         suite.write_text(json.dumps(self.suite))
@@ -294,9 +294,13 @@ class EvaluationTest(unittest.TestCase):
                         if event["type"] == "tool_call_finished"]
             self.assertIn("answer.txt:1:pending", result["output"])
             self.assertEqual(result["metadata_json"]["search"]["engine"], engine)
-            tools.append((self.run_dir / artifacts["tools.jsonl"]).read_bytes())
-        self.assertIn(b'"name": "grep"', tools[0])
-        self.assertEqual(tools[0], tools[1])
+            first, second = (self.run_dir / artifacts["tools.jsonl"]).read_bytes().splitlines()
+            self.assertEqual(first, second)
+            tools.append([tool["function"] for tool in json.loads(first)])
+        [(classic, native)] = [pair for pair in zip(*tools, strict=True) if pair[0] != pair[1]]
+        self.assertEqual((classic["name"], native["name"]), ("grep", "grep"))
+        options = [tool["parameters"]["properties"].keys() for tool in (classic, native)]
+        self.assertEqual(options[1] - options[0], {"glob", "context", "ignore_case", "output"})
 
     @unittest.skipUnless(os.environ.get("OCEAN_EVAL_TEST_DAEMON"), "requires a local daemon build")
     def test_real_daemon_offline_smoke(self):

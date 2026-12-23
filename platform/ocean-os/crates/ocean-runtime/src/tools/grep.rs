@@ -4,6 +4,7 @@ use crate::artifacts::SharedArtifacts;
 use async_trait::async_trait;
 use ignore::WalkBuilder;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -20,30 +21,23 @@ pub(super) const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// enormous line would otherwise dump hundreds of KB into a single match row.
 const MAX_LINE_CHARS: usize = 500;
 
-fn clip_line(line: &str) -> String {
-    if line.chars().nth(MAX_LINE_CHARS).is_none() {
-        return line.to_string();
+pub(super) fn clip_line(line: &str) -> Cow<'_, str> {
+    match line.char_indices().nth(MAX_LINE_CHARS) {
+        None => line.into(),
+        Some((end, _)) => format!("{}… [line clipped]", &line[..end]).into(),
     }
-    let clipped: String = line.chars().take(MAX_LINE_CHARS).collect();
-    format!("{clipped}… [line clipped]")
 }
 
-/// Record one match, with the whole line for recovery and a clipped one to show.
-pub(super) fn push_match(window: &mut ResultWindow, path: &Path, number: u64, line: &str) {
-    let raw = format!("{}:{number}:{line}\n", path.display());
-    let preview = format!("{}:{number}:{}\n", path.display(), clip_line(line));
-    window.push(&raw, &preview);
-}
-
-/// What does the searching for `grep`. The model sees the same tool either way.
+/// What does the searching for `grep`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SearchEngine {
     /// One file after the other, in the order the disk lists them.
     #[default]
     Classic,
     /// The `ocean-search` crate: several files at a time, in path order, and no
-    /// links to files. Do not offer it on Windows, where it does not leave out
-    /// files with the hidden attribute.
+    /// links to files. The tool gets more options and names the files inside the
+    /// session folder relative to it. Do not offer it on Windows, where it does
+    /// not leave out files with the hidden attribute.
     Native,
 }
 
@@ -86,11 +80,20 @@ impl AgentTool for GrepTool {
         crate::types::Concurrency::Shared
     }
     fn description(&self) -> &str {
-        "Search file contents under a directory with a regular expression (falls back to a \
-         literal substring if the pattern is not valid regex). Honors .gitignore by default."
+        match self.engine {
+            SearchEngine::Classic => {
+                "Search file contents under a directory with a regular expression (falls back to a \
+                 literal substring if the pattern is not valid regex). Honors .gitignore by default."
+            }
+            SearchEngine::Native => {
+                "Search file contents under a directory with a regular expression (falls back to a \
+                 literal substring if the pattern is not valid regex). Honors .gitignore by default. \
+                 Use this instead of `rg` or `grep` in the shell to search files."
+            }
+        }
     }
     fn parameters(&self) -> Value {
-        json!({
+        let mut parameters = json!({
             "type": "object",
             "properties": {
                 "pattern": {"type": "string", "description": "Regex to search for (Rust regex syntax); an invalid regex is searched as a literal substring"},
@@ -99,7 +102,11 @@ impl AgentTool for GrepTool {
                 "offset": {"type": "integer", "description": "1-based match offset"}
             },
             "required": ["pattern"]
-        })
+        });
+        if self.engine == SearchEngine::Native {
+            native_search::add_options(&mut parameters["properties"]);
+        }
+        parameters
     }
     async fn execute(&self, _id: &str, args: Value) -> Result<AgentToolResult, String> {
         let pattern = args
@@ -113,7 +120,7 @@ impl AgentTool for GrepTool {
             .unwrap_or(".")
             .to_string();
         let path = resolve_against_cwd(self.cwd.as_deref(), &path);
-        let window = ResultWindow::new(
+        let mut window = ResultWindow::new(
             number(&args, "offset", 1),
             number(&args, "max_matches", 200),
             self.artifacts.is_some(),
@@ -126,10 +133,22 @@ impl AgentTool for GrepTool {
         let compiled = regex::Regex::new(&pattern).ok();
         let literal_fallback = compiled.is_none();
 
+        let native = match self.engine {
+            SearchEngine::Classic => None,
+            SearchEngine::Native => Some(native_search::request(
+                &args,
+                &path,
+                &pattern,
+                literal_fallback,
+                &mut window,
+            )?),
+        };
+        let cwd = self.cwd.clone();
         let (_guard, control) = WalkControl::new(WALK_BUDGET);
-        let engine = self.engine;
-        let (window, details) = tokio::task::spawn_blocking(move || {
-            search(engine, &path, &pattern, compiled.as_ref(), window, &control)
+        let (window, details) = tokio::task::spawn_blocking(move || match native {
+            None => classic_search(&path, &pattern, compiled.as_ref(), window, &control)
+                .map(|window| (window, json!({"engine": "classic"}))),
+            Some(request) => native_search::search(&request, cwd.as_deref(), window, &control),
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -146,24 +165,6 @@ impl AgentTool for GrepTool {
         );
         result.details["search"] = details;
         Ok(result)
-    }
-}
-
-/// Also returns what `details.search` says about the search.
-fn search(
-    engine: SearchEngine,
-    path: &Path,
-    pattern: &str,
-    compiled: Option<&regex::Regex>,
-    window: ResultWindow,
-    control: &WalkControl,
-) -> Result<(ResultWindow, Value), String> {
-    match engine {
-        SearchEngine::Classic => classic_search(path, pattern, compiled, window, control)
-            .map(|window| (window, json!({"engine": "classic"}))),
-        SearchEngine::Native => {
-            native_search::search(path, pattern, compiled.is_none(), window, control)
-        }
     }
 }
 
@@ -219,7 +220,10 @@ fn classic_search(
         for (i, line) in text.lines().enumerate() {
             control.check()?;
             if matches_line(line) {
-                push_match(&mut window, p, i as u64 + 1, line);
+                let number = i + 1;
+                window.push(&format!("{}:{number}:{line}\n", p.display()), || {
+                    format!("{}:{number}:{}\n", p.display(), clip_line(line))
+                });
             }
         }
     }
@@ -233,6 +237,69 @@ mod tests {
     use std::time::{Duration, Instant};
 
     const ENGINES: [SearchEngine; 2] = [SearchEngine::Classic, SearchEngine::Native];
+
+    /// The tool definitions open every prompt: one other byte in them, and no
+    /// provider finds the prompt in its cache.
+    #[test]
+    fn the_definition_with_each_engine_is_frozen() {
+        let definition = |engine| {
+            let tool = GrepTool::new().with_engine(engine);
+            let definition = serde_json::to_value(crate::types::tool_def(&tool)).unwrap();
+            definition.to_string()
+        };
+        let classic = json!({
+            "name": "grep",
+            "description": "Search file contents under a directory with a regular expression (falls back to a literal substring if the pattern is not valid regex). Honors .gitignore by default.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Regex to search for (Rust regex syntax); an invalid regex is searched as a literal substring"},
+                    "path": {"type": "string", "description": "Directory to search (default: cwd)"},
+                    "max_matches": {"type": "integer", "default": 200},
+                    "offset": {"type": "integer", "description": "1-based match offset"}
+                },
+                "required": ["pattern"]
+            }
+        });
+        assert_eq!(definition(SearchEngine::Classic), classic.to_string());
+        let native = json!({
+            "name": "grep",
+            "description": "Search file contents under a directory with a regular expression (falls back to a literal substring if the pattern is not valid regex). Honors .gitignore by default. Use this instead of `rg` or `grep` in the shell to search files.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Regex to search for (Rust regex syntax); an invalid regex is searched as a literal substring"},
+                    "path": {"type": "string", "description": "Directory to search (default: cwd)"},
+                    "max_matches": {"type": "integer", "default": 200},
+                    "offset": {"type": "integer", "description": "1-based match offset"},
+                    "glob": {"type": "string", "description": "Search only files that match: *.rs at any depth, or src/**/*.rs relative to path"},
+                    "context": {"type": "integer", "minimum": 0, "maximum": 20, "default": 0, "description": "Lines to show before and after each match"},
+                    "ignore_case": {"type": "boolean", "default": false},
+                    "output": {"type": "string", "enum": ["lines", "files", "counts"], "default": "lines", "description": "lines: matching lines; files: paths of files with a match; counts: path:number of matching lines. With files or counts, max_matches and offset count files"}
+                },
+                "required": ["pattern"]
+            }
+        });
+        assert_eq!(definition(SearchEngine::Native), native.to_string());
+    }
+
+    #[tokio::test]
+    async fn classic_has_none_of_the_options_of_native() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        fs::write(&path, "one\nneedle\nNEEDLE\n").unwrap();
+        let result = GrepTool::for_cwd(dir.path().into())
+            .execute(
+                "test",
+                json!({"pattern":"needle", "path":"a.txt", "glob":"*.rs", "context":1, "ignore_case":true, "output":"file"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.content[0].as_text().unwrap(),
+            format!("{}:2:needle\n", path.display())
+        );
+    }
 
     #[tokio::test]
     async fn final_file_exact_fit_and_extra_match() {
@@ -300,17 +367,31 @@ mod tests {
 
     #[test]
     fn grep_rejects_expired_and_cancelled_walks() {
-        for engine in ENGINES {
-            let error = |control: &WalkControl| {
-                let window = ResultWindow::new(1, 200, false);
-                search(engine, Path::new("/"), "absent", None, window, control).unwrap_err()
-            };
-            let (guard, control) = WalkControl::new(WALK_BUDGET);
-            drop(guard);
-            assert_eq!(error(&control), "filesystem walk cancelled");
-            let (_guard, control) = WalkControl::new(Duration::ZERO);
-            assert_eq!(error(&control), "filesystem walk exceeded its time budget");
-        }
+        let root = Path::new("/");
+        let errors = |control: &WalkControl| {
+            let mut window = ResultWindow::new(1, 200, false);
+            let request =
+                native_search::request(&json!({}), root, "absent", true, &mut window).unwrap();
+            [
+                native_search::search(&request, None, window, control).unwrap_err(),
+                classic_search(
+                    root,
+                    "absent",
+                    None,
+                    ResultWindow::new(1, 200, false),
+                    control,
+                )
+                .unwrap_err(),
+            ]
+        };
+        let (guard, control) = WalkControl::new(WALK_BUDGET);
+        drop(guard);
+        assert_eq!(errors(&control), ["filesystem walk cancelled"; 2]);
+        let (_guard, control) = WalkControl::new(Duration::ZERO);
+        assert_eq!(
+            errors(&control),
+            ["filesystem walk exceeded its time budget"; 2]
+        );
     }
 
     /// Two hundred million matches take either engine longer than its budget.

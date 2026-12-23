@@ -492,9 +492,18 @@ reads several files at a time. To go back, start it without the setting. Any
 other value, and `native` on Windows, logs a warning and leaves `classic` in
 place.
 
-The agent sees the same tool with the same limits, and both engines follow the
-same ignore rules. `native` differs in this:
+Both engines have the same limits and follow the same ignore rules. `native`
+differs in this:
 
+- The agent's tool has four more options: `glob` searches only the files that
+  match it, `context` shows up to 20 lines before and after each match,
+  `ignore_case` ignores case, and `output` lists files or counts matches instead
+  of showing lines. The tool's description asks the agent to use it instead of
+  `rg` or `grep` in the shell. A switch of the engine therefore changes the start
+  of every prompt once, at the restart, and never while the daemon runs.
+- Paths inside the session folder are shown relative to it.
+- One line below the matches counts the links to files, binary files and files
+  over 4 MiB that were skipped.
 - Matches come in path order, not in the order in which the disk lists files.
 - Links to files below the searched folder are not searched.
 - `.git` folders below it are not searched, even when an ignore rule asks for

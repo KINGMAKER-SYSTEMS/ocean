@@ -1491,7 +1491,7 @@ mod tests {
     /// The tool definitions open every prompt: one other byte in them, and no
     /// provider finds the prompt in its cache.
     #[tokio::test]
-    async fn the_search_engine_changes_grep_but_no_tool_definition() {
+    async fn native_search_changes_the_definition_of_grep_alone() {
         let dir = tempfile::tempdir().unwrap();
         let bound = SessionContext {
             cwd: dir.path().into(),
@@ -1517,13 +1517,23 @@ mod tests {
                 let args = json!({"pattern": "x", "path": dir.path()});
                 let result = grep.execute("test", args).await.unwrap();
                 assert_eq!(result.details["search"]["engine"], engine);
-                let tools: Vec<_> = tools
-                    .iter()
-                    .map(|tool| crate::types::tool_def(tool.as_ref()))
-                    .collect();
-                definitions.push(serde_json::to_string(&tools).unwrap());
+                definitions.push(
+                    tools
+                        .iter()
+                        .map(|tool| {
+                            let definition = crate::types::tool_def(tool.as_ref());
+                            let bytes = serde_json::to_string(&definition).unwrap();
+                            (definition.name, bytes)
+                        })
+                        .collect::<Vec<_>>(),
+                );
             }
-            assert_eq!(definitions[0], definitions[1]);
+            assert_eq!(definitions[0].len(), definitions[1].len());
+            let changed: Vec<_> = std::iter::zip(&definitions[0], &definitions[1])
+                .filter(|(classic, native)| classic != native)
+                .map(|(classic, native)| (classic.0.as_str(), native.0.as_str()))
+                .collect();
+            assert_eq!(changed, [("grep", "grep")]);
         }
     }
 

@@ -511,7 +511,13 @@ fn invalid_globs_and_resource_bounds_are_typed() {
     let temp = TempDir::new().unwrap();
     let mut path = PathOptions::new(temp.path(), options("hit"));
     path.globs = vec!["[".into()];
-    assert!(matches!(search_path(&path), Err(SearchError::Glob { .. })));
+    let error = search_path(&path).unwrap_err();
+    assert!(matches!(error, SearchError::Glob { .. }));
+    // It shows the glob as it was given, not as it is matched.
+    assert_eq!(
+        error.to_string(),
+        "glob error in '[': unclosed character class; missing ']'"
+    );
 
     let mut invalid = options("hit");
     invalid.limits.max_file_bytes = usize::MAX;

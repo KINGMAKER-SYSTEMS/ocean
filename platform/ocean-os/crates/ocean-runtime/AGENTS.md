@@ -131,10 +131,15 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   `--test artifact_spill_wiring filesystem_record_windows`.
 - `BuiltinProvider::with_search_engine` chooses what searches for `grep`:
   `Classic` in `src/tools/grep.rs`, the default, or `Native` in
-  `src/tools/native_search.rs`, on `ocean-search`. The tool definition, result
-  windows, time limit and messages are the same for both. `Native` must be no
-  less strict than `Classic` about which files it may read. This crate does not
-  read `OCEAN_SEARCH_ENGINE`; `ocean-agent` does.
+  `src/tools/native_search.rs`, on `ocean-search`. Result windows and time limit
+  are the same for both. `Native` must be no less strict than `Classic` about
+  which files it may read. Only `Native` has the options `glob`, `context`,
+  `ignore_case` and `output`, shows paths inside the session folder relative to
+  it, and counts the files it skipped. A match with its context is one record. A
+  record takes at most half a page, or a large one would hide the matches after
+  it; recovery keeps it whole. Tests in `grep.rs` freeze both tool definitions.
+  This crate does not read `OCEAN_SEARCH_ENGINE`; `ocean-agent` does. Validate
+  with `cargo test --locked -p ocean-runtime --lib tools::native_search`.
 - Glob preserves process-cwd relative calls and bound dot/repeated-separator patterns. Normalize matching paths without canonicalizing symlinks, resolving parent components or rewriting wildcard syntax; retain relative outputs and literal-prefix dot spelling.
   The lexical output contract for [issue #358](https://github.com/KINGMAKER-SYSTEMS/ocean/issues/358)
   intentionally omits interior `.` components after the first wildcard: with

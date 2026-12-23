@@ -400,7 +400,7 @@ impl fmt::Display for SearchError {
             Self::InvalidLimits(message) => write!(f, "invalid search limits: {message}"),
             Self::InvalidRequest(message) => write!(f, "invalid search request: {message}"),
             Self::Regex { message, .. } => write!(f, "regex error: {message}"),
-            Self::Glob { message, .. } => write!(f, "glob error: {message}"),
+            Self::Glob { pattern, message } => write!(f, "glob error in '{pattern}': {message}"),
             Self::Root { path, message } => write!(f, "root {}: {message}", path.display()),
             Self::Walk(message) => write!(f, "walk error: {message}"),
             Self::Interrupted(interruption) => interruption.fmt(f),
@@ -937,7 +937,7 @@ fn compile_globs(options: &PathOptions) -> Result<Option<CompiledWalkGlob>, Sear
         .map(Some)
         .map_err(|error| SearchError::Glob {
             pattern: options.globs.join(","),
-            message: error.to_string(),
+            message: error.kind().to_string(),
         })
 }
 

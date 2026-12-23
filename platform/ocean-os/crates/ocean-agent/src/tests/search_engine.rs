@@ -20,12 +20,19 @@ async fn both_registries_follow_the_search_engine_setting_child() {
     };
     let expected = std::env::var("OCEAN_SEARCH_ENGINE").unwrap_or("classic".into());
     let runtime = AgentRuntime::with_config_dir(config_dir.into()).unwrap();
-    assert_eq!(engine_of_grep(&runtime).await, expected);
+    assert_eq!(engine_and_definitions(&runtime).await.0, expected);
     let runtime = runtime.with_extensions(None).await;
-    assert_eq!(engine_of_grep(&runtime).await, expected);
+    let started = engine_and_definitions(&runtime).await;
+    assert_eq!(started.0, expected);
+    // A daemon keeps its choice, and with it the start of every prompt.
+    for changed in ["native", "classic"] {
+        std::env::set_var("OCEAN_SEARCH_ENGINE", changed);
+        assert_eq!(engine_and_definitions(&runtime).await, started);
+    }
 }
 
-async fn engine_of_grep(runtime: &AgentRuntime) -> Value {
+/// The engine behind `grep`, and the tool definitions that open the prompt.
+async fn engine_and_definitions(runtime: &AgentRuntime) -> (Value, String) {
     let context = SessionContext {
         cwd: runtime.config_dir.clone(),
         session_id: Some("probe".into()),
@@ -34,7 +41,12 @@ async fn engine_of_grep(runtime: &AgentRuntime) -> Value {
     let tools = runtime.capabilities.tools_for_session(&context).await;
     let grep = tools.iter().find(|tool| tool.name() == "grep").unwrap();
     let result = grep.execute("probe", serde_json::json!({"pattern": "x"}));
-    result.await.unwrap().details["search"]["engine"].clone()
+    let engine = result.await.unwrap().details["search"]["engine"].clone();
+    let definitions: Vec<_> = tools
+        .iter()
+        .map(|tool| ocean_runtime::types::tool_def(tool.as_ref()))
+        .collect();
+    (engine, serde_json::to_string(&definitions).unwrap())
 }
 
 #[test]

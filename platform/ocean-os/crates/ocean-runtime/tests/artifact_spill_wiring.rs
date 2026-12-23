@@ -969,13 +969,15 @@ async fn filesystem_record_windows_recover_exact_order_after_restart() {
     let mut ctx = spill_ctx("filesystem-records");
     ctx.cwd = dir.path().to_owned();
     let mut pending = Vec::new();
-    for reg in search_registries(state.path()) {
+    // `native` shows a path in the session folder relative to it.
+    let shown_by_grep = [a.to_str().unwrap(), "a.txt"];
+    for (reg, shown) in std::iter::zip(search_registries(state.path()), shown_by_grep) {
         for (name, args, limit, expected) in [
             (
                 "grep",
                 json!({"pattern":"needle", "path":"a.txt"}),
                 "max_matches",
-                format!("{}:1:needle first\n{}:2:{long}\n", a.display(), a.display()),
+                format!("{shown}:1:needle first\n{shown}:2:{long}\n"),
             ),
             (
                 "glob",

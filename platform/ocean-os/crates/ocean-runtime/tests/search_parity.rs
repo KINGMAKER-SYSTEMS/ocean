@@ -100,7 +100,8 @@ fn call(
     offset: usize,
     limit: usize,
 ) -> Result<AgentToolResult, String> {
-    let tool = GrepTool::for_cwd(root.to_path_buf()).with_engine(engine);
+    // Without a session folder, `native` shows absolute paths too.
+    let tool = GrepTool::new().with_engine(engine);
     tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap()

@@ -92,7 +92,8 @@ Ocean ports mechanisms into current owners rather than reproducing OMP package b
       ordered commit. It remains outside `default-members`.
 - [x] Connect typed search to `grep` behind `OCEAN_SEARCH_ENGINE=native`, off by default. It must
       be no less strict than the grep it replaces; `ocean-runtime/tests/search_parity.rs` compares
-      the two and lists every accepted difference.
+      the two and lists every accepted difference. Only `native` offers a file filter, context
+      lines, a search that ignores case, and output by file or count.
 - [ ] Decide from evaluation runs whether `native` becomes the default, and whether `glob` moves
       to the same walker.
 - [ ] Authorize paths for all file tools at the point of use, with descriptor/handle-relative
