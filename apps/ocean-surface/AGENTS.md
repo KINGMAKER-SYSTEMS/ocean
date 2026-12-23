@@ -1827,6 +1827,28 @@ The daemon must be running from `../../platform/ocean-os` for live agent behavio
   inline tool activity, and file/diff rows. Do not copy proprietary source or
   styling verbatim; adapt the interaction pattern with Ocean-owned code.
 
+## Agent Text and HTML
+
+Cards show text that an agent chose. Only Markdown becomes HTML; every other
+value reaches the page as a text node or an attribute. `tests/html_text.rs`
+checks that:
+
+- `inner_html` takes only what `markdown::render` returns, which escapes raw
+  HTML and checks link schemes.
+- `index.html` sets no HTML text. It builds the map, TikTok and Instagram cards
+  with its `element()` helper.
+
+`classify_video` gives a `video` address a platform's player only when it is
+`https://` and its host is that platform's site or a subdomain. `index.html`
+checks the host again before it runs a platform's script. A media file plays over
+`https://`, over `http://` and from Ocean's own address. Any other address is a
+link when `classify_link_target` calls it external, and plain text otherwise.
+The platform scripts find a card by its `blockquote` class and by its `cite`,
+`data-video-id` and `data-instgrm-permalink` attributes, so keep those names.
+
+Verify with `cargo test --locked -p ocean-surface-ui` and
+`node scripts/social-cards.test.mjs`.
+
 ## File Preview Deep-Link (Lane D)
 
 **Contract:** FileTreeView captures `daemon.cwd` at mount, creates an

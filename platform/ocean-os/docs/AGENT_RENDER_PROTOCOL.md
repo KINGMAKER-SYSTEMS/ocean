@@ -353,9 +353,10 @@ optional `GOOGLE_MAPS_MAP_ID` for custom styling).
   "props": { "url": "https://www.tiktok.com/@user/video/123", "title": "Clip", "autoplay": false } }
 ```
 
-`url` is a TikTok / Instagram Reel / YouTube / Vimeo link, or a direct
-`.mp4/.webm/.m3u8` file — the surface auto-selects the embed. `start` is a seconds
-offset (YouTube/file). Display only.
+`url` is an `https://` TikTok / Instagram Reel / YouTube / Vimeo link, or a direct
+`.mp4/.webm/.m3u8` file — the surface auto-selects the embed. Any other web address
+is shown as a link, and anything else as text. `start` is a seconds offset
+(YouTube/file). Display only.
 
 #### `deck`
 
