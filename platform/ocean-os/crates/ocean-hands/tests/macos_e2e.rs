@@ -16,6 +16,7 @@ use ocean_hands::backend::macos::proc::ProcProbe;
 use ocean_hands::backend::macos::screen::{MacCapture, window_list};
 use ocean_hands::backend::macos::stop::start_monitor;
 use ocean_hands::backend::monitor::ChannelMonitor;
+use ocean_hands::clock::percentile;
 use ocean_hands::core::backend::{Accessibility, AxAction, Capture, Input};
 use ocean_hands::core::consent::Gate;
 use ocean_hands::core::plan::PlannedEvent;
@@ -126,8 +127,10 @@ fn the_screen_the_controls_and_the_monitor_are_real() {
     //    covers it; black everywhere else.
     let mut one = MacCapture::new(Some(target));
     let plan = plan_capture(&private(display, target), bounds, &one.windows()).unwrap();
+    let size = one.frame_size(display, &plan);
     for _ in 0..10 {
         let (canvas, owner) = one.grab_canvas(display, &plan).unwrap();
+        assert_eq!(size, Some([canvas.width, canvas.height]));
         assert_eq!(owner, Some(target));
         assert!(
             !canvas.rgb.chunks(3).any(is_red),
@@ -313,6 +316,54 @@ impl Drop for Keyboard {
 }
 
 /// A drive session on the target, with the target in front.
+/// Not a check: prints how long this crate and the system take, with no model.
+///
+///     scripts/macos-e2e.sh --ignored
+#[test]
+#[ignore = "prints times"]
+fn how_long_a_step_takes() {
+    let Some(_screen) = screen() else { return };
+    let (mut hands, target) = drive();
+    let mut capture = MacCapture::new(Some(target));
+    let display = main_display(&capture);
+    let bounds = capture.display_bounds(display).unwrap();
+    let plan = plan_capture(&private(display, target), bounds, &capture.windows()).unwrap();
+    let mut ax = MacAx::new(target);
+    let (x, y) = left_end(&mut hands, "Press me");
+    let mut times: Vec<(&str, Vec<f64>)> = Vec::new();
+    for _ in 0..50 {
+        let mut time = |name: &'static str, step: &mut dyn FnMut()| {
+            let start = Instant::now();
+            step();
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            match times.iter_mut().find(|(n, _)| *n == name) {
+                Some((_, all)) => all.push(ms),
+                None => times.push((name, vec![ms])),
+            }
+        };
+        time("list of controls", &mut || drop(controls(&mut ax, target)));
+        time("picture", &mut || drop(capture.grab(display, &plan).unwrap()));
+        let mut seq = 0;
+        time("look with a picture", &mut || seq = hands.look().unwrap().seq);
+        time("look without one", &mut || seq = hands.glance().unwrap().seq);
+        for line in [format!("click {x} {y}"), "scroll 40 40 0 1".into(), "wait 0".into()] {
+            let name = match line.split(' ').next() {
+                Some("click") => "click",
+                Some("scroll") => "scroll",
+                _ => "a line that sends nothing",
+            };
+            time(name, &mut || {
+                let ran = hands.act(seq, &line).unwrap();
+                assert!(ran.iter().all(|o| o.result.is_ok()), "{ran:?}");
+            });
+        }
+    }
+    for (name, all) in &times {
+        let at = |q| percentile(all, q).unwrap();
+        println!("time | {name} | {:.1} / {:.1} |", at(0.5), at(0.95));
+    }
+}
+
 fn drive() -> (Hands, TargetBinding) {
     let target = binding(TARGET);
     let mut ax = MacAx::new(target);

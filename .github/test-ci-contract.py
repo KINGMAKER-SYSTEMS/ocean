@@ -37,6 +37,9 @@ OCEAN_SUITES = [
     "cargo test --locked -p ocean-tui",
     "cargo test --locked -p ocean-daemon",
     "cargo test --locked -p ocean-agent -p ocean-runtime -p ocean-protocol -p ocean-providers",
+    # Decided in the computer-control plan, 2026-12-22: a safety rule or a speed
+    # that gets worse must fail a check.
+    "cargo test --locked -p ocean-hands",
     "cargo test --locked -p ocean-surface-ui",
 ]
 SURFACE_SUITES = [

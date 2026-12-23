@@ -84,6 +84,10 @@ impl Capture for MacCapture {
         windows::owned(&window_list(), |pid| ProcProbe.start_time(pid))
     }
 
+    fn frame_size(&self, display: u32, plan: &CapturePlan) -> Option<[u32; 2]> {
+        Some(size(display, plan.region).map(|n| n as u32))
+    }
+
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
         let (canvas, owner) = self.grab_canvas(display, plan)?;
         Ok(Frame {
@@ -118,6 +122,12 @@ fn scale(display: u32) -> f64 {
         CGDisplayMode::width(mode.as_deref()),
     );
     if pt == 0 { 1.0 } else { px as f64 / pt as f64 }
+}
+
+/// The width and height of a picture of `region`.
+fn size(display: u32, region: [f64; 4]) -> [usize; 2] {
+    let scale = scale(display).min(pixels::MAX_FRAME_WIDTH as f64 / region[2]);
+    [region[2], region[3]].map(|points| ((points * scale).round() as usize).max(1))
 }
 
 /// Every visible window, front to back.
@@ -201,9 +211,7 @@ fn content() -> Result<Retained<SCShareableContent>, String> {
 
 /// `region` (global points) of a display, or of only `app`'s windows on it.
 fn shoot(display: u32, bounds: [f64; 4], region: [f64; 4], app: Option<u32>) -> Result<Canvas, String> {
-    let scale = scale(display).min(pixels::MAX_FRAME_WIDTH as f64 / region[2]);
-    let size = |points: f64| ((points * scale).round() as usize).max(1);
-    let (width, height) = (size(region[2]), size(region[3]));
+    let [width, height] = size(display, region);
     let content = content()?;
     // SAFETY: every object below is valid, and the calls only read or set plain values.
     let (filter, config) = unsafe {
