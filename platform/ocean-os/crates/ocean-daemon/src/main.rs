@@ -18247,7 +18247,7 @@ mod tests {
         let routes = top["routes"].as_array().expect("auth routes array");
         for (id, tier) in [
             ("openai-codex/gpt-6.3-astra", "featured"),
-            ("glm/glm-5.1", "standard"),
+            ("glm/glm-5.3", "standard"),
             ("kimi-coding/kimi-for-coding", "legacy"),
             ("openai-codex/codex-auto-review", "internal"),
         ] {
@@ -24550,7 +24550,7 @@ esac
                         let answer = if system.contains("small council answering a question") {
                             // Round 1: propose. Two models commit the same
                             // ANSWER key; the third commits a genuine rival.
-                            if model == "glm-4.5-flash" {
+                            if model == "glm-5.4" {
                                 "ANSWER: Proposal B\nA different tradeoff with lower cost."
                                     .to_string()
                             } else {
@@ -24637,7 +24637,7 @@ esac
                 json!({
                     "question": "ship it?",
                     "federation": "dev",
-                    "models": ["glm-5.3", "glm-5.3-flash", "glm-4.5-flash"],
+                    "models": ["glm-5.3", "glm-5.3-flash", "glm-5.4"],
                 })
                 .to_string(),
             ))
@@ -24694,7 +24694,7 @@ esac
             members.sort_unstable();
             assert_eq!(
                 members,
-                ["glm-4.5-flash", "glm-5.3", "glm-5.3-flash"],
+                ["glm-5.3", "glm-5.3-flash", "glm-5.4"],
                 "the roster is the requested ready-model set"
             );
             assert!(matches!(

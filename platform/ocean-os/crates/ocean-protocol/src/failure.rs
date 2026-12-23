@@ -152,6 +152,26 @@ pub fn in_stream_error(error: &Value) -> Option<Error> {
     })
 }
 
+/// [`in_stream_error`] for the `base_resp` MiniMax puts in a stream. It has no
+/// HTTP status of its own, so the documented code decides which one the same
+/// refusal has before the stream. `None` for code 0, a success.
+pub(crate) fn in_stream_base_resp(base_resp: &Value) -> Option<Error> {
+    let status = match base_resp["status_code"].as_u64()? {
+        0 => return None,
+        1004 | 2049 | 2057 => 401,
+        1008 | 2053 | 2067 => 402,
+        1026 | 1027 | 1042 | 1046 | 2013 | 2014 | 2022 => 400,
+        1002 | 1039 | 1041 | 2045..=2047 | 2056 | 2061 | 2062 | 2068 | 2069 => 429,
+        2064 => 503,
+        1001 | 2066 => 504,
+        _ => 500,
+    };
+    Some(Error::ProviderError {
+        status,
+        body: json!({ "base_resp": base_resp }).to_string(),
+    })
+}
+
 /// Names in `code` or `type` that refuse the request itself, so sending it again
 /// cannot help. They count only inside a stream, where no HTTP status says so.
 /// Refused content is in [`code_class`].
@@ -303,8 +323,9 @@ fn minimax_class(code: u64) -> Option<FailureClass> {
     Some(match code {
         2056 => FailureClass::QuotaSpent,
         1008 | 2053 | 2067 => FailureClass::NoBalance,
-        2061 | 2068 => FailureClass::ModelUnavailable,
-        1002 | 1041 | 2045..=2047 | 2062 => FailureClass::RateLimited,
+        2022 | 2061 | 2068 | 2069 => FailureClass::ModelUnavailable,
+        1026 | 1027 | 1046 => FailureClass::Declined,
+        1002 | 1039 | 1041 | 2045..=2047 | 2062 => FailureClass::RateLimited,
         2064 => FailureClass::Overloaded,
         _ => return None,
     })
@@ -511,11 +532,12 @@ mod tests {
             }
         }
 
-        let minimax: [(&[u64], FailureClass); 5] = [
+        let minimax: [(&[u64], FailureClass); 6] = [
             (&[2056], QuotaSpent),
             (&[1008, 2053, 2067], NoBalance),
-            (&[2061, 2068], ModelUnavailable),
-            (&[1002, 1041, 2045, 2046, 2047, 2062], RateLimited),
+            (&[2022, 2061, 2068, 2069], ModelUnavailable),
+            (&[1026, 1027, 1046], Declined),
+            (&[1002, 1039, 1041, 2045, 2046, 2047, 2062], RateLimited),
             (&[2064], Overloaded),
         ];
         for (codes, class) in minimax {
@@ -592,6 +614,46 @@ mod tests {
             json!(null),
         ] {
             assert!(in_stream_error(&error).is_none(), "{error}");
+        }
+    }
+
+    /// Every code on MiniMax's error page that a text request can meet.
+    #[test]
+    fn a_minimax_code_inside_a_stream_reads_like_a_refused_request() {
+        for (codes, status, class) in [
+            (&[1000, 1013, 1024, 1033][..], 500, Overloaded),
+            (&[1001, 2066], 504, Overloaded),
+            (&[2064], 503, Overloaded),
+            (
+                &[1002, 1039, 1041, 2045, 2046, 2047, 2062],
+                429,
+                RateLimited,
+            ),
+            (&[2056], 429, QuotaSpent),
+            (&[2061, 2068, 2069], 429, ModelUnavailable),
+            (&[2022], 400, ModelUnavailable),
+            (&[1008, 2053, 2067], 402, NoBalance),
+            (&[1004, 2049, 2057], 401, LoginRejected),
+            (&[1026, 1027, 1046], 400, Declined),
+            (&[1042, 2013, 2014], 400, BadRequest),
+            // Not on the page: the server failed, for all Ocean knows.
+            (&[9999], 500, Overloaded),
+        ] {
+            for code in codes {
+                let sent = json!({"status_code": code, "status_msg": "fixture"});
+                let typed = in_stream_base_resp(&sent).unwrap();
+                assert_eq!(typed.http_status(), Some(status), "{code}");
+                assert_eq!(typed.failure().class, class, "{code}");
+                let body = provider_error_body(&typed);
+                assert_eq!(body, json!({ "base_resp": sent }).to_string());
+            }
+        }
+        for sent in [
+            json!({"status_code": 0, "status_msg": ""}),
+            json!({"status_msg": "fixture"}),
+            json!(null),
+        ] {
+            assert!(in_stream_base_resp(&sent).is_none(), "{sent}");
         }
     }
 

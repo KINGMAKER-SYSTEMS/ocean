@@ -85,8 +85,8 @@ can clear the account-wide refusal and any refusal for that model.
 
 ### Local model first token
 
-A local route (`mesh`, `ollama`, `llama-cpp`, and `openai-compatible` on a
-loopback URL) waits longer for its first token than for later ones: a long
+A local route (`mesh`, `ollama`, `llama-cpp`, and `openai-compatible` on your
+own network) waits longer for its first token than for later ones: a long
 prompt's prefill or a model loading its weights can outlast the 120s stall
 window (`OCEAN_PROVIDER_STALL_SECS`). `OCEAN_LOCAL_FIRST_TOKEN_SECS` (default
 600; unset, empty, zero or invalid means the default; never below the stall
@@ -97,6 +97,15 @@ that would queue a second copy behind the first: the turn fails once with a 503
 "local model unavailable" error. A reply that has already sent its
 `finish_reason` is kept even if the closing `[DONE]` comes late. Cloud routes
 keep their current timeouts and retries.
+
+Ollama decides how much context a model gets when it loads it. A turn on a model
+that is not loaded therefore loads it first, shows that wait, and then fits the
+chat to the real window. To skip this, name the window yourself in
+`OCEAN_LOCAL_CONTEXT_WINDOWS`.
+
+Your own network means this machine, a private, link-local or tailnet address,
+a host name without a dot, and a name that ends in `.localhost`, `.local`,
+`.lan`, `.internal`, `.home.arpa` or `.ts.net`.
 
 ### Backup accounts for one provider
 
@@ -123,10 +132,10 @@ answering when one engine is stuck, list other local routes in
 that fails before producing any output (connection refused, dropped, or silent
 past `OCEAN_PROVIDER_STALL_SECS`) moves once to the first ready entry that is
 not the route that failed. Entries that resolve to anything but Ollama,
-llama.cpp, a mesh peer or an `openai-compatible` server on a loopback URL are
-ignored. A loopback `openai-compatible` route counts as local: it never falls
-back to a hosted model (even with a login hub), only to `OCEAN_LOCAL_FALLBACK`
-entries, and such a server can itself be listed there.
+llama.cpp, a mesh peer or an `openai-compatible` server on your own network are
+ignored. Such a server counts as local: its chats never fall back to a hosted
+model (even with a login hub), only to `OCEAN_LOCAL_FALLBACK` entries, and it
+can itself be listed there.
 
 To give one kind of work its own local model, name it in `[roles]` and list the
 other engine as its backup. For computer control the role is `hands` (reserved:

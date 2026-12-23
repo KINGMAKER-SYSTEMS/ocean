@@ -28,7 +28,7 @@ pub use providers::{
 pub use readiness::{ReadinessObservation, ReadinessObserver, ReadinessReason};
 pub use stream::AssistantMessageEventStream;
 pub use types::{
-    now_ms, AssistantMessage, AssistantMessageEvent, AuthMethod, Content, Context,
+    is_kimi_k3, now_ms, AssistantMessage, AssistantMessageEvent, AuthMethod, Content, Context,
     DynamicToolDeclaration, Message, Model, StopReason, StreamOptions, ThinkingLevel, Tool,
     ToolChoice, ToolResultMessage, Usage,
 };
@@ -61,7 +61,7 @@ pub async fn stream_simple(
         && !model.supports_dynamic_tools_via_hub()
     {
         return Err(Error::UnsupportedProvider(format!(
-            "dynamic tool declarations require exact kimi-k3 route, got {}/{}",
+            "dynamic tool declarations require a Kimi K3 route, got {}/{}",
             model.provider, model.id
         )));
     }

@@ -15,15 +15,15 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::error::{Error, Result};
-use crate::failure::{in_stream_error, stated_error};
-use crate::providers::Provider;
+use crate::failure::{in_stream_base_resp, in_stream_error, stated_error};
+use crate::providers::{five_step_effort, stable_session_id, three_step_effort, Provider};
 use crate::retry::{
     classify_response, parse_retry_after, provider_error_body, with_retry_observed, Attempt,
 };
 use crate::stream::AssistantMessageEventStream;
 use crate::types::{
-    now_ms, AssistantMessage, AssistantMessageEvent, Content, Context, Message, Model, StopReason,
-    StreamOptions, ThinkingLevel, Usage,
+    is_kimi_k3, now_ms, AssistantMessage, AssistantMessageEvent, Content, Context, Message, Model,
+    StopReason, StreamOptions, ThinkingLevel, Usage,
 };
 
 #[derive(Deserialize, Debug)]
@@ -39,9 +39,12 @@ struct Chunk {
     /// an HTTP status — `{"error": {"message": "...", ...}}`. Without capturing
     /// it the chunk parses with empty `choices` and the turn ends as a clean but
     /// empty success, hiding the real failure (OCEAN-101). Some servers send a
-    /// plain string. No other field is read as a failure.
+    /// plain string.
     #[serde(default, deserialize_with = "stated_error")]
     error: Option<Value>,
+    /// Where MiniMax reports a failure. Code 0 is a success.
+    #[serde(default)]
+    base_resp: Option<Value>,
 }
 
 /// The text of an in-stream error that `in_stream_error` does not know.
@@ -67,24 +70,36 @@ struct ChunkChoice {
     delta: Option<ChunkDelta>,
     #[serde(default)]
     finish_reason: Option<String>,
+    /// Where OpenRouter reports the failure of a choice.
+    #[serde(default, deserialize_with = "stated_error")]
+    error: Option<Value>,
 }
 
-/// Map an OpenAI (Chat Completions) `finish_reason` to a [`StopReason`].
+/// Map a Chat Completions `finish_reason` to a [`StopReason`].
 ///
-/// `tool_calls` → ToolUse and `length` → Length are normal terminations.
-/// `content_filter` (OCEAN-142) is the safety filter cutting the turn off; with
-/// no accompanying refusal delta (OCEAN-101) it used to collapse into the
-/// catch-all clean `Stop`, hiding the truncation. We surface it as
-/// `StopReason::Error`, mirroring Gemini's `classify_finish_reason` in
-/// `google.rs`, so the operator/agent sees the turn was filtered rather than a
-/// silent, possibly-truncated stop. Everything else stays a clean `Stop`.
+/// `tool_calls` → ToolUse and a full token budget or context window → Length
+/// are normal terminations. `content_filter` (`sensitive` at Z.AI) is the
+/// safety filter cutting the turn off (OCEAN-142). It is `StopReason::Error`,
+/// mirroring Gemini's `classify_finish_reason` in `google.rs`, so the
+/// operator/agent sees the turn was filtered rather than a silent,
+/// possibly-truncated stop. Everything else stays a clean `Stop`.
 fn map_finish_reason(reason: &str) -> StopReason {
     match reason {
         "tool_calls" => StopReason::ToolUse,
-        "length" => StopReason::Length,
-        "content_filter" => StopReason::Error,
+        "length" | "model_context_window_exceeded" => StopReason::Length,
+        "content_filter" | "sensitive" => StopReason::Error,
         _ => StopReason::Stop,
     }
+}
+
+/// Finish reasons for a reply the provider itself broke off: Z.AI's
+/// `network_error`, DeepSeek's `insufficient_system_resource` and `aborted`.
+/// What arrived is cut like a dropped connection, not finished.
+fn broken_off(reason: &str) -> bool {
+    matches!(
+        reason,
+        "network_error" | "insufficient_system_resource" | "aborted"
+    )
 }
 
 /// OCEAN-142: decide whether a finished turn must be surfaced as an Error event
@@ -318,10 +333,8 @@ fn parse_dsml_invokes(body: &str, open: &str, close: &str) -> Option<Vec<(String
 struct ChunkDelta {
     #[serde(default)]
     content: Option<String>,
-    /// DeepSeek extended-reasoning models (deepseek-reasoner, deepseek-v4-pro)
-    /// stream their chain-of-thought through `reasoning_content` alongside the
-    /// final `content`. OpenAI-compatible "reasoning" models (o1, o3-style)
-    /// alias the same channel as `reasoning`. We accept both spellings.
+    /// The chain of thought, which streams beside the final `content`. Some
+    /// servers (Ollama, OpenRouter) call it `reasoning`.
     #[serde(default, alias = "reasoning")]
     reasoning_content: Option<String>,
     /// OpenAI emits a structured refusal (safety decline) through its own
@@ -375,6 +388,8 @@ struct ChunkUsage {
 struct PromptTokensDetails {
     #[serde(default)]
     cached_tokens: u64,
+    #[serde(default)]
+    cache_write_tokens: u64,
 }
 
 #[derive(Deserialize, Debug, Default)]
@@ -401,7 +416,8 @@ pub const LOCAL_FIRST_TOKEN_ENV: &str = "OCEAN_LOCAL_FIRST_TOKEN_SECS";
 /// model can outlast the 120s stall window.
 pub const DEFAULT_LOCAL_FIRST_TOKEN_SECS: u64 = 600;
 
-fn local_first_token_window(stall: std::time::Duration) -> std::time::Duration {
+pub(crate) fn local_first_token_window() -> std::time::Duration {
+    let stall = crate::http::StreamingTimeouts::from_env().stall;
     first_token_window_from(std::env::var(LOCAL_FIRST_TOKEN_ENV).ok().as_deref(), stall)
 }
 
@@ -413,9 +429,58 @@ fn first_token_window_from(raw: Option<&str>, stall: std::time::Duration) -> std
     std::time::Duration::from_secs(configured).max(stall)
 }
 
-/// Whether `provider` at `base_url` is a local route (see [`local_provider`]).
+/// Whether a route is served from the operator's own machines: the named local
+/// engines, the mesh, and an `openai-compatible` server on their own network.
+/// Everything else is a cloud route and keeps the plain transport timeouts.
 pub fn is_local_route(provider: &str, base_url: &str) -> bool {
-    local_provider(provider, base_url)
+    match provider {
+        "mesh" | "ollama" | "llama-cpp" => true,
+        "openai-compatible" => own_network_url(base_url),
+        _ => false,
+    }
+}
+
+/// Whether `base_url` is a server on the operator's own network: this machine,
+/// a private, link-local or tailnet address, or a name that public DNS does not
+/// serve. `ocean-providers` keeps such a route off hosted models by the same
+/// rule, and a test here holds the two together.
+fn own_network_url(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url) else {
+        return false;
+    };
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => own_network_ipv4(ip),
+        Some(url::Host::Ipv6(ip)) => match ip.to_ipv4_mapped() {
+            Some(ip) => own_network_ipv4(ip),
+            None => {
+                ip.is_loopback()
+                    || ip.is_unspecified()
+                    || ip.is_unique_local()
+                    || ip.is_unicast_link_local()
+            }
+        },
+        Some(url::Host::Domain(name)) => {
+            let name = name.trim_end_matches('.');
+            !name.contains('.')
+                || [
+                    ".localhost",
+                    ".local",
+                    ".lan",
+                    ".internal",
+                    ".home.arpa",
+                    ".ts.net",
+                ]
+                .iter()
+                .any(|suffix| name.ends_with(suffix))
+        }
+        None => false,
+    }
+}
+
+fn own_network_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    // 100.64.0.0/10 is shared address space, which tailnets use.
+    let shared = ip.octets()[0] == 100 && ip.octets()[1] & 0b1100_0000 == 0b0100_0000;
+    ip.is_loopback() || ip.is_unspecified() || ip.is_private() || ip.is_link_local() || shared
 }
 
 /// A rough bucket (`"0"`, `"1"` or `"several"`) for how many turns wait ahead
@@ -456,26 +521,14 @@ pub fn gate_queue_ahead(_provider: &str, _base_url: &str, _model: &str) -> Optio
     None
 }
 
-/// A route served from this machine or its mesh: the named local providers,
-/// and `openai-compatible` on a loopback URL. Everything else is a cloud route
-/// and keeps the plain transport timeouts.
-fn local_provider(provider: &str, base_url: &str) -> bool {
-    match provider {
-        "mesh" | "ollama" | "llama-cpp" => true,
-        "openai-compatible" => loopback_url(base_url),
-        _ => false,
-    }
-}
-
 impl OpenAiProvider {
     pub fn new() -> Self {
         // OCEAN-221: streaming SSE client with connect + idle (read) timeouts
         // and NO total request timeout, so long completions are never cut off.
-        let stall = crate::http::StreamingTimeouts::from_env().stall;
         Self {
             client: crate::http::streaming_client(),
             local_client: crate::http::streaming_client_builder()
-                .read_timeout(local_first_token_window(stall))
+                .read_timeout(local_first_token_window())
                 .build()
                 .expect("build local streaming reqwest client"),
         }
@@ -514,8 +567,6 @@ fn normalize_glm_messages(messages: &mut Vec<Value>) {
         let Some(message) = message.as_object_mut() else {
             continue;
         };
-        message.remove("reasoning_content");
-        message.remove("reasoning");
         let assistant_tool_call = message.get("role").and_then(Value::as_str) == Some("assistant")
             && message
                 .get("tool_calls")
@@ -544,8 +595,6 @@ fn convert_messages(
     dynamic_declarations: &[crate::types::DynamicToolDeclaration],
 ) -> Vec<Value> {
     let supports_images = model.supports_images;
-    let replay_kimi_reasoning = model.supports_dynamic_tools();
-    let replay_deepseek_reasoning = model.provider == "deepseek";
     let mut out: Vec<Value> = Vec::new();
     if let Some(sp) = system_prompt {
         out.push(json!({"role": "system", "content": sp}));
@@ -564,10 +613,9 @@ fn convert_messages(
             Message::User { content, .. } => {
                 // If any image is present AND the model takes image parts, emit
                 // the content-array form so vision turns survive. Otherwise keep
-                // the text form — strict text-only backends (DeepSeek, Kimi,
-                // MiniMax) reject unknown content variants with a 400, which
-                // permanently bricks any session whose history holds an image
-                // (OCEAN-386).
+                // the text form: a text-only model rejects the image part with a
+                // 400, which permanently bricks any session whose history holds
+                // an image (OCEAN-386).
                 let has_image = content.iter().any(|c| matches!(c, Content::Image { .. }));
                 if has_image && supports_images {
                     let parts: Vec<Value> = content
@@ -608,6 +656,7 @@ fn convert_messages(
                 }
             }
             Message::Assistant(a) => {
+                let replay_reasoning = takes_back_reasoning(model, a);
                 let mut text = String::new();
                 let mut reasoning = String::new();
                 let mut tool_calls: Vec<Value> = Vec::new();
@@ -629,23 +678,7 @@ fn convert_messages(
                                 }
                             }));
                         }
-                        // Kimi K3 requires the complete prior assistant message,
-                        // including `reasoning_content`, on multi-round tool calls.
-                        // Reconstruct it only for same-provider, same-model K3
-                        // history. DeepSeek puts the reasoning of all earlier
-                        // turns into the context of a request with tools and
-                        // wants it back; without it the prompt prefix changes
-                        // at a new user message and the cache is lost. Only the
-                        // provider counts there, so a switch between two
-                        // DeepSeek models does not rewrite the history. Every
-                        // other Chat Completions backend retains Ocean's
-                        // explicit private-reasoning drop.
-                        Content::Thinking { thinking, .. }
-                            if (replay_kimi_reasoning
-                                && a.provider == "kimi"
-                                && a.model == "kimi-k3")
-                                || (replay_deepseek_reasoning && a.provider == "deepseek") =>
-                        {
+                        Content::Thinking { thinking, .. } if replay_reasoning => {
                             reasoning.push_str(thinking);
                         }
                         Content::Thinking { .. } => {}
@@ -656,7 +689,7 @@ fn convert_messages(
                 let mut msg = json!({"role": "assistant", "content": text});
                 // Empty at DeepSeek when the row has none: it answers 400 to a
                 // running turn in which only some tool calls carry the field.
-                if !reasoning.is_empty() || replay_deepseek_reasoning {
+                if !reasoning.is_empty() || model.provider == "deepseek" {
                     msg["reasoning_content"] = json!(reasoning);
                 }
                 if !tool_calls.is_empty() {
@@ -743,168 +776,92 @@ fn convert_messages(
     out
 }
 
-/// Maps the operator-chosen `ThinkingLevel` into the OpenAI Chat Completions
-/// `reasoning_effort` enum, which only understands `minimal | low | medium | high`.
-/// `Xhigh` has no distinct OpenAI level, so it folds into `high`.
-fn openai_reasoning_effort(level: ThinkingLevel) -> Option<&'static str> {
-    match level {
-        ThinkingLevel::Off => None,
-        ThinkingLevel::Minimal => Some("minimal"),
-        ThinkingLevel::Low => Some("low"),
-        ThinkingLevel::Medium => Some("medium"),
-        ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => Some("high"),
-    }
-}
-
-/// Whether an OpenAI Chat Completions model id belongs to a reasoning family:
-/// the o-series (`o1`, `o3`, `o4-mini`, …) or GPT-5 and later.
-fn openai_chat_model_reasons(id: &str) -> bool {
-    let o_series = id
-        .strip_prefix('o')
-        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
-    o_series || id.starts_with("gpt-5") || id.starts_with("gpt-6")
-}
-
-/// DeepSeek's effort scale differs from OpenAI's: it accepts only `high | max`,
-/// and documents that `low`/`medium` map up to `high` while `xhigh` maps to
-/// `max` (per the DeepSeek thinking-mode guide). DeepSeek also requires the
-/// `thinking` toggle to actually engage the reasoner.
-fn deepseek_reasoning_effort(level: ThinkingLevel) -> Option<&'static str> {
-    match level {
-        ThinkingLevel::Off => None,
-        ThinkingLevel::Minimal
-        | ThinkingLevel::Low
-        | ThinkingLevel::Medium
-        | ThinkingLevel::High => Some("high"),
-        ThinkingLevel::Xhigh | ThinkingLevel::Max => Some("max"),
-    }
-}
-
-/// Z.AI GLM effort ladder. GLM accepts a top-level `reasoning_effort` and its
-/// thinking visibly scales with it; nothing above `high` is distinguishable
-/// from `high` (or from sending no effort at all), so higher levels clamp
-/// there rather than claim a deeper setting the backend does not have.
-/// `Off` is not an effort: it is `thinking: {"type": "disabled"}` (see
-/// `apply_reasoning`). Measured live against api.z.ai's coding endpoint
-/// 2026-10-20, median reasoning tokens over four runs of a fixed arithmetic
-/// prompt on glm-5.3: off 89, low 93, medium 189, high 306, max 371, unset
-/// 364. Low behaves like Off, which is why the picker
-/// (`ocean_providers::model_effort_levels`) offers only off/medium/high for
-/// GLM; `low` is still what a Minimal/Low request sends. glm-5.3-flash,
-/// glm-5.2, glm-4.7, glm-4.6 and glm-4.5 showed the same off/low/high split.
-fn glm_reasoning_effort(level: ThinkingLevel) -> Option<&'static str> {
-    match level {
-        ThinkingLevel::Off => None,
-        ThinkingLevel::Minimal | ThinkingLevel::Low => Some("low"),
-        ThinkingLevel::Medium => Some("medium"),
-        ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => Some("high"),
-    }
-}
-
-/// Injects the reasoning-effort request param onto an OpenAI-compatible body,
-/// using the right wire shape for the routed backend.
+/// Whether the stored reasoning of `reply` goes back to `model`.
 ///
-/// Before OCEAN-134 this was a no-op: every openai-completions model (OpenAI
-/// o-series, DeepSeek reasoner/v4, MiniMax M2, Kimi) silently dropped the
-/// thinking level the user picked. The decoder already reads `reasoning`/
-/// `reasoning_content` deltas — it just never asked for them.
-///
-/// Param names diverge per backend, so we gate by `model.provider` rather than
-/// blasting one param everywhere (an unknown field 400s on stricter gateways):
-///   - OpenAI o-series      → top-level `reasoning_effort` (minimal|low|medium|high)
-///   - DeepSeek (V4)        → `thinking: {type, reasoning_effort}` (see below)
-///   - Z.AI GLM             → top-level `reasoning_effort` (low|medium|high);
-///     Off → `thinking: {"type": "disabled"}` (see `glm_reasoning_effort`)
-///   - xAI Grok             → top-level `reasoning_effort` (model-specific levels)
-///   - Ollama               → Off → top-level `reasoning_effort: "none"`
-///   - other openai-compatible backends → left untouched (no agreed param)
-///
-/// DeepSeek's shape (verified live against api.deepseek.com 2026-07-12):
-///
-///   - The effort nests INSIDE the thinking object —
-///     `thinking: {"type": "enabled", "reasoning_effort": "high"}`. A top-level
-///     `reasoning_effort` is not part of DeepSeek's contract, and DeepSeek
-///     silently DROPS unknown top-level fields rather than 400ing (probed with a
-///     junk param: HTTP 200), so the old top-level form could not be trusted to
-///     do anything. Send the documented shape.
-///
-///   - Thinking is ON BY DEFAULT. A request with no `thinking` object still
-///     burns reasoning tokens (probed: ~1.8k–3.1k on a plain math prompt). So
-///     `ThinkingLevel::Off` MUST send an explicit `{"type": "disabled"}` — an
-///     early return leaves the reasoner running and the user pays for thinking
-///     they turned off. This is why the fn no longer bails on Off.
-fn apply_reasoning(body: &mut Value, model: &Model, level: ThinkingLevel) {
+/// DeepSeek, MiniMax and Kimi K3 want the complete assistant message of every
+/// earlier reply in the chat. They put its reasoning back into the context, so
+/// without it the prompt prefix changes at a new user message and the cache is
+/// lost. Only the family counts, so a switch between two of its models does not
+/// rewrite the history. Every other Chat Completions backend retains Ocean's
+/// explicit private-reasoning drop.
+fn takes_back_reasoning(model: &Model, reply: &AssistantMessage) -> bool {
     match model.provider.as_str() {
-        "openai" => {
-            // Only reasoning families take the parameter. Anything else (the
-            // GPT-4 chat family, fine-tunes, older ids) rejects it with a 400
-            // that fails the whole turn, so an unknown id gets nothing.
-            if level == ThinkingLevel::Off || !openai_chat_model_reasons(&model.id) {
-                return;
-            }
-            if let Some(effort) = openai_reasoning_effort(level) {
-                body["reasoning_effort"] = json!(effort);
-            }
-        }
-        "xai" => {
-            let effort = match level {
-                ThinkingLevel::Off if model.id == "grok-4.3" => "none",
-                ThinkingLevel::Off => return,
-                ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
-                ThinkingLevel::Medium => "medium",
-                _ if model.id == "grok-4.3" => "medium",
-                _ if model.id == "grok-4.5" => "high",
-                ThinkingLevel::High => "high",
-                ThinkingLevel::Xhigh | ThinkingLevel::Max => "xhigh",
-            };
-            body["reasoning_effort"] = json!(effort);
-        }
-        "kimi" if model.supports_dynamic_tools() => {
-            if level != ThinkingLevel::Off {
-                // K3 currently accepts only `max`; omit the field when Ocean's
-                // thinking control is Off rather than inventing a disable value.
-                body["reasoning_effort"] = json!("max");
-            }
-        }
-        "deepseek" => match deepseek_reasoning_effort(level) {
-            Some(effort) => {
-                body["thinking"] = json!({"type": "enabled", "reasoning_effort": effort});
-            }
-            // Off — must be explicit; see the note above. Earlier reasoning is
-            // for a thinking request only.
-            None => {
-                body["thinking"] = json!({"type": "disabled"});
-                for message in body["messages"].as_array_mut().into_iter().flatten() {
-                    if let Some(message) = message.as_object_mut() {
-                        message.remove("reasoning_content");
-                    }
+        "deepseek" | "minimax" => reply.provider == model.provider,
+        _ => is_kimi_k3(&model.provider, &model.id) && is_kimi_k3(&reply.provider, &reply.model),
+    }
+}
+
+/// The effort xAI takes for a level on this model. Only Grok 4.3 can stop
+/// thinking.
+pub(super) fn xai_effort(id: &str, level: ThinkingLevel) -> &'static str {
+    match level {
+        ThinkingLevel::Off if id == "grok-4.3" => "none",
+        ThinkingLevel::Off | ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
+        ThinkingLevel::Medium => "medium",
+        _ if id == "grok-4.3" => "medium",
+        _ if id == "grok-4.5" => "high",
+        ThinkingLevel::High => "high",
+        ThinkingLevel::Xhigh | ThinkingLevel::Max => "xhigh",
+    }
+}
+
+/// GLM models before 5.2 have a thinking switch and no effort. GLM 5.2 has both,
+/// and later ones refuse a request that switches thinking off.
+fn glm_has_only_a_switch(id: &str) -> bool {
+    id.starts_with("glm-4") || matches!(id, "glm-5" | "glm-5-turbo" | "glm-5.1")
+}
+
+/// Asks an OpenAI-compatible backend for the chosen thinking level, in the
+/// shape its own documentation gives.
+///
+/// Nearly all take a top-level `reasoning_effort`, but each knows other names
+/// for it, so we gate by `model.provider` rather than blasting one value
+/// everywhere (an unknown one 400s on stricter gateways).
+///
+/// The models behind them think unless told not to, so `ThinkingLevel::Off`
+/// MUST be said out loud: as `disabled` or `none` where the model can stop, and
+/// as its lowest effort where it cannot. With nothing sent, the user pays for
+/// thinking they turned off.
+fn apply_reasoning(body: &mut Value, model: &Model, level: ThinkingLevel) {
+    let off = level == ThinkingLevel::Off;
+    match model.provider.as_str() {
+        "xai" => body["reasoning_effort"] = json!(xai_effort(&model.id, level)),
+        "deepseek" if off => {
+            body["thinking"] = json!({"type": "disabled"});
+            // Earlier reasoning is for a thinking request only.
+            for message in body["messages"].as_array_mut().into_iter().flatten() {
+                if let Some(message) = message.as_object_mut() {
+                    message.remove("reasoning_content");
                 }
             }
-        },
-        // GLM thinks by default, so Off has to be said out loud (an omitted
-        // param keeps the reasoner running, as at DeepSeek). Z.AI accepts
-        // unknown fields with HTTP 200, so the shape here is what was
-        // measured to change behaviour, not merely what was accepted: the
-        // nested `thinking.reasoning_effort` DeepSeek uses had no effect on
-        // GLM, while the top-level field did.
-        "glm" => match glm_reasoning_effort(level) {
-            Some(effort) => {
-                body["reasoning_effort"] = json!(effort);
-            }
-            None => {
+        }
+        // DeepSeek counts `xhigh` as `high`.
+        "deepseek" if level == ThinkingLevel::Xhigh => body["reasoning_effort"] = json!("high"),
+        "glm" if off && (glm_has_only_a_switch(&model.id) || model.id == "glm-5.2") => {
+            body["thinking"] = json!({"type": "disabled"});
+        }
+        "glm" if glm_has_only_a_switch(&model.id) => {}
+        "deepseek" | "glm" => body["reasoning_effort"] = json!(three_step_effort(level)),
+        "kimi" if is_kimi_k3(&model.provider, &model.id) => {
+            body["reasoning_effort"] = json!(three_step_effort(level));
+        }
+        // M3 has a switch and no effort; later models the reverse.
+        "minimax" if model.id == "MiniMax-M3" => {
+            if off {
                 body["thinking"] = json!({"type": "disabled"});
             }
-        },
-        // Ollama thinks by default with a thinking model. Its `/v1` endpoint
-        // reads "none" as off, also for a model that never thinks; the other
-        // levels are not passed on, since not every model takes them.
-        "ollama" if level == ThinkingLevel::Off => {
+        }
+        "minimax" => body["reasoning_effort"] = json!(five_step_effort(level)),
+        // Ollama's `/v1` endpoint reads "none" as off, also for a model that
+        // never thinks; the other levels are not passed on, since not every
+        // model takes them.
+        "ollama" if off => {
             body["reasoning_effort"] = json!("none");
         }
-        // MiniMax, Kimi, OpenRouter passthrough, and arbitrary `openai_compat`
-        // backends have no common reasoning-effort param — sending one risks a
-        // 400. They already stream reasoning by default, so we leave the body
-        // alone rather than guess a param.
+        // GPT-4 (OpenAI's later models are on the Responses API) and Kimi K2
+        // refuse an effort, and `openai_compat` backends have no common
+        // parameter for one. They already stream reasoning by default, so we
+        // leave the body alone rather than guess.
         _ => {}
     }
 }
@@ -944,7 +901,7 @@ fn name_tool_call_format(messages: &mut Vec<Value>, model: &Model, has_tools: bo
 fn build_body(model: &Model, context: &Context, options: &StreamOptions) -> Result<Value> {
     if !context.dynamic_tool_declarations.is_empty() && !model.supports_dynamic_tools() {
         return Err(Error::UnsupportedProvider(format!(
-            "dynamic tool declarations require exact kimi-k3 route, got {}/{}",
+            "dynamic tool declarations require a Kimi K3 route, got {}/{}",
             model.provider, model.id
         )));
     }
@@ -995,28 +952,27 @@ fn build_body(model: &Model, context: &Context, options: &StreamOptions) -> Resu
         "stream": true,
         "stream_options": {"include_usage": true},
     });
-    if let Some(t) = options.temperature {
-        // K3 fixes temperature at 1.0 and documents that clients should omit it.
-        if !model.supports_dynamic_tools() {
-            body["temperature"] = json!(t);
+    // These route requests with one key to the server that holds the cached
+    // prompt. A stricter gateway may refuse the field.
+    if matches!(model.provider.as_str(), "openai" | "xai" | "kimi") {
+        if let Some(session_id) = stable_session_id(options) {
+            body["prompt_cache_key"] = json!(session_id);
         }
     }
+    // Kimi K3 and MiniMax fix the temperature and document that clients should
+    // omit it.
+    let fixed_temperature = model.provider == "minimax" || is_kimi_k3(&model.provider, &model.id);
+    if let Some(t) = options.temperature.filter(|_| !fixed_temperature) {
+        body["temperature"] = json!(t);
+    }
     if let Some(m) = options.max_tokens {
-        // OCEAN-141: real api.openai.com models (o-series, gpt-5-class) on the
-        // Chat Completions path REJECT `max_tokens` with HTTP 400 "Unsupported
-        // parameter: 'max_tokens'" — it is deprecated there in favor of
-        // `max_completion_tokens` and is outright incompatible with o-series.
-        // The retry layer treats 400 as fatal, so every turn dies on the token
-        // cap. Other openai-compatible backends (DeepSeek/Kimi/MiniMax) still
-        // accept the legacy `max_tokens`, so we gate by `model.provider` — the
-        // SAME per-backend dispatch `apply_reasoning` (OCEAN-134) uses — rather
-        // than blasting one param everywhere.
-        let cap_param = match model.provider.as_str() {
-            "openai" | "xai" => "max_completion_tokens",
-            "kimi" if model.supports_dynamic_tools() => "max_completion_tokens",
+        // These four deprecated `max_tokens`, which DeepSeek, Z.AI and most
+        // compatible servers still know as the only name.
+        let cap = match model.provider.as_str() {
+            "openai" | "xai" | "kimi" | "minimax" => "max_completion_tokens",
             _ => "max_tokens",
         };
-        body[cap_param] = json!(m);
+        body[cap] = json!(m);
     }
     if let Some(level) = options.reasoning {
         apply_reasoning(&mut body, model, level);
@@ -1216,7 +1172,7 @@ pub const LOCAL_GATE_DIR_ENV: &str = "OCEAN_LOCAL_GATE_DIR";
 
 /// One admitted request: this process's gate permit plus, for a local model on Unix, a slot lock
 /// shared with every other Ocean process on the host. Dropping it frees both.
-struct GatePermit {
+pub(crate) struct GatePermit {
     _process: tokio::sync::OwnedSemaphorePermit,
     /// Server slot, taken after the model slot.
     _server: Option<std::fs::File>,
@@ -1323,6 +1279,30 @@ async fn within_gate_wait<T>(
             ),
         }),
     }
+}
+
+/// Wait until `model` at `base_url` may be sent one more request, in the line
+/// that all of its requests share; `None` when it has no line. The permit is to
+/// be held until the response ends.
+pub(crate) async fn take_turn(
+    provider: &str,
+    base_url: &str,
+    model: &str,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<Option<GatePermit>> {
+    if provider == "mesh" {
+        return Ok(Some(GatePermit {
+            _process: acquire_mesh_gate(provider, base_url, model, cancel).await?,
+            _server: None,
+            _host: None,
+        }));
+    }
+    if !gated_provider(provider, base_url) {
+        return Ok(None);
+    }
+    acquire_gate(provider, base_url, model, cancel)
+        .await
+        .map(Some)
 }
 
 /// Admit one request to `model` at `base_url`, waiting at most
@@ -1729,7 +1709,6 @@ fn poll_host_slot(
 /// lock directory degrades to the per-process gate rather than failing the
 /// turn. The kernel releases a lock when its holder exits, so a crashed daemon
 /// never holds a slot or a place in line.
-#[cfg(unix)]
 async fn acquire_host_slot(
     dir: &std::path::Path,
     slots: usize,
@@ -1807,12 +1786,12 @@ async fn acquire_host_key(
     }
 }
 
+/// The slot locks are Unix only; elsewhere the per-process gate is the line.
 #[cfg(not(unix))]
-async fn acquire_host_slot(
+async fn acquire_host_key(
     _dir: &std::path::Path,
     _slots: usize,
-    _base_url: &str,
-    _model: &str,
+    _key: u64,
     _cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<Option<std::fs::File>> {
     Ok(None)
@@ -1847,21 +1826,10 @@ impl Provider for OpenAiProvider {
         crate::prompt_capture::capture_request_body(&model.api, &model.provider, &model.id, &body);
         let cancel = options.cancel.clone();
         let extra_headers: BTreeMap<String, String> = options.headers.clone();
-        // Held until the response stream ends or is dropped.
-        let local_route = local_provider(&model.provider, &base_url);
+        let local_route = is_local_route(&model.provider, &base_url);
         let stall = crate::http::StreamingTimeouts::from_env().stall;
-        let mesh_permit = if model.provider == "mesh" {
-            Some(GatePermit {
-                _process: acquire_mesh_gate(&model.provider, &base_url, &model.id, cancel.as_ref())
-                    .await?,
-                _server: None,
-                _host: None,
-            })
-        } else if gated_provider(&model.provider, &base_url) {
-            Some(acquire_gate(&model.provider, &base_url, &model.id, cancel.as_ref()).await?)
-        } else {
-            None
-        };
+        // Held until the response stream ends or is dropped.
+        let turn = take_turn(&model.provider, &base_url, &model.id, cancel.as_ref()).await?;
 
         let resp = with_retry_observed(
             options.effective_retry_config(),
@@ -1945,18 +1913,17 @@ impl Provider for OpenAiProvider {
         let api = model.api.clone();
         let provider = model.provider.clone();
         let model_id = model.id.clone();
-        // K3 lifecycle reconstruction keys durable search evidence to the exact
+        // K3 replay keys stored reasoning and durable search evidence to the
         // routed model. Persist that route identity even if Moonshot reports a
         // dated/snapshot response model string.
-        let preserve_requested_model = model.supports_dynamic_tools();
+        let preserve_requested_model = is_kimi_k3(&model.provider, &model.id);
         let cancel_for_stream = cancel.clone();
         // Small local models print calls as text; see `text_tool_calls`. Never
         // read a call out of a round that offered no tools.
-        let reads_text_calls = matches!(provider.as_str(), "ollama" | "llama-cpp" | "mesh")
-            && !context.tools.is_empty();
+        let reads_text_calls = local_route && !context.tools.is_empty();
 
         let s = stream! {
-            let _mesh_permit = mesh_permit;
+            let _turn = turn;
             yield Ok(AssistantMessageEvent::Start);
 
             let mut sse = resp.bytes_stream().eventsource();
@@ -2027,21 +1994,29 @@ impl Provider for OpenAiProvider {
                 if ev.data.is_empty() {
                     continue;
                 }
-                let chunk: Chunk = match serde_json::from_str(&ev.data) {
+                let mut chunk: Chunk = match serde_json::from_str(&ev.data) {
                     Ok(c) => c,
                     Err(e) => {
-                        tracing::debug!(error = %e, "skipping unparseable OpenAI SSE frame");
+                        tracing::warn!(error = %e, "skipping unparseable OpenAI SSE frame");
                         continue;
                     }
                 };
-                // Mid-stream error frame (OpenRouter/Together/etc.). Surface it
+                // Mid-stream failure: MiniMax's `base_resp`, or an `error` on
+                // the chunk or its choice (OpenRouter/Together/etc.). Surface it
                 // rather than ending the turn as a clean empty success. The
                 // finish reason `error` is a failure whatever `error` states.
+                if let Some(error) = chunk.base_resp.as_ref().and_then(in_stream_base_resp) {
+                    yield Err(error);
+                    return;
+                }
                 let failed = chunk
                     .choices
                     .iter()
                     .any(|choice| choice.finish_reason.as_deref() == Some("error"));
-                if let Some(error) = chunk.error.or(failed.then(|| json!({}))) {
+                let error = chunk
+                    .error
+                    .or_else(|| chunk.choices.iter_mut().find_map(|choice| choice.error.take()));
+                if let Some(error) = error.or(failed.then(|| json!({}))) {
                     if let Some(error) = in_stream_error(&error) {
                         yield Err(error);
                         return;
@@ -2072,6 +2047,7 @@ impl Provider for OpenAiProvider {
                     usage.total_tokens = u.total_tokens;
                     if let Some(d) = u.prompt_tokens_details {
                         usage.cache_read = d.cached_tokens;
+                        usage.cache_write = d.cache_write_tokens;
                     }
                     if let Some(d) = u.completion_tokens_details {
                         usage.reasoning = d.reasoning_tokens;
@@ -2079,6 +2055,12 @@ impl Provider for OpenAiProvider {
                 }
                 for choice in chunk.choices {
                     if let Some(reason) = choice.finish_reason {
+                        if broken_off(&reason) {
+                            yield Err(Error::StreamDropped(format!(
+                                "the provider broke off the reply (finish_reason: {reason})"
+                            )));
+                            return;
+                        }
                         stop = map_finish_reason(reason.as_str());
                         tool_compatible_finish = matches!(reason.as_str(), "stop" | "function_call");
                         saw_terminal = true;
@@ -2088,8 +2070,7 @@ impl Provider for OpenAiProvider {
                             || delta.refusal.as_deref().is_some_and(|t| !t.is_empty())
                             || delta.content.as_deref().is_some_and(|t| !t.is_empty())
                             || !delta.tool_calls.is_empty();
-                        // Reasoning / chain-of-thought (DeepSeek reasoner & v4-pro,
-                        // OpenAI o-series). Streams as its own block ahead of text.
+                        // The chain of thought is its own block ahead of the text.
                         if let Some(r) = delta.reasoning_content {
                             if !r.is_empty() {
                                 let idx = match thinking_index {
@@ -2152,10 +2133,18 @@ impl Provider for OpenAiProvider {
                             }
                         }
                         for tc in delta.tool_calls {
-                            let entry = tool_calls.entry(tc.index).or_default();
-                            if let Some(id) = tc.id { entry.id = id; }
+                            // The first part decides the id. Some servers send
+                            // none, and some an empty or a new one, or an empty
+                            // name, with every later part.
+                            let entry = tool_calls.entry(tc.index).or_insert_with(|| PartialToolCall {
+                                id: tc
+                                    .id
+                                    .filter(|id| !id.is_empty())
+                                    .unwrap_or_else(super::new_tool_call_id),
+                                ..Default::default()
+                            });
                             if let Some(f) = tc.function {
-                                if let Some(n) = f.name { entry.name = n; }
+                                if let Some(n) = f.name.filter(|name| !name.is_empty()) { entry.name = n; }
                                 if let Some(a) = f.arguments {
                                     entry.args.push_str(&a);
                                     let block_index = match tool_block_indexes.get(&tc.index) {
@@ -2245,22 +2234,22 @@ impl Provider for OpenAiProvider {
                 text_buf = thinking_buf.clone();
             }
 
-            // OCEAN-142: the safety filter cut the turn off (`content_filter`
-            // finish_reason → StopReason::Error via map_finish_reason). If it
-            // produced NO usable content (no text — including promoted thinking
-            // above — and no tool calls), falling through to Done with
-            // error_message: None would let the runtime treat it as a clean,
-            // empty success (agent_loop only returns an error for the Error
-            // event, not for a Done carrying StopReason::Error). So mirror the
-            // in-stream error-frame path (above) and Gemini's blocking path
-            // (google.rs) — emit an Error event with a clear message so the
-            // filtering is actually surfaced to the user. A partial-but-useful
-            // turn (some text/tool calls arrived before the filter) is preserved
-            // and falls through to Done unchanged.
+            // OCEAN-142: the safety filter cut the turn off (StopReason::Error
+            // via map_finish_reason). If it produced NO usable content (no text
+            // — including promoted thinking above — and no tool calls), falling
+            // through to Done with error_message: None would let the runtime
+            // treat it as a clean, empty success (agent_loop only returns an
+            // error for the Error event, not for a Done carrying
+            // StopReason::Error). So mirror the in-stream error-frame path
+            // (above) and Gemini's blocking path (google.rs) — emit an Error
+            // event with a clear message so the filtering is actually surfaced
+            // to the user. A partial-but-useful turn (some text/tool calls
+            // arrived before the filter) is preserved and falls through to Done
+            // unchanged.
             let has_usable_content =
                 !text_buf.is_empty() || !thinking_buf.is_empty() || has_tool_calls;
             if is_blocking_empty_turn(stop, has_usable_content) {
-                tracing::warn!("OpenAI content filter blocked the response");
+                tracing::warn!("content filter blocked the response");
                 let am = AssistantMessage {
                     content: vec![],
                     api: api.clone(),
@@ -2273,8 +2262,7 @@ impl Provider for OpenAiProvider {
                     usage: usage.clone(),
                     stop_reason: StopReason::Error,
                     error_message: Some(
-                        "OpenAI content filter blocked the response (finish_reason: content_filter)"
-                            .to_string(),
+                        "the provider's content filter blocked the response".to_string(),
                     ),
                     timestamp: now_ms(),
                 };
@@ -2360,8 +2348,8 @@ impl Provider for OpenAiProvider {
                 });
             }
 
-            for (i, (name, arguments)) in salvaged_calls.into_iter().enumerate() {
-                let id = format!("dsml-salvage-{i}");
+            for (name, arguments) in salvaged_calls {
+                let id = super::new_tool_call_id();
                 let block_index = next_block_index;
                 next_block_index += 1;
                 yield Ok(AssistantMessageEvent::ToolCallEnd {
@@ -2424,6 +2412,13 @@ mod tests {
                 StopReason::ToolUse,
             ),
             ("mesh", text_call, true, vec![&lookup], StopReason::ToolUse),
+            (
+                "openai-compatible",
+                text_call,
+                true,
+                vec![&lookup],
+                StopReason::ToolUse,
+            ),
             ("ollama", text_call, false, vec![], StopReason::Stop),
             ("openai", text_call, true, vec![], StopReason::Stop),
             (
@@ -3179,10 +3174,9 @@ mod tests {
         );
     }
 
-    // OCEAN-386: a no-vision model (DeepSeek / Kimi / MiniMax via
-    // `openai_compat`) rejects `image_url` parts with a 400, permanently
-    // bricking any session whose history holds an image. With
-    // `supports_images: false` a user image must degrade to the string form
+    // OCEAN-386: a no-vision model (DeepSeek V4 Pro) rejects `image_url` parts
+    // with a 400, permanently bricking any session whose history holds an image.
+    // With `supports_images: false` a user image must degrade to the string form
     // with a bracketed placeholder — no `image_url` anywhere in the payload.
     #[test]
     fn user_image_degrades_to_text_placeholder_without_vision() {
@@ -3399,19 +3393,8 @@ mod tests {
         assert!(!is_blocking_empty_turn(StopReason::Length, false));
     }
 
-    // OCEAN-134: reasoning-effort parity. `build_body` must translate
-    // `options.reasoning` into the right wire param for the routed backend, and
-    // must omit it entirely when no reasoning level is set (or it's Off).
-    /// An OpenAI reasoning model on the Chat Completions route.
-    fn openai_reasoning_model() -> Model {
-        let mut model = Model::openai_gpt_4o();
-        model.id = "o4-mini".into();
-        model.reasoning = true;
-        model
-    }
-
     fn openai_model() -> Model {
-        Model::openai_gpt_4o()
+        Model::openai_gpt_4o_mini()
     }
 
     fn deepseek_model() -> Model {
@@ -3770,252 +3753,195 @@ mod tests {
         assert!(body["messages"].as_array().expect("messages").is_empty());
     }
 
-    #[test]
-    fn kimi_k3_omits_temperature_sets_max_reasoning_and_replays_same_model_thinking() {
-        let history = Message::Assistant(AssistantMessage {
-            content: vec![
-                Content::Thinking {
-                    thinking: "preserved reasoning".into(),
-                    thinking_signature: None,
-                },
-                Content::text("visible"),
-            ],
-            api: "openai-completions".into(),
-            provider: "kimi".into(),
-            model: "kimi-k3".into(),
-            usage: Usage::default(),
-            stop_reason: StopReason::Stop,
-            error_message: None,
-            timestamp: now_ms(),
-        });
-        let context = Context {
-            messages: vec![history],
-            ..Default::default()
-        };
-        let options = StreamOptions {
-            temperature: Some(0.2),
-            max_tokens: Some(8_192),
-            reasoning: Some(ThinkingLevel::Low),
-            ..Default::default()
-        };
-        let body = test_body(&kimi_model("kimi-k3"), &context, &options);
-        assert!(
-            body.get("temperature").is_none(),
-            "K3 temperature is fixed: {body}"
-        );
-        assert_eq!(body["reasoning_effort"], "max");
-        assert_eq!(body["max_completion_tokens"], 8_192);
-        assert!(body.get("max_tokens").is_none());
-        assert_eq!(
-            body["messages"][0]["reasoning_content"],
-            "preserved reasoning"
-        );
-        assert_eq!(body["messages"][0]["content"], "visible");
-
-        let k2_body = test_body(
-            &kimi_model("kimi-k2.6"),
-            &context,
-            &StreamOptions::default(),
-        );
-        assert!(
-            k2_body["messages"][0].get("reasoning_content").is_none(),
-            "K3 reasoning must not replay cross-model: {k2_body}"
-        );
+    fn chat_model(provider: &str, id: &str) -> Model {
+        Model::openai_compat(provider, id, "http://unused", 1_000_000, 128_000)
     }
 
+    /// What each backend's own reference takes for the seven levels: an effort,
+    /// `disabled` for the thinking switch, or `-` for a request that says
+    /// nothing. The nearest level stands in where a model has fewer.
     #[test]
-    fn build_body_omits_reasoning_when_unset() {
-        let body = test_body(
-            &openai_reasoning_model(),
-            &Context::default(),
-            &StreamOptions::default(),
-        );
-        assert!(
-            body.get("reasoning_effort").is_none(),
-            "reasoning_effort must not be sent when options.reasoning is None: {body}"
-        );
-        assert!(
-            body.get("thinking").is_none(),
-            "thinking must not be sent: {body}"
-        );
-    }
-
-    #[test]
-    fn build_body_omits_reasoning_when_off() {
-        let opts = StreamOptions {
-            reasoning: Some(ThinkingLevel::Off),
-            ..Default::default()
-        };
-        // A reasoning model, so the omission is the Off rule and not the
-        // non-reasoning gate.
-        let body = test_body(&openai_reasoning_model(), &Context::default(), &opts);
-        assert!(
-            body.get("reasoning_effort").is_none(),
-            "ThinkingLevel::Off must not emit reasoning_effort: {body}"
-        );
-    }
-
-    #[test]
-    fn build_body_sends_reasoning_effort_only_to_reasoning_families() {
-        for id in ["o1", "o3-mini", "o4-mini", "gpt-5.5", "gpt-6-sol"] {
-            let mut model = openai_model();
-            model.id = id.into();
-            let opts = StreamOptions {
-                reasoning: Some(ThinkingLevel::High),
-                ..Default::default()
-            };
-            let body = test_body(&model, &Context::default(), &opts);
-            assert_eq!(body["reasoning_effort"], "high", "{id}");
-        }
-        for id in [
-            "gpt-4o",
-            "gpt-4o-mini",
-            "gpt-4.1",
-            "gpt-3.5-turbo",
-            "chatgpt-4o-latest",
-            "omni-moderation-latest",
-            "ft:gpt-4o:acme::abc",
+    fn every_level_reaches_each_backend_in_its_own_words() {
+        use ThinkingLevel::*;
+        const SILENT: [&str; 7] = ["-"; 7];
+        for (provider, id, expected) in [
+            ("openai", "gpt-4o", SILENT),
+            (
+                "deepseek",
+                "deepseek-v4-pro",
+                ["disabled", "low", "low", "high", "high", "high", "max"],
+            ),
+            // GLM 5.3 and later cannot stop thinking.
+            (
+                "glm",
+                "glm-5.4",
+                ["low", "low", "low", "high", "high", "max", "max"],
+            ),
+            (
+                "glm",
+                "glm-5.3-flash",
+                ["low", "low", "low", "high", "high", "max", "max"],
+            ),
+            (
+                "glm",
+                "glm-5.2",
+                ["disabled", "low", "low", "high", "high", "max", "max"],
+            ),
+            // The effort came with GLM 5.2.
+            ("glm", "glm-4.7", ["disabled", "-", "-", "-", "-", "-", "-"]),
+            ("glm", "glm-5.1", ["disabled", "-", "-", "-", "-", "-", "-"]),
+            (
+                "kimi",
+                "kimi-k3",
+                ["low", "low", "low", "high", "high", "max", "max"],
+            ),
+            (
+                "kimi",
+                "kimi-k3.1-pro",
+                ["low", "low", "low", "high", "high", "max", "max"],
+            ),
+            ("kimi", "kimi-k2.6", SILENT),
+            (
+                "minimax",
+                "MiniMax-M4",
+                ["low", "low", "low", "medium", "high", "xhigh", "max"],
+            ),
+            (
+                "minimax",
+                "MiniMax-M3.1-Flash",
+                ["low", "low", "low", "medium", "high", "xhigh", "max"],
+            ),
+            (
+                "minimax",
+                "MiniMax-M3",
+                ["disabled", "-", "-", "-", "-", "-", "-"],
+            ),
+            (
+                "xai",
+                "grok-4.7",
+                ["low", "low", "low", "medium", "high", "xhigh", "xhigh"],
+            ),
+            (
+                "xai",
+                "grok-4.5",
+                ["low", "low", "low", "medium", "high", "high", "high"],
+            ),
+            (
+                "xai",
+                "grok-4.3",
+                ["none", "low", "low", "medium", "medium", "medium", "medium"],
+            ),
+            (
+                "ollama",
+                "qwen3.8:27b",
+                ["none", "-", "-", "-", "-", "-", "-"],
+            ),
+            ("llama-cpp", "qwen3.8", SILENT),
+            ("mesh", "qwen3.8", SILENT),
+            ("openai-compatible", "any-model", SILENT),
         ] {
-            let mut model = openai_model();
-            model.id = id.into();
-            for level in [
-                ThinkingLevel::Minimal,
-                ThinkingLevel::High,
-                ThinkingLevel::Max,
-            ] {
-                let opts = StreamOptions {
-                    reasoning: Some(level),
+            let model = chat_model(provider, id);
+            let sent = |reasoning| {
+                let options = StreamOptions {
+                    reasoning,
                     ..Default::default()
                 };
-                let body = test_body(&model, &Context::default(), &opts);
-                assert!(
-                    body.get("reasoning_effort").is_none(),
-                    "{id} is not a reasoning model and rejects the parameter: {body}"
-                );
+                let body = test_body(&model, &Context::default(), &options);
+                match (body.get("thinking"), body["reasoning_effort"].as_str()) {
+                    (None, None) => "-".to_string(),
+                    (None, Some(effort)) => effort.to_string(),
+                    (Some(thinking), None) if *thinking == json!({"type": "disabled"}) => {
+                        "disabled".to_string()
+                    }
+                    _ => panic!("{provider}/{id}: {body}"),
+                }
+            };
+            let levels = [Off, Minimal, Low, Medium, High, Xhigh, Max];
+            assert_eq!(
+                levels.map(|level| sent(Some(level))),
+                expected,
+                "{provider}/{id}"
+            );
+            // With no level chosen the backend's default applies.
+            assert_eq!(sent(None), "-", "{provider}/{id}");
+        }
+    }
+
+    #[test]
+    fn every_offered_effort_changes_the_request() {
+        super::super::assert_offered_efforts_differ(
+            &["deepseek", "glm", "kimi", "minimax", "xai"],
+            test_body,
+        );
+    }
+
+    #[test]
+    fn the_output_cap_has_the_name_each_backend_knows() {
+        for (provider, id, name) in [
+            ("openai", "gpt-4o", "max_completion_tokens"),
+            ("xai", "grok-4.7", "max_completion_tokens"),
+            ("kimi", "kimi-k3.1-pro", "max_completion_tokens"),
+            ("minimax", "MiniMax-M4", "max_completion_tokens"),
+            ("deepseek", "deepseek-v4-pro", "max_tokens"),
+            ("glm", "glm-5.4", "max_tokens"),
+            ("openai-compatible", "any-model", "max_tokens"),
+        ] {
+            let caps = |max_tokens| {
+                let options = StreamOptions {
+                    max_tokens,
+                    ..Default::default()
+                };
+                let body = test_body(&chat_model(provider, id), &Context::default(), &options);
+                ["max_tokens", "max_completion_tokens"]
+                    .into_iter()
+                    .filter(|cap| body.get(cap).is_some())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(caps(Some(1024)), [name], "{provider}");
+            assert!(caps(None).is_empty(), "{provider}");
+        }
+    }
+
+    /// Without the key a chat can land on a server that does not hold its cached
+    /// prompt. A gateway that does not document the field may refuse it.
+    #[test]
+    fn a_chat_names_its_cached_prompt_where_the_backend_reads_it() {
+        let body = |provider, session_id: Option<&str>| {
+            let options = StreamOptions {
+                session_id: session_id.map(Into::into),
+                ..Default::default()
+            };
+            test_body(&chat_model(provider, "m"), &Context::default(), &options)
+        };
+        for provider in ["openai", "xai", "kimi"] {
+            assert_eq!(body(provider, Some("s1"))["prompt_cache_key"], "s1");
+            for nothing in [None, Some("")] {
+                let body = body(provider, nothing);
+                assert!(body.get("prompt_cache_key").is_none(), "{provider}: {body}");
             }
         }
+        for provider in ["deepseek", "glm", "minimax", "ollama", "openai-compatible"] {
+            let body = body(provider, Some("s1"));
+            assert!(body.get("prompt_cache_key").is_none(), "{provider}: {body}");
+        }
     }
 
     #[test]
-    fn xai_chat_encodes_model_specific_effort_and_completion_cap() {
-        for (id, level, expected) in [
-            ("grok-4.7", ThinkingLevel::Off, None),
-            ("grok-4.7", ThinkingLevel::Xhigh, Some("xhigh")),
-            ("grok-4.6", ThinkingLevel::Max, Some("xhigh")),
-            ("grok-4.5", ThinkingLevel::Xhigh, Some("high")),
-            ("grok-4.3", ThinkingLevel::High, Some("medium")),
-            ("grok-4.3", ThinkingLevel::Off, Some("none")),
+    fn a_fixed_temperature_is_not_sent() {
+        for (provider, id, sent) in [
+            ("kimi", "kimi-k3", false),
+            ("kimi", "kimi-k3.1-pro", false),
+            ("minimax", "MiniMax-M4", false),
+            ("kimi", "kimi-k2.6", true),
+            ("deepseek", "deepseek-v4-pro", true),
         ] {
-            let model = Model::openai_compat("xai", id, "https://api.x.ai/v1", 500_000, 128_000);
             let options = StreamOptions {
-                reasoning: Some(level),
-                max_tokens: Some(1000),
+                temperature: Some(0.5),
                 ..Default::default()
             };
-            let body = test_body(&model, &Context::default(), &options);
-            assert_eq!(body["reasoning_effort"].as_str(), expected, "{id}");
-            assert_eq!(body["max_completion_tokens"], 1000);
-            assert!(body.get("max_tokens").is_none());
+            let body = test_body(&chat_model(provider, id), &Context::default(), &options);
+            assert_eq!(body.get("temperature").is_some(), sent, "{provider}/{id}");
         }
-    }
-
-    #[test]
-    fn build_body_emits_openai_reasoning_effort() {
-        let opts = StreamOptions {
-            reasoning: Some(ThinkingLevel::High),
-            ..Default::default()
-        };
-        let body = test_body(&openai_reasoning_model(), &Context::default(), &opts);
-        assert_eq!(
-            body["reasoning_effort"], "high",
-            "OpenAI o-series must receive top-level reasoning_effort: {body}"
-        );
-        // OpenAI does not use the DeepSeek `thinking` toggle.
-        assert!(
-            body.get("thinking").is_none(),
-            "thinking toggle is DeepSeek-only: {body}"
-        );
-    }
-
-    #[test]
-    fn build_body_maps_openai_levels() {
-        for (level, expected) in [
-            (ThinkingLevel::Minimal, "minimal"),
-            (ThinkingLevel::Low, "low"),
-            (ThinkingLevel::Medium, "medium"),
-            (ThinkingLevel::High, "high"),
-            (ThinkingLevel::Xhigh, "high"),
-        ] {
-            let opts = StreamOptions {
-                reasoning: Some(level),
-                ..Default::default()
-            };
-            let body = test_body(&openai_reasoning_model(), &Context::default(), &opts);
-            assert_eq!(
-                body["reasoning_effort"], expected,
-                "level {level:?} mismapped: {body}"
-            );
-        }
-    }
-
-    // DeepSeek nests the effort inside the thinking object. A top-level
-    // `reasoning_effort` is NOT part of its contract, and DeepSeek silently drops
-    // unknown top-level fields (verified live: a junk param returns HTTP 200), so
-    // the old shape failed open — no error, no guarantee the effort was read.
-    #[test]
-    fn build_body_nests_deepseek_reasoning_effort_inside_thinking() {
-        let opts = StreamOptions {
-            reasoning: Some(ThinkingLevel::Low),
-            ..Default::default()
-        };
-        let body = test_body(&deepseek_model(), &Context::default(), &opts);
-        assert_eq!(
-            body["thinking"]["type"], "enabled",
-            "DeepSeek must enable the thinking toggle: {body}"
-        );
-        // DeepSeek maps low/medium/high all up to "high".
-        assert_eq!(
-            body["thinking"]["reasoning_effort"], "high",
-            "DeepSeek effort must nest inside `thinking`: {body}"
-        );
-        assert!(
-            body.get("reasoning_effort").is_none(),
-            "DeepSeek must not receive a top-level reasoning_effort: {body}"
-        );
-    }
-
-    #[test]
-    fn build_body_maps_deepseek_xhigh_to_max() {
-        let opts = StreamOptions {
-            reasoning: Some(ThinkingLevel::Xhigh),
-            ..Default::default()
-        };
-        let body = test_body(&deepseek_model(), &Context::default(), &opts);
-        assert_eq!(
-            body["thinking"]["reasoning_effort"], "max",
-            "DeepSeek xhigh must map to max: {body}"
-        );
-    }
-
-    // Thinking is ON BY DEFAULT at DeepSeek — a request carrying no `thinking`
-    // object still burns reasoning tokens (probed live: ~1.8k-3.1k on a plain
-    // math prompt). So `Off` has to say so out loud, or the user pays for
-    // reasoning they explicitly turned off. Regression guard for that silent cost.
-    #[test]
-    fn build_body_explicitly_disables_deepseek_thinking_when_off() {
-        let opts = StreamOptions {
-            reasoning: Some(ThinkingLevel::Off),
-            ..Default::default()
-        };
-        let body = test_body(&deepseek_model(), &Context::default(), &opts);
-        assert_eq!(
-            body["thinking"]["type"], "disabled",
-            "DeepSeek thinking-off must be explicit, not an omitted param: {body}"
-        );
-        assert!(
-            body["thinking"].get("reasoning_effort").is_none(),
-            "disabled thinking must not carry an effort: {body}"
-        );
     }
 
     fn assistant_row(provider: &str, model: &str, content: Vec<Content>) -> Message {
@@ -4112,6 +4038,61 @@ mod tests {
                 "{} must not receive DeepSeek reasoning: {body}",
                 other.provider
             );
+        }
+    }
+
+    /// They ask for the complete earlier message, and keep the reasoning of a
+    /// sibling model. K2.x and every other family get none of it.
+    #[test]
+    fn minimax_and_kimi_k3_get_their_own_reasoning_back() {
+        let context = Context {
+            messages: vec![
+                assistant_row(
+                    "minimax",
+                    "MiniMax-M3.1-Flash",
+                    vec![thinking("minimax reasoning"), Content::text("one")],
+                ),
+                assistant_row(
+                    "kimi",
+                    "kimi-k3",
+                    vec![thinking("kimi reasoning"), Content::text("two")],
+                ),
+                assistant_row(
+                    "kimi",
+                    "kimi-k2.6",
+                    vec![thinking("k2 reasoning"), Content::text("three")],
+                ),
+                assistant_row(
+                    "glm",
+                    "glm-5.3",
+                    vec![thinking("glm reasoning"), Content::text("four")],
+                ),
+                Message::user_text("next"),
+            ],
+            ..Default::default()
+        };
+        for (provider, id, expected) in [
+            (
+                "minimax",
+                "MiniMax-M4",
+                [Some("minimax reasoning"), None, None, None],
+            ),
+            (
+                "kimi",
+                "kimi-k3.1-pro",
+                [None, Some("kimi reasoning"), None, None],
+            ),
+            ("kimi", "kimi-k2.6", [None; 4]),
+            ("glm", "glm-5.4", [None; 4]),
+            ("openai", "gpt-4o", [None; 4]),
+        ] {
+            let body = test_body(
+                &chat_model(provider, id),
+                &context,
+                &StreamOptions::default(),
+            );
+            let sent = [0, 1, 2, 3].map(|row| body["messages"][row]["reasoning_content"].as_str());
+            assert_eq!(sent, expected, "{provider}/{id}");
         }
     }
 
@@ -4447,59 +4428,6 @@ mod tests {
         }
     }
 
-    // GLM takes a TOP-LEVEL reasoning_effort. The nested DeepSeek shape was
-    // accepted with HTTP 200 but changed nothing (Z.AI ignores unknown fields),
-    // so a regression back to it would fail open, silently.
-    #[test]
-    fn build_body_sends_glm_reasoning_effort_top_level() {
-        for (level, expected) in [
-            (ThinkingLevel::Minimal, "low"),
-            (ThinkingLevel::Low, "low"),
-            (ThinkingLevel::Medium, "medium"),
-            (ThinkingLevel::High, "high"),
-            (ThinkingLevel::Xhigh, "high"),
-            (ThinkingLevel::Max, "high"),
-        ] {
-            let opts = StreamOptions {
-                reasoning: Some(level),
-                ..Default::default()
-            };
-            let body = test_body(&glm_model(), &Context::default(), &opts);
-            assert_eq!(
-                body["reasoning_effort"], expected,
-                "GLM {level:?} mismapped: {body}"
-            );
-            assert!(
-                body.get("thinking").is_none(),
-                "GLM effort must not be nested in a thinking object: {body}"
-            );
-        }
-    }
-
-    #[test]
-    fn thinking_off_is_passed_on_to_ollama_only_when_asked_for() {
-        let body = |provider: &str, reasoning| {
-            let mut model = glm_model();
-            model.provider = provider.into();
-            let opts = StreamOptions {
-                reasoning,
-                ..Default::default()
-            };
-            test_body(&model, &Context::default(), &opts)
-        };
-        let off = Some(ThinkingLevel::Off);
-        assert_eq!(body("ollama", off)["reasoning_effort"], "none");
-        for (provider, level) in [
-            ("ollama", None),
-            ("ollama", Some(ThinkingLevel::High)),
-            ("llama-cpp", off),
-            ("mesh", off),
-        ] {
-            let body = body(provider, level);
-            assert!(body.get("reasoning_effort").is_none(), "{provider}: {body}");
-        }
-    }
-
     #[test]
     fn mimo_on_ollama_is_told_which_tool_call_format_is_read() {
         let system = |provider: &str, id: &str, prompt: Option<&str>, tools: bool| {
@@ -4547,35 +4475,6 @@ mod tests {
             let kept = system(provider, id, Some("Be kind."), tools);
             assert_eq!(kept.as_deref(), Some("Be kind."), "{provider} {id}");
         }
-    }
-
-    // GLM thinks by default; Off must disable it explicitly or the user pays
-    // for reasoning they turned off.
-    #[test]
-    fn build_body_explicitly_disables_glm_thinking_when_off() {
-        let opts = StreamOptions {
-            reasoning: Some(ThinkingLevel::Off),
-            ..Default::default()
-        };
-        let body = test_body(&glm_model(), &Context::default(), &opts);
-        assert_eq!(
-            body["thinking"]["type"], "disabled",
-            "GLM thinking-off must be explicit: {body}"
-        );
-        assert!(
-            body.get("reasoning_effort").is_none(),
-            "disabled GLM thinking must not carry an effort: {body}"
-        );
-    }
-
-    // No level chosen leaves the body untouched: GLM's own default applies.
-    #[test]
-    fn build_body_leaves_glm_untouched_without_a_level() {
-        let body = test_body(&glm_model(), &Context::default(), &StreamOptions::default());
-        assert!(
-            body.get("reasoning_effort").is_none() && body.get("thinking").is_none(),
-            "GLM without a chosen level must keep the backend default: {body}"
-        );
     }
 
     // The leak: a keyless DeepSeek turn with OPENAI_API_KEY set in the environment
@@ -5336,29 +5235,6 @@ mod tests {
     }
 
     #[test]
-    fn only_local_routes_get_the_first_token_window() {
-        for provider in ["mesh", "ollama", "llama-cpp"] {
-            assert!(local_provider(provider, "http://10.0.0.5:11434/v1"));
-        }
-        for url in [
-            "http://127.0.0.1:8080/v1",
-            "http://localhost:8080/v1",
-            "http://[::1]:8080/v1",
-        ] {
-            assert!(local_provider("openai-compatible", url), "{url}");
-        }
-        assert!(!local_provider(
-            "openai-compatible",
-            "https://api.example.com/v1"
-        ));
-        assert!(!local_provider(
-            "openai-compatible",
-            "http://10.0.0.5:8080/v1"
-        ));
-        assert!(!local_provider("openai", "http://127.0.0.1:8080/v1"));
-    }
-
-    #[test]
     fn keyless_local_routes_do_not_inherit_openai_auth() {
         for provider in ["ollama", "llama-cpp", "mesh"] {
             assert_eq!(
@@ -5379,107 +5255,6 @@ mod tests {
         assert_eq!(key.as_deref(), Some("sk-deepseek"));
     }
 
-    // OpenAI has no thinking toggle — Off there stays an omission.
-    #[test]
-    fn build_body_omits_reasoning_for_openai_when_off() {
-        let opts = StreamOptions {
-            reasoning: Some(ThinkingLevel::Off),
-            ..Default::default()
-        };
-        let body = test_body(&openai_reasoning_model(), &Context::default(), &opts);
-        assert!(
-            body.get("reasoning_effort").is_none() && body.get("thinking").is_none(),
-            "OpenAI must receive no reasoning params when off: {body}"
-        );
-    }
-
-    #[test]
-    fn build_body_omits_reasoning_for_unknown_backend() {
-        // MiniMax / Kimi / arbitrary openai-compat backends have no agreed param;
-        // sending one risks a 400, so build_body must leave the body untouched.
-        let model = Model::openai_compat(
-            "minimax",
-            "MiniMax-M2",
-            "https://api.minimaxi.com/v1",
-            128_000,
-            8_192,
-        );
-        let opts = StreamOptions {
-            reasoning: Some(ThinkingLevel::High),
-            ..Default::default()
-        };
-        let body = test_body(&model, &Context::default(), &opts);
-        assert!(
-            body.get("reasoning_effort").is_none(),
-            "unknown backend must not receive reasoning_effort: {body}"
-        );
-        assert!(
-            body.get("thinking").is_none(),
-            "unknown backend must not receive thinking: {body}"
-        );
-    }
-
-    // OCEAN-141: token-cap param parity. Real api.openai.com models (o-series,
-    // gpt-5-class) on the Chat Completions path reject the deprecated `max_tokens`
-    // with HTTP 400 and require `max_completion_tokens`. `build_body` must emit
-    // `max_completion_tokens` (NOT `max_tokens`) for the OpenAI-family provider,
-    // gating on `model.provider` the same way `apply_reasoning` does.
-    #[test]
-    fn build_body_emits_max_completion_tokens_for_openai() {
-        let opts = StreamOptions {
-            max_tokens: Some(1024),
-            ..Default::default()
-        };
-        let body = test_body(&openai_model(), &Context::default(), &opts);
-        assert_eq!(
-            body["max_completion_tokens"], 1024,
-            "OpenAI must receive max_completion_tokens: {body}"
-        );
-        // The legacy param must NOT be present — o-series 400s on it.
-        assert!(
-            body.get("max_tokens").is_none(),
-            "OpenAI must not receive the deprecated max_tokens: {body}"
-        );
-    }
-
-    // Other openai-compatible backends (DeepSeek/Kimi/MiniMax) still accept the
-    // legacy `max_tokens`, so build_body must keep emitting it for them — flipping
-    // them to max_completion_tokens would risk breaking those gateways.
-    #[test]
-    fn build_body_keeps_max_tokens_for_openai_compat_backend() {
-        let opts = StreamOptions {
-            max_tokens: Some(2048),
-            ..Default::default()
-        };
-        let body = test_body(&deepseek_model(), &Context::default(), &opts);
-        assert_eq!(
-            body["max_tokens"], 2048,
-            "openai-compatible backends must keep the legacy max_tokens: {body}"
-        );
-        assert!(
-            body.get("max_completion_tokens").is_none(),
-            "openai-compatible backends must not receive max_completion_tokens: {body}"
-        );
-    }
-
-    // No token cap set → neither param is emitted.
-    #[test]
-    fn build_body_omits_token_cap_when_unset() {
-        let body = test_body(
-            &openai_model(),
-            &Context::default(),
-            &StreamOptions::default(),
-        );
-        assert!(
-            body.get("max_tokens").is_none(),
-            "max_tokens must be absent when unset: {body}"
-        );
-        assert!(
-            body.get("max_completion_tokens").is_none(),
-            "max_completion_tokens must be absent when unset: {body}"
-        );
-    }
-
     // OCEAN-101: a structured refusal must decode into `ChunkDelta.refusal` so it
     // can be surfaced as visible text. Previously `refusal` was ignored and the
     // refused turn produced an empty message.
@@ -5495,56 +5270,6 @@ mod tests {
         );
     }
 
-    // OCEAN-158: a usage payload carrying `prompt_tokens_details.cached_tokens`
-    // must decode that count so it can populate usage.cache_read. Without the
-    // detail field the cache-read HUD shows a structural 0 for OpenAI users even
-    // when the prompt was cached.
-    #[test]
-    fn usage_decodes_cached_tokens_into_cache_read() {
-        let raw = r#"{
-            "usage": {
-                "prompt_tokens": 1200,
-                "completion_tokens": 40,
-                "total_tokens": 1240,
-                "prompt_tokens_details": {"cached_tokens": 1024}
-            }
-        }"#;
-        let chunk: Chunk = serde_json::from_str(raw).expect("usage chunk parses");
-        let u = chunk.usage.expect("usage present");
-        assert_eq!(
-            u.prompt_tokens_details
-                .expect("details present")
-                .cached_tokens,
-            1024,
-            "cached_tokens must decode from prompt_tokens_details"
-        );
-    }
-
-    // OCEAN-164: a usage payload carrying
-    // `completion_tokens_details.reasoning_tokens` must decode that count so it
-    // can populate usage.reasoning. Reasoning is already inside completion_tokens,
-    // so this is surfaced only to show the reasoning subset of output.
-    #[test]
-    fn usage_decodes_reasoning_tokens() {
-        let raw = r#"{
-            "usage": {
-                "prompt_tokens": 1200,
-                "completion_tokens": 240,
-                "total_tokens": 1440,
-                "completion_tokens_details": {"reasoning_tokens": 200}
-            }
-        }"#;
-        let chunk: Chunk = serde_json::from_str(raw).expect("usage chunk parses");
-        let u = chunk.usage.expect("usage present");
-        assert_eq!(
-            u.completion_tokens_details
-                .expect("details present")
-                .reasoning_tokens,
-            200,
-            "reasoning_tokens must decode from completion_tokens_details"
-        );
-    }
-
     // OCEAN-198: the finish_reason mapper must be exhaustive over OpenAI's wire
     // values AND fall back to a clean Stop for unknown/empty values, never
     // panicking. An unexpected string the API might add later must default to Stop.
@@ -5555,93 +5280,16 @@ mod tests {
         assert_eq!(map_finish_reason("tool_calls"), StopReason::ToolUse);
         assert_eq!(map_finish_reason("length"), StopReason::Length);
         assert_eq!(map_finish_reason("content_filter"), StopReason::Error);
+        // Z.AI's names for a content filter and a full context window.
+        assert_eq!(map_finish_reason("sensitive"), StopReason::Error);
+        assert_eq!(
+            map_finish_reason("model_context_window_exceeded"),
+            StopReason::Length
+        );
         // Unknown / future / empty values must NOT panic — default to Stop.
         assert_eq!(map_finish_reason("function_call"), StopReason::Stop);
         assert_eq!(map_finish_reason(""), StopReason::Stop);
         assert_eq!(map_finish_reason("🤖"), StopReason::Stop);
-    }
-
-    // OCEAN-198: a single tool call delivered across several `delta.tool_calls`
-    // fragments (id+name on the first, argument JSON split across the rest) must
-    // assemble — by upstream `index` — into one complete call. This is the exact
-    // accumulation the stream loop does into `PartialToolCall`, exercised through
-    // the real wire decode of each chunk.
-    #[test]
-    fn tool_call_assembles_across_multiple_deltas() {
-        // Frame 1: id + name, empty args. Frames 2-4: argument fragments.
-        let frames = [
-            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"search","arguments":""}}]}}]}"#,
-            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"q\":"}}]}}]}"#,
-            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"rust"}}]}}]}"#,
-            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"}"}}]}}]}"#,
-        ];
-
-        let mut acc: std::collections::BTreeMap<usize, PartialToolCall> = Default::default();
-        for raw in frames {
-            let chunk: Chunk = serde_json::from_str(raw).expect("tool-call chunk parses");
-            let delta = chunk.choices[0].delta.as_ref().expect("delta present");
-            for tc in &delta.tool_calls {
-                let entry = acc.entry(tc.index).or_default();
-                if let Some(id) = &tc.id {
-                    entry.id = id.clone();
-                }
-                if let Some(f) = &tc.function {
-                    if let Some(n) = &f.name {
-                        entry.name = n.clone();
-                    }
-                    if let Some(a) = &f.arguments {
-                        entry.args.push_str(a);
-                    }
-                }
-            }
-        }
-
-        assert_eq!(acc.len(), 1, "all fragments belong to one call");
-        let call = &acc[&0];
-        assert_eq!(call.id, "call_1");
-        assert_eq!(call.name, "search");
-        let parsed: Value = serde_json::from_str(&call.args).expect("assembled args must parse");
-        assert_eq!(parsed["q"], "rust");
-    }
-
-    // OCEAN-198: parallel tool calls arrive INTERLEAVED across frames and must
-    // stay separated by their upstream `index` — call 0's args never leak into
-    // call 1. This guards the BTreeMap keying that makes OpenAI parallel tool
-    // calls correct.
-    #[test]
-    fn parallel_tool_calls_keyed_by_index_do_not_collide() {
-        let frames = [
-            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_A","function":{"name":"get_weather","arguments":""}}]}}]}"#,
-            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_B","function":{"name":"get_time","arguments":""}}]}}]}"#,
-            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"city\":\"SF\"}"}}]}}]}"#,
-            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"{\"tz\":\"UTC\"}"}}]}}]}"#,
-        ];
-        let mut acc: std::collections::BTreeMap<usize, PartialToolCall> = Default::default();
-        for raw in frames {
-            let chunk: Chunk = serde_json::from_str(raw).expect("chunk parses");
-            let delta = chunk.choices[0].delta.as_ref().expect("delta present");
-            for tc in &delta.tool_calls {
-                let entry = acc.entry(tc.index).or_default();
-                if let Some(id) = &tc.id {
-                    entry.id = id.clone();
-                }
-                if let Some(f) = &tc.function {
-                    if let Some(n) = &f.name {
-                        entry.name = n.clone();
-                    }
-                    if let Some(a) = &f.arguments {
-                        entry.args.push_str(a);
-                    }
-                }
-            }
-        }
-        assert_eq!(acc.len(), 2, "two distinct parallel calls");
-        assert_eq!(acc[&0].id, "call_A");
-        assert_eq!(acc[&0].name, "get_weather");
-        assert_eq!(acc[&0].args, "{\"city\":\"SF\"}");
-        assert_eq!(acc[&1].id, "call_B");
-        assert_eq!(acc[&1].name, "get_time");
-        assert_eq!(acc[&1].args, "{\"tz\":\"UTC\"}");
     }
 
     // OCEAN-198: a tool call whose args never streamed finalizes to `{}`, and a
@@ -5678,25 +5326,6 @@ mod tests {
         assert!(
             chunk.usage.is_none(),
             "absent usage must decode to None, not error"
-        );
-    }
-
-    // OCEAN-198: a usage object with no detail sub-objects decodes with both
-    // details None — cache_read / reasoning then stay at the zero default instead
-    // of the loop unwrapping a missing field.
-    #[test]
-    fn usage_without_details_leaves_cache_and_reasoning_zero() {
-        let raw = r#"{"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}"#;
-        let chunk: Chunk = serde_json::from_str(raw).expect("usage chunk parses");
-        let u = chunk.usage.expect("usage present");
-        assert_eq!(u.prompt_tokens, 10);
-        assert!(
-            u.prompt_tokens_details.is_none(),
-            "no cached-token detail → None"
-        );
-        assert!(
-            u.completion_tokens_details.is_none(),
-            "no reasoning detail → None"
         );
     }
 
@@ -5755,84 +5384,6 @@ mod tests {
         assert!(chunk.error.is_none());
     }
 
-    // Issue #1421: pin the ThinkingLevel -> reasoning_effort ladders and the
-    // reasoning-family detector, so a silent edit cannot send a provider the
-    // wrong effort or route reasoning parameters to a non-reasoning model.
-    #[test]
-    fn openai_reasoning_effort_maps_every_thinking_level() {
-        // OpenAI only understands minimal|low|medium|high; Xhigh and Max fold
-        // into "high", and Off sends no effort at all.
-        for (level, effort) in [
-            (ThinkingLevel::Off, None),
-            (ThinkingLevel::Minimal, Some("minimal")),
-            (ThinkingLevel::Low, Some("low")),
-            (ThinkingLevel::Medium, Some("medium")),
-            (ThinkingLevel::High, Some("high")),
-            (ThinkingLevel::Xhigh, Some("high")),
-            (ThinkingLevel::Max, Some("high")),
-        ] {
-            assert_eq!(
-                openai_reasoning_effort(level),
-                effort,
-                "{level:?} must map to {effort:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn deepseek_reasoning_effort_maps_every_thinking_level() {
-        // DeepSeek accepts only high|max: Minimal..High map up to "high" and
-        // Xhigh/Max map to "max"; Off sends no effort.
-        for (level, effort) in [
-            (ThinkingLevel::Off, None),
-            (ThinkingLevel::Minimal, Some("high")),
-            (ThinkingLevel::Low, Some("high")),
-            (ThinkingLevel::Medium, Some("high")),
-            (ThinkingLevel::High, Some("high")),
-            (ThinkingLevel::Xhigh, Some("max")),
-            (ThinkingLevel::Max, Some("max")),
-        ] {
-            assert_eq!(
-                deepseek_reasoning_effort(level),
-                effort,
-                "{level:?} must map to {effort:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn openai_chat_model_reasons_detects_reasoning_families() {
-        // o-series (o followed by a digit) and gpt-5/gpt-6 and later.
-        for id in ["o1", "o3", "o4-mini", "gpt-5", "gpt-5.1", "gpt-6"] {
-            assert!(
-                openai_chat_model_reasons(id),
-                "{id} is a reasoning model and must be detected"
-            );
-        }
-        // "omni" and bare "o" are not o-series; gpt-4* predates reasoning.
-        for id in ["omni", "o", "gpt-4o", "gpt-4.1", ""] {
-            assert!(
-                !openai_chat_model_reasons(id),
-                "{id:?} is not a reasoning model and must not be detected"
-            );
-        }
-    }
-
-    #[test]
-    fn glm_reasoning_effort_maps_every_thinking_level() {
-        for (level, expected) in [
-            (ThinkingLevel::Off, None),
-            (ThinkingLevel::Minimal, Some("low")),
-            (ThinkingLevel::Low, Some("low")),
-            (ThinkingLevel::Medium, Some("medium")),
-            (ThinkingLevel::High, Some("high")),
-            (ThinkingLevel::Xhigh, Some("high")),
-            (ThinkingLevel::Max, Some("high")),
-        ] {
-            assert_eq!(glm_reasoning_effort(level), expected, "{level:?}");
-        }
-    }
-
     #[test]
     fn normalize_glm_messages_blanks_assistant_tool_call_text() {
         let calls = json!([{"id": "c1", "type": "function",
@@ -5878,25 +5429,6 @@ mod tests {
         let mut messages = vec![json!({"role": "user", "content": parts})];
         normalize_glm_messages(&mut messages);
         assert_eq!(messages, vec![json!({"role": "user", "content": parts})]);
-    }
-
-    #[test]
-    fn normalize_glm_messages_strips_reasoning_fields() {
-        let mut messages = vec![
-            json!({"role": "user", "content": "hi"}),
-            json!({"role": "assistant", "content": "ok",
-                "reasoning": "r", "reasoning_content": "rc"}),
-            json!({"role": "assistant", "reasoning_content": "only"}),
-        ];
-        normalize_glm_messages(&mut messages);
-        assert_eq!(
-            messages,
-            vec![
-                json!({"role": "user", "content": "hi"}),
-                json!({"role": "assistant", "content": "ok"}),
-                json!({"role": "assistant", "content": " "}),
-            ]
-        );
     }
 
     #[test]

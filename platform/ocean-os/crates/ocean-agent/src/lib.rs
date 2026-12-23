@@ -2232,7 +2232,24 @@ impl AgentRuntime {
                 .await
         } else {
             let mut snapshot = snapshot.clone();
-            snapshot.refresh_local_context(&self.turn_env()).await;
+            let env = self.turn_env();
+            let cancel = control.cancel.clone().unwrap_or_default();
+            let started = Instant::now();
+            // The server answers at once unless it has to load the model.
+            let loading = async {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let phase = ocean_runtime::types::WaitPhase::Load;
+                let sink = &control.event_sink;
+                ocean_runtime::agent_loop::announce_waiting(sink, &None, phase, started, || None)
+                    .await
+            };
+            tokio::select! {
+                biased;
+                // The run itself ends a cancelled turn.
+                () = cancel.cancelled() => {}
+                () = snapshot.refresh_local_context(&env) => {}
+                never = loading => match never {},
+            }
             self.run_prompt(req, control, &snapshot, reuse_accepted_user)
                 .await
         }
@@ -4648,8 +4665,8 @@ fn usage_of_completed_rounds(messages: &[Message], context_window: u32) -> Token
         } else {
             usage.total_tokens = 0;
         }
-        if assistant.usage.total_tokens > 0 {
-            usage.context_tokens = assistant.usage.total_tokens;
+        if assistant.context_tokens() > 0 {
+            usage.context_tokens = assistant.context_tokens();
         }
     }
     if usage.context_tokens > 0 {
@@ -6404,155 +6421,53 @@ fn model_from_provider_config(config: &ProviderConfig) -> anyhow::Result<Model> 
 }
 
 fn model_from_selection(selection: &ocean_providers::ModelSelection) -> anyhow::Result<Model> {
-    match selection.provider {
-        ProviderId::Grok | ProviderId::Cursor | ProviderId::Antigravity => {
-            let mut model = Model::openai_compat(
-                selection.provider.as_str(),
-                selection.model.clone(),
-                String::new(),
-                selection.context_window,
-                selection.max_output_tokens,
-            );
-            model.api = "native-cli".into();
-            Ok(model)
+    let provider = selection.provider.as_str();
+    let id = selection.model.as_str();
+    let base_url = selection.base_url.as_str();
+    let (window, reply) = (selection.context_window, selection.max_output_tokens);
+    Ok(match selection.provider {
+        ProviderId::Grok | ProviderId::Cursor | ProviderId::Antigravity => Model {
+            api: "native-cli".into(),
+            ..Model::openai_compat(provider, id, "", window, reply)
+        },
+        ProviderId::OpenAiCodex => Model::codex(id, window, reply),
+        ProviderId::OpenAiChatGpt => Model::openai_responses(id, base_url, window, reply),
+        ProviderId::OpenAi if ocean_providers::openai_uses_responses(id) => {
+            Model::openai_responses(id, base_url, window, reply)
         }
-        ProviderId::Glm | ProviderId::Xai => {
-            let mut model = Model::openai_compat(
-                selection.provider.as_str(),
-                selection.model.clone(),
-                selection.base_url.clone(),
-                selection.context_window,
-                selection.max_output_tokens,
-            );
-            model.supports_images =
-                selection.provider == ProviderId::Xai || selection.model == "glm-5.3-flash";
-            model.reasoning = selection.provider == ProviderId::Xai;
-            Ok(model)
+        ProviderId::KimiCoding => Model::kimi_coding(id, base_url, window, reply),
+        ProviderId::Anthropic | ProviderId::ClaudeCode => {
+            anyhow::ensure!(id.starts_with("claude-"), "unsupported Claude model '{id}'");
+            Model::claude(id, window, reply)
+        }
+        ProviderId::Google => {
+            anyhow::ensure!(id.starts_with("gemini-"), "unsupported google model '{id}'");
+            Model::gemini(id, window, reply)
         }
         // The selection keeps `@<peer>` in its model id; the peer is sent the
         // model's own name.
-        ProviderId::Mesh => Ok(Model::openai_compat(
-            selection.provider.as_str(),
-            ocean_providers::mesh_wire_model(&selection.model),
-            selection.base_url.clone(),
-            selection.context_window,
-            selection.max_output_tokens,
-        )),
+        ProviderId::Mesh => Model::openai_compat(
+            provider,
+            ocean_providers::mesh_wire_model(id),
+            base_url,
+            window,
+            reply,
+        ),
         ProviderId::DeepSeek
-        | ProviderId::OpenAiCompatible
-        | ProviderId::Ollama
+        | ProviderId::Fake
+        | ProviderId::Glm
+        | ProviderId::Kimi
         | ProviderId::LlamaCpp
         | ProviderId::MiniMax
-        | ProviderId::Kimi
-        | ProviderId::Fake => Ok(Model::openai_compat(
-            selection.provider.as_str(),
-            selection.model.clone(),
-            selection.base_url.clone(),
-            selection.context_window,
-            selection.max_output_tokens,
-        )),
-        ProviderId::OpenAi if ocean_providers::openai_uses_responses(&selection.model) => {
-            Ok(Model::openai_responses(
-                selection.model.clone(),
-                selection.base_url.clone(),
-                selection.context_window,
-                selection.max_output_tokens,
-            ))
-        }
-        ProviderId::OpenAi => Ok(match selection.model.as_str() {
-            "gpt-4o" => Model::openai_gpt_4o(),
-            "gpt-4o-mini" => Model::openai_gpt_4o_mini(),
-            _ => {
-                // Genuine OpenAI endpoint, just an id outside the named
-                // constructors (gpt-4.1 / gpt-5 / o3 …) — all current OpenAI
-                // chat models take image parts, so keep vision on even though
-                // the compat constructor defaults it off for third-party
-                // backends (OCEAN-386).
-                let mut m = Model::openai_compat(
-                    selection.provider.as_str(),
-                    selection.model.clone(),
-                    selection.base_url.clone(),
-                    selection.context_window,
-                    selection.max_output_tokens,
-                );
-                m.supports_images = true;
-                m
-            }
-        }),
-        ProviderId::OpenAiCodex => Ok(Model::codex(
-            selection.model.clone(),
-            selection.context_window,
-            selection.max_output_tokens,
-        )),
-        ProviderId::OpenAiChatGpt => Ok(Model::openai_responses(
-            selection.model.clone(),
-            selection.base_url.clone(),
-            selection.context_window,
-            selection.max_output_tokens,
-        )),
-        ProviderId::KimiCoding => {
-            let mut model = Model::kimi_coding_k3(
-                selection.base_url.clone(),
-                selection.context_window,
-                selection.max_output_tokens,
-            );
-            // The constructor defaults to k3.1-pro; keep the selected catalog id
-            // (for example k3.1-pro-highspeed) on the wire model.
-            model.id = selection.model.clone();
-            Ok(model)
-        }
-        ProviderId::Anthropic => Ok(match selection.model.as_str() {
-            "claude-opus-5-6" => Model::anthropic_claude_opus_5_6(),
-            "claude-sonnet-5-6" => Model::anthropic_claude_sonnet_5_6(),
-            "claude-opus-5-5" => Model::anthropic_claude_opus_5_5(),
-            "claude-sonnet-5-5" => Model::anthropic_claude_sonnet_5_5(),
-            "claude-opus-5" => Model::anthropic_claude_opus_5(),
-            "claude-sonnet-5" => Model::anthropic_claude_sonnet_5(),
-            "claude-haiku-5-5" => Model::anthropic_claude_haiku_5_5(),
-            "claude-haiku-4-5" => Model::anthropic_claude_haiku_4_5(),
-            "claude-fable-5-2" => Model::anthropic_claude_fable_5_2(),
-            "claude-fable-5-1" => Model::anthropic_claude_fable_5_1(),
-            "claude-fable-5" => Model::anthropic_claude_fable_5(),
-            // Legacy ids — pinned sessions from before the 2026-07 refresh.
-            "claude-opus-4-8" => Model::anthropic_claude_opus_4_8(),
-            "claude-sonnet-4-6" => Model::anthropic_claude_sonnet_4_6(),
-            "claude-opus-4-7" => Model::anthropic_claude_opus_4_7(),
-            _ => {
-                anyhow::bail!("unsupported anthropic model '{}'", selection.model);
-            }
-        }),
-        ProviderId::Google => Ok(match selection.model.as_str() {
-            "gemini-2.0-flash" => Model::gemini_2_0_flash(),
-            id if id.starts_with("gemini-") => {
-                Model::gemini(id, selection.context_window, selection.max_output_tokens)
-            }
-            _ => {
-                anyhow::bail!("unsupported google model '{}'", selection.model);
-            }
-        }),
-        ProviderId::ClaudeCode => Ok(match selection.model.as_str() {
-            "claude-code-opus-5-6" | "claude-opus-5-6" => Model::anthropic_claude_opus_5_6(),
-            "claude-code-sonnet-5-6" | "claude-sonnet-5-6" => Model::anthropic_claude_sonnet_5_6(),
-            "claude-code-opus-5-5" | "claude-opus-5-5" => Model::anthropic_claude_opus_5_5(),
-            "claude-code-sonnet-5-5" | "claude-sonnet-5-5" => Model::anthropic_claude_sonnet_5_5(),
-            // The claude-code alias maps to the REAL Anthropic API model id on
-            // the wire — "claude-code-sonnet-5" is never sent to the API.
-            "claude-code-fable-5-2" | "claude-fable-5-2" => Model::anthropic_claude_fable_5_2(),
-            "claude-code-fable-5-1" | "claude-fable-5-1" => Model::anthropic_claude_fable_5_1(),
-            "claude-code-fable-5" | "claude-fable-5" => Model::anthropic_claude_fable_5(),
-            "claude-code-opus-5" | "claude-opus-5" => Model::anthropic_claude_opus_5(),
-            "claude-code-sonnet-5" | "claude-sonnet-5" => Model::anthropic_claude_sonnet_5(),
-            "claude-code-haiku-5-5" | "claude-haiku-5-5" => Model::anthropic_claude_haiku_5_5(),
-            "claude-code-haiku-4-5" | "claude-haiku-4-5" => Model::anthropic_claude_haiku_4_5(),
-            // Legacy ids — pinned sessions from before the 2026-07 refresh.
-            "claude-code-opus-4-8" | "claude-opus-4-8" => Model::anthropic_claude_opus_4_8(),
-            "claude-code-sonnet-4-6" | "claude-sonnet-4-6" => Model::anthropic_claude_sonnet_4_6(),
-            "claude-code-opus-4-7" | "claude-opus-4-7" => Model::anthropic_claude_opus_4_7(),
-            _ => {
-                anyhow::bail!("unsupported claude-code model '{}'", selection.model);
-            }
-        }),
-    }
+        | ProviderId::Ollama
+        | ProviderId::OpenAi
+        | ProviderId::OpenAiCompatible
+        | ProviderId::Xai => Model {
+            reasoning: selection.provider == ProviderId::Xai,
+            supports_images: ocean_providers::model_takes_images(&selection.provider, id),
+            ..Model::openai_compat(provider, id, base_url, window, reply)
+        },
+    })
 }
 
 /// Map a resolved provider credential's kind onto the protocol wire auth
@@ -6754,13 +6669,9 @@ fn should_strip_assistant_thinking(provider: &ProviderId, model: &str) -> bool {
     // cross-provider privacy drop still holds on that route.
     matches!(
         provider,
-        ProviderId::OpenAiCompatible
-            | ProviderId::MiniMax
-            | ProviderId::Ollama
-            | ProviderId::LlamaCpp
-            | ProviderId::Mesh
+        ProviderId::OpenAiCompatible | ProviderId::Ollama | ProviderId::LlamaCpp | ProviderId::Mesh
     ) || (*provider == ProviderId::OpenAi && !ocean_providers::openai_uses_responses(model))
-        || (*provider == ProviderId::Kimi && model != "kimi-k3")
+        || (*provider == ProviderId::Kimi && !ocean_protocol::is_kimi_k3("kimi", model))
 }
 
 /// Drop stored reasoning that the encoders never send, so that it does not
@@ -9983,7 +9894,8 @@ mod tests {
             (res.usage.input, res.usage.output, res.usage.total_tokens),
             (12, 3, 15)
         );
-        assert!(res.usage.context_is_floor);
+        // A run total says nothing about how full the context is.
+        assert_eq!(res.usage.context_tokens, 0);
         let detail = runtime.session_detail(session_id).unwrap();
         assert!(detail
             .transcript
@@ -10848,6 +10760,71 @@ mod tests {
             panic!("stored result missing");
         };
         assert_eq!(result.content[0].as_text(), Some(body.as_str()));
+    }
+
+    #[tokio::test]
+    async fn a_turn_shows_that_its_model_loads_and_can_be_cancelled_then() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut loads = Vec::new();
+            loop {
+                let mut socket = listener.accept().await.unwrap().0;
+                let mut request = String::new();
+                while !(request.contains("\r\n\r\n")
+                    && (request.starts_with("GET") || request.ends_with('}')))
+                {
+                    let mut buffer = [0; 4096];
+                    let read = socket.read(&mut buffer).await.unwrap();
+                    assert!(read > 0, "{request}");
+                    request.push_str(&String::from_utf8_lossy(&buffer[..read]));
+                }
+                let body = match request.split(' ').nth(1).unwrap() {
+                    "/api/show" => r#"{"details":{"format":"gguf"}}"#,
+                    "/api/ps" => r#"{"models":[]}"#,
+                    path => {
+                        assert_eq!(path, "/api/generate");
+                        // This load does not end.
+                        loads.push(socket);
+                        continue;
+                    }
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let env = provider_env(&[
+            ("OCEAN_MODEL", "ollama/idle"),
+            ("OCEAN_OLLAMA_BASE_URL", &base),
+        ]);
+        let config = resolve_provider_config(&env).unwrap();
+        let rt = runtime_with_env(dir.path().to_path_buf(), config, Some(env));
+        std::fs::create_dir_all(rt.config_dir.join("workspace")).unwrap();
+        let cancel = CancellationToken::new();
+        let (sink, mut events) = mpsc::unbounded_channel();
+        let control = PromptControl::yolo(false)
+            .with_cancel(cancel.clone())
+            .with_event_sink(sink);
+        let cancel_the_load = async {
+            let first = events.recv().await;
+            let Some(AgentEvent::ProviderWaiting { phase, .. }) = first else {
+                panic!("{first:?}");
+            };
+            assert_eq!(phase.as_str(), "load");
+            cancel.cancel();
+        };
+        let turn = rt.prompt(provider_refusal_prompt(&rt), control);
+        let both = async { tokio::join!(turn, cancel_the_load).0 };
+        let response = tokio::time::timeout(std::time::Duration::from_secs(30), both)
+            .await
+            .expect("the turn ends without the model");
+        assert_eq!(response.stop_reason, "cancelled", "{}", response.stderr);
+        server.abort();
     }
 
     #[tokio::test]
@@ -12255,7 +12232,7 @@ done
 
     #[test]
     fn hub_route_keeps_upstream_api_and_login_identity() {
-        let mut config = provider_config(ProviderId::ClaudeCode, "claude-code-sonnet-5-5", true);
+        let mut config = provider_config(ProviderId::ClaudeCode, "claude-sonnet-5-5", true);
         config.selection.base_url = "https://api.anthropic.com".into();
         config.hub = Some(ocean_providers::HubRoute {
             base_url: "http://hub.test:4780".into(),
@@ -12521,8 +12498,8 @@ done
             "gpt-6-sol",
             "gpt-6-luna",
             "gpt-5.6-sol",
-            "gpt-5.6-terra",
-            "gpt-5.6-luna",
+            "gpt-5.5",
+            "gpt-5.4-mini",
         ] {
             let config = provider_config(ProviderId::OpenAi, id, true);
             let model = model_from_provider_config(&config).unwrap();
@@ -12566,26 +12543,28 @@ done
         assert_eq!(model.max_tokens, 1_000);
     }
 
+    /// A model that takes no pictures refuses a chat that holds one, so it must
+    /// get the text note instead.
     #[test]
-    fn glm_5_3_flash_enables_multimodal_input_only_for_the_flash_route() {
-        let flash = provider_config(ProviderId::Glm, "glm-5.3-flash", true);
-        let flash_model = model_from_provider_config(&flash).expect("glm flash resolves");
-        assert!(flash_model.supports_images);
-
-        let text_only = provider_config(ProviderId::Glm, "glm-5.3", true);
-        let text_model = model_from_provider_config(&text_only).expect("glm 5.3 resolves");
-        assert!(!text_model.supports_images);
-    }
-
-    #[test]
-    fn claude_fable_5_1_maps_to_current_anthropic_model() {
-        let config = provider_config(ProviderId::ClaudeCode, "claude-fable-5-1", true);
-        let model = model_from_provider_config(&config).expect("fable 5.1 resolves");
-        assert_eq!(model.provider, "anthropic");
-        assert_eq!(model.api, "anthropic-messages");
-        assert_eq!(model.id, "claude-fable-5-1");
-        assert_eq!(model.context_window, 1_000_000);
-        assert_eq!(model.max_tokens, 128_000);
+    fn pictures_go_to_the_models_that_take_them() {
+        for (route, takes) in [
+            ("deepseek/deepseek-flash", true),
+            ("deepseek/deepseek-v4-pro", false),
+            ("glm/glm-5.4", true),
+            ("glm/glm-5.3-flash", true),
+            ("glm/glm-5.3", false),
+            ("kimi/kimi-k3.1-pro", true),
+            ("kimi-coding/k3.1-pro", true),
+            ("minimax/MiniMax-M4", true),
+            ("openai/gpt-4o", true),
+            ("xai/grok-4.7", true),
+            ("ollama/any-model", false),
+        ] {
+            let env = provider_env(&[("OCEAN_MODEL", route)]);
+            let config = ocean_providers::resolve_provider_config(&env).unwrap();
+            let model = model_from_provider_config(&config).unwrap();
+            assert_eq!(model.supports_images, takes, "{route}");
+        }
     }
 
     /// Explicit operator diagnostic for the Anthropic thinking-binding check:
@@ -13019,42 +12998,29 @@ done
     }
 
     #[test]
-    fn claude_code_sonnet_alias_maps_to_anthropic_messages_model() {
-        // Claude Code plan OAuth speaks the Anthropic Messages wire protocol;
-        // the public picker alias must resolve to the real Anthropic model id
-        // so ocean-agent never sends "claude-code-sonnet-4-6" on the wire.
-        let config = provider_config(ProviderId::ClaudeCode, "claude-code-sonnet-4-6", true);
-        let model = model_from_provider_config(&config).expect("claude-code sonnet alias resolves");
-
-        assert_eq!(model.provider, "anthropic");
-        assert_eq!(model.api, "anthropic-messages");
-        assert_eq!(model.id, "claude-sonnet-4-6");
-    }
-
-    #[test]
-    fn claude_code_opus_alias_maps_to_anthropic_messages_model() {
-        let config = provider_config(ProviderId::ClaudeCode, "claude-code-opus-4-7", true);
-        let model = model_from_provider_config(&config).expect("claude-code opus alias resolves");
-
-        assert_eq!(model.provider, "anthropic");
-        assert_eq!(model.api, "anthropic-messages");
-        assert_eq!(model.id, "claude-opus-4-7");
-    }
-
-    #[test]
-    fn claude_code_opus_5_alias_maps_to_real_anthropic_id() {
-        // "claude-code-opus-5" is never sent on the wire — it must map to the
-        // real Anthropic API id for the current Opus generation.
-        let config = provider_config(ProviderId::ClaudeCode, "claude-code-opus-5", true);
-        let model = model_from_provider_config(&config).expect("claude-code opus 5 resolves");
-        assert_eq!(model.provider, "anthropic");
-        assert_eq!(model.api, "anthropic-messages");
-        assert_eq!(model.id, "claude-opus-5");
-
-        // Legacy pinned sessions on Opus 4.8 still resolve.
-        let legacy = provider_config(ProviderId::ClaudeCode, "claude-opus-4-8", true);
-        let model = model_from_provider_config(&legacy).expect("legacy opus 4.8 resolves");
-        assert_eq!(model.id, "claude-opus-4-8");
+    fn a_claude_model_off_the_menu_still_runs() {
+        // Sessions still hold ids that left the menu, and the older
+        // `claude-code-<model>` names, which the API does not know.
+        for (name, id) in [
+            ("claude-code-fable-5", "claude-fable-5"),
+            ("claude-code/claude-code-opus-5", "claude-opus-5"),
+            ("claude-code-sonnet-5", "claude-sonnet-5"),
+            ("claude-opus-4-8", "claude-opus-4-8"),
+            ("claude-code-opus-4-7", "claude-opus-4-7"),
+            ("anthropic/claude-sonnet-4-6", "claude-sonnet-4-6"),
+            ("claude-haiku-4-5", "claude-haiku-4-5"),
+            // A model that is newer than this build.
+            ("anthropic/claude-opus-6", "claude-opus-6"),
+        ] {
+            let env = provider_env(&[("OCEAN_MODEL", name)]);
+            let config = ocean_providers::resolve_provider_config(&env).unwrap();
+            let model = model_from_provider_config(&config).unwrap();
+            assert_eq!(model.id, id, "{name}");
+            assert_eq!(model.provider, "anthropic");
+            assert_eq!(model.api, "anthropic-messages");
+            assert_eq!(model.context_window, config.selection.context_window);
+            assert_eq!(model.max_tokens, config.selection.max_output_tokens);
+        }
     }
 
     #[test]
@@ -13227,12 +13193,13 @@ done
             &ProviderId::OpenAiCompatible,
             "example-reasoner"
         ));
-        // DeepSeek wants the reasoning of earlier turns back.
-        for model in ["deepseek-flash", "deepseek-v4-pro"] {
-            assert!(!should_strip_assistant_thinking(
-                &ProviderId::DeepSeek,
-                model
-            ));
+        // These want the reasoning of earlier turns back.
+        for (provider, model) in [
+            (ProviderId::DeepSeek, "deepseek-flash"),
+            (ProviderId::DeepSeek, "deepseek-v4-pro"),
+            (ProviderId::MiniMax, "MiniMax-M4"),
+        ] {
+            assert!(!should_strip_assistant_thinking(&provider, model));
         }
 
         let mut messages = vec![Message::Assistant(AssistantMessage {
@@ -13261,11 +13228,10 @@ done
     }
 
     #[test]
-    fn history_shaping_preserves_thinking_only_for_exact_kimi_k3_route() {
-        assert!(!should_strip_assistant_thinking(
-            &ProviderId::Kimi,
-            "kimi-k3"
-        ));
+    fn history_shaping_preserves_thinking_only_for_the_kimi_k3_series() {
+        for model in ["kimi-k3", "kimi-k3.1-pro"] {
+            assert!(!should_strip_assistant_thinking(&ProviderId::Kimi, model));
+        }
         assert!(should_strip_assistant_thinking(
             &ProviderId::Kimi,
             "kimi-k2.6"

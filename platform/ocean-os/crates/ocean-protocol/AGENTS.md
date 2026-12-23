@@ -75,7 +75,21 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   `... malformed_args_fail_closed`, `... malformed_tool_arguments_fail_closed` and
   `cargo test -p ocean-runtime --test agent_loop_e2e arguments`.
 
-- `providers/native_cli.rs` implements Unix-only Grok Build, Cursor, and Antigravity headless delegation (`native-cli`). Authorization and absolute turn cwd must be supplied by Agent. Grok always launches with `--permission-mode bypassPermissions --sandbox enabled` (never `--always-approve`); `native_cli_sandbox()` reports that profile. Grok input uses a private temporary prompt file; Cursor input uses stdin. Cancellation/drop kills the owned process group; stderr/provider error bodies are not published. Native activity is observational, never Ocean tool-call content. Grok parsing is verified against a real `streaming-json` capture (grok 1.0.97: `text`/`thought`/`tool_call`/`tool_call_update`/`usage`/`end`/`error`; fixture `tests/fixtures/grok_streaming_json.jsonl`, live Ocean turns verified 2026-12-02). The prompt file must not end in `.json` (grok parses those as ACP blocks). Cursor fixtures are still built from its documented stream-json, and its stdin behavior hasn't been checked live because it isn't signed in; when its `result` summary differs from the streamed chunks, the summary becomes the final text. Native chat-ID resume is deferred in favor of Ocean history replay. Verify with `cargo test -p ocean-protocol native_cli`.
+- `providers/native_cli.rs` implements Unix-only Grok Build, Cursor, and Antigravity headless delegation (`native-cli`). Authorization and absolute turn cwd must be supplied by Agent. Grok always launches with `--permission-mode bypassPermissions --sandbox enabled` (never `--always-approve`); `native_cli_sandbox()` reports that profile. Grok input uses a private temporary prompt file; Cursor input uses stdin. Cancellation/drop kills the owned process group; stderr/provider error bodies are not published. Native activity is observational, never Ocean tool-call content. Grok parsing is verified against a real `streaming-json` capture (grok 1.0.97: `text`/`thought`/`tool_call`/`tool_call_update`/`usage`/`end`/`error`; fixture `tests/fixtures/grok_streaming_json.jsonl`, live Ocean turns verified 2026-12-02), and the user guides that Grok 1.0.116 and 2.0.21 write to `~/.grok/docs/user-guide/14-headless-mode.md` describe the same events. The prompt file must not end in `.json` (grok parses those as ACP blocks). Cursor's `stream-json` is read as the same guide of 2.0.21 documents it, which took over from the Cursor CLI: each message comes in chunks and then whole, so a text that repeats the chunks since the last whole message is skipped. Its stdin behavior hasn't been checked live because it isn't signed in; when its `result` summary has other words than the streamed text, the summary becomes the final text. Native chat-ID resume is deferred in favor of Ocean history replay. Verify with `cargo test -p ocean-protocol native_cli`.
+
+- A Grok turn passes the chosen level as `--effort` in xAI's words
+  (`grok_effort`), only for models whose levels Grok documents: the CLI refuses
+  a level that a model does not list. Its closing event counts as finished for
+  `end_turn` and as cut off for `max_tokens`. Any other reason fails the turn,
+  also one Ocean does not know, which is what Grok's guide asks of callers.
+- A native parser skips an event it does not know and logs its cleaned name once.
+  A run that prints something else than events, ends without a result, or exits
+  with an error Ocean cannot explain lists those names and what the CLI's
+  `--version` prints (`unexplained`): that is what a CLI newer than Ocean looks
+  like. Put a harmless new event on the known list of its parser.
+- A native CLI reports the usage of its whole run, many rounds at once, which
+  says nothing about how full the context is. The runtime and the agent read the
+  context from `AssistantMessage::context_tokens`, which is zero for such a turn.
 
 - Antigravity delegation uses only the unmodified `agy` executable, found on
   `PATH` or in `$HOME/.local/bin`. Credential stores, token-based Google requests,
@@ -88,8 +102,10 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   process up to five seconds to exit before process-group cleanup.
   Short standalone quota and sign-in notices yield `antigravity quota exhausted`
   (with `; resets in <interval>` when reported) and
-  `antigravity CLI is not signed in`. A failed exit before a result also yields
-  the sign-in error. The protocol fixture is derived from documented shapes.
+  `antigravity CLI is not signed in`. A failed result or exit yields the same two
+  errors when the CLI's reason (`error` in the result, or stderr) says so, and a
+  generic one otherwise. The reason itself is never shown. The protocol fixture
+  is derived from documented shapes.
 
 - `providers/native_prompt.rs` is the only prompt builder for Antigravity, Grok
   and Cursor: `build(provider, context)` returns the whole conversation as one JSON
@@ -120,14 +136,37 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
 - xAI Chat Completions streams function calls through the shared collector.
   It uses top-level `reasoning_effort` and `max_completion_tokens`. Verify
   with `cargo test --locked -p ocean-protocol --lib xai_`.
-- DeepSeek Chat Completions replay writes stored thinking of rows whose provider
-  is `deepseek` into `reasoning_content`, whatever their model, so a switch
-  between DeepSeek models does not rewrite the history. DeepSeek puts the
-  reasoning of all earlier turns into the context of a request with tools and
-  ignores it without tools (its thinking-mode guide). A row without stored
-  reasoning sends the field empty: DeepSeek answered 400 to a running turn in
-  which only some tool calls carried it. Reasoning from another provider is never
-  sent. With thinking off, no row carries the field.
+- `is_local_route` is the one test for a model on the operator's own machines:
+  Ollama, llama.cpp, a mesh peer, or an `openai-compatible` server on their own
+  network. It decides the first-token wait, the context probe, the reading of
+  printed tool calls and the runtime's calibrated trim. `ocean-providers` keeps
+  the same address rule for fallbacks, and `tests/local_route.rs` compares the
+  two. The machine-wide line below asks for loopback instead, because lock files
+  order only the processes of one host.
+- `apply_reasoning` in `providers/openai.rs` holds what each Chat Completions
+  backend takes for a thinking level, from that provider's own page. With Off, a
+  model that can stop thinking is told so and any other gets its lowest effort.
+  DeepSeek, GLM since 5.2 and Kimi K3 take `low`, `high` and `max`
+  (`three_step_effort`); xAI and MiniMax since M3.1 have their own lists. GLM
+  before 5.2 and MiniMax M3 have a switch and no effort, so another level sends
+  nothing. GPT-4 models, all that OpenAI has left on this route, refuse an
+  effort. Z.AI answers 200 to unknown fields, so a wrong shape shows no error
+  there. Verify with
+  `cargo test --locked -p ocean-protocol --lib every_offered_effort`: on every
+  provider, each level the picker offers must build a different request.
+- `prompt_cache_key` carries the Ocean session id to OpenAI, xAI and Kimi, and
+  `metadata.user_id` carries it to the Kimi Code plan. It routes the requests of
+  a chat to the server that holds its cached prompt. Other gateways may refuse
+  the field and do not get it.
+- DeepSeek, MiniMax and Kimi K3 want the reasoning of every earlier reply back
+  in `reasoning_content` (`takes_back_reasoning`). They put it into the context,
+  so leaving it out changes the prompt prefix at a new user message and loses
+  the prompt cache. A row counts when the same family wrote it, whatever the
+  model, so a switch between two DeepSeek models does not rewrite the history.
+  Reasoning from another provider is never sent.
+- A DeepSeek row without stored reasoning sends the field empty: DeepSeek answered
+  400 to a running turn in which only some tool calls carried it. With thinking
+  off, no row carries the field.
   Two requests in a row must share the same message prefix, also across a new
   user message, or the prompt cache is lost. The one exception is a switch
   between thinking on and off: it changes every assistant row, so the cache for
@@ -136,17 +175,31 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
 - GLM Chat Completions replay uses nonempty string content for text messages,
   omits private reasoning and visible assistant text alongside tool calls, and
   preserves image parts on vision routes. Add a user continuation if trimming
-  removed every user message.
+  removed every user message. Z.AI's
+  [thinking guide](https://docs.z.ai/guides/capabilities/thinking-mode) asks for
+  the reasoning back. That adds much input to a long chat, so compare finished
+  tasks, tokens and time with and without it before `takes_back_reasoning`
+  includes GLM.
 - Ollama and llama.cpp reuse OpenAI Chat Completions streaming and can send keyless requests. These routes never inherit the OpenAI API key.
 - Ollama reads MiMo V2 tool arguments only as `<parameter=...>` tags and drops
   the JSON form without an error, so `build_body` names the format in the system
   message for `ollama` and `mesh` models named `mimo-v2*` when tools are sent.
 - `mesh` routes (models on another machine's endpoint) are keyless the same way and hold a process-wide one-permit gate per `(base_url, model)` for the whole stream, so one daemon sends a peer model one request at a time; waiting honors turn cancellation. `local_context` probes mesh endpoints the Ollama way. Verify with `cargo test -p ocean-protocol --lib -- mesh keyless`.
 - `ollama`, `llama-cpp` and loopback `openai-compatible` routes also wait in one machine-wide first-come-first-served line per `(base_url, model)`: ticket and slot lock files in `OCEAN_LOCAL_GATE_DIR` (default `ocean-model-gate` under the temp dir), count from `OCEAN_LOCAL_PARALLEL` (default 1). `OCEAN_LOCAL_GATE_WAIT_SECS` bounds a wait: past it the turn errors with `LOCAL_UNAVAILABLE` (a cancelled wait stays `Cancelled`) so provider fallback to `OCEAN_LOCAL_FALLBACK` can act. A dead waiter's ticket is skipped, a gate-dir error shorter than 5s keeps the waiter in line, and Unix only. Cloud providers and mesh are not host-gated. Verify with `cargo test -p ocean-protocol --lib -- gate slot ticket waiting_turn` and `--test local_contention --test local_contention_processes`.
-- When neither Ollama endpoint reports a context for an Ollama or mesh route
-  (an MLX or vLLM server answers both with 404), `local_context` reads the
-  route's `{base_url}/models` entry for exactly the wire id through `listed_context`.
-  That is the URL discovery reads, whatever the base path.
+- An idle Ollama model is loaded before `backend_serving` reads its window:
+  Ollama picks the window only then, and the request that follows would wait for
+  the same load. Without it the first answer after a pause was fitted to the
+  16,384-token default. The load is Ollama's documented preload, an
+  `/api/generate` request that names only the model; it waits in the same line as
+  the requests to that server. A model in Ollama's cloud has nothing to load and
+  is served with its own whole window. Discovery and a route with a configured
+  window load nothing.
+- When neither Ollama endpoint reports a context for an Ollama, mesh or local
+  `openai-compatible` route (an MLX or vLLM server answers both with 404), or
+  a llama.cpp router has not loaded the model (`/props` is an error then),
+  `local_context` reads the route's `{base_url}/models` entry for exactly the
+  wire id through `listed_context`. That is the URL discovery reads, whatever
+  the base path.
   That is the same function, and so the same field order, that daemon
   discovery labels the route with: `context_window`, `context_length`,
   `max_model_len` (vLLM's longest served sequence), `num_ctx`. Without it such
@@ -161,7 +214,7 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   llama.cpp no-autoload request construction with daemon discovery.
   Direct JSON tests cover listing precedence, token bounds, llama.cpp settings,
   Ollama runner validation and context precedence, and model name normalization.
-  Requests are bounded, follow no redirects and never autoload a model.
+  Requests are bounded and follow no redirects.
   Ollama fixed context comes from `serving_context_length` or a valid
   `num_ctx` parameter bounded by the native limit. The served quantization
   helper prefers model metadata over details and strips the trailing `-MTP`
@@ -173,8 +226,8 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   signature on a preceding part attaches to the first unsigned call in that
   candidate; thought text decodes as Thinking rather than visible Text.
   Unsigned calls omit the field. Verify with `cargo test --locked -p ocean-protocol --lib providers::google::tests`.
-  Direct helper tests pin recursive schema projection and thinking-level mapping
-  for Gemini 2.5, 3, and `models/`-prefixed Gemini 4 IDs.
+- Gemini takes a `thinkingLevel` and refuses one that Google's thinking guide does
+  not list for the model. It cannot stop thinking, so Off sends the lowest level.
 - Gemini HTTP 429 responses with a structured daily quota violation (a
   `quotaId` that starts with `Generate` and contains `PerDay`) return the
   original provider error for pre-stream handling.
@@ -190,19 +243,30 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   explicit `stop` or legacy `function_call` finishes only. Missing/unknown
   reasons, length caps and content filtering are not promoted. The local
   `openai_tool_calls_stop.sse` fixture exercises this through the HTTP collector.
+- A finish reason that says the provider itself broke the reply off
+  (`broken_off`: `network_error`, `insufficient_system_resource`, `aborted`) is
+  `Error::StreamDropped`, so the round is repeated like after a lost connection.
+  A full context window (`model_context_window_exceeded`, at Z.AI and Anthropic)
+  is `StopReason::Length`. A Claude `refusal` ends the turn as an error event
+  with Anthropic's explanation and drops the partial reply, which Anthropic asks
+  callers not to keep.
 - OpenAI-compatible and Codex collectors share DSML salvage from
   `src/providers/openai.rs`. Recognize single and doubled Unicode/ASCII bar
   markers; preserve known-leaker gating, structured-call deduplication,
   surrounding prose, truncation recovery and string/JSON argument semantics.
   Empty or structurally broken blocks remain visible text, never tool calls.
+- A call that arrives without an id gets one from `new_tool_call_id`, whichever
+  collector read it. A result finds its call by id, so an id must be unique in
+  the whole conversation and not only in its reply.
 - `src/providers/text_tool_calls.rs` reads tool calls a local model wrote as
-  plain text (`<tool_call>`, `<function=NAME>`, `[TOOL_CALLS]`), only for
-  `ollama`, `llama-cpp` and `mesh`, only when tools were offered, the round
-  finished normally and there were no structured calls. A broken wrapper stays
-  text; broken arguments carry the invalid-arguments marker. Verify with
+  plain text (`<tool_call>`, `<function=NAME>`, `[TOOL_CALLS]`), only on local
+  routes, only when tools were offered, the round finished normally and there
+  were no structured calls. A broken wrapper stays text; broken arguments carry
+  the invalid-arguments marker. Verify with
   `cargo test --locked -p ocean-protocol --lib text_tool_calls`.
-- Direct OpenAI API-key GPT-6/5.6 uses `openai-responses` with the shared
-  Responses request/stream collector. Bearer API-key requests omit Codex
+- GPT-5 and later models with an OpenAI API key use `openai-responses` with the
+  shared Responses request/stream collector. Chat Completions refuses them tools
+  while they reason. Bearer API-key requests omit Codex
   originator, beta, version, session and account headers. The API-key route
   replays encrypted reasoning only from its recorded API/provider; foreign thinking
   remains absent. Local HTTP/SSE fixtures verify endpoint, tools and completion.
@@ -215,48 +279,45 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
 - Codex OAuth requests using the `codex_cli_rs` originator must carry a current
   `version` header. GPT-6.3 Astra requires 0.177.3; it is absent from the
   0.169.0 catalog. Keep this aligned with the current open-source Codex CLI.
-- Current Fable/Opus/Sonnet adaptive models use `thinking.type=adaptive` and
-  `output_config.effort`, never `budget_tokens`; legacy Off/Minimal requests
-  normalize to low only on always-thinking models. Sonnet 5 and Opus 4.8/4.7
-  send Off as disabled thinking. Opus 5 accepts `disabled` but then writes
+- A Responses request sends the system prompt as its first `input` item, a
+  developer message, as the Codex CLI does. Since GPT-6.2 top-level
+  `instructions` are placed after the conversation and billed uncached every
+  round. The text of an earlier reply carries a `phase`: `final_answer` where it
+  ended a turn, else `commentary`.
+- An encoder that has to tell models apart lists the older ones and treats an id
+  it does not know as a newer model of its family. A catalog entry for a new
+  model then needs no change here, unless the model takes something new. Gemini
+  is the exception: Google refuses an unlisted level, so an id that is not known
+  to take `minimal` or `xhigh` gets `low` to `high`.
+- Haiku 4.5 and Sonnet 4.6 take a thinking budget and a temperature. Every other
+  Claude model is adaptive: `thinking.type=adaptive` with `output_config.effort`,
+  and a 400 for `budget_tokens` or a sampling parameter. Off and Minimal
+  normalize to low on models that always think. Haiku 5.5, Sonnet 5 and Opus
+  4.8/4.7 send Off as disabled thinking. Opus 5 accepts `disabled` but then writes
   tool calls into visible text, so Off is low effort there. Sonnet 5.5 Off uses
-  `between_tools` at low effort; other settings use adaptive thinking. Opus
-  4.8/4.7 belong to the adaptive family (`budget_tokens` is a 400 there) but do
-  not think unless asked: with no level chosen they get no `thinking` field.
-  No adaptive-family request carries a sampling parameter, with thinking on or
-  off. Extended-only models retain their bounded token budgets.
+  `between_tools` at low effort. Opus 4.8/4.7 do not think unless asked: with no
+  level chosen they get no `thinking` field.
 - Adaptive requests send `display: "summarized"`. These models stream empty
   thinking text otherwise, so no client could render reasoning. `between_tools`
   takes no other field, so it never carries `display`.
-- An explicit `ThinkingLevel::Off` reaches every encoder (the runtime no longer
-  drops it), so each encoder's off shape is live: Anthropic `disabled` or
-  `between_tools`, modern Codex `none` or `low` depending on model, DeepSeek
-  `disabled`, GLM `disabled`. `None`
-  means the caller made no choice and sends the provider default.
-- Z.AI GLM takes a top-level `reasoning_effort` (Minimal/Low → `low`, Medium →
-  `medium`, High/Xhigh/Max → `high`) and `thinking: {"type": "disabled"}` for
-  Off. Z.AI answers 200 to unknown fields, so only shapes measured to change
-  reasoning tokens count: the DeepSeek-style nested effort did not. Low
-  measured the same as Off and nothing exceeded High (2026-10-20, glm-5.3
-  and five siblings), so the picker offers off/medium/high.
-- On OpenAI Chat Completions only reasoning families (the o-series, GPT-5 and
-  later) receive `reasoning_effort`. Every other id rejects it with a 400, so
-  an unrecognized id gets nothing. A Gemini model whose descriptor says it
-  does not reason never receives `thinkingConfig`.
-- Fable 5.1, Opus 5.5 and Sonnet 5.5 bind each thinking block to the
-  conversation that produced it (system prompt, tool set, earlier messages)
-  and, on Anthropic accounts created on or after 2026-08-31, reject a request
-  that replays a block whose prefix changed. Ocean changes that prefix often:
+- An explicit `ThinkingLevel::Off` reaches every encoder. `None` means the caller
+  made no choice and sends the provider default.
+- Claude models since Fable 5.1 bind each thinking block to the conversation that
+  produced it (system prompt, tool set, earlier messages). When a request
+  replays a block whose prefix changed, Fable 5.2, Opus 5.6 and Sonnet 5.6 reject
+  it; Fable 5.1, Opus 5.5, Sonnet 5.5 and Haiku 5.5 either do or let the block
+  through ([prefix checks](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks)).
+  Ocean changes that prefix often:
   the system prompt carries the git branch and commit and is rebuilt every
   turn, so every commit the agent makes invalidates every earlier block; the
   final round of a turn appends a budget notice and withdraws the tools;
   `trim_to_context_window` drops the oldest messages; memories, re-read
   project instructions, the client profile and room context move it too.
-  Nothing is sent for this until the account rejects a replay: on an account
-  the check is not enforced on, the block is let through and the model keeps
-  the reasoning, and the binding beta alone already makes the subscription
-  route drop such blocks (observed live, 2026-10-06), so neither it nor the
-  control is a free observer. On the specific 400 (`names_binding_mismatch`:
+  Nothing is sent for this until a replay is rejected: where the block is let
+  through, the model keeps the reasoning, and the binding beta alone already
+  makes the subscription route drop such blocks (observed live, 2026-10-06), so
+  neither it nor the control is a free observer. On the specific 400
+  (`names_binding_mismatch`:
   "bound to a different conversation" or the control's name) the adapter
   retries that one request once, side-effect free since the rejection comes
   before any output: an adaptive body gains
@@ -269,13 +330,11 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   `message_start.input_transformations` is logged at warn with path and
   reason. The lasting fix is an append-only harness (freeze the system prompt
   and tools, replay nothing after a compaction), which is runtime work.
-- Shared `ThinkingLevel::Max` serializes as max. Current adaptive Claude and
-  Codex GPT-6/5.6 encode max directly; older provider vocabularies retain their
-  existing bounded highest-effort fallback.
-- Codex GPT-6/5.6, GPT-Reserve and Codex Auto Review preserve xhigh and max.
-  GPT-6.3 Astra, GPT-6.2 Sol/Astra, GPT-6.1 Sol, GPT-6 Astra, GPT-Reserve and
-  Codex Auto Review normalize Off/Minimal to low. Other GPT-6/5.6 models encode
-  Off as none.
+- Shared `ThinkingLevel::Max` serializes as max. A model whose scale ends earlier
+  gets its highest effort instead.
+- On the Responses API every model takes `low` to `xhigh`, and those since GPT-5.6
+  also `max`. The GPT-5 models except GPT-5.3-Codex, GPT-6.1 Terra, GPT-6 Sol and
+  GPT-6 Luna encode Off as none, and the rest as low.
 - Usage is what the provider reported, mapped onto one shape. Anthropic
   `message_delta` usage is cumulative for the message: replace the running
   counts, never add, and never let a report that omits the input side erase
@@ -290,7 +349,8 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   are included in its total. Gemini's effective `promptTokenCount` and
   `totalTokenCount` already include cached content; `cachedContentTokenCount`
   is a subset, not an additional count. OpenAI/Codex cached input details are
-  likewise breakdowns of provider input/total.
+  likewise breakdowns of provider input/total. Chat Completions and Responses
+  report tokens written to the cache as `cache_write_tokens` beside them.
 - Anthropic extended-thinking requests must keep `budget_tokens` at least 1024
   and strictly below `max_tokens`; preserve explicit output caps by clamping the
   thinking budget rather than raising the cap.
@@ -309,17 +369,15 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   400s otherwise), and other providers must never forward marker-signed
   thinking. Dropping these items is the documented trigger for gpt-5.x
   degeneration into malformed tool calls (harmony `to=functions.*` leakage,
-  token salad in argument strings). Malformed tool-call argument JSON still
-  fails open to `{}` but must WARN with the raw payload.
-- Dynamic tool declarations are ordered request-only Kimi K3 epochs. Only the
-  exact `openai-completions`/`kimi`/`kimi-k3` route on Moonshot's official endpoint
-  may encode nonempty groups, as content-less `role: system` messages at validated
-  transcript indices; unsupported routes, duplicate tools, unsorted groups, and
-  the 16-tool/512-KiB overflow fail closed. Historical epochs remain separate.
-  Final synthesis retains them for history validity while emitting
-  `tool_choice: "none"`. K3 omits fixed temperature, uses
-  `max_completion_tokens`, maps enabled reasoning to `max`, and replays
-  `reasoning_content` only from same-provider `kimi-k3` assistant history.
+  token salad in argument strings).
+- Dynamic tool declarations are ordered request-only Kimi K3 epochs. Only a model
+  of the K3 series (`is_kimi_k3`) on `openai-completions`/`kimi` at Moonshot's
+  official endpoint may encode nonempty groups, as content-less `role: system`
+  messages at validated transcript indices; unsupported routes, duplicate tools,
+  unsorted groups, and the 16-tool/512-KiB overflow fail closed. Historical epochs
+  remain separate. Final synthesis retains them for history validity while
+  emitting `tool_choice: "none"`. The K3 series omits the fixed temperature and
+  uses `max_completion_tokens`.
 - Retries are operator-visible, not log-only. `with_retry_observed` notifies an
   optional `StreamOptions::retry_observer` before each backoff sleep; providers
   must pass `options.retry_observer` through so a reconnect can reach a surface
@@ -343,7 +401,10 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   Providers use `StreamOptions::retry_config` when supplied and otherwise retain
   the process-wide `OCEAN_RETRY_*` policy.
 - Every SSE collector reads an error sent inside an HTTP-200 stream with
-  `failure::in_stream_error`. A numeric code from 400 to 599, a code in the
+  `failure::in_stream_error`. In Chat Completions it can sit on the chunk or on
+  its choice (`choices[].error`, OpenRouter). MiniMax states a failure in
+  `base_resp` instead, which `in_stream_base_resp` turns into the refusal its
+  documented code stands for. A numeric code from 400 to 599, a code in the
   failure table, or `server_error`, `api_error` or `timeout_error` becomes a
   typed `Error::ProviderError` with the status of the same refusal before the
   stream and the body `{"error": ...}`, so the table reads both alike. Without a
@@ -379,7 +440,7 @@ This crate owns the multi-provider LLM wire protocol layer for Anthropic, OpenAI
   process-environment overrides, default fallback, and whitespace trimming for
   `StreamingTimeouts::from_env` in an isolated test binary.
 
-- `cargo test -p ocean-protocol types::` covers retry configuration fallback and the exact Kimi K3 hub route.
+- `cargo test -p ocean-protocol types::` covers retry configuration fallback, the Kimi K3 hub routes and the context reading of native CLI turns.
 
 - `cargo test -p ocean-protocol error::` covers HTTP status lookup through nested retry errors and failures without a status.
 

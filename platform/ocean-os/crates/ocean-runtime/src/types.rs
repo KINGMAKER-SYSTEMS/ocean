@@ -686,6 +686,8 @@ impl RetryScope {
 /// What a local-route turn is waiting on, for [`AgentEvent::ProviderWaiting`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitPhase {
+    /// Loading an idle model, before the request can be fitted to its window.
+    Load,
     /// Queued at the local model gate for a free slot.
     Gate,
     /// Admitted and sent, waiting for the model's first token.
@@ -695,6 +697,7 @@ pub enum WaitPhase {
 impl WaitPhase {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Load => "load",
             Self::Gate => "gate",
             Self::FirstToken => "first_token",
         }

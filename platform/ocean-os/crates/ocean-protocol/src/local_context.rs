@@ -1,6 +1,7 @@
-//! Read the serving context for a native local route without starting a model.
+//! Read what a local server serves: the context of the model and whether it
+//! takes images.
 
-use crate::Model;
+use crate::{providers::openai, Model};
 use reqwest::{Client, RequestBuilder, Url};
 use serde_json::Value;
 use std::{sync::OnceLock, time::Duration};
@@ -20,7 +21,7 @@ pub struct BackendServing {
 
 /// Ask the selected route's backend what it serves. With `window_known` the
 /// context is already configured, so only the request that also answers for
-/// images is sent.
+/// images is sent. Otherwise this can wait while Ollama loads the model.
 pub async fn backend_serving(model: &Model, window_known: bool) -> BackendServing {
     let mut vision = None;
     let context_window = probe(model, window_known, &mut vision).await;
@@ -31,10 +32,7 @@ pub async fn backend_serving(model: &Model, window_known: bool) -> BackendServin
 }
 
 async fn probe(model: &Model, window_known: bool, vision: &mut Option<bool>) -> Option<u32> {
-    // A mesh peer is read like Ollama first, the server most peers run; a
-    // server without Ollama's endpoints answers them with an error and is read
-    // from its `/v1/models` listing instead.
-    if !matches!(model.provider.as_str(), "ollama" | "llama-cpp" | "mesh") {
+    if !openai::is_local_route(&model.provider, &model.base_url) {
         return None;
     }
     let mut root = Url::parse(&model.base_url).ok()?;
@@ -64,43 +62,59 @@ async fn probe(model: &Model, window_known: bool, vision: &mut Option<bool>) -> 
                 .ok()
         })
         .as_ref()?;
+    // A server that does not answer at all (an offline peer) is not asked for
+    // its listing, which would cost every turn another timeout.
     if model.provider == "llama-cpp" {
-        let props = metadata(llama_cpp_props(client, root.join("props").ok()?, &model.id)).await?;
-        *vision = Some(llama_cpp_vision(&props));
-        return llama_cpp_context(&props);
-    }
-
-    if let Some(info) = metadata(
-        client
-            .post(root.join("api/show").ok()?)
-            .json(&serde_json::json!({ "model": model.id })),
-    )
-    .await
-    {
-        *vision = ollama_vision(&info);
-        if let Some(window) = configured_ollama_context(&info) {
-            return Some(window);
+        let props = llama_cpp_props(client, root.join("props").ok()?, &model.id);
+        if let Some(props) = json_body(props.send().await.ok()?).await {
+            *vision = Some(llama_cpp_vision(&props));
+            return llama_cpp_context(&props);
+        }
+    } else {
+        // A mesh peer or an OpenAI-compatible server is read like Ollama, the
+        // server most of them run.
+        let request = serde_json::json!({ "model": model.id });
+        let info = metadata(client.post(root.join("api/show").ok()?).json(&request)).await;
+        if let Some(info) = &info {
+            *vision = ollama_vision(info);
+            if let Some(window) = configured_ollama_context(info) {
+                return Some(window);
+            }
+        }
+        if window_known {
+            return None;
+        }
+        let running = root.join("api/ps").ok()?;
+        let answer = client.get(running.clone()).send().await.ok()?;
+        if let Some(ps) = json_body(answer).await {
+            if let Some(window) = loaded_ollama_context(&ps, &model.id) {
+                return Some(window);
+            }
+            let here = info.is_some_and(|info| !runs_in_ollamas_cloud(&info));
+            if here && is_idle_in_ollama(&ps, &model.id) {
+                // Ollama picks the context while it loads the model, by the
+                // memory it finds. The request that follows would wait for the
+                // same load. It names no `keep_alive`, which would stay in
+                // force for the requests after it.
+                let _turn = openai::take_turn(&model.provider, &model.base_url, &model.id, None)
+                    .await
+                    .ok()?;
+                let load = client.post(root.join("api/generate").ok()?).json(&request);
+                metadata(load.timeout(openai::local_first_token_window())).await?;
+                return loaded_ollama_context(&metadata(client.get(running)).await?, &model.id);
+            }
         }
     }
-    if window_known {
-        return None;
-    }
-    // A server that does not answer at all (an offline peer) is asked nothing
-    // more, so the probe costs such a route no more time than before.
-    let ps = client.get(root.join("api/ps").ok()?).send().await.ok()?;
-    if let Some(ps) = json_body(ps).await {
-        if let Some(window) = loaded_ollama_context(&ps, &model.id) {
-            return Some(window);
-        }
-    }
-    // A server that answered without an Ollama endpoint (vLLM, or an MLX server
-    // that follows it) still lists the context it serves.
+    // A server without these endpoints (vLLM, or an MLX server that follows it)
+    // still lists the context it serves, and a llama.cpp router the one that it
+    // will load an idle model with.
     let listing = metadata(client.get(listing_url)).await?;
-    listing["data"]
+    let entry = listing["data"]
         .as_array()?
         .iter()
-        .find(|entry| entry["id"].as_str() == Some(model.id.as_str()))
-        .and_then(listed_context)
+        .find(|entry| entry["id"].as_str() == Some(model.id.as_str()))?;
+    *vision = vision.or_else(|| listed_vision(entry));
+    listed_context(entry)
 }
 
 /// The serving context one entry of an OpenAI-style `/v1/models` listing
@@ -112,6 +126,12 @@ pub fn listed_context(entry: &Value) -> Option<u32> {
         .or_else(|| token_count(&entry["context_length"]))
         .or_else(|| token_count(&entry["max_model_len"]))
         .or_else(|| token_count(&entry["num_ctx"]))
+}
+
+/// Whether a listing entry says that the model takes images, as llama.cpp's do.
+fn listed_vision(entry: &Value) -> Option<bool> {
+    let inputs = entry["architecture"]["input_modalities"].as_array()?;
+    Some(inputs.iter().any(|input| input == "image"))
 }
 
 pub fn llama_cpp_props(client: &Client, url: Url, model: &str) -> RequestBuilder {
@@ -154,9 +174,25 @@ pub fn served_ollama_quantization(info: &Value) -> Option<String> {
     )
 }
 
+/// Whether `/api/show` describes a model that Ollama runs in its cloud: the
+/// weights are not here, so it names no format for them.
+fn runs_in_ollamas_cloud(info: &Value) -> bool {
+    info["details"]["format"] == ""
+}
+
+/// The context an Ollama model has whether or not it is loaded: the one that
+/// the server or the model's settings fix, or in Ollama's cloud the model's own.
 pub fn configured_ollama_context(info: &Value) -> Option<u32> {
     if let Some(window) = token_count(&info["serving_context_length"]) {
         return Some(window);
+    }
+    let model_info = &info["model_info"];
+    let native_limit = model_info["general.architecture"]
+        .as_str()
+        .and_then(|architecture| model_info.get(format!("{architecture}.context_length")))
+        .and_then(token_count);
+    if runs_in_ollamas_cloud(info) {
+        return native_limit;
     }
 
     let value = info["parameters"].as_str()?.lines().find_map(|line| {
@@ -168,11 +204,6 @@ pub fn configured_ollama_context(info: &Value) -> Option<u32> {
     let number = value.trim().parse::<f64>().ok()?;
     let window = (number >= 1.0 && number <= f64::from(u32::MAX) && number.fract() == 0.0)
         .then_some(number as u32)?;
-    let model_info = &info["model_info"];
-    let native_limit = model_info["general.architecture"]
-        .as_str()
-        .and_then(|architecture| model_info.get(format!("{architecture}.context_length")))
-        .and_then(token_count);
     // Older Ollama versions expose the raw model parameter without clamping.
     Some(native_limit.map_or(window, |limit| limit.min(window)))
 }
@@ -204,6 +235,14 @@ fn loaded_ollama_context(ps: &Value, wire_id: &str) -> Option<u32> {
         .iter()
         .filter(|entry| ollama_runner_matches(entry, wire_id))
         .find_map(ollama_runner_context)
+}
+
+fn is_idle_in_ollama(ps: &Value, wire_id: &str) -> bool {
+    ollama_running_models(ps).is_some_and(|running| {
+        !running
+            .iter()
+            .any(|entry| ollama_runner_matches(entry, wire_id))
+    })
 }
 
 pub fn ollama_running_models(ps: &Value) -> Option<&[Value]> {
@@ -372,7 +411,8 @@ mod tests {
     const HANG_UP: &str = "hang up";
 
     /// A local HTTP server that answers each connection's one request from a
-    /// fixed table (anything else is a JSON 404) and records the requests.
+    /// table (anything else is a JSON 404) and records the requests. A route
+    /// that the table holds twice gives its answers in turn.
     struct Fixture {
         address: std::net::SocketAddr,
         requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
@@ -380,7 +420,7 @@ mod tests {
     }
 
     impl Fixture {
-        async fn serve(routes: Vec<(&'static str, String)>) -> Self {
+        async fn serve(mut routes: Vec<(&'static str, String)>) -> Self {
             use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
@@ -406,10 +446,12 @@ mod tests {
                         }
                     }
                     socket.read_exact(&mut vec![0; length]).await.unwrap();
-                    let (status, body) = routes.iter().find(|(route, _)| *route == request).map_or(
-                        ("404 Not Found", r#"{"detail":"Not Found"}"#),
-                        |(_, body)| ("200 OK", body.as_str()),
-                    );
+                    let mut answers = (0..routes.len()).filter(|&index| routes[index].0 == request);
+                    let (status, body) = match (answers.next(), answers.next()) {
+                        (Some(index), Some(_)) => ("200 OK", routes.remove(index).1),
+                        (Some(index), None) => ("200 OK", routes[index].1.clone()),
+                        (None, _) => ("404 Not Found", r#"{"detail":"Not Found"}"#.into()),
+                    };
                     log.lock().unwrap().push(request);
                     if body == HANG_UP {
                         continue;
@@ -479,6 +521,7 @@ mod tests {
         for (provider, id, expected) in [
             ("mesh", "qwen:35b", Some(1_048_576)),
             ("ollama", "qwen:35b", Some(1_048_576)),
+            ("openai-compatible", "qwen:35b", Some(1_048_576)),
             ("mesh", "lm", Some(131_072)),
             ("mesh", "both", Some(65_536)),
             ("mesh", "ctx", Some(8_192)),
@@ -501,10 +544,7 @@ mod tests {
             );
         }
         // Not the probe's own business: hosted routes and a broken listing.
-        assert_eq!(
-            server.context_window("openai-compatible", "qwen:35b").await,
-            None
-        );
+        assert_eq!(server.context_window("openai", "qwen:35b").await, None);
         assert!(server.take_requests().is_empty());
         let broken = Fixture::serve(vec![("GET /v1/models", "{\"data\":".into())]).await;
         assert_eq!(broken.context_window("mesh", "qwen:35b").await, None);
@@ -609,6 +649,135 @@ mod tests {
             Some(65_536)
         );
         assert_eq!(configured.take_requests(), ["POST /api/show"]);
+    }
+
+    #[tokio::test]
+    async fn an_idle_ollama_model_is_loaded_to_learn_its_window() {
+        const COLD: [&str; 4] = [
+            "POST /api/show",
+            "GET /api/ps",
+            "POST /api/generate",
+            "GET /api/ps",
+        ];
+        const NOT_LOADED: [&str; 3] = ["POST /api/show", "GET /api/ps", "GET /v1/models"];
+        let show = || {
+            let body = r#"{"details":{"format":"gguf"}}"#;
+            ("POST /api/show", body.to_owned())
+        };
+        let cloud = |info: Value| {
+            let body = json!({"details": {"format": ""}, "model_info": info});
+            ("POST /api/show", body.to_string())
+        };
+        let running = |models: Value| ("GET /api/ps", json!({ "models": models }).to_string());
+        let load = || {
+            let body = r#"{"done":true,"done_reason":"load"}"#;
+            ("POST /api/generate", body.to_owned())
+        };
+        let ready = || running(json!([{"name": "m:latest", "context_length": 4_096}]));
+        let other = json!([{"name": "other", "context_length": 32_768}]);
+        for (routes, window, requests) in [
+            (
+                vec![show(), running(json!([])), load(), ready()],
+                Some(4_096),
+                &COLD[..],
+            ),
+            (
+                vec![show(), running(other), load(), ready()],
+                Some(4_096),
+                &COLD[..],
+            ),
+            // The turn's own request will say why the model does not load.
+            (vec![show(), running(json!([]))], None, &COLD[..3]),
+            // Loaded, by a server that does not say with which window.
+            (
+                vec![show(), running(json!([{"name": "m"}])), load()],
+                None,
+                &NOT_LOADED[..],
+            ),
+            // The server does not have the model.
+            (vec![running(json!([])), load()], None, &NOT_LOADED[..]),
+            // Ollama's cloud has nothing to load, and serves the whole window.
+            (
+                vec![
+                    cloud(
+                        json!({"general.architecture": "gptoss", "gptoss.context_length": 131_072}),
+                    ),
+                    running(json!([])),
+                    load(),
+                ],
+                Some(131_072),
+                &COLD[..1],
+            ),
+            (
+                vec![cloud(json!({})), running(json!([])), load()],
+                None,
+                &NOT_LOADED[..],
+            ),
+        ] {
+            let case = format!("{routes:?}");
+            let server = Fixture::serve(routes).await;
+            assert_eq!(server.context_window("ollama", "m").await, window, "{case}");
+            assert_eq!(server.take_requests(), requests, "{case}");
+        }
+
+        let configured = Fixture::serve(vec![show(), running(json!([])), load()]).await;
+        configured.serving("/v1", "ollama", "m", true).await;
+        assert_eq!(configured.take_requests(), COLD[..1]);
+    }
+
+    /// Loading a model can push another one out of memory, so it waits in the
+    /// same line as the requests to that server.
+    #[tokio::test]
+    async fn a_load_waits_its_turn() {
+        let server = Fixture::serve(vec![
+            ("POST /api/show", r#"{"details":{"format":"gguf"}}"#.into()),
+            ("GET /api/ps", r#"{"models":[]}"#.into()),
+            ("POST /api/generate", r#"{"done":true}"#.into()),
+        ])
+        .await;
+        let base = format!("http://{}/v1", server.address);
+        let turn = openai::take_turn("ollama", &base, "m", None).await;
+        let mut probe = std::pin::pin!(server.context_window("ollama", "m"));
+        let in_line = async {
+            while server.requests.lock().unwrap().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        tokio::select! {
+            _ = &mut probe => panic!("the load did not wait"),
+            () = in_line => {}
+        }
+        assert_eq!(server.take_requests(), ["POST /api/show", "GET /api/ps"]);
+        drop(turn.unwrap());
+        probe.await;
+        assert_eq!(server.take_requests()[0], "POST /api/generate");
+    }
+
+    #[tokio::test]
+    async fn a_llama_cpp_router_lists_the_window_of_an_idle_model() {
+        const PROPS: &str = "GET /props?model=m&autoload=false";
+        let listing = json!({"data": [{
+            "id": "m",
+            "status": {"value": "unloaded"},
+            "context_length": 131_072,
+            "architecture": {"input_modalities": ["text", "image"]}
+        }]})
+        .to_string();
+        let router = Fixture::serve(vec![("GET /v1/models", listing.clone())]).await;
+        assert_eq!(
+            router.serving("/v1", "llama-cpp", "m", false).await,
+            BackendServing {
+                context_window: Some(131_072),
+                vision: Some(true),
+            }
+        );
+        assert_eq!(router.take_requests(), [PROPS, "GET /v1/models"]);
+
+        let offline = Fixture::serve(vec![(PROPS, HANG_UP.into()), ("GET /v1/models", listing)]);
+        let offline = offline.await;
+        assert_eq!(offline.context_window("llama-cpp", "m").await, None);
+        assert_eq!(offline.take_requests(), [PROPS]);
     }
 
     #[tokio::test]

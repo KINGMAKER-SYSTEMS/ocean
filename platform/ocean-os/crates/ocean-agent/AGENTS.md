@@ -230,10 +230,10 @@ transcripts by session id.
   advisory backend metadata.
 - Preserve session compatibility unless a migration is documented.
 - Every advertised catalog model must construct a runtime wire model with the
-  same id and limits. Current Opus/Sonnet 5.5 constructors use 1M/128K;
-  both Claude Code OAuth and explicit Anthropic routes share those constructors.
-  Direct OpenAI API-key GPT-6/5.6 routes construct `openai-responses` models;
-  same-route encrypted reasoning survives history shaping. Older OpenAI and
+  same id and limits. `model_from_selection` holds no limits of its own: it
+  takes them from the selection, for every Claude login alike.
+  GPT-5 and later with an OpenAI API key construct `openai-responses` models;
+  same-route encrypted reasoning survives history shaping. GPT-4 models and
   compatibility routes retain Chat Completions and the existing thinking strip.
   Authored agent model validation checks production routing, not picker
   membership, so older pinned ids remain valid and keyless test routes fail.
@@ -499,12 +499,11 @@ transcripts by session id.
 - These library interfaces do not activate daemon routes or complete the
   production Rooms migration; dependent admission/client parity remains held.
 - `PromptControl` carries the daemon's effective harness-profile booleans into `SessionContext`: `hashline_edits`, `artifact_spill`, `code_intelligence`, and `command_output_minimization` (M2c). Direct/legacy callers default `hashline_edits`, `artifact_spill`, and `command_output_minimization` off (and `code_intelligence` on); do not add declarative profile fields here until production runtime composition actually consumes them.
-- History shaping preserves stored thinking only when the selected route is exact
-  `kimi`/`kimi-k3` (Moonshot requires same-model `reasoning_content` replay),
-  `deepseek` (any model; it wants the reasoning of all earlier turns back when a
-  request has tools, and loses the prompt cache without it) or
-  `openai-codex` or current OpenAI GPT-6/5.6 Responses routes (the shared
-  Responses encoder replays its own marker-signed encrypted
+- History shaping must preserve stored thinking when the selected route is
+  `deepseek`, `minimax` or the `kimi` K3 series (they want the reasoning of all
+  earlier turns back, and lose the prompt cache without it) or uses the
+  Responses API (`openai-codex`, `openai-chatgpt`, and `openai` from GPT-5 on:
+  the shared encoder replays its own marker-signed encrypted
   reasoning items and MUST receive them back — stripping them degenerates
   gpt-5.x into malformed tool calls across tool rounds). Kimi K2.x and other
   OpenAI-compatible routes retain the existing thinking-strip boundary;

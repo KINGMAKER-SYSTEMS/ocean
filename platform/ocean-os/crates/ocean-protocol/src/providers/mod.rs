@@ -11,7 +11,7 @@ use async_trait::async_trait;
 
 use crate::error::{Error, Result};
 use crate::stream::AssistantMessageEventStream;
-use crate::types::{Context, Model, StreamOptions};
+use crate::types::{Context, Model, StreamOptions, ThinkingLevel};
 
 /// A provider SSE stream that reached a clean EOF without ever delivering its
 /// terminal frame (Anthropic `message_stop`, a Chat Completions `finish_reason`
@@ -30,6 +30,40 @@ pub(crate) fn unterminated_stream_error(provider: &str, terminal: &str) -> Error
     ))
 }
 
+/// An id for a tool call that arrived without one. Providers pair each result
+/// in the history with its call by id, so it must not repeat in a later round.
+pub(crate) fn new_tool_call_id() -> String {
+    format!("call_{}", uuid::Uuid::new_v4().simple())
+}
+
+/// The chat this request belongs to, for prompt-cache routing. `None` for a
+/// request that nothing follows.
+pub(crate) fn stable_session_id(options: &StreamOptions) -> Option<&str> {
+    options.session_id.as_deref().filter(|id| !id.is_empty())
+}
+
+/// The effort for a model that takes only `low`, `high` and `max`. `Off` is
+/// for one that cannot stop thinking.
+pub(crate) fn three_step_effort(level: ThinkingLevel) -> &'static str {
+    match level {
+        ThinkingLevel::Off | ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
+        ThinkingLevel::Medium | ThinkingLevel::High => "high",
+        ThinkingLevel::Xhigh | ThinkingLevel::Max => "max",
+    }
+}
+
+/// The effort for a model that takes every step from `low` to `max`. `Off` is
+/// for one that cannot stop thinking.
+pub(crate) fn five_step_effort(level: ThinkingLevel) -> &'static str {
+    match level {
+        ThinkingLevel::Off | ThinkingLevel::Minimal | ThinkingLevel::Low => "low",
+        ThinkingLevel::Medium => "medium",
+        ThinkingLevel::High => "high",
+        ThinkingLevel::Xhigh => "xhigh",
+        ThinkingLevel::Max => "max",
+    }
+}
+
 /// Generic provider interface — invoked by `stream_simple` based on `model.api`.
 #[async_trait]
 pub trait Provider: Send + Sync {
@@ -46,6 +80,36 @@ pub trait Provider: Send + Sync {
     /// exactly like the unwrapped route.
     fn uses_http_transport(&self) -> bool {
         false
+    }
+}
+
+/// Clients offer the levels that `ocean-providers` lists for a route. Each must
+/// change the request: one that says nothing, or means another one, misleads.
+#[cfg(test)]
+pub(crate) fn assert_offered_efforts_differ(
+    providers: &[&str],
+    body: impl Fn(&Model, &Context, &StreamOptions) -> serde_json::Value,
+) {
+    let routes: Vec<_> = ocean_providers::model_routes()
+        .into_iter()
+        .filter(|route| providers.contains(&route.provider.as_str()))
+        .collect();
+    assert!(!routes.is_empty());
+    for route in routes {
+        let model = Model::openai_compat(route.provider, route.model_id, "", 1_000_000, 64_000);
+        let sent = |reasoning| {
+            let options = StreamOptions {
+                reasoning,
+                ..Default::default()
+            };
+            body(&model, &Context::default(), &options)
+        };
+        let mut seen = vec![sent(None)];
+        for level in route.effort_levels {
+            let request = sent(Some(serde_json::from_value(level.clone().into()).unwrap()));
+            assert!(!seen.contains(&request), "{} at {level}", route.id);
+            seen.push(request);
+        }
     }
 }
 

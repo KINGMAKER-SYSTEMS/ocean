@@ -709,10 +709,11 @@ pub enum AgentTurnEvent {
         /// mid-stream drop is being replayed).
         scope: String,
     },
-    /// A local-route turn is waiting at the model gate (`phase: "gate"`) or
-    /// for its first token (`"first_token"`). Sent when the wait starts and
-    /// again on an interval. Transient status, never persisted; clear it on
-    /// the next delta or `TurnFinished`.
+    /// A local-route turn is waiting while its idle model is loaded (`phase:
+    /// "load"`), at the model gate (`"gate"`) or for its first token
+    /// (`"first_token"`). Sent when the wait starts and again on an interval.
+    /// Transient status, never persisted; clear it on the next delta or
+    /// `TurnFinished`.
     ProviderWaiting {
         session_id: AgentSessionId,
         turn_id: AgentTurnId,
