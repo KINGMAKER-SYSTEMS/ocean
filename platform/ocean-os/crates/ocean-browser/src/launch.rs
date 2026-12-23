@@ -145,6 +145,22 @@ pub async fn attach_running(cfg: &LaunchConfig) -> Option<Browser> {
     }
 }
 
+/// Attach to the Chrome already running on `profile_dir`. Same as
+/// [`attach_running`]: a second CDP client, no launch, and dropping the
+/// browser does not kill that Chrome. `None` when that profile has no live
+/// DevTools endpoint.
+pub async fn attach_running_dir(profile_dir: &std::path::Path) -> Option<Browser> {
+    attach_running(&LaunchConfig {
+        profile_dir: profile_dir.to_path_buf(),
+        profile_directory: None,
+        extension_dir: None,
+        chrome_executable: None,
+        headless: false,
+        port: 0,
+    })
+    .await
+}
+
 /// Connect to (attach) or launch Chrome. ATTACH-FIRST: if a Chrome is already
 /// alive on this profile we connect to it over CDP rather than launching a
 /// second instance (which would fail on the profile's SingletonLock). Only when
@@ -196,6 +212,12 @@ async fn launch_fresh(cfg: &LaunchConfig) -> Result<LaunchedChrome, BrowserError
         builder = builder.arg("headless=new");
     } else {
         builder = builder.with_head();
+    }
+    // Locked-down hosts (no user namespaces) cannot start Chrome's sandbox.
+    // Off unless the operator or a test sets this. Production launches stay
+    // sandboxed.
+    if std::env::var_os("OCEAN_BROWSER_NO_SANDBOX").is_some() {
+        builder = builder.arg("no-sandbox").arg("disable-dev-shm-usage");
     }
     if let Some(ext) = &cfg.extension_dir {
         builder = builder.extension(ext.display().to_string());
