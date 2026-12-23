@@ -25,9 +25,9 @@ pub use ocean_providers::{
     known_models, known_models_with_readiness, KnownModel, ProviderEnv, ReadyModel,
 };
 use ocean_runtime::{
-    run_agent_with_history, AgentConfig, AgentError, AgentEvent, BuiltinProvider,
-    CapabilityProvider, CapabilityRegistry, PermissionDecision, PermissionPolicy, SessionContext,
-    SharedTool,
+    estimate_with_images, run_agent_with_history, AgentConfig, AgentError, AgentEvent,
+    BuiltinProvider, CapabilityProvider, CapabilityRegistry, PermissionDecision, PermissionPolicy,
+    SessionContext, SharedTool,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -6836,7 +6836,7 @@ fn compact_protected_split(messages: &[Message], context_window: u32) -> usize {
         if messages.len() - idx > COMPACT_PROTECT_MAX_MESSAGES {
             break;
         }
-        let cost = estimate_tokens(msg);
+        let cost = estimate_message_tokens(msg);
         let is_last = idx == messages.len() - 1;
         if !is_last && kept_tokens + cost > protect_tokens {
             break;
@@ -6858,10 +6858,18 @@ const COMPACTION_MARKER: &str =
     "[old tool output elided to keep this session inside its token budget; \
      re-run the tool if you need it]";
 
-/// Rough token estimate: serialized JSON length / 4 — the same heuristic the
-/// runtime's request trim uses, so the two layers agree about sizes.
+/// Rough token estimate for a plain value: serialized JSON length / 4. It has
+/// no picture rule, so history messages use [`estimate_message_tokens`].
+#[cfg(test)]
 fn estimate_tokens<T: serde::Serialize>(value: &T) -> usize {
     serde_json::to_string(value).map(|s| s.len()).unwrap_or(0) / 4
+}
+
+/// Token estimate for one history message. Each picture counts at what it
+/// really costs (the runtime's `image_tokens` rule), not its base64 length;
+/// assistant thinking still counts as the JSON count does.
+fn estimate_message_tokens(message: &Message) -> usize {
+    estimate_with_images(message, true, true)
 }
 
 /// Threshold-based, cache-stable compaction of stored session history.
@@ -6888,7 +6896,7 @@ fn compact_history(messages: &mut [Message], context_window: u32) -> usize {
     let trigger = window / 2;
     let protect = window / 5;
 
-    let total: usize = messages.iter().map(estimate_tokens).sum();
+    let total: usize = messages.iter().map(estimate_message_tokens).sum();
     if total <= trigger {
         return 0;
     }
@@ -6899,7 +6907,7 @@ fn compact_history(messages: &mut [Message], context_window: u32) -> usize {
     let mut kept = 0usize;
     let mut boundary = 0usize;
     for (idx, msg) in messages.iter().enumerate().rev() {
-        kept += estimate_tokens(msg);
+        kept += estimate_message_tokens(msg);
         if kept > protect {
             boundary = idx + 1;
             break;
@@ -10313,6 +10321,54 @@ mod tests {
         assert_eq!(again, 0, "second pass must not churn bytes");
     }
 
+    /// A user turn carrying `base64` as a screenshot, shaped as the prompt builder sends it.
+    fn screenshot_user(base64: String) -> Message {
+        Message::User {
+            content: vec![
+                Content::text("look at this"),
+                Content::Image {
+                    data: base64,
+                    mime_type: "image/png".into(),
+                },
+            ],
+            timestamp: 0,
+        }
+    }
+
+    /// A 100 KB screenshot costs about 1,600 tokens, not its ~25,600-token base64
+    /// length. Counted fairly, these tool rounds plus the picture fit under the
+    /// trigger, so the older tool results must stay verbatim.
+    #[test]
+    fn compact_history_counts_image_at_real_cost_and_keeps_old_results() {
+        // Window 40K -> trigger 20K, protect 8K. Fair total ~ 3 x 2K + 1.6K.
+        let mut msgs: Vec<Message> = (0..3)
+            .flat_map(|i| tool_round(&format!("c{i}"), 8))
+            .collect();
+        msgs.push(screenshot_user("x".repeat(100 * 1024)));
+        let elided = compact_history(&mut msgs, 40_000);
+        assert_eq!(elided, 0, "a fairly counted picture must not force elision");
+        let Message::ToolResult(oldest) = &msgs[1] else {
+            panic!()
+        };
+        assert_ne!(oldest.content[0].as_text(), Some(COMPACTION_MARKER));
+    }
+
+    /// A chat that is really too long is still shortened when it also holds a picture.
+    #[test]
+    fn compact_history_still_shortens_a_really_long_chat_with_an_image() {
+        // Window 40K -> trigger 20K. Ten 20 KB rounds are ~50K tokens on their own.
+        let mut msgs: Vec<Message> = (0..10)
+            .flat_map(|i| tool_round(&format!("c{i}"), 20))
+            .collect();
+        msgs.push(screenshot_user("x".repeat(100 * 1024)));
+        let elided = compact_history(&mut msgs, 40_000);
+        assert!(elided >= 5, "old results must be elided, got {elided}");
+        let Message::ToolResult(oldest) = &msgs[1] else {
+            panic!()
+        };
+        assert_eq!(oldest.content[0].as_text(), Some(COMPACTION_MARKER));
+    }
+
     // --- operator compaction: compact_protected_split ------------------------
 
     fn big_user(chars: usize) -> Message {
@@ -10959,7 +11015,7 @@ mod tests {
             .messages
             .iter()
             .any(|m| matches!(m, Message::ToolResult(_))));
-        let tokens: usize = ctx.messages.iter().map(estimate_tokens).sum();
+        let tokens: usize = ctx.messages.iter().map(estimate_message_tokens).sum();
         assert!(
             tokens + estimate_tokens(&ctx.system_prompt.as_deref().unwrap()) + 200 + 100 <= 2_000
         );
