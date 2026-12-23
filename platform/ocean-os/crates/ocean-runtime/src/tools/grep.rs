@@ -1,3 +1,4 @@
+use super::native_search;
 use super::result_window::{number, ResultWindow};
 use crate::artifacts::SharedArtifacts;
 use async_trait::async_trait;
@@ -5,7 +6,7 @@ use ignore::WalkBuilder;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::walk_control::{WalkControl, WALK_BUDGET};
 use crate::tools::path::resolve_against_cwd;
@@ -13,7 +14,7 @@ use crate::types::{AgentTool, AgentToolResult};
 
 /// Files larger than this are skipped entirely (almost certainly generated or
 /// binary-ish; reading them into memory per-search is pure waste).
-const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+pub(super) const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Max chars of a matched line shown in the output. A minified bundle with one
 /// enormous line would otherwise dump hundreds of KB into a single match row.
@@ -27,31 +28,49 @@ fn clip_line(line: &str) -> String {
     format!("{clipped}… [line clipped]")
 }
 
-pub struct GrepTool {
-    cwd: Option<PathBuf>,
-    artifacts: Option<SharedArtifacts>,
+/// Record one match, with the whole line for recovery and a clipped one to show.
+pub(super) fn push_match(window: &mut ResultWindow, path: &Path, number: u64, line: &str) {
+    let raw = format!("{}:{number}:{line}\n", path.display());
+    let preview = format!("{}:{number}:{}\n", path.display(), clip_line(line));
+    window.push(&raw, &preview);
 }
 
-impl Default for GrepTool {
-    fn default() -> Self {
-        Self::new()
-    }
+/// What does the searching for `grep`. The model sees the same tool either way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SearchEngine {
+    /// One file after the other, in the order the disk lists them.
+    #[default]
+    Classic,
+    /// The `ocean-search` crate: several files at a time, in path order, and no
+    /// links to files. Do not offer it on Windows, where it does not leave out
+    /// files with the hidden attribute.
+    Native,
+}
+
+#[derive(Default)]
+pub struct GrepTool {
+    cwd: Option<PathBuf>,
+    engine: SearchEngine,
+    artifacts: Option<SharedArtifacts>,
 }
 
 impl GrepTool {
     pub fn new() -> Self {
-        Self {
-            cwd: None,
-            artifacts: None,
-        }
+        Self::default()
     }
 
     pub fn for_cwd(cwd: PathBuf) -> Self {
         Self {
             cwd: Some(cwd),
-            artifacts: None,
+            ..Self::default()
         }
     }
+
+    pub fn with_engine(mut self, engine: SearchEngine) -> Self {
+        self.engine = engine;
+        self
+    }
+
     pub(crate) fn with_artifacts(mut self, artifacts: SharedArtifacts) -> Self {
         self.artifacts = Some(artifacts);
         self
@@ -108,13 +127,14 @@ impl AgentTool for GrepTool {
         let literal_fallback = compiled.is_none();
 
         let (_guard, control) = WalkControl::new(WALK_BUDGET);
-        let result = tokio::task::spawn_blocking(move || {
-            search(&path, &pattern, compiled.as_ref(), window, &control)
+        let engine = self.engine;
+        let (window, details) = tokio::task::spawn_blocking(move || {
+            search(engine, &path, &pattern, compiled.as_ref(), window, &control)
         })
         .await
         .map_err(|e| e.to_string())??;
 
-        Ok(result.finish(
+        let mut result = window.finish(
             "grep",
             artifacts.as_ref(),
             if literal_fallback {
@@ -123,12 +143,32 @@ impl AgentTool for GrepTool {
                 ""
             },
             "(no matches)",
-        ))
+        );
+        result.details["search"] = details;
+        Ok(result)
     }
 }
 
+/// Also returns what `details.search` says about the search.
 fn search(
-    path: &std::path::Path,
+    engine: SearchEngine,
+    path: &Path,
+    pattern: &str,
+    compiled: Option<&regex::Regex>,
+    window: ResultWindow,
+    control: &WalkControl,
+) -> Result<(ResultWindow, Value), String> {
+    match engine {
+        SearchEngine::Classic => classic_search(path, pattern, compiled, window, control)
+            .map(|window| (window, json!({"engine": "classic"}))),
+        SearchEngine::Native => {
+            native_search::search(path, pattern, compiled.is_none(), window, control)
+        }
+    }
+}
+
+fn classic_search(
+    path: &Path,
     pattern: &str,
     compiled: Option<&regex::Regex>,
     mut window: ResultWindow,
@@ -179,9 +219,7 @@ fn search(
         for (i, line) in text.lines().enumerate() {
             control.check()?;
             if matches_line(line) {
-                let raw = format!("{}:{}:{}\n", p.display(), i + 1, line);
-                let preview = format!("{}:{}:{}\n", p.display(), i + 1, clip_line(line));
-                window.push(&raw, &preview);
+                push_match(&mut window, p, i as u64 + 1, line);
             }
         }
     }
@@ -192,29 +230,34 @@ fn search(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
+
+    const ENGINES: [SearchEngine; 2] = [SearchEngine::Classic, SearchEngine::Native];
 
     #[tokio::test]
     async fn final_file_exact_fit_and_extra_match() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("only");
         fs::write(&path, "needle( α\nneedle( β\n").unwrap();
-        let tool = GrepTool::for_cwd(dir.path().into());
-        let result = tool
-            .execute("test", json!({"pattern":"needle(", "max_matches":2}))
-            .await
-            .unwrap();
-        assert!(result.output_meta().unwrap().complete);
-        assert!(result.content[0]
-            .as_text()
-            .unwrap()
-            .contains("literal substring"));
-        let result = tool
-            .execute("test", json!({"pattern":"needle(", "max_matches":1}))
-            .await
-            .unwrap();
-        assert_eq!(result.details["records"]["overflow"], true);
-        assert_eq!(result.details["records"]["next_offset"], 2);
-        assert!(!result.content[0].as_text().unwrap().contains("β"));
+        for engine in ENGINES {
+            let tool = GrepTool::for_cwd(dir.path().into()).with_engine(engine);
+            let result = tool
+                .execute("test", json!({"pattern":"needle(", "max_matches":2}))
+                .await
+                .unwrap();
+            assert!(result.output_meta().unwrap().complete);
+            assert!(result.content[0]
+                .as_text()
+                .unwrap()
+                .contains("literal substring"));
+            let result = tool
+                .execute("test", json!({"pattern":"needle(", "max_matches":1}))
+                .await
+                .unwrap();
+            assert_eq!(result.details["records"]["overflow"], true);
+            assert_eq!(result.details["records"]["next_offset"], 2);
+            assert!(!result.content[0].as_text().unwrap().contains("β"));
+        }
     }
 
     #[tokio::test]
@@ -224,56 +267,137 @@ mod tests {
         fs::write(dir.path().join(".gitignore"), "ignored.txt\n").unwrap();
         fs::write(dir.path().join("ignored.txt"), "needle ignored").unwrap();
         fs::write(dir.path().join("included.txt"), "needle included").unwrap();
-        let tool =
-            GrepTool::for_cwd(dir.path().into()).with_artifacts(crate::artifacts::new_shared());
-        let result = tool
-            .execute("test", json!({"pattern":"needle", "max_matches":1}))
-            .await
-            .unwrap();
-        assert!(result.output_meta().unwrap().complete);
-        assert_eq!(result.details["records"]["total"], 1);
-        assert!(result.content[0].as_text().unwrap().contains("included"));
-        let result = tool
-            .execute("test", json!({"pattern":"needle", "path":"missing"}))
-            .await
-            .unwrap();
-        assert_eq!(
-            result
-                .output_meta()
-                .unwrap()
-                .capture_failure
-                .as_ref()
-                .unwrap()
-                .reason,
-            "walk_io"
-        );
-        assert!(result.details["records"]["total"].is_null());
-        assert!(result.details["records"]["overflow"].is_null());
-        assert!(!result.content[0].as_text().unwrap().contains("artifact://"));
+        for engine in ENGINES {
+            let tool = GrepTool::for_cwd(dir.path().into())
+                .with_engine(engine)
+                .with_artifacts(crate::artifacts::new_shared());
+            let result = tool
+                .execute("test", json!({"pattern":"needle", "max_matches":1}))
+                .await
+                .unwrap();
+            assert!(result.output_meta().unwrap().complete);
+            assert_eq!(result.details["records"]["total"], 1);
+            assert!(result.content[0].as_text().unwrap().contains("included"));
+            let result = tool
+                .execute("test", json!({"pattern":"needle", "path":"missing"}))
+                .await
+                .unwrap();
+            assert_eq!(
+                result
+                    .output_meta()
+                    .unwrap()
+                    .capture_failure
+                    .as_ref()
+                    .unwrap()
+                    .reason,
+                "walk_io"
+            );
+            assert!(result.details["records"]["total"].is_null());
+            assert!(result.details["records"]["overflow"].is_null());
+            assert!(!result.content[0].as_text().unwrap().contains("artifact://"));
+        }
     }
 
     #[test]
     fn grep_rejects_expired_and_cancelled_walks() {
-        let (guard, control) = WalkControl::new(WALK_BUDGET);
-        drop(guard);
-        assert!(search(
-            std::path::Path::new("/"),
-            "absent",
-            None,
-            ResultWindow::new(1, 200, false),
-            &control
-        )
-        .unwrap_err()
-        .contains("cancelled"));
-        let (_guard, control) = WalkControl::new(std::time::Duration::ZERO);
-        assert!(search(
-            std::path::Path::new("/"),
-            "absent",
-            None,
-            ResultWindow::new(1, 200, false),
-            &control
-        )
-        .unwrap_err()
-        .contains("time budget"));
+        for engine in ENGINES {
+            let error = |control: &WalkControl| {
+                let window = ResultWindow::new(1, 200, false);
+                search(engine, Path::new("/"), "absent", None, window, control).unwrap_err()
+            };
+            let (guard, control) = WalkControl::new(WALK_BUDGET);
+            drop(guard);
+            assert_eq!(error(&control), "filesystem walk cancelled");
+            let (_guard, control) = WalkControl::new(Duration::ZERO);
+            assert_eq!(error(&control), "filesystem walk exceeded its time budget");
+        }
+    }
+
+    /// Two hundred million matches take either engine longer than its budget.
+    #[test]
+    fn dropping_the_call_stops_the_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("0");
+        fs::write(&first, "x\n".repeat(MAX_FILE_BYTES as usize / 2)).unwrap();
+        for link in 1..100 {
+            fs::hard_link(&first, dir.path().join(link.to_string())).unwrap();
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        for engine in ENGINES {
+            let tool = GrepTool::for_cwd(dir.path().into()).with_engine(engine);
+            runtime.block_on(async {
+                let call = tool.execute("test", json!({"pattern":"x"}));
+                assert!(tokio::time::timeout(Duration::from_millis(200), call)
+                    .await
+                    .is_err());
+                // The only blocking thread is free once the search has ended.
+                let dropped = Instant::now();
+                tokio::task::spawn_blocking(|| ()).await.unwrap();
+                assert!(dropped.elapsed() < WALK_BUDGET / 3, "{engine:?}");
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn details_name_the_engine_and_count_what_native_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("match"), "needle").unwrap();
+        fs::write(dir.path().join("no match"), "other").unwrap();
+        fs::write(dir.path().join("binary"), "needle\0").unwrap();
+        fs::File::create(dir.path().join("large"))
+            .and_then(|file| file.set_len(MAX_FILE_BYTES + 1))
+            .unwrap();
+        let details = |engine| {
+            let tool = GrepTool::for_cwd(dir.path().into()).with_engine(engine);
+            async move {
+                let result = tool.execute("test", json!({"pattern":"needle"})).await;
+                result.unwrap().details["search"].clone()
+            }
+        };
+        assert_eq!(
+            details(SearchEngine::default()).await,
+            json!({"engine": "classic"})
+        );
+        assert_eq!(
+            details(SearchEngine::Native).await,
+            json!({
+                "engine": "native",
+                "files_searched": 2,
+                "skipped": {
+                    "binary": 1,
+                    "oversized": 1,
+                    "open_errors": 0,
+                    "read_errors": 0,
+                    "not_regular": 0,
+                    "symlinks": 0,
+                    "special": 0,
+                    "search_errors": 0,
+                    "filtered": 0,
+                    "directory_errors": 0,
+                    "linked_files": 0,
+                },
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn native_refuses_a_pattern_over_its_own_size_limit() {
+        // Between the 8 MiB of the engine and the 10 MiB of `regex::Regex`.
+        let pattern = r"\w{185}";
+        assert!(regex::Regex::new(pattern).is_ok());
+        let dir = tempfile::tempdir().unwrap();
+        let tool = GrepTool::for_cwd(dir.path().into()).with_engine(SearchEngine::Native);
+        let error = tool
+            .execute("test", json!({"pattern": pattern}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "regex error: compiled regex exceeds size limit of 8388608"
+        );
     }
 }

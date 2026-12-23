@@ -1,8 +1,9 @@
 # ocean-search
 
-Standalone Rust 2021 typed byte and filesystem search for Ocean OS (MSRV 1.88).
-It is a workspace member outside `default-members` and has no runtime, daemon,
-agent, TUI, capability, profile, tool-schema, or session wiring.
+Rust 2021 typed byte and filesystem search for Ocean OS (MSRV 1.88). It is a
+workspace member outside `default-members` and knows nothing of the runtime, the
+daemon or the agent. `ocean-runtime` builds it as the optional `native` engine
+behind the `grep` tool.
 
 ## Contract
 
@@ -70,11 +71,12 @@ positions refer to that copy.
 
 ## Security boundary
 
-This is a trusted-root, path-based engine, **not root confinement**. Live runtime
-adoption still requires descriptor/handle-relative authorization against root
-and intermediate-component rename, symlink/reparse, and cached-candidate swaps
-on every supported OS. Do not infer such authorization from walker follow-link
-or same-filesystem selection.
+Runtime grep may use this crate behind OCEAN_SEARCH_ENGINE. It must be no less
+strict than the grep it replaces. Path authorization for all file tools is
+separate work.
+
+This is a trusted-root, path-based engine, **not root confinement**. Do not infer
+path authorization from walker follow-link or same-filesystem selection.
 
 ## Donor provenance
 

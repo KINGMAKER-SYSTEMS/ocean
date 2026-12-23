@@ -129,6 +129,12 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   Validate callers with `cargo test --locked -p ocean-runtime --lib tools::grep`,
   `--lib tools::glob_tool`, `--lib tools::ls` and
   `--test artifact_spill_wiring filesystem_record_windows`.
+- `BuiltinProvider::with_search_engine` chooses what searches for `grep`:
+  `Classic` in `src/tools/grep.rs`, the default, or `Native` in
+  `src/tools/native_search.rs`, on `ocean-search`. The tool definition, result
+  windows, time limit and messages are the same for both. `Native` must be no
+  less strict than `Classic` about which files it may read. This crate does not
+  read `OCEAN_SEARCH_ENGINE`; `ocean-agent` does.
 - Glob preserves process-cwd relative calls and bound dot/repeated-separator patterns. Normalize matching paths without canonicalizing symlinks, resolving parent components or rewriting wildcard syntax; retain relative outputs and literal-prefix dot spelling.
   The lexical output contract for [issue #358](https://github.com/KINGMAKER-SYSTEMS/ocean/issues/358)
   intentionally omits interior `.` components after the first wildcard: with
@@ -343,10 +349,10 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
 
 - Run `cargo test -p ocean-runtime context_checkpoint::` for repeated compaction, tool-result boundaries, checkpoints and rewinds.
 
-- `tests/search_parity.rs` runs `grep` and the standalone `ocean-search` engine
-  on the same folders and records every difference. `ocean-search` is a
-  dev-dependency for this test only. A change to either side that alters a
-  recorded result updates its case. Run
+- `tests/search_parity.rs` runs `grep` with both engines on the same folders and
+  lists every accepted difference. Random folders and patterns look for others;
+  `PROPTEST_CASES=60000` makes them look longer. A change to either engine that
+  alters a recorded result updates its case. Run
   `cargo test --locked -p ocean-runtime --test search_parity`, with a temporary
   folder that is outside every git repository. The ignored
   `real_folder` test replays a private list of searches; keep that list out of

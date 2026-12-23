@@ -1,8 +1,8 @@
 # ocean-walker
 
-Standalone native filesystem traversal and scan caching for Ocean OS. M1 is a
-library checkpoint only: it is not wired to runtime `grep`/`glob`, the daemon,
-agent, TUI, harness profiles, or any production capability.
+Native filesystem traversal and scan caching for Ocean OS. `ocean-search` walks
+folders with it, and through that crate the optional `native` engine behind the
+runtime's `grep` tool.
 
 ## API and behavior
 
@@ -34,21 +34,18 @@ publishing stale results. These process-global values are read once from
 `1` forces serial work, values are capped at 32, and the default is 4 workers.
 Dedicated-pool construction failure explicitly falls back to one serial worker.
 
-## Security and adoption boundary
+## Security boundary
+
+Runtime grep may use this crate behind OCEAN_SEARCH_ENGINE. It must be no less
+strict than the grep it replaces. Path authorization for all file tools is
+separate work.
 
 `FollowLinks` and `same_file_system` are snapshot traversal-selection policies.
-They are not a sandbox and do not confine a walk to its initial root. M1 does
-not authorize traversal of untrusted or adversarial roots and remains unwired
-from live `grep`, `glob`, or search.
+They are not a sandbox and do not confine a walk to its initial root.
 
-Before any live runtime adoption, the consuming design must pass a separate
-security gate that provides point-of-use descriptor/handle-relative confinement
-for adversarial roots, rename plus symlink/reparse-point swaps, cached
-candidates, and every supported operating system. Descriptor-relative traversal
-itself is intentionally outside M1. Heartbeats are checked at request entry
-(including empty and cache-hit paths) and periodically during traversal;
-cancellation can still be deferred while a platform API returns one giant
-native directory batch.
+Heartbeats are checked at request entry (including empty and cache-hit paths)
+and periodically during traversal; cancellation can still be deferred while a
+platform API returns one giant native directory batch.
 
 ## Validation
 

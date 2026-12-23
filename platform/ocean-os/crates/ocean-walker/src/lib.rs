@@ -1,20 +1,18 @@
 //! Reusable platform directory traversal primitives.
 //!
 //! # Overview
-//! `ocean-walker` owns a standalone native directory-read fast path for future
-//! filesystem consumers. This M1 checkpoint is not wired to runtime grep, glob,
-//! AST scans, shell builtins, or any production capability. The crate exposes
-//! plain Rust types, visitor interfaces, cache policy, and a caller-supplied
-//! heartbeat without importing N-API dependencies.
+//! `ocean-walker` owns a native directory-read fast path. The crate exposes plain
+//! Rust types, visitor interfaces, cache policy, and a caller-supplied heartbeat
+//! without importing N-API dependencies.
 //!
 //! # Security boundary
-//! [`FollowLinks`] and [`WalkOptions::same_file_system`] are snapshot traversal
-//! selection policies, not sandbox or root-confinement controls. M1 does not
-//! authorize adversarial roots. Live runtime adoption requires separate
-//! point-of-use descriptor/handle-relative confinement against rename,
-//! symlink/reparse-point, and cached-candidate swaps on every supported OS.
-//! Cancellation is checked at request entry and periodically during traversal,
-//! but can be deferred while one native directory syscall yields a giant batch.
+//! Runtime grep may use this crate behind OCEAN_SEARCH_ENGINE. It must be no less
+//! strict than the grep it replaces. Path authorization for all file tools is
+//! separate work: [`FollowLinks`] and [`WalkOptions::same_file_system`] are
+//! snapshot traversal selection policies, not sandbox or root-confinement
+//! controls. Cancellation is checked at request entry and periodically during
+//! traversal, but can be deferred while one native directory syscall yields a
+//! giant batch.
 
 mod cache;
 

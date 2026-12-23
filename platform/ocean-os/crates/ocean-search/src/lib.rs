@@ -1,10 +1,11 @@
-//! Standalone, bounded, typed byte search over memory or trusted filesystem roots.
+//! Bounded, typed byte search over memory or trusted filesystem roots.
 //!
-//! This crate is deliberately not wired to Ocean's runtime tools. Path search preserves exact
-//! native path identity and uses lossy normalized strings only for display and glob matching.
-//! It is a trusted-root, path-based engine, not a sandbox: live adoption needs separate
-//! descriptor/handle-relative authorization for roots, intermediate components, renames,
-//! symlink/reparse swaps, and cached candidates on every supported operating system.
+//! Runtime grep may use this crate behind OCEAN_SEARCH_ENGINE. It must be no less strict than the
+//! grep it replaces. Path authorization for all file tools is separate work: this is a path-based
+//! engine for a root that its caller trusts, not a sandbox.
+//!
+//! Path search preserves exact native path identity and uses lossy normalized strings only for
+//! display and glob matching.
 //!
 //! Cancellation is cooperative. Heartbeats surround traversal, open, bounded read chunks,
 //! matching callbacks, ordered commit, and successful return, but cannot interrupt a blocking
@@ -13,8 +14,8 @@
 use grep_regex::{ErrorKind, RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{Searcher, SearcherBuilder, Sink, SinkContext, SinkContextKind, SinkMatch};
 use ocean_walker::{
-    CompiledWalkGlob, DirectoryErrorMode, FileCandidate, FileType, FollowLinks, SizeHintPolicy,
-    WalkDetail, WalkError, WalkFilter, WalkOrder, WalkRequest,
+    CompiledWalkGlob, DirectoryErrorMode, FileType, FollowLinks, SizeHintPolicy, WalkDetail,
+    WalkError, WalkFilter, WalkOrder, WalkRequest,
 };
 use std::{
     borrow::Cow,
@@ -683,7 +684,11 @@ where
 /// when its turn comes, and its matches are passed on as they are found. Everything reported about
 /// such a file comes from that second read.
 ///
-/// After an error, the events delivered so far are not a complete result.
+/// A file is read whole before it is searched, so one that cannot be read delivers no match and is
+/// only counted in [`SkipCounters`].
+///
+/// [`SearchError::Root`] and [`SearchError::Walk`] come before the first event. After any other
+/// error, the events delivered so far are not a complete result.
 pub fn visit_path_matches<H>(
     options: &PathOptions,
     heartbeat: &H,
@@ -742,17 +747,18 @@ where
     }
     let compiled_globs = compile_globs(options)?;
     let (matcher, interpretation) = compile_matcher(&options.search)?;
-    let mut root = absolute_path(&options.root)?;
-    if options.resolve_root {
+    let root = if options.resolve_root {
         // On macOS, `canonicalize` alone resolves `file/` and `file/..`, which
         // do not exist.
-        root = std::fs::metadata(&root)
-            .and_then(|_| std::fs::canonicalize(&root))
+        std::fs::metadata(&options.root)
+            .and_then(|_| std::fs::canonicalize(&options.root))
             .map_err(|error| SearchError::Root {
-                path: root.clone(),
+                path: options.root.clone(),
                 message: error.to_string(),
-            })?;
-    }
+            })?
+    } else {
+        absolute_path(&options.root)?
+    };
     let mut summary = SearchSummary::default();
     let mut candidates = collect_candidates(
         options,
@@ -779,12 +785,8 @@ where
     for (window_index, window) in candidates.chunks(window_size).enumerate() {
         beat(heartbeat)?;
         let slots = Mutex::new(Vec::<(usize, FileWork)>::with_capacity(window.len()));
-        let walker_candidates = window.iter().map(Candidate::as_walker).collect::<Vec<_>>();
-        ocean_walker::execute_candidates(&walker_candidates, |walker_candidate| {
-            let ordinal = window
-                .iter()
-                .position(|candidate| candidate.identity.absolute == walker_candidate.path)
-                .expect("window candidate identity is preserved");
+        let ordinals = (0..window.len()).collect::<Vec<_>>();
+        ocean_walker::parallel_for_each(&ordinals, |&ordinal| {
             let mut work = search_candidate(
                 &window[ordinal],
                 &options.search,
@@ -850,7 +852,7 @@ fn compile_matcher(
             .line_terminator(line_terminator);
         builder.build(pattern)
     };
-    let build = |pattern: &str| {
+    let build_for_lines = |pattern: &str| {
         let rust_lines = options.line_rule == LineRule::RustLines;
         // With the flags `m` and `R`, `$` takes a carriage return that belongs
         // to the line for a part of the line ending.
@@ -865,6 +867,10 @@ fn compile_matcher(
             }
             result => result,
         }
+    };
+    let build = |pattern: &str| match build_for_lines(pattern) {
+        Err(_) if ends_in_comment(pattern) => build_for_lines(&format!("{pattern}\n")),
+        result => result,
     };
     match options.pattern_mode {
         PatternMode::Literal => build(&regex::escape(&options.pattern))
@@ -889,6 +895,13 @@ fn compile_matcher(
                 }),
         },
     }
+}
+
+/// The regex library puts a pattern in a group, whose end a comment of the flag
+/// `x` at the end of the pattern would swallow.
+fn ends_in_comment(pattern: &str) -> bool {
+    let valid = |pattern: &str| regex::bytes::Regex::new(pattern).is_ok();
+    valid(pattern) && !valid(&format!("(?:{pattern})"))
 }
 
 fn compile_globs(options: &PathOptions) -> Result<Option<CompiledWalkGlob>, SearchError> {
@@ -944,17 +957,6 @@ fn absolute_path(path: &Path) -> Result<PathBuf, SearchError> {
 #[derive(Clone)]
 struct Candidate {
     identity: FileIdentity,
-}
-
-impl Candidate {
-    fn as_walker(&self) -> FileCandidate {
-        FileCandidate {
-            path: self.identity.absolute.clone(),
-            display_relative: self.identity.display_relative.clone(),
-            mtime: None,
-            size: None,
-        }
-    }
 }
 
 fn collect_candidates<H>(
@@ -1489,7 +1491,7 @@ where
 
 /// Replace each `\r\n` by `\n`, which leaves every line number as it was.
 fn without_windows_line_endings(content: &[u8]) -> Cow<'_, [u8]> {
-    if !content.windows(2).any(|pair| pair == b"\r\n") {
+    if !content.contains(&b'\r') {
         return Cow::Borrowed(content);
     }
     let mut copy = Vec::with_capacity(content.len());

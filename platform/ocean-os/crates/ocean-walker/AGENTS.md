@@ -1,17 +1,16 @@
-# ocean-walker — Standalone Filesystem Walker
+# ocean-walker — Filesystem Walker
 
 ## Purpose
 
-Own the M1 standalone native filesystem traversal, filtering, parallel
-candidate delivery, and bounded TTL scan-cache library.
+Own the native filesystem traversal, filtering, parallel candidate delivery, and
+bounded TTL scan-cache library.
 
 ## Ownership
 
 - **Scope:** `crates/ocean-walker/`
 - **Parent contracts:** `../../AGENTS.md` and `../AGENTS.md`
-- **Does not own:** typed content search (owned standalone by `ocean-search`),
-  runtime `grep`/`glob`, capability or harness policy, N-API, shell execution,
-  or production wiring
+- **Does not own:** typed content search (owned by `ocean-search`), the runtime
+  `grep`/`glob` tools, capability or harness policy, N-API, or shell execution
 
 ## Local Contracts
 
@@ -33,19 +32,18 @@ candidate delivery, and bounded TTL scan-cache library.
 - Owned entries retain exact native relative `PathBuf` identity for filesystem
   operations. Lossy normalized UTF-8 fields are display/filter projections
   only and must never be used to reconstruct paths.
-- `FollowLinks` and `same_file_system` select a snapshot traversal; they are not
-  sandbox or root-confinement controls. M1 does not authorize untrusted roots.
-  Live adoption requires a separate point-of-use descriptor/handle-relative
-  confinement gate covering swaps, cached candidates, and supported OSes.
+- Runtime grep may use this crate behind OCEAN_SEARCH_ENGINE. It must be no less
+  strict than the grep it replaces. Path authorization for all file tools is
+  separate work: `FollowLinks` and `same_file_system` select a snapshot
+  traversal and are not sandbox or root-confinement controls.
 - `IgnoreRules::Donor` is the default and keeps the ported ignore behavior.
   `IgnoreRules::Git` returns what `ignore::WalkBuilder` returns with its
   defaults, leaving out `.git` when `skip_git` is set. Parent folders follow
   the root as it is spelled, so callers of the Git rules pass a resolved path.
 - Keep Rust 2021, Rust 1.88 compatibility, and warnings denied.
-- Keep the crate standalone and outside `default-members`; `ocean-search` may
-  depend on this crate, but no live runtime, grep, glob, agent, daemon, or TUI
-  dependency/wiring belongs in M1. `ocean-runtime` reaches it only through its
-  `ocean-search` dev-dependency, for `tests/search_parity.rs`.
+- Keep the crate outside `default-members` and free of dependencies on other
+  Ocean crates. `ocean-search` is its only user; `ocean-runtime` reaches it
+  through that crate.
 - Preserve pinned Oh My Pi attribution in `LICENSE` and `NOTICE`.
 
 ## Work Guidance

@@ -46,8 +46,8 @@ Documentation policy: [`OCEAN_DOCUMENTATION_CONTRACT.md`](OCEAN_DOCUMENTATION_CO
 - [`LONGHOUSE.md`](LONGHOUSE.md) and [`LONGHOUSE_ORCHESTRATION.md`](LONGHOUSE_ORCHESTRATION.md) — current Longhouse subsystem overview, entry-path behavior, orchestration boundaries, and explicitly labeled target work.
 - [`OCEAN_NATIVE_INTERNALS_MAP.md`](OCEAN_NATIVE_INTERNALS_MAP.md) — focused
   `ocean-agent` internal seams; verify planned sections before acting.
-- [`../crates/ocean-search/README.md`](../crates/ocean-search/README.md) — standalone,
-  bounded typed-search M1 contract and its explicit trusted-root/non-confinement boundary.
+- [`../crates/ocean-search/README.md`](../crates/ocean-search/README.md) — contract of the
+  bounded typed search behind `OCEAN_SEARCH_ENGINE=native`, and its trusted-root/non-confinement boundary.
 - [`PLUGINS.md`](PLUGINS.md) — subprocess plugin contract and local scaffolding, build, and validation.
 - [Persistent execution kernel protocol](specs/2026-12-03-execution-kernel-protocol.md) — EX01 private Python/JavaScript wire and callback admission; runtime integration is tracked separately.
 - [`OCEAN_ECOSYSTEM_CONTRACT.md`](OCEAN_ECOSYSTEM_CONTRACT.md) — detailed
@@ -100,7 +100,7 @@ Active implementation reference:
 
 - [`specs/2026-08-14-session-model-pin-provenance.md`](specs/2026-08-14-session-model-pin-provenance.md) — operator-approved session-authority contract using the monotonic config revision to replace model/global equality inference, including revision-zero legacy fallback and live Stitchpad rollout gates.
 - [`specs/2026-12-03-shared-session-authority-and-protocol-contracts.md`](specs/2026-12-03-shared-session-authority-and-protocol-contracts.md) — executable shared-session contracts (OMP MP01): view/control grants, disclosure policy, host-authoritative topology, a closed guest command allowlist, and the fixed evaluation order, plus the acceptance split between the trusted-TLS alpha and a later blind-relay E2EE transport. The wire types and pure evaluator live in `ocean-agent-sdk`; no daemon route or transport ships with it.
-- [`specs/2026-07-03-omp-port-map.md`](specs/2026-07-03-omp-port-map.md) — source-researched OMP-to-Ocean mechanism map plus the dated implementation audit, including the implemented-but-unwired standalone walker and typed-search M1 crates. It is a prioritized reference, not current architecture; live runtime search adoption remains open through [`../ROADMAP.md`](../ROADMAP.md), and its original core-orchestration placement is superseded by the extension architecture.
+- [`specs/2026-07-03-omp-port-map.md`](specs/2026-07-03-omp-port-map.md) — source-researched OMP-to-Ocean mechanism map plus the dated implementation audit, including the walker and typed-search M1 crates, which `grep` uses only behind `OCEAN_SEARCH_ENGINE`. It is a prioritized reference, not current architecture; whether that engine becomes the default is open in [`../ROADMAP.md`](../ROADMAP.md), and its original core-orchestration placement is superseded by the extension architecture.
 
 Completed extraction manifests are retained evidence, not independent work orders. The broader behavior-neutral daemon refactor remains active under `DAEMON_REFACTOR_MISSION.md`; consult its progress section and the current code-health plan before selecting the next checkpoint.
 

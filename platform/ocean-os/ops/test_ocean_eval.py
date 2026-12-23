@@ -2,6 +2,7 @@
 
 import contextlib
 import copy
+import http.client
 import io
 import json
 import os
@@ -182,10 +183,11 @@ class EvaluationTest(unittest.TestCase):
             return json.loads(body.splitlines()[0][5:])["choices"][0]
 
         write = self.suite["cases"][0]["write"]
-        first = first_event(runner.scripted_reply("qa01-scripted", [{"role": "user"}], write))
+        call = {"name": "write", "arguments": write}
+        first = first_event(runner.scripted_reply("qa01-scripted", [{"role": "user"}], call))
         self.assertEqual(first["finish_reason"], "tool_calls")
         self.assertEqual(json.loads(first["delta"]["tool_calls"][0]["function"]["arguments"]), write)
-        done = first_event(runner.scripted_reply("qa01-scripted", [{"role": "tool"}], write))
+        done = first_event(runner.scripted_reply("qa01-scripted", [{"role": "tool"}], call))
         self.assertEqual(done["finish_reason"], "stop")
 
         def event(kind, turn="mine"):
@@ -197,6 +199,104 @@ class EvaluationTest(unittest.TestCase):
         trace = io.StringIO()
         self.assertEqual(runner.read_trace(wire, trace, "session", "mine"), events[-1])
         self.assertEqual(list(map(json.loads, trace.getvalue().splitlines())), events[1:])
+
+    def grep_case(self):
+        case = self.suite["cases"][0]
+        del case["write"]
+        case["call"] = {"name": "grep", "arguments": {"pattern": "pending"}}
+        case["test"] = ["grep", "-x", "pending", "answer.txt"]
+        self.suite["cases"] = [case]
+        return case
+
+    def test_scripted_case_is_one_write_or_one_read_only_call(self):
+        def check(suite):
+            runner.validate_suite(suite)
+            runner.validate_candidate(
+                suite, "scripted", runner.MODELS["scripted"][0], "cli", 30, 0, None,
+            )
+
+        write = self.suite["cases"][0]["write"]
+        case = self.grep_case()
+        check(self.suite)
+        for fields, message in (
+            ({"write": write}, "either a write or a call"),
+            ({"call": None}, "a write or a call in every case"),
+            ({"call": {**case["call"], "name": "bash"}}, "one of glob, grep, ls, read"),
+            ({"call": {**case["call"], "arguments": "pending"}}, "name and arguments"),
+            ({"call": {"name": "grep"}}, "name and arguments"),
+        ):
+            with self.subTest(message), self.assertRaisesRegex(runner.EvalError, message):
+                check({**self.suite, "cases": [{**case, **fields}]})
+
+    def test_scripted_call_reaches_the_daemon_and_its_tools_are_saved(self):
+        config = {"endpoint": "scripted", "model": runner.MODELS["scripted"][0]}
+        tools = [{"type": "function", "function": {"name": "grep", "description": "Search é"}}]
+        with runner.provider_endpoint(config, self.grep_case(), self.root) as provider:
+            port = int(provider["OCEAN_OPENAI_BASE_URL"].split(":")[2].split("/")[0])
+            for role in ("user", "tool"):
+                connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                with contextlib.closing(connection):
+                    connection.request("POST", "/v1/chat/completions", json.dumps({
+                        "model": "qa01-scripted", "stream": True, "tools": tools,
+                        "messages": [{"role": role}],
+                    }))
+                    body = connection.getresponse().read()
+                if role == "user":
+                    delta = json.loads(body.splitlines()[0][5:])["choices"][0]["delta"]
+                    function = delta["tool_calls"][0]["function"]
+                    self.assertEqual(function["name"], "grep")
+                    self.assertEqual(json.loads(function["arguments"]), {"pattern": "pending"})
+        saved = (self.root / "tools.jsonl").read_text().splitlines()
+        self.assertEqual([json.loads(line) for line in saved], [tools, tools])
+
+    def test_search_engine_is_recorded_and_passed_to_the_daemon(self):
+        for engine in ("native", None):
+            self.run_dir = self.root / str(engine)
+            options = ("--search-engine", engine) if engine else ()
+            with patch.object(runner, "guarded_process", side_effect=runner.EvalError) as daemon:
+                self.assertEqual(self.run_cli(*self.new_run(*options)), 2)
+            self.assertEqual(daemon.call_args.args[2].get("OCEAN_SEARCH_ENGINE"), engine)
+            for name in ("run.json", "results.json"):
+                record = runner.read_json(self.run_dir / name)
+                record = record.get("candidate", record)
+                self.assertEqual(record["search_engine"], engine)
+
+        config = runner.read_json(self.run_dir / "run.json")
+        runner.save_json(self.run_dir / "run.json", {**config, "search_engine": "nativ"})
+        with contextlib.redirect_stderr(io.StringIO()) as error:
+            self.assertEqual(self.run_cli("resume", self.run_dir), 2)
+        self.assertIn("unknown search engine: 'nativ'", error.getvalue())
+
+    @unittest.skipUnless(os.environ.get("OCEAN_EVAL_TEST_DAEMON"), "requires a local daemon build")
+    def test_real_daemon_searches_with_either_engine_and_the_same_tools(self):
+        self.grep_case()
+        suite = self.root / "suite.json"
+        suite.write_text(json.dumps(self.suite))
+        repo = self.root / "repo"
+        repo.mkdir()
+        runner.git(repo, "init", "--quiet", "--object-format=sha1")
+        with (runner.FIXTURES / "smoke.fast-import").open("rb") as seed:
+            runner.git(repo, "fast-import", "--quiet", stdin=seed)
+        tools = []
+        for engine, options in (("classic", ()), ("native", ("--search-engine", "native"))):
+            self.run_dir = self.root / engine
+            proc = subprocess.run(
+                [sys.executable, "-IB", runner.__file__, "run", str(self.run_dir),
+                 "--daemon", os.environ["OCEAN_EVAL_TEST_DAEMON"],
+                 "--suite", str(suite), "--repo", str(repo), *options],
+                text=True, capture_output=True, timeout=75,
+            )
+            logs = "\n".join(path.read_text() for path in self.run_dir.glob("*/daemon.log"))
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr + logs)
+            artifacts = self.results()[0]["artifacts"]
+            trace = (self.run_dir / artifacts["trace.jsonl"]).read_text().splitlines()
+            [result] = [event["result"] for event in map(json.loads, trace)
+                        if event["type"] == "tool_call_finished"]
+            self.assertIn("answer.txt:1:pending", result["output"])
+            self.assertEqual(result["metadata_json"]["search"]["engine"], engine)
+            tools.append((self.run_dir / artifacts["tools.jsonl"]).read_bytes())
+        self.assertIn(b'"name": "grep"', tools[0])
+        self.assertEqual(tools[0], tools[1])
 
     @unittest.skipUnless(os.environ.get("OCEAN_EVAL_TEST_DAEMON"), "requires a local daemon build")
     def test_real_daemon_offline_smoke(self):

@@ -1,9 +1,10 @@
-//! Runs the `grep` tool and the standalone `ocean-search` engine on the same
-//! folders and compares what they find.
+//! Runs the `grep` tool with each of its two engines on the same folders and
+//! compares what they find.
 //!
 //! Every case is recorded as `Same`, or as `Differs` with the reason and both
 //! results written out. A new difference fails the test, and so does a listed
 //! one that is gone: a change that closes a gap also moves its case to `Same`.
+//! Random folders and patterns look for a difference that no case lists.
 #![cfg(unix)]
 
 use std::collections::HashSet;
@@ -14,16 +15,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-use ocean_runtime::tools::grep::GrepTool;
-use ocean_runtime::types::AgentTool;
-use ocean_search::{
-    search_path, IgnoreRules, LineRule, PathOptions, PathOutput, PatternInterpretation,
-    PatternMode, SearchError, SearchLimits, SearchOptions,
+use ocean_runtime::tools::grep::{
+    GrepTool,
+    SearchEngine::{self, Classic, Native},
 };
+use ocean_runtime::types::{AgentTool, AgentToolResult};
+use proptest::{collection::vec, prelude::*, sample::select};
 use serde_json::{json, Value};
 
 // ---------------------------------------------------------------------------
-// One search, in one shape for both.
+// One search.
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -34,17 +35,16 @@ struct Row {
     text: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Found {
     /// In the order the search returned them.
     rows: Vec<Row>,
-    /// Number of matches, and whether it is exact.
+    /// Number of matches.
     total: usize,
-    exact: bool,
     /// The pattern was searched as plain text.
     literal: bool,
-    /// How the search says that it could not look everywhere.
-    failure: Option<&'static str>,
+    /// False when the search says that it could not look everywhere.
+    complete: bool,
 }
 
 impl Found {
@@ -73,10 +73,8 @@ impl Found {
         if self.literal {
             lines.push("literal".into());
         }
-        if let Some(failure) = self.failure {
-            lines.push(failure.into());
-        } else if !self.exact {
-            lines.push(format!("total at least {}", self.total));
+        if !self.complete {
+            lines.push("incomplete".into());
         } else if self.total != self.rows.len() {
             lines.push(format!("total {}", self.total));
         }
@@ -94,20 +92,33 @@ enum Page {
     Every(usize),
 }
 
-/// One call of the `grep` tool. Returns the rows and the next offset.
+/// One call of the `grep` tool.
+fn call(
+    engine: SearchEngine,
+    root: &Path,
+    pattern: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<AgentToolResult, String> {
+    let tool = GrepTool::for_cwd(root.to_path_buf()).with_engine(engine);
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(tool.execute(
+            "parity",
+            json!({"pattern": pattern, "path": root, "offset": offset, "max_matches": limit}),
+        ))
+}
+
+/// What one call found, and the next offset.
 fn grep_page(
+    engine: SearchEngine,
     root: &Path,
     pattern: &str,
     offset: usize,
     limit: usize,
 ) -> Result<(Found, Option<usize>), String> {
-    let result = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap()
-        .block_on(GrepTool::for_cwd(root.to_path_buf()).execute(
-            "parity",
-            json!({"pattern": pattern, "path": root, "offset": offset, "max_matches": limit}),
-        ))?;
+    let result = call(engine, root, pattern, offset, limit)?;
     let records = &result.details["records"];
     let number = |value: &Value| value.as_u64().unwrap() as usize;
     let shown = number(&records["shown"]["end"]) - number(&records["shown"]["start"]);
@@ -138,9 +149,8 @@ fn grep_page(
     let found = Found {
         rows,
         total: number(&records["observed"]),
-        exact: !records["total"].is_null(),
         literal: output.starts_with(note),
-        failure: records["total"].is_null().then_some("incomplete"),
+        complete: !records["total"].is_null(),
     };
     Ok((
         found,
@@ -156,98 +166,19 @@ fn relative(root: &Path, path: &str) -> String {
 }
 
 /// `grep` returns at most 20,000 bytes at a time, so "all" is several pages.
-fn grep(root: &Path, pattern: &str, page: Page) -> Found {
+fn grep(engine: SearchEngine, root: &Path, pattern: &str, page: Page) -> Found {
     let (offset, limit) = match page {
         Page::All => (0, usize::MAX),
         Page::One(offset, limit) => (offset, limit),
         Page::Every(limit) => (0, limit),
     };
-    let (mut found, mut next) = grep_page(root, pattern, offset + 1, limit).unwrap();
+    let (mut found, mut next) = grep_page(engine, root, pattern, offset + 1, limit).unwrap();
     while let (Some(offset), Page::All | Page::Every(_)) = (next, page) {
         let more;
-        (more, next) = grep_page(root, pattern, offset, limit).unwrap();
+        (more, next) = grep_page(engine, root, pattern, offset, limit).unwrap();
         found.rows.extend(more.rows);
     }
     found
-}
-
-fn engine_page(
-    root: &Path,
-    pattern: &str,
-    offset: usize,
-    limit: usize,
-    limits: &SearchLimits,
-) -> Found {
-    let mut options = PathOptions::new(
-        root,
-        SearchOptions {
-            pattern: pattern.to_owned(),
-            pattern_mode: PatternMode::RegexOrLiteral,
-            line_rule: LineRule::RustLines,
-            offset: offset as u64,
-            limit: limit as u64,
-            limits: limits.clone(),
-            ..SearchOptions::default()
-        },
-    );
-    options.include_hidden = false;
-    options.use_gitignore = true;
-    options.ignore_rules = IgnoreRules::Git;
-    options.skip_node_modules = false;
-    options.resolve_root = true;
-    let result = match search_path(&options) {
-        Ok(result) => result,
-        Err(error) => {
-            return Found {
-                failure: Some(match error {
-                    SearchError::Root { .. } => "error: root",
-                    SearchError::InvalidRequest(_) => "error: request",
-                    _ => "error: other",
-                }),
-                ..Found::default()
-            }
-        }
-    };
-    let PathOutput::Content(rows) = result.output else {
-        unreachable!("content was requested");
-    };
-    let skipped = result.summary.skipped;
-    let failed = skipped.directory_errors
-        + skipped.open_errors
-        + skipped.read_errors
-        + skipped.search_errors;
-    Found {
-        rows: rows
-            .into_iter()
-            .map(|row| Row {
-                path: row.file.display_relative,
-                line: row.matched.line.line_number,
-                text: row.matched.line.text,
-            })
-            .collect(),
-        total: result.summary.matches_seen as usize,
-        exact: !result.summary.limit_reached,
-        literal: result.interpretation != PatternInterpretation::Regex,
-        failure: (failed > 0).then_some("incomplete"),
-    }
-}
-
-fn engine(root: &Path, pattern: &str, page: Page, limits: &SearchLimits) -> Found {
-    match page {
-        Page::All => engine_page(root, pattern, 0, limits.max_global_items, limits),
-        Page::One(offset, limit) => engine_page(root, pattern, offset, limit, limits),
-        Page::Every(limit) => {
-            let mut found = engine_page(root, pattern, 0, limit, limits);
-            let mut last = found.rows.len();
-            while last == limit {
-                let more = engine_page(root, pattern, found.rows.len(), limit, limits);
-                last = more.rows.len();
-                found.rows.extend(more.rows);
-                (found.total, found.exact) = (more.total, more.exact);
-            }
-            found
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -256,7 +187,7 @@ fn engine(root: &Path, pattern: &str, page: Page, limits: &SearchLimits) -> Foun
 
 enum Expect {
     Same(&'static [&'static str]),
-    /// The reason, what `grep` finds and what the engine finds.
+    /// The reason, what `classic` finds and what `native` finds.
     Differs(
         &'static str,
         &'static [&'static str],
@@ -274,7 +205,6 @@ struct Case {
     path: &'static str,
     pattern: &'static str,
     page: Page,
-    limits: SearchLimits,
     expect: Expect,
 }
 
@@ -287,7 +217,6 @@ fn case(name: impl Into<String>, layout: &'static str, expect: Expect) -> Case {
         path: "",
         pattern: "foo",
         page: Page::All,
-        limits: SearchLimits::default(),
         expect,
     }
 }
@@ -303,10 +232,6 @@ impl Case {
 
     fn page(self, page: Page) -> Self {
         Self { page, ..self }
-    }
-
-    fn limits(self, limits: SearchLimits) -> Self {
-        Self { limits, ..self }
     }
 
     fn extra(self, extra: impl Fn(&Path) + 'static) -> Self {
@@ -334,31 +259,32 @@ impl Case {
         }
         (self.extra)(&dir);
         let root = dir.join(self.path);
-        let found = grep(&root, self.pattern, self.page);
-        assert_eq!(files(&found), in_disk_order(&root, &found), "{}", self.name);
-        let engine = engine(&root, self.pattern, self.page, &self.limits);
-        let mut sorted = files(&engine);
+        let classic = grep(Classic, &root, self.pattern, self.page);
+        let listed = in_disk_order(&root, &classic);
+        assert_eq!(files(&classic), listed, "{}", self.name);
+        let native = grep(Native, &root, self.pattern, self.page);
+        let mut sorted = files(&native);
         sorted.sort();
-        assert_eq!(files(&engine), sorted, "{}: not in path order", self.name);
+        assert_eq!(files(&native), sorted, "{}: not in path order", self.name);
         // Let the temporary folder go, whatever a case locked in it.
         let _ = fs::set_permissions(dir.join("locked"), fs::Permissions::from_mode(0o700));
-        (found, engine)
+        (classic, native)
     }
 
-    fn check(&self, grep: &Found, engine: &Found) -> Result<(), String> {
-        let (grep, engine) = (grep.lines(), engine.lines());
-        let (reason, expected_grep, expected_engine) = match self.expect {
+    fn check(&self, classic: &Found, native: &Found) -> Result<(), String> {
+        let (classic, native) = (classic.lines(), native.lines());
+        let (reason, expected_classic, expected_native) = match self.expect {
             Same(rows) => ("same", rows, rows),
-            Differs(reason, grep, engine) => (reason, grep, engine),
+            Differs(reason, classic, native) => (reason, classic, native),
         };
-        if grep == expected_grep && engine == expected_engine {
+        if classic == expected_classic && native == expected_native {
             // A listed difference must be one.
-            if matches!(self.expect, Differs(..)) == (grep != engine) {
+            if matches!(self.expect, Differs(..)) == (classic != native) {
                 return Ok(());
             }
         }
         Err(format!(
-            "{} ({reason})\n  grep   {grep:?}\n  engine {engine:?}\n",
+            "{} ({reason})\n  classic {classic:?}\n  native  {native:?}\n",
             self.name
         ))
     }
@@ -371,30 +297,30 @@ fn files(found: &Found) -> Vec<&str> {
     files
 }
 
-/// The same files in the order the file system lists them. `grep` keeps that
-/// order; the engine sorts by path. This is an accepted difference.
+/// The same files in the order the file system lists them. `classic` keeps that
+/// order; `native` sorts by path. This is an accepted difference.
 fn in_disk_order<'a>(root: &Path, found: &'a Found) -> Vec<&'a str> {
-    fn walk(root: &Path, folder: &Path, listed: &mut Vec<String>) {
-        for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
-            if entry.file_type().unwrap().is_dir() {
-                walk(root, &entry.path(), listed);
-            } else {
-                let path = entry.path();
-                let path = path.strip_prefix(root).unwrap();
-                listed.push(path.to_str().unwrap().to_owned());
-            }
-        }
-    }
     let files = files(found);
     if files.len() < 2 {
         return files;
     }
     let mut listed = Vec::new();
-    walk(root, root, &mut listed);
+    list(root, root, &mut listed);
     listed
         .iter()
         .filter_map(|path| files.iter().find(|file| *file == path).copied())
         .collect()
+}
+
+/// Everything below `folder`, relative to `root`. Links are not followed.
+fn list(root: &Path, folder: &Path, listed: &mut Vec<String>) {
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let path = entry.path();
+        listed.push(path.strip_prefix(root).unwrap().to_str().unwrap().into());
+        if entry.file_type().unwrap().is_dir() {
+            list(root, &path, listed);
+        }
+    }
 }
 
 /// An empty folder that is in no repository, as the cases expect.
@@ -418,7 +344,7 @@ fn write(dir: &Path, path: &str, content: impl AsRef<[u8]>) {
 
 const NONE: &[&str] = &[];
 
-/// `.git/HEAD=x` makes a folder a repository for both searches.
+/// `.git/HEAD=x` makes a folder a repository for both engines.
 fn ignore_rules() -> Vec<Case> {
     vec![
         case(
@@ -454,6 +380,21 @@ fn ignore_rules() -> Vec<Case> {
         )
         .at("root"),
         case(
+            "a broken rule above the root",
+            ".git/HEAD=x .gitignore={a root/keep=foo",
+            Differs(
+                "classic calls a result incomplete when it cannot read a rule above the root",
+                &["keep:1:foo", "incomplete"],
+                &["keep:1:foo"],
+            ),
+        )
+        .at("root"),
+        case(
+            "a broken rule in the root",
+            ".git/HEAD=x .gitignore={a keep=foo",
+            Same(&["keep:1:foo"]),
+        ),
+        case(
             "re-included hidden file",
             ".ignore=!.shown .shown=foo .hidden=foo",
             Same(&[".shown:1:foo"]),
@@ -462,10 +403,21 @@ fn ignore_rules() -> Vec<Case> {
             "!.* with a .git folder",
             ".git/HEAD=x .git/note=foo .ignore=!.* keep=foo",
             Differs(
-                "the engine never searches a .git folder",
+                "native searches no .git folder that it finds",
                 &[".git/note:1:foo", "keep:1:foo"],
                 &["keep:1:foo"],
             ),
+        ),
+        case(
+            "naming the .git folder",
+            ".git/HEAD=x .git/note=foo",
+            Same(&["note:1:foo"]),
+        )
+        .at(".git"),
+        case(
+            ".gitignore inside a Jujutsu repository",
+            ".jj/repo/x=x .gitignore=skip skip=foo keep=foo",
+            Same(&["keep:1:foo"]),
         ),
         case(
             "naming an ignored folder, rule target/",
@@ -493,6 +445,12 @@ fn ignore_rules() -> Vec<Case> {
     ]
 }
 
+/// Opening a named pipe for reading waits for a writer.
+fn pipe(dir: &Path) {
+    let path = std::ffi::CString::new(dir.join("pipe").to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+}
+
 fn typed_paths() -> Vec<Case> {
     vec![
         case(
@@ -508,6 +466,15 @@ fn typed_paths() -> Vec<Case> {
             Same(&["two:1:foo"]),
         )
         .at("links/link/sub"),
+        case("a hidden file", ".hidden=foo", Same(&[".hidden:1:foo"])).at(".hidden"),
+        case(
+            "an ignored file",
+            ".git/HEAD=x .gitignore=skip skip=foo",
+            Same(&["skip:1:foo"]),
+        )
+        .at("skip"),
+        case("a file with a slash", "a=foo", Same(&["incomplete"])).at("a/"),
+        case("a named pipe", "", Same(NONE)).at("pipe").extra(pipe),
     ]
 }
 
@@ -525,7 +492,7 @@ fn file_kinds() -> Vec<Case> {
             "zero byte",
             "",
             Differs(
-                "the engine treats a zero byte as binary",
+                "native treats a zero byte as binary",
                 &["a:1:foo\\0bar"],
                 NONE,
             ),
@@ -535,7 +502,7 @@ fn file_kinds() -> Vec<Case> {
             "Latin-1",
             "",
             Differs(
-                "grep skips a file that is not UTF-8",
+                "classic skips a file that is not UTF-8",
                 NONE,
                 &["a:1:foo", "a:2:caf\u{fffd} foo"],
             ),
@@ -545,7 +512,7 @@ fn file_kinds() -> Vec<Case> {
             "UTF-8 with a byte-order mark",
             "",
             Differs(
-                "grep keeps the byte-order mark in the first line",
+                "classic keeps the byte-order mark in the first line",
                 NONE,
                 &["a:1:foo"],
             ),
@@ -559,13 +526,10 @@ fn file_kinds() -> Vec<Case> {
         case(
             "a line over 500 characters",
             "",
-            Differs(
-                "grep shows the first 500 characters of a line",
-                &["a:1:<516 characters, clipped>"],
-                &["a:1:<600 characters>"],
-            ),
+            Same(&["a:1:<516 characters, clipped>"]),
         )
         .file("a", long),
+        case("named pipe", "a=foo", Same(&["a:1:foo"])).extra(pipe),
     ]
 }
 
@@ -575,11 +539,17 @@ fn links() -> Vec<Case> {
             "link to a file",
             "a=foo link->a",
             Differs(
-                "the engine does not read links to files",
+                "native does not read links to files",
                 &["a:1:foo", "link:1:foo"],
                 &["a:1:foo"],
             ),
         ),
+        case(
+            "link to a file outside the root",
+            "a=foo root/link->../a",
+            Differs("native does not read links to files", &["link:1:foo"], NONE),
+        )
+        .at("root"),
         case(
             "link to a folder",
             "real/a=foo link->real",
@@ -596,6 +566,12 @@ fn links() -> Vec<Case> {
             "the root is a link to a file",
             "a=foo link->a",
             Same(&["link:1:foo"]),
+        )
+        .at("link"),
+        case(
+            "the root is a broken link",
+            "link->missing",
+            Same(&["incomplete"]),
         )
         .at("link"),
     ]
@@ -616,58 +592,24 @@ fn paging() -> Vec<Case> {
             "a-b/x=foo a/x=foo a.rs=foo",
             Same(&["a-b/x:1:foo", "a.rs:1:foo", "a/x:1:foo"]),
         ),
-        case(
-            "limit 0",
-            "",
-            Differs(
-                "the engine does not search for a limit of 0",
-                &["total 2"],
-                NONE,
-            ),
-        )
-        .file("a", "foo\nfoo\n")
-        .page(Page::One(0, 0)),
-        case(
-            "limit 1",
-            "",
-            Differs(
-                "the engine's total is not exact",
-                &["a:1:foo", "total 2"],
-                &["a:1:foo", "total at least 2"],
-            ),
-        )
-        .file("a", "foo\nfoo\n")
-        .page(Page::One(0, 1)),
+        case("limit 0", "", Same(&["total 2"]))
+            .file("a", "foo\nfoo\n")
+            .page(Page::One(0, 0)),
+        case("limit 1", "", Same(&["a:1:foo", "total 2"]))
+            .file("a", "foo\nfoo\n")
+            .page(Page::One(0, 1)),
         five(case("offsets across files", "c=foo", Same(FIVE))).page(Page::Every(1)),
         case(
             "the last of 31,251 matches in one file",
             "",
-            Differs(
-                "the engine keeps a limited number of matches per file",
-                &["a:31251:foo", "total 31251"],
-                &["total at least 31251"],
-            ),
+            Same(&["a:31251:foo", "total 31251"]),
         )
         .file("a", "foo\n".repeat(31_251))
-        .page(Page::One(31_250, 1))
-        // The most per file that the engine accepts for 32 files at a time.
-        .limits(SearchLimits {
-            path_window: 32,
-            max_matches_per_file: 31_250,
-            ..SearchLimits::default()
-        }),
-        five(case(
-            "more files than the engine accepts",
-            "c=foo",
-            Differs(
-                "the engine refuses a folder with too many files",
-                FIVE,
-                &["error: request"],
-            ),
-        ))
-        .limits(SearchLimits {
-            max_global_items: 2,
-            ..SearchLimits::default()
+        .page(Page::One(31_250, 1)),
+        case("one match in 10,001 files", "z=foo", Same(&["z:1:foo"])).extra(|dir| {
+            for file in 0..10_000 {
+                write(dir, &file.to_string(), "bar\n");
+            }
         }),
     ]
 }
@@ -712,8 +654,31 @@ fn carriage_returns() -> Vec<Case> {
 }
 
 fn patterns() -> Vec<Case> {
-    const GROUP: &str = "the engine compiles a pattern inside a group, which closes this one";
-    [
+    let mut cases = vec![
+        // Valid only for bytes that need not be UTF-8.
+        case("any byte", "", Same(&["a:1:(?-u:.)foo", "literal"]))
+            .file("a", "(?-u:.)foo\nxfoo\n")
+            .pattern("(?-u:.)foo"),
+        case(
+            "a comment at the end",
+            "",
+            Same(&["a:1:foo", "a:2:foo # note"]),
+        )
+        .file("a", "foo\nfoo # note\nbar\n")
+        .pattern("(?x)foo # note"),
+        case(
+            "between the two bytes of a character",
+            "",
+            Differs(
+                "classic finds an empty match only between characters",
+                NONE,
+                &["a:1:a\u{e9}a"],
+            ),
+        )
+        .file("a", "a\u{e9}a\n")
+        .pattern("(?-u:\\B)"),
+    ];
+    let one_file = [
         ("^foo", Same(&["a:1:foo", "a:4:foo( a)|(b"])),
         ("^$", Same(&["a:3:"])),
         (
@@ -730,14 +695,7 @@ fn patterns() -> Vec<Case> {
         ("foo\\nbar", Same(NONE)),
         ("foo\\n?", Same(&["a:1:foo", "a:4:foo( a)|(b"])),
         ("foo(", Same(&["a:4:foo( a)|(b", "literal"])),
-        (
-            "a)|(b",
-            Differs(
-                GROUP,
-                &["a:4:foo( a)|(b", "literal"],
-                &["a:2:bar", "a:4:foo( a)|(b"],
-            ),
-        ),
+        ("a)|(b", Same(&["a:4:foo( a)|(b", "literal"])),
         ("\\bfoo\\b", Same(&["a:1:foo", "a:4:foo( a)|(b"])),
         ("(?i)foo", Same(&["a:1:foo", "a:4:foo( a)|(b", "a:5:FOOD"])),
         ("foo\\z", Same(&["a:1:foo"])),
@@ -751,46 +709,64 @@ fn patterns() -> Vec<Case> {
                 "a:6:\u{e9}",
             ]),
         ),
-    ]
-    .into_iter()
-    .map(|(pattern, expect)| {
+    ];
+    cases.extend(one_file.into_iter().map(|(pattern, expect)| {
         case(format!("pattern {pattern:?}"), "", expect)
             .file("a", "foo\nbar\n\nfoo( a)|(b\nFOOD\n\u{e9}\n")
             .pattern(pattern)
-    })
-    .collect()
+    }));
+    cases
 }
 
 fn errors() -> Vec<Case> {
-    let mut cases = vec![case(
-        "missing root",
-        "",
-        Differs(
-            "grep reports an incomplete result, the engine an error",
-            &["incomplete"],
-            &["error: root"],
-        ),
-    )
-    .at("missing")];
-    // Root can read every folder.
+    let mut cases = vec![case("missing root", "", Same(&["incomplete"])).at("missing")];
+    // Root can read everything.
     if unsafe { libc::geteuid() } != 0 {
-        cases.push(
+        let lock = |dir: &Path| {
+            let locked = fs::Permissions::from_mode(0o000);
+            fs::set_permissions(dir.join("locked"), locked).unwrap();
+        };
+        cases.extend([
             case(
                 "unreadable folder",
                 "a=foo locked/b=foo",
                 Same(&["a:1:foo", "incomplete"]),
             )
-            .extra(|dir| {
-                let locked = fs::Permissions::from_mode(0o000);
-                fs::set_permissions(dir.join("locked"), locked).unwrap();
+            .extra(lock),
+            case(
+                "the root is unreadable",
+                "locked/b=foo",
+                Same(&["incomplete"]),
+            )
+            .at("locked")
+            .extra(lock),
+            case(
+                "unreadable file",
+                "a=foo locked=foo",
+                Same(&["a:1:foo", "incomplete"]),
+            )
+            .extra(lock),
+            case(
+                "unreadable file over 4 MiB",
+                "a=foo",
+                Differs(
+                    "native opens a file before it looks at the size",
+                    &["a:1:foo"],
+                    &["a:1:foo", "incomplete"],
+                ),
+            )
+            .extra(move |dir| {
+                let file = fs::File::create(dir.join("locked")).unwrap();
+                file.set_len(4 * 1024 * 1024 + 1).unwrap();
+                lock(dir);
             }),
-        );
+        ]);
     }
     cases
 }
 
 /// Run a test again in a child process with an empty home, so that neither
-/// search sees the ignore rules of whoever runs it.
+/// engine sees the ignore rules of whoever runs it.
 fn in_an_empty_home(test: &str, body: impl FnOnce()) {
     const CHILD: &str = "OCEAN_SEARCH_PARITY_CHILD";
     if std::env::var_os(CHILD).is_some() {
@@ -829,8 +805,8 @@ fn corpus() {
         .into_iter()
         .flatten()
         {
-            let (grep, engine) = case.run();
-            if let Err(difference) = case.check(&grep, &engine) {
+            let (classic, native) = case.run();
+            if let Err(difference) = case.check(&classic, &native) {
                 wrong.push_str(&difference);
             }
         }
@@ -838,31 +814,31 @@ fn corpus() {
     });
 }
 
-/// Planted: a row the engine loses, a row it invents, lines of one file in the
-/// wrong order in either search, and a listed difference that is gone.
+/// Planted: a row `native` loses, a row it invents, lines of one file in the
+/// wrong order in either engine, and a listed difference that is gone.
 #[test]
 fn an_unlisted_difference_fails() {
     let rows = &["a:1:foo", "a:2:foo", "b:1:foo"];
     let same = case("same", "b=foo", Same(rows)).file("a", "foo\nfoo\n");
-    let (grep, engine) = same.run();
-    assert_eq!(same.check(&grep, &engine), Ok(()));
-    let mut shorter = engine.clone();
+    let (classic, native) = same.run();
+    assert_eq!(same.check(&classic, &native), Ok(()));
+    let mut shorter = native.clone();
     shorter.rows.pop();
-    assert!(same.check(&grep, &shorter).is_err());
-    let mut longer = engine.clone();
+    assert!(same.check(&classic, &shorter).is_err());
+    let mut longer = native.clone();
     longer.rows.push(longer.rows[0].clone());
-    assert!(same.check(&grep, &longer).is_err());
+    assert!(same.check(&classic, &longer).is_err());
     let swapped = |found: &Found| {
         let mut found = found.clone();
         let first = found.rows.iter().position(|row| row.path == "a").unwrap();
         found.rows.swap(first, first + 1);
         found
     };
-    assert!(same.check(&grep, &swapped(&engine)).is_err());
-    assert!(same.check(&swapped(&grep), &engine).is_err());
+    assert!(same.check(&classic, &swapped(&native)).is_err());
+    assert!(same.check(&swapped(&classic), &native).is_err());
 
     let listed = case("listed", "", Differs("reason", rows, rows));
-    assert!(listed.check(&grep, &engine).is_err());
+    assert!(listed.check(&classic, &native).is_err());
 }
 
 /// Inside a repository the cases outside one would fail without a reason.
@@ -885,6 +861,163 @@ fn a_temporary_folder_inside_a_repository_is_named_as_the_cause() {
 }
 
 // ---------------------------------------------------------------------------
+// Random searches.
+// ---------------------------------------------------------------------------
+
+/// `native` finds exactly what `classic` finds outside of `.git` folders and
+/// links to files, so it shows no line that `classic` does not. The folders here
+/// hold nothing unreadable.
+fn assert_as_strict(root: &Path, pattern: &str) -> Result<(), TestCaseError> {
+    let sorted = |engine| {
+        let mut found = grep(engine, root, pattern, Page::All);
+        found.rows.sort();
+        found
+    };
+    let mut expected = sorted(Classic);
+    if root.is_dir() {
+        expected.rows.retain(|row| {
+            let in_git = row.path.split('/').any(|name| name == ".git");
+            !in_git && !root.join(&row.path).is_symlink()
+        });
+        expected.total = expected.rows.len();
+    }
+    // `classic` also calls a result incomplete for a broken rule above the root.
+    expected.complete = root.exists();
+    prop_assert_eq!(expected, sorted(Native), "{}", root.display());
+    Ok(())
+}
+
+fn random() -> ProptestConfig {
+    ProptestConfig {
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    }
+}
+
+fn random_text(pieces: &'static [&'static str]) -> impl Strategy<Value = String> {
+    vec(select(pieces), 0..9).prop_map(|pieces| pieces.concat())
+}
+
+fn random_path() -> impl Strategy<Value = String> {
+    const NAMES: &[&str] = &[
+        ".git",
+        ".jj",
+        ".hidden",
+        "node_modules",
+        "global",
+        "a",
+        "b",
+        "a.b",
+        "\u{e9}",
+    ];
+    vec(select(NAMES), 1..4).prop_map(|names| names.join("/"))
+}
+
+/// A path and its content.
+fn random_file() -> impl Strategy<Value = (String, String)> {
+    const STARTS: &[&str] = &["", "!", "/", "!/", "**/", "!**/", "a/", "\\"];
+    const NAMES: &[&str] = &[
+        "a", "b", "a.b", "\u{e9}", ".git", ".hidden", "global", "*", ".*", "*.b", "a*", "[ab]",
+        "[!a]", "{a,b}", "?", "#",
+    ];
+    const ENDS: &[&str] = &["", "/", "/*", "/**", "/b", "/**/b", " "];
+    const IGNORE_FILES: &[&str] = &[".gitignore", ".ignore", ".git/info/exclude"];
+    let rule = (select(STARTS), select(NAMES), select(ENDS))
+        .prop_map(|(start, name, end)| format!("{start}{name}{end}\n"));
+    let folder = || prop_oneof![Just(String::from(".")), random_path()];
+    let rules = (folder(), select(IGNORE_FILES), vec(rule, 1..4))
+        .prop_map(|(folder, name, rules)| (format!("{folder}/{name}"), rules.concat()));
+    let repository = folder().prop_map(|folder| (format!("{folder}/.git/HEAD"), "foo\n".into()));
+    let file = random_path().prop_map(|path| (path, "foo\n".into()));
+    prop_oneof![4 => file, 2 => rules, 1 => repository]
+}
+
+#[test]
+fn random_folders() {
+    in_an_empty_home("random_folders", || {
+        // Git's own ignore file, for every repository of this child process.
+        let settings = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap());
+        write(&settings, "git/ignore", "global\n");
+        proptest!(random(), |(
+            files in vec(random_file(), 1..16),
+            links in vec((random_path(), random_path()), 0..3),
+            root in any::<prop::sample::Index>(),
+            suffix in select(&["", "/", "/.", "/..", "/../a"][..]),
+        )| {
+            let (_guard, dir) = temporary_folder();
+            // One folder down, so that `..` stays in the temporary folder.
+            let top = dir.join("top");
+            // Not every file fits: `a` and `a/b` cannot both be one.
+            for (path, content) in files {
+                let path = top.join(path);
+                if fs::create_dir_all(path.parent().unwrap()).is_ok() {
+                    let _ = fs::write(path, content);
+                }
+            }
+            for (path, target) in links {
+                let path = top.join(path);
+                if fs::create_dir_all(path.parent().unwrap()).is_ok() {
+                    let _ = symlink(top.join(target), path);
+                }
+            }
+            let mut roots = vec![String::from(".")];
+            list(&top, &top, &mut roots);
+            roots.sort();
+            let root = top.join(root.get(&roots));
+            // At random, macOS says that `link/` is there when it links to a file.
+            let suffix = if root.is_symlink() && root.is_file() { "" } else { suffix };
+            let root = PathBuf::from(format!("{}{suffix}", root.display()));
+            assert_as_strict(&root, "foo")?;
+        });
+    });
+}
+
+/// More files than one window of `native` holds, and more matches in one file
+/// than its share of a window.
+#[test]
+fn several_windows_of_files() {
+    let (_guard, dir) = temporary_folder();
+    for file in 0..600 {
+        let path = format!("{}/{file}", file % 7);
+        write(&dir, &path, "foo\n".repeat(file % 5));
+    }
+    write(&dir, "3/many", "foo\n".repeat(200));
+    assert_as_strict(&dir, "foo").unwrap();
+}
+
+/// The output for one file is the same, byte for byte.
+#[test]
+fn random_patterns() {
+    const PATTERN: &[&str] = &[
+        "a", "b", "\u{e9}", "\\x{e9}", ".", "^", "$", "\\b", "\\B", "\\A", "\\z", "\\s", "\\S",
+        "\\w", "\\pL", "\\r", "\\n", "\r", "\n", " ", "#", "|", "(", ")", "*", "+", "?", "{2}",
+        "[^a]", "[", "]", "\\", "(?i)", "(?m)", "(?s)", "(?x)", "(?R)", "(?U)", "(?-u)", "(?:",
+        "(?mR:$)",
+    ];
+    const TEXT: &[&str] = &[
+        "a", "b", "A", "\u{e9}", "\u{c9}", "\u{85}", "\u{2028}", "\r", "\n", "\r\n", "\r\r\n", " ",
+        "#", "(", ")", "\\",
+    ];
+    in_an_empty_home("random_patterns", || {
+        let (_guard, dir) = temporary_folder();
+        let file = dir.join("a");
+        proptest!(random(), |(pattern in random_text(PATTERN), text in random_text(TEXT))| {
+            // The listed difference between the bytes of one character.
+            if pattern.contains("(?-u)") && pattern.contains("\\B") {
+                return Ok(());
+            }
+            fs::write(&file, text).unwrap();
+            let output = |engine| {
+                let result = call(engine, &file, &pattern, 1, 200).unwrap();
+                let text = result.content[0].as_text().unwrap().to_owned();
+                (text, result.details["records"].clone())
+            };
+            prop_assert_eq!(output(Classic), output(Native));
+        });
+    });
+}
+
+// ---------------------------------------------------------------------------
 // Replaying recorded searches on a real folder.
 // ---------------------------------------------------------------------------
 
@@ -892,7 +1025,7 @@ fn a_temporary_folder_inside_a_repository_is_named_as_the_cause() {
 /// reading its rows here.
 const REPLAY_PAGES: usize = 50;
 
-/// Why the engine has no row for a line that `grep` found.
+/// Why `native` has no row for a line that `classic` found.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Cause {
     Link,
@@ -916,20 +1049,25 @@ fn cause(root: &Path, path: &str) -> Cause {
     }
 }
 
+/// The rows of the first pages, and the milliseconds that one page takes.
+fn timed(engine: SearchEngine, root: &Path, pattern: &str) -> Result<(Found, u128), String> {
+    let (mut found, mut next) = grep_page(engine, root, pattern, 1, usize::MAX)?;
+    for _ in 1..REPLAY_PAGES {
+        let Some(offset) = next else { break };
+        let more;
+        (more, next) = grep_page(engine, root, pattern, offset, usize::MAX)?;
+        found.rows.extend(more.rows);
+    }
+    // The files are in the cache by now, for either engine.
+    let start = Instant::now();
+    grep_page(engine, root, pattern, 1, usize::MAX)?;
+    Ok((found, start.elapsed().as_millis()))
+}
+
 /// Run every `{"pattern", "path"}` line of `replay` in both. The report names
 /// a search only by its line number, so it can be shared when the searches and
 /// the folder cannot.
 fn replay(root: &Path, replay: &str) -> String {
-    let limits = SearchLimits {
-        max_global_matches: 1_000_000,
-        max_global_items: 1_000_000,
-        max_matches_per_file: 31_250,
-        max_reported_files: 1_000_000,
-        max_line_bytes: 4 * 1024 * 1024,
-        max_result_text_bytes: 256 * 1024 * 1024,
-        path_window: 32,
-        ..SearchLimits::default()
-    };
     let mut report = String::new();
     let mut unexplained = 0;
     for (index, line) in replay.lines().enumerate() {
@@ -941,59 +1079,40 @@ fn replay(root: &Path, replay: &str) -> String {
             continue;
         };
         let root = root.join(path);
-
-        let start = Instant::now();
-        let Ok((mut found, mut next)) = grep_page(&root, pattern, 1, usize::MAX) else {
-            report.push_str("grep failed\n");
+        let mut both = Vec::new();
+        for (name, engine) in [("classic", Classic), ("native", Native)] {
+            let Ok((found, time)) = timed(engine, &root, pattern) else {
+                write!(report, "{name} failed; ").unwrap();
+                continue;
+            };
+            let incomplete = if found.complete { "" } else { " (incomplete)" };
+            write!(report, "{name} {} in {time} ms{incomplete}; ", found.total).unwrap();
+            // The two orders differ, so only all rows can be compared.
+            if found.rows.len() == found.total {
+                let rows = found.rows.into_iter().map(|row| (row.path, row.line));
+                both.push(rows.collect::<HashSet<_>>());
+            }
+        }
+        let [classic, native] = &both[..] else {
+            report.push_str("rows not compared\n");
             continue;
         };
-        let grep_time = start.elapsed().as_millis();
-        for _ in 1..REPLAY_PAGES {
-            let Some(offset) = next else { break };
-            let Ok((more, after)) = grep_page(&root, pattern, offset, usize::MAX) else {
-                break;
-            };
-            found.rows.extend(more.rows);
-            next = after;
-        }
-        let start = Instant::now();
-        let engine = engine(&root, pattern, Page::All, &limits);
-        let engine_time = start.elapsed().as_millis();
-
-        let key = |row: &Row| (row.path.clone(), row.line);
-        let in_grep: HashSet<_> = found.rows.iter().map(key).collect();
-        let in_engine: HashSet<_> = engine.rows.iter().map(key).collect();
-        let causes: Vec<_> = in_grep
-            .difference(&in_engine)
+        let causes: Vec<_> = classic
+            .difference(native)
             .map(|(path, _)| cause(&root, path))
             .collect();
         let count = |cause| causes.iter().filter(|other| **other == cause).count();
         unexplained += count(Cause::Neither);
-        for (name, found, time) in [
-            ("grep", &found, grep_time),
-            ("engine", &engine, engine_time),
-        ] {
-            let exact = if found.exact { "" } else { "at least " };
-            write!(report, "{name} {exact}{} in {time} ms", found.total).unwrap();
-            if let Some(failure) = found.failure {
-                write!(report, " ({failure})").unwrap();
-            }
-            report.push_str("; ");
-        }
-        write!(
+        writeln!(
             report,
-            "only grep {} (link {}, zero byte {}, neither {}); only engine ",
+            "only classic {} (link {}, zero byte {}, neither {}); only native {}",
             causes.len(),
             count(Cause::Link),
             count(Cause::ZeroByte),
             count(Cause::Neither),
+            native.difference(classic).count(),
         )
         .unwrap();
-        if found.rows.len() == found.total {
-            writeln!(report, "{}", in_engine.difference(&in_grep).count()).unwrap();
-        } else {
-            writeln!(report, "unknown, compared {} rows", found.rows.len()).unwrap();
-        }
     }
     writeln!(report, "unexplained rows: {unexplained}").unwrap();
     report
@@ -1007,7 +1126,7 @@ fn replay_output_is_private() {
         write(&root, "secret-folder/secret-a", secret);
         write(&root, "secret-folder/secret-zero", "secret-word\0\n");
         symlink("secret-a", root.join("secret-folder/secret-link")).unwrap();
-        // The planted difference: only grep searches a .git folder.
+        // The planted difference: only `classic` searches a .git folder.
         write(&root, "secret-folder/.ignore", "!.*\n");
         write(&root, "secret-folder/.git/secret-note", secret.repeat(2));
         let searches = [
@@ -1019,10 +1138,10 @@ fn replay_output_is_private() {
         let lines: Vec<&str> = report.lines().collect();
         assert_eq!(lines.len(), 4, "{report}");
         assert!(
-            lines[0].contains("only grep 4 (link 1, zero byte 1, neither 2); only engine 0"),
+            lines[0].contains("only classic 4 (link 1, zero byte 1, neither 2); only native 0"),
             "{report}"
         );
-        assert!(lines[1].contains("(incomplete)") && lines[1].contains("(error: root)"));
+        assert_eq!(lines[1].matches("(incomplete)").count(), 2, "{report}");
         assert_eq!(lines[2], "line 3: not a pattern and a path");
         assert_eq!(lines[3], "unexplained rows: 2");
         assert!(!report.contains("secret"), "{report}");
