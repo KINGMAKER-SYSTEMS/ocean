@@ -41,47 +41,45 @@ invocation remains deferred; catalog metadata grants no execution authority.
 Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon project_compat_command`
 and `cargo test --locked -p ocean-daemon --bin ocean-daemon router_contract`.
 
-## Device action registry validation (#588, #599, #597)
+## Device actions (#526)
 
-`src/device_actions/registry.rs` loads daemon-owned `devices.toml` and validates
-fixed argv templates and typed arguments. Its crate-visible loader and exact
-grant lookup support `room_agent_authority.rs`. Room tool execution uses that
-registry and the dedicated-identity transport in `src/device_actions/ssh.rs`.
-Before constructing argv, the registry rejects argument slot values that start
-with `-`, even if the declared enum or pattern permits them. The argv template
-sets the positions of fixed command words and the binding-supplied requester.
-Binding projections always include `device_action_grants` (empty or effective
-registry-backed operator grants). Package previews publish the same additive list
-as eligible declarations only; the nested binding retains held grants. Neither
-projection includes SSH aliases, identity paths or argv. The daemon-generated
-`room_wire_fixtures` test writes empty and populated preview and binding
-responses to `tests/fixtures/room-wire/`. The populated fixtures show two
-eligible declarations in the preview and one operator-held grant in the binding.
-Missing/invalid registry authority and unrequested or unknown grants fail closed.
-The operator reference is `../../docs/DEVICE_ACTIONS.md`; the inert
-`../../docs/devices.toml.example` is loaded by the focused
-`checked_in_device_example_loads_through_production_registry` test, which checks
-all eight action contracts without transport or live device calls.
-The SSH transport explicitly enables public-key authentication and disables
-password, keyboard-interactive, GSSAPI and hostbased authentication; its exact
-argv fixture also pins no-agent/no-multiplexing and normal host verification.
-The shell stub emits JSON through a constant `printf` format so the fixture is
-portable across `/bin/sh` implementations while retaining the complete argv
-assertion.
-The Unix SSH tests cover alias syntax and length, lossy stderr decoding and
-its 2048-character limit, and shell quoting of individual remote words.
-Validate transport changes with `cargo test --locked -p ocean-daemon --bin ocean-daemon device_actions::ssh`.
-Focused checks: `cargo test --locked -p ocean-daemon device_actions::registry::tests`
-and `cargo test --locked -p ocean-daemon device_grants_require_registry_and_exact_package_request`.
+`src/device_actions/` and `src/device_actions.rs` run agreed actions on other
+machines over SSH. The reference for a person is `../../docs/DEVICE_ACTIONS.md`.
 
-Device attempt audit payloads (#601) contain only input kind, up to 16
-checked ASCII argument-name slugs, and an omission flag (1136 serialized bytes
-maximum); values and argv never reach ledger or Room audit content. Reasons
-are attached only at dispatch and serialized only for settled non-refusals.
-Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon device_actions`.
-
-Quota admission (#602) uses bounded durable per-key snapshots beside the audit
-ledger; streamed legacy migration retains usage and unfinished-dispatch fences.
+- `registry.rs` takes daemon-owned `devices.toml` whole or not at all. A
+  `RegistryError` names the device, the action and the broken rule, never a value
+  from the file. The pure half of a run lives here too: argument rules, the fixed
+  argv with the requester that Ocean fills in, and `read_output`, which passes on
+  only the declared fields of an answer.
+- `ssh.rs` starts ssh with fixed options and one device's settings: one identity
+  through `-o IdentityFile=`, which unlike `-i` has no fallback to a person's own
+  keys, and one host key in a known-hosts file that Ocean writes. Every remote word
+  is quoted. An `Err` means that nothing ran. If ssh ends without an exit code, its
+  login line decides between "nothing ran" and "nobody knows". `check_limits` sends
+  a harmless command that no gate allows before the first action after a start or
+  an edit, and daily; only a clear refusal after a login by key passes.
+- `device_actions.rs` authorizes, reserves, runs and records one attempt, for a Room
+  agent (`Caller::Room`) or for `POST /v1/devices/{device}/actions/{action}`
+  (`Caller::Owner`: reading actions only, no Room line). The device hears the
+  package name or `owner`; the ledger keeps the member ID.
+- What a machine prints on stderr reaches only the daemon log. Nothing a machine
+  says reaches the ledger or a Room.
+- Binding projections always include `device_action_grants` (empty or effective
+  registry-backed operator grants). Package previews publish the same additive
+  list as eligible declarations only; the nested binding retains held grants.
+  Neither includes a host, account, host key, identity path or argv. The
+  daemon-generated `room_wire_fixtures` test pins empty and populated responses in
+  `tests/fixtures/room-wire/`.
+- The audit payload (#601) has only the input kind, up to 16 checked ASCII argument
+  names and an omission flag (1136 serialized bytes at most). A reason is attached
+  only at dispatch and serialized only for attempts that were sent.
+- Every attempt is reserved in the durable ledger before ssh starts (#602), against
+  bounded snapshots per requester and grant; legacy rows are streamed once. An
+  attempt that did not run gives its use back and starts no cooldown. An unfinished
+  reservation blocks a writing action, not a reading one. Without an absolute Ocean
+  state path the ledger falls back to the daemon's config folder.
+- Tests put a script in the place of ssh (`ssh::fake::FakeSsh`). None may contact a
+  machine. Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon device_`.
 
 ## Debug adapter snapshots (OMP IDE04)
 
@@ -1042,12 +1040,6 @@ target.
   registered routes, matching banner/operator reference, required AppState and
   request fixtures, and meaningful original Room fixtures. No ordinary provider,
   session, prompt or authentication implementation is replaced.
-- `device_actions.rs` reserves each attempt in the durable ledger before SSH.
-  The ledger falls back to the daemon's persistent config directory when no
-  absolute Ocean state path can be resolved. Cooldown checks use both the live
-  reservation for the requester and grant across Rooms and the recorded
-  settlement time. Verify with
-  `cargo test --locked -p ocean-daemon --bin ocean-daemon device_actions:: -- --test-threads=1`.
 - Verification: original operator/package/admission, registration linearization
   and audit rollback, activation/owner-kind/cross-Room/digest/slot refusal,
   generation-scoped history/resources/output, cancellation/close/permission,
@@ -1367,9 +1359,10 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon agentsworl
 
 - `cargo test -p ocean-daemon filesystem` checks sandbox error messages and
   endpoint statuses, the file error envelope, capped reads, and the private
-  credential names that `/v1/fs/file` refuses (403, present or missing) and
+  credential names and folders, among them the daemon's own config and state
+  folders, that `/v1/fs/file` refuses (403, present or missing) and
   `/v1/fs/dirs?files=1` omits, judged by requested name and canonical target
-  (`is_private_path`).
+  (`is_private_path`, `PrivateFolders`).
 
 - Room skill-layer fixtures in `room_agent_authority.rs` capture and resolve
   packages from their own temporary agents root, never installed agents or

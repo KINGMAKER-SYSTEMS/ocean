@@ -905,6 +905,9 @@ GET    /v1/browser/boxes                  list leased browser computers and wher
 POST   /v1/browser/boxes/{session_id}/takeover    operator takes a leased browser over (repeat to keep it; X-Ocean-Operator)
 DELETE /v1/browser/boxes/{session_id}/takeover    operator hands the browser back (X-Ocean-Operator)
 
+# Machines in devices.toml (DEVICE_ACTIONS.md)
+POST   /v1/devices/{device}/actions/{action}    run one reading action without a room; optional body { args, reason } (X-Ocean-Operator)
+
 # Model selection and downloads
 GET    /v1/model                          current provider/model
 POST   /v1/model                          set provider/model
