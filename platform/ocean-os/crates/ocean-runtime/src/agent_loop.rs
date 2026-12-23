@@ -2794,7 +2794,7 @@ const OMITTED_IMAGE_TOKENS: usize = 64;
 /// What an image of `base64_len` costs on a local route. One that is sent
 /// grows with its bytes, so a tall full-page capture counts for more: a
 /// screenshot JPEG spends well over 64 base64 bytes on 32x32 pixels.
-fn image_tokens(base64_len: usize, sent: bool) -> usize {
+pub fn image_tokens(base64_len: usize, sent: bool) -> usize {
     if sent {
         (base64_len / 64).clamp(SENT_IMAGE_TOKENS, MAX_IMAGE_TOKENS)
     } else {
@@ -2812,7 +2812,7 @@ fn sent_estimate(message: &Message, sends_images: bool) -> usize {
 
 /// The plain estimate of `message` with each image counted by [`image_tokens`],
 /// and assistant thinking counted only when `thinking` says so.
-fn estimate_with_images(message: &Message, sends_images: bool, thinking: bool) -> usize {
+pub fn estimate_with_images(message: &Message, sends_images: bool, thinking: bool) -> usize {
     let mut message = message.clone();
     let content = match &mut message {
         Message::User { content, .. } => content,
