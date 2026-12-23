@@ -14,6 +14,7 @@ use std::{
 use axum::{
     extract::{rejection::JsonRejection, Path, State},
     http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     Json,
 };
 use chrono::Utc;
@@ -2703,6 +2704,12 @@ impl ApiError {
 
     pub(super) fn response(self) -> (StatusCode, Json<Value>) {
         (self.status, Json(json!({"ok": false, "error": self.code})))
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        self.response().into_response()
     }
 }
 

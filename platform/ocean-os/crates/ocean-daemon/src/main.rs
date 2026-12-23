@@ -112,6 +112,16 @@ mod debug_adapter;
 /// Daemon-owned registry and guarded Room device-action execution.
 #[path = "device_actions/mod.rs"]
 mod device_actions;
+/// The owner's connected devices: the saved list, joining it with a one-time
+/// code, and the owner's routes for both.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "no device can reach the daemon yet, so nothing knocks or is checked"
+    )
+)]
+mod devices;
 /// Pure adapters between full-fidelity SDK agent events and the legacy core rail.
 mod event_adapter;
 /// Metadata-only Stage A lifecycle publication and boot-local replay.
@@ -394,6 +404,8 @@ struct AppState {
     /// `/v1/auth/providers*` routes; see [`provider_auth`].
     provider_logins: Arc<provider_auth::ProviderLogins>,
     debug_adapters: Arc<debug_adapter::Adapters>,
+    /// The owner's connected devices, and the one that is joining.
+    devices: Arc<devices::Devices>,
     /// Attachment BYTES live beside `rooms.db` so a moved OCEAN_DB_PATH
     /// carries a room's files with its metadata. Per-room subdirectories are
     /// created lazily on first upload.
@@ -967,6 +979,19 @@ fn app_router(
         .route("/v1/memory", get(memory_list))
         .route("/v1/lsp", get(lsp_list))
         .route("/v1/debug/{operation}", post(debug_adapter::snapshot))
+        .route("/v1/devices", get(devices::routes::list))
+        .route(
+            "/v1/devices/codes",
+            post(devices::routes::make_code).delete(devices::routes::cancel_code),
+        )
+        .route(
+            "/v1/devices/{device}/decision",
+            post(devices::routes::decide),
+        )
+        .route(
+            "/v1/devices/{device}",
+            axum::routing::patch(devices::routes::update).delete(devices::routes::remove),
+        )
         .route(
             "/v1/settings/yolo",
             get(yolo_setting_get).post(yolo_setting_set),
@@ -1376,11 +1401,14 @@ async fn main() -> anyhow::Result<()> {
         shutdown.clone(),
     );
 
+    let events = EventBus::new(1024);
+    let state_dir = device_actions::state_dir().unwrap_or(config_dir);
+
     let state = AppState {
         runtime,
         roles: Arc::new(roles),
         voice_tts: Arc::new(voice_tts),
-        events: EventBus::new(1024),
+        events: events.clone(),
         call_sessions: Default::default(),
         extension_lifecycle: Arc::clone(&extension_lifecycle),
         extension_supervisor: Some(Arc::clone(&extension_supervisor)),
@@ -1401,6 +1429,7 @@ async fn main() -> anyhow::Result<()> {
         } else {
             debug_adapter::Adapters::default()
         }),
+        devices: Arc::new(devices::Devices::new(&state_dir, events)),
         room_wakes,
         room_access_wakes,
         room_read_cursor_wakes,
@@ -2128,6 +2157,12 @@ fn banner_routes() -> &'static [&'static str] {
         "GET /v1/memory",
         "GET /v1/lsp",
         "POST /v1/debug/{operation}",
+        "GET /v1/devices",
+        "POST /v1/devices/codes",
+        "DELETE /v1/devices/codes",
+        "POST /v1/devices/{device}/decision",
+        "PATCH /v1/devices/{device}",
+        "DELETE /v1/devices/{device}",
         "GET /v1/settings/yolo",
         "POST /v1/settings/yolo",
         "GET /v1/settings/permissions",
@@ -2308,6 +2343,12 @@ fn banner_routes_for(longhouse_enabled: bool) -> &'static [&'static str] {
             "GET /v1/memory",
             "GET /v1/lsp",
             "POST /v1/debug/{operation}",
+            "GET /v1/devices",
+            "POST /v1/devices/codes",
+            "DELETE /v1/devices/codes",
+            "POST /v1/devices/{device}/decision",
+            "PATCH /v1/devices/{device}",
+            "DELETE /v1/devices/{device}",
             "GET /v1/settings/yolo",
             "POST /v1/settings/yolo",
             "GET /v1/settings/permissions",
@@ -11046,6 +11087,7 @@ fn event_type_name(event: &OceanEvent) -> &'static str {
         OceanEvent::CallWakeTriggered { .. } => "call_wake_triggered",
         OceanEvent::CallAgentSpoke { .. } => "call_agent_spoke",
         OceanEvent::CallEnded { .. } => "call_ended",
+        OceanEvent::DeviceChange { .. } => "device_change",
     }
 }
 
@@ -18124,11 +18166,12 @@ mod tests {
             room_read_cursor_wakes.clone(),
             shutdown.clone(),
         );
+        let events = EventBus::new(64);
         AppState {
             runtime,
             roles: Arc::new(std::collections::HashMap::new()),
             voice_tts: Arc::default(),
-            events: EventBus::new(64),
+            events: events.clone(),
             call_sessions: Default::default(),
             extension_lifecycle: test_lifecycle_dispatcher(),
             extension_supervisor: None,
@@ -18144,6 +18187,7 @@ mod tests {
             )),
             provider_logins: Arc::default(),
             debug_adapters: Arc::default(),
+            devices: Arc::new(devices::Devices::new(tmp.path(), events)),
             room_attachments_root: Arc::new(crate::room_attachments::test_root()),
             room_maintenance_config: room_maintenance::MaintenanceConfig::from_env(),
             room_maintenance: room_maintenance::new_handle(
@@ -22270,11 +22314,12 @@ esac
             room_read_cursor_wakes.clone(),
             shutdown.clone(),
         );
+        let events = EventBus::new(1024);
         AppState {
             runtime,
             roles: Arc::new(std::collections::HashMap::new()),
             voice_tts: Arc::default(),
-            events: EventBus::new(1024),
+            events: events.clone(),
             call_sessions: Default::default(),
             extension_lifecycle: test_lifecycle_dispatcher(),
             extension_supervisor: None,
@@ -22290,6 +22335,7 @@ esac
             )),
             provider_logins: Arc::default(),
             debug_adapters: Arc::default(),
+            devices: Arc::new(devices::Devices::new(tmp.path(), events)),
             room_attachments_root: Arc::new(crate::room_attachments::test_root()),
             room_maintenance_config: room_maintenance::MaintenanceConfig::from_env(),
             room_maintenance: room_maintenance::new_handle(
@@ -23563,11 +23609,12 @@ esac
             room_read_cursor_wakes.clone(),
             shutdown.clone(),
         );
+        let events = EventBus::new(1024);
         let state = AppState {
             runtime,
             roles: Arc::new(std::collections::HashMap::new()),
             voice_tts: Arc::default(),
-            events: EventBus::new(1024),
+            events: events.clone(),
             call_sessions: Default::default(),
             extension_lifecycle: test_lifecycle_dispatcher(),
             extension_supervisor: None,
@@ -23583,6 +23630,7 @@ esac
             )),
             provider_logins: Arc::default(),
             debug_adapters: Arc::default(),
+            devices: Arc::new(devices::Devices::new(tmp.path(), events)),
             room_attachments_root: Arc::new(crate::room_attachments::test_root()),
             room_maintenance_config: room_maintenance::MaintenanceConfig::from_env(),
             room_maintenance: room_maintenance::new_handle(
@@ -25837,11 +25885,12 @@ esac
         );
         let titles = ocean_longhouse::SqliteTitleRegistry::open(dir.join("titles.db"))
             .expect("on-disk titles");
+        let events = EventBus::new(64);
         AppState {
             runtime,
             roles: Arc::new(std::collections::HashMap::new()),
             voice_tts: Arc::default(),
-            events: EventBus::new(64),
+            events: events.clone(),
             call_sessions: Default::default(),
             extension_lifecycle: test_lifecycle_dispatcher(),
             extension_supervisor: None,
@@ -25857,6 +25906,7 @@ esac
             )),
             provider_logins: Arc::default(),
             debug_adapters: Arc::default(),
+            devices: Arc::new(devices::Devices::new(dir, events)),
             room_attachments_root: Arc::new(crate::room_attachments::test_root()),
             room_maintenance_config: room_maintenance::MaintenanceConfig::from_env(),
             room_maintenance: room_maintenance::new_handle(
@@ -34393,13 +34443,13 @@ esac
         .map(str::to_string)
         .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(admission_routes, expected_admission_routes);
-        // 164 = 158 (through local background Ollama preloading, #1026) plus
+        // 170 = 158 (through local background Ollama preloading, #1026) plus
         // the three browser-box watch and take-over routes,
-        // POST /v1/voice/realtime/session (#1760) and the extension list and
-        // status reads.
+        // POST /v1/voice/realtime/session (#1760), the extension list and
+        // status reads, and the six owner routes for connected devices.
         assert_eq!(
             banner.len(),
-            164,
+            170,
             "route baseline changed; review the manifest"
         );
 

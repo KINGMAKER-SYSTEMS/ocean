@@ -878,6 +878,14 @@ DELETE /v1/auth/providers/{provider}/login/{attempt_id} cancel a pending login
 POST   /v1/auth/providers/{provider}/logout remove the provider's auth-file block
 POST   /v1/hub/model-stream           relay one model stream through this daemon's own provider login (operator bearer; ndjson events)
 
+# Connected devices (X-Ocean-Operator)
+GET    /v1/devices                        list connected devices and the one that waits for a yes
+POST   /v1/devices/codes                  make a one-time code { open? }; open is the session the device opens first
+DELETE /v1/devices/codes                  end the code or the waiting request
+POST   /v1/devices/{device}/decision      yes { number, send, name } or no { refuse: true }
+PATCH  /v1/devices/{device}               change { send?, name? }
+DELETE /v1/devices/{device}               remove a device
+
 # Projects (named directory-bound workspaces)
 GET    /v1/projects                       list registered projects
 POST   /v1/projects                       create a project bound to a directory
@@ -1001,6 +1009,32 @@ curl -sS -X POST http://127.0.0.1:4780/v1/permissions/<permission-id>/decision \
 ```
 
 Use `{"permission_id":"<permission-id>","decision":"allow"}` only when the operator explicitly approves the requested action. Mutating tools without approval should remain denied unless `--yolo` was intentionally used.
+
+### Connected devices
+
+Ocean keeps a list of the devices that may use it. A device joins with a
+one-time code and a yes from the owner:
+
+1. `POST /v1/devices/codes` makes a code such as `K7QF-2MXD`. It works once, for
+   ten minutes. A new code ends the one before it.
+2. The device sends the code and shows a number. `GET /v1/devices` then has it
+   under `waiting`, without the number.
+3. The owner types the number that the device shows in
+   `POST /v1/devices/{device}/decision`. A wrong number ends the request.
+
+Every connected device may read and answer. With `send` it may also send
+messages. It ends 90 days after it joined, or after 30 days without use.
+`DELETE /v1/devices/{device}` ends it at once.
+
+So far only these routes for the owner exist. No device can send a code yet.
+
+The list is `devices/devices.json` in Ocean's state folder
+(`$XDG_STATE_HOME/ocean` or `~/.local/state/ocean`). It has a hash of each
+device's secret, not the secret. If the file is damaged
+(`device_list_unreadable`) or from a newer Ocean
+(`device_list_from_newer_ocean`), no device is connected, the routes that need
+the list answer 503 with that code, and Ocean does not write over the file.
+Repair it, or move it away to start with an empty list.
 
 ### Health/readiness metrics — GET /metrics
 
@@ -1316,6 +1350,7 @@ Events are Server-Sent Events carrying an `EventEnvelope` with IDs and optional 
 - `tool_ended`
 - `permission_request`
 - `permission_decision`
+- `device_change`
 - `turn_finished`
 - `cancelled`
 - `error`

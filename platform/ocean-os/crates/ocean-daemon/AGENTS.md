@@ -83,6 +83,32 @@ Validate with `cargo test --locked -p ocean-daemon --bin ocean-daemon device_act
 Quota admission (#602) uses bounded durable per-key snapshots beside the audit
 ledger; streamed legacy migration retains usage and unfinished-dispatch fences.
 
+## Connected devices
+
+`src/devices.rs` owns the devices that may use Ocean: `list.rs` the saved list,
+`joining.rs` the one-time code and the owner's yes, `routes.rs` the owner's
+routes. They are not the phones in `devices.toml`, which Rooms use as tools.
+
+- `devices/devices.json` in the state folder is read for every question and
+  changed only under `devices.lock`, because all Oceans of one user share it.
+  A file that cannot be read whole, or that has a newer `version`, connects
+  nobody and is never written over. Entries of another `kind` and unknown fields
+  are saved as they were.
+- The list has only the SHA-256 of a device's secret. The number that a device
+  shows is told to that device alone. Never put it in a log, an event, an error
+  or an answer to the owner.
+- The code and the waiting request are only in memory. They use `Instant`; the
+  dates in the file use the wall clock.
+- `Devices::remove` first takes the entry out of the list and then cancels the
+  device's token. It holds the lock that `Devices::check` takes, so no request
+  can get a token in between.
+- `knock`, `standing` and `check` are for the door that devices will come
+  through. Nothing calls them yet.
+- `OceanEvent::DeviceChange` goes out live on `/v1/events`. Do not save it: an
+  older Ocean could not read it.
+
+Verify with `cargo test --locked -p ocean-daemon --bin ocean-daemon devices::`.
+
 ## Debug adapter snapshots (OMP IDE04)
 
 `debug_adapter.rs` owns the execution-tier `POST /v1/debug/launch` and
