@@ -510,8 +510,13 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
   returns a non-empty transcript, it strips control characters, collapses
   whitespace to single spaces, and inserts once at the current cursor via
   `Action::DictationInsert` (UTF-8 safe, with neighbor spacing) rather than
-  word-by-word animation; Esc, quit, late results, and dropped handles cancel
-  safely, and dictation never auto-submits.
+  word-by-word animation. `OCEAN_VOICE_SEND` chooses whether that insert also
+  submits through the same path as Enter, so a running turn is steered:
+  unset or unknown is `hold` (hold-to-talk sends, a toggle transcript stays
+  in the composer), `always`/`on`/`1`/`true` always sends, and
+  `never`/`off`/`0`/`false` never sends. An open composer overlay (history
+  search, the slash palette, or the `@` picker) holds the transcript in the
+  composer. Esc, quit, late results, and dropped handles cancel safely.
 - Bare `/login` categorizes credentials as Agent models and Voice models.
   Voice rows use masked inline API-key entry and dedicated auth blocks: `xai`
   for daemon-owned STT/TTS and `openai-realtime` for Realtime client-secret
@@ -701,8 +706,9 @@ This crate owns the full-screen terminal steering cockpit (`ocean` binary) for i
 - Markdown block helpers and rendering: `cargo test -p ocean-tui shell::markdown`.
 - Chat display-cell width, line sanitization, and dictation glyph regressions:
   `cargo test -p ocean-tui chat::`.
-- Dictation capture, non-blocking transcription, and one-step cursor insertion:
-  `cargo test -p ocean-tui -- transcri dictation`.
+- Dictation capture, non-blocking transcription, one-step cursor insertion, and
+  `OCEAN_VOICE_SEND` auto-send:
+  `cargo test -p ocean-tui -- transcri voice_send`.
 - Shell app helper regressions (pane geometry, truncation, memory badges,
   attachment MIME, and model ranking and preload names): `cargo test --locked -p ocean-tui app_helpers_`.
 - Room URL path-segment guards and encoding: `cargo test --locked -p ocean-tui --bin ocean-tui shell::client::tests::room_url_`.
