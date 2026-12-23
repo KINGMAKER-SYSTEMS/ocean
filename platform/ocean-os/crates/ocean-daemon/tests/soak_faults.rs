@@ -290,101 +290,106 @@ async fn restart_kill_targets_the_daemon_pid_and_respawns_on_the_same_port() {
     assert_eq!(env.daemon.generation(), generation + 1);
 }
 
-/// A caller that lost the reply sends its id again, to a daemon that was killed
-/// in between: the first turn is the answer and nothing starts twice.
+/// A turn that finished is answered the same after the daemon was killed and
+/// came back, to a caller that reads it and to one that sends it again.
 #[tokio::test]
-async fn message_id_repeated_after_a_kill_returns_the_first_turn() {
-    let harness = Harness::start().await;
-    let env = harness.fault_env();
-    let request = |prompt: &str| {
-        serde_json::json!({
-            "message_id": uuid::Uuid::new_v4(),
-            "prompt": prompt,
-            "cwd": harness.root,
-            "client_type": "test",
-        })
-    };
-    let assert_repeat = |first: &serde_json::Value, repeat: &serde_json::Value, status: &str| {
-        assert_eq!(repeat["repeated"], true, "{repeat}");
-        assert_eq!(repeat["status"], status, "{repeat}");
-        for field in ["message_id", "turn_id", "session_id"] {
-            assert_eq!(repeat[field], first[field], "{repeat}");
-        }
-    };
-
-    // Killed after the reply, with the turn at the model.
-    env.stub.set(StubMode::Paused);
-    let cut = request("soak-turn-1");
-    let (status, first) = harness.post_turn(&cut).await;
-    assert_eq!(status, 202, "{first}");
-    assert_eq!(first["turn_id"], cut["message_id"]);
-    env.stub.wait_hits(1).await;
-    env.daemon.kill();
-    env.stub.set(StubMode::Normal);
-    env.daemon.respawn().await;
-    // Ocean itself continues the interrupted turn once, as a turn of its own.
-    env.stub.wait_hits(2).await;
-    let (status, repeat) = harness.post_turn(&cut).await;
-    assert_eq!(status, 200, "{repeat}");
-    assert_repeat(&first, &repeat, "failed");
-
-    // Killed after the turn finished.
-    let finished = request("soak-turn-2");
-    let (status, first) = harness.post_turn(&finished).await;
-    assert_eq!(status, 202, "{first}");
-    tokio::time::timeout(DEFAULT_DEADLINE, async {
-        while harness.post_turn(&finished).await.1["status"] != "completed" {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the turn never completed");
-    assert_eq!(env.stub.hits(), 3);
-    env.daemon.kill();
-    env.daemon.respawn().await;
-    let (status, repeat) = harness.post_turn(&finished).await;
-    assert_eq!(status, 200, "{repeat}");
-    assert_repeat(&first, &repeat, "completed");
-    let (status, repeat) = harness.post_turn(&cut).await;
-    assert_eq!((status, &repeat["status"]), (200, &"failed".into()));
-    assert_eq!(env.stub.hits(), 3, "a repeat must not reach the model");
-}
-
-/// The result of a turn that finished is still there after the daemon was
-/// killed and came back.
-#[tokio::test]
-async fn message_id_of_a_finished_turn_reads_its_result_after_a_kill() {
+async fn message_id_of_a_finished_turn_is_answered_the_same_after_a_kill() {
     let harness = Harness::start().await;
     let env = harness.fault_env();
     let id = uuid::Uuid::new_v4().to_string();
-    let (status, turn) = harness
-        .post_turn(&serde_json::json!({
-            "message_id": id,
-            "prompt": "soak-turn-1",
-            "cwd": harness.root,
-            "client_type": "test",
-        }))
-        .await;
-    assert_eq!(status, 202, "{turn}");
-    let before = tokio::time::timeout(DEFAULT_DEADLINE, async {
-        loop {
-            let (status, message) = harness.get_message(&id).await;
-            assert_eq!(status, 200, "{message}");
-            if message["state"] != "running" {
-                return message;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the turn never ended");
+    let request = serde_json::json!({
+        "message_id": id,
+        "prompt": "soak-turn-1",
+        "cwd": harness.root,
+        "client_type": "test",
+    });
+    let (status, first) = harness.post_turn(&request).await;
+    assert_eq!(status, 202, "{first}");
+    assert_eq!(first["turn_id"], id.as_str());
+    let before = harness.ended_message(&id).await;
     assert_eq!(before["state"], "done", "{before}");
     assert_eq!(before["result"]["text"], "reply:soak-turn-1\n", "{before}");
-    assert_eq!(before["session_id"], turn["session_id"], "{before}");
+    assert_eq!(before["session_id"], first["session_id"], "{before}");
 
     env.daemon.kill();
     env.daemon.respawn().await;
     assert_eq!(harness.get_message(&id).await, (200, before));
+    let (status, repeat) = harness.post_turn(&request).await;
+    assert_eq!(status, 200, "{repeat}");
+    assert_eq!(repeat["repeated"], true, "{repeat}");
+    assert_eq!(repeat["status"], "completed", "{repeat}");
+    for field in ["message_id", "turn_id", "session_id"] {
+        assert_eq!(repeat[field], first[field], "{repeat}");
+    }
+    assert_eq!(env.stub.hits(), 1, "a repeat must not reach the model");
+}
+
+/// A restart cuts a turn off at the model, by a kill or by a shutdown that does
+/// not wait for it. Its row gets one more turn with the same settings, or none
+/// when its caller asked for that. A second restart ends it.
+#[cfg(unix)]
+#[tokio::test]
+async fn message_id_of_a_turn_that_is_cut_off_runs_once_more_or_not_at_all() {
+    let harness = Harness::start().await;
+    let env = harness.fault_env();
+    for (on_restart, restarts, turns, state) in [
+        ("resume", 1, 2, "done"),
+        ("resume", 2, 2, "interrupted"),
+        ("stop", 1, 1, "interrupted"),
+        ("stop", 2, 1, "interrupted"),
+    ] {
+        for planned in [false, true] {
+            let case = format!("{on_restart}, {restarts} restarts, planned: {planned}");
+            let id = uuid::Uuid::new_v4().to_string();
+            let request = serde_json::json!({
+                "message_id": id,
+                "on_restart": on_restart,
+                "prompt": "soak-turn-1",
+                "model_id": "glm/glm-4.6",
+                "thinking_level": "medium",
+                "cwd": harness.root,
+                "client_type": "test",
+            });
+            env.stub.reset_hits();
+            env.stub.set(StubMode::Paused);
+            let (status, first) = harness.post_turn(&request).await;
+            assert_eq!(status, 202, "{case}: {first}");
+            for restart in 1..=restarts {
+                env.stub.wait_hits(turns.min(restart)).await;
+                if planned {
+                    env.daemon.shut_down().await;
+                } else {
+                    env.daemon.kill();
+                }
+                if restart == restarts {
+                    env.stub.set(StubMode::Normal);
+                }
+                env.daemon.respawn().await;
+            }
+
+            let message = harness.ended_message(&id).await;
+            assert_eq!(message["state"], state, "{case}: {message}");
+            assert_eq!(message["attempt"], turns, "{case}: {message}");
+            assert_eq!(message["session_id"], first["session_id"], "{case}");
+            assert_eq!(message["turn_id"] == first["turn_id"], turns == 1, "{case}");
+            if state == "done" {
+                assert_eq!(message["result"]["text"], "reply:soak-turn-1\n", "{case}");
+            } else {
+                assert_eq!(message["reason"], "daemon_restarted", "{case}");
+            }
+            let (status, repeat) = harness.post_turn(&request).await;
+            assert_eq!(status, 200, "{case}: {repeat}");
+            assert_eq!(repeat["turn_id"], message["turn_id"], "{case}: {repeat}");
+            // Give a turn that should not start the time to do so.
+            tokio::time::sleep(WINDOW).await;
+            assert_eq!(env.stub.hits(), turns, "{case}");
+            assert_eq!(
+                env.stub.asked_for(),
+                serde_json::json!(["glm-4.6", "medium"]),
+                "{case}"
+            );
+        }
+    }
 }
 
 #[test]

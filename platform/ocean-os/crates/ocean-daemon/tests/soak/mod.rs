@@ -632,6 +632,8 @@ pub enum StubMode {
 struct StubState {
     mode: AtomicU8,
     hits: AtomicUsize,
+    /// Model and thinking effort of the latest request received.
+    asked_for: Mutex<Value>,
     /// Soak tokens of every user message in the latest request served.
     history: Mutex<Vec<String>>,
 }
@@ -663,6 +665,11 @@ impl StubControl {
         })
         .await
         .expect("the daemon never reached the model stub");
+    }
+
+    /// The model and the thinking effort that the last request asked for.
+    pub fn asked_for(&self) -> Value {
+        self.0.asked_for.lock().unwrap().clone()
     }
 
     fn mode(&self) -> StubMode {
@@ -716,6 +723,7 @@ fn sse_chunk(content: &str) -> Bytes {
 }
 
 async fn stub_handler(control: StubControl, Json(request): Json<Value>) -> Response {
+    *control.0.asked_for.lock().unwrap() = json!([request["model"], request["reasoning_effort"]]);
     control.0.hits.fetch_add(1, Ordering::SeqCst);
     let mut mode = control.mode();
     while mode == StubMode::Paused {
@@ -893,6 +901,7 @@ impl DaemonSpec {
                 // deadline, so the daemon's own stall alarms stay out of it.
                 .env("OCEAN_PROVIDER_ROUND_TIMEOUT_SECS", "600")
                 .env("OCEAN_PROVIDER_STALL_SECS", "600")
+                .env("OCEAN_SHUTDOWN_GRACE_SECS", "1")
                 .env("GIT_CEILING_DIRECTORIES", root.parent().unwrap())
                 .current_dir(root)
                 .stdin(Stdio::null())
@@ -942,6 +951,18 @@ impl DaemonControl {
         let mut process = self.process.lock().unwrap();
         let _ = process.0.kill();
         let _ = process.0.wait();
+    }
+
+    /// Ask this daemon child to shut down (unix only) and wait until it has.
+    pub async fn shut_down(&self) {
+        signal_daemon(self.pid(), "TERM");
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while self.process.lock().unwrap().0.try_wait().unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("ocean-daemon did not shut down");
     }
 
     /// Respawn on the same state dir and port, and wait until it serves.
@@ -1202,6 +1223,22 @@ impl Harness {
             .expect("message read");
         let status = response.status().as_u16();
         (status, response.json().await.expect("message JSON"))
+    }
+
+    /// The message once its turn has ended.
+    pub async fn ended_message(&self, id: &str) -> Value {
+        tokio::time::timeout(DEFAULT_DEADLINE, async {
+            loop {
+                let (status, message) = self.get_message(id).await;
+                assert_eq!(status, 200, "{message}");
+                if message["state"] != "running" {
+                    return message;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the turn never ended")
     }
 
     /// Submit a turn; returns its id and the text a healthy stub answers with.

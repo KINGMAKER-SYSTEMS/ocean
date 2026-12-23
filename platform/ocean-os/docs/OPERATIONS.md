@@ -778,7 +778,10 @@ restores a database without them. The gate remains open until a new
    title-database, and plugin-directory overrides are explicitly removed from
    the rehearsal process even if the operator shell exported them, so copied
    credentials, pending outbox rows, or pending redemptions cannot contact
-   Bedrock, open the live title registry, or launch production plugins.
+   Bedrock, open the live title registry, or launch production plugins. A turn
+   with a `message_id` that was running when the copy was made ends as
+   `interrupted` in the copy. The candidate never resumes it, because the saved
+   request names the config folder of the daemon that runs the turn.
 3. Through the candidate, list rooms and read one snapshot. Before stopping it,
    require SQLite to report both `room_agent_bindings` and
    `room_agent_decisions`; a clean open alone is not migration proof. Record the

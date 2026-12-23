@@ -32,11 +32,14 @@ participant retirement. One database file (`rooms.db`), one owning crate.
   no networking, activation or credential migration. Local owner/Room state survives.
 - `src/session_messages.rs` owns `session_messages`: one row per agent turn sent
   with a `message_id`. It holds a request hash, the turn's state and its result,
-  never the request text or a token. `SessionMessageStore` is a second connection
+  never a token. `body` has the request, and is the right to run it once more
+  after a restart: a turn that must not be resumed has none, `resume` uses it up,
+  and `finish` clears it. `cancel_ms` says that a caller cancelled the turn, and
+  `resume` leaves such a row alone. `SessionMessageStore` is a second connection
   to `rooms.db` with `synchronous=FULL`. `finish` saves the final state and the
   result in one update, and the first final state of a row stays. `list` never
-  reads results. `clean_up` leaves rows that are still `running`. Add columns
-  through `PRAGMA table_info` and `ALTER TABLE ADD COLUMN`. Verify with
+  reads requests or results. `clean_up` leaves rows that are still `running`. Add
+  columns to `ADDED_COLUMNS` as well as to the table. Verify with
   `cargo test --locked -p ocean-store --lib session_messages`.
 - `room_prefs` stores owner-local mute and archive flags in its JSON body.
   `list_page_by_archive` applies the archive filter before the cursor page

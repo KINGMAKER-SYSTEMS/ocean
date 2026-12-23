@@ -2710,29 +2710,9 @@ impl AgentRuntime {
         Ok(())
     }
 
-    /// Persist a first admission under the caller's reserved session identity.
-    /// The dispatch path supplies the model route once provider selection runs.
-    pub fn record_new_turn_started_with_lease(
-        &self,
-        lease: &SessionOperationLease,
-        request_id: RequestId,
-        prompt: &str,
-        cwd: &str,
-        client_type: Option<String>,
-    ) -> anyhow::Result<()> {
-        self.record_new_provenanced_turn_started_with_lease(
-            lease,
-            request_id,
-            prompt,
-            cwd,
-            client_type,
-            None,
-            None,
-        )
-    }
-
-    /// [`Self::record_new_turn_started_with_lease`] carrying the model of an
-    /// exact-model turn and the marker origin.
+    /// [`Self::record_strict_provenanced_turn_started_with_lease`] for the first
+    /// turn of a session, which it creates under the caller's reserved id. The
+    /// dispatch path supplies the model route once provider selection runs.
     #[allow(clippy::too_many_arguments)]
     pub fn record_new_provenanced_turn_started_with_lease(
         &self,
@@ -2741,6 +2721,8 @@ impl AgentRuntime {
         prompt: &str,
         cwd: &str,
         client_type: Option<String>,
+        agent: Option<String>,
+        agent_strict: bool,
         exact_model: Option<String>,
         origin: Option<String>,
     ) -> anyhow::Result<()> {
@@ -2755,9 +2737,9 @@ impl AgentRuntime {
             session,
             request_id,
             prompt,
-            None,
-            None,
-            false,
+            Some(cwd.to_owned()),
+            agent,
+            agent_strict,
             exact_model,
             origin,
         )?;
@@ -2917,10 +2899,7 @@ impl AgentRuntime {
             .clone()
             .or_else(|| session.cwd.clone())
             .or_else(|| session.workspace_root.clone())?;
-        let (context, full_request) = match turn.accepted_user_boundary {
-            None => (turn.prompt.clone(), true),
-            Some(_) => (Self::excerpt(&turn.prompt), false),
-        };
+        let (context, full_request) = turn.quoted_request();
         Some(PendingContinuation {
             request_id: turn.request_id,
             cwd,
@@ -2930,17 +2909,6 @@ impl AgentRuntime {
             context,
             full_request,
         })
-    }
-
-    /// First line of a request, trimmed to a short excerpt for the
-    /// continuation prompt.
-    fn excerpt(prompt: &str) -> String {
-        const EXCERPT_CHARS: usize = 280;
-        let single = prompt.lines().next().unwrap_or("").trim();
-        match single.char_indices().nth(EXCERPT_CHARS) {
-            Some((cut, _)) => single[..cut].to_string(),
-            None => single.to_string(),
-        }
     }
 
     /// Test seam: load a session's authoritative copy for direct mutation,
@@ -9365,6 +9333,43 @@ mod tests {
         assert_eq!(rt.session_detail(active).unwrap(), next);
         drop(lease);
         std::fs::remove_dir_all(config_dir).unwrap();
+    }
+
+    #[test]
+    fn the_first_turn_of_a_session_is_continued_as_the_agent_it_ran_as() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime_with_env(
+            dir.path().into(),
+            provider_config(ProviderId::Fake, "fake-ok", false),
+            Some(ProviderEnv::default()),
+        );
+        let (session_id, turn_id) = (SessionId::new_v4(), RequestId::new_v4());
+        let cwd = dir.path().to_str().unwrap();
+        let lease = rt.try_session_operation(session_id).unwrap();
+        rt.record_new_provenanced_turn_started_with_lease(
+            &lease,
+            turn_id,
+            "read it",
+            cwd,
+            Some("test".into()),
+            Some("reader".into()),
+            true,
+            Some("fake/fake-ok".into()),
+            None,
+        )
+        .unwrap();
+        drop(lease);
+        assert!(rt.interrupt_unfinished_turns().is_empty());
+        let owed = PendingContinuation {
+            request_id: turn_id,
+            cwd: cwd.into(),
+            agent: Some("reader".into()),
+            agent_strict: true,
+            exact_model: Some("fake/fake-ok".into()),
+            context: "read it".into(),
+            full_request: true,
+        };
+        assert_eq!(rt.pending_continuations(), [(session_id, owed)]);
     }
 
     #[cfg(unix)]

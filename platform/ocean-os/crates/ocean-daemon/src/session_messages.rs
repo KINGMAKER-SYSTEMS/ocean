@@ -9,8 +9,12 @@
 //! - It gets its final state under the same lease. An outcome that cannot be
 //!   saved stays in memory and is retried; `/health` counts these as
 //!   `message_writes_pending`.
-//! - A row a dead daemon left `running` takes its outcome from the session
-//!   file before the next daemon accepts requests.
+//! - A row that a dead daemon left `running` is compared with the session file
+//!   before the next daemon accepts requests ([`after_restart`]). It takes over
+//!   how the turn ended, the turn is resumed once, or it is `interrupted`.
+//! - A cancel is saved before the turn is told, and only a saved one counts.
+//!   Shutdown stops its last turns the same way, but leaves their rows
+//!   `running` for the next daemon.
 //! - The final state is saved together with the turn's result, so
 //!   `GET /v1/messages/{id}` tells how a turn ended, also after a restart. It
 //!   can wait for the turn to end or to need a permission. A provider's own
@@ -39,23 +43,31 @@ use axum::{
 use chrono::Utc;
 use ocean_agent::AgentRuntime;
 use ocean_agent_sdk::{
-    AgentSessionId, AgentTurnId, AgentTurnRequest, AgentTurnResponse, AgentTurnStatus,
+    AgentSessionId, AgentTurnId, AgentTurnRequest, AgentTurnResponse, AgentTurnStatus, OnRestart,
 };
-use ocean_core::{PermissionStatus, PromptResponse, RequestId, SessionDetail, SessionId};
+use ocean_core::{
+    PendingContinuation, PermissionStatus, PromptRequest, PromptResponse, RequestId, SessionId,
+};
 use ocean_store::{RoomStoreError, SessionMessage, SessionMessageState, SessionMessageStore};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio::{sync::Notify, time::Instant};
+use tokio::{
+    sync::{Notify, OwnedMutexGuard},
+    time::Instant,
+};
 use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    pending_permissions_snapshot, turn_failure, AppState, PermissionWaitHook, RequestRegistry,
+    pending_permissions_snapshot, turn_continuation::continuation_prompt, turn_failure, AppState,
+    PermissionWaitHook, RequestRegistry,
 };
 
 /// Reported by `/health` as `session_messages`, so a caller can tell whether
-/// this daemon honours `message_id` (1) and serves `/v1/messages` (2).
-pub(crate) const VERSION: u32 = 2;
+/// this daemon honours `message_id` (1), serves `/v1/messages` (2) and honours
+/// `on_restart` and `create_if_missing` (3).
+pub(crate) const VERSION: u32 = 3;
 
 /// The id could not be saved, so nothing ran.
 const NOT_SAVED: &str = "message_not_saved";
@@ -63,6 +75,15 @@ const NOT_SAVED: &str = "message_not_saved";
 const LOOKUP_FAILED: &str = "message_lookup_failed";
 const CONFLICT: &str = "message_id_conflict";
 const NOT_FOUND: &str = "message_not_found";
+
+/// Reasons of a row's end that are not the turn's own.
+const CANCELLED: &str = "cancelled";
+/// The turn was cancelled, but nobody asked for it.
+const BY_OCEAN: &str = "by_ocean";
+/// A restart cut the turn off, and it does not run again.
+const DAEMON_RESTARTED: &str = "daemon_restarted";
+/// Nothing tells how far the turn got, so it does not run again.
+const UNKNOWN_OUTCOME: &str = "unknown_outcome";
 
 /// The most bytes a result keeps of the turn's text. The session has all of it.
 const RESULT_TEXT_LIMIT: usize = 32 * 1024;
@@ -169,6 +190,20 @@ enum Outcome {
 }
 
 impl Outcome {
+    /// An end that the turn did not report itself.
+    fn ended(state: SessionMessageState, reason: &str) -> Self {
+        Self::Finished {
+            state,
+            reason: Some(reason.into()),
+            result: None,
+            finished_ms: Utc::now().timestamp_millis(),
+        }
+    }
+
+    fn interrupted(reason: &str) -> Self {
+        Self::ended(SessionMessageState::Interrupted, reason)
+    }
+
     fn of(result: &PromptResponse) -> Self {
         let state = match (result.ok, result.stop_reason.as_str()) {
             (true, _) => SessionMessageState::Done,
@@ -182,36 +217,99 @@ impl Outcome {
             finished_ms: Utc::now().timestamp_millis(),
         }
     }
+}
 
-    /// The outcome the session file shows for a turn whose daemon is gone.
-    fn recovered(row: &SessionMessage, session: Option<&SessionDetail>) -> Self {
-        let recorded = session.and_then(|session| {
-            let turn = session.durable_turn.as_ref()?;
-            let finished_ms = turn.finished_ms?;
-            (turn.request_id == row.turn_id).then_some((session, finished_ms))
-        });
-        let Some((session, finished_ms)) = recorded else {
-            return Self::Finished {
-                state: SessionMessageState::Interrupted,
-                reason: Some("daemon_restarted".into()),
+/// What a row keeps so that a restart can resume its turn.
+#[derive(Serialize, Deserialize)]
+struct SavedRequest {
+    /// The [`config_dir`] of the daemon that got the request. A daemon started on
+    /// a copy of the database has another one and must not run the turn, which
+    /// may still be running where the copy came from.
+    config_dir: String,
+    request: AgentTurnRequest,
+}
+
+/// The folder with this daemon's sessions, whatever alias it was given.
+fn config_dir(runtime: &AgentRuntime) -> String {
+    let dir = runtime.config_dir();
+    let real = dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
+    real.to_string_lossy().into_owned()
+}
+
+/// What becomes of a turn that an earlier daemon left unfinished and that this
+/// one does not run: the request to run once more, or how its row ends.
+///
+/// The session file tells how far the turn got. When it cannot tell, the turn
+/// does not run again.
+fn after_restart(
+    row: &SessionMessage,
+    runtime: &AgentRuntime,
+) -> Result<AgentTurnRequest, Outcome> {
+    let session = match row.to_session {
+        Some(id) => runtime.session_detail_optional(id).map_err(|error| {
+            tracing::warn!(message_id = %row.id, %error, "session of an unfinished message is unreadable");
+            Outcome::interrupted(UNKNOWN_OUTCOME)
+        })?,
+        None => None,
+    };
+    let mut turn = None;
+    if let Some(session) = &session {
+        let newest = session.durable_turn.as_ref();
+        let recorded = newest
+            .filter(|turn| turn.request_id == row.turn_id)
+            .ok_or_else(|| Outcome::interrupted(UNKNOWN_OUTCOME))?;
+        let error = session.last_turn_error.as_deref();
+        let cut_off =
+            session.last_turn_status.as_deref() == Some("interrupted") || error == Some(CANCELLED);
+        if let (Some(finished_ms), false) = (recorded.finished_ms, cut_off) {
+            return Err(Outcome::Finished {
+                state: match error {
+                    None => SessionMessageState::Done,
+                    Some(_) => SessionMessageState::Failed,
+                },
+                reason: error.map(Into::into),
                 result: None,
-                finished_ms: Utc::now().timestamp_millis(),
-            };
-        };
-        let reason = session.last_turn_error.clone();
-        let state = match (session.last_turn_status.as_deref(), reason.as_deref()) {
-            (Some("interrupted"), _) => SessionMessageState::Interrupted,
-            (_, None) => SessionMessageState::Done,
-            (_, Some("cancelled")) => SessionMessageState::Cancelled,
-            (_, Some(_)) => SessionMessageState::Failed,
-        };
-        Self::Finished {
-            state,
-            reason,
-            result: None,
-            finished_ms,
+                finished_ms,
+            });
+        }
+        turn = Some(recorded);
+    }
+    if row.cancel_ms.is_some() {
+        return Err(Outcome::ended(SessionMessageState::Cancelled, CANCELLED));
+    }
+    let body = row.body.as_deref().unwrap_or_default();
+    let saved: SavedRequest =
+        serde_json::from_str(body).map_err(|_| Outcome::interrupted(DAEMON_RESTARTED))?;
+    if saved.config_dir != config_dir(runtime) {
+        return Err(Outcome::interrupted(UNKNOWN_OUTCOME));
+    }
+    let saved = saved.request;
+    if turn.is_none() {
+        // Without a file the turn never started, unless it was in a session
+        // that existed or the file is old enough to have been cleaned up.
+        let age_ms = Utc::now().timestamp_millis() - row.created_ms;
+        if !saved.create_if_missing || age_ms >= DAY.as_millis() as i64 {
+            return Err(Outcome::interrupted(UNKNOWN_OUTCOME));
         }
     }
+    let sent = turn.is_some_and(|turn| turn.accepted_user_boundary.is_some());
+    if saved.images.is_some() && !sent {
+        // The pictures were not saved, neither here nor in the session.
+        return Err(Outcome::interrupted(DAEMON_RESTARTED));
+    }
+    Ok(match turn {
+        None => saved,
+        Some(turn) => {
+            let (request, whole) = turn.quoted_request();
+            AgentTurnRequest {
+                prompt: continuation_prompt(&request, whole),
+                images: None,
+                create_if_missing: false,
+                model_id: turn.exact_model.clone().or(saved.model_id),
+                ..saved
+            }
+        }
+    })
 }
 
 /// What a row keeps of how its turn ended. The stop reason is the runtime's
@@ -237,53 +335,79 @@ fn saved_result(turn: &PromptResponse, state: SessionMessageState) -> String {
     .to_string()
 }
 
+/// What an earlier daemon left for this one to continue.
+pub(crate) struct Owed {
+    /// Turns with a row, to be resumed.
+    pub(crate) messages: Vec<AgentTurnId>,
+    /// The interrupted turns without one.
+    pub(crate) continuations: Vec<(SessionId, PendingContinuation)>,
+}
+
 pub(crate) struct SessionMessages {
     store: Arc<Mutex<SessionMessageStore>>,
-    /// One lock per id now being looked up or admitted.
+    /// One lock per id now being looked up, admitted or cancelled.
     admissions: Mutex<HashMap<AgentTurnId, Weak<tokio::sync::Mutex<()>>>>,
     /// Outcomes whose row could not be written yet.
     unsaved: Mutex<HashMap<AgentTurnId, Outcome>>,
-    /// Wakes the held requests when a turn has ended or its permissions change.
+    /// Wakes the held requests when a turn has ended, was resumed or its
+    /// permissions change.
     changed: Notify,
+    shutdown: CancellationToken,
 }
 
 impl SessionMessages {
-    fn new(store: SessionMessageStore) -> Arc<Self> {
+    fn new(store: SessionMessageStore, shutdown: CancellationToken) -> Arc<Self> {
         Arc::new(Self {
             store: Arc::new(Mutex::new(store)),
             admissions: Mutex::default(),
             unsaved: Mutex::default(),
             changed: Notify::new(),
+            shutdown,
         })
     }
 
     #[cfg(test)]
-    pub(crate) fn in_memory() -> Arc<Self> {
-        Self::new(SessionMessageStore::open_in_memory().expect("in-memory session messages"))
+    pub(crate) fn in_memory(shutdown: CancellationToken) -> Arc<Self> {
+        let store = SessionMessageStore::open_in_memory().expect("in-memory session messages");
+        Self::new(store, shutdown)
     }
 
-    /// Open the store and settle the rows a previous daemon left `running`.
-    /// Call after the session files were reconciled and before serving.
-    pub(crate) async fn open(path: &Path, runtime: &AgentRuntime) -> anyhow::Result<Arc<Self>> {
-        let messages = Self::new(
-            SessionMessageStore::open(path)
-                .with_context(|| format!("opening session messages in {}", path.display()))?,
-        );
-        let running = messages
-            .with_store(|store| store.running())
-            .await
-            .context("reading unfinished session messages")?;
-        for row in running {
-            let session = row.to_session.and_then(|id| {
-                runtime.session_detail_optional(id).unwrap_or_else(|error| {
-                    tracing::warn!(message_id = %row.id, %error, "session of an unfinished message is unreadable");
-                    None
-                })
-            });
-            let outcome = Outcome::recovered(&row, session.as_ref());
-            messages.settle(AgentTurnId(row.id), outcome).await;
+    /// Open the store and decide about every turn that a previous daemon left
+    /// unfinished. Call after the session files were reconciled and before
+    /// serving. Returns what is to be continued once this daemon runs.
+    pub(crate) async fn open(
+        path: &Path,
+        runtime: &Arc<AgentRuntime>,
+        shutdown: CancellationToken,
+    ) -> anyhow::Result<(Arc<Self>, Owed)> {
+        let store = SessionMessageStore::open(path)
+            .with_context(|| format!("opening session messages in {}", path.display()))?;
+        let messages = Self::new(store, shutdown);
+        let mut owed = Owed {
+            messages: Vec::new(),
+            continuations: Vec::new(),
+        };
+        // A turn with a row continues by its row or not at all.
+        for (session_id, continuation) in runtime.pending_continuations() {
+            let turn_id = continuation.request_id;
+            let row = messages.with_store(move |store| store.get(turn_id)).await;
+            if row.context("reading a session message")?.is_none() {
+                owed.continuations.push((session_id, continuation));
+                continue;
+            }
+            let lease = runtime.session_operation(session_id).await;
+            if let Err(error) = runtime.clear_pending_continuation_with_lease(&lease, turn_id) {
+                tracing::warn!(message_id = %turn_id, %error, "could not clear the continuation of a message");
+            }
         }
-        Ok(messages)
+        let running = messages.with_store(|store| store.running()).await;
+        for row in running.context("reading unfinished session messages")? {
+            let id = AgentTurnId(row.id);
+            if messages.reconcile(row, runtime).await.is_some() {
+                owed.messages.push(id);
+            }
+        }
+        Ok((messages, owed))
     }
 
     /// Outcomes still waiting to be saved, for `/health`.
@@ -340,6 +464,113 @@ impl SessionMessages {
         });
     }
 
+    /// [`Self::settle`] a row whose turn this daemon does not run.
+    async fn end(self: &Arc<Self>, id: AgentTurnId, outcome: Outcome) {
+        self.settle(id, outcome).await;
+        self.changed.notify_waiters();
+    }
+
+    /// End a row whose turn could not be resumed.
+    pub(crate) async fn interrupt(self: &Arc<Self>, id: AgentTurnId) {
+        self.end(id, Outcome::interrupted(DAEMON_RESTARTED)).await;
+    }
+
+    /// Decide [`after_restart`] about a row, and end it unless its turn is to
+    /// be resumed with the returned request.
+    async fn reconcile(
+        self: &Arc<Self>,
+        row: SessionMessage,
+        runtime: &Arc<AgentRuntime>,
+    ) -> Option<AgentTurnRequest> {
+        let id = AgentTurnId(row.id);
+        let runtime = Arc::clone(runtime);
+        let decided = tokio::task::spawn_blocking(move || after_restart(&row, &runtime)).await;
+        match decided.unwrap_or_else(|_| Err(Outcome::interrupted(UNKNOWN_OUTCOME))) {
+            Ok(request) => Some(request),
+            Err(outcome) => {
+                self.end(id, outcome).await;
+                None
+            }
+        }
+    }
+
+    /// The request that resumes this unfinished row, decided as of now. `None`
+    /// once the row has ended, such as when its session has a newer turn.
+    pub(crate) async fn owed(
+        self: &Arc<Self>,
+        id: AgentTurnId,
+        runtime: &Arc<AgentRuntime>,
+    ) -> Option<AgentTurnRequest> {
+        match self.lookup(id).await {
+            Ok((Some(row), _)) if row.state == SessionMessageState::Running => {
+                self.reconcile(row, runtime).await
+            }
+            Ok(_) => None,
+            Err(error) => {
+                tracing::warn!(message_id = %id, %error, "could not look up a message to resume");
+                self.interrupt(id).await;
+                None
+            }
+        }
+    }
+
+    /// [`Self::owed`], with the right to admit the turn. The caller holds the
+    /// lease of the row's session.
+    pub(crate) async fn claim_resume(
+        self: &Arc<Self>,
+        id: AgentTurnId,
+        runtime: &Arc<AgentRuntime>,
+    ) -> Option<(AgentTurnRequest, MessageClaim)> {
+        let admission = self.admission(id).await;
+        let request = self.owed(id, runtime).await?;
+        let claim = MessageClaim {
+            messages: Arc::clone(self),
+            id,
+            turn_id: AgentTurnId::new_v4(),
+            new: None,
+            _admission: admission,
+        };
+        Some((request, claim))
+    }
+
+    /// Save that a caller cancels this turn, so that no restart resumes it.
+    /// Waits while the turn is being admitted. Returns the turn to stop, which
+    /// is another one once a row was resumed. `None` when none runs: the row
+    /// was waiting to be resumed and has now ended.
+    pub(crate) async fn cancel(
+        self: &Arc<Self>,
+        turn_id: RequestId,
+        requests: &RequestRegistry,
+    ) -> Option<RequestId> {
+        let _admission = self.admission(AgentTurnId(turn_id)).await;
+        let now = Utc::now().timestamp_millis();
+        let row = match self
+            .with_store(move |store| store.cancel(turn_id, now))
+            .await
+        {
+            Ok(Some(row)) => row,
+            Ok(None) => return Some(turn_id),
+            Err(error) => {
+                tracing::warn!(%turn_id, %error, "could not save that a turn is cancelled");
+                return Some(turn_id);
+            }
+        };
+        let id = AgentTurnId(row.id);
+        // A resumed turn is admitted under the id of its row.
+        let _resumed = if row.id == turn_id {
+            None
+        } else {
+            Some(self.admission(id).await)
+        };
+        let ended = lock(&self.unsaved).contains_key(&id);
+        if ended || requests.read().await.contains_key(&row.turn_id) {
+            return Some(row.turn_id);
+        }
+        let outcome = Outcome::ended(SessionMessageState::Cancelled, CANCELLED);
+        self.end(id, outcome).await;
+        None
+    }
+
     /// For the permission policy of a turn that has a row.
     pub(crate) fn permission_hook(self: &Arc<Self>) -> PermissionWaitHook {
         let messages = Arc::clone(self);
@@ -347,7 +578,7 @@ impl SessionMessages {
     }
 
     /// Clear old results and remove old rows, now and then every day.
-    pub(crate) async fn clean_up_daily(self: Arc<Self>, shutdown: CancellationToken) {
+    pub(crate) async fn clean_up_daily(self: Arc<Self>) {
         loop {
             let now = Utc::now();
             let before = |days: u32| (now - DAY * days).timestamp_millis();
@@ -357,7 +588,7 @@ impl SessionMessages {
                 tracing::warn!(%error, "could not clean up old messages");
             }
             tokio::select! {
-                () = shutdown.cancelled() => return,
+                () = self.shutdown.cancelled() => return,
                 () = tokio::time::sleep(DAY) => {}
             }
         }
@@ -387,14 +618,9 @@ impl SessionMessages {
         Ok((row, refused))
     }
 
-    /// Look a message id up. Waits while another request with the same id is
-    /// being admitted, so a repeat gets that request's answer.
-    pub(crate) async fn claim(
-        self: &Arc<Self>,
-        id: AgentTurnId,
-        submission: &TurnSubmission,
-        requests: &RequestRegistry,
-    ) -> Claim {
+    /// Wait until nobody admits or cancels a turn with this id, and keep others
+    /// from it until the guard is dropped.
+    async fn admission(&self, id: AgentTurnId) -> OwnedMutexGuard<()> {
         let admission = {
             let mut admissions = lock(&self.admissions);
             admissions.retain(|_, admission| admission.strong_count() > 0);
@@ -405,7 +631,18 @@ impl SessionMessages {
                 admission
             })
         };
-        let admission = admission.lock_owned().await;
+        admission.lock_owned().await
+    }
+
+    /// Look a message id up. Waits while another request with the same id is
+    /// being admitted, so a repeat gets that request's answer.
+    pub(crate) async fn claim(
+        self: &Arc<Self>,
+        id: AgentTurnId,
+        submission: &TurnSubmission,
+        requests: &RequestRegistry,
+    ) -> Claim {
+        let admission = self.admission(id).await;
         let session_id = submission.request.session_id;
         let (row, refused) = match self.lookup(id).await {
             Ok(found) => found,
@@ -430,7 +667,11 @@ impl SessionMessages {
             None => Claim::New(MessageClaim {
                 messages: Arc::clone(self),
                 id,
-                body_hash: submission.body_hash.clone(),
+                turn_id: id,
+                new: Some(NewMessage {
+                    body_hash: submission.body_hash.clone(),
+                    resumable: resumable(&submission.request),
+                }),
                 _admission: admission,
             }),
         }
@@ -451,17 +692,15 @@ impl Claim {
         code: &str,
     ) -> Self {
         let session_id = session_id.unwrap_or_else(AgentSessionId::new_v4);
-        Self::Answered(status, Box::new(refusal(id, session_id, code)))
+        let response = AgentTurnResponse::refused(id, session_id, code);
+        Self::Answered(status, Box::new(response))
     }
 
     /// The first answer again, with the state the turn has reached since.
     fn repeated(row: &SessionMessage) -> Self {
-        let id = AgentTurnId(row.id);
         let turn_id = AgentTurnId(row.turn_id);
         let session_id = AgentSessionId(row.to_session.unwrap_or_default());
         let response = AgentTurnResponse {
-            ok: true,
-            turn_id,
             status: match row.state {
                 SessionMessageState::Running => AgentTurnStatus::Running,
                 SessionMessageState::Done => AgentTurnStatus::Completed,
@@ -470,76 +709,118 @@ impl Claim {
                     AgentTurnStatus::Failed
                 }
             },
-            error: None,
             repeated: true,
-            ..refusal(id, session_id, "")
+            ..AgentTurnResponse::accepted(turn_id, session_id)
         };
         Self::Answered(StatusCode::OK, Box::new(response))
     }
 }
 
-fn refusal(id: AgentTurnId, session_id: AgentSessionId, error: &str) -> AgentTurnResponse {
-    AgentTurnResponse {
-        ok: false,
-        turn_id: id,
-        session_id,
-        status: AgentTurnStatus::Failed,
-        event_id_prefix: id.to_string()[..8].to_string(),
-        error: Some(error.to_owned()),
-        output_tokens: None,
-        input_tokens: None,
-        cache_read_tokens: None,
-        tokens_per_second: None,
-        context_usage: None,
-        wall_ms: None,
-        message_id: Some(id),
-        repeated: false,
+/// What is saved of a request, so that the turn can be resumed. Leaves out the
+/// caller's id, secret and client state, and its pictures: an empty list tells
+/// that there were some. `None` when the turn must not be resumed.
+fn resumable(request: &AgentTurnRequest) -> Option<Box<AgentTurnRequest>> {
+    if request.on_restart == Some(OnRestart::Stop) {
+        return None;
     }
+    let images = request.images.as_deref().unwrap_or_default();
+    Some(Box::new(AgentTurnRequest {
+        images: (!images.is_empty()).then(Vec::new),
+        message_id: None,
+        decision_token: None,
+        client_context: None,
+        ..request.clone()
+    }))
 }
 
-/// A new id on its way through admission. Repeats wait until it is dropped.
+/// A turn with a row on its way through admission. Repeats and cancels of its
+/// id wait until it is dropped.
 pub(crate) struct MessageClaim {
     messages: Arc<SessionMessages>,
     id: AgentTurnId,
+    turn_id: AgentTurnId,
+    /// `None` when the row is there, and the turn resumes it.
+    new: Option<NewMessage>,
+    _admission: OwnedMutexGuard<()>,
+}
+
+struct NewMessage {
     body_hash: String,
-    _admission: tokio::sync::OwnedMutexGuard<()>,
+    resumable: Option<Box<AgentTurnRequest>>,
 }
 
 impl MessageClaim {
-    /// Write the row. The caller holds the session lease and has not recorded
-    /// the turn yet. On an error nothing may run.
+    /// The id of the turn: the message's own, or a new one for a resumed turn.
+    pub(crate) fn turn_id(&self) -> AgentTurnId {
+        self.turn_id
+    }
+
+    /// Whether Ocean starts the turn itself, with no caller to answer it.
+    pub(crate) fn resumes(&self) -> bool {
+        self.new.is_none()
+    }
+
+    /// Write the row of the turn as it was `admitted`. The caller holds the
+    /// session lease and has not recorded the turn yet. On an error nothing may
+    /// run.
     pub(crate) async fn record(
         &self,
-        session_id: AgentSessionId,
-        client_type: Option<&str>,
+        admitted: &PromptRequest,
+        runtime: &AgentRuntime,
     ) -> Result<RunningMessage, &'static str> {
         let now = Utc::now().timestamp_millis();
-        let row = SessionMessage {
-            id: self.id.0,
-            body_hash: self.body_hash.clone(),
-            from_label: client_type.unwrap_or("unknown").to_owned(),
-            to_session: Some(session_id.0),
-            state: SessionMessageState::Running,
-            reason: None,
-            turn_id: self.id.0,
-            attempt: 1,
-            created_ms: now,
-            started_ms: Some(now),
-            finished_ms: None,
-            result: None,
+        let (id, turn_id) = (self.id.0, self.turn_id.0);
+        let saved = match &self.new {
+            Some(new) => {
+                let body = new.resumable.as_deref().map(|request| SavedRequest {
+                    config_dir: config_dir(runtime),
+                    request: AgentTurnRequest {
+                        session_id: admitted.session_id.map(AgentSessionId),
+                        create_if_missing: admitted.create_if_missing,
+                        prompt: admitted.prompt.clone(),
+                        project_command: None,
+                        cwd: admitted.cwd.clone(),
+                        client_type: admitted.client_type.clone(),
+                        ..request.clone()
+                    },
+                });
+                let client_type = admitted.client_type.as_deref();
+                let row = SessionMessage {
+                    id,
+                    body_hash: new.body_hash.clone(),
+                    from_label: client_type.unwrap_or("unknown").to_owned(),
+                    to_session: admitted.session_id,
+                    state: SessionMessageState::Running,
+                    reason: None,
+                    turn_id,
+                    attempt: 1,
+                    created_ms: now,
+                    started_ms: Some(now),
+                    finished_ms: None,
+                    result: None,
+                    body: body
+                        .map(|body| serde_json::to_string(&body).expect("turn request serializes")),
+                    cancel_ms: None,
+                };
+                let insert = move |store: &SessionMessageStore| store.insert(&row).map(|()| true);
+                self.messages.with_store(insert).await
+            }
+            None => {
+                let resume = move |store: &SessionMessageStore| store.resume(id, turn_id, now);
+                let resumed = self.messages.with_store(resume).await;
+                self.messages.changed.notify_waiters();
+                resumed
+            }
         };
-        let saved = self
-            .messages
-            .with_store(move |store| store.insert(&row))
-            .await;
         match saved {
-            Ok(()) => Ok(RunningMessage {
+            Ok(true) => Ok(RunningMessage {
                 messages: Arc::clone(&self.messages),
                 id: self.id,
+                resumed: self.resumes(),
                 settled: false,
             }),
-            Err(error) => {
-                tracing::warn!(message_id = %self.id, %error, "could not save a message; turn refused");
+            saved => {
+                tracing::warn!(message_id = %id, ?saved, "could not save a message; turn refused");
                 Err(NOT_SAVED)
             }
         }
@@ -554,17 +835,50 @@ impl MessageClaim {
 pub(crate) struct RunningMessage {
     messages: Arc<SessionMessages>,
     id: AgentTurnId,
+    resumed: bool,
     settled: bool,
 }
 
 impl RunningMessage {
     pub(crate) async fn finish(&mut self, result: &PromptResponse) {
-        self.settle(Outcome::of(result)).await;
+        let mut outcome = Outcome::of(result);
+        if let Outcome::Finished {
+            state: SessionMessageState::Cancelled,
+            reason,
+            ..
+        } = &mut outcome
+        {
+            if !self.cancel_saved().await {
+                if self.messages.shutdown.is_cancelled() {
+                    self.settled = true;
+                    return;
+                }
+                *reason = Some(BY_OCEAN.into());
+            }
+        }
+        self.settle(outcome).await;
     }
 
-    /// Admission refused before the session file recorded the turn.
+    async fn cancel_saved(&self) -> bool {
+        let id = self.id.0;
+        match self.messages.with_store(move |store| store.get(id)).await {
+            Ok(row) => row.is_some_and(|row| row.cancel_ms.is_some()),
+            Err(error) => {
+                tracing::warn!(message_id = %id, %error, "could not tell who cancelled a turn");
+                false
+            }
+        }
+    }
+
+    /// Admission refused before the session file recorded the turn: a new row
+    /// goes away, and one that was to be resumed ends.
     pub(crate) async fn refuse(mut self) {
-        self.settle(Outcome::Refused).await;
+        let outcome = if self.resumed {
+            Outcome::interrupted(DAEMON_RESTARTED)
+        } else {
+            Outcome::Refused
+        };
+        self.settle(outcome).await;
     }
 
     async fn settle(&mut self, outcome: Outcome) {
@@ -741,16 +1055,19 @@ mod tests {
     use crate::{
         agent_turn, agent_turn_admission, app_router,
         cors::BrowserOrigins,
-        health,
+        drain_request_tasks_then_cancel, health,
         host_guard::AllowedHosts,
+        register_running_request,
         tests::{
             canonical_test_workspace, fill_lifecycle_bookkeeping, isolated_room_fixture_state,
-            process_env_guard_async, TestEnvRestore,
+            process_env_guard_async, write_agent_fixture, TestEnvRestore,
         },
+        turn_continuation::{take_up, CONTINUATION_MARKER, TURN_CONTINUED_EXTENSION},
         ORPHANED_TURN_ERROR,
     };
     use axum::{response::IntoResponse, routing::post, Router};
     use ocean_agent_sdk::AgentTurnEvent;
+    use ocean_core::{PermissionMode, RequestState};
     use std::{future::Future, task::Poll};
     use tokio::task::JoinHandle;
     use tower::ServiceExt;
@@ -763,6 +1080,7 @@ mod tests {
         "OCEAN_MODEL",
         "OCEAN_YOLO",
         "OCEAN_LONGHOUSE_PREPARE",
+        "OCEAN_AGENTS_DIR",
     ];
 
     struct Fixture {
@@ -780,14 +1098,60 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let mut state = isolated_room_fixture_state(&dir);
             std::env::set_var("OCEAN_LONGHOUSE_PREPARE", "0");
-            state.session_messages =
-                SessionMessages::new(SessionMessageStore::open(dir.path().join("m.db")).unwrap());
+            std::env::set_var("OCEAN_AGENTS_DIR", dir.path().join("agents"));
+            let store = SessionMessageStore::open(dir.path().join("m.db")).unwrap();
+            state.session_messages = SessionMessages::new(store, state.shutdown.clone());
             Self {
                 state,
                 dir,
                 _env: env,
                 _guard: guard,
             }
+        }
+
+        /// The next daemon over the same files. The turns of this one stop where
+        /// they are, as in a crash. Returns what the next one has to continue.
+        async fn restart(&mut self) -> Owed {
+            self.state = isolated_room_fixture_state(&self.dir);
+            std::env::set_var("OCEAN_YOLO", "0");
+            let runtime = &self.state.runtime;
+            runtime.interrupt_unfinished_turns();
+            let path = self.dir.path().join("m.db");
+            let shutdown = self.state.shutdown.clone();
+            let opened = SessionMessages::open(&path, runtime, shutdown).await;
+            let (messages, owed) = opened.unwrap();
+            self.state.session_messages = messages;
+            owed
+        }
+
+        /// From now on a turn asks to write a file, and waits for the answer.
+        fn need_permission(&mut self) {
+            std::env::set_var("OCEAN_MODEL", ocean_runtime::FAKE_TOOL_MODEL);
+            std::env::set_var("OCEAN_YOLO", "0");
+            let runtime = AgentRuntime::with_config_dir(self.dir.path().to_path_buf());
+            self.state.runtime = Arc::new(runtime.unwrap());
+        }
+
+        /// Send a turn and return once it waits for its permission.
+        async fn start_waiting(&self, body: &Value) -> Value {
+            let (status, turn) = self.post(body).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{turn:?}");
+            let mut seen = self.message(turn.turn_id.0).await;
+            while seen["permissions"] == json!([]) {
+                assert_eq!(seen["state"], "running", "{seen}");
+                seen = answered(self.wait_after(&seen)).await;
+            }
+            seen
+        }
+
+        /// Ask the daemon to cancel the turn with this id.
+        async fn cancel(&self, id: Uuid) -> Value {
+            let request = Request::post(format!("/v1/requests/{id}/cancel"));
+            let request = request.body(Body::empty()).unwrap();
+            let (status, answer) = send(self.state.clone(), request).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            assert_eq!(answer["request_id"], json!(id));
+            answer
         }
 
         fn body(&self, id: Uuid) -> Value {
@@ -853,26 +1217,124 @@ mod tests {
             held
         }
 
+        /// The claim of a new id.
+        async fn claim(&self, body: &Value) -> MessageClaim {
+            let request: AgentTurnRequest = serde_json::from_value(body.clone()).unwrap();
+            let id = request.message_id.unwrap();
+            let (messages, requests) = (&self.state.session_messages, &self.state.requests);
+            match messages.claim(id, &request.into(), requests).await {
+                Claim::New(claim) => claim,
+                Claim::Answered(status, answer) => panic!("{status}: {answer:?}"),
+            }
+        }
+
+        /// [`Self::body`] as admission hands it to the claim, in a new session.
+        fn admitted(&self, session: Uuid) -> PromptRequest {
+            let mut request = self.body(Uuid::nil());
+            request["session_id"] = json!(session);
+            request["create_if_missing"] = json!(true);
+            request["client_type"] = json!("test");
+            serde_json::from_value(request).unwrap()
+        }
+
+        /// The request as this daemon saves it.
+        fn saved(&self, request: &Value) -> Value {
+            let dir = self.dir.path().canonicalize().unwrap();
+            json!({"config_dir": dir, "request": request})
+        }
+
+        /// Save the row of a claimed turn, as admission does.
+        async fn record(&self, claim: &MessageClaim, admitted: &PromptRequest) -> RunningMessage {
+            let running = claim.record(admitted, &self.state.runtime).await;
+            running.unwrap()
+        }
+
         /// The saved row of a turn that the test ends itself.
         async fn begin(&self, id: Uuid) -> RunningMessage {
-            let request: AgentTurnRequest = serde_json::from_value(self.body(id)).unwrap();
-            let messages = &self.state.session_messages;
-            let claim = messages
-                .claim(AgentTurnId(id), &request.into(), &self.state.requests)
-                .await;
-            let Claim::New(claim) = claim else {
-                panic!("a new id is claimed");
-            };
-            let session = AgentSessionId::new_v4();
-            claim.record(session, Some("test")).await.unwrap()
+            let claim = self.claim(&self.body(id)).await;
+            self.record(&claim, &self.admitted(Uuid::new_v4())).await
+        }
+
+        /// The saved row of a turn that never got further.
+        async fn crash_before_the_session(&self, body: &Value) {
+            let claim = self.claim(body).await;
+            let admitted = self.admitted(Uuid::new_v4());
+            std::mem::forget(self.record(&claim, &admitted).await);
+        }
+
+        /// Make the session's file unreadable.
+        fn damage(&self, session: Uuid) -> std::path::PathBuf {
+            let buckets = std::fs::read_dir(self.dir.path().join("sessions")).unwrap();
+            let mut files =
+                buckets.map(|bucket| bucket.unwrap().path().join(format!("{session}.json")));
+            let file = files.find(|file| file.is_file()).unwrap();
+            std::fs::write(&file, "damaged").unwrap();
+            file
+        }
+
+        /// A session whose newest turn is this one. It ended with this stop
+        /// reason, or it is running.
+        fn session(&self, turn: Uuid, stop_reason: Option<&str>) -> Uuid {
+            let runtime = &self.state.runtime;
+            let (session, _, _) = runtime.create_session(".", None).unwrap();
+            let lease = runtime.try_session_operation(session).unwrap();
+            let recorded = runtime.record_turn_started_with_lease(&lease, turn, "ping");
+            recorded.unwrap();
+            if let Some(reason) = stop_reason {
+                let mut result = turn_failure(turn, session, reason);
+                result.ok = matches!(reason, "completed" | "max_turns");
+                let recorded = runtime.record_turn_completed_with_lease(&lease, &result);
+                recorded.unwrap();
+            }
+            session
+        }
+
+        fn stores_none_of(&self, texts: &[&str]) {
+            let read = |name| std::fs::read(self.dir.path().join(name)).unwrap();
+            let raw = [read("m.db"), read("m.db-wal")].concat();
+            for text in texts {
+                let found = raw.windows(text.len()).any(|part| part == text.as_bytes());
+                assert!(!found, "{text} must not be stored");
+            }
+        }
+
+        fn events(&self, which: impl Fn(&AgentTurnEvent) -> bool) -> usize {
+            let (events, _) = self.state.agent_events.subscribe_with_full_replay();
+            events.iter().filter(|event| which(&event.event)).count()
         }
 
         fn turns_started(&self) -> usize {
-            let (events, _) = self.state.agent_events.subscribe_with_full_replay();
-            events
-                .iter()
-                .filter(|event| matches!(event.event, AgentTurnEvent::TurnStarted { .. }))
-                .count()
+            self.events(|event| matches!(event, AgentTurnEvent::TurnStarted { .. }))
+        }
+    }
+
+    /// The request with these fields as well.
+    fn with(mut request: Value, fields: Value) -> Value {
+        let Value::Object(fields) = fields else {
+            panic!("not an object: {fields}");
+        };
+        request.as_object_mut().unwrap().extend(fields);
+        request
+    }
+
+    /// The row of a turn that the daemon did not see the end of.
+    fn unfinished(id: Uuid, session: Uuid, body: Option<String>) -> SessionMessage {
+        let now = Utc::now().timestamp_millis();
+        SessionMessage {
+            id,
+            body_hash: "hash".into(),
+            from_label: "test".into(),
+            to_session: Some(session),
+            state: SessionMessageState::Running,
+            reason: None,
+            turn_id: id,
+            attempt: 1,
+            created_ms: now,
+            started_ms: Some(now),
+            finished_ms: None,
+            result: None,
+            body,
+            cancel_ms: None,
         }
     }
 
@@ -956,7 +1418,9 @@ mod tests {
         let (status, body) = post_raw(fixture.state.clone(), &body).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let body: Value = serde_json::from_str(&body).unwrap();
-        assert!(body.get("message_id").is_none() && body.get("repeated").is_none());
+        for field in ["message_id", "repeated", "on_restart"] {
+            assert!(body.get(field).is_none(), "{body}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1042,7 +1506,8 @@ mod tests {
                 .is_err()
         );
         let session = AgentSessionId::new_v4();
-        let _running = claim.record(session, None).await.unwrap();
+        let admitted = fixture.admitted(session.0);
+        let _running = fixture.record(&claim, &admitted).await;
         drop(claim);
         let Claim::Answered(status, answer) = repeat.await else {
             panic!("the repeat is not a second claim");
@@ -1072,11 +1537,7 @@ mod tests {
         body["session_id"] = Value::Null;
         let (status, repeat) = fixture.post(&body).await;
         assert_eq!((status, repeat.repeated), (StatusCode::OK, true));
-        let raw = std::fs::read(fixture.dir.path().join("m.db-wal")).unwrap();
-        for text in ["first-token", "second-token", "ping"] {
-            let found = raw.windows(text.len()).any(|part| part == text.as_bytes());
-            assert!(!found, "{text} must not be stored");
-        }
+        fixture.stores_none_of(&["first-token", "second-token"]);
 
         body["prompt"] = json!("pong");
         let (status, conflict) = fixture.post(&body).await;
@@ -1273,7 +1734,7 @@ mod tests {
             let Json(health) = health(State(fixture.state.clone())).await;
             serde_json::to_value(health).unwrap()
         };
-        assert_eq!(health().await["session_messages"], 2);
+        assert_eq!(health().await["session_messages"], 3);
         assert_eq!(health().await["message_writes_pending"], 0);
         fixture.sql(
             "CREATE TRIGGER block BEFORE UPDATE ON session_messages
@@ -1348,7 +1809,8 @@ mod tests {
         let Claim::New(claim) = messages.claim(id, &submission, requests).await else {
             panic!("a new id is claimed");
         };
-        let running = claim.record(AgentSessionId::new_v4(), None).await.unwrap();
+        let admitted = fixture.admitted(Uuid::new_v4());
+        let running = fixture.record(&claim, &admitted).await;
         let seen = fixture.message(id.0).await;
         let held = fixture.hold(&seen).await;
         running.refuse().await;
@@ -1376,26 +1838,21 @@ mod tests {
     #[tokio::test]
     async fn a_row_nobody_settles_is_failed() {
         let fixture = Fixture::new().await;
-        let id = AgentTurnId::new_v4();
-        let request: AgentTurnRequest = serde_json::from_value(fixture.body(id.0)).unwrap();
-        let messages = Arc::clone(&fixture.state.session_messages);
-        let claim = messages
-            .claim(id, &request.into(), &fixture.state.requests)
-            .await;
-        let Claim::New(claim) = claim else {
-            panic!("a new id is claimed");
-        };
+        let id = Uuid::new_v4();
+        let claim = fixture.claim(&fixture.body(id)).await;
+        let admitted = fixture.admitted(Uuid::new_v4());
+        let runtime = Arc::clone(&fixture.state.runtime);
         let admission = tokio::spawn(async move {
-            let _running = claim.record(AgentSessionId::new_v4(), None).await.unwrap();
+            let _running = claim.record(&admitted, &runtime).await.unwrap();
             panic!("fixture: admission unwinds");
         });
         assert!(admission.await.unwrap_err().is_panic());
-        let row = fixture.ended_row(id.0).await;
+        let row = fixture.ended_row(id).await;
         assert_eq!(row.state, SessionMessageState::Failed);
         assert_eq!(row.reason.as_deref(), Some("interrupted"));
-        let result = &fixture.message(id.0).await["result"];
+        let result = &fixture.message(id).await["result"];
         assert_eq!(result["error"], "interrupted", "{result}");
-        let (_, repeat) = fixture.post(&fixture.body(id.0)).await;
+        let (_, repeat) = fixture.post(&fixture.body(id)).await;
         assert!(repeat.repeated);
         assert_eq!(repeat.status, AgentTurnStatus::Failed);
     }
@@ -1403,18 +1860,11 @@ mod tests {
     /// Admit on this task, so the turn task has not run when this returns.
     async fn admit_unpolled(fixture: &Fixture, id: Uuid) {
         let state = fixture.state.clone();
-        let request: AgentTurnRequest = serde_json::from_value(fixture.body(id)).unwrap();
-        let submission = TurnSubmission::from(request);
-        let claim = state
-            .session_messages
-            .claim(AgentTurnId(id), &submission, &state.requests)
-            .await;
-        let Claim::New(claim) = claim else {
-            panic!("a new id is claimed");
-        };
+        let body = fixture.body(id);
+        let claim = fixture.claim(&body).await;
+        let request = serde_json::from_value(body).unwrap();
         let slot = state.turn_limiter.clone().try_acquire_owned().unwrap();
-        let (status, _) =
-            agent_turn_admission(state, submission.request, slot, None, Some(claim)).await;
+        let (status, _) = agent_turn_admission(state, request, slot, None, Some(claim)).await;
         assert_eq!(status, StatusCode::ACCEPTED);
     }
 
@@ -1445,29 +1895,63 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_cancelled_turn_is_cancelled() {
+    async fn a_turn_is_cancelled_by_whoever_saved_that_first() {
+        for (saved, shutting_down, reason) in [
+            (true, false, CANCELLED),
+            (true, true, CANCELLED),
+            (false, false, BY_OCEAN),
+        ] {
+            let mut fixture = Fixture::new().await;
+            fixture.need_permission();
+            let id = Uuid::new_v4();
+            fixture.start_waiting(&fixture.body(id)).await;
+            if shutting_down {
+                fixture.state.shutdown.cancel();
+            }
+            if !saved {
+                fixture.sql(
+                    "CREATE TRIGGER block BEFORE UPDATE OF cancel_ms ON session_messages
+                     BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+                );
+            }
+            let answer = fixture.cancel(id).await;
+            assert_eq!(
+                (&answer["ok"], &answer["state"]),
+                (&json!(true), &json!("cancelling"))
+            );
+            let row = fixture.ended_row(id).await;
+            assert_eq!(row.state, SessionMessageState::Cancelled);
+            assert_eq!(row.reason.as_deref(), Some(reason));
+            assert_eq!(row.cancel_ms.is_some(), saved);
+
+            let (_, repeat) = fixture.post(&fixture.body(id)).await;
+            assert!(repeat.repeated);
+            assert_eq!(repeat.status, AgentTurnStatus::Cancelled);
+            wait_for(async || (fixture.cancel(id).await["ok"] == false).then_some(())).await;
+            assert_eq!(fixture.row(id).await, Some(row));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancel_waits_until_the_turn_is_admitted() {
         let fixture = Fixture::new().await;
-        let id = AgentTurnId::new_v4();
-        let request: AgentTurnRequest = serde_json::from_value(fixture.body(id.0)).unwrap();
-        let messages = &fixture.state.session_messages;
-        let claim = messages
-            .claim(id, &request.into(), &fixture.state.requests)
-            .await;
-        let Claim::New(claim) = claim else {
-            panic!("a new id is claimed");
-        };
-        let session = AgentSessionId::new_v4();
-        let mut running = claim.record(session, Some("test")).await.unwrap();
-        running
-            .finish(&turn_failure(id.0, session.0, "cancelled"))
-            .await;
+        let id = Uuid::new_v4();
+        let claim = fixture.claim(&fixture.body(id)).await;
+        let mut admitted = fixture.admitted(Uuid::new_v4());
+        let running = fixture.record(&claim, &admitted).await;
+        let requests = &fixture.state.requests;
+        let mut cancel = std::pin::pin!(fixture.state.session_messages.cancel(id, requests));
+        let early = tokio::time::timeout(Duration::from_millis(100), cancel.as_mut()).await;
+        assert!(early.is_err(), "the turn cannot be told yet");
+
+        admitted.request_id = Some(id);
+        register_running_request(requests, &mut admitted, "", RequestState::Running).await;
         drop(claim);
-        let row = fixture.row(id.0).await.unwrap();
-        assert_eq!(row.state, SessionMessageState::Cancelled);
-        assert_eq!(row.from_label, "test");
-        let (_, repeat) = fixture.post(&fixture.body(id.0)).await;
-        assert!(repeat.repeated);
-        assert_eq!(repeat.status, AgentTurnStatus::Cancelled);
+        assert_eq!(cancel.await, Some(id));
+        let row = fixture.row(id).await.unwrap();
+        assert_eq!(row.state, SessionMessageState::Running);
+        assert!(row.cancel_ms.is_some());
+        drop(running);
     }
 
     #[tokio::test]
@@ -1505,9 +1989,8 @@ mod tests {
         assert!(result["usage"]["total_tokens"].is_u64(), "{message}");
         assert!(message.get("body_hash").is_none());
 
-        let path = fixture.dir.path().join("m.db");
-        let runtime = &fixture.state.runtime;
-        fixture.state.session_messages = SessionMessages::open(&path, runtime).await.unwrap();
+        let owed = fixture.restart().await;
+        assert!(owed.messages.is_empty() && owed.continuations.is_empty());
         assert_eq!(fixture.message(id).await, message);
     }
 
@@ -1532,7 +2015,7 @@ mod tests {
             (
                 ended(false, "cancelled", "half"),
                 "cancelled",
-                Some("cancelled"),
+                Some(BY_OCEAN),
                 None,
             ),
         ] {
@@ -1618,20 +2101,11 @@ mod tests {
     #[tokio::test]
     async fn a_held_request_is_answered_when_the_turn_needs_a_permission() {
         let mut fixture = Fixture::new().await;
-        std::env::set_var("OCEAN_MODEL", ocean_runtime::FAKE_TOOL_MODEL);
-        std::env::set_var("OCEAN_YOLO", "0");
-        let runtime = AgentRuntime::with_config_dir(fixture.dir.path().to_path_buf());
-        fixture.state.runtime = Arc::new(runtime.unwrap());
+        fixture.need_permission();
         let id = Uuid::new_v4();
         let mut body = fixture.body(id);
         body["decision_token"] = json!("fixture-token");
-        assert_eq!(fixture.post(&body).await.0, StatusCode::ACCEPTED);
-
-        let mut seen = fixture.message(id).await;
-        while seen["permissions"] == json!([]) {
-            assert_eq!(seen["state"], "running", "{seen}");
-            seen = answered(fixture.wait_after(&seen)).await;
-        }
+        let seen = fixture.start_waiting(&body).await;
         assert_eq!(seen["state"], "running", "{seen}");
         let (_, pending) = fixture.get("/v1/permissions").await;
         assert_eq!(seen["permissions"], pending["permissions"]);
@@ -1812,14 +2286,11 @@ mod tests {
         };
         let running = Uuid::new_v4();
         let _running = fixture.begin(running).await;
-        let shutdown = fixture.state.shutdown.clone();
         let mut clean_up = None;
         for _ in 0..2 {
             let fresh = finished(6).await;
             let (old, oldest) = (finished(8).await, finished(91).await);
-            clean_up.get_or_insert_with(|| {
-                tokio::spawn(Arc::clone(messages).clean_up_daily(shutdown.clone()))
-            });
+            clean_up.get_or_insert_with(|| tokio::spawn(Arc::clone(messages).clean_up_daily()));
             tokio::time::sleep(DAY).await;
             wait_for(async || fixture.row(oldest).await.is_none().then_some(())).await;
             let old = fixture.message(old).await;
@@ -1830,79 +2301,595 @@ mod tests {
             assert!(fixture.message(fresh).await["result"].is_object());
             assert_eq!(fixture.message(running).await["state"], "running");
         }
-        shutdown.cancel();
+        fixture.state.shutdown.cancel();
         clean_up.unwrap().await.unwrap();
     }
 
     #[tokio::test]
-    async fn startup_takes_the_outcome_from_the_session_file() {
+    async fn a_request_is_kept_only_while_a_restart_may_run_it() {
+        let mut fixture = Fixture::new().await;
+        fixture.need_permission();
+        let (resume, stop) = (Uuid::new_v4(), Uuid::new_v4());
+        let settings = json!({
+            "prompt": "paint the shed",
+            "guidance": ["in green"],
+            "client_type": "courier",
+            "thinking_level": "high",
+            "max_turns": 7,
+        });
+        let private = json!({
+            "decision_token": "first-token",
+            "client_context": {"client_type": "first-context"},
+            "images": [{"mime_type": "image/png", "data": "Zmlyc3QgcGljdHVyZQ=="}],
+        });
+        let body = with(with(fixture.body(resume), settings.clone()), private);
+        let waiting = fixture.start_waiting(&body).await;
+        let saved = fixture.row(resume).await.unwrap().body.unwrap();
+        let resolved = json!({
+            "cwd": body["cwd"],
+            "session_id": waiting["session_id"],
+            "create_if_missing": true,
+            "images": [],
+        });
+        let saved: Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(saved, fixture.saved(&with(settings, resolved)));
+        fixture.cancel(resume).await;
+        assert_eq!(fixture.ended_row(resume).await.body, None);
+
+        let changed = json!({"message_id": stop, "prompt": "burn the shed", "on_restart": "stop"});
+        fixture.start_waiting(&with(body, changed)).await;
+        assert_eq!(fixture.row(stop).await.unwrap().body, None);
+        fixture.stores_none_of(&["burn the shed", "first-token", "first-context", "Zmlyc3Q"]);
+    }
+
+    #[tokio::test]
+    async fn on_restart_needs_an_id_and_is_echoed() {
+        let fixture = Fixture::new().await;
+        let id = Uuid::new_v4();
+        let body = with(fixture.body(id), json!({"on_restart": "stop"}));
+        for expected in [StatusCode::ACCEPTED, StatusCode::OK] {
+            let (status, answer) = fixture.post(&body).await;
+            assert_eq!(status, expected);
+            assert_eq!(answer.on_restart, Some(OnRestart::Stop));
+        }
+        let body = with(body, json!({"on_restart": "resume"}));
+        let (status, conflict) = fixture.post(&body).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(conflict.on_restart, Some(OnRestart::Resume));
+
+        let body = with(body, json!({"message_id": null}));
+        let (status, refused) = fixture.post(&body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            refused.error.as_deref(),
+            Some("on_restart_requires_message_id")
+        );
+        assert_eq!(fixture.turns_started(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_turn_creates_the_session_it_names_only_when_asked() {
         let fixture = Fixture::new().await;
         let runtime = &fixture.state.runtime;
-        let path = fixture.dir.path().join("m.db");
-        let row = |session: Option<Uuid>, turn: Uuid| SessionMessage {
-            id: turn,
-            body_hash: "hash".into(),
-            from_label: "test".into(),
-            to_session: session,
-            state: SessionMessageState::Running,
-            reason: None,
-            turn_id: turn,
-            attempt: 1,
-            created_ms: 1,
-            started_ms: Some(1),
-            finished_ms: None,
-            result: None,
-        };
-        // Each session's newest recorded turn, and how it ended.
-        let recorded = |reason: Option<&str>| {
-            let (session, _, _) = runtime.create_session(".", None).unwrap();
-            let lease = runtime.try_session_operation(session).unwrap();
-            let turn = Uuid::new_v4();
-            runtime
-                .record_turn_started_with_lease(&lease, turn, "ping")
-                .unwrap();
-            if let Some(reason) = reason {
-                let mut result = turn_failure(turn, session, reason);
-                result.ok = matches!(reason, "stop" | "max_turns");
-                runtime
-                    .record_turn_completed_with_lease(&lease, &result)
-                    .unwrap();
-            }
-            (Some(session), turn)
-        };
-        use SessionMessageState::{Cancelled, Done, Failed, Interrupted};
-        let replaced = (recorded(Some("stop")).0, Uuid::new_v4());
-        let cases = [
-            (recorded(Some("stop")), Done, None),
-            (recorded(Some("max_turns")), Done, None),
-            (recorded(Some("error")), Failed, Some("error")),
-            (recorded(Some("cancelled")), Cancelled, Some("cancelled")),
-            (recorded(None), Interrupted, Some("daemon_restarted")),
-            (replaced, Interrupted, Some("daemon_restarted")),
-            (
-                (Some(Uuid::new_v4()), Uuid::new_v4()),
-                Interrupted,
-                Some("daemon_restarted"),
-            ),
-            (
-                (None, Uuid::new_v4()),
-                Interrupted,
-                Some("daemon_restarted"),
-            ),
-        ];
-        let store = SessionMessageStore::open(&path).unwrap();
-        for ((session, turn), _, _) in &cases {
-            store.insert(&row(*session, *turn)).unwrap();
-        }
-        drop(store);
+        let session = Uuid::new_v4();
+        let named = json!({"session_id": session, "client_type": "courier"});
+        let body = with(fixture.body(Uuid::new_v4()), named);
+        let (status, _) = fixture.post(&body).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(runtime.session_detail_optional(session).unwrap(), None);
 
-        assert!(runtime.interrupt_unfinished_turns().is_empty());
-        let messages = SessionMessages::open(&path, runtime).await.unwrap();
-        assert_eq!(messages.writes_pending(), 0);
-        for ((_, turn), state, reason) in cases {
-            let row = fixture.row(turn).await.unwrap();
-            assert_eq!((row.state, row.reason.as_deref()), (state, reason));
-            assert!(row.finished_ms.is_some());
+        // The second turn finds the session, and it needs no id of its own.
+        let body = with(body, json!({"create_if_missing": true}));
+        let plain = with(body.clone(), json!({"message_id": null}));
+        for (turns, body) in [(1, &body), (2, &plain)] {
+            let (status, turn) = fixture.post(body).await;
+            assert_eq!((status, turn.session_id.0), (StatusCode::ACCEPTED, session));
+            drop(runtime.session_operation(session).await);
+            let detail = runtime.session_detail(session).unwrap();
+            assert_eq!(detail.last_turn_status.as_deref(), Some("completed"));
+            let sent = detail.transcript.iter().filter(|row| row.role == "user");
+            assert_eq!(sent.count(), turns);
+        }
+        let created = |event: &_| matches!(event, AgentTurnEvent::SessionCreated { .. });
+        assert_eq!(fixture.events(created), 1);
+        let config = runtime.session_model_config_optional(session).unwrap();
+        assert_eq!(config.unwrap().client_type.as_deref(), Some("courier"));
+
+        // A session that cannot be read is not replaced by a new one.
+        let file = fixture.damage(session);
+        let again = json!({"message_id": Uuid::new_v4()});
+        let (status, _) = fixture.post(&with(body, again)).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(std::fs::read(file).unwrap(), b"damaged");
+    }
+
+    /// What the next daemon finds in the session of an unfinished row.
+    #[derive(Debug, Clone, Copy)]
+    enum Found {
+        NoSession,
+        DamagedSession,
+        NoTurn,
+        /// The row's turn, which ended with this stop reason or was running.
+        Turn(Option<&'static str>),
+        /// The same for a turn that already resumed the row.
+        Resumed(Option<&'static str>),
+        /// The row's turn was running, and the user's message is saved.
+        Accepted,
+        /// The row has been given its second turn, but the first is the newest.
+        BeforeResumed,
+        /// Another turn, which was running.
+        Another,
+    }
+
+    #[tokio::test]
+    async fn startup_decides_about_every_unfinished_turn_by_its_session() {
+        use Found::*;
+        use SessionMessageState::{Cancelled, Done, Failed, Interrupted};
+        let mut fixture = Fixture::new().await;
+        let existing = with(fixture.body(Uuid::nil()), json!({"message_id": null}));
+        let first = with(existing.clone(), json!({"create_if_missing": true}));
+        let pictures = with(first.clone(), json!({"images": []}));
+        let [existing, first, pictures] =
+            [existing, first, pictures].map(|request| fixture.saved(&request));
+        let copied = with(first.clone(), json!({"config_dir": "/elsewhere"}));
+        let (none, damaged) = (Value::Null, json!("damaged"));
+        let done = Some((Done, None));
+        let cancelled = Some((Cancelled, Some(CANCELLED)));
+        let restarted = Some((Interrupted, Some(DAEMON_RESTARTED)));
+        let unknown = Some((Interrupted, Some(UNKNOWN_OUTCOME)));
+        // With the saved request, whether a caller cancelled the turn, and how
+        // the row ends. `None` when the turn is resumed.
+        let cases = [
+            // The turn ended, and only its row does not tell.
+            (Turn(Some("completed")), &existing, false, done),
+            (Turn(Some("completed")), &existing, true, done),
+            (Turn(Some("max_turns")), &none, false, done),
+            (Resumed(Some("completed")), &none, false, done),
+            (
+                Turn(Some("error")),
+                &existing,
+                false,
+                Some((Failed, Some("error"))),
+            ),
+            (
+                Turn(Some("interrupted")),
+                &existing,
+                false,
+                Some((Failed, Some("interrupted"))),
+            ),
+            // The daemon died, or it cancelled the turn as it shut down.
+            (Turn(None), &existing, false, None),
+            (Turn(Some("cancelled")), &existing, false, None),
+            (Turn(None), &none, false, restarted),
+            (Turn(Some("cancelled")), &none, false, restarted),
+            (Resumed(None), &none, false, restarted),
+            (Resumed(Some("cancelled")), &none, false, restarted),
+            (Turn(None), &damaged, false, restarted),
+            // A caller had cancelled the turn.
+            (Turn(None), &existing, true, cancelled),
+            (Turn(Some("cancelled")), &existing, true, cancelled),
+            (Turn(None), &none, true, cancelled),
+            (NoSession, &first, true, cancelled),
+            // Without its session a turn never started, if it was to create it.
+            (NoSession, &first, false, None),
+            (NoSession, &none, false, restarted),
+            (NoSession, &existing, false, unknown),
+            // Nothing tells what became of the turn.
+            (BeforeResumed, &none, false, unknown),
+            (Another, &existing, false, unknown),
+            (Another, &existing, true, unknown),
+            (NoTurn, &existing, false, unknown),
+            (DamagedSession, &existing, false, unknown),
+            // The daemon runs on a copy of the database, maybe with the sessions.
+            (NoSession, &copied, false, unknown),
+            (Turn(None), &copied, false, unknown),
+            // The pictures are saved with the user's message and nowhere else.
+            (NoSession, &pictures, false, restarted),
+            (Turn(None), &pictures, false, restarted),
+            (Accepted, &pictures, false, None),
+        ];
+        let store = SessionMessageStore::open(fixture.dir.path().join("m.db")).unwrap();
+        let mut ids = Vec::new();
+        for (found, saved, asked, _) in &cases {
+            let (id, second) = (Uuid::new_v4(), Uuid::new_v4());
+            let runtime = &fixture.state.runtime;
+            let session = match found {
+                NoSession => Uuid::new_v4(),
+                NoTurn => runtime.create_session(".", None).unwrap().0,
+                Turn(end) => fixture.session(id, *end),
+                Resumed(end) => fixture.session(second, *end),
+                Another => fixture.session(Uuid::new_v4(), None),
+                DamagedSession | Accepted | BeforeResumed => fixture.session(id, None),
+            };
+            if matches!(found, DamagedSession) {
+                fixture.damage(session);
+            }
+            if matches!(found, Accepted | Resumed(_)) {
+                let mut stored = runtime.session_write_for_test(session);
+                let turn = stored.durable_turn.as_mut().unwrap();
+                match found {
+                    Accepted => turn.accepted_user_boundary = Some(0),
+                    _ => turn.origin = Some(ocean_core::TURN_ORIGIN_CONTINUATION.into()),
+                }
+                runtime.save_session_for_test(stored);
+            }
+            let body = match saved {
+                Value::Null => None,
+                Value::Object(_) => {
+                    let mut saved = (*saved).clone();
+                    saved["request"]["session_id"] = json!(session);
+                    Some(saved.to_string())
+                }
+                damaged => Some(damaged.to_string()),
+            };
+            let mut row = unfinished(id, session, body);
+            row.created_ms += ids.len() as i64;
+            row.cancel_ms = asked.then_some(row.created_ms);
+            if matches!(found, Resumed(_) | BeforeResumed) {
+                (row.turn_id, row.attempt) = (second, 2);
+            }
+            store.insert(&row).unwrap();
+            ids.push(id);
+        }
+
+        let owed = fixture.restart().await;
+        let resumed = cases.iter().zip(&ids).filter(|(case, _)| case.3.is_none());
+        let resumed: Vec<_> = resumed.map(|(_, id)| AgentTurnId(*id)).collect();
+        assert_eq!(owed.messages, resumed);
+        // A turn with a row is continued by it or not at all. The others have
+        // none, and continue as ever.
+        assert_eq!(owed.continuations.len(), 2);
+        let left = fixture.state.runtime.pending_continuations();
+        assert_eq!(left.len(), 2);
+        assert!(left.iter().all(|turn| owed.continuations.contains(turn)));
+        take_up(fixture.state.clone(), owed).await;
+        for ((found, saved, asked, end), id) in cases.iter().zip(ids) {
+            let row = fixture.ended_row(id).await;
+            let ended = (row.state, row.reason.as_deref());
+            assert_eq!(
+                ended,
+                end.unwrap_or((Done, None)),
+                "{found:?} {saved} {asked}"
+            );
+            assert!(row.finished_ms.is_some() && row.body.is_none());
+        }
+        assert_eq!(fixture.turns_started(), resumed.len() + 2);
+    }
+
+    #[tokio::test]
+    async fn a_resumed_turn_keeps_its_settings_and_quotes_its_request() {
+        let fixture = Fixture::new().await;
+        let runtime = &fixture.state.runtime;
+        let id = Uuid::new_v4();
+        let session = fixture.session(id, None);
+        let settings = json!({
+            "session_id": session,
+            "cwd": "/work",
+            "project_id": Uuid::new_v4(),
+            "guidance": ["in green"],
+            "client_type": "courier",
+            "agent": "painter",
+            "require_named_agent": true,
+            "exact_model": true,
+            "thinking_level": "high",
+            "role": "deep",
+            "max_turns": 7,
+            "advisor": {"enabled": false},
+        });
+        let sent = json!({"prompt": "paint the shed\nand its door", "create_if_missing": true});
+        let sent = with(settings.clone(), sent);
+        let resumed = |body: &Value, session| {
+            let row = unfinished(id, session, Some(fixture.saved(body).to_string()));
+            serde_json::to_value(after_restart(&row, runtime).unwrap()).unwrap()
+        };
+        let got_to = |accepted, model: Option<&str>| {
+            let mut stored = runtime.session_write_for_test(session);
+            let turn = stored.durable_turn.as_mut().unwrap();
+            turn.prompt = "paint the shed\nand its door".into();
+            turn.accepted_user_boundary = accepted;
+            turn.exact_model = model.map(Into::into);
+            runtime.save_session_for_test(stored);
+        };
+        // It never started, so it starts as it was sent.
+        assert_eq!(resumed(&sent, Uuid::new_v4()), sent);
+
+        got_to(None, None);
+        let whole = continuation_prompt("paint the shed\nand its door", true);
+        assert_eq!(
+            resumed(&sent, session),
+            with(settings.clone(), json!({"prompt": whole}))
+        );
+
+        // Its message is saved, with the pictures, and it holds on to its model.
+        got_to(Some(1), Some("fake/fake-ok"));
+        let excerpt = continuation_prompt("paint the shed", false);
+        assert_eq!(
+            resumed(&with(sent, json!({"images": []})), session),
+            with(
+                settings,
+                json!({"prompt": excerpt, "model_id": "fake/fake-ok"})
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_was_cut_off_is_resumed_once_on_its_row() {
+        let mut fixture = Fixture::new().await;
+        fixture.need_permission();
+        let agents = fixture.dir.path().join("agents");
+        write_agent_fixture(&agents, "painter", "tools = ['write']", Some("Paint."));
+        let id = Uuid::new_v4();
+        let settings = json!({
+            "prompt": "paint the shed\nand its door",
+            "agent": "painter",
+            "require_named_agent": true,
+            "exact_model": true,
+            "guidance": ["in green"],
+        });
+        let body = with(fixture.body(id), settings);
+        let first = fixture.start_waiting(&body).await;
+        let session: Uuid = serde_json::from_value(first["session_id"].clone()).unwrap();
+
+        let owed = fixture.restart().await;
+        assert_eq!(owed.messages, [AgentTurnId(id)]);
+        assert!(owed.continuations.is_empty());
+        let seen = fixture.message(id).await;
+        assert_eq!(
+            (&seen["state"], &seen["turn_id"]),
+            (&json!("running"), &json!(id))
+        );
+        let held = fixture.hold(&seen).await;
+        take_up(fixture.state.clone(), owed).await;
+        let resumed = answered(held).await;
+        assert_eq!(resumed["attempt"], 2, "{resumed}");
+        assert_ne!(resumed["turn_id"], seen["turn_id"], "{resumed}");
+        let row = fixture.ended_row(id).await;
+        assert_eq!(row.state, SessionMessageState::Done);
+        assert_eq!(resumed["turn_id"], json!(row.turn_id));
+        assert_eq!(row.to_session, Some(session));
+
+        let detail = fixture.state.runtime.session_detail(session).unwrap();
+        let turn = detail.durable_turn.unwrap();
+        assert_eq!(turn.request_id, row.turn_id);
+        assert_eq!(turn.agent.as_deref(), Some("painter"));
+        assert!(turn.agent_strict);
+        assert_eq!(turn.exact_model.as_deref(), Some("fake-tool"));
+        let sent = detail.transcript.iter().filter(|row| row.role == "user");
+        let sent: Vec<_> = sent.map(|row| row.text.as_str()).collect();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(sent[1].starts_with(CONTINUATION_MARKER), "{}", sent[1]);
+        assert!(!sent[1].contains("and its door"), "{}", sent[1]);
+        // The transcript hides the guidance that the model gets with each turn.
+        let messages = json!(detail.messages).to_string();
+        assert_eq!(messages.matches("in green").count(), 2, "{messages}");
+        let continued = |event: &_| {
+            matches!(event, AgentTurnEvent::Extension { extension, payload, .. }
+                if extension == TURN_CONTINUED_EXTENSION
+                    && payload["turn_id"] == json!(row.turn_id)
+                    && payload["interrupted_request_id"] == json!(id))
+        };
+        assert_eq!(fixture.events(continued), 1);
+
+        let (status, repeat) = fixture.post(&body).await;
+        assert_eq!((status, repeat.repeated), (StatusCode::OK, true));
+        assert_eq!(repeat.turn_id.0, row.turn_id);
+        assert_eq!(repeat.status, AgentTurnStatus::Completed);
+        let owed = fixture.restart().await;
+        assert!(owed.messages.is_empty() && owed.continuations.is_empty());
+        assert_eq!(fixture.row(id).await, Some(row));
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_never_started_runs_as_it_was_sent() {
+        let mut fixture = Fixture::new().await;
+        let (id, old) = (Uuid::new_v4(), Uuid::new_v4());
+        for id in [id, old] {
+            fixture.crash_before_the_session(&fixture.body(id)).await;
+        }
+        // The session of this one may have been cleaned up since.
+        fixture.sql(&format!(
+            "UPDATE session_messages SET created_ms = created_ms - 86400000 WHERE id = '{old}'"
+        ));
+        let owed = fixture.restart().await;
+        assert_eq!(owed.messages, [AgentTurnId(id)]);
+        let old = fixture.row(old).await.unwrap();
+        assert_eq!(old.state, SessionMessageState::Interrupted);
+        assert_eq!(old.reason.as_deref(), Some(UNKNOWN_OUTCOME));
+
+        take_up(fixture.state.clone(), owed).await;
+        let row = fixture.ended_row(id).await;
+        assert_eq!((row.state, row.attempt), (SessionMessageState::Done, 2));
+        let session = row.to_session.unwrap();
+        let runtime = &fixture.state.runtime;
+        let detail = runtime.session_detail(session).unwrap();
+        let sent = detail.transcript.iter().filter(|row| row.role == "user");
+        assert_eq!(sent.map(|row| &row.text).collect::<Vec<_>>(), ["ping"]);
+        let config = runtime.session_model_config_optional(session).unwrap();
+        assert_eq!(config.unwrap().client_type.as_deref(), Some("test"));
+        let created = |event: &_| matches!(event, AgentTurnEvent::SessionCreated { .. });
+        assert_eq!(fixture.events(created), 1);
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_shutdown_stops_is_left_to_the_next_daemon() {
+        for (on_restart, turns, reason) in
+            [("resume", 1, None), ("stop", 0, Some(DAEMON_RESTARTED))]
+        {
+            let mut fixture = Fixture::new().await;
+            fixture.need_permission();
+            let id = Uuid::new_v4();
+            let body = with(fixture.body(id), json!({"on_restart": on_restart}));
+            fixture.start_waiting(&body).await;
+            let running = fixture.row(id).await.unwrap();
+            assert_eq!(running.state, SessionMessageState::Running);
+            fixture.state.shutdown.cancel();
+            let requests = &fixture.state.requests;
+            let unwind = Duration::from_secs(15);
+            drain_request_tasks_then_cancel(requests, Duration::ZERO, unwind).await;
+            let session = running.to_session.unwrap();
+            assert_eq!(fixture.row(id).await, Some(running));
+            let detail = fixture.state.runtime.session_detail(session).unwrap();
+            assert_eq!(detail.last_turn_error.as_deref(), Some("cancelled"));
+
+            let owed = fixture.restart().await;
+            take_up(fixture.state.clone(), owed).await;
+            let row = fixture.ended_row(id).await;
+            assert_eq!(row.reason.as_deref(), reason);
+            assert_eq!(row.attempt as usize, 1 + turns);
+            assert_eq!(fixture.turns_started(), turns);
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_is_resumed_once_the_daemon_shuts_down() {
+        let mut fixture = Fixture::new().await;
+        let id = Uuid::new_v4();
+        fixture.crash_before_the_session(&fixture.body(id)).await;
+        let owed = fixture.restart().await;
+        let limiter = fixture.state.turn_limiter.clone();
+        let every_slot = limiter.available_permits() as u32;
+        let slots = limiter.acquire_many_owned(every_slot).await.unwrap();
+        let taking_up = tokio::spawn(take_up(fixture.state.clone(), owed));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!taking_up.is_finished(), "it queues like any turn");
+        fixture.state.shutdown.cancel();
+        let ended = tokio::time::timeout(Duration::from_secs(15), taking_up).await;
+        ended.expect("shutdown ends the wait").unwrap();
+        drop(slots);
+        assert_eq!(fixture.turns_started(), 0);
+
+        let owed = fixture.restart().await;
+        assert_eq!(owed.messages, [AgentTurnId(id)]);
+        take_up(fixture.state.clone(), owed).await;
+        assert_eq!(fixture.ended_row(id).await.state, SessionMessageState::Done);
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_cannot_be_resumed_is_interrupted() {
+        let blocked = "CREATE TRIGGER block BEFORE UPDATE OF attempt ON session_messages
+                       BEGIN SELECT RAISE(ABORT, 'fixture'); END;";
+        let away = "ALTER TABLE session_messages RENAME TO away;";
+        for (agent, fault) in [(Some("vanished"), ""), (None, blocked), (None, away)] {
+            let mut fixture = Fixture::new().await;
+            let id = Uuid::new_v4();
+            let body = with(fixture.body(id), json!({"agent": agent}));
+            fixture.crash_before_the_session(&body).await;
+            let owed = fixture.restart().await;
+            assert_eq!(owed.messages, [AgentTurnId(id)]);
+            fixture.sql(fault);
+            take_up(fixture.state.clone(), owed).await;
+            if fault == away {
+                fixture.sql("ALTER TABLE away RENAME TO session_messages;");
+            }
+            let row = fixture.ended_row(id).await;
+            assert_eq!(row.state, SessionMessageState::Interrupted);
+            assert_eq!(row.reason.as_deref(), Some(DAEMON_RESTARTED));
+            assert_eq!(fixture.turns_started(), 0);
+            let sessions = fixture.state.runtime.list_sessions(None).unwrap();
+            assert!(sessions.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_newer_turn_in_the_session_replaces_the_one_to_resume() {
+        let mut fixture = Fixture::new().await;
+        fixture.need_permission();
+        let (id, newer) = (Uuid::new_v4(), Uuid::new_v4());
+        let first = fixture.start_waiting(&fixture.body(id)).await;
+        let owed = fixture.restart().await;
+        assert_eq!(owed.messages, [AgentTurnId(id)]);
+        let session = json!({"session_id": first["session_id"], "prompt": "newer"});
+        fixture
+            .start_waiting(&with(fixture.body(newer), session))
+            .await;
+
+        // It does not wait for the newer turn to end.
+        let taking_up = take_up(fixture.state.clone(), owed);
+        let ended = tokio::time::timeout(Duration::from_secs(15), taking_up).await;
+        ended.expect("the newer turn holds the session");
+        let row = fixture.row(id).await.unwrap();
+        assert_eq!(row.state, SessionMessageState::Interrupted);
+        assert_eq!(row.reason.as_deref(), Some(UNKNOWN_OUTCOME));
+        assert_eq!(fixture.message(newer).await["state"], "running");
+        assert_eq!(fixture.turns_started(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_waits_to_be_resumed_is_cancelled_for_good() {
+        let mut fixture = Fixture::new().await;
+        let id = Uuid::new_v4();
+        fixture.crash_before_the_session(&fixture.body(id)).await;
+        let owed = fixture.restart().await;
+        assert_eq!(owed.messages, [AgentTurnId(id)]);
+        let held = fixture.hold(&fixture.message(id).await).await;
+        let answer = fixture.cancel(id).await;
+        assert_eq!(
+            (&answer["ok"], &answer["state"]),
+            (&json!(true), &json!("cancelled"))
+        );
+        assert_eq!(answered(held).await["state"], "cancelled");
+        take_up(fixture.state.clone(), owed).await;
+        assert_eq!(fixture.turns_started(), 0);
+        let row = fixture.row(id).await.unwrap();
+        assert_eq!(row.state, SessionMessageState::Cancelled);
+        assert_eq!(row.reason.as_deref(), Some(CANCELLED));
+        assert_eq!(fixture.cancel(id).await["ok"], false);
+    }
+
+    #[tokio::test]
+    async fn a_resumed_turn_goes_by_both_ids_and_never_loses_its_row() {
+        use SessionMessageState::{Cancelled, Interrupted};
+        for (cancel_by_first, end) in [
+            (Some(true), (Cancelled, CANCELLED)),
+            (Some(false), (Cancelled, CANCELLED)),
+            (None, (Interrupted, DAEMON_RESTARTED)),
+        ] {
+            let fixture = Fixture::new().await;
+            let id = Uuid::new_v4();
+            fixture.crash_before_the_session(&fixture.body(id)).await;
+            let messages = &fixture.state.session_messages;
+            let runtime = &fixture.state.runtime;
+            let owed = messages.claim_resume(AgentTurnId(id), runtime).await;
+            let (_, claim) = owed.unwrap();
+            let mut admitted = fixture.admitted(Uuid::new_v4());
+            let mut running = fixture.record(&claim, &admitted).await;
+            let turn_id = claim.turn_id().0;
+            if let Some(by_first) = cancel_by_first {
+                admitted.request_id = Some(turn_id);
+                let requests = &fixture.state.requests;
+                let state = RequestState::Running;
+                let (_, told) = register_running_request(requests, &mut admitted, "", state).await;
+                drop(claim);
+                let answer = fixture.cancel(if by_first { id } else { turn_id }).await;
+                assert_eq!(answer["state"], "cancelling", "{answer}");
+                assert!(told.is_cancelled());
+                running.finish(&ended(false, "cancelled", "")).await;
+            } else {
+                running.refuse().await;
+            }
+            let row = fixture.row(id).await.unwrap();
+            assert_eq!((row.state, row.reason.as_deref()), (end.0, Some(end.1)));
+            assert_eq!((row.turn_id, row.attempt), (turn_id, 2));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resumed_turn_is_denied_what_needs_an_approval() {
+        for mode in [PermissionMode::Automatic, PermissionMode::Manual] {
+            let mut fixture = Fixture::new().await;
+            fixture.need_permission();
+            let id = Uuid::new_v4();
+            fixture.start_waiting(&fixture.body(id)).await;
+            let owed = fixture.restart().await;
+            ocean_agent::persist_permission_mode(fixture.dir.path(), mode).unwrap();
+            take_up(fixture.state.clone(), owed).await;
+            let row = fixture.ended_row(id).await;
+            assert_eq!(row.state, SessionMessageState::Done, "{mode:?}");
+            assert_eq!(row.attempt, 2);
+            let session = row.to_session.unwrap();
+            let detail = fixture.state.runtime.session_detail(session).unwrap();
+            let messages = json!(detail.messages).to_string();
+            assert!(messages.contains("nobody can give it"), "{messages}");
         }
     }
 }

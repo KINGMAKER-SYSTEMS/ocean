@@ -51,7 +51,10 @@ cargo test -p ocean-daemon --test soak_faults
 ```
 
 Narrow it with a name filter, for example
-`cargo test -p ocean-daemon --test soak_faults -- restart network`.
+`cargo test -p ocean-daemon --test soak_faults -- restart network`. The
+`message_id` filter covers turns sent with a caller's own id: the daemon is
+killed or shut down while the turn is at the model, once and twice, with
+`on_restart` set to `resume` and to `stop`.
 
 Long mode (8 hours or more) runs the `#[ignore]`d `long_soak` test, which uses
 the same schedule and the same four faults as short mode:

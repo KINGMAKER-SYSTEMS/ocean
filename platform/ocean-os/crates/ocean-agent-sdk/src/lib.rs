@@ -315,8 +315,18 @@ pub struct ClientContext {
     pub structural_edit_previews: bool,
 }
 
+/// What the daemon does after a restart with a turn that the restart cut off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnRestart {
+    /// Continue it once, on the same model and with the same settings.
+    Resume,
+    /// Never run it again. It ends as `interrupted`.
+    Stop,
+}
+
 /// Request payload for `POST /v1/agent/turns`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AgentTurnRequest {
     /// Session to submit the turn in.  If omitted a new session is created.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -439,6 +449,17 @@ pub struct AgentTurnRequest {
     /// `session_messages` of 1 or more: older daemons ignore the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_id: Option<AgentTurnId>,
+    /// What happens to a turn with a `message_id` when the daemon restarts
+    /// before it ended. `None` means [`OnRestart::Resume`]. A turn without a
+    /// `message_id` is refused when it sets this. Send it only when
+    /// `GET /health` reports `session_messages` of 3 or more: older daemons
+    /// ignore the field and do not echo it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_restart: Option<OnRestart>,
+    /// Create the session under this `session_id` when it does not exist yet,
+    /// instead of refusing the turn. Needs `session_messages` of 3 or more too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub create_if_missing: bool,
 }
 
 /// Per-turn control for the post-turn advisor observer (the fresh-context
@@ -500,6 +521,47 @@ pub struct AgentTurnResponse {
     /// answered: this is that turn, and nothing new was started.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub repeated: bool,
+    /// Echo of [`AgentTurnRequest::on_restart`]. Absent when the request had
+    /// none, or when the daemon does not support it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_restart: Option<OnRestart>,
+}
+
+impl AgentTurnResponse {
+    /// The answer to a request that started this turn.
+    pub fn accepted(turn_id: AgentTurnId, session_id: AgentSessionId) -> Self {
+        Self {
+            ok: true,
+            turn_id,
+            session_id,
+            status: AgentTurnStatus::Running,
+            event_id_prefix: turn_id.to_string()[..8].to_owned(),
+            error: None,
+            output_tokens: None,
+            input_tokens: None,
+            cache_read_tokens: None,
+            tokens_per_second: None,
+            wall_ms: None,
+            context_usage: None,
+            message_id: None,
+            repeated: false,
+            on_restart: None,
+        }
+    }
+
+    /// The answer to a request that started no turn.
+    pub fn refused(
+        turn_id: AgentTurnId,
+        session_id: AgentSessionId,
+        error: impl Into<String>,
+    ) -> Self {
+        Self {
+            ok: false,
+            status: AgentTurnStatus::Failed,
+            error: Some(error.into()),
+            ..Self::accepted(turn_id, session_id)
+        }
+    }
 }
 
 /// Request payload for `POST /v1/agent/sessions`.
@@ -1758,7 +1820,7 @@ mod tests {
             client_context: None,
             max_turns: Some(3),
             advisor: None,
-            message_id: None,
+            ..Default::default()
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains("\"prompt\""));
@@ -1864,7 +1926,7 @@ mod tests {
             client_context: None,
             max_turns: None,
             advisor: None,
-            message_id: None,
+            ..Default::default()
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(!json.contains("thinking_level"));
@@ -1898,7 +1960,7 @@ mod tests {
     }
 
     #[test]
-    fn message_id_fields_are_absent_unless_set() {
+    fn message_fields_are_absent_unless_set() {
         let id = Uuid::new_v4();
         let turn = serde_json::json!({ "prompt": "hi", "cwd": "/tmp" });
         let answer = serde_json::json!({
@@ -1911,21 +1973,47 @@ mod tests {
         let mut request: AgentTurnRequest = serde_json::from_value(turn.clone()).unwrap();
         let mut response: AgentTurnResponse = serde_json::from_value(answer.clone()).unwrap();
         assert_eq!((request.message_id, response.message_id), (None, None));
+        assert_eq!((request.on_restart, response.on_restart), (None, None));
+        assert!(!request.create_if_missing);
         assert!(!response.repeated);
-        let request_json = serde_json::to_value(&request).unwrap();
-        let response_json = serde_json::to_value(&response).unwrap();
-        assert!(request_json.get("message_id").is_none());
-        assert!(response_json.get("message_id").is_none());
-        assert!(response_json.get("repeated").is_none());
+        assert_eq!(serde_json::to_value(&request).unwrap(), turn);
+        assert_eq!(serde_json::to_value(&response).unwrap(), answer);
 
         request.message_id = Some(AgentTurnId(id));
+        request.on_restart = Some(OnRestart::Stop);
+        request.create_if_missing = true;
         response.message_id = Some(AgentTurnId(id));
         response.repeated = true;
+        response.on_restart = Some(OnRestart::Resume);
         let request_json = serde_json::to_value(&request).unwrap();
         let response_json = serde_json::to_value(&response).unwrap();
         assert_eq!(request_json["message_id"], id.to_string());
+        assert_eq!(request_json["on_restart"], "stop");
+        assert_eq!(request_json["create_if_missing"], true);
         assert_eq!(response_json["message_id"], id.to_string());
         assert_eq!(response_json["repeated"], true);
+        assert_eq!(response_json["on_restart"], "resume");
+    }
+
+    #[test]
+    fn an_accepted_and_a_refused_turn_name_the_turn_and_nothing_else() {
+        let turn_id = AgentTurnId(Uuid::new_v4());
+        let session_id = AgentSessionId(Uuid::new_v4());
+        let mut expected = serde_json::json!({
+            "ok": true,
+            "turn_id": turn_id,
+            "session_id": session_id,
+            "status": "running",
+            "event_id_prefix": turn_id.to_string()[..8],
+        });
+        let accepted = AgentTurnResponse::accepted(turn_id, session_id);
+        assert_eq!(serde_json::to_value(accepted).unwrap(), expected);
+
+        expected["ok"] = false.into();
+        expected["status"] = "failed".into();
+        expected["error"] = "busy".into();
+        let refused = AgentTurnResponse::refused(turn_id, session_id, "busy");
+        assert_eq!(serde_json::to_value(refused).unwrap(), expected);
     }
 
     #[test]
@@ -1971,7 +2059,7 @@ mod tests {
             }),
             max_turns: None,
             advisor: None,
-            message_id: None,
+            ..Default::default()
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains("\"client_context\""));

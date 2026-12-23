@@ -336,7 +336,7 @@ Sessions are currently JSON-backed. Same-session load, run, and save is serializ
 
 Two additional SQLite databases live alongside sessions and the config dir:
 
-- `rooms.db` — persistent room store (`SqliteRoomStore`). Survives daemon restarts; override the full path with `OCEAN_DB_PATH`. It also holds the result of a turn sent with a `message_id` for 7 days, and its state for 90.
+- `rooms.db` — persistent room store (`SqliteRoomStore`). Survives daemon restarts; override the full path with `OCEAN_DB_PATH`. It also holds the result of a turn sent with a `message_id` for 7 days, and its state for 90. While such a turn runs it holds the request too, so that a restart can resume it, unless the caller sent `on_restart: "stop"`.
 - `titles.db` — Longhouse title/escrow registry (firekeeper titles, recall tallies). Survives daemon restarts; override the full path with `OCEAN_TITLES_DB_PATH`.
 
 ### Federated-room Bedrock bridge
@@ -508,7 +508,7 @@ the `health` and `ready` route handlers in `crates/ocean-daemon/src/main.rs`.
   state.
 - Body: `{"ok":true,"service":"ocean-daemon","version":"<v>","backend":"<name>","persist_failures_total":<n>}`.
   `persist_failures_total` mirrors `ocean_persist_failures_total` in `GET /metrics` — it is the count of dropped call-transcript writes since daemon start. `0` is healthy; a non-zero value means the SQLite room store is silently losing writes.
-- `session_messages` is the level of `message_id` support (`1`: a repeated turn request returns the first turn; `2`: `GET /v1/messages/{id}` waits for a turn and returns its result). `message_writes_pending` counts turn outcomes that could not be saved to their message row yet; the daemon retries them, and `0` is healthy.
+- `session_messages` is the level of `message_id` support (`1`: a repeated turn request returns the first turn; `2`: `GET /v1/messages/{id}` waits for a turn and returns its result; `3`: `on_restart` and `create_if_missing` are honoured). `message_writes_pending` counts turn outcomes that could not be saved to their message row yet; the daemon retries them, and `0` is healthy.
 - Says nothing about whether a provider/credential is configured. A daemon with
   no API key still answers `/health` with 200.
 
@@ -581,7 +581,10 @@ The wait in stage 2 is bounded by `OCEAN_SHUTDOWN_GRACE_SECS` (default **20s**;
 set `0` to skip waiting). If the budget elapses with turns still running, the
 daemon cancels them through the same path as `POST /v1/requests/{id}/cancel`
 (running tools are stopped, a resumable transcript is saved), gives them 5s to
-unwind, and then exits, so a stuck turn can't hang shutdown.
+unwind, and then exits, so a stuck turn can't hang shutdown. Of these turns, one
+that was sent with a `message_id` is resumed once by the next daemon, unless its
+caller sent `on_restart: "stop"`; any other stays cancelled. See
+[When the daemon restarts during a turn](OCEAN_ECOSYSTEM_CONTRACT.md#when-the-daemon-restarts-during-a-turn).
 
 #### `OCEAN_MAX_CONCURRENT_TURNS` — concurrent-turn ceiling (OCEAN-304)
 
@@ -720,7 +723,7 @@ GET    /ready                             readiness (model/credentials wired)
 GET    /metrics                           Prometheus text (v0.0.4); Content-Type: text/plain; version=0.0.4
 
 # Agent product API (session-scoped — first-party surfaces)
-POST   /v1/agent/turns                    submit a turn { prompt, cwd, session_id, message_id, ... }; a repeated message_id returns the first turn
+POST   /v1/agent/turns                    submit a turn { prompt, cwd, session_id, message_id, on_restart, ... }; a repeated message_id returns the first turn
 GET    /v1/messages                       list turns sent with a message_id, newest first (?session=&state=&limit=<=200); no results
 GET    /v1/messages/{id}                  state, pending permissions and result of such a turn; ?after=<rev>&wait=<s> holds up to 55 s for a change
 POST   /v1/agent/voice                    submit a voice turn (transcribed prompt; voice surface)
@@ -789,7 +792,7 @@ GET    /v1/extensions/{id}/doctor         static state/digest/manifest/trust dia
 GET    /v1/extensions/{id}/status         cached runtime status only {id, probe_run:false, services}; starts and probes nothing; empty services when nothing is cached
 GET    /v1/requests                       list async requests
 POST   /v1/requests                       enqueue an async request
-POST   /v1/requests/{id}/cancel           cancel an in-flight request
+POST   /v1/requests/{id}/cancel           cancel an in-flight request; {id} may also be the message_id of a turn, also while it waits to be resumed after a restart
 
 # Permissions
 GET    /v1/permissions                    list pending permission requests

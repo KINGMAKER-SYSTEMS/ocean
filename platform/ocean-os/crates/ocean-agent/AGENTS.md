@@ -103,13 +103,16 @@ transcripts by session id.
   marker is still re-admitted only as itself.
   The startup-only `interrupt_unfinished_turns` library API marks explicit running
   unfinished turns interrupted with `daemon_restarted`, leaving transcripts intact.
+  The marker keeps the turn's cwd, agent and strict flag from the first turn of a
+  session on, so a continuation cannot widen a restricted agent's tools.
   Recovery ranks ID-named regular bucket/loose copies by resume ordering,
   deduplicating symlink aliases and preserving settled winners. Legacy migration
   never replaces collisions. Nonregular/misnamed copies and dangling links are
   skipped; other load/save errors are logged per session without blocking others.
   Normal resume stays fail-closed. Daemon custody covers recovery and request
   writer shutdown. Verify with
-  `cargo test --locked -p ocean-agent --lib durable_turn_boot_recovery`.
+  `cargo test --locked -p ocean-agent --lib durable_turn_boot_recovery` and
+  `cargo test --locked -p ocean-agent --lib first_turn_of_a_session`.
 - Persist the latest terminal turn outcome under the same session operation
   lease. Use `last_turn_status: "max_turns"` when the runtime exhausts its round
   budget, and `"repeat"` when it ends a turn that kept repeating the same step

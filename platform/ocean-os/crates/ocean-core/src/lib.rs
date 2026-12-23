@@ -675,6 +675,20 @@ pub struct DurableSessionTurn {
     pub exact_model: Option<String>,
 }
 
+impl DurableSessionTurn {
+    /// What a continuation of this turn quotes of its request, and whether that
+    /// is all of it: the whole request until its user message is in the
+    /// transcript, then only the start of its first line.
+    pub fn quoted_request(&self) -> (String, bool) {
+        const EXCERPT_CHARS: usize = 280;
+        if self.accepted_user_boundary.is_none() {
+            return (self.prompt.clone(), true);
+        }
+        let first_line = self.prompt.lines().next().unwrap_or("").trim();
+        (first_line.chars().take(EXCERPT_CHARS).collect(), false)
+    }
+}
+
 /// Whether a [`SessionGoal`] still steers the session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -2202,6 +2216,24 @@ mod tests {
     #[test]
     fn default_prompt_stop_reason_is_unknown() {
         assert_eq!(default_prompt_stop_reason(), "unknown");
+    }
+
+    #[test]
+    fn a_turn_is_quoted_whole_until_the_transcript_has_its_request() {
+        let mut turn: DurableSessionTurn = serde_json::from_value(serde_json::json!({
+            "request_id": RequestId::nil(),
+            "started_ms": 1,
+            "finished_ms": null,
+            "prompt": "  paint the shed\nand its door",
+            "accepted_user_boundary": null,
+        }))
+        .unwrap();
+        assert_eq!(turn.quoted_request(), (turn.prompt.clone(), true));
+
+        turn.accepted_user_boundary = Some(1);
+        assert_eq!(turn.quoted_request(), ("paint the shed".into(), false));
+        turn.prompt = "é".repeat(300);
+        assert_eq!(turn.quoted_request(), ("é".repeat(280), false));
     }
 
     #[test]
