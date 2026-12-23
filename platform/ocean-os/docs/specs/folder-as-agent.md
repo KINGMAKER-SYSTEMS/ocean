@@ -1,6 +1,6 @@
 # Folder-as-Agent — spec
 
-> **Ownership note (2026-07-13):** folder discovery, named-agent steering, and tool narrowing remain shipped compatibility behavior. The `subagents/` tree and `AgentDef.subagents` field are metadata only; core does not dispatch them. Any future subagent definition, spawn/join lifecycle, or orchestration is extension-owned and must not add a daemon/runtime-native task scheduler.
+> **Ownership note (2026-07-13, changed 2026-12-23):** folder discovery, named-agent steering, and tool narrowing remain shipped compatibility behavior. The `subagents/` tree and `AgentDef.subagents` field are metadata only; nothing starts them. Letting a session give one of them a task is core, and planned in [`SESSION_MESSAGES.md`](../SESSION_MESSAGES.md). Graphs, joins, and retries belong to extensions.
 
 ## Context
 

@@ -942,7 +942,7 @@ POST   /v1/longhouse/prepare              read-only pre-turn prep: compact skill
 POST   /v1/longhouse/inspect              explain the exact prep ranking with path-redacted compact matches/counts (advisory, no raw-prompt/body/path echo)
 POST   /v1/skills/query                   skill-librarian prefilter: rank skills for an intent (advisory, read-only)
 POST   /v1/skills/fetch                   skill-librarian fetch: one skill's full body by id (advisory, read-only)
-POST   /v1/subagents/spec                 compatibility: assemble advisory spec only (no spawn; extension migration pending)
+POST   /v1/subagents/spec                 compatibility: assemble advisory spec only (starts nothing)
 GET    /v1/longhouse/topics               list longhouse topics
 GET    /v1/longhouse/topics/{topic_id}    longhouse topic detail
 POST   /v1/longhouse/claim                ratify a converged outcome against the title registry { title_id, agent_id, token, decision }
@@ -968,6 +968,10 @@ diagnostics, names and descriptions, never template bodies. No invocation is
 supported by this endpoint.
 
 ### Synchronous prompt
+
+This call and the next one are for a quick try by hand. Both go once their
+callers have moved. A program sends `POST /v1/agent/turns` with a `message_id`
+instead; see [`SESSION_MESSAGES.md`](SESSION_MESSAGES.md).
 
 ```bash
 curl -sS http://127.0.0.1:4780/v1/prompt \

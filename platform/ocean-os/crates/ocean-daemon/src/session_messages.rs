@@ -21,7 +21,8 @@
 //!   words about a failure are shown while the request list has them and never
 //!   saved.
 //!
-//! A turn without `message_id` never touches any of this.
+//! A turn without `message_id` never touches any of this. The design that this is
+//! the first part of is in `docs/SESSION_MESSAGES.md`.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -1053,7 +1054,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use super::*;
     use crate::{
-        agent_turn, agent_turn_admission, app_router,
+        agent_turn, agent_turn_admission, app_router, banner_routes,
         cors::BrowserOrigins,
         drain_request_tasks_then_cancel, health,
         host_guard::AllowedHosts,
@@ -2891,5 +2892,110 @@ mod tests {
             let messages = json!(detail.messages).to_string();
             assert!(messages.contains("nobody can give it"), "{messages}");
         }
+    }
+
+    /// The text below a heading of the document.
+    fn documented(heading: &str) -> &'static str {
+        include_str!("../../../docs/SESSION_MESSAGES.md")
+            .split("\n## ")
+            .find_map(|section| section.strip_prefix(heading)?.strip_prefix('\n'))
+            .unwrap_or_else(|| panic!("no section {heading}"))
+    }
+
+    /// The rows of the table below a heading, one string for each cell.
+    fn documented_table(heading: &str) -> Vec<Vec<&'static str>> {
+        let lines = documented(heading).lines();
+        let rows = lines.filter_map(|line| line.strip_prefix('|')?.strip_suffix('|'));
+        let cells = |row: &'static str| row.split('|').map(|cell| cell.trim().trim_matches('`'));
+        let rows: Vec<Vec<_>> = rows.skip(2).map(|row| cells(row).collect()).collect();
+        assert!(!rows.is_empty(), "no table in {heading}");
+        rows
+    }
+
+    /// The mark in the last cell.
+    fn is_built(row: &[&str]) -> bool {
+        match *row.last().unwrap() {
+            "built" => true,
+            "planned" => false,
+            _ => panic!("neither built nor planned: {row:?}"),
+        }
+    }
+
+    /// Nobody should take a plan for something that exists, or build a part and
+    /// leave it marked as planned.
+    #[test]
+    fn the_document_says_what_is_built() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rooms.db");
+        SessionMessageStore::open(&path).unwrap();
+        let columns: Vec<String> = rusqlite::Connection::open(&path)
+            .unwrap()
+            .prepare("SELECT name FROM pragma_table_info('session_messages') ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get("name"))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let built = |heading| {
+            let rows = documented_table(heading).into_iter();
+            rows.filter(|row| is_built(row))
+        };
+        let mut documented: Vec<_> = built("The record").map(|row| row[0]).collect();
+        documented.sort_unstable();
+        assert_eq!(documented, columns);
+
+        for row in documented_table("States") {
+            let exists = SessionMessageState::parse(row[0]).is_ok();
+            assert_eq!(exists, is_built(&row), "{row:?}");
+        }
+
+        let routes = banner_routes();
+        let calls = documented_table("Calls for programs");
+        for row in &calls {
+            assert_eq!(routes.contains(&row[0]), is_built(row), "{row:?}");
+        }
+        for route in routes.iter().filter(|route| route.contains("/v1/messages")) {
+            assert!(calls.iter().any(|row| row[0] == *route), "{route}");
+        }
+        for row in documented_table("Routes still to move") {
+            assert!(routes.contains(&row[0]), "{row:?}");
+        }
+
+        let documented: Vec<_> = built("Limits")
+            .map(|row| (row[0], row[1].to_string()))
+            .collect();
+        let kib = RESULT_TEXT_LIMIT / 1024;
+        let limits = [
+            ("Text in a result", format!("{kib} KiB")),
+            ("One held request", format!("{LONGEST_WAIT_SECS} s")),
+            ("Messages in one list", LONGEST_LIST.to_string()),
+            ("A result is kept", format!("{RESULT_DAYS} days")),
+            ("A message is kept", format!("{ROW_DAYS} days")),
+        ];
+        assert_eq!(documented, limits);
+
+        for heading in [
+            "Tools for agents",
+            "What Ocean promises",
+            "Who may reach whom",
+            "When things go wrong",
+        ] {
+            for row in documented_table(heading) {
+                is_built(&row);
+            }
+        }
+    }
+
+    #[test]
+    fn the_documented_query_shows_a_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rooms.db");
+        let store = SessionMessageStore::open(&path).unwrap();
+        let id = Uuid::new_v4();
+        store.insert(&unfinished(id, Uuid::new_v4(), None)).unwrap();
+        let query = documented("Looking at the table").split('"').nth(1);
+        let database = rusqlite::Connection::open(&path).unwrap();
+        let shown = database.query_row(query.unwrap(), [], |row| row.get::<_, String>("id"));
+        assert_eq!(shown.unwrap(), id.to_string()[..8]);
     }
 }

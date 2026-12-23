@@ -93,9 +93,8 @@ permission, session, provider, or tool authority.
   organization-specific operating procedures.
 - Private package behavior remains separate from Bedrock data/storage authority.
 - Local side effects always route through Ocean runtime permission gates.
-- Subagent definitions and orchestration policy remain extension-owned; core
-  exposes only generic execution, cancellation, capability-provider, and event
-  seams.
+- Messages and tasks between sessions are core and belong to the daemon. Roles,
+  graphs, joins, retries, and budgets belong to folder agents and extensions.
 
 ## Live defaults
 

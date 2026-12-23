@@ -125,6 +125,10 @@ against the same daemon concurrently. (`model_id` is OCEAN-36; source of truth
 
 ### Sending a turn again after a lost reply
 
+This section and the two after it describe how a program gives work to a session
+today. [`SESSION_MESSAGES.md`](SESSION_MESSAGES.md) has the whole design and marks
+what is still planned.
+
 A caller that gets no reply cannot tell whether the turn started. With its own
 `message_id` (a random UUID, new for every turn) it can send the same request
 again, also after a daemon restart:

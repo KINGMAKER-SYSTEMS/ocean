@@ -36,7 +36,7 @@ const SEEDS: &[Seed] = &[
         kind: MemoryKind::Fact,
     },
     Seed {
-        text: "Ledger: append work entries to events.md at repo root (schema in AGENTS.md); update the nearest AGENTS.md after meaningful changes.",
+        text: "Ledger: add one new file per entry in events/ at repo root (schema in AGENTS.md); update the nearest AGENTS.md after meaningful changes.",
         kind: MemoryKind::Skill,
     },
     Seed {

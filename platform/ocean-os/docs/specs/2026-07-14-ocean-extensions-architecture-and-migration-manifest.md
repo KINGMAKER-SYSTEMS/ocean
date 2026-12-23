@@ -7,6 +7,7 @@
 **Authoring baseline:** `ocean-os` `3fe699924811`
 **Current ratification:** `ocean-os` `529e0ed1de2fb9b3b04b8c44979db8e8406f1ca1`; subagent ownership decision `c5740fd428d3d23f8aea57881c8f6b0c40f4a9ee`
 **Council evidence:** Longhouse topic `21df6975-1d33-4e3c-ad58-43c00a662b78`
+**Amended:** 2026-12-23 — messages and tasks between sessions are core; [`SESSION_MESSAGES.md`](../SESSION_MESSAGES.md) is their contract and marks what is built. Each place that this changes carries a dated note, and the text that it replaces is struck through. The amendment accepts no phase and no gate.
 
 ## 1. Decision
 
@@ -21,7 +22,7 @@ An Ocean extension is a **distribution package**, not a new execution authority.
 - lifecycle observers and, later, narrowly trusted interceptors;
 - external-host metadata such as a Herdr plugin manifest.
 
-Ocean OS remains the sole local execution and enforcement substrate for extension-requested turns, tools, processes, permissions, cwd/workspace binding, sessions, secrets, cancellation, and scoped host-event delivery. An orchestration extension owns subagent definitions, dispatch, spawn/join/retry lifecycle, parent/child graph semantics, worker budgets, recursion policy, and result aggregation. Extension ownership never permits a package to widen host grants or execute local side effects outside Ocean OS's generic permission-gated seams.
+Ocean OS remains the sole local execution and enforcement substrate for extension-requested turns, tools, processes, permissions, cwd/workspace binding, sessions, secrets, cancellation, and scoped host-event delivery. ~~An orchestration extension owns subagent definitions, dispatch, spawn/join/retry lifecycle, parent/child graph semantics, worker budgets, recursion policy, and result aggregation.~~ **Amended 2026-12-23:** Ocean OS also owns messages and tasks between sessions: it saves and delivers them, knows who sent them and beneath which task, waits and wakes, cancels, enforces deadlines and fixed limits, and resumes a task once after a restart. An orchestration extension owns worker definitions, graphs, joins, retries, worker budgets, and result aggregation, and starts its work through those messages. Extension ownership never permits a package to widen host grants or execute local side effects outside Ocean OS's generic permission-gated seams.
 
 This direction deliberately copies Pi's strongest idea—one installable package can contribute multiple resource types—without copying its unrestricted in-process extension execution model or introducing a second local execution authority.
 
@@ -50,7 +51,7 @@ Use these terms consistently in code, manifests, CLI, and documentation.
 | **Plugin** | Model-callable executable capability | Loaded through `ocean-plugin`; tools are namespaced and permission-gated |
 | **Service adapter** | Long-lived bridge to an external system | Daemon-supervised process with declared events, health, and restart policy |
 | **Agent package resource** | Folder-defined reasoning identity | Package data and policy are extension-owned; every turn is host-executed and permission-gated |
-| **Subagent** | Nested agent definition delegated to by a parent | Delegation policy and worker lifecycle are extension-owned; every child turn remains host-executed and permission-gated |
+| **Subagent** | Nested agent definition delegated to by a parent | ~~Delegation policy and worker lifecycle are extension-owned; every child turn remains host-executed and permission-gated~~ **Amended 2026-12-23:** It gets its work as a task: Ocean OS saves and delivers it and keeps its one result. Who gets which work, graphs, joins, and retries are up to the sender or an extension. Every child turn remains host-executed and permission-gated |
 | **Skill** | On-demand procedure or knowledge resource | Loaded as declared data; no independent execution authority |
 | **Profile** | Surface-specific behavior/presentation source | Selected by client/surface context and composed by the host |
 | **Observer** | Read-only lifecycle event consumer | Cannot mutate or cancel host behavior |
@@ -75,6 +76,7 @@ Owns:
 - permission, cwd, session, model, provider, and secret authority;
 - capability registration and namespacing;
 - generic permission-gated turn execution, cancellation/process cleanup, scoped events, package/actor audit identity, opaque correlation seams, and operator-wide resource/rate ceilings;
+- messages and tasks between sessions (amended 2026-12-23);
 - SDK contracts and conformance fixtures used by third parties.
 
 Does not own:
@@ -279,7 +281,7 @@ Broad third-party installation is blocked until the following host protections e
 8. **Processes are bounded.** Startup timeout, message size, restart rate, shutdown, health, cwd, and output behavior are host-enforced.
 9. **Audit state is local.** Source, digest, version, grants, enablement, and last health are inspectable without a cloud service.
 10. **Permission gates remain central.** Extension-contributed model tools use the daemon's existing policy and cannot shadow built-ins.
-11. **Subagent labels never widen grants.** An orchestration extension cannot widen its activation grants, mint permission decisions, bypass cwd/session binding, or acquire unscoped lifecycle payloads by labeling a request as a subagent. The host intersects every requested capability with activation grants and operator policy.
+11. **Subagent labels never widen grants.** An orchestration extension cannot widen its activation grants, mint permission decisions, bypass cwd/session binding, or acquire unscoped lifecycle payloads by labeling a request as a subagent. The host intersects every requested capability with activation grants and operator policy. **Amended 2026-12-23:** The same holds for a task that is sent as a session message: it grants nothing, and its text is never consent.
 12. **Generic host ceilings are defense in depth.** Ocean OS may enforce operator/package-wide concurrency, rate, and cost ceilings, but these do not make worker topology or worker-budget policy core-owned.
 
 WASM/WASI should become the preferred least-authority lane for portable tools, but native supervised services remain necessary for integrations such as Slack Socket Mode and Herdr process coordination.
@@ -288,7 +290,7 @@ WASM/WASI should become the preferred least-authority lane for portable tools, b
 
 ### 8.1 Initial observer events
 
-Phase 2 exposes versioned, read-only host events. This vocabulary and its scoped delivery are daemon-owned; worker spawn/join/retry/result lifecycle remains orchestration-extension-owned:
+Phase 2 exposes versioned, read-only host events. This vocabulary and its scoped delivery are daemon-owned; ~~worker spawn/join/retry/result lifecycle remains orchestration-extension-owned~~ joins and retries remain orchestration-extension-owned, while a task and its one result are core (amended 2026-12-23):
 
 ```text
 daemon_started
@@ -354,8 +356,9 @@ Extensions may package complete folder agents and nested subagents, reusing the 
 An installed orchestration extension owns and tests:
 
 - subagent roles, definitions, objectives, and prompts;
-- parent/child worker graphs and spawn/join/retry semantics;
-- depth, count, concurrency, cycle, and recursion policy;
+- ~~parent/child worker graphs and spawn/join/retry semantics;~~
+- ~~depth, count, concurrency, cycle, and recursion policy;~~
+- **Amended 2026-12-23:** worker graphs, joins, retries, and cycles, and limits of its own within the fixed ones of Ocean OS;
 - model, skill, and tool selection within host grants;
 - worker token, cost, and turn budgets;
 - result aggregation and orchestration memory namespaces;
@@ -369,8 +372,9 @@ Ocean OS owns and tests the generic execution and enforcement seam used by that 
 - expose generic cancellation and scoped event/tool transport, and clean up host-owned processes;
 - apply generic operator/package resource ceilings and auditable package/actor identity;
 - carry opaque correlation identifiers when required without interpreting them as a core named-worker graph.
+- **Amended 2026-12-23:** save, deliver, limit, cancel, resume once, and finish every task that the extension sends, as for any other sender.
 
-The extension decides which workers belong to an orchestration job and when to request cancellation; the host owns the cancellation primitive and local process cleanup. The future orchestration transport, persistence model, and correlation contract require separate design ratification.
+The extension decides which workers belong to an orchestration job and when to request cancellation; the host owns the cancellation primitive and local process cleanup. ~~The future orchestration transport, persistence model, and correlation contract require separate design ratification.~~ **Amended 2026-12-23:** Session messages are the transport, their table keeps each task and its result, and the message id correlates the two. The extension saves only its graph.
 
 The current `/v1/subagents/spec`, `AgentDef.subagents`, and filesystem `subagents/` discovery are compatibility surfaces pending a separately approved migration. They describe or parse metadata and do not prove or authorize a core scheduler.
 
@@ -564,11 +568,11 @@ ordered A1 → A2a → A2b sequence and binding review/stop gates.
 
 1. Install agents, skills, prompts, and profiles from packages.
 2. Resolve dependency and collision policy.
-3. Begin with a separate protocol/design ratification that selects the generic extension transport, persistence/correlation contract, and compatibility plan; this manifest does not select them.
-4. Implement orchestration as an extension over ordinary host turns, cancellation, capabilities, and scoped events. Do not add a core `task`, `spawn_worker`, fleet scheduler, or named-worker runtime.
+3. Begin with a separate protocol/design ratification that selects the generic extension transport, persistence/correlation contract, and compatibility plan; this manifest does not select them. **Amended 2026-12-23:** For tasks between sessions, [`SESSION_MESSAGES.md`](../SESSION_MESSAGES.md) is that contract.
+4. ~~Implement orchestration as an extension over ordinary host turns, cancellation, capabilities, and scoped events. Do not add a core `task`, `spawn_worker`, fleet scheduler, or named-worker runtime.~~ **Amended 2026-12-23:** Implement orchestration as an extension over session messages, capabilities, and scoped events. The task is core. Do not add graphs, joins, retry policy, a fleet scheduler, or a named-worker runtime to core.
 5. Prove that extension worker policy remains within host grants and that every local turn/process/side effect remains host-enforced.
 
-**Gate:** extension tests own graph/depth/cycle/worker-budget/retry/join/result behavior; host conformance tests own grant non-widening, permissions, cwd/session isolation, scoped events, generic cancellation/cleanup, audit identity, and package removal safety.
+**Gate:** ~~extension tests own graph/depth/cycle/worker-budget/retry/join/result behavior;~~ extension tests own graph/cycle/worker-budget/retry/join behavior and what a result is worth; host conformance tests own the delivery, limits, deadline, cancellation, one resume, and one result of a task (amended 2026-12-23), grant non-widening, permissions, cwd/session isolation, scoped events, generic cancellation/cleanup, audit identity, and package removal safety.
 
 ### Phase 7 — optional Bedrock discovery
 
@@ -593,7 +597,7 @@ Candidate source boundaries that require fresh manifests at extraction time:
 | Slack Canvas protocol | `ocean-os/crates/ocean-agent-sdk` plus runtime events | Retain initially | Separate protocol-generalization proposal only |
 | Plugin manifest/transport | `ocean-os/crates/ocean-plugin` | Retain | Harden in place; no cross-repo move |
 | Hook runner | `ocean-os/crates/ocean-hooks` | Retain | Lifecycle API design/change manifest |
-| Folder agents/subagents | `ocean-os/crates/ocean-agent/src/agentdir.rs` | Core may retain parsing/package-data loading as compatibility; an extension owns delegating graph interpretation and worker lifecycle | Separate loader/install and compatibility-migration manifest |
+| Folder agents/subagents | `ocean-os/crates/ocean-agent/src/agentdir.rs` | ~~Core may retain parsing/package-data loading as compatibility; an extension owns delegating graph interpretation and worker lifecycle~~ **Amended 2026-12-23:** Core keeps parsing and loading them, and starts one for a task that names it; an extension owns graphs of them | Separate loader/install and compatibility-migration manifest |
 
 ## 15. Critical invariants
 
@@ -624,7 +628,7 @@ This program does not currently include:
 - treating Bedrock source runners as live session surfaces;
 - rewriting Slack Canvas while extracting Slack transport;
 - automatic execution of downloaded build/install scripts;
-- a core named-subagent runtime, worker-graph scheduler, `task`, `spawn_worker`, or fleet scheduler;
+- ~~a core named-subagent runtime, worker-graph scheduler, `task`, `spawn_worker`, or fleet scheduler;~~ **Amended 2026-12-23:** a core named-subagent runtime, worker graphs, joins, retry policy, or a fleet scheduler; messages and tasks between sessions are core;
 - claiming current subagent discovery is a complete delegation runtime.
 
 ## 17. Stop conditions requiring a design decision
@@ -639,7 +643,7 @@ Pause the active wave if any of the following appears:
 - Slack parity requires changing content-agent behavior in the same extraction;
 - package installation would depend on Bedrock availability;
 - an orchestration extension cannot enforce bounded topology/recursion or the host cannot enforce grant non-widening;
-- a design requires core named-subagent, worker-graph, `task`, `spawn_worker`, or fleet-scheduler machinery;
+- ~~a design requires core named-subagent, worker-graph, `task`, `spawn_worker`, or fleet-scheduler machinery;~~ **Amended 2026-12-23:** a design requires roles, worker graphs, joins, retry policy, or a fleet scheduler in core, or a second way beside session messages to give work to a session;
 - an existing public route, SSE shape, tool name, or session schema would change incidentally;
 - an extraction diff mixes file movement with redesign.
 
@@ -690,6 +694,6 @@ This architecture is ready to leave planning when:
 - all executable resources declare and receive only reviewed capabilities;
 - Herdr can integrate through public lifecycle/service seams rather than TUI-specific hardcoding;
 - generic Slack integration can move without moving content-agent identity or changing behavior;
-- extension-packaged subagents are orchestrated by an extension, while every local turn, process, and side effect remains under host-owned sessions, permissions, cwd/secrets, capability grants, cancellation, and audit controls;
+- extension-packaged subagents ~~are orchestrated by an extension~~ get their work as tasks, whose graph an extension may own (amended 2026-12-23), while every local turn, process, and side effect remains under host-owned sessions, permissions, cwd/secrets, capability grants, cancellation, and audit controls;
 - Bedrock can improve discovery/provenance without becoming local execution authority;
 - every migration wave is independently testable, reviewable, reversible, and fail-soft.

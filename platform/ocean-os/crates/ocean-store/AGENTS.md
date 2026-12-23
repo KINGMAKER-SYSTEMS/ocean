@@ -39,7 +39,8 @@ participant retirement. One database file (`rooms.db`), one owning crate.
   to `rooms.db` with `synchronous=FULL`. `finish` saves the final state and the
   result in one update, and the first final state of a row stays. `list` never
   reads requests or results. `clean_up` leaves rows that are still `running`. Add
-  columns to `ADDED_COLUMNS` as well as to the table. Verify with
+  columns to `ADDED_COLUMNS` as well as to the table, and mark them `built` in
+  `docs/SESSION_MESSAGES.md`, which a daemon test compares with it. Verify with
   `cargo test --locked -p ocean-store --lib session_messages`.
 - `room_prefs` stores owner-local mute and archive flags in its JSON body.
   `list_page_by_archive` applies the archive filter before the cursor page

@@ -58,8 +58,8 @@ before any invocation approval.
 
 This workflow targets the shipped `plugin.toml` subprocess tool contract.
 The [`ocean-extension.toml` package and service lifecycle](specs/2026-07-27-ocean-extension-stage-a-implementation-manifest.md)
-follows its own staged approval. The [A3b decisions](specs/2026-10-03-ocean-extension-a3b-contract-amendment.md)
-still require operator rulings.
+follows its own staged approval. The operator ruled on its [A3b decisions](specs/2026-10-03-ocean-extension-a3b-contract-amendment.md)
+on 2026-12-15.
 
 ## Shipped plugin: Ocean Subagents
 
@@ -70,6 +70,9 @@ permission-gated `spawn`, `status`, `wait`, `send`, `permissions`, `decide`,
 session files, and binds every child to a fixed folder-agent profile that omits
 the subagent plugin to prevent recursive fan-out. Install and validation commands
 are in [`../plugins/ocean-subagents/README.md`](../plugins/ocean-subagents/README.md).
+
+The plugin keeps its own ledger of the work that it hands out. Session messages take over that job,
+and the plugin goes when Ocean ships helpers; see [`SESSION_MESSAGES.md`](SESSION_MESSAGES.md).
 
 ---
 

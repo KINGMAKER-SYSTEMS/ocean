@@ -31,6 +31,7 @@ Provide working, permission-gated subagent tools inside ordinary Ocean turns by 
 
 ## Work Guidance
 
+- This plugin is one of the exceptions that [`docs/SESSION_MESSAGES.md`](../../docs/SESSION_MESSAGES.md) lists. It goes when Ocean ships helpers.
 - Keep the implementation Python-standard-library only.
 - Request fencing and the admission lock work inside one process only. Two plugin processes on one state root can still erase each other's runs; do not claim shared custody until `CUSTODY.md` is accepted and implemented. Keep `CUSTODY.md` describing the plugin as it is when these contracts change.
 - Stdout is exclusively JSON-RPC; diagnostics go to stderr.

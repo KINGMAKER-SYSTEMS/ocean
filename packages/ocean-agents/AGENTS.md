@@ -56,8 +56,8 @@ python3 couriers/hub/router.py list
 - Add packages through manifests, not router conditionals.
 - Confirm destinations before delivery; do not bypass package harnesses.
 - Keep provider credentials and daemon authority outside package content.
-- After meaningful changes, append a concise entry to `events.md` including the
-  worktree and verification performed.
+- After meaningful changes, add one concise new file in the monorepo-root
+  `events/` folder, including the worktree and verification performed.
 
 ## Verification
 

@@ -645,7 +645,7 @@ Phase 1 rollout gates remain authoritative in
    `live` chrome. Then post a message in that room: it answers 202 and reaches
    the transcript only when Bedrock's ordered stream confirms it, and the
    snapshot's `outbox` must drain to empty.
-6. Record the verification in `events.md` with the daemon revision and the
+6. Record the verification in a new `events/` file with the daemon revision and the
    room key, as the 2026-08-31 install entry did. The runbook is not evidence
    that federation was enabled; keep that operational state explicit in the
    Ocean Rooms roadmap or its accepted successor contract.
@@ -699,7 +699,7 @@ downgrade portion exercised the memory migration and proved that an older
 daemon ignored those empty additive tables; it did not prove that the candidate
 creates the room-agent tables from the pre-Phase-1 schema or that rollback
 restores a database without them. The gate remains open until a new
-`events.md` entry records the proof below. Procedure:
+`events/` file records the proof below. Procedure:
 
 1. Prefer a retained transactionally consistent backup taken before the Phase 1
    cutover. If none exists, reconstruct the old schema only in an isolated
@@ -813,7 +813,7 @@ restores a database without them. The gate remains open until a new
 5. Record both exact revisions, the pre-open zero and post-open two-table
    results, both `quick_check` results, the room/message counts before candidate
    migration and after rollback, and the two isolated config paths in
-   `events.md`. Remove the temporary rehearsal directory only after the evidence
+   a new `events/` file. Remove the temporary rehearsal directory only after the evidence
    is captured.
 
 ### Bedrock ordering this daemon depends on

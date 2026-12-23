@@ -21,7 +21,7 @@ and daemon interaction guidance aligned with executable manifests and profiles.
   for live public package inventory.
 - Do not claim project-map parity unless verified across maintained copies.
 - Keep local Markdown links valid.
-- Record meaningful work in root `events.md`.
+- Record meaningful work as one new file in the root `events/` folder.
 
 ## Verification
 

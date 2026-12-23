@@ -39,9 +39,9 @@ Longhouse owns advisory preparation, workflow coordination, and council/quorum
 behavior without bypassing daemon execution or permissions. Product sessions
 remain in `ocean-agent`, local typed memory remains in `ocean-memory`, and shared
 knowledge remains in Ocean Bedrock.
-Subagent definitions, dispatch, lifecycle, and orchestration policy are
-extension-owned; core retains generic permission-gated execution and extension
-seams rather than a competing orchestration authority.
+Messages and tasks between sessions are core and belong to the daemon;
+[`docs/SESSION_MESSAGES.md`](docs/SESSION_MESSAGES.md) marks what is built. Roles, graphs,
+joins, retries, and budgets belong to folder agents and extensions.
 
 ## Navigation
 
