@@ -28,12 +28,12 @@ use ocean_agent_sdk::{
     ToolCallId, ToolResult, CONTEXT_SOURCE_FINAL_ROUND, CONTEXT_SOURCE_LAST_COMPLETED_ROUND,
 };
 use ocean_core::{
-    is_interactive_session, CompactResponse, EventEnvelope, HealthResponse, OceanEvent,
-    PermissionControlResponse, PermissionDecision as PermissionDecisionBody,
+    classify_session, is_interactive_session, CompactResponse, EventEnvelope, HealthResponse,
+    OceanEvent, PermissionControlResponse, PermissionDecision as PermissionDecisionBody,
     PermissionDecisionRequest, PermissionId, PermissionMode, PermissionStatus, PermissionsResponse,
     ProjectRef, PromptRequest, RequestControlResponse, RequestCreateResponse, RequestId,
     RequestState, RequestStatus, RequestsResponse, RoomKey, RoomMessageKind, RoomParticipantKind,
-    SessionDetail, SessionId, SessionResponse, SessionRunState, SteeringOutcome,
+    SessionDetail, SessionId, SessionKind, SessionResponse, SessionRunState, SteeringOutcome,
     SteeringOutcomeStatus,
 };
 use ocean_runtime::{AgentEvent, PermissionDecision as AgentPermissionDecision, PermissionPolicy};
@@ -3746,6 +3746,53 @@ impl SessionDetailQuery {
     }
 }
 
+/// Non-interactive sessions in scope, by display kind
+/// (`ocean_core::SessionKind`): the same grouping the TUI resume picker shows
+/// as "hidden" counts. `GET /v1/sessions` returns this additively as `hidden`
+/// so a picker reading the daemon can group and count hidden sessions without
+/// the disk scan or paging the whole list.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+struct HiddenSessionCounts {
+    foreman: usize,
+    factory: usize,
+    headless: usize,
+}
+
+impl HiddenSessionCounts {
+    fn add(&mut self, kind: SessionKind) {
+        match kind {
+            SessionKind::Chat => {}
+            SessionKind::Foreman => self.foreman += 1,
+            SessionKind::Factory => self.factory += 1,
+            SessionKind::Headless => self.headless += 1,
+        }
+    }
+}
+
+/// Count the non-interactive sessions among summaries, classified exactly the
+/// way the resume picker classifies them (`ocean_core::classify_session`).
+/// Summaries already carry `client_type`/`cwd`/`user_messages`, so this needs
+/// no per-session detail read.
+fn hidden_session_counts(sessions: &[ocean_core::SessionSummary]) -> HiddenSessionCounts {
+    let mut hidden = HiddenSessionCounts::default();
+    for summary in sessions {
+        let cwd = summary
+            .cwd
+            .as_deref()
+            .or(summary.workspace_root.as_deref())
+            .unwrap_or_default();
+        let grouping = classify_session(
+            summary.client_type.as_deref(),
+            summary.user_messages.unwrap_or(0),
+            cwd,
+        );
+        if grouping.kind != SessionKind::Chat {
+            hidden.add(grouping.kind);
+        }
+    }
+    hidden
+}
+
 fn paginate_sessions(
     items: Vec<ocean_core::SessionSummary>,
     cursor: Option<&str>,
@@ -3779,11 +3826,17 @@ async fn sessions(
         // Bounded + paginated (OCEAN-250): a daemon with thousands of historical
         // sessions no longer pours every one into a multi-MB response per poll. The
         // `sessions` array shape is unchanged; `next_cursor`/`has_more` are additive.
-        let page = if q.interactive == Some(true) {
-            runtime.list_sessions(scope.as_deref()).map(|mut sessions| {
+        // One pass supplies both the page and the hidden counts: the counts
+        // describe the FULL in-scope list, not just this page, so a picker
+        // paging through the daemon sees stable totals per query, and the
+        // store is still read exactly once per request.
+        runtime.list_sessions(scope.as_deref()).map(|all| {
+            let hidden = hidden_session_counts(&all);
+            let page = if q.interactive == Some(true) {
                 // The summary carries every field the rule needs. Never load the
                 // session again here: that rereads the file and searches every
                 // workspace folder, once per session.
+                let mut sessions = all;
                 sessions.retain(|summary| {
                     is_interactive_session(
                         summary.client_type.as_deref(),
@@ -3792,20 +3845,44 @@ async fn sessions(
                     )
                 });
                 paginate_sessions(sessions, q.cursor.as_deref(), q.limit)
-            })
-        } else {
-            runtime.list_sessions_page(scope.as_deref(), q.cursor.as_deref(), q.limit)
-        };
-        page.map(|page| (scope, page))
-    })
-    .await;
+            } else {
+                let mut page = paginate_sessions(all, q.cursor.as_deref(), q.limit);
+                // The summary list is computed from the same persisted records
+                // the detail path reads, so `client_type` is already present;
+                // keep the field explicit even when a legacy record omits it
+                // (null), rather than relying on skip_serializing_if.
+                page.items.iter_mut().for_each(|summary| {
+                    if summary.client_type.is_none() {
+                        summary.user_messages.get_or_insert(0);
+                    }
+                });
+                page
+            };
+            (scope, hidden, page)
+        })
+    });
+    let listing = listing.await;
     match listing {
-        Ok(Ok((scope, page))) => Json(json!({
+        Ok(Ok((scope, hidden, page))) => Json(json!({
             "ok": true,
-            "sessions": page.items,
+            "sessions": page
+                .items
+                .into_iter()
+                .map(|summary| {
+                    let mut value = serde_json::to_value(&summary)
+                        .unwrap_or_else(|_| json!({"id": summary.id.to_string()}));
+                    value["client_type"] = summary
+                        .client_type
+                        .as_ref()
+                        .map(|client| json!(client))
+                        .unwrap_or(Value::Null);
+                    value
+                })
+                .collect::<Vec<_>>(),
             "workspace": scope,
             "next_cursor": page.next_cursor,
             "has_more": page.has_more,
+            "hidden": hidden,
         })),
         Ok(Err(e)) => Json(json!({"ok": false, "error": e.to_string()})),
         Err(_) => Json(json!({"ok": false, "error": "session list task failed"})),
@@ -28822,6 +28899,22 @@ esac
         .0;
         assert_eq!(unfiltered["sessions"].as_array().unwrap().len(), 2);
         assert_eq!(unfiltered["has_more"], json!(true));
+        // Rows carry the client_type the picker groups by, on visible and
+        // hidden sessions alike.
+        let kinds: Vec<Option<&str>> = unfiltered["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["client_type"].as_str())
+            .collect();
+        assert_eq!(
+            kinds.len(),
+            2,
+            "each row exposes client_type (null for legacy records)"
+        );
+        assert!(kinds
+            .iter()
+            .all(|k| matches!(*k, Some("factory") | Some("headless") | Some("tui"))));
         let filtered = sessions(
             State(state),
             Query(SessionListQuery {
@@ -28835,6 +28928,18 @@ esac
         assert_eq!(filtered["sessions"].as_array().unwrap().len(), 1);
         assert_eq!(filtered["sessions"][0]["id"], json!(expected_tui));
         assert_eq!(filtered["has_more"], json!(false));
+
+        // Every response classifies the in-scope sessions under the picker's
+        // kinds: the factory worker and headless sessions are hidden, the tui
+        // chat is not. Additive fields; unfiltered responses include them too.
+        assert_eq!(
+            filtered["hidden"],
+            json!({"foreman": 0, "factory": 1, "headless": 1})
+        );
+        assert_eq!(
+            unfiltered["hidden"],
+            json!({"foreman": 0, "factory": 1, "headless": 1})
+        );
     }
 
     /// However many workspace folders the store has, one `GET /v1/sessions`
