@@ -202,17 +202,72 @@ impl<'a> SearchableTool<'a> {
     }
 }
 
+struct LoadedTool {
+    schema_bytes: usize,
+    last_used: u64,
+}
+
 #[derive(Default)]
 struct LoadedDynamicTools {
+    /// In load order, which is the order they are offered in.
     names: Vec<String>,
-    names_set: HashSet<String>,
+    entries: HashMap<String, LoadedTool>,
     schema_bytes: usize,
+    /// Counts uses, to tell which tool was used longest ago.
+    clock: u64,
+    /// Never drop a loaded tool. Kimi K3 rebuilds its list from the
+    /// transcript, where each loaded tool stays declared.
+    pinned: bool,
 }
 
 impl LoadedDynamicTools {
+    /// Note that a loaded tool was called or found again.
+    fn touch(&mut self, name: &str) {
+        if let Some(entry) = self.entries.get_mut(name) {
+            self.clock += 1;
+            entry.last_used = self.clock;
+        }
+    }
+
+    /// Drop the tools used longest ago until `tool` fits, never one in `keep`.
+    /// Drops nothing when that cannot make enough room. Returns the names.
+    fn make_room(&mut self, tool: &ocean_protocol::Tool, keep: &HashSet<&str>) -> Vec<String> {
+        let schema_bytes = serde_json::to_vec(tool).map_or(usize::MAX, |json| json.len());
+        if self.pinned
+            || self.entries.contains_key(&tool.name)
+            || schema_bytes > MAX_DYNAMIC_TOOL_SCHEMA_BYTES
+        {
+            return Vec::new();
+        }
+        let mut idle: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(name, _)| !keep.contains(name.as_str()))
+            .map(|(name, entry)| (entry.last_used, entry.schema_bytes, name.clone()))
+            .collect();
+        idle.sort_unstable();
+        let mut idle = idle.into_iter();
+        let mut dropped = Vec::new();
+        let mut total = self.schema_bytes;
+        while self.names.len() - dropped.len() >= MAX_DYNAMIC_TOOLS
+            || total + schema_bytes > MAX_DYNAMIC_DECLARATION_BYTES
+        {
+            let Some((_, bytes, name)) = idle.next() else {
+                return Vec::new();
+            };
+            total -= bytes;
+            dropped.push(name);
+        }
+        self.schema_bytes = total;
+        self.entries.retain(|name, _| !dropped.contains(name));
+        self.names.retain(|name| !dropped.contains(name));
+        dropped
+    }
+
     /// Returns true when the tool was already active.
     fn try_add(&mut self, tool: &ocean_protocol::Tool) -> std::result::Result<bool, &'static str> {
-        if self.names_set.contains(&tool.name) {
+        if self.entries.contains_key(&tool.name) {
+            self.touch(&tool.name);
             return Ok(true);
         }
         if self.names.len() >= MAX_DYNAMIC_TOOLS {
@@ -229,7 +284,14 @@ impl LoadedDynamicTools {
         }
         self.schema_bytes += schema_bytes;
         self.names.push(tool.name.clone());
-        self.names_set.insert(tool.name.clone());
+        self.clock += 1;
+        self.entries.insert(
+            tool.name.clone(),
+            LoadedTool {
+                schema_bytes,
+                last_used: self.clock,
+            },
+        );
         Ok(false)
     }
 }
@@ -298,7 +360,10 @@ fn reconstruct_loaded_dynamic_tools(
         .iter()
         .map(|tool| (tool.name.as_str(), tool))
         .collect();
-    let mut loaded = LoadedDynamicTools::default();
+    let mut loaded = LoadedDynamicTools {
+        pinned: true,
+        ..Default::default()
+    };
 
     // Durable successful K3 search results are authoritative. Names only are
     // persisted; current full schemas are resolved from this turn's registry.
@@ -365,7 +430,7 @@ fn dynamic_declarations_for_messages(
             .into_iter()
             .filter(|(_, already_loaded)| !already_loaded)
             .filter_map(|(name, _)| {
-                if !loaded.names_set.contains(&name) || !declared.insert(name.clone()) {
+                if !loaded.entries.contains_key(&name) || !declared.insert(name.clone()) {
                     return None;
                 }
                 tool_defs.get(name.as_str()).copied().cloned()
@@ -507,7 +572,10 @@ fn search_dynamic_tools(
 
     let mut matches = Vec::with_capacity(ranked.len());
     let mut excluded_count = 0usize;
+    let matched: HashSet<&str> = ranked.iter().map(|(_, tool)| tool.name.as_str()).collect();
+    let mut unloaded = Vec::new();
     for (_, tool) in ranked {
+        unloaded.extend(loaded.make_room(tool, &matched));
         let was_loaded = match loaded.try_add(tool) {
             Ok(was_loaded) => was_loaded,
             Err(reason) => {
@@ -536,6 +604,10 @@ fn search_dynamic_tools(
         "loaded_limit": MAX_DYNAMIC_TOOLS,
         "excluded_count": excluded_count
     });
+    if !unloaded.is_empty() {
+        // Tell the model, so it searches again instead of calling one of these.
+        result["unloaded"] = unloaded.into();
+    }
     if blank {
         result["note"] = "`query` was missing, so the user's latest message was searched. Call a loaded tool in the next round.".into();
     }
@@ -1451,6 +1523,7 @@ pub async fn run_agent_with_history(
                 });
                 continue;
             }
+            loaded_state.touch(&name);
             if discovery && name == DYNAMIC_SEARCH_TOOL {
                 let result = if can_discover {
                     let catalog = search_catalog.get_or_insert_with(|| {
@@ -3666,7 +3739,11 @@ mod tests {
                 parameters: serde_json::json!({"type": "object"}),
             })
             .collect();
-        let mut loaded = LoadedDynamicTools::default();
+        // Kimi K3's list, which never drops a tool.
+        let mut loaded = LoadedDynamicTools {
+            pinned: true,
+            ..Default::default()
+        };
         let catalog = SearchableTool::catalog(&tools, false);
         let result = search_dynamic_tools(
             &catalog,
@@ -3708,7 +3785,7 @@ mod tests {
             "loaded registry is capped at 16"
         );
         assert!(
-            !loaded.names_set.contains("tool19"),
+            !loaded.entries.contains_key("tool19"),
             "later matches cannot exceed the cap"
         );
 
@@ -3735,6 +3812,68 @@ mod tests {
             json["excluded_count"].as_u64().expect("excluded_count") >= 1,
             "top-level counter surfaces exclusions"
         );
+    }
+
+    #[test]
+    fn a_full_tool_list_makes_room_for_a_new_match() {
+        let tool = |name: String, size: usize| ocean_protocol::Tool {
+            name,
+            description: "x".repeat(size),
+            parameters: serde_json::json!({"type": "object"}),
+        };
+        let search = |catalog: &[SearchableTool], loaded: &mut LoadedDynamicTools, query: &str| {
+            let args = serde_json::json!({ "query": query });
+            let text = search_dynamic_tools(catalog, loaded, &args, "").unwrap();
+            serde_json::from_str::<Value>(&text).unwrap()
+        };
+        let mut tools: Vec<_> = ["alpha", "beta", "gamma"]
+            .iter()
+            .flat_map(|group| (0..8).map(move |i| format!("{group}_{i}")))
+            .map(|name| tool(name, 1))
+            .collect();
+        tools.push(tool("navigate".into(), 1));
+        let catalog = SearchableTool::catalog(&tools, false);
+        let mut loaded = LoadedDynamicTools::default();
+        assert!(search(&catalog, &mut loaded, "alpha")["unloaded"].is_null());
+        assert!(search(&catalog, &mut loaded, "beta")["unloaded"].is_null());
+        assert_eq!(loaded.names.len(), MAX_DYNAMIC_TOOLS);
+
+        // alpha_0 was called, so alpha_1 is now the one used longest ago.
+        loaded.touch("alpha_0");
+        let json = search(&catalog, &mut loaded, "navigate");
+        assert_eq!(json["matches"][0]["loaded"], true);
+        assert_eq!(json["unloaded"], serde_json::json!(["alpha_1"]));
+        assert_eq!(json["loaded_count"], MAX_DYNAMIC_TOOLS);
+        assert_eq!(json["excluded_count"], 0);
+        assert_eq!(loaded.names.last().unwrap(), "navigate");
+
+        // Tools found again count as used, so a full list of new ones leaves them.
+        assert!(search(&catalog, &mut loaded, "beta")["unloaded"].is_null());
+        let json = search(&catalog, &mut loaded, "gamma");
+        assert_eq!(json["excluded_count"], 0);
+        assert_eq!(json["unloaded"].as_array().unwrap().len(), 8);
+        let expected: Vec<_> = tools[8..24].iter().map(|tool| tool.name.clone()).collect();
+        assert_eq!(loaded.names, expected);
+        assert_eq!(loaded.entries.len(), expected.len());
+        let bytes: usize = loaded.entries.values().map(|e| e.schema_bytes).sum();
+        assert_eq!(loaded.schema_bytes, bytes);
+
+        // The byte budget makes room too, but not by dropping tools in vain.
+        let kib = 1024;
+        let mut tools: Vec<_> = (0..4)
+            .map(|i| tool(format!("big_{i}"), 120 * kib))
+            .collect();
+        tools.push(tool("other".into(), 60 * kib));
+        tools.push(tool("huge".into(), 200 * kib));
+        let catalog = SearchableTool::catalog(&tools, false);
+        let mut loaded = LoadedDynamicTools::default();
+        search(&catalog, &mut loaded, "big");
+        let json = search(&catalog, &mut loaded, "huge");
+        assert_eq!(json["matches"][0]["excluded_reason"], "schema_too_large");
+        assert!(json["unloaded"].is_null());
+        let json = search(&catalog, &mut loaded, "other");
+        assert_eq!(json["unloaded"], serde_json::json!(["big_0"]));
+        assert_eq!(loaded.names, ["big_1", "big_2", "big_3", "other"]);
     }
 
     #[test]
@@ -3788,7 +3927,7 @@ mod tests {
         .expect("bounded search succeeds");
         let bytes = tools
             .iter()
-            .filter(|tool| loaded.names_set.contains(&tool.name))
+            .filter(|tool| loaded.entries.contains_key(&tool.name))
             .map(|tool| serde_json::to_vec(tool).expect("schema serializes").len())
             .sum::<usize>();
         assert!(bytes <= MAX_DYNAMIC_DECLARATION_BYTES);

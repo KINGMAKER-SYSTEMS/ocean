@@ -22,12 +22,16 @@ use base64::Engine as _;
 use ocean_protocol::Content;
 use serde_json::{json, Value};
 
+use crate::agent_loop::MAX_TOOL_RESULT_IMAGE_BYTES;
 use crate::capability::{CapabilityProvider, ProviderHealth, SessionContext, SharedTool};
 use crate::tools::browser::{BoxKind, BrowserProvider, DeviceReply, RemoteBrowserPool};
 use crate::types::{AgentTool, AgentToolResult, Concurrency};
 
 /// How often idle device boxes are given back and ending leases renewed.
 const MAINTENANCE_TICK: Duration = Duration::from_secs(20);
+
+/// Largest decoded screenshot worth converting: 16 megapixels with alpha.
+const MAX_PICTURE_BYTES: usize = 64 * 1024 * 1024;
 
 /// How a tool's answer is shown to the model.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -37,7 +41,7 @@ enum Shape {
     Plain,
     /// A list result wrapped as `{"packages": [...]}`.
     Packages,
-    /// A PNG image.
+    /// A picture: the pool's PNG, or a JPEG when the PNG is too big.
     Image,
 }
 
@@ -102,7 +106,7 @@ const SPECS: &[Spec] = &[
         name: "desktop_screenshot",
         kind: BoxKind::Desktop,
         action: "screenshot",
-        description: "Capture a PNG of the whole screen of this session's computer (1280x800): every window, not only the browser page. Pair with desktop_click x/y to act on what you see.",
+        description: "Capture a picture of the whole screen of this session's computer (1280x800): every window, not only the browser page. Pair with desktop_click x/y to act on what you see.",
         mutates: false,
         shape: Shape::Image,
         schema: no_parameters,
@@ -210,7 +214,7 @@ const SPECS: &[Spec] = &[
         name: "phone_screenshot",
         kind: BoxKind::Phone,
         action: "screenshot",
-        description: "Capture a PNG of this session's Android phone screen. The phone is started the first time a phone tool is used, which can take a couple of minutes.",
+        description: "Capture a picture of this session's Android phone screen. The phone is started the first time a phone tool is used, which can take a couple of minutes.",
         mutates: false,
         shape: Shape::Image,
         schema: no_parameters,
@@ -482,16 +486,26 @@ impl AgentTool for DeviceTool {
 fn render(spec: &Spec, reply: DeviceReply) -> Result<AgentToolResult, String> {
     let kind = spec.kind.as_str();
     match (spec.shape, reply) {
-        (Shape::Image, DeviceReply::Png(bytes)) => Ok(AgentToolResult {
-            content: vec![
-                Content::text("screenshot:"),
-                Content::Image {
-                    data: base64::engine::general_purpose::STANDARD.encode(bytes),
-                    mime_type: "image/png".to_string(),
-                },
-            ],
-            ..Default::default()
-        }),
+        (Shape::Image, DeviceReply::Png(bytes)) => {
+            let png = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            let (data, mime_type) = if png.len() <= MAX_TOOL_RESULT_IMAGE_BYTES {
+                (png, "image/png")
+            } else {
+                // Still too big or unreadable: the PNG goes on, and the agent
+                // loop replaces it with a note that says so.
+                smaller_picture(&bytes).map_or((png, "image/png"), |jpeg| (jpeg, "image/jpeg"))
+            };
+            Ok(AgentToolResult {
+                content: vec![
+                    Content::text("screenshot:"),
+                    Content::Image {
+                        data,
+                        mime_type: mime_type.to_string(),
+                    },
+                ],
+                ..Default::default()
+            })
+        }
         (Shape::Image, DeviceReply::Json(_)) | (_, DeviceReply::Png(_)) => Err(format!(
             "{kind}_action_failed: bad_output: the pool answered {} with the wrong kind of data",
             spec.name
@@ -503,6 +517,37 @@ fn render(spec: &Spec, reply: DeviceReply) -> Result<AgentToolResult, String> {
         (Shape::Plain, DeviceReply::Json(Value::String(text))) => Ok(AgentToolResult::text(text)),
         (Shape::Plain, DeviceReply::Json(value)) => Ok(AgentToolResult::text(value.to_string())),
     }
+}
+
+/// The picture as a base64 JPEG that fits the model's image cap. It keeps its
+/// width and height: click and tap positions are read off it.
+fn smaller_picture(png: &[u8]) -> Option<String> {
+    let mut decoder = png::Decoder::new(png);
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    if reader.output_buffer_size() > MAX_PICTURE_BYTES {
+        return None;
+    }
+    let mut pixels = vec![0; reader.output_buffer_size()];
+    let frame = reader.next_frame(&mut pixels).ok()?;
+    let color = match frame.color_type {
+        png::ColorType::Rgb => jpeg_encoder::ColorType::Rgb,
+        png::ColorType::Rgba => jpeg_encoder::ColorType::Rgba,
+        png::ColorType::Grayscale => jpeg_encoder::ColorType::Luma,
+        _ => return None,
+    };
+    let (width, height) = (
+        u16::try_from(frame.width).ok()?,
+        u16::try_from(frame.height).ok()?,
+    );
+    [80, 60, 40, 20].into_iter().find_map(|quality| {
+        let mut jpeg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpeg, quality)
+            .encode(&pixels[..frame.buffer_size()], width, height, color)
+            .ok()?;
+        let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
+        (data.len() <= MAX_TOOL_RESULT_IMAGE_BYTES).then_some(data)
+    })
 }
 
 #[cfg(test)]
@@ -793,6 +838,63 @@ mod tests {
         assert!(render(tap, DeviceReply::Png(Vec::new()))
             .unwrap_err()
             .starts_with("phone_action_failed:"));
+    }
+
+    #[test]
+    fn a_png_too_big_for_the_model_becomes_a_full_size_jpeg() {
+        // Noise barely compresses as PNG, like a photo on the screen.
+        fn noisy_png(width: u32, height: u32, color: png::ColorType) -> Vec<u8> {
+            let mut seed = 7u32;
+            let pixels: Vec<u8> = (0..width as usize * height as usize * color.samples())
+                .map(|i| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (i / 9_000) as u8 / 2 + (seed >> 27) as u8
+                })
+                .collect();
+            let mut out = Vec::new();
+            let mut encoder = png::Encoder::new(&mut out, width, height);
+            encoder.set_color(color);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&pixels).unwrap();
+            drop(writer);
+            out
+        }
+        let picture = |bytes: Vec<u8>| {
+            let result = render(&SPECS[0], DeviceReply::Png(bytes)).unwrap();
+            let Content::Image { data, mime_type } = &result.content[1] else {
+                panic!("not an image");
+            };
+            (data.clone(), mime_type.clone())
+        };
+        for color in [
+            png::ColorType::Rgb,
+            png::ColorType::Rgba,
+            png::ColorType::Grayscale,
+        ] {
+            let bytes = noisy_png(1280, 800, color);
+            assert!(bytes.len() > MAX_TOOL_RESULT_IMAGE_BYTES, "{color:?}");
+            let (data, mime_type) = picture(bytes);
+            assert_eq!(mime_type, "image/jpeg", "{color:?}");
+            assert!(data.len() <= MAX_TOOL_RESULT_IMAGE_BYTES, "{color:?}");
+            let jpeg = base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .unwrap();
+            // The frame header: marker, length, precision, height, width.
+            let frame = jpeg
+                .windows(9)
+                .find(|w| w[..2] == [0xff, 0xc0] && w[4] == 8)
+                .expect("baseline JPEG");
+            let size = |at: usize| u16::from_be_bytes([frame[at], frame[at + 1]]);
+            assert_eq!((size(7), size(5)), (1280, 800), "{color:?}");
+        }
+        // A small PNG stays exact, and a broken big one is passed on for the
+        // agent loop to report.
+        assert_eq!(
+            picture(noisy_png(64, 64, png::ColorType::Rgb)).1,
+            "image/png"
+        );
+        assert_eq!(picture(vec![0; 300_000]).1, "image/png");
     }
 
     #[tokio::test]
